@@ -682,6 +682,7 @@ async fn agent_launch(host: &Host, agent: &AcpAgentConfig) -> Result<AcpLaunch, 
         search_path: pty::login_path().map(std::ffi::OsStr::to_os_string),
         proxy_url,
         ca_cert_path,
+        sandbox: None,
     })
 }
 

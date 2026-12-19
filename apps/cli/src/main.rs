@@ -32,17 +32,18 @@ use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
     FindingRecord, FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest,
-    WorkspaceStore, enrich_findings_with_retests, export_executive_report_html,
-    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
-    load_manifest, redact_enriched_findings, restore_workspace_archive, sha256_hex,
+    WorkspaceStore, embed_engagement_html, embed_engagement_json, engagement_markdown_section,
+    enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
+    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
+    export_traffic_har_redacted, export_workspace_archive, import_traffic_har, load_manifest,
+    redact_enriched_findings, restore_workspace_archive, save_manifest, sha256_hex,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
     JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginRegistry, ReSession,
     handle_mcp_server_request_with_ctx,
 };
-use policy::ScopePolicy;
+use policy::{Authorizer, Engagement, ScopePolicy, Target};
 use protect::keychain::EncryptedFileKeySealer;
 use protect::{
     AccessBundle, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
@@ -213,6 +214,12 @@ enum Commands {
         proxy: Option<String>,
         #[command(subcommand)]
         action: IntelCommands,
+    },
+    /// The engagement record that authorizes agent work: who authorized it, what it covers and
+    /// until when. Agent runs refuse to start without an active one.
+    Engagement {
+        #[command(subcommand)]
+        action: EngagementCommands,
     },
     /// Infisical-class protection commands: secret/PII scanning, export redaction, and honeytokens.
     Protect {
@@ -584,6 +591,40 @@ enum McpCommands {
         /// Source folder served by `source_list`, `source_read` and `source_grep`.
         #[arg(long)]
         source: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EngagementCommands {
+    /// Write the workspace's engagement record (replaces an existing one).
+    Set {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Who authorized the testing.
+        #[arg(long)]
+        authorizer: String,
+        #[arg(long, default_value = "")]
+        organization: String,
+        #[arg(long, default_value = "")]
+        contact: String,
+        /// Contract, ticket or authorization letter reference.
+        #[arg(long)]
+        reference: Option<String>,
+        /// A host, wildcard host (`*.example.com`), CIDR range or repository (repeatable). A
+        /// bare `*` is refused.
+        #[arg(long = "target", required = true)]
+        targets: Vec<String>,
+        /// The engagement ends this many days from now.
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+        /// Allow reads only.
+        #[arg(long = "passive-only", default_value_t = false)]
+        passive_only: bool,
+    },
+    /// Print the engagement record and whether it is active now.
+    Show {
+        #[arg(long)]
+        workspace: PathBuf,
     },
 }
 
@@ -1681,12 +1722,75 @@ fn execute_bench_compare_cmd(opts: &BenchCompareOptions<'_>) -> Result<ExitCode,
 }
 
 fn scope_policy_from_manifest(manifest: &WorkspaceManifest) -> ScopePolicy {
-    ScopePolicy::new(
-        manifest.scope.allow.clone(),
-        manifest.scope.deny.clone(),
-        manifest.scope.allow_loopback_lab,
-    )
-    .with_passive_only_lock(manifest.scope.passive_only_lock)
+    manifest.scope_policy()
+}
+
+fn unix_ms_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn run_engagement_command(action: EngagementCommands) -> Result<(), String> {
+    match action {
+        EngagementCommands::Set {
+            workspace,
+            authorizer,
+            organization,
+            contact,
+            reference,
+            targets,
+            days,
+            passive_only,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let mut manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let targets = targets
+                .iter()
+                .map(|t| Target::parse(t))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            let now = unix_ms_now();
+            let mut record = Engagement::new(
+                format!("ENG-{now}"),
+                Authorizer {
+                    name: authorizer,
+                    organization,
+                    contact,
+                    reference,
+                },
+                targets,
+                now,
+                now.saturating_add(i64::from(days) * 86_400_000),
+            );
+            record.rules.passive_only = passive_only;
+            record.check_active(now).map_err(|e| e.to_string())?;
+            manifest.engagement = Some(record);
+            save_manifest(&layout, &manifest).map_err(|e| e.to_string())?;
+            println!("Engagement recorded in {}.", layout.config_file.display());
+            Ok(())
+        }
+        EngagementCommands::Show { workspace } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            match &manifest.engagement {
+                None => println!("No engagement record: agent runs are refused."),
+                Some(record) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&record.report_summary())
+                            .map_err(|e| e.to_string())?
+                    );
+                    match record.check_active(unix_ms_now()) {
+                        Ok(()) => println!("Active now."),
+                        Err(err) => println!("Not active: {err}"),
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn canonical_vault_key(env: &str, folder: &str, name: &str) -> String {
@@ -2702,15 +2806,34 @@ fn render_workspace_export(
                 redact_enriched_findings(&enriched, &redactor)
             };
 
+            let engagement = load_manifest(layout)
+                .ok()
+                .and_then(|m| m.engagement)
+                .map(|e| e.report_summary());
             let raw_rendered = match format {
-                ExportFormat::Md => export_findings_markdown(&items),
+                ExportFormat::Md => {
+                    let body = export_findings_markdown(&items);
+                    engagement.as_ref().map_or_else(
+                        || body.clone(),
+                        |e| format!("{}{body}", engagement_markdown_section(e)),
+                    )
+                }
                 ExportFormat::Sarif => export_findings_sarif(&items),
                 ExportFormat::Html => {
                     let coverage = store.list_coverage_entries().map_err(|e| e.to_string())?;
                     let passive = store.list_passive_alerts(1000).map_err(|e| e.to_string())?;
-                    export_executive_report_html(manifest_name, &items, &coverage, &passive)
+                    let html =
+                        export_executive_report_html(manifest_name, &items, &coverage, &passive);
+                    engagement
+                        .as_ref()
+                        .map_or_else(|| html.clone(), |e| embed_engagement_html(&html, e))
                 }
-                ExportFormat::Json => export_findings_json(&items),
+                ExportFormat::Json => {
+                    let body = export_findings_json(&items);
+                    engagement
+                        .as_ref()
+                        .map_or_else(|| body.clone(), |e| embed_engagement_json(&body, e))
+                }
                 ExportFormat::Csv => export_findings_csv(&items),
                 ExportFormat::Har => String::new(),
             };
@@ -3090,6 +3213,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     &bus,
                     &vault,
                     None,
+                    manifest.engagement.as_ref(),
                 )
                 .await
                 .map_err(|e| e.to_string())?
@@ -3120,6 +3244,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     proxy_url: None,
                 };
                 let mut options = AutonomousRunOptions::default();
+                options.engagement = manifest.engagement.clone().map(std::sync::Arc::new);
                 if !offline_intel {
                     options = options
                         .with_intel(std::sync::Arc::new(intel_client(intel_proxy.as_deref())?));
@@ -3137,6 +3262,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             println!("{}", summary.final_answer);
             Ok(())
         }
+        Commands::Engagement { action } => run_engagement_command(action),
         Commands::Protect { action } => match action {
             ProtectCommands::Scan {
                 path,
@@ -3321,6 +3447,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     baseline_snapshot: None,
                     current_snapshot: None,
                     approved_nodes: approved_nodes.into_iter().collect(),
+                    engagement: manifest.engagement.clone(),
                 };
                 let state = run_workflow(
                     &spec,
@@ -3955,6 +4082,11 @@ async fn serve_mcp_stdio(
 }
 
 fn main() -> ExitCode {
+    // A sandboxed tool's route to the proxy: relay a loopback port to the job's socket, then run
+    // the tool. Nothing else runs in this mode.
+    if let Some(code) = policy::egress_relay::run_helper_if_invoked() {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     // Windows defaults the main thread to a 1 MiB stack, which overflows in debug builds
     // when parsing the full CLI tree and polling the top-level async dispatch future.
     const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;

@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use policy::dns_pin::PinnedResolver;
 use policy::{
-    ActionRisk, OutputCallback, PolicyDecision, SandboxBackend, SandboxError, SandboxProfile,
-    ScopePolicy, StreamedOutcome, WorkspaceRoot, detect_sandbox_backend, evaluate_argv_with_policy,
+    ActionRisk, EffectAction, EffectClass, EffectRules, EgressConfinement, OutputCallback,
+    PolicyDecision, SandboxBackend, SandboxError, SandboxProfile, ScopePolicy, StreamedOutcome,
+    ToolAction, WorkspaceRoot, detect_sandbox_backend, evaluate_argv_with_policy, evaluate_effect,
     evaluate_shell_command_with_policy, proxy_only_enforced, run_sandboxed_command,
-    run_sandboxed_command_streaming, validate_upstream_proxy_url,
+    run_sandboxed_command_streaming, validate_upstream_proxy_url, verify_confinement,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -20,7 +21,8 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::manifest::{
-    ActionParam, EnvSource, OutputFormat, ParamKind, PluginManifest, RequiredTool, Requirement,
+    ActionParam, EnvSource, OutputFormat, ParamKind, PluginAction, PluginManifest, RequiredTool,
+    Requirement,
 };
 
 /// Hard upper bound on response body bytes read by Tier-0 HTTP probes (256 KiB).
@@ -489,6 +491,36 @@ fn gate_argv(
         PolicyDecision::RequireApproval { .. } if approved => Ok(()),
         PolicyDecision::RequireApproval { reason } => Err(RunnerError::ApprovalRequired(reason)),
         PolicyDecision::Deny { reason } => Err(RunnerError::PolicyDenied(reason)),
+    }
+}
+
+/// The effect gate for a plugin action: the passive-only lock admits reads only, destructive
+/// actions are refused, and mutating or noisy ones ask unless already approved. An action
+/// that declares no effect counts as `read` when its risk is passive and as `mutate` otherwise.
+fn gate_effect(
+    action: &PluginAction,
+    args: &[String],
+    policy: &ScopePolicy,
+    approved: bool,
+) -> Result<(), RunnerError> {
+    let declared = action.effect.unwrap_or(match action.risk {
+        ActionRisk::Passive => EffectClass::Read,
+        ActionRisk::Active | ActionRisk::Intrusive => EffectClass::Mutate,
+    });
+    let verdict = evaluate_effect(
+        &ToolAction::Plugin {
+            manifest_effect: Some(declared),
+            action: &action.name,
+            argv: args,
+        },
+        &EffectRules::default(),
+        policy,
+    );
+    match verdict.action {
+        EffectAction::Allow => Ok(()),
+        EffectAction::Ask if approved => Ok(()),
+        EffectAction::Ask => Err(RunnerError::ApprovalRequired(verdict.reason)),
+        EffectAction::Block => Err(RunnerError::PolicyDenied(verdict.reason)),
     }
 }
 
@@ -1384,9 +1416,6 @@ pub struct HostPlan {
     /// Whether an OS sandbox confines writes to `cwd` and enforces the network setting. False
     /// when the tool needs Docker or when this machine has no OS sandbox.
     pub os_sandbox: bool,
-    /// For `proxy_required`: whether the sandbox holds the tool to the proxy port. When false,
-    /// the proxy is only set in `HTTP(S)_PROXY` and the tool can connect directly.
-    pub proxy_enforced: bool,
     /// Names of the environment variables the process gets; never their values.
     pub env_names: Vec<String>,
     /// When `program` is a symlink inside the workspace (a virtualenv's `bin/python`), the
@@ -1535,6 +1564,7 @@ pub fn plan_host_action(
     if let Some(target) = &program_target {
         gate_argv(&target.display().to_string(), &args, policy, approved)?;
     }
+    gate_effect(action, &args, policy, approved)?;
 
     let host = manifest.runtime.host.as_ref();
     let cwd = match host.map(|h| h.cwd).unwrap_or_default() {
@@ -1586,6 +1616,14 @@ fn finish_host_plan(
                 .to_string()
         }));
     }
+    // A tool that must use the proxy runs only where the sandbox holds it to the proxy: setting
+    // `HTTP(S)_PROXY` alone leaves it free to connect anywhere.
+    if manifest.runtime.network == "proxy_required" && !proxy_only_enforced(sandbox) {
+        return Err(RunnerError::PolicyDenied(format!(
+            "this plugin must send its traffic through the Penta proxy, and it cannot be held to it: {}",
+            policy::proxy_only_unavailable_reason()
+        )));
+    }
     Ok(HostPlan {
         plugin_id: manifest.id.clone(),
         action: action_name.to_string(),
@@ -1595,8 +1633,6 @@ fn finish_host_plan(
         network: manifest.runtime.network.clone(),
         sandbox,
         os_sandbox,
-        proxy_enforced: manifest.runtime.network == "proxy_required"
-            && proxy_only_enforced(sandbox),
         env_names: manifest.env.keys().cloned().collect(),
         program_target: None,
         read_denied: Vec::new(),
@@ -1646,14 +1682,16 @@ fn check_workspace_program(
     fs::canonicalize(path).map(Some).map_err(|_| missing())
 }
 
-/// For `proxy_required` under a sandbox that holds the tool to the proxy port: the proxy must
-/// listen on a loopback address, the only one that rule can name. Anything else is refused
-/// up front rather than leaving the tool silently without network.
+/// For `proxy_required` under the macOS sandbox, which holds the tool to one loopback port: the
+/// proxy must listen on a loopback address, the only one that rule can name. Anything else is
+/// refused up front rather than leaving the tool silently without network. (On Linux the tool
+/// reaches the proxy through its job socket, so the proxy's own address does not matter.)
 pub fn check_proxy_enforceable(
     proxy_url: &str,
     sandbox: SandboxBackend,
 ) -> Result<(), RunnerError> {
-    if proxy_only_enforced(sandbox) && policy::loopback_proxy_port(proxy_url).is_none() {
+    if sandbox == SandboxBackend::MacOsSeatbelt && policy::loopback_proxy_port(proxy_url).is_none()
+    {
         return Err(RunnerError::PolicyDenied(format!(
             "the Penta proxy listens on {proxy_url}; a sandboxed tool can only be held to a proxy on 127.0.0.1 or localhost with a port"
         )));
@@ -1700,10 +1738,15 @@ pub struct RunLimits {
 
 /// Start a [`HostPlan`] through the policy sandbox runner: env cleared except `env` (and the
 /// proxy for `proxy_required`), live output to `on_output`, cancel through `cancel`.
+///
+/// For `proxy_required`, `egress` is the job's route to the proxy (Linux), and before the tool
+/// starts the sandbox is probed from inside: the run is refused unless a direct connection
+/// fails and the proxy port works.
 pub async fn run_host_plan(
     plan: &HostPlan,
     env: BTreeMap<String, String>,
     proxy_url: Option<&str>,
+    egress: Option<EgressConfinement>,
     limits: RunLimits,
     on_output: OutputCallback,
     cancel: watch::Receiver<bool>,
@@ -1744,7 +1787,18 @@ pub async fn run_host_plan(
         proxy_only: plan.network == "proxy_required",
         deny_read: plan.read_denied.clone(),
         allow_read: plan.read_allowed.clone(),
+        egress,
     };
+    if profile.proxy_only {
+        let report = verify_confinement(&profile).await.map_err(|e| {
+            RunnerError::PolicyDenied(format!("the sandbox could not be checked: {e}"))
+        })?;
+        if !report.holds() {
+            return Err(RunnerError::PolicyDenied(
+                "the sandbox does not hold this tool to the Penta proxy (a direct connection was possible or the proxy was unreachable); it did not run".to_string(),
+            ));
+        }
+    }
     run_sandboxed_command_streaming(&plan.program, &plan.args, &profile, on_output, cancel)
         .await
         .map_err(|e| match e {
@@ -1828,6 +1882,7 @@ impl DockerClient {
             proxy_only: false,
             deny_read: Vec::new(),
             allow_read: Vec::new(),
+            egress: None,
         }
     }
 }
@@ -1856,6 +1911,7 @@ async fn user_docker_host(program: &str, client_dir: &Path) -> Option<String> {
         proxy_only: false,
         deny_read: Vec::new(),
         allow_read: Vec::new(),
+        egress: None,
     };
     let args = [
         "context".to_string(),
@@ -2026,6 +2082,7 @@ pub async fn probe_requirements(reqs: &[Requirement], cwd: &Path) -> Vec<Require
             proxy_only: false,
             deny_read: Vec::new(),
             allow_read: Vec::new(),
+            egress: None,
         };
         let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let check = match run_sandboxed_command(program, &args, &profile).await {
@@ -2512,13 +2569,15 @@ actions:
         );
         let mut direct = m.clone();
         direct.runtime.network = "proxy_required".to_string();
-        let open = plan(&direct, SandboxBackend::RestrictedSubprocess)?;
-        assert!(!open.os_sandbox);
-        assert!(!open.proxy_enforced);
+        let open = plan(&direct, SandboxBackend::RestrictedSubprocess);
+        assert!(
+            matches!(&open, Err(RunnerError::PolicyDenied(r)) if r.contains("Penta proxy")),
+            "a proxy-only tool does not run where it cannot be confined: {open:?}"
+        );
         let bwrap = plan(&direct, SandboxBackend::LinuxBubblewrap)?;
-        assert!(bwrap.os_sandbox && !bwrap.proxy_enforced);
+        assert!(bwrap.os_sandbox);
         let seatbelt = plan(&direct, SandboxBackend::MacOsSeatbelt)?;
-        assert!(seatbelt.os_sandbox && seatbelt.proxy_enforced);
+        assert!(seatbelt.os_sandbox);
         assert!(plan(&m, SandboxBackend::LinuxBubblewrap).is_ok());
         Ok(())
     }

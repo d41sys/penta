@@ -628,6 +628,11 @@ pub struct PluginAction {
     /// Tier 3 only: replaces `runtime.host.command` for this action (a setup step, say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    /// What the action can do to the target: `read`, `mutate`, `noisy` (a scanner sending many
+    /// probes), `destructive` or `irreversible`. Left out, a passive action counts as `read` and
+    /// any other as `mutate`. Reads run, the rest ask, destructive ones are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<policy::EffectClass>,
 }
 
 /// Full declarative plugin manifest (`plugin.yaml`).

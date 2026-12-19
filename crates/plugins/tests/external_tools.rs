@@ -444,6 +444,7 @@ async fn fake_tool_runs_end_to_end_with_declared_env_and_ingestable_outputs() ->
         &plan,
         env,
         None,
+        None,
         RunLimits {
             timeout_secs: 30,
             max_output_bytes: 64 * 1024,

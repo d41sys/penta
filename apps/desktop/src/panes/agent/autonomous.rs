@@ -493,6 +493,7 @@ impl RunPlan {
             goal: self.goal.clone().filter(|_| self.setup.mode.acts()),
             context_documents: docs,
             mode: self.setup.mode.run_mode(),
+            engagement: crate::host::workspace_engagement(workspace_dir),
             ..AutonomousRunOptions::default()
         }
     }
@@ -872,7 +873,7 @@ async fn run_autonomous_task(req: RunRequest) {
                             text: content,
                         });
                     }
-                    AgentRunEvent::ToolCall { call } => {
+                    AgentRunEvent::ToolCall { call, .. } => {
                         task.stream_text.clear();
                         task.push(AgentEntry::Tool {
                             at_ms: now_ms(),

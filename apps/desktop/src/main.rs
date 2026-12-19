@@ -1162,6 +1162,11 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
 }
 
 fn main() -> Result<(), String> {
+    // As the relay helper inside a sandboxed tool's network namespace, this binary only
+    // forwards the tool's connections to the proxy and runs the tool.
+    if let Some(code) = policy::egress_relay::run_helper_if_invoked() {
+        std::process::exit(code);
+    }
     let args = Args::from_env()?;
     let headless = args.headless();
     let app = App::new(&host::workspace_folder(), headless);

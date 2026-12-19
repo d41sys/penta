@@ -661,6 +661,14 @@ fn yaml_requests_passive_only_lock(raw_yaml: &str) -> bool {
     })
 }
 
+/// The engagement record in the workspace's `penta.yaml`, if any. Agent runs need an active one.
+pub(crate) fn workspace_engagement(workspace_dir: &Path) -> Option<Arc<policy::Engagement>> {
+    load_manifest(&WorkspaceLayout::from_root(workspace_dir))
+        .ok()?
+        .engagement
+        .map(Arc::new)
+}
+
 fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
     let layout = WorkspaceLayout::from_root(workspace_dir);
     if !layout.config_file.is_file() {
@@ -669,6 +677,10 @@ fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
     let Ok(manifest) = load_manifest(&layout) else {
         return ScopePolicy::default();
     };
+    if manifest.engagement.is_some() {
+        // The engagement record decides the scope.
+        return manifest.scope_policy();
+    }
     let passive_lock = std::fs::read_to_string(&layout.config_file)
         .map(|raw| yaml_requests_passive_only_lock(&raw))
         .unwrap_or(false);

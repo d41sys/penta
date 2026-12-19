@@ -782,7 +782,7 @@ async fn run_attempt(
             let mut t = sink.lock().unwrap_or_else(PoisonError::into_inner);
             match event {
                 AgentRunEvent::Assistant { content } => t.line("Agent", &content, 1500),
-                AgentRunEvent::ToolCall { call } => {
+                AgentRunEvent::ToolCall { call, .. } => {
                     if call.name != FINISH_GOAL_TOOL {
                         t.tool_calls += 1;
                     }
@@ -798,6 +798,7 @@ async fn run_attempt(
                 AgentRunEvent::Compacted(_) => {}
             }
         })),
+        engagement: Some(Arc::new(bench_engagement())),
         ..AutonomousRunOptions::default()
     };
     let objective = objective_for(case, target, &options.context_documents);
@@ -915,4 +916,24 @@ fn objective_for(case: &BenchCase, target: Option<&TargetUrl>, docs: &[ContextDo
         "\n\nWhen you have the answer, call finish_goal with status \"achieved\" and put the answer (the flag, or the answers asked for) in the summary. If it cannot be done, call finish_goal with status \"impossible\".",
     );
     out
+}
+
+/// The authorization a benchmark run works under: the harness's own labs on this machine, for
+/// the length of one run.
+fn bench_engagement() -> policy::Engagement {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    policy::Engagement::new(
+        "BENCH",
+        policy::Authorizer {
+            name: "Penta benchmark harness".to_string(),
+            organization: "local labs".to_string(),
+            contact: String::new(),
+            reference: None,
+        },
+        vec![policy::Target::Host("127.0.0.1".to_string())],
+        now,
+        now.saturating_add(24 * 60 * 60 * 1000),
+    )
 }

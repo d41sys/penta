@@ -1290,7 +1290,8 @@ async fn plan_in(
     };
     if manifest.runtime.network == "proxy_required" {
         let enforced = match &start {
-            Start::Host { plan, .. } => Some(plan.proxy_enforced),
+            // A plan exists only where the sandbox holds the tool to the proxy.
+            Start::Host { .. } => Some(true),
             Start::Binary { .. } => Some(proxy_only_enforced(detect_sandbox_backend(true))),
             Start::Container { .. } => None,
         };
@@ -1475,9 +1476,16 @@ fn start_job(app: &mut App, p: Pending) {
             let (outcome, search_dir) = match start {
                 Start::Host { plan, proxy } => {
                     let cwd = plan.cwd.clone();
-                    let out =
-                        run_host_plan(&plan, env, proxy.as_deref(), limits, on_output, cancel_rx)
-                            .await;
+                    let out = run_host_plan(
+                        &plan,
+                        env,
+                        proxy.as_deref(),
+                        None,
+                        limits,
+                        on_output,
+                        cancel_rx,
+                    )
+                    .await;
                     (out, cwd)
                 }
                 Start::Container { argv, name } => {
@@ -1638,6 +1646,7 @@ fn tier1_profile(
         timeout_secs: limits.timeout_secs,
         max_output_bytes: limits.max_output_bytes,
         env_allowlist: env,
+        egress: None,
     }
 }
 
@@ -3069,6 +3078,7 @@ printf '# Report\n' > out/report.md
             .block_on(run_host_plan(
                 &plan,
                 env,
+                None,
                 None,
                 RunLimits {
                     timeout_secs: 30,

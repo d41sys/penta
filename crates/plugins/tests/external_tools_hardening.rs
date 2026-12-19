@@ -131,6 +131,7 @@ async fn a_run_cannot_rewrite_its_own_manifest() -> TestResult {
         &plan,
         BTreeMap::new(),
         None,
+        None,
         plugins::RunLimits {
             timeout_secs: 20,
             max_output_bytes: 4096,
@@ -155,14 +156,19 @@ fn the_plan_reports_the_real_sandbox_and_proxy_enforcement() -> TestResult {
         &HOST_SH.replace("network: direct", "network: proxy_required"),
     )?;
     let dirs = RunDirs::prepare(&ws, &m, "poke-2")?;
-    let plan = plan_host_action(&m, "poke", &BTreeMap::new(), &dirs, &open_policy(), false)?;
     let real = detect_sandbox_backend(true);
-    assert_eq!(plan.sandbox, real);
-    assert_eq!(
-        plan.os_sandbox,
-        real != SandboxBackend::RestrictedSubprocess
-    );
-    assert_eq!(plan.proxy_enforced, real == SandboxBackend::MacOsSeatbelt);
+    let plan = plan_host_action(&m, "poke", &BTreeMap::new(), &dirs, &open_policy(), false);
+    if real == SandboxBackend::RestrictedSubprocess {
+        // A tool that must use the proxy does not run where nothing holds it to the proxy.
+        assert!(
+            matches!(plan, Err(RunnerError::PolicyDenied(_))),
+            "{plan:?}"
+        );
+    } else {
+        let plan = plan?;
+        assert_eq!(plan.sandbox, real);
+        assert!(plan.os_sandbox);
+    }
     let _ = std::fs::remove_dir_all(&ws);
     Ok(())
 }
@@ -827,6 +833,10 @@ fn a_proxy_off_loopback_is_refused_where_it_cannot_be_enforced() {
         check_proxy_enforceable("http://10.1.2.3:8788", SandboxBackend::RestrictedSubprocess)
             .is_ok()
     );
+    // Linux reaches the proxy through its job socket, so the proxy's own address is moot.
+    assert!(
+        check_proxy_enforceable("http://10.1.2.3:8788", SandboxBackend::LinuxBubblewrap).is_ok()
+    );
 }
 
 /// SecExec2 m2: the plugin-folder fingerprint the approval binds to changes when a script is
@@ -890,6 +900,63 @@ fn the_fingerprint_covers_the_skill_folder_and_files_behind_outside_links() -> T
         installer::plugin_tree_digest(&dir, Some(&skill))?,
         "rewriting the file behind a link out of the tree must change the fingerprint"
     );
+    let _ = std::fs::remove_dir_all(&ws);
+    Ok(())
+}
+
+/// The effect gate for a plugin action: undeclared passive actions read, a declared `noisy`
+/// scanner asks, a declared `destructive` one is refused, and the passive-only lock admits
+/// reads only.
+#[cfg(unix)]
+#[test]
+fn plugin_actions_are_gated_by_their_effect_class() -> TestResult {
+    let ws = temp_workspace("effect")?;
+    let plan = |yaml: &str,
+                policy: &ScopePolicy,
+                approved: bool|
+     -> Result<_, Box<dyn std::error::Error>> {
+        let m = install(&ws, yaml)?;
+        let dirs = RunDirs::prepare(&ws, &m, "effect-1")?;
+        Ok(plan_host_action(
+            &m,
+            "poke",
+            &BTreeMap::new(),
+            &dirs,
+            policy,
+            approved,
+        ))
+    };
+    let open = open_policy();
+    assert!(plan(HOST_SH, &open, false)?.is_ok(), "passive actions read");
+
+    let noisy = HOST_SH.replace("risk: passive", "risk: passive\n    effect: noisy");
+    assert!(matches!(
+        plan(&noisy, &open, false)?,
+        Err(RunnerError::ApprovalRequired(_))
+    ));
+    assert!(
+        plan(&noisy, &open, true)?.is_ok(),
+        "approval lets a noisy action run"
+    );
+
+    let destructive = HOST_SH.replace("risk: passive", "risk: passive\n    effect: destructive");
+    assert!(
+        matches!(
+            plan(&destructive, &open, true)?,
+            Err(RunnerError::PolicyDenied(_))
+        ),
+        "approval never lets a destructive action run"
+    );
+
+    let locked = open_policy().with_passive_only_lock(true);
+    assert!(
+        plan(HOST_SH, &locked, false)?.is_ok(),
+        "reads pass the lock"
+    );
+    assert!(matches!(
+        plan(&noisy, &locked, true)?,
+        Err(RunnerError::PolicyDenied(_))
+    ));
     let _ = std::fs::remove_dir_all(&ws);
     Ok(())
 }
