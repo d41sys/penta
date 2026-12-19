@@ -1657,9 +1657,7 @@ pub async fn run_autonomous_loop_with_options(
                     &run_nonce,
                     pacer.as_ref(),
                     ctx,
-                    options.remote_mcp.as_deref(),
-                    options.repo_root.as_deref(),
-                    options.intel.as_deref(),
+                    options,
                     &mut store_fault,
                 ) => Some(outcome),
                 () = cancellation(cancel) => None,
@@ -1738,11 +1736,12 @@ async fn execute_agent_tool(
     run_nonce: &str,
     pacer: &EgressPacer,
     ctx: &AutonomousContext<'_>,
-    remote_mcp: Option<&RemoteMcpRegistry>,
-    repo_root: Option<&Path>,
-    intel: Option<&IntelClient>,
+    options: &AutonomousRunOptions,
     store_fault: &mut Option<String>,
 ) -> (String, Option<FindingRecord>) {
+    let remote_mcp = options.remote_mcp.as_deref();
+    let repo_root = options.repo_root.as_deref();
+    let intel = options.intel.as_deref();
     let policy = ctx.policy;
     let store = ctx.store;
     let blobs = ctx.blobs;
@@ -4058,8 +4057,15 @@ mod tests {
                 "test_role": "user_a",
             }),
         };
-        let (diff_out, _) =
-            execute_agent_tool(&diff_call, nonce, &pacer, &ctx, None, None, None, &mut None).await;
+        let (diff_out, _) = execute_agent_tool(
+            &diff_call,
+            nonce,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            &mut None,
+        )
+        .await;
         assert!(diff_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(diff_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -4068,8 +4074,15 @@ mod tests {
             name: "list_assets".to_string(),
             arguments: json!({}),
         };
-        let (assets_out, _) =
-            execute_agent_tool(&assets_call, nonce, &pacer, &ctx, None, None, None, &mut None).await;
+        let (assets_out, _) = execute_agent_tool(
+            &assets_call,
+            nonce,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            &mut None,
+        )
+        .await;
         assert!(assets_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(assets_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -4083,7 +4096,15 @@ mod tests {
                     "outcome": "no_issue_found",
                 }),
             };
-            let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None, None, None, &mut None).await;
+            let _ = execute_agent_tool(
+                &cov_call,
+                nonce,
+                &pacer,
+                &ctx,
+                &AutonomousRunOptions::default(),
+                &mut None,
+            )
+            .await;
         }
         assert_eq!(store.list_coverage_entries()?.len(), 5);
 
@@ -4096,7 +4117,15 @@ mod tests {
                 "outcome": "needs_followup",
             }),
         };
-        let _ = execute_agent_tool(&recheck, nonce, &pacer, &ctx, None, None, None, &mut None).await;
+        let _ = execute_agent_tool(
+            &recheck,
+            nonce,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            &mut None,
+        )
+        .await;
         let cov = store.list_coverage_entries()?;
         assert_eq!(
             cov.len(),

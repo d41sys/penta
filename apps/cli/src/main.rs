@@ -17,10 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AuthRole, AutonomousConfig, AutonomousContext, AutonomousRunOptions, CredentialVault,
-    HttpLlmBackend, IntelClient, LlmProviderKind, ModelProfile, ReplayLlmBackend, ScanFormat,
-    cve_intel, exploit_search, ingest_scan_output, run_autonomous_loop,
-    run_autonomous_loop_with_options,
+    AutonomousConfig, AutonomousContext, AutonomousRunOptions, CredentialVault, HttpLlmBackend,
+    IntelClient, LlmProviderKind, ModelProfile, ReplayLlmBackend, ScanFormat, cve_intel,
+    exploit_search, ingest_scan_output, run_autonomous_loop, run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
