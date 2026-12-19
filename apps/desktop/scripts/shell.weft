@@ -267,7 +267,6 @@ expect shell-add-grid x > 330
 expect shell-add-grid x < 331
 expect shell-add-body w = 1020
 expect shell-add-empty w = 1020
-shot /tmp/penta_shot/ShellTabs/launcher_empty.png
 key Escape
 tick 100
 settle
