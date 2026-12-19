@@ -16,7 +16,7 @@ use agent::verifier::Oracle;
 use clap::{Args, Subcommand};
 use domain::review::rootcause::{CheckCtx, RootCause, check_claims};
 use domain::review::walkthrough::render;
-use domain::{BlobStore, WorkspaceLayout, WorkspaceStore, load_manifest};
+use domain::{BlobStore, WorkspaceLayout, WorkspaceStore};
 use lab::{Readiness, RunningLab, RunningTarget, TargetOptions, TargetSpec};
 use plugins::{DockerClient, PluginManifest};
 use policy::ScopePolicy;
@@ -120,6 +120,13 @@ pub struct UpArgs {
     compose: Option<PathBuf>,
     #[arg(long)]
     image: Option<String>,
+    /// Stand up the pinned lab image for the version this stored advisory (`poc resolve`)
+    /// says is affected.
+    #[arg(long)]
+    cve: Option<String>,
+    /// Extra lab images for `--cve`: a JSON list of catalog entries.
+    #[arg(long, requires = "cve")]
+    catalog: Option<PathBuf>,
     #[arg(long = "port")]
     ports: Vec<u16>,
     #[arg(long = "env")]
@@ -188,9 +195,13 @@ pub struct ExplainArgs {
     /// The source tree.
     #[arg(long)]
     repo: PathBuf,
-    /// The recorded exchange the PoC produced; defaults to the newest from this PoC.
+    /// The recorded exchange to start from; defaults to the first exchange this PoC's own
+    /// reproduction recorded, and is required when it has none.
     #[arg(long)]
     traffic: Option<i64>,
+    /// The program a crash PoC crashed (its functions are read from the file's symbols).
+    #[arg(long)]
+    binary: Option<PathBuf>,
     #[arg(long)]
     finding: Option<String>,
     /// Prefer this built-in rule when several flows are found.
@@ -229,7 +240,8 @@ pub struct FixArgs {
     variants: Vec<String>,
     #[arg(long)]
     finding: Option<String>,
-    #[arg(long, default_value_t = 1)]
+    /// The container port that answers once the patched build is up.
+    #[arg(long)]
     ready_port: u16,
     #[arg(long, default_value = "/")]
     ready_path: String,
@@ -247,9 +259,16 @@ pub struct DetectArgs {
     /// Recorded attack exchanges (traffic ids).
     #[arg(long = "attack", required = true)]
     attacks: Vec<i64>,
-    /// Recorded benign exchanges; at least three.
+    /// The PoC's own control exchange, recorded when it was reproduced.
+    #[arg(long)]
+    control: i64,
+    /// Held-out benign exchanges the rules are tested on and never tuned on; at least three,
+    /// at least one on the attacked route.
     #[arg(long = "benign", required = true)]
     benign: Vec<i64>,
+    /// Benign exchanges a YARA rule is tuned against; they must not be among `--benign`.
+    #[arg(long = "tune", required = true)]
+    tune: Vec<i64>,
     #[arg(long)]
     out: PathBuf,
     #[arg(long)]
@@ -303,16 +322,13 @@ struct Ws {
     layout: WorkspaceLayout,
     store: WorkspaceStore,
     blobs: BlobStore,
-    policy: ScopePolicy,
 }
 
 fn open(workspace: &Path) -> Result<Ws, String> {
     let layout = WorkspaceLayout::from_root(workspace);
-    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
     Ok(Ws {
         store: WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?,
         blobs: BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?,
-        policy: manifest.scope_policy(),
         layout,
     })
 }
@@ -540,11 +556,34 @@ async fn resolve(workspace: &Path, cve: &str, proxy: Option<&str>) -> Result<(),
 
 async fn up(a: UpArgs) -> Result<(), String> {
     let ws = open(&a.workspace)?;
-    let spec = match (&a.compose, &a.image) {
-        (Some(c), None) => TargetSpec::Compose {
+    let mut ports = a.ports.clone();
+    let mut ready_path = a.ready_path.clone();
+    let spec = match (&a.compose, &a.image, &a.cve) {
+        (None, None, Some(cve)) => {
+            let advisory = load_advisory(&ws, cve)?;
+            let mut catalog = agent::lab_catalog::builtin();
+            if let Some(extra) = &a.catalog {
+                let text = std::fs::read_to_string(extra).map_err(|e| e.to_string())?;
+                let mut more: Vec<agent::lab_catalog::CatalogEntry> =
+                    serde_json::from_str(&text).map_err(|e| format!("--catalog: {e}"))?;
+                more.append(&mut catalog);
+                catalog = more;
+            }
+            let entry =
+                agent::lab_catalog::choose(&advisory, &catalog).map_err(|e| e.to_string())?;
+            println!("{cve}: using {} (version {})", entry.image, entry.version);
+            ports.clone_from(&entry.ports);
+            ready_path.clone_from(&entry.ready_path);
+            TargetSpec::Image {
+                reference: entry.image.clone(),
+                ports: entry.ports.clone(),
+                env: BTreeMap::new(),
+            }
+        }
+        (Some(c), None, None) => TargetSpec::Compose {
             yaml: std::fs::read_to_string(c).map_err(|e| e.to_string())?,
         },
-        (None, Some(image)) => {
+        (None, Some(image), None) => {
             let env = a
                 .env
                 .iter()
@@ -560,13 +599,13 @@ async fn up(a: UpArgs) -> Result<(), String> {
                 env,
             }
         }
-        _ => return Err("name exactly one of --compose or --image".to_string()),
+        _ => return Err("name exactly one of --compose, --image or --cve".to_string()),
     };
     let ready = Readiness {
-        ports: a.ports.clone(),
-        http: a.ports.first().map(|p| lab::HttpReady {
+        ports: ports.clone(),
+        http: ports.first().map(|p| lab::HttpReady {
             port: *p,
-            path: a.ready_path.clone(),
+            path: ready_path.clone(),
             status: a.ready_status,
             contains: a.ready_contains.clone(),
         }),
@@ -614,12 +653,6 @@ async fn down(workspace: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The scope a run needs: the workspace's own plus the target's loopback address.
-fn run_policy(ws: &Ws, target: &RunningTarget) -> ScopePolicy {
-    let _ = &ws.policy;
-    agent::repro::target_policy(target)
-}
-
 async fn run_poc(a: RunArgs) -> Result<(), String> {
     let ws = open(&a.workspace)?;
     let poc = load_poc(&ws, &a.poc)?;
@@ -628,7 +661,7 @@ async fn run_poc(a: RunArgs) -> Result<(), String> {
         None => None,
     };
     let live = acquire(&ws, &a.target).await?;
-    let policy = run_policy(&ws, &live.target);
+    let policy = agent::repro::target_policy(&live.target);
     let work = work_dir_in(&ws.layout.root, &poc.id);
     let affected = match (&advisory, &a.package) {
         (Some(advisory), Some(package)) => Some(AffectedCheck {
@@ -644,6 +677,7 @@ async fn run_poc(a: RunArgs) -> Result<(), String> {
         blobs: Some(&ws.blobs),
         proxy_url: a.proxy_url.as_deref(),
         work_dir: &work,
+        workspace_root: &ws.layout.root,
         target_binary: a.target_binary.as_deref(),
         affected,
         runs: a.runs,
@@ -713,35 +747,71 @@ pub async fn retest_replay(
     .await
 }
 
+/// The exchanges the PoC's own runs recorded, newest report first.
+fn poc_traffic(ws: &Ws, poc_id: &str) -> Result<Vec<i64>, String> {
+    let reports = ws
+        .store
+        .list_poc_reports(poc_id, "repro")
+        .map_err(|e| e.to_string())?;
+    Ok(reports
+        .iter()
+        .filter_map(|r| serde_json::from_str::<agent::repro::ReproReport>(&r.report_json).ok())
+        .flat_map(|r| r.traffic_ids)
+        .collect())
+}
+
 fn explain(a: ExplainArgs) -> Result<(), String> {
     let ws = open(&a.workspace)?;
-    let traffic = match a.traffic {
-        Some(id) => ws
+    let poc = load_poc(&ws, &a.poc)?;
+    let repo = domain::code_review::ConfinedRepo::open(&a.repo).map_err(|e| e.to_string())?;
+    let (mut rc, binary, crash) = if poc.kind == agent::poc_intake::PocKind::Crash {
+        let path = a
+            .binary
+            .as_ref()
+            .ok_or("a crash PoC is explained from the program that crashes: give --binary")?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let input = poc.input().ok_or("the PoC carries no crash report")?;
+        let crash = domain::crash_triage::parse_crash_trace(&String::from_utf8_lossy(&input))
+            .map_err(|e| format!("the PoC holds no crash report to explain: {e}"))?;
+        let functions = domain::review::rootcause::binary_functions(&bytes)?;
+        let rc = domain::review::rootcause::trace_binary(&a.poc, &crash, &bytes, &functions);
+        (rc, Some(bytes), Some(crash))
+    } else {
+        let own = poc_traffic(&ws, &poc.id)?;
+        let id = match a.traffic {
+            Some(id) => id,
+            None => *own.first().ok_or_else(|| {
+                format!(
+                    "PoC {} has no recorded exchange (reproduce it with `penta poc run`); name one with --traffic",
+                    poc.id
+                )
+            })?,
+        };
+        let traffic = ws
             .store
             .get_traffic_by_id(id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("no exchange #{id}"))?,
-        None => ws
-            .store
-            .list_traffic(500)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|t| t.tool == domain::TrafficTool::Poc)
-            .ok_or("no recorded exchange from a PoC; reproduce it first with `penta poc run`")?,
+            .ok_or_else(|| format!("no exchange #{id}"))?;
+        let cancel = AtomicBool::new(false);
+        let rc = trace_web(&repo, &a.poc, &traffic, a.rule.as_deref(), &cancel)
+            .map_err(|e| e.to_string())?;
+        (rc, None, None)
     };
-    let repo = domain::code_review::ConfinedRepo::open(&a.repo).map_err(|e| e.to_string())?;
-    let cancel = AtomicBool::new(false);
-    let mut rc = trace_web(&repo, &a.poc, &traffic, a.rule.as_deref(), &cancel)
-        .map_err(|e| e.to_string())?;
     save_root_cause(&ws.store, &mut rc, a.finding.as_deref(), now()).map_err(|e| e.to_string())?;
-    let exists = |id: i64| ws.store.get_traffic_by_id(id).ok().flatten().is_some();
+    let text_of = |id: i64| {
+        ws.store
+            .get_traffic_by_id(id)
+            .ok()
+            .flatten()
+            .map(|t| workflow::exchange_text(&t))
+    };
     let checks = check_claims(
         &rc,
         &CheckCtx {
             repo: Some(&repo),
-            binary: None,
-            crash: None,
-            traffic_exists: &exists,
+            binary: binary.as_deref(),
+            crash: crash.as_ref(),
+            traffic_text: &text_of,
         },
     );
     let walk = render(&rc, &checks, a.depth);
@@ -782,7 +852,6 @@ async fn fix(a: FixArgs) -> Result<(), String> {
         client,
         compose_yaml: std::fs::read_to_string(&a.compose).map_err(|e| e.to_string())?,
         image: a.image.clone(),
-        source_dir: a.source.clone(),
         dockerfile: a.dockerfile.clone(),
         fetch_dependencies: a.fetch_dependencies,
         readiness: Readiness {
@@ -797,13 +866,16 @@ async fn fix(a: FixArgs) -> Result<(), String> {
         },
         run_dir: work.join("fix-run"),
     };
-    let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], Vec::new(), true);
+    // Each target `verify_fix` stands up gets its own scope from its published ports; this one
+    // allows no host at all.
+    let policy = ScopePolicy::new(Vec::new(), Vec::new(), false);
     let env = ReproEnv {
         policy: &policy,
         store: &ws.store,
         blobs: Some(&ws.blobs),
         proxy_url: None,
         work_dir: &work,
+        workspace_root: &ws.layout.root,
         target_binary: None,
         affected: None,
         runs: 3,
@@ -867,7 +939,18 @@ async fn detect(a: DetectArgs) -> Result<(), String> {
             })
             .collect()
     };
+    if let Some(id) = a
+        .tune
+        .iter()
+        .find(|t| a.benign.contains(t) || **t == a.control)
+    {
+        return Err(format!(
+            "exchange #{id} is both a tuning sample and held out for testing; the hold-out set must be unseen"
+        ));
+    }
     let (attacks, benign) = (fetch(&a.attacks)?, fetch(&a.benign)?);
+    let control = fetch(&[a.control])?.pop().ok_or("no control exchange")?;
+    let tuning = fetch(&a.tune)?;
     let mut reports = Vec::new();
 
     let sigma = generate_sigma(&poc, &meta).map_err(|e| e.to_string())?;
@@ -878,16 +961,21 @@ async fn detect(a: DetectArgs) -> Result<(), String> {
         &sigma,
         &meta.title,
         &a.attacks,
+        a.control,
         &a.benign,
     )?);
 
     let attack_req: Vec<Vec<u8>> = attacks.iter().map(|(q, _)| q.clone()).collect();
     let benign_req: Vec<Vec<u8>> = benign.iter().map(|(q, _)| q.clone()).collect();
-    let benign_refs: Vec<&[u8]> = benign_req.iter().map(Vec::as_slice).collect();
+    let tuning_req: Vec<&[u8]> = tuning
+        .iter()
+        .map(|(q, _)| q.as_slice())
+        .chain(std::iter::once(control.0.as_slice()))
+        .collect();
     let first = attack_req.first().ok_or("no attack exchange")?;
-    let yara = generate_yara(&poc.id, first, &benign_refs).map_err(|e| e.to_string())?;
+    let yara = generate_yara(&poc.id, first, &tuning_req).map_err(|e| e.to_string())?;
     std::fs::write(a.out.join("rule.yar"), &yara).map_err(|e| e.to_string())?;
-    reports.push(test_yara(&yara, &attack_req, &benign_req)?);
+    reports.push(test_yara(&yara, &attack_req, &control.0, &benign_req)?);
 
     let suricata = generate_suricata(&poc, &meta).map_err(|e| e.to_string())?;
     std::fs::write(a.out.join("rule.rules"), &suricata).map_err(|e| e.to_string())?;
@@ -899,7 +987,8 @@ async fn detect(a: DetectArgs) -> Result<(), String> {
             let (manifest, _) = PluginManifest::load_from_dir(path).map_err(|e| e.to_string())?;
             let client = DockerClient::prepare().await.map_err(|e| e.to_string())?;
             let work = work_dir_in(&ws.layout.root, &poc.id).join("suricata");
-            let inputs = work.join("ws");
+            // The run folder is inside the folder mounted read-only at /workspace.
+            let inputs = work.clone();
             let out = work.join("out");
             std::fs::create_dir_all(&inputs).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
@@ -913,7 +1002,7 @@ async fn detect(a: DetectArgs) -> Result<(), String> {
                 workspace_dir: &inputs,
                 run_dir: &out,
             };
-            match test_suricata(&runner, &suricata, &sids, &attacks, &benign).await {
+            match test_suricata(&runner, &suricata, &sids, &attacks, &control, &benign).await {
                 Ok(r) => reports.push(r),
                 Err(e) => println!("suricata: condition blocked: {e}"),
             }
@@ -978,6 +1067,7 @@ async fn variants(a: VariantArgs) -> Result<(), String> {
         &a.vulnerable,
         &a.fixed,
         &scratch,
+        &ws.layout.root,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -1024,7 +1114,7 @@ async fn nuclei(a: NucleiArgs) -> Result<(), String> {
             .ok_or("--proxy-url is needed to run nuclei")?;
         let scratch = work_dir_in(&ws.layout.root, &poc.id).join("nuclei");
         std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
-        let Some(runner) = NucleiBinary::detect(proxy, &scratch) else {
+        let Some(runner) = NucleiBinary::detect(proxy, &scratch, &ws.layout.root) else {
             println!("validation: condition blocked: nuclei is not installed");
             return Ok(());
         };

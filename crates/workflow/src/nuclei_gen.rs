@@ -35,6 +35,37 @@ pub enum NucleiError {
     TemplateSyntaxInRequest,
     #[error("invalid request: {0}")]
     Request(String),
+    #[error("the pattern `{0}` uses regex syntax nuclei's engine does not have: {1}")]
+    UnsupportedPattern(String, &'static str),
+}
+
+/// Rust regex syntax that Go's engine (which nuclei uses) reads differently or refuses.
+fn check_pattern(pattern: &str, header_value: bool) -> Result<(), NucleiError> {
+    let bad = |why| NucleiError::UnsupportedPattern(pattern.to_string(), why);
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'(' && bytes[i + 1] == b'?' {
+            let flags: String = pattern[i + 2..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic() || *c == '-')
+                .collect();
+            if flags.chars().any(|c| matches!(c, 'x' | 'u' | 'R')) {
+                return Err(bad("the x, u and R inline flags"));
+            }
+        }
+        i += 1;
+    }
+    if header_value && pattern.contains(['^', '$']) {
+        return Err(bad(
+            "an anchor in a header value, which the template matches inside the whole header block",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,12 +105,20 @@ fn dsl_str(raw: &str) -> Result<String, NucleiError> {
 fn dsl(o: &Oracle, n: u8) -> Result<String, NucleiError> {
     Ok(match o {
         Oracle::Status { status } => format!("status_code_{n} == {status}"),
-        Oracle::BodyRegex { pattern } => format!("regex('{}', body_{n})", dsl_str(pattern)?),
-        Oracle::HeaderRegex { name, pattern } => format!(
-            "regex('(?mi)^{}:\\\\s*(?:{})', all_headers_{n})",
-            dsl_str(&regex::escape(name))?,
-            dsl_str(pattern)?
-        ),
+        Oracle::BodyRegex { pattern } => {
+            check_pattern(pattern, false)?;
+            format!("regex('{}', body_{n})", dsl_str(pattern)?)
+        }
+        // The header name is matched without regard to case, the value exactly as the oracle
+        // says (the flag is switched off for it).
+        Oracle::HeaderRegex { name, pattern } => {
+            check_pattern(pattern, true)?;
+            format!(
+                "regex('(?m)^(?i:{}):[ \\\\t]*(?-i:{})', all_headers_{n})",
+                dsl_str(&regex::escape(name.trim()))?,
+                dsl_str(pattern)?
+            )
+        }
         Oracle::TimeAtLeastMs { ms } => format!("duration_{n} >= {}", *ms as f64 / 1000.0),
         Oracle::All { oracles } => {
             let parts: Result<Vec<_>, _> = oracles.iter().map(|o| dsl(o, n)).collect();
@@ -170,12 +209,14 @@ pub struct NucleiBinary {
     pub program: PathBuf,
     pub proxy_url: String,
     pub scratch: PathBuf,
+    /// The workspace folder, which the nuclei process cannot read.
+    pub workspace_root: PathBuf,
 }
 
 impl NucleiBinary {
     /// `nuclei` on `PATH`.
     #[must_use]
-    pub fn detect(proxy_url: &str, scratch: &Path) -> Option<Self> {
+    pub fn detect(proxy_url: &str, scratch: &Path, workspace_root: &Path) -> Option<Self> {
         let path = std::env::var_os("PATH")?;
         std::env::split_paths(&path)
             .map(|d| d.join("nuclei"))
@@ -184,6 +225,7 @@ impl NucleiBinary {
                 program,
                 proxy_url: proxy_url.to_string(),
                 scratch: scratch.to_path_buf(),
+                workspace_root: workspace_root.to_path_buf(),
             })
     }
 }
@@ -205,10 +247,10 @@ impl TemplateRunner for NucleiBinary {
             "-silent".into(),
             "-duc".into(),
             "-ni".into(),
-            "-disable-update-check".into(),
             "-proxy".into(),
             self.proxy_url.clone(),
         ];
+        let (deny_read, allow_read) = agent::repro::read_rules(&self.workspace_root, &self.scratch);
         let profile = SandboxProfile {
             working_dir: self.scratch.clone(),
             allow_network: true,
@@ -223,8 +265,8 @@ impl TemplateRunner for NucleiBinary {
             .into_iter()
             .collect(),
             proxy_only: true,
-            deny_read: Vec::new(),
-            allow_read: Vec::new(),
+            deny_read,
+            allow_read,
             egress: None,
         };
         let out = run_sandboxed_command(&self.program.display().to_string(), &args, &profile)
@@ -357,6 +399,45 @@ mod tests {
             generate_template(&p, &meta()),
             Err(NucleiError::TemplateSyntaxInRequest)
         ));
+    }
+
+    #[test]
+    fn header_names_ignore_case_but_values_do_not_and_foreign_syntax_is_refused() {
+        let t = generate_template(
+            &poc(Oracle::HeaderRegex {
+                name: "X-Debug".into(),
+                pattern: "SQL".into(),
+            }),
+            &meta(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let v: Value = serde_yaml_ng::from_str(&t.yaml).unwrap_or_else(|e| panic!("{e}"));
+        let expr = v["http"][0]["matchers"][0]["dsl"][0].as_str().unwrap_or("");
+        assert!(
+            expr.contains(r"(?i:X\\-Debug):") && expr.contains("(?-i:SQL)"),
+            "{expr}"
+        );
+        for bad in [
+            Oracle::HeaderRegex {
+                name: "X".into(),
+                pattern: "^SQL$".into(),
+            },
+            Oracle::BodyRegex {
+                pattern: "(?x) a b".into(),
+            },
+        ] {
+            let mut p = poc(Oracle::BodyRegex {
+                pattern: "x".into(),
+            });
+            p.oracle = Some(PocOracle::Http { oracle: bad });
+            assert!(
+                matches!(
+                    generate_template(&p, &meta()),
+                    Err(NucleiError::UnsupportedPattern(..))
+                ),
+                "unsupported syntax must be refused"
+            );
+        }
     }
 
     #[test]

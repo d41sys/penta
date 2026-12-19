@@ -62,6 +62,10 @@ pub struct Claim {
     /// The cited text, for a source citation: shown at depth three.
     #[serde(default)]
     pub excerpt: Option<String>,
+    /// What the cited material must contain for the claim to be true (the sink's name, the
+    /// route's last segment, a frame's function). A read claim with none is not checkable.
+    #[serde(default)]
+    pub needs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,8 +135,8 @@ pub struct CheckCtx<'a> {
     pub repo: Option<&'a ConfinedRepo>,
     pub binary: Option<&'a [u8]>,
     pub crash: Option<&'a CrashTriageReport>,
-    /// Whether a recorded exchange with this id exists.
-    pub traffic_exists: &'a dyn Fn(i64) -> bool,
+    /// The text of a recorded exchange (`METHOD host path status`), when it exists.
+    pub traffic_text: &'a dyn Fn(i64) -> Option<String>,
 }
 
 impl std::fmt::Debug for CheckCtx<'_> {
@@ -207,13 +211,20 @@ impl Builder {
         }
     }
 
-    fn push(&mut self, text: String, basis: Basis, excerpt: Option<String>) -> String {
+    fn push(
+        &mut self,
+        text: String,
+        basis: Basis,
+        excerpt: Option<String>,
+        needs: &[&str],
+    ) -> String {
         let id = format!("C{}", self.rc.claims.len() + 1);
         self.rc.claims.push(Claim {
             id: id.clone(),
             text,
             basis,
             excerpt,
+            needs: needs.iter().map(|n| (*n).to_string()).collect(),
         });
         id
     }
@@ -226,13 +237,19 @@ impl Builder {
         file: &str,
         start: u32,
         end: u32,
+        needs: &[&str],
     ) -> Result<String, String> {
         let (cite, excerpt) = Citation::source(repo, file, start, end)?;
-        Ok(self.push(text.to_string(), Basis::Read { cite }, Some(excerpt)))
+        if let Some(missing) = needs.iter().find(|n| !excerpt.contains(**n)) {
+            return Err(format!(
+                "{file}:{start}-{end} does not contain `{missing}`, which the claim rests on"
+            ));
+        }
+        Ok(self.push(text.to_string(), Basis::Read { cite }, Some(excerpt), needs))
     }
 
-    pub fn read(&mut self, text: &str, cite: Citation) -> String {
-        self.push(text.to_string(), Basis::Read { cite }, None)
+    pub fn read(&mut self, text: &str, cite: Citation, needs: &[&str]) -> String {
+        self.push(text.to_string(), Basis::Read { cite }, None, needs)
     }
 
     pub fn infer(&mut self, text: &str, from: &[&str], rule: &str) -> String {
@@ -243,6 +260,7 @@ impl Builder {
                 rule: rule.to_string(),
             },
             None,
+            &[],
         )
     }
 
@@ -259,7 +277,35 @@ impl Builder {
     }
 }
 
-fn check_read(cite: &Citation, excerpt: Option<&str>, ctx: &CheckCtx<'_>) -> ClaimCheck {
+fn missing_need<'a>(needs: &'a [String], text: &str) -> Option<&'a str> {
+    needs
+        .iter()
+        .map(String::as_str)
+        .find(|n| !text.contains(*n))
+}
+
+/// Whether `key` starts a line of `text` (after indentation) as a key: followed by `=`, `:`,
+/// whitespace or the end of the line. Returns that line.
+fn config_line<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find(|l| {
+        let l = l.trim_start();
+        l.strip_prefix(key)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['=', ':', ' ', '\t']))
+    })
+}
+
+fn check_read(
+    cite: &Citation,
+    excerpt: Option<&str>,
+    needs: &[String],
+    ctx: &CheckCtx<'_>,
+) -> ClaimCheck {
+    if needs.is_empty() && !matches!(cite, Citation::Bytes(_)) {
+        return ClaimCheck::Mismatch(
+            "the claim states nothing the cited text must contain, so the citation proves nothing"
+                .into(),
+        );
+    }
     match cite {
         Citation::Source {
             file,
@@ -284,8 +330,16 @@ fn check_read(cite: &Citation, excerpt: Option<&str>, ctx: &CheckCtx<'_>) -> Cla
                     "{file}:{line_start}-{line_end} no longer has the cited text"
                 ));
             }
-            if excerpt.is_some_and(|e| !range.contains(e)) {
+            let Some(excerpt) = excerpt else {
+                return ClaimCheck::Mismatch("a source claim carries no excerpt".into());
+            };
+            if !range.contains(excerpt) {
                 return ClaimCheck::Mismatch("the excerpt is not in the cited range".into());
+            }
+            if let Some(n) = missing_need(needs, &range) {
+                return ClaimCheck::Mismatch(format!(
+                    "{file}:{line_start}-{line_end} does not contain `{n}`"
+                ));
             }
             ClaimCheck::Verified
         }
@@ -297,31 +351,40 @@ fn check_read(cite: &Citation, excerpt: Option<&str>, ctx: &CheckCtx<'_>) -> Cla
                 proof.file_offset, proof.byte_len
             )),
         },
-        Citation::Traffic { traffic_id } => {
-            if (ctx.traffic_exists)(*traffic_id) {
-                ClaimCheck::Verified
-            } else {
-                ClaimCheck::Mismatch(format!("no recorded exchange #{traffic_id}"))
-            }
-        }
+        Citation::Traffic { traffic_id } => match (ctx.traffic_text)(*traffic_id) {
+            None => ClaimCheck::Mismatch(format!("no recorded exchange #{traffic_id}")),
+            Some(t) => missing_need(needs, &t).map_or(ClaimCheck::Verified, |n| {
+                ClaimCheck::Mismatch(format!("exchange #{traffic_id} does not contain `{n}`"))
+            }),
+        },
         Citation::Config { file, key } => {
             let Some(repo) = ctx.repo else {
                 return ClaimCheck::Unciteable("no source folder to check against".into());
             };
             match repo.read_file_to_string_with_limit(file, MAX_FILE_BYTES) {
-                Ok(t) if t.contains(key.as_str()) => ClaimCheck::Verified,
-                Ok(_) => ClaimCheck::Mismatch(format!("{file} has no `{key}`")),
+                Ok(t) => match config_line(&t, key) {
+                    None => ClaimCheck::Mismatch(format!("{file} has no `{key}` key")),
+                    Some(line) => missing_need(needs, line).map_or(ClaimCheck::Verified, |n| {
+                        ClaimCheck::Mismatch(format!("the `{key}` line does not contain `{n}`"))
+                    }),
+                },
                 Err(e) => ClaimCheck::Unciteable(format!("{file}: {e}")),
             }
         }
         Citation::Crash { fingerprint, frame } => match ctx.crash {
             None => ClaimCheck::Unciteable("no crash report to check against".into()),
-            Some(c)
-                if c.fingerprint == *fingerprint && c.frames.iter().any(|f| f.index == *frame) =>
-            {
-                ClaimCheck::Verified
+            Some(c) if c.fingerprint == *fingerprint => {
+                match c.frames.iter().find(|f| f.index == *frame) {
+                    None => ClaimCheck::Mismatch("the crash report has no such frame".into()),
+                    Some(f) => {
+                        let text = format!("{} {}", f.function, f.location);
+                        missing_need(needs, &text).map_or(ClaimCheck::Verified, |n| {
+                            ClaimCheck::Mismatch(format!("frame #{frame} does not contain `{n}`"))
+                        })
+                    }
+                }
             }
-            Some(_) => ClaimCheck::Mismatch("the crash report has no such frame".into()),
+            Some(_) => ClaimCheck::Mismatch("the crash report has another fingerprint".into()),
         },
     }
 }
@@ -350,7 +413,7 @@ pub fn check_claims(rc: &RootCause, ctx: &CheckCtx<'_>) -> Vec<(String, ClaimChe
             return ClaimCheck::Mismatch(format!("{id} depends on itself"));
         }
         let result = match &claim.basis {
-            Basis::Read { cite } => check_read(cite, claim.excerpt.as_deref(), ctx),
+            Basis::Read { cite } => check_read(cite, claim.excerpt.as_deref(), &claim.needs, ctx),
             Basis::Inferred { from, rule } => {
                 if from.is_empty() || rule.trim().is_empty() {
                     ClaimCheck::Unciteable("an inference names no premise or no rule".into())
@@ -390,6 +453,25 @@ pub struct BinaryFunction {
     pub byte_len: usize,
 }
 
+/// The functions `binary` names in its symbol table, with where their code lies in the file.
+/// An error when the file is not a loadable executable.
+pub fn binary_functions(binary: &[u8]) -> Result<Vec<BinaryFunction>, String> {
+    use crate::re::{Binary, Control, SymbolKind};
+    let bin = Binary::analyze(binary.to_vec(), &Control::default()).map_err(|e| e.to_string())?;
+    Ok(bin
+        .symbol_table()
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Function && s.size > 0)
+        .filter_map(|s| {
+            Some(BinaryFunction {
+                name: s.name.clone(),
+                file_offset: usize::try_from(bin.file_offset_of(s.addr)?).ok()?,
+                byte_len: usize::try_from(s.size).ok()?,
+            })
+        })
+        .collect())
+}
+
 /// A root cause for a crash in a native binary: one claim per frame, grounded in the crash
 /// report and, where the function's bytes are known, in a byte range of the binary. The bug
 /// class is inferred from the sanitizer's report and the top frame, and marked so.
@@ -412,6 +494,7 @@ pub fn trace_binary(
                 frame.index, frame.function, frame.location
             ),
             cite,
+            &[&frame.function],
         );
         let span = functions.iter().find(|f| f.name == frame.function);
         let (kind, code) = match span.and_then(|f| {
@@ -426,6 +509,7 @@ pub fn trace_binary(
                         f.name, f.byte_len, f.file_offset
                     ),
                     c,
+                    &[],
                 );
                 (
                     if top.is_none() {
@@ -499,7 +583,7 @@ mod tests {
             repo,
             binary: bin,
             crash,
-            traffic_exists: &|id| id == 7,
+            traffic_text: &|id| (id == 7).then(|| "GET 127.0.0.1 /x 500".to_string()),
         }
     }
 
@@ -509,14 +593,29 @@ mod tests {
         let (dir, repo) = dir_with("app.js", src);
         let mut b = Builder::new("poc-1");
         let c1 = b
-            .read_source(&repo, "The query concatenates `id`", "app.js", 2, 2)
+            .read_source(
+                &repo,
+                "The query concatenates `id`",
+                "app.js",
+                2,
+                2,
+                &["SELECT"],
+            )
             .unwrap_or_else(|e| panic!("{e}"));
         let c2 = b
-            .read_source(&repo, "It is passed to db.query", "app.js", 3, 3)
+            .read_source(
+                &repo,
+                "It is passed to db.query",
+                "app.js",
+                3,
+                3,
+                &["db.query"],
+            )
             .unwrap_or_else(|e| panic!("{e}"));
         let c3 = b.read(
             "The exchange returned the error",
             Citation::Traffic { traffic_id: 7 },
+            &["500"],
         );
         let c4 = b.infer(
             "So the input reaches the query unescaped",
@@ -548,6 +647,58 @@ mod tests {
                 .unwrap_or(true)
         };
         assert!(!get(&c1) && !get(&c2) && !get(&c4) && get(&c3));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_citation_must_back_what_the_claim_says() {
+        let src = "const a = 1;\nconfig = {}\n# retries=3\nretries = 5\n";
+        let (dir, repo) = dir_with("app.js", src);
+        let mut b = Builder::new("poc-c");
+        // The cited line exists but is not about what the claim says: refused when built.
+        assert!(
+            b.read_source(&repo, "It calls db.query", "app.js", 1, 1, &["db.query"])
+                .is_err()
+        );
+        // A read claim that names nothing the text must contain proves nothing.
+        let vague = b
+            .read_source(&repo, "Something happens", "app.js", 1, 1, &[])
+            .unwrap_or_else(|e| panic!("{e}"));
+        // A source claim without its excerpt cannot be re-checked.
+        let good = b
+            .read_source(&repo, "It sets a", "app.js", 1, 1, &["const a"])
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut rc = b.finish();
+        if let Some(c) = rc.claims.iter_mut().find(|c| c.id == good) {
+            c.excerpt = None;
+        }
+        let res = check_claims(&rc, &ctx(Some(&repo), None, None));
+        let get = |id: &str| res.iter().find(|(i, _)| i == id).map(|(_, r)| r.clone());
+        assert!(matches!(get(&vague), Some(ClaimCheck::Mismatch(_))));
+        assert!(matches!(get(&good), Some(ClaimCheck::Mismatch(m)) if m.contains("excerpt")));
+        // A key counts only where it starts a line; a comment or a value does not.
+        let cfg = |key: &str, needs: &[&str]| {
+            let mut b = Builder::new("p");
+            b.read(
+                "retries is set",
+                Citation::Config {
+                    file: "app.js".into(),
+                    key: key.into(),
+                },
+                needs,
+            );
+            let rc = b.finish();
+            check_claims(&rc, &ctx(Some(&repo), None, None)).remove(0).1
+        };
+        assert!(cfg("retries", &["5"]).ok());
+        assert!(
+            !cfg("retries", &["3"]).ok(),
+            "the comment's line is not the key's line"
+        );
+        assert!(
+            !cfg("a", &["1"]).ok(),
+            "`a` is inside a line, not at its start"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

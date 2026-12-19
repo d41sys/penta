@@ -186,7 +186,9 @@ mod tests {
     use crate::code_review::ConfinedRepo;
 
     fn seeded() -> (std::path::PathBuf, RootCause, ConfinedRepo) {
-        let dir = std::env::temp_dir().join(format!("penta-wt-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("penta-wt-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         let src = "app.get('/s', (req, res) => {\n  const q = \"SELECT * FROM p WHERE n='\" + req.query.q + \"'\";\n  db.query(q);\n});\n";
         std::fs::write(dir.join("app.js"), src).unwrap_or_else(|e| panic!("{e}"));
@@ -195,9 +197,17 @@ mod tests {
         let req = b.read(
             "The PoC sends `q=%27` to /s",
             Citation::Traffic { traffic_id: 3 },
+            &["/s"],
         );
         let handler = b
-            .read_source(&repo, "The route /s is handled here", "app.js", 1, 1)
+            .read_source(
+                &repo,
+                "The route /s is handled here",
+                "app.js",
+                1,
+                1,
+                &["'/s'"],
+            )
             .unwrap_or_else(|e| panic!("{e}"));
         let step = b
             .read_source(
@@ -206,10 +216,11 @@ mod tests {
                 "app.js",
                 2,
                 2,
+                &["req.query.q"],
             )
             .unwrap_or_else(|e| panic!("{e}"));
         let sink = b
-            .read_source(&repo, "The text is executed", "app.js", 3, 3)
+            .read_source(&repo, "The text is executed", "app.js", 3, 3, &["db.query"])
             .unwrap_or_else(|e| panic!("{e}"));
         let why = b.infer(
             "So request data changes the query's structure",
@@ -240,7 +251,7 @@ mod tests {
                 repo: Some(&repo),
                 binary: None,
                 crash: None,
-                traffic_exists: &|id| id == 3,
+                traffic_text: &|id| (id == 3).then(|| "GET h /s 200".to_string()),
             },
         );
         let d1 = render(&rc, &checks, 1);
@@ -273,7 +284,7 @@ mod tests {
                 repo: Some(&repo),
                 binary: None,
                 crash: None,
-                traffic_exists: &|_| false,
+                traffic_text: &|_| None,
             },
         );
         let w = render(&rc, &checks, 2);

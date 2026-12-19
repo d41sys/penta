@@ -27,6 +27,9 @@ pub struct VersionRange {
     pub package: String,
     /// First affected version; `None` means from the beginning.
     pub introduced: Option<String>,
+    /// Versions after this one are affected (a `>` bound): the lower bound is exclusive.
+    #[serde(default)]
+    pub after: Option<String>,
     /// First fixed version; the range is open-ended when `None`.
     pub fixed: Option<String>,
     /// Last affected version, for advisories that name no fix.
@@ -35,10 +38,23 @@ pub struct VersionRange {
 }
 
 impl VersionRange {
-    /// Whether `version` lies in the range; `None` when a version does not parse.
+    /// Whether `version` lies in the range; `None` when a version does not parse or the range
+    /// states no bound at all (it then says nothing about any version).
     #[must_use]
     pub fn contains(&self, version: &str) -> Option<bool> {
+        if self.introduced.is_none()
+            && self.after.is_none()
+            && self.fixed.is_none()
+            && self.last_affected.is_none()
+        {
+            return None;
+        }
         let cmp = |a: &str, b: &str| compare_ecosystem_versions(DistroEcosystem::Semver, a, b).ok();
+        if let Some(after) = &self.after
+            && cmp(version, after)? != Ordering::Greater
+        {
+            return Some(false);
+        }
         if let Some(intro) = self.introduced.as_deref().filter(|i| *i != "0")
             && cmp(version, intro)? == Ordering::Less
         {
@@ -161,6 +177,7 @@ fn parse_osv(body: &str, out: &mut Collected) -> Result<(), IntelError> {
                     ecosystem: ecosystem.clone(),
                     package: package.clone(),
                     introduced: intro,
+                    after: None,
                     fixed,
                     last_affected: last,
                     source: "osv".to_string(),
@@ -185,19 +202,35 @@ fn parse_osv(body: &str, out: &mut Collected) -> Result<(), IntelError> {
     Ok(())
 }
 
-/// `">= 2.0, < 2.15"` into introduced and fixed bounds.
-fn parse_ghsa_range(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let (mut intro, mut fixed, mut last) = (None, None, None);
+/// The bounds a GHSA range string states.
+#[derive(Default)]
+struct Bounds {
+    introduced: Option<String>,
+    after: Option<String>,
+    fixed: Option<String>,
+    last_affected: Option<String>,
+}
+
+/// `">= 2.0, < 2.15"`, `"> 1.0, <= 1.9"` or `"= 1.2.3"` into bounds. A part that is none of
+/// these is ignored, so a range of only such parts has no bound.
+fn parse_ghsa_range(raw: &str) -> Bounds {
+    let mut b = Bounds::default();
     for part in raw.split(',').map(str::trim) {
-        if let Some(v) = part.strip_prefix(">=") {
-            intro = Some(v.trim().to_string());
-        } else if let Some(v) = part.strip_prefix('<').filter(|v| !v.starts_with('=')) {
-            fixed = Some(v.trim().to_string());
-        } else if let Some(v) = part.strip_prefix("<=") {
-            last = Some(v.trim().to_string());
+        let take = |op: &str| part.strip_prefix(op).map(|v| v.trim().to_string());
+        if let Some(v) = take(">=") {
+            b.introduced = Some(v);
+        } else if let Some(v) = take("<=") {
+            b.last_affected = Some(v);
+        } else if let Some(v) = take(">") {
+            b.after = Some(v);
+        } else if let Some(v) = take("<") {
+            b.fixed = Some(v);
+        } else if let Some(v) = take("==").or_else(|| take("=")) {
+            b.introduced = Some(v.clone());
+            b.last_affected = Some(v);
         }
     }
-    (intro, fixed, last)
+    b
 }
 
 fn parse_ghsa(body: &str, out: &mut Collected) -> Result<(), IntelError> {
@@ -206,7 +239,12 @@ fn parse_ghsa(body: &str, out: &mut Collected) -> Result<(), IntelError> {
     for adv in doc.as_array().into_iter().flatten() {
         for v in adv["vulnerabilities"].as_array().into_iter().flatten() {
             let raw = v["vulnerable_version_range"].as_str().unwrap_or("");
-            let (introduced, mut fixed, last_affected) = parse_ghsa_range(raw);
+            let Bounds {
+                introduced,
+                after,
+                mut fixed,
+                last_affected,
+            } = parse_ghsa_range(raw);
             if fixed.is_none() {
                 fixed = v["first_patched_version"]
                     .as_str()
@@ -217,6 +255,7 @@ fn parse_ghsa(body: &str, out: &mut Collected) -> Result<(), IntelError> {
                 ecosystem: v["package"]["ecosystem"].as_str().unwrap_or("").to_string(),
                 package: v["package"]["name"].as_str().unwrap_or("").to_string(),
                 introduced,
+                after,
                 fixed,
                 last_affected,
                 source: "ghsa".to_string(),
@@ -271,18 +310,24 @@ fn parse_nvd(body: &str, out: &mut Collected) -> Result<(), IntelError> {
                         continue;
                     };
                     let pick = |k: &str| m[k].as_str().map(str::to_string);
-                    let (introduced, fixed, last_affected) = (
+                    let (introduced, after, fixed, last_affected) = (
                         pick("versionStartIncluding"),
+                        pick("versionStartExcluding"),
                         pick("versionEndExcluding"),
                         pick("versionEndIncluding"),
                     );
-                    if introduced.is_none() && fixed.is_none() && last_affected.is_none() {
+                    if introduced.is_none()
+                        && after.is_none()
+                        && fixed.is_none()
+                        && last_affected.is_none()
+                    {
                         continue;
                     }
                     out.range(VersionRange {
                         ecosystem: format!("cpe:{vendor}"),
                         package: product.to_string(),
                         introduced,
+                        after,
                         fixed,
                         last_affected,
                         source: "nvd".to_string(),
@@ -376,6 +421,38 @@ pub async fn resolve_cve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ghsa_ranges_read_every_operator_and_a_range_without_a_bound_says_nothing() {
+        let range = |raw: &str| {
+            let b = parse_ghsa_range(raw);
+            VersionRange {
+                ecosystem: "npm".into(),
+                package: "p".into(),
+                introduced: b.introduced,
+                after: b.after,
+                fixed: b.fixed,
+                last_affected: b.last_affected,
+                source: "ghsa".into(),
+            }
+        };
+        let r = range("> 1.0.0, <= 1.9.0");
+        assert_eq!(
+            r.contains("1.0.0"),
+            Some(false),
+            "a `>` bound excludes its version"
+        );
+        assert_eq!(r.contains("1.0.1"), Some(true));
+        assert_eq!(r.contains("1.9.0"), Some(true));
+        assert_eq!(r.contains("1.9.1"), Some(false));
+        let exact = range("= 2.3.4");
+        assert_eq!(exact.contains("2.3.4"), Some(true));
+        assert_eq!(exact.contains("2.3.5"), Some(false));
+        assert_eq!(range(">= 2.0.0, < 2.15.0").contains("2.14.9"), Some(true));
+        for none in ["", "*", "garbage"] {
+            assert_eq!(range(none).contains("1.0.0"), None, "{none:?}");
+        }
+    }
+
     use super::*;
     use crate::knowledge::intel::testing::client;
 
@@ -463,14 +540,5 @@ mod tests {
         assert!(IntelEgress::authorize("https://api.osv.dev/v1/vulns/CVE-2099-0001").is_ok());
         assert!(IntelEgress::authorize("https://example.org/poc.py").is_err());
         assert!(IntelEgress::authorize("https://api.osv.dev.evil.example/v1/vulns/x").is_err());
-    }
-
-    #[test]
-    fn ghsa_range_text_splits_into_bounds() {
-        assert_eq!(
-            parse_ghsa_range(">= 2.0, < 2.15"),
-            (Some("2.0".into()), Some("2.15".into()), None)
-        );
-        assert_eq!(parse_ghsa_range("<= 3.1"), (None, None, Some("3.1".into())));
     }
 }

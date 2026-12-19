@@ -20,6 +20,7 @@ mod ingest_posture;
 mod ingest_sink;
 pub mod knowledge;
 pub mod ledger;
+pub mod lab_catalog;
 pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;

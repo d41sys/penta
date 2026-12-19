@@ -57,6 +57,54 @@ fn severity_rank(f: &ReviewFinding) -> (u8, usize) {
     )
 }
 
+fn needs_refs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
+/// The text an exchange citation is checked against: `METHOD host path status`.
+#[must_use]
+pub fn exchange_text(t: &TrafficRecord) -> String {
+    format!("{} {} {} {}", t.method, t.host, t.path, t.status_code)
+}
+
+/// The last literal segment of a route path (`/api/products/search` gives `search`): what a
+/// registration line must contain.
+fn route_needle(raw_path: &str) -> Option<String> {
+    raw_path
+        .split('/')
+        .rfind(|s| !s.is_empty() && !s.starts_with([':', '{', '<', '*']))
+        .map(str::to_string)
+}
+
+/// The first identifier of `line` with at least three characters.
+fn first_identifier(line: &str) -> Option<String> {
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|w| w.len() >= 3)
+        .map(str::to_string)
+}
+
+/// What a claim about `line` rests on: the names the message puts in backticks that the line
+/// has, else the line's first identifier.
+fn line_needs(line: &str, message: &str, extra: Option<String>) -> Vec<String> {
+    let mut out: Vec<String> = extra
+        .into_iter()
+        .filter(|n| line.contains(n.as_str()))
+        .collect();
+    out.extend(
+        message
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|t| !t.is_empty() && line.contains(*t))
+            .map(str::to_string),
+    );
+    if out.is_empty() {
+        out.extend(first_identifier(line));
+    }
+    out.dedup();
+    out
+}
+
 /// Trace `traffic` (the exchange the PoC produced) to the line that makes the bug.
 /// `prefer_rule` picks among several flows in one handler, for instance `penta.sql-injection`.
 pub fn trace_web(
@@ -115,7 +163,18 @@ pub fn trace_web(
         Citation::Traffic {
             traffic_id: traffic.id,
         },
+        &[&traffic.method, &traffic.path],
     );
+    let line_in = |file: &str, line: u32| -> String {
+        repo.read_file_to_string_with_limit(file, MAX_SOURCE_BYTES)
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .nth(usize::try_from(line).unwrap_or(0).saturating_sub(1))
+                    .map(str::to_string)
+            })
+            .unwrap_or_default()
+    };
     b.hop(HopKind::Request, &c_req);
     let c_route = b
         .read_source(
@@ -127,13 +186,26 @@ pub fn trace_web(
             &route.file_path,
             route.line,
             route.line,
+            &needs_refs(&line_needs(
+                &line_in(&route.file_path, route.line),
+                "",
+                route_needle(&route.raw_path),
+            )),
         )
         .map_err(cite)?;
     b.hop(HopKind::Route, &c_route);
     let mut chain = Vec::new();
     for step in &flow.trace {
         let single = |b: &mut Builder, msg: String| {
-            b.read_source(repo, &msg, &step.file, step.line, step.line)
+            let needs = line_needs(&line_in(&step.file, step.line), &step.message, None);
+            b.read_source(
+                repo,
+                &msg,
+                &step.file,
+                step.line,
+                step.line,
+                &needs_refs(&needs),
+            )
         };
         let (kind, msg) = match step.role {
             StepRole::Source => (HopKind::Handler, step.message.clone()),
@@ -179,6 +251,7 @@ pub fn trace_web(
                 &route.file_path,
                 note.line,
                 note.line,
+                &[&note.callee],
             )
             .map_err(TraceError::Cite)?;
         b.hop(HopKind::NotAnalysed, &id);
@@ -299,13 +372,14 @@ def health():
 "#;
 
     fn audit(rc: &RootCause, repo: &ConfinedRepo) {
+        let seen = exchange_text(&traffic("GET", "/api/products/search?q=%27"));
         let checks = check_claims(
             rc,
             &CheckCtx {
                 repo: Some(repo),
                 binary: None,
                 crash: None,
-                traffic_exists: &|id| id == 41,
+                traffic_text: &|id| (id == 41).then(|| seen.clone()),
             },
         );
         assert!(checks.iter().all(|(_, r)| r.ok()), "{checks:?}");

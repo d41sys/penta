@@ -26,8 +26,11 @@ use crate::detection_runner::{
 };
 use crate::traffic_detection::{Case, read_exchange, run_sigma};
 
-/// Fewest benign exchanges a rule must be tested against.
+/// Fewest held-out benign exchanges a rule must be tested against. They are exchanges the rule
+/// was not written or tuned on, apart from the control.
 pub const MIN_BENIGN: usize = 3;
+/// The row label of the PoC's own control exchange.
+pub const CONTROL_LABEL: &str = "control";
 const MAX_TOKEN_CHARS: usize = 120;
 
 #[derive(Debug, Error)]
@@ -324,13 +327,20 @@ pub fn generate_suricata(poc: &PocArtifact, meta: &RuleMeta) -> Result<String, R
     Ok(out)
 }
 
-/// A YARA rule on the shortest byte sequence (4 to 24 bytes) of `attack` that none of `benign`
-/// contains.
+/// A YARA rule on the shortest byte sequence (4 to 24 bytes) of `attack` that none of the
+/// `tuning` samples (the control and benign requests, kept apart from the hold-out set the
+/// rule is tested on) contains.
 pub fn generate_yara(
     rule_name: &str,
     attack: &[u8],
-    benign: &[&[u8]],
+    tuning: &[&[u8]],
 ) -> Result<String, RuleGenError> {
+    if tuning.is_empty() {
+        return Err(RuleGenError::Other(
+            "a YARA rule is tuned against benign samples; none were given".to_string(),
+        ));
+    }
+    let benign = tuning;
     let name: String = format!("penta_{rule_name}")
         .chars()
         .map(|c| {
@@ -394,7 +404,32 @@ pub struct RuleTestReport {
     pub synthetic_capture: bool,
 }
 
-fn finish(kind: &str, engine: &str, cases: Vec<CaseRow>, synthetic: bool) -> RuleTestReport {
+/// `METHOD path` of a raw request, without the query.
+fn route_of_raw(req: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(req).ok()?.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let (method, target) = (parts.next()?, parts.next()?);
+    Some(format!(
+        "{method} {}",
+        target.split('?').next().unwrap_or(target)
+    ))
+}
+
+/// Whether any benign request is on a route an attack is on.
+fn shares_a_route(attacks: &[Option<String>], benign: &[Option<String>]) -> bool {
+    attacks
+        .iter()
+        .flatten()
+        .any(|a| benign.iter().flatten().any(|b| a == b))
+}
+
+fn finish(
+    kind: &str,
+    engine: &str,
+    cases: Vec<CaseRow>,
+    synthetic: bool,
+    same_route: bool,
+) -> RuleTestReport {
     let count = |expect: bool, matched: bool| {
         cases
             .iter()
@@ -407,6 +442,10 @@ fn finish(kind: &str, engine: &str, cases: Vec<CaseRow>, synthetic: bool) -> Rul
         count(false, true),
         count(false, false),
     );
+    let held_out = cases
+        .iter()
+        .filter(|c| !c.expect_match && c.label != CONTROL_LABEL)
+        .count();
     let mut reasons = Vec::new();
     if tp + fn_count == 0 {
         reasons.push("there is no attack exchange to test against".to_string());
@@ -417,11 +456,18 @@ fn finish(kind: &str, engine: &str, cases: Vec<CaseRow>, synthetic: bool) -> Rul
     if fp > 0 {
         reasons.push(format!("the rule fired on {fp} benign exchange(s)"));
     }
-    if fp + tn < MIN_BENIGN {
+    if !cases.iter().any(|c| c.label == CONTROL_LABEL) {
+        reasons.push("the PoC's control exchange was not part of the test".to_string());
+    }
+    if held_out < MIN_BENIGN {
         reasons.push(format!(
-            "benign set too small: {} of at least {MIN_BENIGN}",
-            fp + tn
+            "benign hold-out set too small: {held_out} of at least {MIN_BENIGN}"
         ));
+    }
+    if !same_route {
+        reasons.push(
+            "no held-out benign exchange is on the attacked route (same method and path), so the rule was never tried against normal use of the endpoint it protects".to_string(),
+        );
     }
     RuleTestReport {
         kind: kind.to_string(),
@@ -437,22 +483,45 @@ fn finish(kind: &str, engine: &str, cases: Vec<CaseRow>, synthetic: bool) -> Rul
     }
 }
 
-/// Run a Sigma rule over recorded exchanges: `attacks` must match, `benign` must not.
+/// Run a Sigma rule over recorded exchanges: `attacks` must match; the `control` and the
+/// held-out `benign` exchanges must not.
 pub fn test_sigma(
     store: &WorkspaceStore,
     blobs: &BlobStore,
     rule_yaml: &str,
     title: &str,
     attacks: &[i64],
+    control: i64,
     benign: &[i64],
 ) -> Result<RuleTestReport, String> {
+    let route_of = |id: &i64| -> Option<String> {
+        let t = store.get_traffic_by_id(*id).ok().flatten()?;
+        Some(format!(
+            "{} {}",
+            t.method,
+            t.path.split('?').next().unwrap_or(&t.path)
+        ))
+    };
+    let same_route = shares_a_route(
+        &attacks.iter().map(route_of).collect::<Vec<_>>(),
+        &benign.iter().map(route_of).collect::<Vec<_>>(),
+    );
     let cases: Vec<Case> = attacks
         .iter()
-        .map(|id| (id, true))
-        .chain(benign.iter().map(|id| (id, false)))
-        .map(|(id, expect)| Case {
+        .map(|id| (id, true, format!("exchange #{id}")))
+        .chain(std::iter::once((
+            &control,
+            false,
+            CONTROL_LABEL.to_string(),
+        )))
+        .chain(
+            benign
+                .iter()
+                .map(|id| (id, false, format!("exchange #{id}"))),
+        )
+        .map(|(id, expect, label)| Case {
             rule: title.to_string(),
-            label: format!("exchange #{id}"),
+            label,
             expect_match: expect,
             exchange: Some(*id),
             event: None,
@@ -470,22 +539,40 @@ pub fn test_sigma(
             matched: outcome?,
         });
     }
-    Ok(finish("sigma", "built-in Sigma evaluator", rows, false))
+    Ok(finish(
+        "sigma",
+        "built-in Sigma evaluator",
+        rows,
+        false,
+        same_route,
+    ))
 }
 
-/// Run a YARA rule over the raw bytes of attack and benign requests.
+/// Run a YARA rule over the raw bytes of the attack requests (must match), the control and the
+/// held-out benign requests (must not).
 pub fn test_yara(
     rule: &str,
     attacks: &[Vec<u8>],
+    control: &[u8],
     benign: &[Vec<u8>],
 ) -> Result<RuleTestReport, String> {
+    let same_route = shares_a_route(
+        &attacks.iter().map(|a| route_of_raw(a)).collect::<Vec<_>>(),
+        &benign.iter().map(|b| route_of_raw(b)).collect::<Vec<_>>(),
+    );
+    let labels: Vec<String> = (0..attacks.len())
+        .map(|i| format!("attack {}", i + 1))
+        .chain(std::iter::once(CONTROL_LABEL.to_string()))
+        .chain((0..benign.len()).map(|i| format!("benign {}", i + 1)))
+        .collect();
     let cases: Vec<DetectionTestCase> = attacks
         .iter()
-        .map(|p| (p, true))
-        .chain(benign.iter().map(|p| (p, false)))
+        .map(|p| (p.as_slice(), true))
+        .chain(std::iter::once((control, false)))
+        .chain(benign.iter().map(|p| (p.as_slice(), false)))
         .enumerate()
         .map(|(i, (p, expect))| DetectionTestCase {
-            id: format!("case-{i}"),
+            id: labels[i].clone(),
             description: String::new(),
             expected_match: expect,
             payload: String::new(),
@@ -509,7 +596,13 @@ pub fn test_yara(
             matched: c.actual_match,
         })
         .collect();
-    Ok(finish("yara", "built-in YARA evaluator", rows, false))
+    Ok(finish(
+        "yara",
+        "built-in YARA evaluator",
+        rows,
+        false,
+        same_route,
+    ))
 }
 
 /// The raw HTTP bytes of a stored exchange.
@@ -572,10 +665,12 @@ pub async fn test_suricata(
     rules: &str,
     sids: &[u32],
     attacks: &[(Vec<u8>, Vec<u8>)],
+    control: &(Vec<u8>, Vec<u8>),
     benign: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<RuleTestReport, String> {
     let all: Vec<HttpBytes<'_>> = attacks
         .iter()
+        .chain(std::iter::once(control))
         .chain(benign.iter())
         .map(|(q, r)| HttpBytes {
             request: q,
@@ -645,8 +740,10 @@ pub async fn test_suricata(
         .map(|i| CaseRow {
             label: if i < attacks.len() {
                 format!("attack {}", i + 1)
+            } else if i == attacks.len() {
+                CONTROL_LABEL.to_string()
             } else {
-                format!("benign {}", i - attacks.len() + 1)
+                format!("benign {}", i - attacks.len())
             },
             expect_match: i < attacks.len(),
             matched: alerts
@@ -654,7 +751,23 @@ pub async fn test_suricata(
                 .any(|(sid, port)| sids.contains(sid) && exchange_of_port(*port) == Some(i)),
         })
         .collect();
-    Ok(finish("suricata", "suricata (container)", rows, true))
+    let same_route = shares_a_route(
+        &attacks
+            .iter()
+            .map(|(q, _)| route_of_raw(q))
+            .collect::<Vec<_>>(),
+        &benign
+            .iter()
+            .map(|(q, _)| route_of_raw(q))
+            .collect::<Vec<_>>(),
+    );
+    Ok(finish(
+        "suricata",
+        "suricata (container)",
+        rows,
+        true,
+        same_route,
+    ))
 }
 
 #[cfg(test)]
@@ -731,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sigma_rule_fires_on_the_attack_and_on_no_benign_exchange() {
+    fn a_sigma_rule_fires_on_the_attack_and_on_no_held_out_benign_exchange() {
         let store = WorkspaceStore::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
         let dir = std::env::temp_dir().join(format!("penta-pd-{}", std::process::id()));
         let blobs = BlobStore::open(&dir).unwrap_or_else(|e| panic!("{e}"));
@@ -744,15 +857,25 @@ mod tests {
             put(&store, "/api/products/search?q=%27%20OR%201%3D1--&page=2"),
             put(&store, "/api/products/search?q=%27%20OR%201%3D1--"),
         ];
+        let control = put(&store, "/api/products/search?q=&page=2");
         let benign = [
             put(&store, "/api/products/search?q=phone"),
             put(&store, "/api/products/search?q=laptop&page=2"),
             put(&store, "/api/health"),
         ];
-        let r = test_sigma(&store, &blobs, &rule, &meta().title, &attacks, &benign)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let r = test_sigma(
+            &store,
+            &blobs,
+            &rule,
+            &meta().title,
+            &attacks,
+            control,
+            &benign,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         assert!(r.passed, "{r:?}");
-        assert_eq!((r.tp, r.fp, r.tn, r.fn_count), (2, 0, 3, 0));
+        assert_eq!((r.tp, r.fp, r.tn, r.fn_count), (2, 0, 4, 0));
+        assert!(r.cases.iter().any(|c| c.label == CONTROL_LABEL));
         // A rule on the bare quote also fires on a benign name, and the test says so.
         let loose = rule
             .replace("%27%20OR%201%3D1--", "%27")
@@ -764,6 +887,7 @@ mod tests {
             &loose,
             &meta().title,
             &attacks,
+            control,
             &[benign[0], benign[1], with_name],
         )
         .unwrap_or_else(|e| panic!("{e}"));
@@ -772,39 +896,66 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_is_not_called_tested_with_too_few_benign_exchanges() {
+    fn a_rule_is_not_called_tested_without_enough_held_out_benign_traffic_on_the_route() {
         let store = WorkspaceStore::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
         let dir = std::env::temp_dir().join(format!("penta-pd2-{}", std::process::id()));
         let blobs = BlobStore::open(&dir).unwrap_or_else(|e| panic!("{e}"));
         let rule = generate_sigma(&poc(), &meta()).unwrap_or_else(|e| panic!("{e}"));
         let a = put(&store, "/api/products/search?q=%27%20OR%201%3D1--");
+        let control = put(&store, "/api/products/search?q=");
         let b = put(&store, "/api/products/search?q=phone");
-        let r = test_sigma(&store, &blobs, &rule, &meta().title, &[a], &[b])
+        let r = test_sigma(&store, &blobs, &rule, &meta().title, &[a], control, &[b])
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(
-            !r.passed && r.reasons.iter().any(|x| x.contains("benign set too small")),
+            !r.passed
+                && r.reasons
+                    .iter()
+                    .any(|x| x.contains("hold-out set too small")),
+            "{r:?}"
+        );
+        // Enough benign exchanges, but none on the attacked route: the control alone does not
+        // stand in for them.
+        let others: Vec<i64> = ["/a", "/b", "/c"].iter().map(|p| put(&store, p)).collect();
+        let r = test_sigma(&store, &blobs, &rule, &meta().title, &[a], control, &others)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !r.passed
+                && r.reasons
+                    .iter()
+                    .any(|x| x.contains("on the attacked route")),
             "{r:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn a_yara_rule_uses_bytes_no_benign_sample_has_and_is_tested_on_both_sides() {
-        let attack =
-            b"GET /api/products/search?q=%27%20OR%201%3D1-- HTTP/1.1\r\nHost: t\r\n\r\n".to_vec();
-        let benign: Vec<Vec<u8>> = ["phone", "laptop", "O%27Brien"]
+    fn a_yara_rule_is_tuned_on_one_set_and_tested_on_another() {
+        let req = |q: &str| {
+            format!("GET /api/products/search?q={q} HTTP/1.1\r\nHost: t\r\n\r\n").into_bytes()
+        };
+        let attack = req("%27%20OR%201%3D1--");
+        let control = req("");
+        let tuning: Vec<Vec<u8>> = vec![control.clone(), req("tablet"), req("O%27Brien")];
+        let holdout: Vec<Vec<u8>> = ["phone", "laptop", "camera"]
             .iter()
-            .map(|q| {
-                format!("GET /api/products/search?q={q} HTTP/1.1\r\nHost: t\r\n\r\n").into_bytes()
-            })
+            .map(|q| req(q))
             .collect();
-        let refs: Vec<&[u8]> = benign.iter().map(Vec::as_slice).collect();
+        let refs: Vec<&[u8]> = tuning.iter().map(Vec::as_slice).collect();
         let rule = generate_yara("sqli_search", &attack, &refs).unwrap_or_else(|e| panic!("{e}"));
-        let r = test_yara(&rule, std::slice::from_ref(&attack), &benign)
+        let r = test_yara(&rule, std::slice::from_ref(&attack), &control, &holdout)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(r.passed, "{rule}\n{r:?}");
-        // An attack identical to a benign sample cannot be told apart, and no rule is made.
+        assert!(r.cases.iter().any(|c| c.label == CONTROL_LABEL));
+        // Nothing to tune against, or an attack identical to a sample: no rule is made.
+        assert!(generate_yara("x", &attack, &[]).is_err());
         assert!(generate_yara("x", b"same bytes here", &[b"same bytes here"]).is_err());
+        // Held-out traffic on another route does not count as normal use of this one.
+        let elsewhere: Vec<Vec<u8>> = (0..3)
+            .map(|i| format!("GET /other{i} HTTP/1.1\r\nHost: t\r\n\r\n").into_bytes())
+            .collect();
+        let r = test_yara(&rule, std::slice::from_ref(&attack), &control, &elsewhere)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(!r.passed, "{r:?}");
     }
 
     #[test]

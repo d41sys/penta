@@ -42,7 +42,7 @@ pub enum RuleVerdict {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariantRunReport {
-    /// Which engine ran the rule: `opengrep` or the built-in `local pattern matcher`.
+    /// Which engine ran the rule: `opengrep` or the built-in `line-regex approximation`.
     pub engine: String,
     pub rule_id: String,
     pub verdict: RuleVerdict,
@@ -83,7 +83,7 @@ impl RuleEngine {
     pub fn label(&self) -> String {
         match self {
             Self::Opengrep(p) => format!("opengrep ({})", p.display()),
-            Self::Local => "local pattern matcher".to_string(),
+            Self::Local => "line-regex approximation".to_string(),
         }
     }
 }
@@ -229,12 +229,17 @@ async fn run_opengrep(
     rule: &OpengrepVariantRule,
     tree: &Path,
     scratch: &Path,
+    workspace_root: &Path,
 ) -> Result<Vec<RuleHit>, VariantError> {
     std::fs::create_dir_all(scratch).map_err(|e| VariantError::InvalidInput(e.to_string()))?;
     let rule_file = scratch.join("rule.yaml");
     std::fs::write(&rule_file, rule.yaml.as_bytes())
         .map_err(|e| VariantError::InvalidInput(e.to_string()))?;
     let args = build_opengrep_cli_args(&rule_file, tree)?;
+    // The workspace and Penta's home are hidden; the tree being scanned and the rule's own
+    // folder stay readable.
+    let (deny_read, mut allow_read) = agent::repro::read_rules(workspace_root, scratch);
+    allow_read.push(tree.to_path_buf());
     let profile = SandboxProfile {
         working_dir: tree.to_path_buf(),
         allow_network: false,
@@ -249,8 +254,8 @@ async fn run_opengrep(
         .into_iter()
         .collect(),
         proxy_only: false,
-        deny_read: Vec::new(),
-        allow_read: Vec::new(),
+        deny_read,
+        allow_read,
         egress: None,
     };
     let out = run_sandboxed_command(&program.display().to_string(), &args, &profile)
@@ -292,10 +297,11 @@ async fn run_rule(
     rule: &OpengrepVariantRule,
     tree: &Path,
     scratch: &Path,
+    workspace_root: &Path,
 ) -> Result<Vec<RuleHit>, VariantError> {
     match engine {
         RuleEngine::Local => run_local(rule, tree),
-        RuleEngine::Opengrep(p) => run_opengrep(p, rule, tree, scratch).await,
+        RuleEngine::Opengrep(p) => run_opengrep(p, rule, tree, scratch, workspace_root).await,
     }
 }
 
@@ -306,29 +312,53 @@ pub async fn validate_variant_rule(
     vulnerable: &Path,
     fixed: &Path,
     scratch: &Path,
+    workspace_root: &Path,
 ) -> Result<(OpengrepVariantRule, VariantRunReport), VariantError> {
     let rule = generate_opengrep_variant_rule(input)?;
-    let hits_vulnerable = run_rule(engine, &rule, vulnerable, &scratch.join("vulnerable")).await?;
-    let hits_fixed = run_rule(engine, &rule, fixed, &scratch.join("fixed")).await?;
+    let hits_vulnerable = run_rule(
+        engine,
+        &rule,
+        vulnerable,
+        &scratch.join("vulnerable"),
+        workspace_root,
+    )
+    .await?;
+    let hits_fixed = run_rule(engine, &rule, fixed, &scratch.join("fixed"), workspace_root).await?;
     let at_seed =
         |h: &RuleHit| h.file == input.file_path && h.line.abs_diff(input.line) <= SEED_SLACK_LINES;
-    let same_file = |hits: &[RuleHit]| hits.iter().filter(|h| h.file == input.file_path).count();
-    let hit_seed = hits_vulnerable.iter().any(at_seed);
+    // The text the rule matched at the seed; the fix must have taken it away.
+    let seed_text = hits_vulnerable
+        .iter()
+        .find(|h| at_seed(h))
+        .map(|h| h.text.trim().to_string());
+    let hit_seed = seed_text.is_some();
+    let still_there = seed_text.as_deref().is_some_and(|t| {
+        hits_fixed
+            .iter()
+            .any(|h| h.file == input.file_path && h.text.trim() == t)
+    });
     let (verdict, note) = if !hit_seed {
         (
             RuleVerdict::Misses,
             "the rule does not fire on the sink it was made from".to_string(),
         )
-    } else if same_file(&hits_fixed) >= same_file(&hits_vulnerable) {
+    } else if still_there {
         (
             RuleVerdict::OverBroad,
-            "the rule fires on the fixed code as often as on the vulnerable code".to_string(),
+            "the line the rule matched at the sink is still matched in the fixed tree, so the rule does not tell the fix from the bug".to_string(),
         )
     } else {
         (
             RuleVerdict::Anchored,
             "the rule fires on the original sink and not on its fix".to_string(),
         )
+    };
+    let note = if matches!(engine, RuleEngine::Local) {
+        format!(
+            "{note}. This is an approximation: the built-in matcher reads one line at a time and cannot see syntax, so install opengrep for a syntax-aware verdict"
+        )
+    } else {
+        note
     };
     let candidates = hits_vulnerable
         .iter()
@@ -388,13 +418,15 @@ mod tests {
             &v,
             &f,
             &std::env::temp_dir().join("penta-vv-scratch"),
+            &std::env::temp_dir().join("penta-vv-ws"),
         )
         .await
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(r.verdict, RuleVerdict::Anchored, "{r:?}");
         assert_eq!(r.candidates.len(), 1);
         assert_eq!(r.candidates[0].line, 5);
-        assert_eq!(r.engine, "local pattern matcher");
+        assert_eq!(r.engine, "line-regex approximation");
+        assert!(r.note.contains("one line at a time"), "{}", r.note);
     }
 
     #[tokio::test]
@@ -407,6 +439,7 @@ mod tests {
             &v,
             &f,
             &std::env::temp_dir().join("penta-vv-scratch"),
+            &std::env::temp_dir().join("penta-vv-ws"),
         )
         .await
         .unwrap_or_else(|e| panic!("{e}"));
@@ -426,6 +459,7 @@ mod tests {
             &v,
             &f,
             &std::env::temp_dir().join("penta-vv-scratch"),
+            &std::env::temp_dir().join("penta-vv-ws"),
         )
         .await
         .unwrap_or_else(|e| panic!("{e}"));

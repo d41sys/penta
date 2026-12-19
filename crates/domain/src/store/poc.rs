@@ -1,4 +1,4 @@
-//! Proofs of concept and what was learned from them (`0034_poc`): the normalised artifact, one
+//! Proofs of concept and what was learned from them (`0035_poc`): the normalised artifact, one
 //! row per report (reproduction, fix check, detection test, variant sweep, CVE intelligence)
 //! and the cited root cause of a finding. Bodies are JSON owned by the crates that write them;
 //! the store keeps them verbatim next to the columns that are queried.
@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{StoreError, WorkspaceStore};
 
-pub(super) const MIGRATION_0034_NAME: &str = "0034_poc";
-pub(super) const MIGRATION_0034_SQL: &str = r#"
+pub(super) const MIGRATION_0035_NAME: &str = "0035_poc";
+pub(super) const MIGRATION_0035_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS poc_artifacts (
     id TEXT PRIMARY KEY,
     source_sha256 TEXT NOT NULL,

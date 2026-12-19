@@ -726,7 +726,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         refutation::MIGRATION_0033_SQL,
     ),
     (jobs::MIGRATION_0034_NAME, jobs::MIGRATION_0034_SQL),
-    (poc::MIGRATION_0034_NAME, poc::MIGRATION_0034_SQL),
+    (poc::MIGRATION_0035_NAME, poc::MIGRATION_0035_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -2473,12 +2473,17 @@ impl WorkspaceStore {
                         "UPDATE findings SET status = 'verified', lane = 'exploited' WHERE id = ?1",
                         params![input.finding_id],
                     )?;
-                    tx.execute(
-                        "UPDATE finding_triage
-                         SET poe_level = ?2
-                         WHERE finding_id = ?1 AND ?2 > poe_level",
-                        params![input.finding_id, established],
-                    )?;
+                    if let Some(level) = established {
+                        tx.execute(
+                            "INSERT INTO finding_triage
+                                (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
+                             VALUES (?1, '', ?3, 'confirmed', '', ?2)
+                             ON CONFLICT(finding_id) DO UPDATE SET
+                                poe_level = CASE WHEN ?3 > finding_triage.poe_level
+                                    THEN ?3 ELSE finding_triage.poe_level END",
+                            params![input.finding_id, input.timestamp_ms, level],
+                        )?;
+                    }
                     "verified".to_string()
                 }
                 RetestVerdict::Inconclusive => previous_status.clone(),
@@ -5983,6 +5988,45 @@ mod retest_tests {
             RetestVerdict::parse("maybe"),
             Err(StoreError::InvalidRetestVerdict(_))
         ));
+    }
+
+    #[test]
+    fn a_reproduced_retest_records_the_proof_level_it_established() -> Result<(), StoreError> {
+        let store = WorkspaceStore::open_in_memory()?;
+        seed_finding(&store, "F-200", "verified")?;
+        let retest = |at: i64, level: Option<crate::PoeLevel>| {
+            store.record_finding_retest_with_events(
+                &FindingRetestInput {
+                    finding_id: "F-200",
+                    timestamp_ms: at,
+                    verdict: "reproduced",
+                    status_code: Some(200),
+                    summary: "the replay still works",
+                    evidence_blob_hash: None,
+                    poe_level: level,
+                },
+                None,
+            )
+        };
+        let triage = || -> Result<Option<FindingTriageRecord>, StoreError> {
+            Ok(store
+                .list_finding_triages()?
+                .into_iter()
+                .find(|t| t.finding_id == "F-200"))
+        };
+        retest(1, None)?;
+        assert!(triage()?.is_none(), "no level was established");
+        retest(2, Some(crate::PoeLevel::L3))?;
+        let t = triage()?.ok_or(StoreError::FindingNotFound("F-200".into()))?;
+        assert_eq!(
+            (t.poe_level.as_str(), t.triage_status.as_str()),
+            ("L3", "confirmed")
+        );
+        // A weaker replay never lowers it.
+        retest(3, Some(crate::PoeLevel::L2))?;
+        let t = triage()?.ok_or(StoreError::FindingNotFound("F-200".into()))?;
+        assert_eq!(t.poe_level, "L3");
+        Ok(())
     }
 
     #[test]

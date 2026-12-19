@@ -1864,6 +1864,7 @@ impl DockerClient {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&client_dir, fs::Permissions::from_mode(0o700)).map_err(io)?;
         }
+        write_plugin_dirs(&client_dir.join("config")).map_err(io)?;
         let program = "docker".to_string();
         let host = user_docker_host(&program, &client_dir).await;
         Ok(Self {
@@ -1909,6 +1910,48 @@ impl DockerClient {
             egress: None,
         }
     }
+}
+
+/// The absolute folders the user's docker config names in `cliPluginsExtraDirs`, where their
+/// install keeps `docker compose` and `docker buildx`.
+fn extra_plugin_dirs(user_config: &str) -> Vec<String> {
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(user_config) else {
+        return Vec::new();
+    };
+    doc["cliPluginsExtraDirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str())
+        .filter(|d| Path::new(d).is_absolute() && Path::new(d).is_dir())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Write the client's own `config.json`: the plugin folders of the user's docker install and
+/// nothing else, so hooks, credential helpers and aliases from their config stay out while
+/// `docker compose` is still found. Those folders are the user's, not a run's.
+fn write_plugin_dirs(config_dir: &Path) -> std::io::Result<()> {
+    let user_config = std::env::var_os("DOCKER_CONFIG")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".docker")))
+        .map(|d| d.join("config.json"));
+    let dirs = user_config
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|t| extra_plugin_dirs(&t))
+        .unwrap_or_default();
+    let body = serde_json::json!({ "cliPluginsExtraDirs": dirs }).to_string();
+    fs::write(config_dir.join("config.json"), body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            config_dir.join("config.json"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+    }
+    Ok(())
 }
 
 /// The daemon address the user's own docker setup uses: Penta's own `DOCKER_HOST` when set,
@@ -2518,6 +2561,19 @@ fn extract_html_title(html: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_plugin_folders_of_the_users_docker_config_are_carried_over() {
+        let dir = std::env::temp_dir();
+        let config = format!(
+            r#"{{"auths":{{"x":{{}}}},"credsStore":"helper","plugins":{{"compose":{{"hooks":"up"}}}},
+               "cliPluginsExtraDirs":["{}","relative/dir","/definitely/not/a/folder"]}}"#,
+            dir.display()
+        );
+        assert_eq!(extra_plugin_dirs(&config), vec![dir.display().to_string()]);
+        assert!(extra_plugin_dirs("not json").is_empty());
+        assert!(extra_plugin_dirs("{}").is_empty());
+    }
 
     /// SecExec4 H: the start time is read in the C locale and UTC, so it does not depend on
     /// the caller's `TZ` (which does change what `ps` prints), and it parses as one.

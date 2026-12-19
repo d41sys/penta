@@ -211,6 +211,16 @@ const DANGEROUS_KEYS: &[(&str, &str)] = &[
     ("ports_range", "port ranges are not published"),
 ];
 
+/// The service that is the only thing reachable from the host, and the only thing on the
+/// network that reaches the outside. It forwards each published TCP port to its service (one `socat` per port).
+pub const GATEWAY_SERVICE: &str = "penta-gw";
+const FORWARD_LABEL_PREFIX: &str = "penta.forward.";
+const LAB_NETWORK: &str = "penta_lab";
+const EDGE_NETWORK: &str = "penta_edge";
+/// A 5 MB image holding `socat`; pinned by digest.
+const GATEWAY_IMAGE: &str =
+    "alpine/socat@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
+
 fn refuse<T>(why: impl Into<String>) -> Result<T, TargetError> {
     Err(TargetError::Refused(why.into()))
 }
@@ -388,8 +398,12 @@ pub fn validate_compose(yaml: &str, opts: TargetOptions) -> Result<ValidatedComp
     let owner = container_owner().to_string();
     let mut out_services = Mapping::new();
     let mut infos = Vec::new();
+    let mut published: Vec<(String, u16)> = Vec::new();
     for (name_v, svc_v) in services {
         let name = name_v.as_str().unwrap_or("");
+        if name == GATEWAY_SERVICE {
+            return refuse(format!("the service name `{GATEWAY_SERVICE}` is reserved"));
+        }
         if name.is_empty()
             || !name
                 .bytes()
@@ -422,13 +436,27 @@ pub fn validate_compose(yaml: &str, opts: TargetOptions) -> Result<ValidatedComp
             }
         }
         let mut rewritten = svc.clone();
+        // The service itself publishes nothing and sits on a network with no way out; the
+        // gateway forwards the ports the compose file asked to publish.
+        rewritten.remove(Value::String("ports".into()));
+        rewritten.insert(
+            Value::String("networks".into()),
+            Value::Sequence(vec![Value::String(LAB_NETWORK.into())]),
+        );
         if let Some(p) = mapping_get(svc, "ports") {
-            let ports = container_ports(name, p)?;
-            let list: Vec<Value> = ports
-                .into_iter()
-                .map(|(port, proto)| Value::String(format!("{LOOPBACK_HOST}::{port}/{proto}")))
-                .collect();
-            rewritten.insert(Value::String("ports".into()), Value::Sequence(list));
+            for (port, proto) in container_ports(name, p)? {
+                if proto != "tcp" {
+                    return refuse(format!(
+                        "{name}: port {port}/{proto}: only TCP ports are published (the gateway forwards TCP)"
+                    ));
+                }
+                if let Some((other, _)) = published.iter().find(|(_, p)| *p == port) {
+                    return refuse(format!(
+                        "{name}: container port {port} is also published by {other}; published ports must differ"
+                    ));
+                }
+                published.push((name.to_string(), port));
+            }
         }
         let mut labels = Mapping::new();
         match mapping_get(svc, "labels") {
@@ -453,11 +481,69 @@ pub fn validate_compose(yaml: &str, opts: TargetOptions) -> Result<ValidatedComp
             image: image.to_string(),
         });
     }
+    if !published.is_empty() {
+        let forward: String = published
+            .iter()
+            .map(|(svc, port)| format!("socat TCP-LISTEN:{port},fork,reuseaddr TCP:{svc}:{port} &"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut gw = Mapping::new();
+        let text = |s: &str| Value::String(s.to_string());
+        gw.insert(text("image"), text(GATEWAY_IMAGE));
+        gw.insert(
+            text("entrypoint"),
+            Value::Sequence(vec![
+                text("sh"),
+                text("-c"),
+                Value::String(format!("{forward} wait")),
+            ]),
+        );
+        gw.insert(
+            text("ports"),
+            Value::Sequence(
+                published
+                    .iter()
+                    .map(|(_, p)| Value::String(format!("{LOOPBACK_HOST}::{p}/tcp")))
+                    .collect(),
+            ),
+        );
+        gw.insert(
+            text("depends_on"),
+            Value::Sequence(infos.iter().map(|i: &ServiceInfo| text(&i.name)).collect()),
+        );
+        gw.insert(
+            text("networks"),
+            Value::Sequence(vec![text(LAB_NETWORK), text(EDGE_NETWORK)]),
+        );
+        gw.insert(text("read_only"), Value::Bool(true));
+        let mut labels = Mapping::new();
+        labels.insert(
+            Value::String(CONTAINER_OWNER_LABEL.into()),
+            Value::String(owner.clone()),
+        );
+        for (svc, port) in &published {
+            labels.insert(
+                Value::String(format!("{FORWARD_LABEL_PREFIX}{port}")),
+                Value::String(svc.clone()),
+            );
+        }
+        gw.insert(text("labels"), Value::Mapping(labels));
+        out_services.insert(text(GATEWAY_SERVICE), Value::Mapping(gw));
+    }
     let mut out_root = Mapping::new();
     out_root.insert(
         Value::String("services".into()),
         Value::Mapping(out_services),
     );
+    let mut networks = Mapping::new();
+    let mut internal = Mapping::new();
+    internal.insert(Value::String("internal".into()), Value::Bool(true));
+    networks.insert(Value::String(LAB_NETWORK.into()), Value::Mapping(internal));
+    networks.insert(
+        Value::String(EDGE_NETWORK.into()),
+        Value::Mapping(Mapping::new()),
+    );
+    out_root.insert(Value::String("networks".into()), Value::Mapping(networks));
     if !named_volumes.is_empty() {
         let vols: Mapping = named_volumes
             .iter()
@@ -582,11 +668,36 @@ fn parse_port_lines(out: &str) -> Result<Vec<(u16, u16)>, TargetError> {
     Ok(ports)
 }
 
+/// `(service, container port)` the gateway of the compose file at `file` forwards, from the
+/// labels `validate_compose` put on it.
+fn forwarded_ports(file: &Path) -> Result<Vec<(String, u16)>, TargetError> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| TargetError::Refused(format!("cannot read the compose file: {e}")))?;
+    let doc: Value = serde_yaml_ng::from_str(&text)
+        .map_err(|e| TargetError::Refused(format!("not valid YAML: {e}")))?;
+    let labels = doc["services"][GATEWAY_SERVICE]["labels"]
+        .as_mapping()
+        .cloned()
+        .unwrap_or_default();
+    Ok(labels
+        .iter()
+        .filter_map(|(k, v)| {
+            let port = k
+                .as_str()?
+                .strip_prefix(FORWARD_LABEL_PREFIX)?
+                .parse()
+                .ok()?;
+            Some((v.as_str()?.to_string(), port))
+        })
+        .collect())
+}
+
 async fn discover(
     client: &DockerClient,
     project: &str,
     file: &Path,
 ) -> Result<(Vec<PublishedPort>, Vec<ImageFingerprint>), TargetError> {
+    let published = forwarded_ports(file)?;
     let ids = docker(
         client,
         &compose_argv(project, file, &["ps", "-q"]),
@@ -613,17 +724,28 @@ async fn discover(
         let reference = parts.next().unwrap_or("").to_string();
         let mapped = docker(client, &argv(&["port", id]), DOCKER_QUERY_SECS).await?;
         for (container_port, host_port) in parse_port_lines(&mapped)? {
+            // The gateway publishes on behalf of the service the port belongs to.
+            let owner = if service == GATEWAY_SERVICE {
+                match published.iter().find(|(_, p)| *p == container_port) {
+                    Some((svc, _)) => svc.clone(),
+                    None => continue,
+                }
+            } else {
+                service.clone()
+            };
             ports.push(PublishedPort {
-                service: service.clone(),
+                service: owner,
                 container_port,
                 host_port,
             });
         }
-        images.push(ImageFingerprint {
-            service,
-            reference,
-            image_id,
-        });
+        if service != GATEWAY_SERVICE {
+            images.push(ImageFingerprint {
+                service,
+                reference,
+                image_id,
+            });
+        }
     }
     ports.sort_by_key(|p| (p.service.clone(), p.container_port, p.host_port));
     ports.dedup();
@@ -835,7 +957,10 @@ pub async fn build_image(
             "the Dockerfile path '{dockerfile}' leaves the build context"
         )));
     }
-    let mut args = argv(&["build", "--pull=false", "-t", tag, "-f"]);
+    // `--load` puts the image in the daemon's own store; a builder with its own driver
+    // (buildx with a container driver) keeps it in its cache otherwise, and compose then
+    // cannot find it.
+    let mut args = argv(&["build", "--pull=false", "--load", "-t", tag, "-f"]);
     args.push(context.join(dockerfile).display().to_string());
     if !fetch_dependencies {
         args.push("--network=none".to_string());
@@ -941,11 +1066,58 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         let doc: Value = serde_yaml_ng::from_str(&v.yaml).unwrap_or(Value::Null);
         let web = &doc["services"]["web"];
-        assert_eq!(web["ports"][0].as_str(), Some("127.0.0.1::80/tcp"));
+        let gw = &doc["services"][GATEWAY_SERVICE];
+        assert_eq!(gw["ports"][0].as_str(), Some("127.0.0.1::80/tcp"));
+        assert!(
+            web["ports"].is_null(),
+            "the service publishes nothing itself"
+        );
         assert!(web["labels"][CONTAINER_OWNER_LABEL].as_str().is_some());
         assert_eq!(web["labels"]["a"].as_str(), Some("b"));
         assert!(!v.yaml.contains("8080"));
         assert_eq!(v.images(), vec![("web", DIGEST)]);
+    }
+
+    #[test]
+    fn a_service_is_on_a_network_with_no_way_out_and_only_the_gateway_has_one() {
+        let two = format!(
+            "services:\n  web:\n    image: {DIGEST}\n    ports: [\"80\"]\n  db:\n    image: {DIGEST}\n    ports: [\"5432\"]\n"
+        );
+        let v = validate_compose(&two, TargetOptions::default()).unwrap_or_else(|e| panic!("{e}"));
+        let doc: Value = serde_yaml_ng::from_str(&v.yaml).unwrap_or(Value::Null);
+        assert_eq!(
+            doc["networks"][LAB_NETWORK]["internal"].as_bool(),
+            Some(true)
+        );
+        assert!(doc["networks"][EDGE_NETWORK]["internal"].is_null());
+        for svc in ["web", "db"] {
+            let nets = &doc["services"][svc]["networks"];
+            assert_eq!(nets.as_sequence().map(Vec::len), Some(1), "{svc}");
+            assert_eq!(nets[0].as_str(), Some(LAB_NETWORK));
+        }
+        let gw = &doc["services"][GATEWAY_SERVICE];
+        assert_eq!(gw["networks"].as_sequence().map(Vec::len), Some(2));
+        assert_eq!(gw["labels"]["penta.forward.80"].as_str(), Some("web"));
+        assert_eq!(gw["labels"]["penta.forward.5432"].as_str(), Some("db"));
+        let cmd = gw["entrypoint"][2].as_str().unwrap_or("");
+        assert!(
+            cmd.contains("socat TCP-LISTEN:5432,fork,reuseaddr TCP:db:5432"),
+            "{cmd}"
+        );
+        // Two services cannot share a published container port, UDP is not forwarded, and
+        // the gateway name is taken.
+        let clash = format!(
+            "services:\n  a:\n    image: {DIGEST}\n    ports: [\"80\"]\n  b:\n    image: {DIGEST}\n    ports: [\"80\"]\n"
+        );
+        assert!(refused(&clash).contains("also published"));
+        assert!(refused(&compose("").replace("8080:80", "53:53/udp")).contains("TCP"));
+        let named = format!("services:\n  {GATEWAY_SERVICE}:\n    image: {DIGEST}\n");
+        assert!(refused(&named).contains("reserved"));
+        // Nothing published: no gateway, and still no way out.
+        let quiet = format!("services:\n  w:\n    image: {DIGEST}\n");
+        let v =
+            validate_compose(&quiet, TargetOptions::default()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!v.yaml.contains(GATEWAY_SERVICE));
     }
 
     #[test]

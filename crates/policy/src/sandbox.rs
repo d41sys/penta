@@ -287,10 +287,27 @@ impl SandboxProfile {
 pub struct SandboxOutcome {
     pub backend: SandboxBackend,
     pub exit_code: i32,
+    /// The signal that ended the process, when one did (`exit_code` is then -1).
+    #[serde(default)]
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub truncated: bool,
     pub duration_ms: u64,
+}
+
+/// The signal that ended `status`, on platforms that report one.
+fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
 }
 
 /// Which pipe a streamed line came from.
@@ -949,6 +966,7 @@ pub async fn run_sandboxed_command(
     Ok(SandboxOutcome {
         backend,
         exit_code: status.code().unwrap_or(-1),
+        signal: exit_signal(&status),
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         truncated: out_trunc || err_trunc,
@@ -1061,6 +1079,7 @@ pub async fn run_sandboxed_command_streaming(
             Ok(StreamedOutcome::Exited(SandboxOutcome {
                 backend,
                 exit_code: status.code().unwrap_or(-1),
+                signal: exit_signal(&status),
                 stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
                 truncated: out_trunc || err_trunc,

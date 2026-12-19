@@ -118,6 +118,11 @@ pub struct RunLog {
     pub elapsed_ms: u64,
     /// What was seen, short.
     pub summary: String,
+    /// A process run whose oracle held but that nothing outside the process confirmed: no
+    /// exchange reached the target and the operating system did not see the signal. Its
+    /// output is the PoC's own word.
+    #[serde(default)]
+    pub self_reported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,23 +155,46 @@ pub struct ReproEnv<'a> {
     pub proxy_url: Option<&'a str>,
     /// Scratch folder for scripts and binaries; nothing else of the host is visible to them.
     pub work_dir: &'a Path,
+    /// The workspace folder. Sandboxed runs cannot read it (nor Penta's home folder); only
+    /// their own scratch folder is readable.
+    pub workspace_root: &'a Path,
     /// The program a crash input is fed to.
     pub target_binary: Option<&'a Path>,
     pub affected: Option<AffectedCheck<'a>>,
     pub runs: u8,
 }
 
+/// What a sandboxed run started by Penta may not read, and the one folder inside it that it may:
+/// the workspace and Penta's home folder (settings, workspace list, docker client) are hidden,
+/// `run_dir` is readable.
+#[must_use]
+pub fn read_rules(workspace_root: &Path, run_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut deny = vec![workspace_root.to_path_buf()];
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        deny.push(PathBuf::from(home).join(".penta"));
+    }
+    (deny, vec![run_dir.to_path_buf()])
+}
+
 /// Program, arguments, whether it may reach the network, whether only through the proxy, and
 /// extra environment variables.
 type Launch = (String, Vec<String>, bool, bool, Vec<(&'static str, String)>);
 
-/// The scope a run against `target` needs: its loopback address and nothing else.
+/// The scope a run against `target` needs: the loopback ports the lab published for it, each
+/// as `host:port`, and nothing else on the machine.
 #[must_use]
 pub fn target_policy(target: &RunningTarget) -> ScopePolicy {
     let hosts = target
         .urls
         .iter()
-        .filter_map(|u| Url::parse(u).ok()?.host_str().map(str::to_string))
+        .filter_map(|u| {
+            let url = Url::parse(u).ok()?;
+            Some(format!(
+                "{}:{}",
+                url.host_str()?,
+                url.port_or_known_default()?
+            ))
+        })
         .collect();
     ScopePolicy::new(hosts, Vec::new(), true)
 }
@@ -245,20 +273,22 @@ async fn send_http(
         traffic_id: Some(resp.traffic_id),
         elapsed_ms: resp.duration_ms,
         summary: format!("HTTP {}, {} body bytes", resp.status_code, resp.body.len()),
+        self_reported: false,
     })))
 }
 
 // ----- process PoCs -------------------------------------------------------------------------
 
-fn signal_matches(want: i32, exit_code: i32) -> bool {
-    // A signal death has no exit code; the sandbox reports it as -1.
-    exit_code == -1 || exit_code == 128 + want
-}
-
 /// Whether a finished process satisfies a [`PocOracle::ProcessExit`].
-fn process_oracle_fired(oracle: &PocOracle, exit_code: i32, stdout: &str, stderr: &str) -> bool {
+fn process_oracle_fired(
+    oracle: &PocOracle,
+    exit_code: i32,
+    signal: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> bool {
     let PocOracle::ProcessExit {
-        signal,
+        signal: want_signal,
         exit_code: want_code,
         stdout_contains,
         stderr_contains,
@@ -273,7 +303,7 @@ fn process_oracle_fired(oracle: &PocOracle, exit_code: i32, stdout: &str, stderr
             .cloned()
             .collect::<Vec<_>>()
     };
-    signal.is_none_or(|s| signal_matches(s, exit_code))
+    want_signal.is_none_or(|s| signal == Some(s))
         && want_code.is_none_or(|c| c == exit_code)
         && named(stdout_contains).iter().all(|m| stdout.contains(m))
         && named(stderr_contains).iter().all(|m| stderr.contains(m))
@@ -358,7 +388,7 @@ async fn run_process(
                 true,
                 true,
                 vec![
-                    ("PENTA_TARGET", base),
+                    ("PENTA_TARGET", base.clone()),
                     ("PENTA_MODE", mode.as_str().to_string()),
                     ("HTTP_PROXY", proxy.to_string()),
                     ("http_proxy", proxy.to_string()),
@@ -402,6 +432,8 @@ async fn run_process(
     };
     let mut env_map = sandbox_env(&extra_env);
     env_map.insert("HOME".to_string(), dir.display().to_string());
+    let (deny_read, allow_read) = read_rules(env.workspace_root, &dir);
+    let before = newest_traffic_id(env.store);
     let profile = SandboxProfile {
         working_dir: dir,
         allow_network,
@@ -411,21 +443,31 @@ async fn run_process(
         max_output_bytes: SCRIPT_OUTPUT_BYTES,
         env_allowlist: env_map,
         proxy_only,
-        deny_read: Vec::new(),
-        allow_read: Vec::new(),
+        deny_read,
+        allow_read,
         egress: None,
     };
     let out = match run_sandboxed_command(&program, &args, &profile).await {
         Ok(o) => o,
         Err(e) => return Ok(Ran::Blocked(format!("the sandbox could not run it: {e}"))),
     };
-    let fired = process_oracle_fired(oracle, out.exit_code, &out.stdout, &out.stderr);
+    let fired = process_oracle_fired(oracle, out.exit_code, out.signal, &out.stdout, &out.stderr);
+    // What the run's own output says is the PoC's word. It counts when an exchange with the
+    // target was recorded while it ran (a script through the proxy), or when the operating
+    // system saw the signal the oracle names (a crash).
+    let exchange = exchange_since(env.store, before, &base);
+    let os_signal = matches!(
+        oracle,
+        PocOracle::ProcessExit { signal: Some(s), .. } if out.signal == Some(*s)
+    ) && poc.kind != PocKind::Script;
+    let self_reported = fired && exchange.is_none() && !os_signal;
     Ok(Ran::Done(RunLog {
         mode,
         fired,
+        self_reported,
         http_status: None,
         exit_code: Some(out.exit_code),
-        traffic_id: None,
+        traffic_id: exchange,
         elapsed_ms: out.duration_ms,
         summary: format!(
             "exit {}, {} stdout bytes, {} stderr bytes{}",
@@ -439,6 +481,26 @@ async fn run_process(
             }
         ),
     }))
+}
+
+fn newest_traffic_id(store: &WorkspaceStore) -> i64 {
+    store
+        .list_traffic(1)
+        .ok()
+        .and_then(|v| v.first().map(|t| t.id))
+        .unwrap_or(0)
+}
+
+/// The newest exchange recorded after `before` with the target's host and port.
+fn exchange_since(store: &WorkspaceStore, before: i64, base: &str) -> Option<i64> {
+    let url = Url::parse(base).ok()?;
+    let authority = format!("{}:{}", url.host_str()?, url.port_or_known_default()?);
+    store
+        .list_traffic(500)
+        .ok()?
+        .into_iter()
+        .find(|t| t.id > before && (t.host == authority || t.host == url.host_str().unwrap_or("")))
+        .map(|t| t.id)
 }
 
 /// How the runs and the control add up. `range` is the advisory check's verdict: `Some(true)`
@@ -464,6 +526,11 @@ fn classify(
         };
     }
     if fired == attacks.len() && !attacks.is_empty() {
+        if attacks.iter().any(|r| r.self_reported) {
+            return ReproStatus::Inconclusive {
+                reason: "the oracle is self-reported: the process said it worked, but no exchange with the target was recorded and the operating system saw no crash signal".into(),
+            };
+        }
         return ReproStatus::Reproduced { runs: n };
     }
     if fired > 0 {
@@ -875,6 +942,7 @@ mod tests {
             blobs: None,
             proxy_url: None,
             work_dir: &dir,
+            workspace_root: &dir,
             target_binary: None,
             affected: advisory,
             runs: DEFAULT_RUNS,
@@ -933,6 +1001,7 @@ mod tests {
                 ecosystem: "npm".into(),
                 package: "shopkit".into(),
                 introduced: Some("1.0.0".into()),
+                after: None,
                 fixed: Some("1.4.2".into()),
                 last_affected: None,
                 source: "osv".into(),
@@ -1001,6 +1070,7 @@ mod tests {
             blobs: None,
             proxy_url: None,
             work_dir: &dir,
+            workspace_root: &dir,
             target_binary: None,
             affected: None,
             runs: 3,
@@ -1037,6 +1107,7 @@ mod tests {
             traffic_id: None,
             elapsed_ms: 0,
             summary: String::new(),
+            self_reported: false,
         };
         let hits = vec![log(true), log(true), log(true)];
         assert!(matches!(
@@ -1063,6 +1134,120 @@ mod tests {
     }
 
     #[test]
+    fn a_process_that_only_says_it_worked_is_not_a_reproduction() {
+        let log = |fired, self_reported| RunLog {
+            mode: RunMode::Attack,
+            fired,
+            http_status: None,
+            exit_code: Some(0),
+            traffic_id: None,
+            elapsed_ms: 0,
+            summary: String::new(),
+            self_reported,
+        };
+        let said = vec![log(true, true), log(true, true), log(true, true)];
+        let status = classify(&said, Some(&log(false, false)), None, false);
+        match status {
+            ReproStatus::Inconclusive { reason } => {
+                assert!(reason.contains("self-reported"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let seen = vec![log(true, false), log(true, false), log(true, false)];
+        assert_eq!(
+            classify(&seen, Some(&log(false, false)), None, false),
+            ReproStatus::Reproduced { runs: 3 }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_program_that_prints_the_oracle_without_touching_the_target_is_inconclusive()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("penta-selfrep-{}", std::process::id()));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work)?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let base = serve(vulnerable).await;
+        let target = target_for(&base);
+        let policy = target_policy(&target);
+        let env = ReproEnv {
+            policy: &policy,
+            store: &store,
+            blobs: None,
+            proxy_url: None,
+            work_dir: &work,
+            workspace_root: &dir,
+            target_binary: None,
+            affected: None,
+            runs: 3,
+        };
+        let poc = parse_poc(
+            &PocSource::Binary(
+                b"#!/bin/sh\nif [ \"$PENTA_MODE\" = attack ]; then echo pwned; fi\n".to_vec(),
+            ),
+            Some(PocOracle::ProcessExit {
+                signal: None,
+                exit_code: Some(0),
+                stdout_contains: vec!["pwned".into()],
+                stderr_contains: vec![],
+                crash_fingerprint: None,
+            }),
+        )?;
+        let report = reproduce(&env, &poc, &target).await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        match report.status {
+            ReproStatus::Inconclusive { reason } => {
+                assert!(reason.contains("self-reported"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_poc_process_reads_its_run_folder_and_not_the_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ws = std::env::temp_dir().join(format!("penta-readrules-{}", std::process::id()));
+        let run = ws.join("poc-work").join("run");
+        std::fs::create_dir_all(&run)?;
+        std::fs::write(ws.join("secret.txt"), "workspace secret")?;
+        std::fs::write(run.join("input.txt"), "its own input")?;
+        let (deny_read, allow_read) = read_rules(&ws, &run);
+        let profile = SandboxProfile {
+            working_dir: run.clone(),
+            allow_network: false,
+            use_os_sandbox: true,
+            proxy_url: None,
+            timeout_secs: 20,
+            max_output_bytes: 4096,
+            env_allowlist: sandbox_env(&[]),
+            proxy_only: false,
+            deny_read,
+            allow_read,
+            egress: None,
+        };
+        let cat = |file: PathBuf| {
+            let profile = &profile;
+            async move { run_sandboxed_command("cat", &[file.display().to_string()], profile).await }
+        };
+        let own = cat(run.join("input.txt")).await?;
+        assert_eq!((own.exit_code, own.stdout.trim()), (0, "its own input"));
+        let other = cat(ws.join("secret.txt")).await?;
+        assert_ne!(other.exit_code, 0, "{other:?}");
+        assert!(!other.stdout.contains("secret"), "{other:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+        Ok(())
+    }
+
+    #[test]
+    fn the_scope_of_a_run_is_the_targets_published_port_and_no_other_loopback_port() {
+        let policy = target_policy(&target_for("http://127.0.0.1:40123"));
+        assert!(policy.in_scope("127.0.0.1:40123"));
+        assert!(!policy.in_scope("127.0.0.1:40124"));
+        assert!(!policy.in_scope("127.0.0.1:22"));
+    }
+
+    #[test]
     fn a_lead_and_a_missing_oracle_cannot_be_run() {
         let lead = PocArtifact::lead("CVE-2099-0001", "https://example.org/p", "osv");
         assert_eq!(lead.status, PocStatus::Lead);
@@ -1078,10 +1263,12 @@ mod tests {
             stderr_contains: vec!["boom".into()],
             crash_fingerprint: None,
         };
-        assert!(process_oracle_fired(&o, -1, "", "boom"));
-        assert!(process_oracle_fired(&o, 139, "", "boom"));
-        assert!(!process_oracle_fired(&o, 0, "", "boom"));
-        assert!(!process_oracle_fired(&o, -1, "", "quiet"));
+        assert!(process_oracle_fired(&o, -1, Some(11), "", "boom"));
+        // An exit code of 139 is a program's own choice, not the signal.
+        assert!(!process_oracle_fired(&o, 139, None, "", "boom"));
+        assert!(!process_oracle_fired(&o, -1, Some(6), "", "boom"));
+        assert!(!process_oracle_fired(&o, 0, None, "", "boom"));
+        assert!(!process_oracle_fired(&o, -1, Some(11), "", "quiet"));
     }
 
     #[tokio::test]
@@ -1096,6 +1283,7 @@ mod tests {
             blobs: None,
             proxy_url: None,
             work_dir: &dir,
+            workspace_root: &dir,
             target_binary: None,
             affected: None,
             runs: 3,

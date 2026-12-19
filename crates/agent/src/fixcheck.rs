@@ -132,7 +132,8 @@ pub enum HarnessError {
 /// source in an isolated step; tests use in-process servers.
 #[allow(async_fn_in_trait)]
 pub trait FixHarness {
-    async fn baseline(&self) -> Result<RunningTarget, HarnessError>;
+    /// The unpatched build, from `tree`: a copy of the source made for this run.
+    async fn baseline(&self, tree: &Path) -> Result<RunningTarget, HarnessError>;
     async fn patched(&self, patched_tree: &Path) -> Result<RunningTarget, HarnessError>;
     /// Factory reset of a running target.
     async fn reset(&self, target: &RunningTarget) -> Result<RunningTarget, HarnessError>;
@@ -148,7 +149,6 @@ pub struct DockerHarness {
     pub compose_yaml: String,
     /// Local image name the builds are tagged with.
     pub image: String,
-    pub source_dir: PathBuf,
     pub dockerfile: String,
     /// Let the build step reach the network (to fetch dependencies). Off by default.
     pub fetch_dependencies: bool,
@@ -194,11 +194,11 @@ impl DockerHarness {
 }
 
 impl FixHarness for DockerHarness {
-    async fn baseline(&self) -> Result<RunningTarget, HarnessError> {
+    async fn baseline(&self, tree: &Path) -> Result<RunningTarget, HarnessError> {
         lab::docker_available(&self.client)
             .await
             .map_err(|e| HarnessError::Unavailable(e.to_string()))?;
-        self.start(&self.source_dir, "baseline", "baseline").await
+        self.start(tree, "baseline", "baseline").await
     }
 
     async fn patched(&self, patched_tree: &Path) -> Result<RunningTarget, HarnessError> {
@@ -276,7 +276,14 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     walk(src, dst, &mut 0, &mut 0)
 }
 
-async fn git_apply(tree: &Path, patch_file: &Path, check_only: bool) -> Result<(), String> {
+async fn git_apply(
+    workspace_root: &Path,
+    tree: &Path,
+    patch_file: &Path,
+    check_only: bool,
+) -> Result<(), String> {
+    let work = patch_file.parent().unwrap_or(tree);
+    let (deny_read, allow_read) = crate::repro::read_rules(workspace_root, work);
     let mut args = vec!["apply".to_string()];
     if check_only {
         args.push("--check".into());
@@ -290,15 +297,24 @@ async fn git_apply(tree: &Path, patch_file: &Path, check_only: bool) -> Result<(
         proxy_url: None,
         timeout_secs: 60,
         max_output_bytes: 64 * 1024,
-        env_allowlist: [(
-            "PATH".to_string(),
-            "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_string(),
-        )]
+        // `git apply` looks for a repository in every folder above the tree, which includes
+        // the workspace folder it may not read; naming a repository that is not there stops
+        // the search.
+        env_allowlist: [
+            (
+                "PATH".to_string(),
+                "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_string(),
+            ),
+            (
+                "GIT_DIR".to_string(),
+                work.join("no-repository").display().to_string(),
+            ),
+        ]
         .into_iter()
         .collect(),
         proxy_only: false,
-        deny_read: Vec::new(),
-        allow_read: Vec::new(),
+        deny_read,
+        allow_read,
         egress: None,
     };
     let out = run_sandboxed_command("git", &args, &profile)
@@ -313,6 +329,7 @@ async fn git_apply(tree: &Path, patch_file: &Path, check_only: bool) -> Result<(
 
 /// Apply `patch` to a copy of `source` inside `work`; the copy's path.
 pub async fn apply_patch_copy(
+    workspace_root: &Path,
     source: &Path,
     patch: &str,
     work: &Path,
@@ -324,10 +341,10 @@ pub async fn apply_patch_copy(
     std::fs::write(&patch_file, patch).map_err(|e| FixStatus::PatchDoesNotApply {
         reason: e.to_string(),
     })?;
-    git_apply(&tree, &patch_file, true)
+    git_apply(workspace_root, &tree, &patch_file, true)
         .await
         .map_err(|reason| FixStatus::PatchDoesNotApply { reason })?;
-    git_apply(&tree, &patch_file, false)
+    git_apply(workspace_root, &tree, &patch_file, false)
         .await
         .map_err(|reason| FixStatus::PatchDoesNotApply { reason })?;
     Ok(tree)
@@ -355,7 +372,14 @@ pub async fn verify_fix<H: FixHarness>(
         Err(reason) => return Ok(FixCheckReport::new(FixStatus::PatchRejected { reason })),
     };
     std::fs::create_dir_all(input.work_dir).map_err(|e| ReproError::Invalid(e.to_string()))?;
-    let tree = match apply_patch_copy(input.source_dir, input.patch, input.work_dir).await {
+    let tree = match apply_patch_copy(
+        env.workspace_root,
+        input.source_dir,
+        input.patch,
+        input.work_dir,
+    )
+    .await
+    {
         Ok(t) => t,
         Err(status) => {
             let mut r = FixCheckReport::new(status);
@@ -367,7 +391,13 @@ pub async fn verify_fix<H: FixHarness>(
     report.applies = true;
     report.files = files;
 
-    let baseline_target = match harness.baseline().await {
+    let base_tree = input.work_dir.join("baseline");
+    let _ = std::fs::remove_dir_all(&base_tree);
+    if let Err(reason) = copy_tree(input.source_dir, &base_tree) {
+        report.status = FixStatus::BuildFailed { reason };
+        return Ok(report);
+    }
+    let baseline_target = match harness.baseline(&base_tree).await {
         Ok(t) => t,
         Err(e) => {
             report.status = harness_blocked(e);
@@ -636,10 +666,15 @@ mod tests {
     struct InProcess {
         reset_regresses: bool,
         no_lab: bool,
+        /// The tree the unpatched build was given.
+        baseline_tree: std::sync::Mutex<Option<PathBuf>>,
     }
 
     impl FixHarness for InProcess {
-        async fn baseline(&self) -> Result<RunningTarget, HarnessError> {
+        async fn baseline(&self, tree: &Path) -> Result<RunningTarget, HarnessError> {
+            if let Ok(mut seen) = self.baseline_tree.lock() {
+                *seen = Some(tree.to_path_buf());
+            }
             if self.no_lab {
                 return Err(HarnessError::Unavailable("docker is not installed".into()));
             }
@@ -722,6 +757,7 @@ mod tests {
             blobs: None,
             proxy_url: None,
             work_dir: &fx.dir,
+            workspace_root: &fx.dir,
             target_binary: None,
             affected: None,
             runs: 3,
@@ -746,14 +782,23 @@ mod tests {
         InProcess {
             reset_regresses: false,
             no_lab: false,
+            baseline_tree: std::sync::Mutex::new(None),
         }
     }
 
     #[tokio::test]
     async fn a_patch_that_closes_the_hole_without_breaking_anything_earns_l4() {
         let fx = fixture("good");
-        let r = run(&fx, &patch_to("parameterized"), &ok_harness(), true).await;
+        let harness = ok_harness();
+        let r = run(&fx, &patch_to("parameterized"), &harness, true).await;
         assert_eq!(r.status, FixStatus::Verified, "{r:?}");
+        // The unpatched build reads a copy, never the source folder it was given.
+        let seen = harness.baseline_tree.lock().ok().and_then(|g| g.clone());
+        assert!(
+            seen.as_ref()
+                .is_some_and(|t| t != &fx.dir.join("src") && t.starts_with(fx.dir.join("work"))),
+            "{seen:?}"
+        );
         assert_eq!(r.level, Some(PoeLevel::L4));
         assert!(r.applies && r.benign_after.iter().all(|b| b.passed));
         assert!(matches!(
@@ -809,6 +854,7 @@ mod tests {
             &InProcess {
                 reset_regresses: true,
                 no_lab: false,
+                baseline_tree: std::sync::Mutex::new(None),
             },
             true,
         )
@@ -856,6 +902,7 @@ mod tests {
             &InProcess {
                 reset_regresses: false,
                 no_lab: true,
+                baseline_tree: std::sync::Mutex::new(None),
             },
             true,
         )
