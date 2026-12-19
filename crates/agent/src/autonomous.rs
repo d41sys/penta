@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::{
-    Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, FindingTriageRecord,
-    HeaderList, HypothesisRecord, LlmTurnRecord, PocReplayRecord, WorkspaceStore,
+    Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
+    HypothesisRecord, LlmTurnRecord, WorkspaceStore,
 };
 use plugins::mcp_http::RemoteMcpServerConfig;
 use policy::{
@@ -33,7 +33,6 @@ use thiserror::Error;
 use url::Url;
 
 use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
-use crate::fingerprint::compute_finding_fingerprint;
 use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
 };
@@ -43,10 +42,10 @@ use crate::llm::{
     ReasoningEffort, build_llm_http_client, read_bounded_json_response,
 };
 use crate::pool::{AgentStreamChunk, PoolTurnTelemetry, StreamCallback, stream_http_completion};
+use crate::proof_gate::{GateContext, GateError, GateOutcome, parse_submission, submit_finding};
 use crate::skills::list_playbook_skills;
 use crate::tool_args;
 use crate::vault::{AuthRole, CredentialVault};
-use crate::verifier::{FindingStage, HttpPocSpec, verify_http_poc};
 
 const MAX_SKILLS_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_TASK_GOALS_PROMPT_BYTES: usize = 4 * 1024;
@@ -557,6 +556,8 @@ pub struct AutonomousContext<'a> {
 #[derive(Clone, Default)]
 pub struct AutonomousRunOptions {
     pub workspace_dir: Option<PathBuf>,
+    /// Source tree the agent is reviewing; findings may cite lines from it as evidence.
+    pub repo_root: Option<PathBuf>,
     pub pacer: Option<Arc<EgressPacer>>,
     pub stream_callback: Option<StreamCallback>,
     pub remote_mcp: Option<Arc<RemoteMcpRegistry>>,
@@ -698,6 +699,7 @@ impl fmt::Debug for AutonomousRunOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AutonomousRunOptions")
             .field("workspace_dir", &self.workspace_dir)
+            .field("repo_root", &self.repo_root)
             .field("pacer", &self.pacer)
             .field(
                 "stream_callback",
@@ -725,6 +727,12 @@ impl AutonomousRunOptions {
     #[must_use]
     pub fn with_workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.workspace_dir = Some(dir.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_repo_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.repo_root = Some(dir.into());
         self
     }
 
@@ -898,22 +906,77 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "verify_poc".to_string(),
-            description: "Run the deterministic PoC Verifier Gate against a candidate vulnerability. Only findings that pass replay are promoted to Verified.".to_string(),
+            description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "finding_id": { "type": "string" },
                     "title": { "type": "string" },
-                    "severity": { "type": "string" },
-                    "vuln_class": { "type": "string" },
+                    "cwe": { "type": "string", "description": "e.g. CWE-79" },
                     "summary": { "type": "string" },
-                    "method": { "type": "string", "default": "GET" },
-                    "url": { "type": "string" },
-                    "role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] },
-                    "expected_status": { "type": "integer" },
-                    "expected_body_substring": { "type": "string" }
+                    "cvss_metrics": {
+                        "type": "object",
+                        "description": "CVSS v4.0 base metric letters",
+                        "properties": {
+                            "AV": { "enum": ["N", "A", "L", "P"] },
+                            "AC": { "enum": ["L", "H"] },
+                            "AT": { "enum": ["N", "P"] },
+                            "PR": { "enum": ["N", "L", "H"] },
+                            "UI": { "enum": ["N", "P", "A"] },
+                            "VC": { "enum": ["H", "L", "N"] },
+                            "VI": { "enum": ["H", "L", "N"] },
+                            "VA": { "enum": ["H", "L", "N"] },
+                            "SC": { "enum": ["H", "L", "N"] },
+                            "SI": { "enum": ["H", "L", "N"] },
+                            "SA": { "enum": ["H", "L", "N"] }
+                        },
+                        "required": ["AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA"]
+                    },
+                    "attack": { "$ref": "#/$defs/request" },
+                    "control": { "$ref": "#/$defs/request" },
+                    "oracle": {
+                        "type": "object",
+                        "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | all {oracles}",
+                        "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "all"] } },
+                        "required": ["type"]
+                    },
+                    "evidence": {
+                        "type": "object",
+                        "description": "At least one item. Checked in code before the PoC runs.",
+                        "properties": {
+                            "traffic_ids": { "type": "array", "items": { "type": "integer" } },
+                            "code_refs": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": { "type": "string" },
+                                        "line_start": { "type": "integer" },
+                                        "line_end": { "type": "integer" },
+                                        "excerpt": { "type": "string" }
+                                    },
+                                    "required": ["path", "line_start", "line_end", "excerpt"]
+                                }
+                            },
+                            "blob_hashes": { "type": "array", "items": { "type": "string" } }
+                        }
+                    },
+                    "counterevidence": { "type": "string", "description": "What was checked that could show this is a false positive. Required to pass L2." }
                 },
-                "required": ["finding_id", "title", "severity", "vuln_class", "summary", "url", "expected_status", "expected_body_substring"]
+                "$defs": {
+                    "request": {
+                        "type": "object",
+                        "properties": {
+                            "method": { "type": "string" },
+                            "url": { "type": "string" },
+                            "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                            "body": { "type": "string" },
+                            "role": { "type": "string", "enum": ["anon", "user_a", "user_b", "admin"] }
+                        },
+                        "required": ["method", "url"]
+                    }
+                },
+                "required": ["finding_id", "title", "cwe", "cvss_metrics", "attack", "control", "oracle", "evidence", "counterevidence"]
             }),
         },
         ToolSchema {
@@ -1548,6 +1611,7 @@ pub async fn run_autonomous_loop_with_options(
                     pacer.as_ref(),
                     ctx,
                     options.remote_mcp.as_deref(),
+                    options.repo_root.as_deref(),
                     &mut store_fault,
                 ) => Some(outcome),
                 () = cancellation(cancel) => None,
@@ -1627,6 +1691,7 @@ async fn execute_agent_tool(
     pacer: &EgressPacer,
     ctx: &AutonomousContext<'_>,
     remote_mcp: Option<&RemoteMcpRegistry>,
+    repo_root: Option<&Path>,
     store_fault: &mut Option<String>,
 ) -> (String, Option<FindingRecord>) {
     let policy = ctx.policy;
@@ -1777,136 +1842,54 @@ async fn execute_agent_tool(
             Err(e) => (format!("list_assets error: {e}"), None),
         },
         "verify_poc" => {
-            let finding_id = call.arguments["finding_id"]
-                .as_str()
-                .unwrap_or("F-AUTO")
-                .to_string();
-            let title = call.arguments["title"]
-                .as_str()
-                .unwrap_or("Untitled Finding")
-                .to_string();
-            let severity = call.arguments["severity"]
-                .as_str()
-                .unwrap_or("medium")
-                .to_string();
-            let vuln_class = call.arguments["vuln_class"]
-                .as_str()
-                .unwrap_or("CWE-000")
-                .to_string();
-            let summary = call.arguments["summary"].as_str().unwrap_or("").to_string();
-            let method = call.arguments["method"]
-                .as_str()
-                .unwrap_or("GET")
-                .to_string();
-            let Some(url) = call.arguments["url"].as_str() else {
-                return ("error: missing 'url'".to_string(), None);
+            let mut parsed = match parse_submission(&call.arguments) {
+                Ok(p) => p,
+                Err(e) => return (format!("verify_poc error: {e}"), None),
             };
-            let expected_status = call.arguments["expected_status"]
-                .as_u64()
-                .and_then(|s| u16::try_from(s).ok())
-                .unwrap_or(200);
-            let expected_sub = call.arguments["expected_body_substring"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-
-            let mut headers = BTreeMap::new();
-            if let Some(role_str) = call.arguments["role"].as_str()
-                && let Some(role) = parse_role(role_str)
-                && let Ok((hk, hv)) = vault.header_for_role(role)
-            {
-                headers.insert(hk, hv);
-            }
-
-            let spec = HttpPocSpec {
-                method,
-                url: url.to_string(),
-                headers,
-                body: None,
-                expected_status,
-                expected_body_substring: expected_sub,
-            };
-            match verify_http_poc(policy, &spec, proxy_url).await {
-                Ok(outcome) => {
-                    let stage = FindingStage::Candidate.promote_if_replayed(outcome.passed);
-                    if stage == FindingStage::Verified {
-                        let fp = compute_finding_fingerprint(
-                            &vuln_class,
-                            reqwest::Url::parse(url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(ToString::to_string))
-                                .as_deref()
-                                .unwrap_or("workspace"),
-                            url,
-                        );
-                        let finding = FindingRecord {
-                            id: finding_id.clone(),
-                            title: title.clone(),
-                            severity,
-                            vuln_class,
-                            status: "verified".to_string(),
-                            asset_id: None,
-                            traffic_id: None,
-                            summary,
-                            poc_script: Some(outcome.curl_command.clone()),
-                            created_at_ms: now_ms(),
-                        };
-                        if let Err(e) = store.upsert_finding(&finding) {
-                            return (store_failed(store_fault, "the finding", &e), None);
+            for (req, role) in [
+                (&mut parsed.proof.attack, parsed.attack_role.as_deref()),
+                (&mut parsed.proof.control, parsed.control_role.as_deref()),
+            ] {
+                if let Some(role_str) = role {
+                    let Some(role) = parse_role(role_str) else {
+                        return (format!("verify_poc error: unknown role '{role_str}'"), None);
+                    };
+                    match vault.header_for_role(role) {
+                        Ok((hk, hv)) => {
+                            req.headers.insert(hk, hv);
                         }
-                        if let Err(e) = store.upsert_finding_triage(&FindingTriageRecord {
-                            finding_id: finding_id.clone(),
-                            fingerprint: fp,
-                            poe_level: "L3".to_string(),
-                            triage_status: "confirmed".to_string(),
-                            verification_note: "Verified by deterministic PoC replay.".to_string(),
-                            updated_at_ms: now_ms(),
-                        }) {
-                            return (store_failed(store_fault, "the finding triage", &e), None);
-                        }
-                        // Pinned from writing the evidence until the row names it.
-                        let pin = domain::blobs::pin();
-                        let evidence_blob_hash = match blobs {
-                            Some(b) => match b.put(outcome.evidence_excerpt.as_bytes(), &pin) {
-                                Ok(hash) => Some(hash),
-                                Err(e) => {
-                                    return (
-                                        store_failed(store_fault, "the PoC evidence", &e),
-                                        None,
-                                    );
-                                }
-                            },
-                            None => None,
-                        };
-                        if let Err(e) = store.record_poc_replay(&PocReplayRecord {
-                            id: 0,
-                            finding_id,
-                            timestamp_ms: now_ms(),
-                            passed: true,
-                            exit_code: 0,
-                            evidence_blob_hash,
-                        }) {
-                            return (store_failed(store_fault, "the PoC replay", &e), None);
-                        }
-                        drop(pin);
-                        bus.publish(Actor::Agent, EventKind::FindingVerified, &title);
-                        (
-                            format!(
-                                "VERIFIED: status={} curl={}",
-                                outcome.observed_status, outcome.curl_command
-                            ),
-                            Some(finding),
-                        )
-                    } else {
-                        (
-                            format!(
-                                "NOT_VERIFIED: status={} did not satisfy PoC oracle",
-                                outcome.observed_status
-                            ),
-                            None,
-                        )
+                        Err(e) => return (format!("verify_poc error: {e}"), None),
                     }
                 }
+            }
+            let ctx = GateContext {
+                policy,
+                store,
+                blobs,
+                repo_root,
+                proxy_url,
+                now_ms: now_ms(),
+            };
+            match submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await {
+                Ok(GateOutcome::Verified { finding, report }) => {
+                    bus.publish(Actor::Agent, EventKind::FindingVerified, &finding.title);
+                    (
+                        format!(
+                            "VERIFIED {}: attack HTTP {}, control HTTP {} did not satisfy the oracle, replay held. curl={}",
+                            report.level.as_str(),
+                            report.attack.status,
+                            report.control.as_ref().map_or(0, |c| c.status),
+                            report.curl_command
+                        ),
+                        Some(finding),
+                    )
+                }
+                Ok(GateOutcome::Dismissed { reason, .. }) => {
+                    (format!("DISMISSED: {}", reason.note()), None)
+                }
+                Err(
+                    e @ (GateError::Store(_) | GateError::Blob(_) | GateError::Serde(_)),
+                ) => (store_failed(store_fault, "the finding", &e), None),
                 Err(e) => (format!("verify_poc error: {e}"), None),
             }
         }
@@ -4027,7 +4010,7 @@ mod tests {
             }),
         };
         let (diff_out, _) =
-            execute_agent_tool(&diff_call, nonce, &pacer, &ctx, None, &mut None).await;
+            execute_agent_tool(&diff_call, nonce, &pacer, &ctx, None, None, &mut None).await;
         assert!(diff_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(diff_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -4037,7 +4020,7 @@ mod tests {
             arguments: json!({}),
         };
         let (assets_out, _) =
-            execute_agent_tool(&assets_call, nonce, &pacer, &ctx, None, &mut None).await;
+            execute_agent_tool(&assets_call, nonce, &pacer, &ctx, None, None, &mut None).await;
         assert!(assets_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(assets_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -4051,7 +4034,7 @@ mod tests {
                     "outcome": "no_issue_found",
                 }),
             };
-            let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None, &mut None).await;
+            let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None, None, &mut None).await;
         }
         assert_eq!(store.list_coverage_entries()?.len(), 5);
 
@@ -4064,7 +4047,7 @@ mod tests {
                 "outcome": "needs_followup",
             }),
         };
-        let _ = execute_agent_tool(&recheck, nonce, &pacer, &ctx, None, &mut None).await;
+        let _ = execute_agent_tool(&recheck, nonce, &pacer, &ctx, None, None, &mut None).await;
         let cov = store.list_coverage_entries()?;
         assert_eq!(
             cov.len(),

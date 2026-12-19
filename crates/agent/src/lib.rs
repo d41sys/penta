@@ -6,6 +6,8 @@ pub mod acp_client;
 pub mod attack_chain;
 pub mod autonomous;
 pub mod compaction;
+pub mod cti_refresh;
+pub mod evidence;
 pub mod fingerprint;
 pub mod guardrails;
 pub mod ingest;
@@ -14,6 +16,7 @@ pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
 pub mod pool;
+pub mod proof_gate;
 pub mod routing;
 pub mod self_debug;
 pub mod side_question;
@@ -21,6 +24,8 @@ pub mod skill_packages;
 pub mod skills;
 pub mod tabletop;
 mod tool_args;
+#[cfg(test)]
+mod test_support;
 pub mod vault;
 pub mod verifier;
 pub mod workbench_settings;
@@ -49,6 +54,14 @@ pub use autonomous::{
     run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
 };
 pub use compaction::CompactionReport;
+pub use cti_refresh::{
+    CATALOG_MAX_AGE_MS, EPSS_FEED_URL, KEV_FEED_URL, RefreshError, RefreshReport, refresh_epss,
+    refresh_kev,
+};
+pub use evidence::{
+    CodeRef, EvidenceClaim, EvidenceError, MAX_BLOB_HASHES, MAX_CODE_REF_LINES, MAX_CODE_REFS,
+    MAX_TRAFFIC_IDS, check_evidence,
+};
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
@@ -75,6 +88,10 @@ pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
+};
+pub use proof_gate::{
+    DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedSubmission,
+    parse_submission, submit_finding,
 };
 pub use routing::{
     BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
@@ -107,7 +124,10 @@ pub use tabletop::{
     builtin_tabletop_scenarios,
 };
 pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
-pub use verifier::{FindingStage, HttpPocSpec, PocReplayOutcome, VerifyError, verify_http_poc};
+pub use verifier::{
+    DismissalReason, FindingStage, Observation, Oracle, PocProof, PocRequest, ProofLevel,
+    ProofReport, VerifyError, run_proof, send_once, verify_fix,
+};
 pub use workbench_settings::{
     AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
     AgentWorkbenchSettings, ChatPresentationPrefs, CustomAgentSpec, MAX_CUSTOM_AGENTS,
@@ -122,16 +142,25 @@ mod tests {
     use policy::{ActionRisk, PolicyDecision, ScopePolicy};
     use serde_json::json;
 
-    #[test]
-    fn candidate_finding_requires_passing_poc_before_verification() {
-        assert_eq!(
-            FindingStage::Candidate.promote_if_replayed(false),
-            FindingStage::Candidate
-        );
-        assert_eq!(
-            FindingStage::Candidate.promote_if_replayed(true),
-            FindingStage::Verified
-        );
+    /// The exchange the autonomous test's finding cites as evidence.
+    fn seed_traffic(store: &WorkspaceStore) -> Result<i64, Box<dyn std::error::Error>> {
+        Ok(store.record_traffic(&domain::TrafficRecord {
+            id: 0,
+            timestamp_ms: 1,
+            method: "GET".to_string(),
+            host: "127.0.0.1".to_string(),
+            path: "/api/invoices/102".to_string(),
+            status_code: 200,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            scheme: domain::TrafficScheme::Http,
+            tool: domain::TrafficTool::default(),
+            http_version: String::new(),
+            state: domain::TrafficState::default(),
+            state_reason: String::new(),
+        })?)
     }
 
     #[test]
@@ -258,14 +287,31 @@ mod tests {
                                         "arguments": json!({
                                             "finding_id": "F-AUTO-IDOR",
                                             "title": "Autonomous IDOR on /api/invoices/102",
-                                            "severity": "high",
-                                            "vuln_class": "CWE-639",
+                                            "cwe": "CWE-639",
+                                            "cvss_metrics": {
+                                                "AV": "N", "AC": "L", "AT": "N", "PR": "L", "UI": "N",
+                                                "VC": "H", "VI": "L", "VA": "N",
+                                                "SC": "N", "SI": "N", "SA": "N"
+                                            },
                                             "summary": "UserA accessed UserB invoice #102",
-                                            "method": "GET",
-                                            "url": format!("{lab_url_for_llm}/api/invoices/102"),
-                                            "role": "user_a",
-                                            "expected_status": 200,
-                                            "expected_body_substring": "PENTA{idor_verified_102}"
+                                            "attack": {
+                                                "method": "GET",
+                                                "url": format!("{lab_url_for_llm}/api/invoices/102"),
+                                                "role": "user_a"
+                                            },
+                                            "control": {
+                                                "method": "GET",
+                                                "url": format!("{lab_url_for_llm}/api/invoices/102")
+                                            },
+                                            "oracle": {
+                                                "type": "all",
+                                                "oracles": [
+                                                    { "type": "status", "status": 200 },
+                                                    { "type": "body_regex", "pattern": "PENTA\\{idor_verified_102\\}" }
+                                                ]
+                                            },
+                                            "evidence": { "traffic_ids": [1] },
+                                            "counterevidence": "Anonymous request to the same URL is refused, so the response is not public."
                                         }).to_string()
                                     }
                                 }]
@@ -294,6 +340,7 @@ mod tests {
 
         let policy = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
         let store = WorkspaceStore::open_in_memory()?;
+        assert_eq!(seed_traffic(&store)?, 1);
         let bus = EventBus::new();
         let mut vault = CredentialVault::generate_ephemeral();
         vault.store_role_secret(
@@ -340,10 +387,20 @@ mod tests {
         assert!(summary.final_answer.contains("Verified high-severity IDOR"));
         assert_eq!(store.list_llm_turns("sess-idor-live")?.len(), 3);
         assert_eq!(store.list_poc_replays("F-AUTO-IDOR")?.len(), 1);
+        let triage = store.list_finding_triages()?;
+        assert_eq!(triage[0].poe_level, "L3");
+        let vectors = store.list_finding_cvss4_vectors()?;
+        assert_eq!(
+            vectors[0].vector,
+            "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:L/VA:N/SC:N/SI:N/SA:N"
+        );
+        // Severity is computed from the metrics, never typed in by the model.
+        assert_eq!(summary.verified_findings[0].severity, "high");
 
         // 3. Replay the exact recorded LLM session offline against the lab deterministically!
         let replay_backend = ReplayLlmBackend::from_store(&store, "sess-idor-live")?;
         let replay_store = WorkspaceStore::open_in_memory()?;
+        assert_eq!(seed_traffic(&replay_store)?, 1);
         let mut replay_cfg = AutonomousConfig::new("sess-idor-replay");
         replay_cfg.record_turns = false;
         let replayed = run_autonomous_loop(

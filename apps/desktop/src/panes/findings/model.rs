@@ -16,10 +16,10 @@ use agent::{
 use domain::{
     AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
     FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
-    SlaPolicy, WorkspaceStore, default_cvss4_for_finding, enrich_findings,
-    enrich_findings_with_retests, export_attestation_markdown, export_executive_report_html,
-    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_pdf,
-    export_findings_sarif, finding_is_open, redact_enriched_findings,
+    SlaPolicy, WorkspaceStore, enrich_findings, enrich_findings_with_retests,
+    export_attestation_markdown, export_executive_report_html, export_findings_csv,
+    export_findings_json, export_findings_markdown, export_findings_pdf, export_findings_sarif,
+    finding_is_open, redact_enriched_findings,
 };
 use protect::SecretScanner;
 use proxy::ReplayResponse;
@@ -190,8 +190,9 @@ pub struct IssueRow {
     pub path: Option<String>,
     pub evidence: Vec<FindingEvidenceRecord>,
     pub retests: Vec<FindingRetestRecord>,
-    pub cvss_score: f64,
-    pub cvss_vector: String,
+    /// Computed from the finding's stored base metrics; `None` when it has none.
+    pub cvss_score: Option<f64>,
+    pub cvss_vector: Option<String>,
     /// When the finding, its triage, evidence or a retest last changed.
     pub updated_ms: i64,
     pub lane: FindingLane,
@@ -526,6 +527,16 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             .or_default()
             .push(rt);
     }
+    let cvss_map: HashMap<String, domain::export::CvssV4Score> = store
+        .list_finding_cvss4_vectors()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter_map(|r| {
+            domain::export::validate_cvss4_vector(&r.vector)
+                .ok()
+                .map(|s| (r.finding_id, s))
+        })
+        .collect();
     let mut locations: BTreeMap<i64, Option<(String, String)>> = BTreeMap::new();
 
     let mut rows = findings
@@ -587,7 +598,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                     computed_fp,
                 ),
             };
-            let cvss = default_cvss4_for_finding(&finding.vuln_class, &finding.severity);
+            let cvss = cvss_map.get(&finding.id);
             let evidence = evidence_map.remove(&finding.id).unwrap_or_default();
             let retests = retest_map.remove(&finding.id).unwrap_or_default();
             let updated_ms = evidence
@@ -609,8 +620,8 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 path,
                 evidence,
                 retests,
-                cvss_score: cvss.score,
-                cvss_vector: cvss.vector,
+                cvss_score: cvss.map(|c| c.score),
+                cvss_vector: cvss.map(|c| c.vector.clone()),
                 updated_ms,
             })
         })
@@ -1152,7 +1163,10 @@ pub fn render_redacted_export(
     let evidence = store
         .list_finding_evidence(None)
         .map_err(|e| e.to_string())?;
-    let enriched = enrich_findings(&findings, &triages, &evidence);
+    let cvss4 = store
+        .list_finding_cvss4_vectors()
+        .map_err(|e| e.to_string())?;
+    let enriched = enrich_findings(&findings, &triages, &evidence, &cvss4);
     let rendered = match format {
         ExportFormat::Html => {
             let coverage = store
@@ -1171,7 +1185,8 @@ pub fn render_redacted_export(
             let retests = store
                 .list_finding_retests(None)
                 .map_err(|e| e.to_string())?;
-            let enriched = enrich_findings_with_retests(&findings, &triages, &evidence, &retests);
+            let enriched =
+                enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
             return render_laid_out(store, workspace_name, scope, format, &enriched);
         }
     };

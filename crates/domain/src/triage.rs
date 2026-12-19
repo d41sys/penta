@@ -1281,6 +1281,161 @@ pub fn compute_triage_priority(
     })
 }
 
+/// EPSS probability at or above which exploitation is treated as having a public proof of
+/// concept (SSVC "poc"). A policy choice, not a standard value.
+pub const SSVC_EPSS_POC_THRESHOLD: f64 = 0.10;
+
+/// SSVC exploitation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exploitation {
+    None,
+    Poc,
+    Active,
+}
+
+/// SSVC decision, lowest to highest urgency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SsvcDecision {
+    Track,
+    #[serde(rename = "Track*")]
+    TrackStar,
+    Attend,
+    Act,
+}
+
+impl SsvcDecision {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Track => "Track",
+            Self::TrackStar => "Track*",
+            Self::Attend => "Attend",
+            Self::Act => "Act",
+        }
+    }
+
+    const fn lowered(self) -> Self {
+        match self {
+            Self::Act => Self::Attend,
+            Self::Attend => Self::TrackStar,
+            Self::TrackStar | Self::Track => Self::Track,
+        }
+    }
+}
+
+/// Facts that drive [`compute_priority`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PriorityInputs {
+    /// Computed CVSS v4.0 base score; `None` when the finding has no stored metrics.
+    pub cvss: Option<f64>,
+    pub in_kev: bool,
+    pub epss: Option<EpssScore>,
+    pub exposure: ExposureFactor,
+    /// Exploitable remotely with no preconditions and no user, so a script can run it at scale.
+    pub automatable: bool,
+    /// Total control or total disclosure of the vulnerable system.
+    pub technical_impact_total: bool,
+}
+
+/// Deterministic priority: tier from the weighted score, decision from the SSVC table.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Priority {
+    pub tier: PriorityTier,
+    pub ssvc: SsvcDecision,
+    pub exploitation: Exploitation,
+    pub score: u8,
+    pub inputs: PriorityInputs,
+}
+
+fn severity_for_cvss(score: Option<f64>) -> TriageSeverity {
+    match score {
+        Some(s) if s >= 9.0 => TriageSeverity::Critical,
+        Some(s) if s >= 7.0 => TriageSeverity::High,
+        Some(s) if s >= 4.0 => TriageSeverity::Medium,
+        Some(s) if s > 0.0 => TriageSeverity::Low,
+        _ => TriageSeverity::Info,
+    }
+}
+
+/// Fixed SSVC table over exploitation, automatable and technical impact. Exposure then lowers
+/// the decision one step for a target that is only reachable locally.
+const fn ssvc_decision(
+    exploitation: Exploitation,
+    automatable: bool,
+    total_impact: bool,
+    exposure: ExposureFactor,
+) -> SsvcDecision {
+    let base = match (exploitation, automatable, total_impact) {
+        (Exploitation::Active, true, true) => SsvcDecision::Act,
+        (Exploitation::Active, true, false)
+        | (Exploitation::Active | Exploitation::Poc, false, true)
+        | (Exploitation::Poc, true, true) => SsvcDecision::Attend,
+        (Exploitation::Active, false, false)
+        | (Exploitation::Poc, true, false)
+        | (Exploitation::None, true, true) => SsvcDecision::TrackStar,
+        (Exploitation::Poc, false, false)
+        | (Exploitation::None, true, false)
+        | (Exploitation::None, false, _) => SsvcDecision::Track,
+    };
+    match exposure {
+        ExposureFactor::LocalOnly => base.lowered(),
+        _ => base,
+    }
+}
+
+/// Combine CVSS, KEV listing, EPSS and exposure into a tier and an SSVC decision. Pure: the same
+/// inputs give the same answer. KEV listing means active exploitation; EPSS at or above
+/// [`SSVC_EPSS_POC_THRESHOLD`] means a proof of concept is likely public.
+#[must_use]
+pub fn compute_priority(inputs: &PriorityInputs) -> Priority {
+    let exploitation = if inputs.in_kev {
+        Exploitation::Active
+    } else if inputs
+        .epss
+        .is_some_and(|e| e.value() >= SSVC_EPSS_POC_THRESHOLD)
+    {
+        Exploitation::Poc
+    } else {
+        Exploitation::None
+    };
+    let ssvc = ssvc_decision(
+        exploitation,
+        inputs.automatable,
+        inputs.technical_impact_total,
+        inputs.exposure,
+    );
+    let epss_points = inputs.epss.map_or(0, |e| (e.value() * 15.0).round() as u8);
+    let severity = severity_for_cvss(inputs.cvss);
+    let score = severity
+        .base_weight()
+        .saturating_add(if inputs.in_kev { 25 } else { 0 })
+        .saturating_add(epss_points)
+        .saturating_add(inputs.exposure.points())
+        .min(100);
+    let by_score = if score >= 80 || (inputs.in_kev && severity >= TriageSeverity::High) {
+        PriorityTier::P0Critical
+    } else if score >= 60 {
+        PriorityTier::P1High
+    } else if score >= 35 {
+        PriorityTier::P2Medium
+    } else {
+        PriorityTier::P3Low
+    };
+    let floor = match ssvc {
+        SsvcDecision::Act => PriorityTier::P0Critical,
+        SsvcDecision::Attend => PriorityTier::P1High,
+        SsvcDecision::TrackStar | SsvcDecision::Track => PriorityTier::P3Low,
+    };
+    Priority {
+        tier: by_score.max(floor),
+        ssvc,
+        exploitation,
+        score,
+        inputs: *inputs,
+    }
+}
+
 /// Compute SLA deadline, age, and staleness state for a finding at `now_epoch_secs`.
 #[must_use]
 pub fn evaluate_sla_staleness(

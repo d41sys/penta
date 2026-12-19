@@ -1,0 +1,46 @@
+//! Local HTTP server for tests that need a target.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// What a test server answers: status, body and a delay before answering.
+pub type Reply = (u16, String, Duration);
+
+/// Serve every connection on a local port; `handler(request_target, nth_request)` decides
+/// the reply. The task ends with the test runtime.
+pub async fn serve<F>(handler: F) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>>
+where
+    F: Fn(&str, usize) -> Reply + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = Arc::clone(&handler);
+            let nth = count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let target = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body, delay) = handler(&target, nth);
+                tokio::time::sleep(delay).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    Ok(addr)
+}
