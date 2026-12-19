@@ -54,11 +54,11 @@ use crate::refute::{
     submit_verdict_schema, without_method_override,
 };
 use crate::skills::list_playbook_skills;
-use crate::taint::{TaintState, TaintSummary, tool_risk};
 use crate::swarm::{
     AgentId, COORDINATOR_TOOLS, Delegator, Inbox, SharedBudget, coordinator_tool,
     coordinator_tool_schemas,
 };
+use crate::taint::{TaintState, TaintSummary, tool_risk};
 use crate::tool_args;
 use crate::vault::{AuthRole, CredentialVault};
 use crate::verifier::{is_sensitive_header, run_proof};
@@ -1032,7 +1032,7 @@ const MAX_REGISTRY_TOOLS: usize = 100;
 
 /// The registry tools one run offers and how many it left out. A tool a built-in or pinned
 /// remote tool already names is left out, as is one the run mode does not allow (`Ask` and
-/// `Plan` keep the read-only ones, `Mentor` none); of what remains, the first
+/// `Plan` keep the read-only ones, `Mentor` and the reviewer none); of what remains, the first
 /// [`MAX_REGISTRY_TOOLS`] are offered, so the cap never costs a tool the mode would allow.
 /// The tool list, the gate and the dispatch all use this one view.
 fn registry_view(options: &AutonomousRunOptions) -> (Vec<ToolDescriptor>, usize) {
@@ -1057,7 +1057,7 @@ fn registry_view(options: &AutonomousRunOptions) -> (Vec<ToolDescriptor>, usize)
         .filter(|d| match options.mode {
             RunMode::Act => true,
             RunMode::Ask | RunMode::Plan => d.effect.reads_only(),
-            RunMode::Mentor => false,
+            RunMode::Mentor | RunMode::Refute => false,
         })
         .collect();
     tools.sort_by_key(|d| (d.origin != plugins::ToolOrigin::Native, d.name.clone()));
@@ -2599,13 +2599,15 @@ async fn execute_agent_tool(
                 Ok(GateOutcome::Verified { finding, report }) => {
                     let spec_json = match serde_json::to_string(&spec) {
                         Ok(j) => protect::SecretScanner::new().redact_text_for_export(&j).0,
-                        Err(e) => return (store_failed(store_fault, "the proof", &e), None),
+                        Err(e) => {
+                            return (store_failed(&mut side.store_fault, "the proof", &e), None);
+                        }
                     };
                     if let Err(e) = serde_json::from_str::<PocSpec>(&spec_json) {
-                        return (store_failed(store_fault, "the proof", &e), None);
+                        return (store_failed(&mut side.store_fault, "the proof", &e), None);
                     }
                     if let Err(e) = store.save_finding_poc_spec(&finding.id, &spec_json, now_ms()) {
-                        return (store_failed(store_fault, "the proof", &e), None);
+                        return (store_failed(&mut side.store_fault, "the proof", &e), None);
                     }
                     bus.publish(Actor::Agent, EventKind::FindingVerified, &finding.title);
                     let mut text = format!(
@@ -2639,7 +2641,10 @@ async fn execute_agent_tool(
                                     None
                                 }
                                 Err(AgentLoopError::Store(e)) => {
-                                    return (store_failed(store_fault, "the review", &e), None);
+                                    return (
+                                        store_failed(&mut side.store_fault, "the review", &e),
+                                        None,
+                                    );
                                 }
                                 Err(e) => Some(e.to_string()),
                             },
@@ -2660,7 +2665,10 @@ async fn execute_agent_tool(
                                     rec.reason
                                 )),
                                 Err(e) => {
-                                    return (store_failed(store_fault, "the review", &e), None);
+                                    return (
+                                        store_failed(&mut side.store_fault, "the review", &e),
+                                        None,
+                                    );
                                 }
                             }
                         }

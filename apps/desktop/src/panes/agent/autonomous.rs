@@ -536,7 +536,6 @@ impl RunPlan {
         AutonomousRunOptions {
             history: self.history.clone(),
             workspace_dir: Some(host.workspace_dir.clone()),
-            repo_root: self.repo_root.clone(),
             intel: settings::intel_client(host),
             selected_skills: self.setup.skills.iter().cloned().collect(),
             goal: self.goal.clone().filter(|_| self.setup.mode.acts()),
@@ -545,7 +544,7 @@ impl RunPlan {
             engagement,
             // `code_review` and `secret_scan` read the workspace folder when the engagement
             // covers a source repository (`repo:owner/name`).
-            repo_root: source_folder,
+            repo_root: self.repo_root.clone().or(source_folder),
             // Two plugin actions that end in one tool name leave the plugin tools out of the
             // run; the native engines stay.
             tools: Some(Arc::new(
@@ -946,9 +945,9 @@ async fn run_specialists(
                 chat_id,
             );
             let prefix = format!("{id}:");
-            Arc::new(move |mut call: ToolCall| {
-                call.id = format!("{prefix}{}", call.id);
-                inner(call)
+            Arc::new(move |mut approval: agent::ToolApproval| {
+                approval.call.id = format!("{prefix}{}", approval.call.id);
+                inner(approval)
             }) as ToolApprover
         })
     });
