@@ -37,10 +37,14 @@ pub use organizer::{
     OrganizerItem, OrganizerStatus,
 };
 mod code_review;
+mod finding_priority;
 mod issues;
 mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
+};
+pub use finding_priority::{
+    CatalogStatus, EPSS_CATALOG, FindingCvss4Record, KEV_CATALOG, ProvenFinding,
 };
 pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
@@ -694,6 +698,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         traffic_query::MIGRATION_0026_SQL,
     ),
     (review::MIGRATION_0027_NAME, review::MIGRATION_0027_SQL),
+    (
+        finding_priority::MIGRATION_0029_NAME,
+        finding_priority::MIGRATION_0029_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

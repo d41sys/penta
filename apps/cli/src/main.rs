@@ -2497,7 +2497,11 @@ fn render_workspace_export(
             let retests = store
                 .list_finding_retests(None)
                 .map_err(|e| e.to_string())?;
-            let enriched = enrich_findings_with_retests(&findings, &triages, &evidence, &retests);
+            let cvss4 = store
+                .list_finding_cvss4_vectors()
+                .map_err(|e| e.to_string())?;
+            let enriched =
+                enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
 
             let (items, pre_count) = if no_redact {
                 (enriched, 0)
@@ -2531,7 +2535,7 @@ fn render_workspace_export(
 /// Render verified findings into strict GitHub-compatible SARIF 2.1.0 JSON for CI/CD code scanning.
 #[must_use]
 pub fn render_sarif(findings: &[FindingRecord]) -> Value {
-    let enriched = domain::enrich_findings(findings, &[], &[]);
+    let enriched = domain::enrich_findings(findings, &[], &[], &[]);
     domain::export_findings_sarif_value(&enriched)
 }
 

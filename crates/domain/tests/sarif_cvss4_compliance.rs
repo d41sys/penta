@@ -1,10 +1,11 @@
 use domain::export::{
-    CvssV4Assessment, EnrichedFinding, csv_escape, default_cvss4_for_finding, default_cvss4_vector,
-    export_findings_csv, export_findings_sarif_value, normalize_sarif_artifact_uri,
-    validate_cvss4_vector,
+    EnrichedFinding, csv_escape, export_findings_csv, export_findings_sarif_value,
+    normalize_sarif_artifact_uri, validate_cvss4_vector,
 };
 use domain::{FindingEvidenceRecord, FindingRecord, FindingRetestRecord, FindingTriageRecord};
 use serde_json::Value;
+
+const SQLI_VECTOR: &str = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N";
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -81,7 +82,7 @@ fn sarif_2_1_0_emits_taxonomies_relationships_taxa_metadata_rank_and_code_flows(
                 created_at_ms: 1_000,
             },
         ],
-        cvss4: None,
+        cvss4: Some(validate_cvss4_vector(SQLI_VECTOR)?),
         retests: vec![FindingRetestRecord {
             id: 5,
             finding_id: "F-1".to_string(),
@@ -173,10 +174,12 @@ fn sarif_2_1_0_emits_taxonomies_relationships_taxa_metadata_rank_and_code_flows(
     assert_eq!(results[0]["taxa"][0]["toolComponent"]["index"], 0);
 
     let rank0 = results[0]["rank"].as_f64().ok_or("missing rank[0]")?;
-    let expected_rank0 =
-        (default_cvss4_for_finding("CWE-89", "critical").score * 10.0).clamp(0.0, 100.0);
+    let expected_rank0 = (validate_cvss4_vector(SQLI_VECTOR)?.score * 10.0).clamp(0.0, 100.0);
     assert!((rank0 - expected_rank0).abs() < 1e-6);
     assert!((0.0..=100.0).contains(&rank0));
+    // A finding with no stored metrics carries no score or rank, never an invented one.
+    assert!(results[1].get("rank").is_none());
+    assert!(results[1]["properties"].get("cvss4_vector").is_none());
 
     // Normalized RFC 3986 URIs
     assert_eq!(
@@ -390,35 +393,6 @@ fn sarif_artifact_uri_normalizer_enforces_rfc_3986_relative_uris() {
             "scheme emitted in relative URI '{uri}' from '{raw}'"
         );
     }
-}
-
-#[test]
-fn cvss4_default_vectors_cover_all_major_owasp_cwes_and_validate_strictly() -> TestResult {
-    let required_cwes = [
-        "CWE-89", "CWE-798", "CWE-347", "CWE-918", "CWE-639", "CWE-79", "CWE-78", "CWE-22",
-        "CWE-287", "CWE-362", "CWE-502", "CWE-611", "CWE-94", "CWE-77", "CWE-200",
-    ];
-
-    for cwe in required_cwes {
-        let vec_str = default_cvss4_vector(cwe, "low");
-        // Verify CWE gets a dedicated vector (not the generic low fallback)
-        let low_fallback = default_cvss4_vector("UNMAPPED-CLASS", "low");
-        assert_ne!(
-            vec_str, low_fallback,
-            "{cwe} fell back to generic severity vector instead of dedicated CWE vector"
-        );
-        let validated: CvssV4Assessment = validate_cvss4_vector(vec_str)?;
-        assert!(
-            validated.score > 0.0 && validated.score <= 10.0,
-            "{cwe} score out of range: {}",
-            validated.score
-        );
-        assert_eq!(validated.nomenclature, "CVSS-B");
-        let default_scored = default_cvss4_for_finding(cwe, "low");
-        assert_eq!(default_scored, validated);
-    }
-
-    Ok(())
 }
 
 #[test]

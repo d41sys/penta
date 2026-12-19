@@ -72,8 +72,8 @@ pub(super) fn issue(id: &str, title: &str, severity: &str, state: &str) -> Issue
         path: None,
         evidence: Vec::new(),
         retests: Vec::new(),
-        cvss_score: 0.0,
-        cvss_vector: String::new(),
+        cvss_score: None,
+        cvss_vector: None,
         updated_ms: 1,
         lane: FindingLane::Candidate,
         closed_at_ms: None,
@@ -440,7 +440,7 @@ fn findings_enrichment_joins_triage_evidence_retests_and_location() {
     assert_eq!(row.location_label(), "127.0.0.1:3000/api/invoices/102");
     assert_eq!(row.evidence.len(), 1);
     assert_eq!(row.retests.len(), 1);
-    assert!(row.cvss_score > 0.0);
+    assert_eq!(row.cvss_score, None, "no stored metrics, no invented score");
     assert_eq!(
         extract_request_from_poc(row.finding.poc_script.as_deref().unwrap()),
         Some((

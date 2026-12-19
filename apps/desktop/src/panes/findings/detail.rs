@@ -168,7 +168,11 @@ pub(super) fn meta(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
                 (!finding.vuln_class.trim().is_empty())
                     .then(|| role::data_muted(t, finding.vuln_class.clone())),
             )
-            .child(role::data_muted(t, format!("CVSS {:.1}", issue.cvss_score))),
+            .children(
+                issue
+                    .cvss_score
+                    .map(|s| role::data_muted(t, format!("CVSS {s:.1}"))),
+            ),
     )
 }
 
@@ -368,7 +372,14 @@ fn notes(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
             lifecycle,
             ui::form::fact(t, "PoE level", issue.poe_level.clone()),
             ui::form::fact(t, "Fingerprint", issue.fingerprint.clone()),
-            ui::form::fact(t, "CVSS vector", issue.cvss_vector.clone()),
+            ui::form::fact(
+                t,
+                "CVSS vector",
+                issue
+                    .cvss_vector
+                    .clone()
+                    .unwrap_or_else(|| "Not scored".to_string()),
+            ),
             ui::form::fact(t, "Finding ID", issue.finding.id.clone()),
             ui::form::fact(t, "Updated", ui::utc_stamp(issue.updated_ms)),
         ],
