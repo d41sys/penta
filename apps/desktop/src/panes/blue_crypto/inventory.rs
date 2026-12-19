@@ -201,8 +201,11 @@ fn table(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
     let t = cx.theme();
     let st = &app.blue_crypto.inventory;
     let count = st.shown.as_ref().map_or(0, |s| s.len());
-    let head =
-        Rc::new(move |_: &App, cx: &Cx| Table::new(&Ink::of(cx.theme()), &COLS).fit(width).head());
+    let head = Rc::new(move |_: &App, cx: &Cx| {
+        Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+            .fit(width)
+            .head()
+    });
     let chosen = st.chosen.and_then(|c| {
         st.shown
             .as_ref()

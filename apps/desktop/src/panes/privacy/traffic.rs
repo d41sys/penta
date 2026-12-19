@@ -520,7 +520,9 @@ fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
     } else {
         let head = Rc::new(move |_: &App, cx: &Cx| {
-            Table::new(&Ink::of(cx.theme()), &COLS).fit(width).head()
+            Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+                .fit(width)
+                .head()
         });
         let held = Rc::clone(&listing);
         grid(
