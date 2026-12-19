@@ -4,14 +4,14 @@
 
 use std::collections::BTreeMap;
 
-use penta_core::crash_triage::{CrashTriageReport, parse_crash_trace, promote_crash_to_finding};
-use penta_core::{Actor, EventKind, FindingRecord};
+use domain::crash_triage::{CrashTriageReport, parse_crash_trace, promote_crash_to_finding};
+use domain::{Actor, EventKind, FindingRecord};
 use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Tokens, form, grid, part};
+use ui::{self, Item, Kind, Tokens, form, grid, part};
 
 /// The most crashes kept; the oldest leaves when a new one comes.
 const MAX_CRASHES: usize = 200;
@@ -185,7 +185,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .options(EXAMPLE_LABELS)
         .selected(None)
         .open(st.example_open)
-        .on_open(|s, open| s.dynamic_re.crash.example_open = open)
+        .on_open(|s: &mut App, open| s.dynamic_re.crash.example_open = open)
         .on_choose(|s, i| {
             let st = &mut s.dynamic_re.crash;
             st.example_open = false;
@@ -532,7 +532,7 @@ Program received signal SIGSEGV, Segmentation fault.
 
 #[cfg(test)]
 mod tests {
-    use penta_core::WorkspaceStore;
+    use domain::WorkspaceStore;
 
     use super::*;
 

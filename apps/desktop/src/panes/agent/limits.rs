@@ -2,8 +2,8 @@
 //! workspace's `agent_run_limits_json` and read when a run starts, so a change reaches the next
 //! run and no running one.
 
-use penta_agent::AutonomousConfig;
-use penta_core::WorkspaceStore;
+use agent::AutonomousConfig;
+use domain::WorkspaceStore;
 use serde::{Deserialize, Serialize};
 
 const KV: &str = "agent_run_limits_json";

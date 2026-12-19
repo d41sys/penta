@@ -11,8 +11,8 @@ use super::{
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::comparer::line_rows;
-use crate::ui::tool::tone_ink;
-use crate::ui::{self, Item, Kind, Size, Tokens, form, grid, space};
+use ui::tool::tone_ink;
+use ui::{self, Item, Kind, Size, Tokens, form, grid, space};
 
 const SUITES: [grid::Col<'static>; 3] = [
     grid::Col::fill("Suite", 120.0),
@@ -205,7 +205,7 @@ fn suites_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 Some(grid::words(&ink, SUITE_NAME, ink.strong)),
                 Some(grid::figure(
                     &ink,
-                    penta_workflow::REGRESSION_CHECK_IDS.len().to_string(),
+                    workflow::REGRESSION_CHECK_IDS.len().to_string(),
                 )),
                 Some(grid::words(&ink, last, tone_ink(t, tone))),
             ],

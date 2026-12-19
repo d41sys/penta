@@ -13,7 +13,7 @@ use super::tabs::{self, TabColor};
 use super::{Note, icons, menus, now_ms};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Kind, Tokens, space, text};
+use ui::{self, FadeScroll, Kind, Tokens, space, text};
 
 /// A tab's widest.
 const TAB_MAX_W: f32 = 220.0;
@@ -104,7 +104,12 @@ fn vsep(cx: &Cx) -> El<App> {
 
 /// The icons of the tab's panes, one per pane, side by side, in the tab's colour when it has
 /// one (the only place a tab's colour shows besides its group's line).
-fn pane_icons(cx: &Cx, panes: &[Pane], active: bool, mark: Option<Color>) -> El<App> {
+fn pane_icons(
+    cx: &Cx,
+    panes: &[crate::panes::Block],
+    active: bool,
+    mark: Option<Color>,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let ink = mark.unwrap_or(if active {
@@ -275,12 +280,6 @@ pub(super) fn tab_button(app: &App, cx: &Cx, at: usize, side: bool) -> El<App> {
     } else {
         ("ArrowLeft", "ArrowRight")
     };
-    let neighbours = (
-        at.checked_sub(1)
-            .and_then(|i| app.shell.tabs.get(i))
-            .map(|t| t.id),
-        app.shell.tabs.get(at + 1).map(|t| t.id),
-    );
     let mut b = row()
         .key(key.as_str())
         .role(Role::Tab)
@@ -317,11 +316,11 @@ pub(super) fn tab_button(app: &App, cx: &Cx, at: usize, side: bool) -> El<App> {
                 return false;
             }
             let moved = match ev.key.as_str() {
-                k if k == back => neighbours.0.map(|n| s.shell.drop_tab(id, n, false)),
-                k if k == forward => neighbours.1.map(|n| s.shell.drop_tab(id, n, true)),
+                k if k == back => s.shell.shift_tab(id, false),
+                k if k == forward => s.shell.shift_tab(id, true),
                 _ => return false,
             };
-            if moved == Some(true) {
+            if moved {
                 s.save_tabs();
                 a.scroll_into_view(format!("shell-tab-{id}"));
             }

@@ -1,0 +1,20 @@
+{
+ "v": 1,
+ "at": "2026-12-15T00:50:55.505Z",
+ "scope": "page",
+ "summary": {
+  "fails": 0,
+  "reflex": 0,
+  "warns": 0
+ },
+ "files": {},
+ "wiring": {
+  "handlers": [],
+  "links": [],
+  "fields": [],
+  "hooks": [],
+  "ids": []
+ },
+ "scripts": {},
+ "pages": {}
+}

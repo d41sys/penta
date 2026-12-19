@@ -103,7 +103,7 @@ size 900 600
 dark on
 tick 100
 settle
-expect settings-popup w > 300
+expect settings-frame w > 300
 dark off
 size 1280 800
 settle

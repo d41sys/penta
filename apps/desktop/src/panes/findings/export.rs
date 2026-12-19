@@ -8,7 +8,7 @@ use super::model::{ExportFormat, FindingsTab};
 use super::{OpenMenu, Panel};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text as role, text_w};
+use ui::{self, Item, Kind, Size, Tokens, space, text as role, text_w};
 
 fn button_w(t: &weft::Theme, label: &str) -> f32 {
     let tk = Tokens::of(t);

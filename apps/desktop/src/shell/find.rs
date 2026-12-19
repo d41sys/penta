@@ -24,10 +24,10 @@ use weft::{Act, Align, Builtin, Color, Cx, El, Family, KeyEvent, Role, col, el, 
 use self::matching::{Finder, Options};
 use crate::App;
 use crate::panes::{
-    self, Pane, code_review, comparer, dashboard, decoder, history, intercept, intruder, notes,
-    repeater, terminal,
+    self, Block, Pane, code_review, comparer, dashboard, decoder, history, intercept, intruder,
+    notes, repeater, terminal,
 };
-use crate::ui::{self, Kind, Tokens};
+use ui::{self, Kind, Tokens};
 
 const QUERY: &str = "find-query:input";
 const REPLACEMENT: &str = "find-replace:input";
@@ -60,6 +60,8 @@ type Searched = (Pane, usize, String, Options, Print);
 pub struct State {
     /// The pane the bar is open for; `None` while it is closed.
     open: Option<Pane>,
+    /// Which of that kind of pane, where a kind has several open.
+    instance: u32,
     /// Which of the pane's texts ([`scopes`]) it searches.
     scope: usize,
     query: String,
@@ -77,6 +79,11 @@ pub struct State {
 }
 
 impl State {
+    /// The bar is open for this pane, and not for another of its kind.
+    fn shown_for(&self, block: Block) -> bool {
+        self.open == Some(block.kind) && self.instance == block.instance
+    }
+
     /// The finder for the query, compiled once for it and its options.
     fn finder(&self) -> Compiled {
         let mut cache = self.cache.borrow_mut();
@@ -331,6 +338,11 @@ impl Found<'_> {
     }
 }
 
+/// Which pane of its kind the bar is open in, where a kind has several open.
+pub fn instance(app: &App) -> u32 {
+    app.shell.find.instance
+}
+
 /// What the open bar found in text `scope` of `pane` (its [`scopes`] order), for the view
 /// that shows that text to mark: `None` unless the bar is open on it with a query.
 pub fn marks(app: &App, pane: Pane, scope: usize) -> Option<ui::Marks> {
@@ -347,10 +359,11 @@ pub fn marks(app: &App, pane: Pane, scope: usize) -> Option<ui::Marks> {
 
 /// Open the bar for the focused pane, or close it when it is open.
 pub fn toggle(app: &mut App, act: &mut Act) {
-    let Some(pane) = app.shell.active_tab().map(|t| t.focus) else {
+    let Some(block) = app.shell.active_tab().map(|t| t.focus) else {
         return;
     };
-    if app.shell.find.open == Some(pane) {
+    let pane = block.kind;
+    if app.shell.find.shown_for(block) {
         close(app, act);
         return;
     }
@@ -359,6 +372,7 @@ pub fn toggle(app: &mut App, act: &mut Act) {
         st.scope = 0;
     }
     st.open = Some(pane);
+    st.instance = block.instance;
     st.current = 0;
     st.anchor = None;
     st.replaced = None;
@@ -407,7 +421,7 @@ fn show_current(app: &mut App, act: &mut Act) {
     match access {
         Access::Editable { field, .. } => {
             // A match past what a long message's editor shows: the editor takes all of it.
-            crate::ui::bounded::reveal(field, total, r.end);
+            ui::bounded::reveal(field, total, r.end);
             act.set_selection(field, r.start, r.end)
         }
         Access::ReadOnly {
@@ -511,11 +525,12 @@ fn input_size(tk: &Tokens) -> InputSize {
 
 /// The bar's height for `pane` this frame: 0 while it is closed for that pane. It reads no
 /// text: whether there is one, and the query's error, are enough.
-pub fn bar_height(app: &App, cx: &Cx, pane: Pane) -> f32 {
+pub fn bar_height(app: &App, cx: &Cx, block: Block) -> f32 {
     let st = &app.shell.find;
-    if st.open != Some(pane) {
+    if !st.shown_for(block) {
         return 0.0;
     }
+    let pane = block.kind;
     let tk = Tokens::of(cx.theme());
     let h = input_size(&tk).height();
     let rows = if scopes(app, pane).is_empty() {
@@ -535,11 +550,12 @@ pub fn bar_height(app: &App, cx: &Cx, pane: Pane) -> f32 {
 }
 
 /// The bar, drawn under `pane`'s header while it is open for that pane.
-pub fn bar(app: &App, cx: &Cx, pane: Pane) -> Option<El<App>> {
+pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
     let st = &app.shell.find;
-    if st.open != Some(pane) {
+    if !st.shown_for(block) {
         return None;
     }
+    let pane = block.kind;
     let t = cx.theme();
     let tk = Tokens::of(t);
     let size = input_size(&tk);

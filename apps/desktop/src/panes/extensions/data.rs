@@ -427,7 +427,7 @@ pub(super) fn sample_script_message() -> Value {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use penta_core::{TrafficScheme, TrafficState, TrafficTool};
+    use domain::{TrafficScheme, TrafficState, TrafficTool};
 
     #[test]
     fn luau_script_storage_enforces_caps_and_executes_sandboxed() {
@@ -497,7 +497,7 @@ mod tests {
             request_blob_hash: None,
             response_blob_hash: Some(
                 blobs
-                    .put(body.as_bytes(), &penta_core::blobs::pin())
+                    .put(body.as_bytes(), &domain::blobs::pin())
                     .expect("blob"),
             ),
             request_headers_json: "{}".to_string(),

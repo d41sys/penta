@@ -3,7 +3,7 @@
 //! fields as typed, and its processing rules; [`EditablePayloadSet::to_set`] reads them into
 //! the engine's `PayloadSet`.
 
-use penta_proxy::payloads::{
+use proxy::payloads::{
     CaseRule, DEFAULT_URL_ENCODE_CHARS, IteratorPosition, MAX_ITERATOR_POSITIONS, PayloadCodec,
     PayloadHash, PayloadSet, PayloadSource, ProcessingRule, RecursiveGrep,
 };

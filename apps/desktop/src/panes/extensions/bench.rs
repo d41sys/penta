@@ -29,7 +29,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
             ui::select("extensions-bench-tpl", "Saved active check")
                 .options(active_names)
                 .open(st.open_menu == Some(OpenMenu::BenchTemplate))
-                .on_open(|app, open| {
+                .on_open(|app: &mut App, open| {
                     app.extensions.open_menu = open.then_some(OpenMenu::BenchTemplate);
                 })
                 .on_choose(move |app, idx| {
@@ -47,7 +47,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
     bar = bar.start(
         Item::new(
             ui::button(cx, "extensions-bench-sample", sample_l, Kind::Quiet)
-                .on_press(|app, _| {
+                .on_press(|app: &mut App, _| {
                     app.extensions.bench_yaml = sample_active_template_yaml().to_string();
                     app.extensions.bench_error = None;
                 })
@@ -67,7 +67,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
             ui::select("extensions-bench-hist", "Request from History")
                 .options(hist_labels)
                 .open(st.open_menu == Some(OpenMenu::BenchHistory))
-                .on_open(|app, open| {
+                .on_open(|app: &mut App, open| {
                     app.extensions.open_menu = open.then_some(OpenMenu::BenchHistory);
                 })
                 .on_choose(move |app, idx| {
@@ -151,7 +151,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                         st.bench_origin.as_str(),
                     )
                     .placeholder("http://127.0.0.1:3000")
-                    .on_change(|app, _, v| app.extensions.bench_origin = v)
+                    .on_change(|app: &mut App, _, v| app.extensions.bench_origin = v)
                     .build(cx)
                     .w_full(),
                 ),
@@ -167,7 +167,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                         st.bench_extra_headers.as_str(),
                     )
                     .placeholder("X-Forwarded-Host, X-Original-URL")
-                    .on_change(|app, _, v| app.extensions.bench_extra_headers = v)
+                    .on_change(|app: &mut App, _, v| app.extensions.bench_extra_headers = v)
                     .build(cx)
                     .w_full(),
                 ),

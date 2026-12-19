@@ -5,14 +5,14 @@
 
 use std::sync::Arc;
 
-use penta_proxy::group_send::{GroupRequest, GroupSendMode, GroupSendOutcome};
+use proxy::group_send::{GroupRequest, GroupSendMode, GroupSendOutcome};
 use weft::Act;
 use weft::kit::Tone;
 
 use super::wire::prepare;
 use super::{Busy, Hop, MAX_SENDS, Restored, Sent, State, Tab, changed, flush, now_ms};
 use crate::App;
-use crate::theme::HIGHLIGHTS;
+use ui::theme::HIGHLIGHTS;
 
 /// Closed tabs kept for Reopen closed tab.
 pub const MAX_CLOSED: usize = 20;
@@ -409,8 +409,8 @@ fn sent_of(sent_at_ms: i64, p: &Prepared, o: GroupSendOutcome) -> Sent {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_proxy::group_send::GroupHop;
-    use penta_proxy::replay::{RedirectMode, RedirectStop};
+    use proxy::group_send::GroupHop;
+    use proxy::replay::{RedirectMode, RedirectStop};
 
     use super::*;
 
@@ -510,7 +510,7 @@ mod tests {
             target: "http://a.test".into(),
             raw: "GET / HTTP/1.1\n\n".into(),
             request: GroupRequest {
-                request: penta_proxy::ReplayRequest {
+                request: proxy::ReplayRequest {
                     method: "GET".into(),
                     url: "http://a.test/".into(),
                     headers: Default::default(),

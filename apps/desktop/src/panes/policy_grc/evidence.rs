@@ -3,15 +3,15 @@
 
 use std::rc::Rc;
 
-use penta_core::grc::posture::{EvidenceLink, EvidenceRef};
+use domain::grc::posture::{EvidenceLink, EvidenceRef};
 use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col, el};
 
 use super::host::{Candidate, Source};
 use super::model::{self, Load, Tab};
 use crate::App;
-use crate::ui::listing::{self, Grid};
-use crate::ui::{self, Item, Kind, Size, Tokens, form, grid, space, text as role, text_w};
+use ui::listing::{self, Grid};
+use ui::{self, Item, Kind, Size, Tokens, form, grid, space, text as role, text_w};
 
 const GRID_KEY: &str = "policy-grc-evidence-grid";
 
@@ -271,7 +271,7 @@ fn files_form(app: &App, cx: &Cx) -> El<App> {
 fn table_view(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
     let st = &app.policy_grc;
     let listing = st.evidence_listing();
-    let head: listing::HeadFn = Rc::new(move |_: &App, cx: &Cx| {
+    let head: listing::HeadFn<App> = Rc::new(move |_: &App, cx: &Cx| {
         grid::Table::new(&grid::Ink::of(cx.theme()), &COLS)
             .fit(width)
             .head()
@@ -308,7 +308,7 @@ fn table_view(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
                 None,
             ))
     } else {
-        let row: listing::RowFn = {
+        let row: listing::RowFn<App> = {
             let listing = Rc::clone(&listing);
             Rc::new(move |app: &App, cx: &Cx, r: usize| {
                 let ink = grid::Ink::of(cx.theme());

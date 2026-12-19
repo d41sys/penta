@@ -8,7 +8,7 @@ use weft::{Color, ColorExt, CopySep, El, Family, Scheme, Theme, rich, row, span}
 use super::MIN_TEXT;
 use super::screen::{Ink, Line, Run};
 use crate::App;
-use crate::ui::{self, Tokens};
+use ui::{self, Tokens};
 
 /// The 16 ANSI colours in `t`: the theme's ink and semantic colours and the system hues,
 /// taken toward the strongest text until they read at 3:1 on the terminal's surface, so a

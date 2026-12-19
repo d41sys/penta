@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use penta_core::review::{
+use domain::review::{
     self as engine, DismissReason, MAX_SARIF_BYTES, ReviewFinding, Triage, TriageState,
 };
-use penta_core::{FileChangeKind, FindingRecord};
-use penta_policy::WorkspaceRoot;
+use domain::{FileChangeKind, FindingRecord};
+use policy::WorkspaceRoot;
 
 use super::state::{Item, Job, Load, Modal, Source, Summary};
 use super::syntax;
@@ -81,7 +81,7 @@ fn scope_of(root: &Path, range: Option<&(String, String)>) -> Result<String, Str
 pub(super) fn load_blocking(
     root: &Path,
     range: Option<(String, String)>,
-    store: Option<&penta_core::WorkspaceStore>,
+    store: Option<&domain::WorkspaceStore>,
     scan: bool,
     cancel: &AtomicBool,
     now_ms: i64,
@@ -344,7 +344,7 @@ pub(super) fn read_doc(root: &Path, file: &str) -> Result<Doc, String> {
     let bytes = repo
         .read_file_bytes_with_limit(file, MAX_VIEW_BYTES)
         .map_err(|e| match e {
-            penta_core::CodeReviewError::FileTooLarge { .. } => format!(
+            domain::CodeReviewError::FileTooLarge { .. } => format!(
                 "{file} is larger than {} MiB, which is more than the viewer shows.",
                 MAX_VIEW_BYTES / (1024 * 1024)
             ),
@@ -815,7 +815,7 @@ fn sarif_source(tool: &str, rel: &str) -> String {
 fn persist_import(
     root: &Path,
     range: Option<(String, String)>,
-    store: Option<&penta_core::WorkspaceStore>,
+    store: Option<&domain::WorkspaceStore>,
     source_key: &str,
     import: &engine::SarifImport,
     now: i64,
@@ -1025,7 +1025,7 @@ mod tests {
     fn import(
         root: &Path,
         range: Option<(String, String)>,
-        store: &penta_core::WorkspaceStore,
+        store: &domain::WorkspaceStore,
         rel: &str,
         text: &str,
     ) -> Loaded {
@@ -1079,7 +1079,7 @@ mod tests {
     fn a_report_imported_with_a_range_chosen_before_any_scan_shows_and_survives_a_reload() {
         let dir = repo("range");
         let db = tempfile::tempdir().unwrap();
-        let store = penta_core::WorkspaceStore::open(db.path().join("w.db")).unwrap();
+        let store = domain::WorkspaceStore::open(db.path().join("w.db")).unwrap();
         let range = Some(("HEAD~1".to_string(), "HEAD".to_string()));
         let loaded = import(
             &dir,
@@ -1099,7 +1099,7 @@ mod tests {
     fn two_files_naming_one_tool_both_stay_and_a_re_import_replaces_only_its_own() {
         let dir = repo("two");
         let db = tempfile::tempdir().unwrap();
-        let store = penta_core::WorkspaceStore::open(db.path().join("w.db")).unwrap();
+        let store = domain::WorkspaceStore::open(db.path().join("w.db")).unwrap();
         let first = import(&dir, None, &store, "a.sarif", &sarif("T", "a.js", "A1"));
         assert_eq!(live(&first), ["A1"]);
         let both = import(&dir, None, &store, "b.sarif", &sarif("T", "a.js", "B1"));

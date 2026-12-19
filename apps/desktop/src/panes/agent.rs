@@ -27,13 +27,13 @@ mod transcript;
 
 use std::collections::BTreeSet;
 
-use penta_core::WorkspaceEvent;
+use domain::WorkspaceEvent;
 use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Size};
+use ui::{self, Size};
 
 #[derive(Default)]
 pub struct State {

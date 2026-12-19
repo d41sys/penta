@@ -7,8 +7,8 @@
 mod common;
 
 use common::{app, seed_history};
-use penta_core::{WorkspaceLayout, WorkspaceStore};
-use penta_proxy::session_rules::{SessionAction, load_session_rules};
+use domain::{WorkspaceLayout, WorkspaceStore};
+use proxy::session_rules::{SessionAction, load_session_rules};
 
 #[test]
 fn a_rule_built_in_the_pane_is_saved_with_its_steps_in_order() {

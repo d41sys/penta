@@ -1,14 +1,16 @@
 //! The Sessions section: named workspace sessions, cross-session pane discovery,
 //! and startup/closing/reconnect lifecycle policies.
 
-use penta_core::{CrossSessionClick, SessionLifecyclePrefs, SessionManager};
+use domain::{
+    CrossSessionClick, SessionLifecyclePrefs, SessionManager, SessionPaneRecord, SessionTabRecord,
+};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, row};
 
-use super::page::{self, Group, Named, Row, footer, status_text};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, Kind, Size, Tokens, space};
+use settings_ui::page::{self, Group, Named, Row, footer, status_text};
+use ui::{self, Kind, Size, Tokens, space};
 
 #[derive(Debug, Default)]
 pub(super) struct SessionsSettingsState {
@@ -79,11 +81,12 @@ fn persist_manager(app: &mut App) {
     );
 }
 
-fn save_prefs(app: &mut App) {
+fn save_prefs(app: &mut App, act: &mut weft::Act) {
     if app.scope.sessions.saving {
         return;
     }
     let prefs = app.scope.sessions.prefs.clone();
+    act.set_launch_at_login(prefs.start_at_login);
     let Some(host) = app.host.clone() else {
         app.scope.sessions.saved_prefs = Some(prefs);
         return;
@@ -112,6 +115,89 @@ fn save_prefs(app: &mut App) {
     );
 }
 
+/// Snapshot the current live `app.shell.tabs` into the outgoing session, switch active session,
+/// and swap `app.shell.tabs` to the target session's saved tabs.
+fn switch_session_live(app: &mut App, act: &mut weft::Act, target_id: &str) {
+    let active_id = app.scope.sessions.manager.active_session_id.clone();
+    if active_id == target_id {
+        return;
+    }
+    let live_tabs: Vec<SessionTabRecord> = app
+        .shell
+        .tabs
+        .iter()
+        .map(|tab| SessionTabRecord {
+            id: format!("tab-{}", tab.id),
+            title: tab.title_in(app),
+            color_tag: None,
+            panes: tab
+                .panes()
+                .into_iter()
+                .map(|p| SessionPaneRecord {
+                    pane_id: p.id().to_string(),
+                    title: p.title().to_string(),
+                    kind: p.id().to_string(),
+                    cwd: None,
+                    running_command: None,
+                })
+                .collect(),
+            split_ratios: Vec::new(),
+            cwd: None,
+        })
+        .collect();
+    if let Some(cur) = app
+        .scope
+        .sessions
+        .manager
+        .sessions
+        .iter_mut()
+        .find(|s| s.id == active_id)
+    {
+        cur.tabs = live_tabs;
+        cur.active_tab = app.shell.active;
+        cur.updated_at_ms = now_ms();
+    }
+    if app.scope.sessions.manager.switch_active(target_id).is_err() {
+        return;
+    }
+    let target_snap = app
+        .scope
+        .sessions
+        .manager
+        .sessions
+        .iter()
+        .find(|s| s.id == target_id)
+        .map(|s| {
+            let tab_panes: Vec<Vec<String>> = s
+                .tabs
+                .iter()
+                .map(|t| t.panes.iter().map(|p| p.kind.clone()).collect())
+                .filter(|g: &Vec<String>| !g.is_empty())
+                .collect();
+            (s.name.clone(), tab_panes, s.active_tab)
+        });
+    if let Some((name, tab_panes, active_tab)) = target_snap {
+        let snap = crate::shell::layout_state::LayoutSnapshot {
+            name: name.clone(),
+            tab_panes: if tab_panes.is_empty() {
+                vec![vec![crate::panes::Pane::History.id().to_string()]]
+            } else {
+                tab_panes
+            },
+            active_tab,
+            parked_panes: Vec::new(),
+            saved_at_ms: now_ms(),
+        };
+        app.shell.restore_layout_snapshot(&snap);
+        app.opened_active(act);
+        persist_manager(app);
+        app.toast(
+            Tone::Success,
+            format!("Switched to session \u{201c}{name}\u{201d}."),
+        );
+    }
+}
+
 fn create_session(app: &mut App) {
     let name = app.scope.sessions.new_session_name.trim().to_string();
     match app.scope.sessions.manager.create(&name, None, now_ms()) {
@@ -127,7 +213,7 @@ fn create_session(app: &mut App) {
     }
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let st = &app.scope.sessions;
     let p = &st.prefs;
     let tk = Tokens::of(cx.theme());
@@ -181,10 +267,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                     "Switch",
                     Kind::Quiet,
                 )
-                .on_press(move |s: &mut App, _| {
-                    if s.scope.sessions.manager.switch_active(&id_switch).is_ok() {
-                        persist_manager(s);
-                    }
+                .on_press(move |s: &mut App, a| {
+                    switch_session_live(s, a, &id_switch);
                 })
                 .build(cx),
             );
@@ -283,7 +367,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Restore sessions on launch",
             "Reopen saved workspace sessions, tabs, and splits when Penta starts.",
             p.restore_on_launch,
-            |s, _, on| s.scope.sessions.prefs.restore_on_launch = on,
+            |s: &mut App, _, on| s.scope.sessions.prefs.restore_on_launch = on,
         ),
         page::switch(
             cx,
@@ -291,7 +375,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Close empty sessions",
             "Automatically close a workspace session once its last tab is closed.",
             p.close_empty_sessions,
-            |s, _, on| s.scope.sessions.prefs.close_empty_sessions = on,
+            |s: &mut App, _, on| s.scope.sessions.prefs.close_empty_sessions = on,
         ),
         page::switch(
             cx,
@@ -299,7 +383,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Confirm before closing running tasks",
             "Prompt before closing a pane, tab, or session with an active terminal or proxy task.",
             p.confirm_before_closing_running,
-            |s, _, on| s.scope.sessions.prefs.confirm_before_closing_running = on,
+            |s: &mut App, _, on| s.scope.sessions.prefs.confirm_before_closing_running = on,
         ),
         page::switch(
             cx,
@@ -307,7 +391,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Keep sessions alive in background",
             "Allow running session processes to outlive closing the desktop window.",
             p.keep_sessions_alive_in_background,
-            |s, _, on| s.scope.sessions.prefs.keep_sessions_alive_in_background = on,
+            |s: &mut App, _, on| s.scope.sessions.prefs.keep_sessions_alive_in_background = on,
         ),
         page::switch(
             cx,
@@ -315,7 +399,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Start background session helper at login",
             "Initialize workspace session persistence automatically when signing in.",
             p.start_at_login,
-            |s, _, on| s.scope.sessions.prefs.start_at_login = on,
+            |s: &mut App, _, on| s.scope.sessions.prefs.start_at_login = on,
         ),
         page::switch(
             cx,
@@ -323,7 +407,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Show menu bar / tray icon",
             "Keep quick session status and window reopen controls in the OS menu bar.",
             p.show_tray_icon,
-            |s, _, on| s.scope.sessions.prefs.show_tray_icon = on,
+            |s: &mut App, _, on| s.scope.sessions.prefs.show_tray_icon = on,
         ),
         page::switch(
             cx,
@@ -331,7 +415,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Reconnect remote hosts on launch",
             "Automatically reconnect saved remote hosts attached to restored sessions.",
             p.reconnect_remote_hosts_on_launch,
-            |s, _, on| s.scope.sessions.prefs.reconnect_remote_hosts_on_launch = on,
+            |s: &mut App, _, on| s.scope.sessions.prefs.reconnect_remote_hosts_on_launch = on,
         ),
         page::choice(
             app,
@@ -344,7 +428,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &CrossSessionClick::ALL.map(|c| (c, c.label())),
             p.cross_session_tab_click,
-            |s, _, v| s.scope.sessions.prefs.cross_session_tab_click = v,
+            |s: &mut App, _, v| s.scope.sessions.prefs.cross_session_tab_click = v,
         ),
     ];
 
@@ -369,7 +453,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
             ui::button(cx, "settings-sessions-save", "Save", Kind::Primary)
                 .disabled(!dirty)
                 .loading(st.saving)
-                .on_press(|s: &mut App, _| save_prefs(s))
+                .on_press(|s: &mut App, a| save_prefs(s, a))
                 .build(cx),
         ],
     ))

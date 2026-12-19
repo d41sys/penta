@@ -1,7 +1,7 @@
 //! Protect, Posture Review, Blue Incidents & Static RE pane:
-//! - 3-stage Secret & PII scanner + mandatory export redaction gate (`penta_protect::SecretScanner`)
-//! - SQLite-persisted Honeytokens / Canaries (`penta_protect::HoneytokenRegistry` + `WorkspaceStore`)
-//! - Living Remediation Library (`penta_core::lookup_living_remediation`)
+//! - 3-stage Secret & PII scanner + mandatory export redaction gate (`protect::SecretScanner`)
+//! - SQLite-persisted Honeytokens / Canaries (`protect::HoneytokenRegistry` + `WorkspaceStore`)
+//! - Living Remediation Library (`domain::lookup_living_remediation`)
 //! - Structured Posture Review checklist & snapshot evaluator
 //! - Blue Incidents triage queue (create, filter, update, IOCs, containment notes, timeline, JSON import)
 //! - Pure-Rust Static RE binary triage + YARA-X rule generator + SQLite report persistence
@@ -19,16 +19,14 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use penta_core::static_re::{
+use domain::static_re::{
     BinaryFormat, EvidenceKind, HIGH_ENTROPY_THRESHOLD, MAX_FILE_BYTES, StaticTriageReport,
     TriageAnomaly, YaraCartItem, generate_yara_x_rule, triage_binary,
 };
-use penta_core::{
+use domain::{
     HoneytokenRow, LivingRemediation, StoredBinaryTriageRecord, lookup_living_remediation,
 };
-use penta_protect::{
-    HoneytokenKind, HoneytokenRegistry, ScanSurface, SecretScanHit, SecretScanner,
-};
+use protect::{HoneytokenKind, HoneytokenRegistry, ScanSurface, SecretScanHit, SecretScanner};
 use serde::{Deserialize, Serialize};
 use weft::kit::{ButtonVariant, MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cursor, Cx, El, FileChoice, OpenOptions, TextAlign, col, el, row};
@@ -42,8 +40,8 @@ use self::static_re::*;
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use crate::ui::grid::Col;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use ui::grid::Col;
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
 const DEFAULT_SCAN_INPUT: &str = "DATABASE_URL=\"postgres://app:Sup3rS3cretPass!@db.internal:5432/prod\"\n\
 API_KEY=YOUR_API_KEY_PLACEHOLDER_1234\n\
@@ -403,7 +401,7 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
 }
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("protect-tabs", TAB_LABELS, app.protect.tab.index())
 }
 
@@ -422,7 +420,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let action = |key: &str, label: &'static str, glyph: Builtin| {
         (ui::chrome_button(key, label, glyph), label)
     };
-    let done = |(b, _): (ui::IconBtn, &'static str)| b.build(cx);
+    let done = |(b, _): (ui::IconBtn<App>, &'static str)| b.build(cx);
     match st.tab {
         ProtectTab::Secrets | ProtectTab::Posture => Vec::new(),
         ProtectTab::Vault => {

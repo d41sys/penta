@@ -11,17 +11,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use penta_agent::AuthRole;
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use penta_core::{
+use agent::AuthRole;
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use domain::{
     BlobStore, EventKind, HeaderList, TrafficRecord, TrafficTool, WorkspaceEvent, WorkspaceStore,
 };
-use penta_proxy::authz::{
+use proxy::authz::{
     AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant, AuthzVerdict,
     DEFAULT_SIMILARITY_THRESHOLD, check_authorization,
 };
-use penta_proxy::intruder::{AttackContext, AttackControl};
-use penta_proxy::{ReplayRequest, decode_body_for_text};
+use proxy::intruder::{AttackContext, AttackControl};
+use proxy::{ReplayRequest, decode_body_for_text};
 use serde::{Deserialize, Serialize};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Builtin, Color, ContextEvent, Cx, El, Proxy, Theme, col};
@@ -32,8 +32,8 @@ use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
-use crate::theme;
-use crate::ui::{self, Size};
+use ui::theme;
+use ui::{self, Size};
 
 const SETTINGS_KV: &str = "authz_settings";
 const RESULTS_KV: &str = "authz_results";
@@ -449,6 +449,29 @@ fn draft_color(s: &State, idx: usize) -> &str {
         .unwrap_or(AUTO_COLORS[idx % AUTO_COLORS.len()])
 }
 
+/// The control of the settings form a problem is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormField {
+    IdentityName(usize),
+    /// An identity with no token, cookie or header to authenticate with.
+    IdentityAuth(usize),
+    IdentityHeaders(usize),
+    Similarity,
+}
+
+/// One problem with the settings form: where it is and what is wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormError {
+    pub field: FormField,
+    pub message: String,
+}
+
+impl FormError {
+    fn new(field: FormField, message: String) -> Self {
+        Self { field, message }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuthzForm {
     pub identities: Vec<IdentityDraft>,
@@ -546,7 +569,7 @@ impl AuthzForm {
         }
     }
 
-    pub fn to_settings(&self) -> Result<AuthzSettings, Vec<String>> {
+    pub fn to_settings(&self) -> Result<AuthzSettings, Vec<FormError>> {
         let mut errors = Vec::new();
         let mut seen = HashSet::new();
         let mut identities = Vec::with_capacity(self.identities.len());
@@ -560,11 +583,17 @@ impl AuthzForm {
                 trimmed_name.to_string()
             };
             if trimmed_name.is_empty() {
-                errors.push(format!("{label} needs a name."));
+                errors.push(FormError::new(
+                    FormField::IdentityName(index),
+                    format!("{label} needs a name."),
+                ));
             } else {
                 let key = trimmed_name.to_ascii_lowercase();
                 if !seen.insert(key) {
-                    errors.push(format!("{label} is listed twice."));
+                    errors.push(FormError::new(
+                        FormField::IdentityName(index),
+                        format!("{label} is listed twice."),
+                    ));
                 }
             }
             let (mut headers, rejected) = parse_header_lines(&draft.headers_text);
@@ -607,10 +636,16 @@ impl AuthzForm {
                 headers.insert("Cookie".to_string(), cookies.join("; "));
             }
             if headers.is_empty() {
-                errors.push(format!("{label} needs at least one header or cookie."));
+                errors.push(FormError::new(
+                    FormField::IdentityAuth(index),
+                    format!("{label} needs at least one header or cookie."),
+                ));
             }
             for bad in rejected {
-                errors.push(format!("{label}: \"{bad}\" is not a Name: value header."));
+                errors.push(FormError::new(
+                    FormField::IdentityHeaders(index),
+                    format!("{label}: \"{bad}\" is not a Name: value header."),
+                ));
             }
             if let Some(color) = draft
                 .color
@@ -629,8 +664,10 @@ impl AuthzForm {
         let threshold = match self.similarity_text.trim().parse::<f64>() {
             Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
             _ => {
-                errors
-                    .push("Similarity threshold must be a number between 0.0 and 1.0.".to_string());
+                errors.push(FormError::new(
+                    FormField::Similarity,
+                    "Similarity threshold must be a number between 0.0 and 1.0.".to_string(),
+                ));
                 DEFAULT_SIMILARITY_THRESHOLD
             }
         };
@@ -816,7 +853,7 @@ fn run_records(
 }
 
 async fn resolve_identities(
-    vault: &tokio::sync::Mutex<penta_agent::CredentialVault>,
+    vault: &tokio::sync::Mutex<agent::CredentialVault>,
     settings: &AuthzSettings,
 ) -> Vec<AuthzIdentity> {
     let guard = vault.lock().await;
@@ -834,7 +871,7 @@ async fn resolve_identities(
     out
 }
 
-fn list_stored_roles(vault: &penta_agent::CredentialVault) -> Vec<String> {
+fn list_stored_roles(vault: &agent::CredentialVault) -> Vec<String> {
     VAULT_ROLES
         .iter()
         .filter_map(|role_name| {
@@ -1148,7 +1185,8 @@ pub struct State {
     // Saved settings & editable form
     saved: AuthzSettings,
     form: AuthzForm,
-    form_errors: Vec<String>,
+    /// Set once a save found problems: the form then marks them in place, as it is edited.
+    show_errors: bool,
     stored_roles: Vec<String>,
     saving: bool,
     // Inline vault secret store helper
@@ -1197,7 +1235,7 @@ impl Default for State {
             open_menu: None,
             saved,
             form,
-            form_errors: Vec::new(),
+            show_errors: false,
             stored_roles: Vec::new(),
             saving: false,
             vault_role_idx: 0,
@@ -1238,6 +1276,14 @@ impl State {
         !self.saved.config.identities.is_empty()
             || has_stored_vault
             || self.saved.config.test_unauthenticated
+    }
+
+    /// The problems the form shows: none until a save has found some.
+    fn form_errors(&self) -> Vec<FormError> {
+        if !self.show_errors {
+            return Vec::new();
+        }
+        self.form.to_settings().err().unwrap_or_default()
     }
 
     fn is_dirty(&self) -> bool {
@@ -1333,15 +1379,26 @@ fn save_settings(app: &mut App) {
     }
     let settings = match app.authz.form.to_settings() {
         Ok(s) => {
-            app.authz.form_errors.clear();
+            app.authz.show_errors = false;
             s
         }
         Err(errs) => {
-            app.authz.form_errors = errs;
-            app.toast(
-                Tone::Danger,
-                "Fix the highlighted authorization settings first.",
-            );
+            app.authz.show_errors = true;
+            // Bring the first identity with a problem into the editor.
+            if let Some(idx) = errs.iter().find_map(|e| match e.field {
+                FormField::IdentityName(i)
+                | FormField::IdentityAuth(i)
+                | FormField::IdentityHeaders(i) => Some(i),
+                FormField::Similarity => None,
+            }) {
+                app.authz.selected_identity = Some(idx);
+            }
+            let more = errs.len() - 1;
+            let mut words = errs[0].message.clone();
+            if more > 0 {
+                words.push_str(&format!(" (+{more} more)"));
+            }
+            app.toast(Tone::Danger, words);
             return;
         }
     };
@@ -1354,13 +1411,12 @@ fn save_settings(app: &mut App) {
                 // Edits made while the save ran stay in the form, unsaved.
                 if app.authz.form == sent {
                     app.authz.form = AuthzForm::from_settings(&stored);
-                    app.authz.form_errors.clear();
+                    app.authz.show_errors = false;
                 }
                 app.authz.saved = stored;
                 app.toast(Tone::Success, "Authorization settings saved.");
             }
             Err(e) => {
-                app.authz.form_errors = vec![e.clone()];
                 app.toast(Tone::Danger, format!("Settings not saved: {e}"));
             }
         }
@@ -1529,7 +1585,7 @@ fn load_detail(app: &mut App) {
 /// Back to the saved settings: the edits of the form are dropped.
 fn revert_settings(app: &mut App) {
     app.authz.form = AuthzForm::from_settings(&app.authz.saved);
-    app.authz.form_errors.clear();
+    app.authz.show_errors = false;
     app.authz.selected_identity = None;
 }
 
@@ -1568,7 +1624,7 @@ fn remove_identity(app: &mut App, idx: usize) {
 // ---- View rendering -----------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "authz-tab",
         ["Results", "Identities", "Options"],
@@ -1651,7 +1707,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use penta_core::TrafficScheme;
+    use domain::TrafficScheme;
     use std::path::PathBuf;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1736,8 +1792,11 @@ mod tests {
             ..IdentityDraft::default()
         });
         let errs = bad.to_settings().unwrap_err();
-        assert!(errs.iter().any(|e| e.contains("listed twice")));
-        assert!(errs.iter().any(|e| e.contains("between 0.0 and 1.0")));
+        assert!(errs.iter().any(|e| e.message.contains("listed twice")));
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("between 0.0 and 1.0"))
+        );
     }
 
     #[test]
@@ -1906,7 +1965,7 @@ mod tests {
             scheme: TrafficScheme::Https,
             tool,
             http_version: String::new(),
-            state: penta_core::TrafficState::Complete,
+            state: domain::TrafficState::Complete,
             state_reason: String::new(),
         };
         for rec in [

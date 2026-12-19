@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use penta_core::store::{TrafficQueryRow, TrafficSortColumn};
-use penta_core::{TrafficScheme, TrafficState};
+use domain::store::{TrafficQueryRow, TrafficSortColumn};
+use domain::{TrafficScheme, TrafficState};
 use weft::kit::ContextMenu;
 use weft::{
     Act, Align, Builtin, Color, ContextEvent, Cursor, Cx, El, Family, KeyEvent, Role, ScrollState,
@@ -27,8 +27,8 @@ use super::{Log, NoteEdit, State, actions};
 use crate::App;
 use crate::host::record_url;
 use crate::panes::message;
-use crate::theme;
-use crate::ui::{self, Tokens, grid, grid::Ink};
+use ui::theme;
+use ui::{self, Tokens, grid, grid::Ink};
 
 /// Load the next page when the grid is this close to its end, px.
 const NEAR_END: f32 = 600.0;
@@ -145,7 +145,7 @@ pub const COLS: [Col; 21] = [
 
 /// The names of the cookies a response sets, comma-separated (the Cookies column).
 pub fn set_cookie_names(response_headers_json: &str) -> String {
-    penta_core::HeaderList::from_json(response_headers_json)
+    domain::HeaderList::from_json(response_headers_json)
         .unwrap_or_default()
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))

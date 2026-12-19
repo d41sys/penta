@@ -19,10 +19,10 @@ pub(crate) mod wire;
 
 use std::sync::Arc;
 
-use penta_core::{AuthMacroRecord, HeaderList, SessionCookieRecord};
-use penta_proxy::race::LastByteRaceReport;
-use penta_proxy::replay::{ConnectionSlot, HttpVersion, RedirectChain, RedirectMode, RedirectStop};
-use penta_proxy::{ReplayRequest, SnippetLang, generate_request_snippet};
+use domain::{AuthMacroRecord, HeaderList, SessionCookieRecord};
+use proxy::race::LastByteRaceReport;
+use proxy::replay::{ConnectionSlot, HttpVersion, RedirectChain, RedirectMode, RedirectStop};
+use proxy::{ReplayRequest, SnippetLang, generate_request_snippet};
 use tokio::sync::oneshot;
 use weft::Act;
 use weft::kit::{ContextMenuModel, Tone};
@@ -33,7 +33,6 @@ use crate::http_text::{parse_request, request_text};
 use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::editor::view::{DetailView, Mode};
-use crate::ui;
 
 pub use view::view;
 use wire::{
@@ -1224,7 +1223,7 @@ pub(crate) fn find_request(app: &App) -> Option<&str> {
 
 /// The header's sub-tabs (`panes::subtabs`): none; the request tabs are the pane's documents
 /// and stay in its own strip.
-pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
     Vec::new()
 }
 
@@ -1234,11 +1233,11 @@ pub fn select_section(_app: &mut App, _index: usize) {}
 /// The island header's actions (`panes::header_actions`): New tab and From cURL.
 pub fn header_actions(_app: &App, cx: &weft::Cx) -> Vec<weft::El<App>> {
     vec![
-        crate::ui::chrome_button("repeater-new", "New tab", weft::Builtin::Plus)
+        ui::chrome_button("repeater-new", "New tab", weft::Builtin::Plus)
             .on_press(|s: &mut App, _| new_tab(s))
             .build(cx)
             .tooltip("New tab"),
-        crate::ui::chrome_button(
+        ui::chrome_button(
             "repeater-from-curl",
             "From cURL",
             weft::Builtin::SquareTerminal,
@@ -1311,7 +1310,7 @@ mod tests {
             .join("penta-weft-repeater-quit")
             .join(std::process::id().to_string());
         let _ = std::fs::remove_dir_all(&folder);
-        penta_core::init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
+        domain::init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
         let mut app = App::new(&folder, true);
         let host = app.host.clone().unwrap();
         app.repeater.load = Load::Loaded;
@@ -1359,7 +1358,10 @@ mod tests {
             tab.held.as_ref().map(|h| h.bytes.as_slice()),
             Some(&b"qty=2"[..])
         );
-        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Repeater);
+        assert_eq!(
+            app.shell.tabs[app.shell.active].focus,
+            Pane::Repeater.into()
+        );
 
         // The first tab now holds a request: a second message opens a new tab.
         super::super::message::send(

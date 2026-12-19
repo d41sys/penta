@@ -30,12 +30,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use penta_workflow::{BenchManifest, BenchRun, ImportFormat, ImportReport};
 use weft::{Act, Cx, El, col};
+use workflow::{BenchManifest, BenchRun, ImportFormat, ImportReport};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Size};
+use ui::{self, Size};
 
 const TAB_LABELS: [&str; 4] = ["Runs", "Cases", "Compare", "Inspect AI"];
 
@@ -92,7 +92,7 @@ impl Drop for Running {
 struct Imported {
     pub manifest: Arc<BenchManifest>,
     pub format: ImportFormat,
-    pub skipped: Vec<penta_workflow::SkippedItem>,
+    pub skipped: Vec<workflow::SkippedItem>,
     pub view_only: usize,
     pub truncated: bool,
 }
@@ -218,7 +218,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 }
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("bench-tabs", TAB_LABELS, app.bench.tab.index())
 }
 

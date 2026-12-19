@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use penta_core::review::{Engine, MAX_SARIF_BYTES, SarifImport, parse_sarif};
-use penta_policy::{SandboxBackend, SandboxProfile, detect_sandbox_backend, run_sandboxed_command};
+use domain::review::{Engine, MAX_SARIF_BYTES, SarifImport, parse_sarif};
+use policy::{SandboxBackend, SandboxProfile, detect_sandbox_backend, run_sandboxed_command};
 
 /// The longest the tool may run.
 pub(super) const TIMEOUT_SECS: u64 = 300;
@@ -146,7 +146,7 @@ pub(super) async fn run(
     let mut import = parse_sarif(&outcome.stdout, Some(root)).map_err(|e| e.to_string())?;
     for f in &mut import.findings {
         f.engine = Engine::Opengrep;
-        penta_core::review::qualify_fingerprint("opengrep", f);
+        domain::review::qualify_fingerprint("opengrep", f);
     }
     Ok(import)
 }

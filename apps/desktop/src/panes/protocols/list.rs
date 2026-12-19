@@ -8,7 +8,7 @@ use weft::{Act, Align, Cx, El, KeyEvent, Role, ScrollState, col, list};
 
 use super::model::Analysis;
 use crate::App;
-use crate::ui::{self, Held, grid};
+use ui::{self, Held, grid};
 
 pub(super) const COLS: [grid::Col<'static>; 6] = [
     grid::Col::num("#", 56.0),
@@ -47,8 +47,8 @@ pub(super) fn messages(app: &App, cx: &Cx, analysis: &Rc<Held<Analysis>>, width:
                 return table.head();
             };
             let tone = match row.dir {
-                penta_core::protocols::capture::Dir::Forward => ink.body,
-                penta_core::protocols::capture::Dir::Reverse => ink.muted,
+                domain::protocols::capture::Dir::Forward => ink.body,
+                domain::protocols::capture::Dir::Reverse => ink.muted,
             };
             table
                 .row(

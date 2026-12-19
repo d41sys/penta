@@ -19,8 +19,8 @@ use super::{Axis, Dir, icons};
 use crate::App;
 use crate::backend::workspace_catalog::RecentWorkspace;
 use crate::panes::settings::{self, Section};
-use crate::panes::{Pane, intercept};
-use crate::ui::{self, FadeScroll, Tokens, space, text};
+use crate::panes::{Block, Pane, intercept};
+use ui::{self, FadeScroll, Tokens, space, text};
 
 /// The panel's width, and how far down the window it sits.
 const PANEL_W: f32 = 640.0;
@@ -101,6 +101,18 @@ enum Run {
     Split(Axis, Pane),
     Move(Dir),
     ClosePane,
+    ZoomPane,
+    ReopenClosedTab,
+    MoveTab(bool),
+    ParkPane,
+    UnparkPane(Block),
+    FloatPane,
+    DockPane(::workspace::Edge),
+    Undock(::workspace::Edge),
+    DockFloating,
+    MoveFloating,
+    EqualizeSplits,
+    SizeSplit(f32),
     Find,
     Theme,
     Proxy,
@@ -300,8 +312,167 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             icons::close(),
             Run::ClosePane,
         )
-        .keys(keys_of("shell-close-pane")),
+        .keys(keys_of_app(app, "shell-close-pane")),
     );
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "zoom-pane",
+            if app.shell.zoomed.is_some() {
+                "Unzoom pane"
+            } else {
+                "Zoom pane"
+            },
+            Builtin::Layout.icon(),
+            Run::ZoomPane,
+        )
+        .keys(keys_of_app(app, "shell-zoom-pane"))
+        .keywords(["zoom", "maximize", "focus", "split"]),
+    );
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "reopen-closed-tab",
+            "Reopen closed tab",
+            Builtin::Layers.icon(),
+            Run::ReopenClosedTab,
+        )
+        .keys(keys_of_app(app, "shell-reopen-tab"))
+        .keywords(["reopen", "restore", "undo", "tab"]),
+    );
+    for (id, label, forward) in [
+        ("move-tab-left", "Move tab left", false),
+        ("move-tab-right", "Move tab right", true),
+    ] {
+        out.push(
+            Entry::new(
+                Scope::Commands,
+                id,
+                label,
+                Builtin::Layers.icon(),
+                Run::MoveTab(forward),
+            )
+            .keywords(["reorder", "tab", "order"]),
+        );
+    }
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "park-pane",
+            "Park focused pane",
+            Builtin::Layers.icon(),
+            Run::ParkPane,
+        )
+        .keys(keys_of_app(app, "shell-park-pane"))
+        .keywords(["park", "stash", "hide", "layout"]),
+    );
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "float-pane",
+            "Float focused pane over every tab",
+            Builtin::Layers.icon(),
+            Run::FloatPane,
+        )
+        .keys(keys_of_app(app, "shell-float-pane"))
+        .keywords(["float", "pip", "picture", "pin", "layout"]),
+    );
+    for edge in ::workspace::Edge::ALL {
+        out.push(
+            Entry::new(
+                Scope::Commands,
+                format!("dock-pane-{}", edge.id()),
+                format!("Dock focused pane on the {}", edge.id()),
+                Builtin::Layout.icon(),
+                Run::DockPane(edge),
+            )
+            .keywords(["dock", "side", "panel", "edge", "layout"]),
+        );
+        if let Some(dock) = app.shell.layout_runtime.docks.get(edge) {
+            out.push(
+                Entry::new(
+                    Scope::Commands,
+                    format!("undock-{}", edge.id()),
+                    format!(
+                        "Move {} from the {} dock to a tab",
+                        crate::panes::label(dock.pane),
+                        edge.id()
+                    ),
+                    dock.pane.icon(),
+                    Run::Undock(edge),
+                )
+                .meta("Docked")
+                .keywords(["undock", "dock", "restore", "tab"]),
+            );
+        }
+    }
+    if let Some(floating) = app.shell.floating() {
+        out.push(
+            Entry::new(
+                Scope::Commands,
+                "dock-floating",
+                format!("Dock {} back in a tab", crate::panes::label(floating)),
+                floating.icon(),
+                Run::DockFloating,
+            )
+            .meta("Floating")
+            .keywords(["dock", "float", "pip", "restore"]),
+        );
+        out.push(
+            Entry::new(
+                Scope::Commands,
+                "move-floating",
+                format!("Move {} to the next corner", crate::panes::label(floating)),
+                floating.icon(),
+                Run::MoveFloating,
+            )
+            .meta("Floating")
+            .keywords(["corner", "float", "pip", "move"]),
+        );
+    }
+    for &parked in &app.shell.layout_runtime.parked {
+        out.push(
+            Entry::new(
+                Scope::Commands,
+                format!("unpark-{}", parked.id()),
+                format!("Unpark {}", crate::panes::label(parked)),
+                parked.icon(),
+                Run::UnparkPane(parked),
+            )
+            .meta("Parked")
+            .keywords(["unpark", "restore", "parked"]),
+        );
+    }
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "equalize-splits",
+            "Equalize splits",
+            Builtin::Layout.icon(),
+            Run::EqualizeSplits,
+        )
+        .keywords(["balance", "equal", "splits", "ratio"]),
+    );
+    for (id, label, ratio) in [
+        ("size-split-third", "Size focused split to 1/3", 1.0 / 3.0),
+        ("size-split-half", "Size focused split to 1/2", 0.5),
+        (
+            "size-split-two-thirds",
+            "Size focused split to 2/3",
+            2.0 / 3.0,
+        ),
+    ] {
+        out.push(
+            Entry::new(
+                Scope::Commands,
+                id,
+                label,
+                Builtin::Layout.icon(),
+                Run::SizeSplit(ratio),
+            )
+            .keywords(["size", "split", "resize", "third", "half"]),
+        );
+    }
     for dir in Dir::ALL {
         out.push(
             Entry::new(
@@ -438,11 +609,14 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Proxy,
             "reveal-ca",
-            "Show CA certificate in Finder",
+            format!(
+                "CA certificate ({})",
+                os::current_os_capabilities().file_manager_label
+            ),
             icons::folder_2(),
             Run::RevealCa,
         )
-        .keywords(["certificate"]),
+        .keywords(["certificate", "finder", "explorer", "folder"]),
     );
     let tabs_of = |path: &std::path::Path| {
         app.shell
@@ -627,13 +801,27 @@ impl App {
                 self.open_pane(act, pane);
             }
             Run::Stay => {}
-            Run::Split(axis, p) => self.split(act, axis, p),
+            Run::Split(axis, p) => self.split_another(act, axis, p),
             Run::Move(dir) => self.move_focused_pane(act, dir),
             Run::ClosePane => {
                 if let Some(pane) = self.shell.active_tab().map(|t| t.focus) {
                     self.close_pane(act, pane);
                 }
             }
+            Run::ZoomPane => self.toggle_zoom_pane(),
+            Run::ReopenClosedTab => self.reopen_closed_tab(act),
+            Run::MoveTab(forward) => self.move_active_tab(act, forward),
+            Run::ParkPane => self.park_focused_pane(act),
+            Run::UnparkPane(pane) => self.unpark_pane(act, pane),
+            Run::FloatPane => self.float_focused_pane(act),
+            Run::DockPane(edge) => self.dock_focused_pane(act, edge),
+            Run::Undock(edge) => self.undock_pane(act, edge),
+            Run::DockFloating => self.dock_floating_pane(act),
+            Run::MoveFloating => {
+                self.shell.move_floating();
+            }
+            Run::EqualizeSplits => self.equalize_splits(),
+            Run::SizeSplit(ratio) => self.size_focused_split(ratio),
             Run::Find => super::find::toggle(self, act),
             Run::Theme => self.toggle_theme(act, dark),
             Run::Proxy => self.toggle_proxy(),
@@ -1288,7 +1476,7 @@ fn bindings() -> Vec<(&'static str, String, &'static str, Action)> {
             Box::new(move |s: &mut App, a: &mut Act| s.move_focused_pane(a, dir)),
         ));
     }
-    let fixed: [(&'static str, &'static str, &'static str, Action); 11] = [
+    let fixed: [(&'static str, &'static str, &'static str, Action); 15] = [
         (
             "mod+b",
             "shell-files-toggle",
@@ -1356,6 +1544,30 @@ fn bindings() -> Vec<(&'static str, String, &'static str, Action)> {
             }),
         ),
         (
+            "mod+shift+enter",
+            "shell-zoom-pane",
+            "Zoom pane",
+            Box::new(|s: &mut App, _: &mut Act| s.toggle_zoom_pane()),
+        ),
+        (
+            "alt+shift+mod+t",
+            "shell-reopen-tab",
+            "Reopen closed tab",
+            Box::new(|s: &mut App, a: &mut Act| s.reopen_closed_tab(a)),
+        ),
+        (
+            "alt+mod+f",
+            "shell-float-pane",
+            "Float focused pane over every tab",
+            Box::new(|s: &mut App, a: &mut Act| s.float_focused_pane(a)),
+        ),
+        (
+            "alt+mod+p",
+            "shell-park-pane",
+            "Park focused pane",
+            Box::new(|s: &mut App, a: &mut Act| s.park_focused_pane(a)),
+        ),
+        (
             "mod+shift+f",
             "intercept-forward",
             "Forward the held request",
@@ -1382,18 +1594,203 @@ fn bindings() -> Vec<(&'static str, String, &'static str, Action)> {
     out
 }
 
-/// The window's shortcuts.
-pub fn shortcuts() -> Shortcuts<App> {
+/// Normalize a live Weft [`KeyEvent`] into a [`super::keymap::KeyChord`] honoring `swap_ctrl_cmd`.
+fn event_to_chord(ev: &KeyEvent, swap_ctrl_cmd: bool) -> Option<super::keymap::KeyChord> {
+    let key = match ev.key.as_str() {
+        "ArrowLeft" => "Left".to_string(),
+        "ArrowRight" => "Right".to_string(),
+        "ArrowUp" => "Up".to_string(),
+        "ArrowDown" => "Down".to_string(),
+        "Escape" => "Esc".to_string(),
+        "Enter" => "Enter".to_string(),
+        " " | "Space" => "Space".to_string(),
+        "Tab" => "Tab".to_string(),
+        "Backspace" => "Backspace".to_string(),
+        "Delete" => "Delete".to_string(),
+        "Control" | "Shift" | "Alt" | "Meta" | "Super" => return None,
+        other if other.len() == 1 => other.to_ascii_uppercase(),
+        other => other.to_string(),
+    };
+    let (ctrl, cmd) = if swap_ctrl_cmd {
+        (ev.mods.cmd, ev.mods.ctrl)
+    } else {
+        (ev.mods.ctrl, ev.mods.cmd)
+    };
+    Some(super::keymap::KeyChord {
+        mods: super::keymap::KeyMods {
+            ctrl,
+            alt: ev.mods.alt,
+            shift: ev.mods.shift,
+            cmd,
+        },
+        key,
+        modifier_tap: false,
+    })
+}
+
+/// Dispatch a command ID from [`bindings`] (or extended keymap commands).
+fn run_command_by_id(app: &mut App, act: &mut Act, id: &str) -> bool {
+    let live = OVER_DIALOGS.contains(&id);
+    if !live && covered(app) {
+        return false;
+    }
+    for (_, cmd_id, _, run) in bindings() {
+        if cmd_id == id {
+            run(app, act);
+            return true;
+        }
+    }
+    match id {
+        "shell-split-right" => {
+            if app.shell.active_tab().is_none() {
+                return false;
+            }
+            app.split_another(act, Axis::Right, Pane::Terminal);
+            true
+        }
+        "shell-split-down" => {
+            if app.shell.active_tab().is_none() {
+                return false;
+            }
+            app.split_another(act, Axis::Down, Pane::Terminal);
+            true
+        }
+        "shell-equalize-splits" => {
+            app.equalize_splits();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Live window-level key dispatcher honoring `app.shell.keyboard_prefs`: handles dynamic
+/// runtime rebinds, preset changes, `swap_ctrl_cmd`, and multi-key prefix sequences (`Ctrl+B` …).
+pub fn dispatch_key_window(app: &mut App, act: &mut Act, ev: &KeyEvent) -> bool {
+    let kb = app.shell.keyboard_prefs.clone();
+    let Some(chord) = event_to_chord(ev, kb.swap_ctrl_cmd) else {
+        return false;
+    };
+    let resolved = super::keymap::ResolvedKeymap::resolve(&kb, &std::collections::BTreeMap::new());
+
+    if let Some(prefix) = app.shell.pending_prefix.take() {
+        let two = super::keymap::KeySequence(vec![prefix, chord.clone()]);
+        if let Some(entry) = resolved
+            .bindings
+            .iter()
+            .find(|e| e.sequence.as_ref() == Some(&two))
+        {
+            return run_command_by_id(app, act, &entry.id);
+        }
+        return false;
+    }
+
+    // Check whether this chord starts any multi-key sequence in the active resolved keymap.
+    let starts_multi = resolved.bindings.iter().any(|e| {
+        e.sequence
+            .as_ref()
+            .is_some_and(|seq| seq.0.len() >= 2 && seq.0[0] == chord)
+    });
+    if starts_multi {
+        app.shell.pending_prefix = Some(chord);
+        return true;
+    }
+
+    let single = super::keymap::KeySequence(vec![chord]);
+    if let Some(entry) = resolved
+        .bindings
+        .iter()
+        .find(|e| e.sequence.as_ref() == Some(&single))
+    {
+        return run_command_by_id(app, act, &entry.id);
+    }
+    false
+}
+
+/// Whether `id` is still active at its static registration chord under the current `KeyboardPrefs`.
+fn static_chord_still_active(
+    prefs: &super::keymap::KeyboardPrefs,
+    id: &str,
+    static_chord: &str,
+) -> bool {
+    if let Some(ov) = prefs.overrides.get(id) {
+        return match ov {
+            super::keymap::KeybindOverride::Unbind => false,
+            super::keymap::KeybindOverride::Bind(raw) => super::keymap::KeySequence::parse(raw)
+                .ok()
+                .and_then(|seq| seq.to_weft_chord(prefs.swap_ctrl_cmd))
+                .is_some_and(|c| c.eq_ignore_ascii_case(static_chord)),
+        };
+    }
+    if prefs.preset == super::keymap::KeymapPreset::Default && !prefs.swap_ctrl_cmd {
+        return true;
+    }
+    let resolved =
+        super::keymap::ResolvedKeymap::resolve(prefs, &std::collections::BTreeMap::new());
+    match resolved.bindings.iter().find(|e| e.id == id) {
+        Some(entry) => entry
+            .sequence
+            .as_ref()
+            .and_then(|seq| seq.to_weft_chord(prefs.swap_ctrl_cmd))
+            .is_some_and(|c| c.eq_ignore_ascii_case(static_chord)),
+        None => true,
+    }
+}
+
+/// Build the window's [`Shortcuts`] table resolved against `prefs`.
+pub fn shortcuts_for(prefs: &super::keymap::KeyboardPrefs) -> Shortcuts<App> {
+    let resolved =
+        super::keymap::ResolvedKeymap::resolve(prefs, &std::collections::BTreeMap::new());
     bindings()
         .into_iter()
-        .fold(Shortcuts::new(), |table, (chord, id, _, run)| {
+        .fold(Shortcuts::new(), |table, (default_chord, id, _, run)| {
+            if matches!(
+                prefs.overrides.get(&id),
+                Some(super::keymap::KeybindOverride::Unbind)
+            ) {
+                return table;
+            }
+            let effective_chord = resolved
+                .bindings
+                .iter()
+                .find(|e| e.id == id)
+                .and_then(|e| e.sequence.as_ref())
+                .and_then(|seq| seq.to_weft_chord(prefs.swap_ctrl_cmd))
+                .unwrap_or_else(|| {
+                    if prefs.swap_ctrl_cmd {
+                        swap_weft_mod_ctrl(default_chord)
+                    } else {
+                        default_chord.to_string()
+                    }
+                });
             let live = OVER_DIALOGS.contains(&id.as_str());
-            table.bind(chord, &id, move |s: &mut App, a| {
+            let id_check = id.clone();
+            let chord_check = effective_chord.clone();
+            table.bind(&effective_chord, &id, move |s: &mut App, a| {
+                if !static_chord_still_active(&s.shell.keyboard_prefs, &id_check, &chord_check) {
+                    return;
+                }
                 if live || !covered(s) {
                     run(s, a);
                 }
             })
         })
+}
+
+fn swap_weft_mod_ctrl(chord: &str) -> String {
+    chord
+        .split('+')
+        .map(|part| match part {
+            "mod" => "ctrl",
+            "ctrl" => "mod",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// The window's default shortcuts.
+pub fn shortcuts() -> Shortcuts<App> {
+    shortcuts_for(&super::keymap::KeyboardPrefs::default())
 }
 
 /// The shortcuts that still work while a dialog covers the panes: the ones that open a popup
@@ -1406,12 +1803,9 @@ const OVER_DIALOGS: [&str; 5] = [
     "shell-quit",
 ];
 
-/// Whether a dialog (Settings, the workspace dialog, About, the palette) covers the panes.
+/// Whether a dialog (the workspace dialog, About, the palette) covers the panes.
 fn covered(app: &App) -> bool {
-    settings::is_open(app)
-        || app.shell.workspace_gate_open
-        || app.shell.chrome.about
-        || app.palette.is_open()
+    app.shell.workspace_gate_open || app.shell.chrome.about || app.palette.is_open()
 }
 
 #[cfg(test)]

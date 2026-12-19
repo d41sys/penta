@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use penta_protect::{PiiCategory, find_pii_matches};
+use protect::{PiiCategory, find_pii_matches};
 use serde::{Deserialize, Serialize};
 
 // ---- Categories and confidence ------------------------------------------------------------
@@ -865,8 +865,8 @@ pub fn ropa_records(rows: &[InvRow], notes: &BTreeMap<String, Annotation>) -> Ve
                 data_category: label(r.category).to_string(),
                 observed_in: r.places_words(),
                 occurrences: r.count,
-                first_seen: crate::ui::utc_stamp(r.first_ms),
-                last_seen: crate::ui::utc_stamp(r.last_ms),
+                first_seen: ui::utc_stamp(r.first_ms),
+                last_seen: ui::utc_stamp(r.last_ms),
                 purpose: redact(&a.purpose),
                 lawful_basis: if a.basis == Basis::Unset {
                     String::new()
@@ -913,7 +913,7 @@ pub fn ropa_csv(records: &[RopaRecord]) -> String {
 pub fn ropa_json(records: &[RopaRecord], generated_ms: i64) -> String {
     let doc = serde_json::json!({
         "schema": "penta.ropa.v1",
-        "generated_at": crate::ui::utc_stamp(generated_ms),
+        "generated_at": ui::utc_stamp(generated_ms),
         "note": "Observed in captured traffic by pattern and checksum detection. Values are masked. Purpose, lawful basis, retention and recipient are entered by hand.",
         "records": records,
     });
@@ -995,7 +995,7 @@ pub fn log_csv(records: &[LogRecord]) -> String {
 pub fn log_json(records: &[LogRecord], generated_ms: i64) -> String {
     let doc = serde_json::json!({
         "schema": "penta.dsar-log.v1",
-        "generated_at": crate::ui::utc_stamp(generated_ms),
+        "generated_at": ui::utc_stamp(generated_ms),
         "requests": records,
     });
     serde_json::to_string_pretty(&doc).unwrap_or_default()

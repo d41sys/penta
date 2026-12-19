@@ -12,7 +12,7 @@ use weft::{Act, Align, Cx, El, Family, KeyEvent, text_field};
 use super::actions;
 use super::keys::{paste_bytes, raw_key_bytes};
 use super::session::{Input, paste_to_pty, write_bytes_to_pty};
-use super::{TerminalTab, raw_mode};
+use super::{Of, TerminalTab, raw_mode};
 use crate::App;
 
 /// The key of the field that takes the keys.
@@ -30,12 +30,12 @@ pub(super) fn kind_for(tab: &TerminalTab) -> Input {
 }
 
 /// The field at the cursor.
-pub(super) fn input_field(cx: &Cx, tab: &TerminalTab, size: f32) -> El<App> {
+pub(super) fn input_field(cx: &Cx, of: Of, tab: &TerminalTab, size: f32) -> El<App> {
     let t = cx.theme();
     let sid_keys = tab.id.clone();
     let sid_change = tab.id.clone();
     let sid_paste = tab.id.clone();
-    text_field(INPUT_KEY)
+    text_field(of.key(INPUT_KEY))
         .plain()
         .label("Terminal input")
         .value("")
@@ -60,12 +60,28 @@ pub(super) fn input_field(cx: &Cx, tab: &TerminalTab, size: f32) -> El<App> {
                 return String::new();
             };
             let kind = kind_for(tab);
-            actions::typed(app, &sid_paste);
-            paste_to_pty(app, &sid_paste, pasted.to_string(), kind);
+            let at_prompt = !raw_mode(tab);
+            match pty::inspect_paste(pasted, &app.shell.terminal_security_prefs.paste, at_prompt) {
+                pty::PasteVerdict::Allow(safe) => {
+                    actions::typed(app, &sid_paste);
+                    paste_to_pty(app, &sid_paste, safe, kind);
+                }
+                pty::PasteVerdict::Confirm { reason, sanitized } => {
+                    app.toast(
+                        weft::kit::Tone::Warning,
+                        format!(
+                            "Paste held by terminal guard: {reason} ({} chars sanitized)",
+                            sanitized.len()
+                        ),
+                    );
+                }
+            }
             String::new()
         })
         .on_key_with(move |app: &mut App, act: &mut Act, ev: &KeyEvent| {
             if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                // The key came to this pane: its session is the one to copy or scroll.
+                app.terminal.make_current(of.0);
                 let key = ev.key.to_ascii_lowercase();
                 match (key.as_str(), ev.mods.shift) {
                     // Cmd+Shift+C copies everything the screen shows; Cmd+C what is selected.

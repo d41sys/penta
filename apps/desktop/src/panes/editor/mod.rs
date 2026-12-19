@@ -43,7 +43,7 @@ use weft::{Act, Builtin, Cx, El, ImageFit, Picture, col};
 
 use crate::App;
 use crate::panes::message::Message;
-use crate::ui::{self, FadeScroll, Tokens, form, space, text as role};
+use ui::{self, FadeScroll, Tokens, form, space, text as role};
 
 use convert::{Conversion, GROUPS};
 use raw::{Attribute, BodyKind, Edit, Field, Raw, Refused};
@@ -549,11 +549,7 @@ fn table(
     if let Some(taker) = taker {
         rows.push(add_row(cx, &key, raw, section, name_w, taker));
     }
-    let table = col()
-        .key(format!("{key}-table"))
-        .w_full()
-        .child(headers::head(&look, &format!("{key}-head"), name_w, false))
-        .children(rows);
+    let table = col().key(format!("{key}-table")).w_full().children(rows);
     let table = form::section(cx, &key, &format!("{title} ({count})"), None, [table]);
     Some(match refused {
         Some((_, why)) => {

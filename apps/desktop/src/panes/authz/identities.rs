@@ -2,17 +2,17 @@
 //! authenticates) beside an editor part for the chosen one, on the shared rules form
 //! (`panes::filter_form`). Changes apply when saved.
 
-use weft::kit::{Banner, Tone};
+use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row};
 
 use super::{
-    State, add_identity, draft_color, edit_identity, remove_identity, revert_settings,
-    save_settings,
+    FormError, FormField, add_identity, draft_color, edit_identity, remove_identity,
+    revert_settings, save_settings,
 };
 use crate::App;
 use crate::panes::filter_form::{Form, chip, chip_w, chips, line};
-use crate::theme;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, space};
+use ui::theme;
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space};
 
 const COLS: [grid::Col<'static>; 2] = [
     grid::Col::fill("Identity", 160.0),
@@ -25,16 +25,24 @@ fn dot(cx: &Cx, name: &str) -> El<App> {
     el().size(8.0, 8.0).radius(4.0).fill(colour).shrink(0.0)
 }
 
-/// What the form's problems are, in one callout.
-pub(super) fn errors(cx: &Cx, s: &State) -> Option<El<App>> {
+/// The words of the problem the form has with `field`, if it has one.
+pub(super) fn problem(errors: &[FormError], field: FormField) -> Option<&str> {
+    errors
+        .iter()
+        .find(|e| e.field == field)
+        .map(|e| e.message.as_str())
+}
+
+/// `field` marked invalid when `problem` is set, and the problem in a line under it.
+fn with_problem(cx: &Cx, field: El<App>, problem: Option<&str>) -> El<App> {
+    let Some(words) = problem else { return field };
     let t = cx.theme();
-    (!s.form_errors.is_empty()).then(|| {
-        // One wrapping line per problem, so a long identity name cannot hide the rest.
-        Banner::callout("authz-form-errors", Tone::Danger, "")
-            .title("Fix these before saving")
-            .children(s.form_errors.iter().map(|e| ui::text::body(t, e.as_str())))
-            .build(cx)
-    })
+    col().w_full().gap(space::XS).child(field).child(
+        ui::text::caption(t, words)
+            .color(t.colors.danger)
+            .max_lines(3)
+            .min_w(0.0),
+    )
 }
 
 /// The bar under a settings tab: whether there is anything unsaved, Revert and Save.
@@ -179,7 +187,9 @@ fn list(app: &App, cx: &Cx, width: f32) -> El<App> {
         .build(t)
 }
 
-/// A line of the form with one single-line field across it.
+/// A line of the form with one single-line field across it. `invalid` marks the field;
+/// `caption` is the problem written under it.
+#[allow(clippy::too_many_arguments)]
 fn field_line(
     cx: &Cx,
     form: Form,
@@ -187,18 +197,22 @@ fn field_line(
     label: &str,
     value: &str,
     placeholder: &str,
+    invalid: bool,
+    caption: Option<&str>,
     on_change: impl Fn(&mut App, String) + 'static,
 ) -> El<App> {
+    let field = ui::field(cx, key, label, value)
+        .placeholder(placeholder)
+        .invalid(invalid)
+        .on_change(move |app: &mut App, _, v: String| on_change(app, v))
+        .build(cx)
+        .w_full();
     line(
         cx,
         form,
         &format!("{key}-line"),
         label,
-        ui::field(cx, key, label, value)
-            .placeholder(placeholder)
-            .on_change(move |app: &mut App, _, v: String| on_change(app, v))
-            .build(cx)
-            .w_full(),
+        with_problem(cx, field, caption),
     )
 }
 
@@ -249,11 +263,15 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
         })
         .collect();
 
+    let errors = s.form_errors();
+    let name_problem = problem(&errors, FormField::IdentityName(idx));
+    let auth_problem = problem(&errors, FormField::IdentityAuth(idx));
+    let headers_problem = problem(&errors, FormField::IdentityHeaders(idx));
+
     let page = col()
         .key("authz-identity-form")
         .w_full()
         .gap(tk.block)
-        .children(errors(cx, s))
         .child(field_line(
             cx,
             form,
@@ -261,6 +279,8 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             "Name",
             &draft.name,
             "Low-privilege user",
+            name_problem.is_some(),
+            name_problem,
             move |app, v| edit_identity(app, idx, |d| d.name = v),
         ))
         .child(line(
@@ -277,6 +297,8 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             "Token",
             &draft.token_text,
             "Bearer eyJ…",
+            auth_problem.is_some(),
+            auth_problem,
             move |app, v| edit_identity(app, idx, |d| d.token_text = v),
         ))
         .child(field_line(
@@ -286,6 +308,8 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             "Cookie",
             &draft.cookies_text,
             "sid=user_b_session; role=viewer",
+            auth_problem.is_some(),
+            None,
             move |app, v| edit_identity(app, idx, |d| d.cookies_text = v),
         ))
         .child(line(
@@ -303,6 +327,7 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                         &draft.headers_text,
                     )
                     .placeholder("X-Tenant-Id: 42")
+                    .invalid(headers_problem.is_some())
                     .mono()
                     .on_change(move |app: &mut App, _, v: String| {
                         edit_identity(app, idx, |d| d.headers_text = v);
@@ -312,9 +337,13 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .child(
                     ui::text::caption(
                         t,
-                        "One Name: value per line. The token replaces the recorded Authorization header and the cookie the recorded Cookie header.",
+                        headers_problem.unwrap_or("One Name: value per line. The token replaces the recorded Authorization header and the cookie the recorded Cookie header."),
                     )
-                    .color(t.colors.text_muted)
+                    .color(if headers_problem.is_some() {
+                        t.colors.danger
+                    } else {
+                        t.colors.text_muted
+                    })
                     .max_lines(3)
                     .min_w(0.0),
                 ),

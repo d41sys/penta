@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use penta_core::{WorkspaceStore, init_workspace};
+use domain::{WorkspaceStore, init_workspace};
 use serde_json::Value;
 use weft::Runtime;
 use weft::script::{Options, run};

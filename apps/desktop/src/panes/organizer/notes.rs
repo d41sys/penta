@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use penta_core::store::OrganizerItem;
+use domain::store::OrganizerItem;
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, el, row};
 
 use super::State;
 use crate::App;
-use crate::ui::{self, Tokens, space};
+use ui::{self, Tokens, space};
 
 /// The pause after the last keystroke before the note is written.
 const SETTLE: Duration = Duration::from_millis(600);
@@ -231,8 +231,8 @@ pub(super) fn area(app: &App, cx: &Cx, item: &OrganizerItem) -> El<App> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::store::ORGANIZER_DEFAULT_COLLECTION_ID;
-    use penta_core::{BlobStore, WorkspaceStore};
+    use domain::store::ORGANIZER_DEFAULT_COLLECTION_ID;
+    use domain::{BlobStore, WorkspaceStore};
 
     use super::super::{StashInput, apply_detail, load_item_detail, stash_into_store};
     use super::*;
@@ -312,7 +312,7 @@ mod tests {
 
     fn workspace(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
         let folder = dir.join(name);
-        penta_core::init_workspace(&folder.join(".penta/workspace"), name, &[]).unwrap();
+        domain::init_workspace(&folder.join(".penta/workspace"), name, &[]).unwrap();
         folder
     }
 

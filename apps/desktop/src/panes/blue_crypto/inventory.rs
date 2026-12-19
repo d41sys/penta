@@ -9,20 +9,20 @@
 
 use std::rc::Rc;
 
-use penta_proxy::TlsAssessment;
-use penta_workflow::crypto_inventory::{
-    AssetSource, Collected, CryptoAsset, build_cbom, collect, validate_cbom,
-};
+use proxy::TlsAssessment;
 use weft::kit::{MenuOption, Tone};
 use weft::{Cursor, Cx, El, col, row};
+use workflow::crypto_inventory::{
+    AssetSource, Collected, CryptoAsset, build_cbom, collect, validate_cbom,
+};
 
 use super::inset;
 use super::table::{Grid, grid};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{Col, Ink, Table};
-use crate::ui::tool::tone_ink;
-use crate::ui::{self, FadeScroll, Held, Item, Kind, grid as cells, space};
+use ui::grid::{Col, Ink, Table};
+use ui::tool::tone_ink;
+use ui::{self, FadeScroll, Held, Item, Kind, grid as cells, space};
 
 /// Newest exchanges read for their headers.
 pub(super) const MAX_EXCHANGES: usize = 5_000;
@@ -134,9 +134,8 @@ impl State {
 /// workspace has any. Held in memory; the CBOM cannot be saved from it.
 fn load_demo(app: &mut App) {
     let demo = super::samples::demo_tls_assessment(crate::host::now_ms());
-    let rows = penta_workflow::crypto_inventory::dedupe(
-        penta_workflow::crypto_inventory::assets_from_tls(&demo),
-    );
+    let rows =
+        workflow::crypto_inventory::dedupe(workflow::crypto_inventory::assets_from_tls(&demo));
     let st = &mut app.blue_crypto.inventory;
     st.demo = true;
     st.generation += 1;

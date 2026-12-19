@@ -5,7 +5,7 @@ use weft::{Cx, El};
 
 use super::{curl, import_curl};
 use crate::App;
-use crate::ui::{self, Tokens, form};
+use ui::{self, Tokens, form};
 
 pub(super) fn curl_dialog(command: &str, cx: &Cx) -> Vec<El<App>> {
     let t = cx.theme();

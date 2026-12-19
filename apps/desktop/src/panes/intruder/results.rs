@@ -1,11 +1,11 @@
 //! Results & Execution sub-tab of Intruder: live progress bar, Start/Pause/Resume/Cancel
-//! execution wired to `penta_proxy::run_intruder_attack`, sortable/filterable results grid,
+//! execution wired to `proxy::run_intruder_attack`, sortable/filterable results grid,
 //! and selected row request/response inspector.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
-use penta_proxy::{AttackControl, IntruderRow};
+use proxy::{AttackControl, IntruderRow};
 use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Act, ContextEvent, Cx, El, col, el, list};
 
@@ -15,8 +15,8 @@ use crate::App;
 use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair, Status, Which};
 use crate::panes::message::{self, MenuKind, Message};
-use crate::theme;
-use crate::ui::{self, FadeScroll, Item, Tokens, grid, text_w};
+use ui::theme;
+use ui::{self, FadeScroll, Item, Tokens, grid, text_w};
 
 pub fn start_attack(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
@@ -30,7 +30,7 @@ pub fn start_attack(app: &mut App) {
             return;
         }
     };
-    let preview = penta_proxy::preview_intruder_attack(&attack);
+    let preview = proxy::preview_intruder_attack(&attack);
     if let Some(err) = preview.error {
         app.toast(Tone::Danger, err);
         return;

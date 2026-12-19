@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use penta_core::{
+use domain::{
     FindingEvidenceRecord, FindingRecord, HeaderList, PassiveAlertRecord, TrafficRecord,
     TrafficScheme, TrafficState, TrafficTool, WorkspaceLayout, WorkspaceStore,
 };

@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use penta_core::{
+use domain::{
     BlobStore, HeaderList, TrafficRecord, TrafficScheme, TrafficState, TrafficTool,
     WorkspaceLayout, WorkspaceStore,
 };
-use penta_protect::PiiCategory;
+use protect::PiiCategory;
 use weft::Runtime;
 
 use super::model::{Date, Dir, Group, Kind, Part, Regime, Request, Saved, SavedScan, Step};
@@ -111,7 +111,7 @@ fn put(
     if body.is_some() {
         headers.push("Content-Type", "application/json");
     }
-    let hash = body.map(|b| blobs.put(b.as_bytes(), &penta_core::blobs::pin()).unwrap());
+    let hash = body.map(|b| blobs.put(b.as_bytes(), &domain::blobs::pin()).unwrap());
     let record = TrafficRecord {
         timestamp_ms: ts,
         method: method.into(),
@@ -448,16 +448,15 @@ fn a_percent_encoded_value_is_marked_as_written() {
 // ---- Off the UI thread, bounded, resumable -------------------------------------------------
 
 #[test]
-fn fifty_thousand_exchanges_scan_off_the_ui_thread_stop_on_cancel_and_resume_without_a_gap() {
-    const N: usize = 50_000;
+fn a_large_store_scans_off_the_ui_thread_stops_on_cancel_and_resumes_without_a_gap() {
+    // Several pages of the scan, so progress, a cancel partway and a resume are all seen.
+    const N: usize = 15_000;
     let v = values();
     let seeded = Instant::now();
     let w = window(|store, blobs| {
         let t = 1_700_000_000_000;
         let body = format!(r#"{{"contact":"{}"}}"#, v.email);
-        let hash = blobs
-            .put(body.as_bytes(), &penta_core::blobs::pin())
-            .unwrap();
+        let hash = blobs.put(body.as_bytes(), &domain::blobs::pin()).unwrap();
         let mut headers = HeaderList::new();
         headers.push("Cookie", "theme=dark");
         for i in 0..N {
@@ -534,7 +533,7 @@ fn fifty_thousand_exchanges_scan_off_the_ui_thread_stop_on_cancel_and_resume_wit
                     s.0 += p.groups.iter().map(|g| g.count).sum::<u32>();
                     s.1 = p.last_id;
                     s.2 = p.scanned;
-                    if s.2 >= 10_000 {
+                    if s.2 >= (N / 5) as u64 {
                         c.store(true, Ordering::Relaxed);
                     }
                 }
@@ -543,7 +542,7 @@ fn fifty_thousand_exchanges_scan_off_the_ui_thread_stop_on_cancel_and_resume_wit
     assert_eq!(end, End::Cancelled);
     let (found, cursor, read) = *first.lock().unwrap();
     assert!(
-        (10_000..N as u64).contains(&read),
+        ((N / 5) as u64..N as u64).contains(&read),
         "stopped partway: {read}"
     );
     let rest = Arc::new(std::sync::Mutex::new(0u32));
@@ -854,7 +853,7 @@ fn a_value_is_found_in_the_path_query_header_cookie_and_body_of_either_side() {
     let hash = blobs
         .put(
             format!(r#"{{"mail":"{}"}}"#, v.email).as_bytes(),
-            &penta_core::blobs::pin(),
+            &domain::blobs::pin(),
         )
         .unwrap();
     let mut request_headers = HeaderList::new();

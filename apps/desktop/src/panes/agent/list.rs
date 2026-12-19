@@ -13,7 +13,7 @@ use super::chats::ChatRow;
 use super::model::{AgentTaskState, ChatId, ago, day_label};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, FadeScroll, Size, Tokens, color, form, space, text};
+use ui::{self, FadeScroll, Size, Tokens, color, form, space, text};
 
 #[derive(Default)]
 pub struct ListState {

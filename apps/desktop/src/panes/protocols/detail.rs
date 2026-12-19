@@ -3,13 +3,13 @@
 
 use std::rc::Rc;
 
-use penta_core::protocols::fields::{self, Field};
+use domain::protocols::fields::{self, Field};
 use weft::kit::Tone;
 use weft::{Align, Cx, El, Justify, Role, col, el, list, row};
 
 use super::model::{Analysis, edit_schema, message_fields};
 use crate::App;
-use crate::ui::{self, Held, grid};
+use ui::{self, Held, grid};
 
 /// The chosen message, read once when it is chosen.
 pub(super) struct View {

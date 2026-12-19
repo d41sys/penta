@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use penta_core::FindingLane;
+use domain::FindingLane;
 use weft::kit::{ContextMenu, MenuOption};
 use weft::{Builtin, ContextEvent, Cursor, Cx, El, TextAlign, el};
 
@@ -21,8 +21,8 @@ use super::{
     select_issue, set_lane, set_panel, set_triage,
 };
 use crate::App;
-use crate::ui::listing as table;
-use crate::ui::{self, Held, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+use ui::listing as table;
+use ui::{self, Held, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
 
 /// A column of the issue table. The title column takes the room the others leave.
 struct IssueCol {
@@ -365,7 +365,7 @@ fn table(app: &App, cx: &Cx, listing: Rc<Held<Listing>>, width: f32) -> El<App> 
     let cols: Rc<[grid::Col<'static>]> = std::iter::once(grid::Col::text("", CHECK_W))
         .chain(shown.iter().map(|&i| COLS[i].col))
         .collect();
-    let head: table::HeadFn = {
+    let head: table::HeadFn<App> = {
         let (cols, listing) = (Rc::clone(&cols), Rc::clone(&listing));
         Rc::new(move |app: &App, cx: &Cx| {
             let ink = grid::Ink::of(cx.theme());
@@ -422,7 +422,7 @@ fn table(app: &App, cx: &Cx, listing: Rc<Held<Listing>>, width: f32) -> El<App> 
             .child(head(app, cx))
             .child(ui::empty_state(cx, words.0, words.1, Some(words.2), None))
     } else {
-        let row: table::RowFn = {
+        let row: table::RowFn<App> = {
             let (cols, listing, shown) = (Rc::clone(&cols), Rc::clone(&listing), Rc::clone(&shown));
             Rc::new(move |app: &App, cx: &Cx, r: usize| {
                 let ink = grid::Ink::of(cx.theme());

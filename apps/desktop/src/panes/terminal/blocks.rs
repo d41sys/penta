@@ -136,7 +136,11 @@ impl Block {
     }
 
     pub fn can_fold(&self) -> bool {
-        self.finished() && self.output_rows() >= FOLD_FROM
+        self.can_fold_at(FOLD_FROM as u32)
+    }
+
+    pub fn can_fold_at(&self, threshold: u32) -> bool {
+        threshold > 0 && self.finished() && self.output_rows() >= u64::from(threshold)
     }
 
     /// The rows that hide while the block is folded: all of the output.

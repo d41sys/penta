@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use penta_agent::{HttpLlmBackend, ModelProfile};
-use penta_policy::NoiseProfile;
-use penta_workflow::{
+use agent::{HttpLlmBackend, ModelProfile};
+use policy::NoiseProfile;
+use weft::kit::Tone;
+use workflow::{
     BenchRun, EvalReplayConfig, RunConfig, RunMode, TokenPricing, run_eval_suite_replay,
 };
-use weft::kit::Tone;
 
 use super::run::{self, Job, JobOutcome, OnAttempt};
 use super::runs::{Mode, RunDialog};
@@ -20,7 +20,6 @@ use super::{Running, store};
 use crate::App;
 use crate::host::{Host, now_ms};
 use crate::panes::agent::settings;
-use crate::ui;
 
 /// What a run asks of each attempt, as typed and checked.
 struct Limits {
@@ -163,7 +162,7 @@ pub(super) fn plan(app: &App, only_chosen: bool) -> Option<(Vec<String>, usize)>
     let missing = manifest
         .cases
         .iter()
-        .filter(|c| ids.contains(&c.id) && c.target.kind == penta_workflow::TargetKind::Url)
+        .filter(|c| ids.contains(&c.id) && c.target.kind == workflow::TargetKind::Url)
         .filter(|c| !targets.contains_key(&c.id))
         .count();
     Some((ids, missing))

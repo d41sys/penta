@@ -10,7 +10,7 @@ use crate::panes::notes::{read_confined_workspace_file, write_confined_workspace
 
 fn workspace(dir: &Path, name: &str) -> PathBuf {
     let folder = dir.join(name);
-    penta_core::init_workspace(&folder.join(".penta/workspace"), name, &[]).unwrap();
+    domain::init_workspace(&folder.join(".penta/workspace"), name, &[]).unwrap();
     folder
 }
 

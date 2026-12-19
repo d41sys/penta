@@ -1,9 +1,9 @@
 //! Tests of the Attack graph pane: its model, and the canvas as a person drives it.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use penta_agent::{ScanFormat, ingest_scan_output};
-use penta_core::{AssetKind, AssetNode, GraphEdgeView, WorkspaceStore};
-use penta_proxy::import_api_schema;
+use agent::{ScanFormat, ingest_scan_output};
+use domain::{AssetKind, AssetNode, GraphEdgeView, WorkspaceStore};
+use proxy::import_api_schema;
 use serde_json::json;
 
 use super::model::{self, validate_hypothesis};
@@ -291,7 +291,7 @@ fn the_edges_drawn_are_capped_and_the_count_says_how_many_there_are() {
 mod window {
     use std::rc::Rc;
 
-    use penta_core::{GraphSnapshot, WorkspaceLayout};
+    use domain::{GraphSnapshot, WorkspaceLayout};
     use weft::{KeyEvent, Mods, Point, Runtime, WheelDelta};
 
     use super::super::canvas::DETAIL_MIN;
@@ -742,7 +742,7 @@ mod window {
     }
 
     #[test]
-    fn a_request_node_has_the_message_menu_on_a_right_click_and_a_plain_node_has_none() {
+    fn a_request_node_has_the_message_menu_on_a_right_click_and_a_plain_node_the_panes() {
         let mut w = window_of("lines", request_graph());
         let scene = w.rt.state().graph.scene().unwrap();
         let menus: Vec<(&str, bool)> = scene
@@ -759,10 +759,9 @@ mod window {
         assert_eq!(w.rt.state().graph.selected_asset_id.as_deref(), Some("ep"));
 
         let mut w = window_of("lines", request_graph());
-        assert!(
-            !right_click(&mut w, "graph-asset-view-node-1"),
-            "nothing takes a right click on a node with no request"
-        );
+        // The node has nothing of its own for a right click: the pane's menu takes it.
+        assert!(right_click(&mut w, "graph-asset-view-node-1"));
+        assert!(w.has("shell-pane-menu:menu"), "the pane's menu opened");
         assert!(
             !w.has("graph-menu:menu"),
             "a node with no request has no menu"

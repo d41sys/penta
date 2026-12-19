@@ -9,8 +9,8 @@
 
 use std::sync::Arc;
 
-use penta_core::{Actor, EventKind, WorkspaceEvent, WorkspaceStore};
-use penta_policy::{ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
+use domain::{Actor, EventKind, WorkspaceEvent, WorkspaceStore};
+use policy::{ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, col, row};
@@ -19,7 +19,7 @@ use crate::App;
 use crate::host::Host;
 use crate::panes::Pane;
 use crate::panes::filter_form::{Form, check, line};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space};
 
 const DESKTOP_SCOPE_KV: &str = "desktop_scope";
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";

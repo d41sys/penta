@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use penta_core::WorkspaceStore;
-use penta_plugins::installer::{self, IncomingInstall};
-use penta_plugins::{
+use domain::WorkspaceStore;
+use plugins::installer::{self, IncomingInstall};
+use plugins::{
     CollectedOutput, DockerClient, HostPlan, IngestTarget, LicenseClass, OutputFormat, ParamKind,
     ParamValue, PluginManifest, RequirementCheck, RunDirs, RunLimits, RunnerError, asset_kind_for,
     build_tier2_run_argv, check_proxy_enforceable, collect_outputs, container_mounts_workspace,
@@ -17,7 +17,7 @@ use penta_plugins::{
     probe_requirements, quote_command, read_output_file, render_and_gate_action_args,
     resolve_plugin_env, run_host_plan, run_tier2_job, sandbox_read_rules, workspace_readable,
 };
-use penta_policy::{
+use policy::{
     EntryKind, OutputCallback, SandboxBackend, SandboxProfile, ScopePolicy, StreamedOutcome,
     WorkspaceRoot, detect_sandbox_backend, proxy_only_enforced, run_sandboxed_command_streaming,
 };
@@ -27,7 +27,7 @@ use weft::{Align, Builtin, Cursor, Cx, El, col, el, row, wrap_row};
 use super::permissions::{self, Permission};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, Kind, Size, Tokens, form, grid, text as role};
+use ui::{self, Kind, Size, Tokens, form, grid, text as role};
 
 const APPROVALS_KV: &str = "extensions_plugin_approvals";
 /// Lines of a job's output kept for the live tail.
@@ -394,7 +394,7 @@ pub(super) fn refresh(app: &mut App) {
                     match entry {
                         Ok((manifest, guide)) => {
                             let skill_files = if manifest.runtime.skill.is_some() {
-                                penta_agent::list_skill_files(&ws, &manifest.id).len()
+                                agent::list_skill_files(&ws, &manifest.id).len()
                             } else {
                                 0
                             };
@@ -440,7 +440,7 @@ fn remove_leftover_containers(app: &mut App) {
     app.spawn(
         async move {
             match DockerClient::prepare().await {
-                Ok(client) => penta_plugins::remove_leftover_containers(&client).await,
+                Ok(client) => plugins::remove_leftover_containers(&client).await,
                 Err(_) => Vec::new(),
             }
         },
@@ -582,8 +582,8 @@ fn open_install_dialog(
 /// link-local and unique-local addresses) unless the workspace scope allows it. A name that
 /// only resolves to such an address is not seen here; the fetch itself is not routed through
 /// the scope.
-fn check_git_host(scope: &penta_policy::ScopePolicy, git: &str) -> Result<(), String> {
-    if penta_plugins::git_host_is_private(git) && !scope.url_in_scope(git) {
+fn check_git_host(scope: &policy::ScopePolicy, git: &str) -> Result<(), String> {
+    if plugins::git_host_is_private(git) && !scope.url_in_scope(git) {
         return Err(format!(
             "{git} is on this computer or a private network. Add its host to the workspace \
              scope to fetch from it."
@@ -604,7 +604,7 @@ fn fetch_git(app: &mut App) {
     let Some(host) = app.host.clone() else {
         return;
     };
-    let source = penta_plugins::GitSource {
+    let source = plugins::GitSource {
         git: app.extensions.plugins.git_url.trim().to_string(),
         commit: app
             .extensions
@@ -613,7 +613,7 @@ fn fetch_git(app: &mut App) {
             .trim()
             .to_ascii_lowercase(),
     };
-    if let Err(e) = penta_plugins::manifest::validate_git_source(&source) {
+    if let Err(e) = plugins::manifest::validate_git_source(&source) {
         app.extensions.plugins.git_error = Some(e);
         return;
     }
@@ -790,7 +790,7 @@ async fn install_plugin(
     ws: &Path,
     pending: PendingInstall,
     replace: bool,
-    scope: &penta_policy::ScopePolicy,
+    scope: &policy::ScopePolicy,
 ) -> Result<String, InstallFail> {
     let id = pending.manifest.id.clone();
     let removes_skill = pending.removes_skill;
@@ -821,7 +821,7 @@ async fn sync_skill(
     let id = manifest.id.clone();
     let Some(skill) = &manifest.runtime.skill else {
         if remove_old {
-            tokio::task::spawn_blocking(move || penta_agent::remove_skill_folder(&ws, &id))
+            tokio::task::spawn_blocking(move || agent::remove_skill_folder(&ws, &id))
                 .await
                 .map_err(|e| e.to_string())??;
         }
@@ -837,11 +837,9 @@ async fn sync_skill(
     } else {
         base.join(&skill.dir)
     };
-    tokio::task::spawn_blocking(move || {
-        penta_agent::install_skill_folder(&ws, &id, &folder).map(|_| ())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || agent::install_skill_folder(&ws, &id, &folder).map(|_| ()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Finish the skill step of installed plugin `id` that failed after its folder was in place.
@@ -881,10 +879,10 @@ async fn install_files(
     ws: &Path,
     pending: PendingInstall,
     replace: bool,
-    scope: &penta_policy::ScopePolicy,
+    scope: &policy::ScopePolicy,
 ) -> Result<(PluginManifest, PathBuf), String> {
     let PendingInstall { manifest, from, .. } = pending;
-    if manifest.runtime.skill.is_some() && penta_agent::is_builtin_skill_id(&manifest.id) {
+    if manifest.runtime.skill.is_some() && agent::is_builtin_skill_id(&manifest.id) {
         if let InstallFrom::Fetched(incoming) = &from {
             installer::discard_incoming(ws, incoming);
         }
@@ -1001,7 +999,7 @@ fn confirm_remove(app: &mut App) {
         async move {
             tokio::task::spawn_blocking(move || {
                 let plugin = installer::remove_installed(&ws, &id_owned).map_err(|e| e.to_string());
-                let skill = penta_agent::remove_skill_folder(&ws, &id_owned);
+                let skill = agent::remove_skill_folder(&ws, &id_owned);
                 match (plugin, skill) {
                     (Ok(()), Ok(())) => Ok(()),
                     (Err(a), Err(b)) => Err(format!("{a}; {b}")),
@@ -1228,7 +1226,7 @@ async fn plan_in(
                     .requirements()
                     .unwrap_or_default()
                     .iter()
-                    .any(|r| r.tool == penta_plugins::RequiredTool::Docker)
+                    .any(|r| r.tool == plugins::RequiredTool::Docker)
                 {
                     "OS sandbox off: the tool needs Docker, so it can write anywhere you can"
                         .to_string()
@@ -1328,7 +1326,7 @@ async fn plan_in(
             .requirements()
             .unwrap_or_default()
             .iter()
-            .any(|r| r.tool == penta_plugins::RequiredTool::Docker)
+            .any(|r| r.tool == plugins::RequiredTool::Docker)
     {
         notes.push(
             "Containers this tool starts itself keep running after Cancel; stop them with the tool's own stop action."
@@ -1487,9 +1485,10 @@ fn start_job(app: &mut App, p: Pending) {
                     let vault: BTreeMap<String, String> = env
                         .into_iter()
                         .filter(|(k, _)| {
-                            manifest.env.get(k).is_some_and(|v| {
-                                v.from == penta_plugins::manifest::EnvSource::Vault
-                            })
+                            manifest
+                                .env
+                                .get(k)
+                                .is_some_and(|v| v.from == plugins::manifest::EnvSource::Vault)
                         })
                         .collect();
                     // Preparing the client (a `docker context inspect`) stops on cancel too.
@@ -1528,7 +1527,7 @@ fn start_job(app: &mut App, p: Pending) {
                     )
                     .await
                     .map_err(|e| match e {
-                        penta_policy::SandboxError::TimedOut(s) => RunnerError::TimedOut(s),
+                        policy::SandboxError::TimedOut(s) => RunnerError::TimedOut(s),
                         other => RunnerError::Invalid(format!("the plugin could not run: {other}")),
                     });
                     (out, dirs.run_dir.clone())
@@ -1762,7 +1761,7 @@ pub(crate) fn ingest_outputs(
 ) -> IngestCounts {
     let mut counts = IngestCounts::default();
     for file in files {
-        let target = penta_plugins::ActionOutputFile {
+        let target = plugins::ActionOutputFile {
             path_glob: file.rel_path.clone(),
             format: file.format,
             ingest_as: file.ingest_as.clone(),
@@ -1790,9 +1789,7 @@ pub(crate) fn ingest_outputs(
                     finding_candidates_to_sarif(&text, jsonl, plugin_id)
                 };
                 sarif
-                    .and_then(|s| {
-                        penta_agent::ingest_scan_output(penta_agent::ScanFormat::Sarif, &s, store)
-                    })
+                    .and_then(|s| agent::ingest_scan_output(agent::ScanFormat::Sarif, &s, store))
                     .map(|r| {
                         counts.findings += r.findings_added;
                         counts.deduplicated += r.findings_deduplicated;
@@ -1900,7 +1897,7 @@ fn view_secrets(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<App> {
     let st = &app.extensions.plugins;
     let mut rows = Vec::new();
     for (name, var) in &m.env {
-        if var.from != penta_plugins::EnvSource::Vault {
+        if var.from != plugins::EnvSource::Vault {
             continue;
         }
         let slot = (m.id.clone(), name.clone());
@@ -2273,7 +2270,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                             .env
                             .iter()
                             .map(|(name, var)| match (&var.from, &var.value) {
-                                (penta_plugins::EnvSource::Literal, Some(v)) => {
+                                (plugins::EnvSource::Literal, Some(v)) => {
                                     format!("{name}={}", quote_command(v, &[]))
                                 }
                                 _ => format!("{name} (from the vault)"),
@@ -2595,11 +2592,11 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .build(cx)
         }
         PluginDialog::AddGit => {
-            let source = penta_plugins::GitSource {
+            let source = plugins::GitSource {
                 git: st.git_url.trim().to_string(),
                 commit: st.git_commit.trim().to_ascii_lowercase(),
             };
-            let valid = penta_plugins::manifest::validate_git_source(&source);
+            let valid = plugins::manifest::validate_git_source(&source);
             let steps = installer::git_clone_steps(&source)
                 .iter()
                 .map(|s| s.join(" "))
@@ -3097,7 +3094,7 @@ printf '# Report\n' > out/report.md
             .export_snapshot()
             .nodes
             .into_iter()
-            .filter(|n| n.kind == penta_core::AssetKind::IdentityPrincipal)
+            .filter(|n| n.kind == domain::AssetKind::IdentityPrincipal)
             .map(|n| n.label)
             .collect();
         assert_eq!(identities.len(), 2);
@@ -3369,7 +3366,7 @@ printf '# Report\n' > out/report.md
     fn an_update_to_a_version_without_a_skill_removes_the_old_skill_folder_after_the_swap() {
         let root = tempfile::tempdir().unwrap();
         let ws = root.path().join("ws");
-        penta_core::init_workspace(&ws, "lab", &[]).unwrap();
+        domain::init_workspace(&ws, "lab", &[]).unwrap();
         let old = bundle(root.path(), "v1", "1.0.0", true);
         // The installed copy, as an earlier install left it: plugin folder and skill folder.
         let installed = ws.join("plugins/skilly");
@@ -3398,7 +3395,7 @@ printf '# Report\n' > out/report.md
     fn a_skill_step_that_fails_leaves_the_plugin_installed_and_a_retry_finishes_it() {
         let root = tempfile::tempdir().unwrap();
         let ws = root.path().join("ws");
-        penta_core::init_workspace(&ws, "lab", &[]).unwrap();
+        domain::init_workspace(&ws, "lab", &[]).unwrap();
         // The bundle names a skill but has no SKILL.md: copying it fails after the swap.
         let dir = bundle(root.path(), "v1", "1.0.0", true);
         let scope = ScopePolicy::default();

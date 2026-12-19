@@ -2,11 +2,11 @@
 //! Review) for all nine scan types, with presets, Fill from scope, the latest History
 //! exchanges, the Collaborator probe switch and live validation.
 
-use penta_proxy::active::{ActiveAuditConfig, CheckId};
-use penta_proxy::audit_config::AuditStrategy;
-use penta_proxy::browser::BrowserCrawlConfig;
-use penta_proxy::desync::DesyncOptions;
-use penta_proxy::param_miner::ParamMinerConfig;
+use proxy::active::{ActiveAuditConfig, CheckId};
+use proxy::audit_config::AuditStrategy;
+use proxy::browser::BrowserCrawlConfig;
+use proxy::desync::DesyncOptions;
+use proxy::param_miner::ParamMinerConfig;
 use weft::kit::{Banner, Tone};
 use weft::{Align, Cx, El, col, row};
 
@@ -16,7 +16,7 @@ use super::model::{
     parse_header_lines, parse_lines, parse_seeds, parse_traffic_ids, strategy_help, validate_spec,
 };
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text as role};
 
 /// Editable state backing the New Scan Wizard form.
 #[derive(Clone, Debug)]
@@ -136,7 +136,7 @@ impl WizardState {
         let api_headers = if self.kind == ScanKind::Api {
             parse_header_lines(&self.api_headers_text)?
         } else {
-            penta_core::HeaderList::new()
+            domain::HeaderList::new()
         };
 
         let crawl = CrawlLimits {

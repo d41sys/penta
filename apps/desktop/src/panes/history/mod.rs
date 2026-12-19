@@ -19,11 +19,11 @@ mod toolbar;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use penta_core::store::{
+use domain::store::{
     TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSort,
     TrafficSortColumn,
 };
-use penta_core::{EventKind, WorkspaceEvent};
+use domain::{EventKind, WorkspaceEvent};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Cx, El, col};
 
@@ -35,7 +35,6 @@ pub use host::HistoryDetail;
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::editor::pair;
-use crate::ui;
 
 /// Rows fetched per page, and the first page.
 pub const PAGE: usize = 200;
@@ -615,7 +614,7 @@ pub fn on_lag(app: &mut App) {
             let pending = h
                 .rows
                 .iter()
-                .filter(|r| r.data.record.state == penta_core::TrafficState::Pending)
+                .filter(|r| r.data.record.state == domain::TrafficState::Pending)
                 .map(|r| r.data.record.id);
             h.want_settle.extend(pending);
         }
@@ -1027,7 +1026,7 @@ mod tests {
     use super::apply_expression;
     use crate::App;
     use crate::backend::workspace_catalog::create_workspace_dir;
-    use penta_core::store::TrafficQueryResult;
+    use domain::store::TrafficQueryResult;
 
     fn page(total: u64) -> TrafficQueryResult {
         TrafficQueryResult {
@@ -1039,7 +1038,7 @@ mod tests {
     #[test]
     fn a_preset_saved_before_text_left_other_keeps_matching_text() {
         use super::filter::{FilterPreset, HistoryFilter, parse_presets};
-        use penta_core::store::MimeClass;
+        use domain::store::MimeClass;
         let old = r#"[{"name":"Other","filter":{"mimeClasses":["other"]}}]"#;
         assert_eq!(
             parse_presets(old)[0].filter.mime_classes,
@@ -1130,8 +1129,8 @@ mod tests {
 
     mod pause {
         use super::super::{Log, Paused, State, Step, next_step};
-        use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-        use penta_core::{TrafficRecord, WorkspaceStore};
+        use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+        use domain::{TrafficRecord, WorkspaceStore};
 
         fn store_one(store: &WorkspaceStore, status: u16) -> i64 {
             store

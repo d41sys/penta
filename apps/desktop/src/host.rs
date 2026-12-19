@@ -11,28 +11,29 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use penta_agent::{BreakerRegistry, CredentialVault, MentorLens};
-use penta_core::store::{
+use crate::backend::workspace_catalog::desktop_config_path;
+use agent::{BreakerRegistry, CredentialVault, MentorLens};
+use domain::store::{
     TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
 };
-use penta_core::{
+use domain::{
     Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme,
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
-use penta_lab::RunningLab;
-use penta_policy::{EgressPacer, ScopePolicy, ScopeRule};
-use penta_proxy::oast_dns::RunningDnsCatcher;
-use penta_proxy::oast_smtp::RunningSmtpCatcher;
-use penta_proxy::replay::{
+use lab::RunningLab;
+use policy::{EgressPacer, ScopePolicy, ScopeRule};
+use proxy::oast_dns::RunningDnsCatcher;
+use proxy::oast_smtp::RunningSmtpCatcher;
+use proxy::replay::{
     ConnectionSlot, RedirectChain, RedirectMode, ReplayInput, replay_following_redirects,
 };
-use penta_proxy::{
+use proxy::{
     AttackControl, InterceptController, InterceptRule, ListenerRouting, ProxyConfig,
     ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher,
     RunningProxy, RunningSocks5Proxy, SessionJarStore, WsInterceptController, WsRepeaterSession,
     decode_body_for_text, default_intercept_rules, start_proxy_with_options,
 };
-use penta_pty::PtySession;
+use pty::PtySession;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
@@ -120,13 +121,6 @@ struct Catalog {
     current: PathBuf,
 }
 
-fn desktop_config_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|home| Path::new(home).is_absolute())
-        .map(|home| PathBuf::from(home).join(".penta/desktop.json"))
-}
-
 fn default_folder() -> PathBuf {
     if let Some(home) = desktop_config_path()
         .as_deref()
@@ -174,7 +168,7 @@ impl Host {
         let session_jar =
             SessionJarStore::with_cookies(store.list_session_cookies().unwrap_or_default());
         if let Ok(listener) = load_listener(&store) {
-            penta_proxy::set_verify_upstream_tls(listener.verify_upstream_tls);
+            proxy::set_verify_upstream_tls(listener.verify_upstream_tls);
         }
         let llm_breakers = BreakerRegistry::default();
         llm_breakers.load_from_store(&store);
@@ -188,7 +182,7 @@ impl Host {
             bus: EventBus::new(),
             scope: Arc::new(Mutex::new(scope)),
             pacer: Arc::new(Mutex::new(EgressPacer::from_profile(
-                penta_policy::NoiseProfile::default(),
+                policy::NoiseProfile::default(),
             ))),
             vault: Arc::new(Mutex::new(CredentialVault::generate_ephemeral())),
             vault_roles: Arc::new(Mutex::new(Vec::new())),
@@ -421,13 +415,13 @@ impl Host {
                 .map(|p| p.ca_spki_sha256.clone());
             tokio::task::spawn_blocking(move || {
                 let listener = load_listener(&store)?;
-                let ca = penta_proxy::WorkspaceCa::load_or_generate(&ca_dir, CA_NAME)
+                let ca = proxy::WorkspaceCa::load_or_generate(&ca_dir, CA_NAME)
                     .map_err(|e| e.to_string())?;
                 Ok(ProxySettings {
                     bind_address: listener.bind_address,
                     port: listener.port,
                     record_out_of_scope: records_out_of_scope(&store),
-                    ca_file: ca_dir.join(penta_proxy::CA_CERT_FILE),
+                    ca_file: ca_dir.join(proxy::CA_CERT_FILE),
                     ca_dir,
                     ca_pem: ca.ca_cert_pem().to_string(),
                     ca_spki_sha256: running_spki.unwrap_or_else(|| ca.spki_sha256_base64()),
@@ -520,21 +514,31 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         async move {
+            let mut request = request;
             crate::panes::repeater::host::refuse_vault_placeholders(
                 std::slice::from_ref(&request),
                 raw.as_deref(),
             )?;
-            let mut unapplied = unapplied_routing(&store)?;
-            // The Tauri host runs request hooks on framed sends only.
-            if raw.is_none() && request_hooks_enabled(&store)? {
-                unapplied.push("Luau request hooks");
-            }
+            let unapplied = unapplied_routing(&store)?;
             if !unapplied.is_empty() {
                 return Err(format!(
                     "this workspace has saved settings the Weft app cannot apply to a send yet \
                      ({}). Send from the Penta app instead.",
                     unapplied.join(", ")
                 ));
+            }
+            if raw.is_none() {
+                let hook_store = store.clone();
+                request = tokio::task::spawn_blocking(move || {
+                    apply_request_luau_hooks(&hook_store, &mut request)?;
+                    Ok::<_, String>(request)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                crate::panes::repeater::host::refuse_vault_placeholders(
+                    std::slice::from_ref(&request),
+                    None,
+                )?;
             }
             let policy = scope.lock().await.for_operator();
             replay_following_redirects(
@@ -1006,9 +1010,111 @@ fn saved_listener(store: &WorkspaceStore) -> Result<Option<serde_json::Value>, S
         .transpose()
 }
 
-pub(crate) fn request_hooks_enabled(store: &WorkspaceStore) -> Result<bool, String> {
+/// Apply enabled workspace `"request"` Luau hooks to a framed [`ReplayRequest`].
+/// Enforces origin lock (scheme/host/port cannot change), 1 MiB body cap before and after
+/// every hook, control-character validation, and Penta's sandboxed Luau VM (zero OS/FS/net).
+pub(crate) fn apply_request_luau_hooks(
+    store: &WorkspaceStore,
+    request: &mut ReplayRequest,
+) -> Result<(), String> {
     let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
-    Ok(hooks.iter().any(|h| h.enabled && h.phase == "request"))
+    let active: Vec<_> = hooks
+        .into_iter()
+        .filter(|h| h.enabled && h.phase == "request")
+        .collect();
+    if active.is_empty() || request.body.len() > plugins::luau_runtime::MAX_HOOK_BODY_BYTES {
+        return Ok(());
+    }
+    let orig_url =
+        url::Url::parse(&request.url).map_err(|e| format!("invalid request URL: {e}"))?;
+    let orig_origin = (
+        orig_url.scheme().to_string(),
+        orig_url.host_str().map(str::to_ascii_lowercase),
+        orig_url.port_or_known_default(),
+    );
+
+    for hook in active {
+        let headers_json: Vec<[String; 2]> = request
+            .headers
+            .iter()
+            .map(|(k, v)| [k.to_string(), v.to_string()])
+            .collect();
+        let payload = serde_json::json!({
+            "method": request.method,
+            "url": request.url,
+            "headers": headers_json,
+            "body": String::from_utf8_lossy(&request.body),
+        });
+        let mutated = plugins::run_luau_http_hook(&hook.script, "on_request", &payload)
+            .map_err(|e| format!("Luau request hook `{}` failed: {e}", hook.name))?;
+        if let Some(m) = mutated.get("method").and_then(|v| v.as_str()) {
+            if m.is_empty() || m.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+                return Err(format!(
+                    "Luau request hook `{}` produced an invalid HTTP method",
+                    hook.name
+                ));
+            }
+            request.method = m.to_string();
+        }
+        if let Some(u) = mutated.get("url").and_then(|v| v.as_str()) {
+            if u.chars().any(char::is_control) {
+                return Err(format!(
+                    "Luau request hook `{}` produced control characters in URL",
+                    hook.name
+                ));
+            }
+            let next_url = url::Url::parse(u).map_err(|e| {
+                format!(
+                    "Luau request hook `{}` produced an invalid URL: {e}",
+                    hook.name
+                )
+            })?;
+            let next_origin = (
+                next_url.scheme().to_string(),
+                next_url.host_str().map(str::to_ascii_lowercase),
+                next_url.port_or_known_default(),
+            );
+            if next_origin != orig_origin {
+                return Err(format!(
+                    "Luau request hook `{}` attempted to change request origin (blocked by policy)",
+                    hook.name
+                ));
+            }
+            request.url = next_url.to_string();
+        }
+        if let Some(b) = mutated.get("body").and_then(|v| v.as_str()) {
+            if b.len() > plugins::luau_runtime::MAX_HOOK_BODY_BYTES {
+                return Err(format!(
+                    "Luau request hook `{}` exceeded {} byte body limit",
+                    hook.name,
+                    plugins::luau_runtime::MAX_HOOK_BODY_BYTES
+                ));
+            }
+            request.body = b.as_bytes().to_vec();
+        }
+        if let Some(arr) = mutated.get("headers").and_then(|v| v.as_array()) {
+            let mut next = domain::HeaderList::default();
+            for pair in arr {
+                if let Some(items) = pair.as_array()
+                    && items.len() == 2
+                    && let (Some(k), Some(v)) = (items[0].as_str(), items[1].as_str())
+                {
+                    if k.is_empty()
+                        || k.chars().any(char::is_control)
+                        || v.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+                    {
+                        return Err(format!(
+                            "Luau request hook `{}` emitted invalid header characters",
+                            hook.name
+                        ));
+                    }
+                    next.push(k, v);
+                }
+            }
+            request.headers = next;
+        }
+    }
+    Ok(())
 }
 
 /// Saved upstream routing, which the Tauri host applies to the proxy and to Repeater sends and

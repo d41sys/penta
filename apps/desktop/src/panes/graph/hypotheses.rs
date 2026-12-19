@@ -1,7 +1,7 @@
 //! The Hypotheses tab: what is suspected, in a table, beside a part that records a new
 //! hypothesis and closes or reopens the chosen one (a close needs a reason, a reopen new evidence).
 
-use penta_core::HypothesisRecord;
+use domain::HypothesisRecord;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row};
 
@@ -10,7 +10,7 @@ use super::detail::{on_inset, section};
 use super::graphs::graph_placeholder;
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Kind, Size, Surface, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Surface, form, grid, space, text as role};
 
 const COLS: [grid::Col<'static>; 4] = [
     grid::Col::text("Status", 96.0),

@@ -3,17 +3,17 @@
 
 use std::collections::BTreeMap;
 
-use penta_workflow::{
+use weft::kit::{Banner, Dialog, Tone};
+use weft::{Act, Align, Builtin, Cx, El, col, row};
+use workflow::{
     DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, DEFAULT_CONFIDENCE_LEVEL, EvalRunReport,
     MAX_BOOTSTRAP_RESAMPLES, MIN_BOOTSTRAP_RESAMPLES, McNemarResult, PairedBootstrapConfig,
     PairedBootstrapMetric, PairedEvalComparison, PassAtKDelta, compare_eval_runs,
 };
-use weft::kit::{Banner, Dialog, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, row};
 
 use super::{DIALOG_W, pct};
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid};
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid};
 
 pub(super) struct State {
     pub settings_open: bool,

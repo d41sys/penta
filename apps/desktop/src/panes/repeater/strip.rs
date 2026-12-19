@@ -12,8 +12,8 @@ use super::{
     start_rename,
 };
 use crate::App;
-use crate::ui::{self, FadeScroll, Tokens, space};
-use penta_proxy::group_send::GroupSendMode;
+use proxy::group_send::GroupSendMode;
+use ui::{self, FadeScroll, Tokens, space};
 
 /// The request tabs: one compact strip that scrolls sideways when they do not fit.
 pub(super) fn tab_strip(app: &App, cx: &Cx) -> El<App> {
@@ -335,7 +335,7 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let r = &app.repeater;
     let key = format!("repeater-group-{}", g.id);
-    let color = crate::theme::highlight_color(t, &g.color).unwrap_or(t.colors.text_faint);
+    let color = ui::theme::highlight_color(t, &g.color).unwrap_or(t.colors.text_faint);
     let count = groups::group_tabs(r, &g.id).len();
     let dot = tk.icon / 2.0;
     let mut chip = row()
@@ -412,7 +412,7 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
                 })
         })
         .collect();
-    let colors = crate::theme::HIGHLIGHTS
+    let colors = ui::theme::HIGHLIGHTS
         .iter()
         .map(|&name| {
             let gid = g.id.clone();

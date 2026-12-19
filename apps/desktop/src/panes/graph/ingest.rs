@@ -6,7 +6,7 @@ use super::OpenMenu;
 use super::actions::{endpoint_message, enrich_host, open_menu, run_ingest, send_to_repeater};
 use super::model::IngestKind;
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Size, Surface, Tokens, form, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Surface, Tokens, form, space, text as role};
 
 pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();

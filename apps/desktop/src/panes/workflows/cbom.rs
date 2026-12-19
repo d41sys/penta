@@ -84,7 +84,7 @@ pub(super) fn view_cbom(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> 
             ["Report", "CycloneDX JSON"],
         )
         .selected(Some(usize::from(st.cbom_show_json)))
-        .on_select(|s, _, i| s.workflows.cbom_show_json = i == 1)
+        .on_select(|s: &mut App, _, i| s.workflows.cbom_show_json = i == 1)
         .build(cx)]);
     }
     let report = match &st.cbom_report {

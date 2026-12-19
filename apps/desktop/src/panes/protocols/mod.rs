@@ -34,7 +34,7 @@ use self::load::{Load, PASTE_FORMATS, Source};
 use self::model::{Analysis, Choice, FramingForm, WIDTHS, field_at};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Held, Item, Kind, Size, Tokens, form};
+use ui::{self, Held, Item, Kind, Size, Tokens, form};
 
 /// The native file panel's tag (`panes::on_file_choice`).
 pub const FILE_TAG: &str = "protocols-open";
@@ -653,7 +653,7 @@ fn paste_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .options(PASTE_FORMATS)
         .selected(Some(st.paste_format))
         .open(st.paste_format_open)
-        .on_open(|s, open| s.dynamic_re.protocols.paste_format_open = open)
+        .on_open(|s: &mut App, open| s.dynamic_re.protocols.paste_format_open = open)
         .on_choose(|s, i| {
             let st = &mut s.dynamic_re.protocols;
             st.paste_format = i;

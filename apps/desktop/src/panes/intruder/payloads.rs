@@ -1,23 +1,23 @@
 //! Payloads and Settings sections of Intruder, each one toolbar over form sections.
 //!
 //! Payloads: the payload set (1..N by mode and markers), its type (a built-in preset from
-//! `penta_proxy::builtin_intruder_presets()` or a typed list), list editing and processing.
+//! `proxy::builtin_intruder_presets()` or a typed list), list editing and processing.
 //! Settings: the request engine (`ResourcePool`, request cap, baseline) and Grep match and
 //! extract (`GrepSettings`).
 
-use penta_proxy::replay::RedirectMode;
-use penta_proxy::{ExtractRule, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS};
+use proxy::replay::RedirectMode;
+use proxy::{ExtractRule, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS};
 use weft::kit::{Banner, MenuOption};
 use weft::{Builtin, Cx, El, col, el, row};
 
-use penta_proxy::payloads::MAX_ITERATOR_POSITIONS;
+use proxy::payloads::MAX_ITERATOR_POSITIONS;
 use weft::kit::Tone;
 
 use super::sets::{EditablePayloadSet, EditablePosition, EditableRule, KINDS, PayloadKind, RULES};
 use super::{attack_items, parse_throttle_list, plan_summary, recompute_preview};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text_w};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text_w};
 
 /// A number field's width: room for six digits.
 const NUMBER_W: f32 = 96.0;
@@ -179,7 +179,7 @@ fn add_payload(app: &mut App) {
 }
 
 /// A section's toolbar: `start`, then the plan and the attack's controls at the end.
-fn bar(app: &App, cx: &Cx, key: &str, width: f32, start: Vec<Item>) -> El<App> {
+fn bar(app: &App, cx: &Cx, key: &str, width: f32, start: Vec<Item<App>>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let summary = plan_summary(&app.intruder);

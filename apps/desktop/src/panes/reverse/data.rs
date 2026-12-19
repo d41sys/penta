@@ -7,13 +7,13 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use penta_core::re::{
+use domain::re::{
     Binary, Control, Export, Import, MAX_RE_BINARY_BYTES, Project, ReError, ReString, Section,
     Segment, Summary, Symbol,
 };
-use penta_core::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery, PagedReResult};
-use penta_plugins::load_re_project;
-use penta_policy::{WorkspaceRoot, read_picked_file};
+use domain::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery, PagedReResult};
+use plugins::load_re_project;
+use policy::{WorkspaceRoot, read_picked_file};
 
 /// A function the navigator lists.
 #[derive(Clone, Debug, PartialEq, Eq)]

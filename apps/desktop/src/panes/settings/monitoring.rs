@@ -1,16 +1,16 @@
 //! The Monitoring section: 240-frame phase breakdown telemetry, live subsystem counters,
 //! frame stats HUD toggle, and Chrome Trace JSON recording/export.
 
-use penta_core::{
+use domain::{
     FrameBudgetPreset, FramePhaseSample, FrameWakeReason, MonitorPrefs, SAMPLE_INTERVAL_RANGE_MS,
 };
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, row};
 
-use super::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, Kind, Size, space};
+use settings_ui::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
+use ui::{self, Kind, Size, space};
 
 #[derive(Debug, Default)]
 pub(super) struct MonitoringSettingsState {
@@ -114,8 +114,7 @@ fn export_trace(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let root =
-                    penta_policy::WorkspaceRoot::open(&host.folder).map_err(|e| e.to_string())?;
+                let root = policy::WorkspaceRoot::open(&host.folder).map_err(|e| e.to_string())?;
                 root.write_bytes(&rel, json.as_bytes())
                     .map_err(|e| e.to_string())?;
                 Ok::<_, String>(rel)
@@ -133,7 +132,7 @@ fn export_trace(app: &mut App) {
     );
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let st = &app.scope.monitoring;
     let p = &st.prefs;
     let d = MonitorPrefs::default();
@@ -151,7 +150,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.monitoring.prefs.sample_interval_ms,
                 false,
@@ -159,7 +158,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 SAMPLE_INTERVAL_RANGE_MS,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.monitoring.prefs.sample_interval_ms,
                 true,
@@ -167,7 +166,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 SAMPLE_INTERVAL_RANGE_MS,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             s.scope.monitoring.prefs.sample_interval_ms = MonitorPrefs::default().sample_interval_ms
         },
     );
@@ -336,7 +335,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Collect live frame telemetry",
             "Track rolling 240-frame phase timings and wake reasons with bounded memory.",
             p.enabled,
-            |s, _, on| s.scope.monitoring.prefs.enabled = on,
+            |s: &mut App, _, on| s.scope.monitoring.prefs.enabled = on,
         ),
         page::switch(
             cx,
@@ -344,7 +343,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Show top-right frame stats HUD",
             "Overlay live FPS and ms/frame in the top-right corner of the desktop window.",
             p.show_hud_overlay,
-            |s, _, on| s.scope.monitoring.prefs.show_hud_overlay = on,
+            |s: &mut App, _, on| s.scope.monitoring.prefs.show_hud_overlay = on,
         ),
         page::switch(
             cx,
@@ -352,7 +351,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Background profiling",
             "Continue sampling subsystem counters while the Monitoring view is closed.",
             p.background_profiling,
-            |s, _, on| s.scope.monitoring.prefs.background_profiling = on,
+            |s: &mut App, _, on| s.scope.monitoring.prefs.background_profiling = on,
         ),
         page::choice(
             app,
@@ -365,7 +364,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &FrameBudgetPreset::ALL.map(|b| (b, b.label())),
             p.frame_budget,
-            |s, _, v| s.scope.monitoring.prefs.frame_budget = v,
+            |s: &mut App, _, v| s.scope.monitoring.prefs.frame_budget = v,
         ),
         Row::auto(
             cx,

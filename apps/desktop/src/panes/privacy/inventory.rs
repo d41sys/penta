@@ -13,8 +13,8 @@ use super::table::{Cache, Grid, Listing, grid, stamp};
 use super::{lineage, saved_changed};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{self as cells, Col, Ink, Table};
-use crate::ui::{self, FadeScroll, Held, Item, Kind};
+use ui::grid::{self as cells, Col, Ink, Table};
+use ui::{self, FadeScroll, Held, Item, Kind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum View {
@@ -318,7 +318,7 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
 }
 
 /// The Records / Lineage switch.
-fn switch(cx: &Cx, current: View) -> Item {
+fn switch(cx: &Cx, current: View) -> Item<App> {
     let labels = ["Records", "Lineage"];
     let w =
         ui::control_w(cx.theme(), labels[0], false) + ui::control_w(cx.theme(), labels[1], false);

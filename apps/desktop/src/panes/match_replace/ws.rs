@@ -1,15 +1,15 @@
 //! WebSocket match and replace: load, add, edit, switch, reorder and delete `WsRewriteRule`
-//! entries, validated and saved via `penta_proxy::save_ws_rewrite_rules` and pushed live to
+//! entries, validated and saved via `proxy::save_ws_rewrite_rules` and pushed live to
 //! `host.ws_controller()`. The rule being edited is the table's selection.
 
-use penta_proxy::{WsMatchKind, WsRewriteRule, WsRuleDirection};
+use proxy::{WsMatchKind, WsRewriteRule, WsRuleDirection};
 use weft::kit::{SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use crate::App;
 use crate::panes::filter_form as ff;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, grid, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid, text as role};
 
 const DIRECTIONS: &[(WsRuleDirection, &str)] = &[
     (WsRuleDirection::ClientToServer, "Client → server"),

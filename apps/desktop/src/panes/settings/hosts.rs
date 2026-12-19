@@ -1,18 +1,18 @@
 //! The Hosts section: policy-gated remote host profiles, read-only `~/.ssh/config`
 //! discovery, TOFU host-key pinning, keychain-only secret references, and tunnel routing.
 
-use penta_core::{
+use domain::{
     DiscoveredSshHost, HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting,
     parse_ssh_config,
 };
-use penta_policy::{HostPolicyDecision, ScopePolicy, evaluate_remote_host};
+use policy::{HostPolicyDecision, ScopePolicy, evaluate_remote_host};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
-use super::page::{self, Group, Named, Row, footer, status_text};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use settings_ui::page::{self, Group, Named, Row, footer, status_text};
+use ui::{self, Kind, Size, Tokens, space, text};
 
 #[derive(Debug, Default)]
 pub(super) struct HostsSettingsState {
@@ -226,7 +226,7 @@ fn scan_ssh_config(app: &mut App) {
     );
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let st = &app.scope.hosts;
     let p = &st.prefs;
     let t = cx.theme();
@@ -522,7 +522,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &LocalhostRouting::ALL.map(|r| (r, r.label())),
             p.localhost_routing,
-            |s, _, v| s.scope.hosts.prefs.localhost_routing = v,
+            |s: &mut App, _, v| s.scope.hosts.prefs.localhost_routing = v,
         ),
         page::switch(
             cx,
@@ -530,7 +530,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Allow private lab hosts",
             "Permit RFC1918 and .local/.lab remote hosts alongside active engagement scope (metadata IPs remain unconditionally denied).",
             p.allow_private_lab_hosts,
-            |s, _, on| s.scope.hosts.prefs.allow_private_lab_hosts = on,
+            |s: &mut App, _, on| s.scope.hosts.prefs.allow_private_lab_hosts = on,
         ),
         page::switch(
             cx,
@@ -538,7 +538,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Connection notices",
             "Notify when a remote host disconnects or fails to reconnect.",
             p.connection_notices,
-            |s, _, on| s.scope.hosts.prefs.connection_notices = on,
+            |s: &mut App, _, on| s.scope.hosts.prefs.connection_notices = on,
         ),
         page::switch(
             cx,
@@ -546,7 +546,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Share local sessions",
             "Allow authorized remote peers to attach to sessions on this machine.",
             p.share_local_sessions,
-            |s, _, on| s.scope.hosts.prefs.share_local_sessions = on,
+            |s: &mut App, _, on| s.scope.hosts.prefs.share_local_sessions = on,
         ),
     ];
 

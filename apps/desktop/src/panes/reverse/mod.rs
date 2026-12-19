@@ -1,14 +1,14 @@
 //! Reverse Engineering: reads one executable in three parts: the file summary (what it is,
 //! how it is protected), the navigator (functions, sections, symbols, strings) and the main
-//! view (listing, pseudo-C, hex, headers). The engine is `penta_core::re`.
+//! view (listing, pseudo-C, hex, headers). The engine is `domain::re`.
 //!
 //! The file is the one the person chose with the native file panel, dropped on the pane, or
 //! picked from the lists in the Open popover. It is read through
-//! `penta_policy::read_picked_file`: read-only, never a link, a regular file, at most
+//! `policy::read_picked_file`: read-only, never a link, a regular file, at most
 //! [`MAX_RE_BINARY_BYTES`] long, never executed. The read, the analysis and every filter run
 //! off the UI thread; a result for an older file or an older search is dropped. The names and
 //! comments live in `re/<blake3>.json` in the workspace's data folder, saved through
-//! `penta_plugins::save_re_edit` like the MCP `re_*` tools.
+//! `plugins::save_re_edit` like the MCP `re_*` tools.
 
 mod data;
 mod hex;
@@ -21,23 +21,23 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use penta_core::re::{
+use domain::re::{
     Binary, Control, ListingLine, Project, Section, Segment, Stage, Summary, XrefInfo,
 };
-use penta_core::static_re::PagedReQuery;
-use penta_plugins::{ReEdit, save_re_edit};
-use penta_policy::WorkspaceRoot;
+use domain::static_re::PagedReQuery;
+use plugins::{ReEdit, save_re_edit};
+use policy::WorkspaceRoot;
 use weft::kit::Tone;
 use weft::{Act, Cx, El, FileChoice};
 
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::notes::list_confined_workspace_files;
-use crate::ui::{self, Held};
 use data::{
     FnRow, Loaded, StringEnc, SymFilter, SymRef, all_pages, analyse, filter_strings,
     filter_symbols, list_functions,
 };
+use ui::{self, Held};
 
 pub use view::view;
 
@@ -231,7 +231,7 @@ pub struct State {
 pub fn opened(_app: &mut App, _act: &mut Act) {}
 
 /// The header's sub-tabs (`panes::subtabs`): the main view's tabs.
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     let at = Tab::ALL
         .iter()
         .position(|t| *t == app.reverse.tab)

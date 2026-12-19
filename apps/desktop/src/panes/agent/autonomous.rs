@@ -1,5 +1,5 @@
 //! Running a chat on a model provider: the chat state the views read, sending a message
-//! (`penta_agent::run_autonomous_loop_with_options` through the failover pool), the tool
+//! (`agent::run_autonomous_loop_with_options` through the failover pool), the tool
 //! approval gate (`crate::backend::approval_gate::gate_tool_call` and a oneshot), streaming,
 //! and saving the chat when a turn ends.
 
@@ -9,13 +9,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use penta_agent::{
+use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
     AutonomousContext, AutonomousRunOptions, ContextDocument, LlmPool, LlmPoolEntry,
     LlmProviderKind, PlaybookSkill, StopReason, ToolApprover, ToolCall, ToolDecision,
     list_playbook_skills, run_autonomous_loop_with_options, tool_reaches_target,
 };
-use penta_policy::{NoiseProfile, PolicyDecision};
+use policy::{NoiseProfile, PolicyDecision};
 use tokio::sync::oneshot;
 use weft::Proxy;
 use weft::kit::Tone;
@@ -29,7 +29,6 @@ use super::{acp, chat, composer, list, mentor, meter, side};
 use crate::App;
 use crate::backend::approval_gate::gate_tool_call;
 use crate::host::{Host, now_ms};
-use crate::ui;
 
 /// The model a send falls back to when no provider is linked: a local Ollama's.
 pub(super) const FALLBACK_MODEL: &str = "llama3.1";
@@ -232,12 +231,34 @@ enum Refresh {
 
 fn notify_ui(ui: &Option<Proxy<App>>, id: ChatId, what: Refresh) {
     if let Some(proxy) = ui {
-        proxy.send(move |app: &mut App, _| match what {
+        proxy.send(move |app: &mut App, act| match what {
             Refresh::Stream => sync_stream(app, id),
-            Refresh::Chat => sync(app),
+            Refresh::Chat => {
+                sync(app);
+                if app
+                    .agent
+                    .autonomous
+                    .open
+                    .as_ref()
+                    .is_some_and(|o| o.state == super::model::AgentTaskState::WaitingApproval)
+                {
+                    app.notify_agent(
+                        act,
+                        "Agent needs approval",
+                        "Review the pending tool call in Penta Agent.",
+                        true,
+                    );
+                }
+            }
             Refresh::Done => {
                 sync(app);
                 meter::refresh(app);
+                app.notify_agent(
+                    act,
+                    "Agent turn finished",
+                    "Penta Agent completed its turn.",
+                    false,
+                );
             }
         });
     }
@@ -992,7 +1013,7 @@ pub fn retry_last(app: &mut App, id: ChatId) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::{ApprovalRuleRecord, WorkspaceStore};
+    use domain::{ApprovalRuleRecord, WorkspaceStore};
     use serde_json::json;
 
     use super::*;

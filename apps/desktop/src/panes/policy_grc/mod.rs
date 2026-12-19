@@ -10,7 +10,7 @@
 //!   reports.
 //! - Checks: the engines the pane had before it knew a catalogue.
 //!
-//! The catalogues are in `penta_core::grc`; the workspace's answers are stored in its
+//! The catalogues are in `domain::grc`; the workspace's answers are stored in its
 //! key-value table, so another workspace starts empty.
 
 mod checks;
@@ -31,11 +31,11 @@ pub(super) use model::today;
 use self::model::Tab;
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Size};
+use ui::{self, Size};
 
 pub(super) const PANE: Pane = Pane::PolicyGrc;
 
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "policy-grc-tabs",
         Tab::ALL.map(Tab::label),

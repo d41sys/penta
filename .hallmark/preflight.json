@@ -1,0 +1,21 @@
+{
+  "scanned": "2026-12-15",
+  "findings": {
+    "fonts": "none (greenfield web app)",
+    "palette": "Desktop app reference in apps/desktop/src/theme.rs (Amber default #E8A33D/#B45309, semantic HTTP/syntax colors); no web tokens yet",
+    "motion": "none",
+    "spacing": "none (greenfield web app)",
+    "framework": "Next.js (App Router, React) chosen by user for apps/web"
+  },
+  "preserve": [
+    "Verified Penta capabilities, CLI/proxy details, and Apache-2.0 authorized-use framing"
+  ],
+  "introduce": [
+    "shape",
+    "theme",
+    "gates",
+    "hero discipline",
+    "slots",
+    "Next.js marketing app + /api/whitelist route"
+  ]
+}

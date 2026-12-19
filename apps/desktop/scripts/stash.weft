@@ -1,0 +1,74 @@
+# A pane floats over every tab, moves between corners and docks back; a parked pane waits in
+# the strip under the panes.
+size 1280 800
+a11y on
+settle
+
+key 4 cmd
+tick 200
+settle
+expect shell-island-findings w > 300
+expect-missing shell-float
+expect-missing shell-park-strip
+
+# Floating takes the pane out of its tab and keeps it in view.
+key f alt cmd
+tick 200
+settle
+expect shell-float w > 300
+expect shell-float h > 200
+expect shell-float-title text = Findings
+expect shell-island-findings w > 300
+expect shell-island-findings w < 500
+
+# It stays over another tab.
+key 5 cmd
+tick 200
+settle
+expect shell-island-graph w > 600
+expect shell-float x > 600
+
+# It moves to the next corner.
+press shell-float-move
+tick 100
+settle
+expect shell-float x < 100
+
+# Parking puts the focused pane in the strip; a press deals it back.
+key p alt cmd
+tick 200
+settle
+expect-missing shell-island-graph
+expect shell-park-strip w > 300
+expect shell-park-graph w = 28
+expect shell-float w > 300
+press shell-park-graph
+tick 200
+settle
+expect shell-island-graph w > 300
+expect-missing shell-park-strip
+
+# Docking puts the floating pane back in a tab.
+press shell-float-dock
+tick 200
+settle
+expect-missing shell-float
+expect shell-island-findings w > 300
+
+# Floating a second pane parks the first.
+key f alt cmd
+tick 200
+settle
+expect shell-float-title text = Findings
+key 5 cmd
+tick 200
+settle
+key f alt cmd
+tick 200
+settle
+expect shell-float-title text = Attack Graph
+expect shell-park-findings w = 28
+press shell-float-close
+tick 200
+settle
+expect-missing shell-float

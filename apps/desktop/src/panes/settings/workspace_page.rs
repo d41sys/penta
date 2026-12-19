@@ -5,9 +5,9 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use penta_agent::AuthRole;
-use penta_core::{ApprovalRuleRecord, export_workspace_archive};
-use penta_policy::{AssessmentIdentity, EgressPacer, NoiseProfile};
+use agent::AuthRole;
+use domain::{ApprovalRuleRecord, export_workspace_archive};
+use policy::{AssessmentIdentity, EgressPacer, NoiseProfile};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, row};
 
@@ -15,13 +15,13 @@ use crate::App;
 use crate::backend::approval_gate;
 use crate::backend::rest_api::RestApiStatus;
 use crate::host::{VaultRoleSummary, now_ms};
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use ui::{self, Kind, Size, Tokens, space, text};
 
-use super::page::{Row, controls};
 use super::prefs::{
     load_assessment_identity, load_noise_profile, parse_origins, save_assessment_identity,
     save_noise_profile,
 };
+use settings_ui::page::{Row, controls};
 
 #[derive(Debug, Default)]
 pub(super) struct WorkspacePageState {
@@ -403,7 +403,7 @@ fn compact_and_gc(app: &mut App) {
                     .map_err(|e| e.to_string())?;
                 // Held only while the references are read: pinned capture waits for that, and
                 // the walk after it keeps any blob written within the grace window.
-                let gate = penta_core::blobs::removal_gate();
+                let gate = domain::blobs::removal_gate();
                 let referenced = host
                     .store
                     .referenced_blob_hashes()
@@ -659,7 +659,7 @@ fn toggle_socks5(app: &mut App) {
         async move {
             let scope = Arc::new(host.scope.lock().await.for_operator());
             let listen = format!("127.0.0.1:{port}");
-            let running = penta_proxy::start_socks5_proxy(&listen, scope, host.bus.clone())
+            let running = proxy::start_socks5_proxy(&listen, scope, host.bus.clone())
                 .await
                 .map_err(|e| e.to_string())?;
             let addr = running.listen_addr.to_string();
@@ -689,7 +689,7 @@ fn toggle_socks5(app: &mut App) {
 
 // ---- Sections -----------------------------------------------------------------------------
 
-pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row {
+pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -820,7 +820,7 @@ pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row {
     )
 }
 
-pub(super) fn vault_row(app: &App, cx: &Cx) -> Row {
+pub(super) fn vault_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -920,7 +920,7 @@ pub(super) fn vault_row(app: &App, cx: &Cx) -> Row {
     )
 }
 
-pub(super) fn storage_row(app: &App, cx: &Cx) -> Row {
+pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -995,7 +995,7 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row {
     )
 }
 
-pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row {
+pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -1046,7 +1046,7 @@ pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row {
     )
 }
 
-pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row {
+pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -1163,7 +1163,7 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row {
 
 /// The Assessment User-Agent. This app does not send it: while it is on, the proxy will not
 /// start here (`host::unapplied_settings`), so the switch is what turns that back off.
-pub(super) fn identity_row(app: &App, cx: &Cx) -> Row {
+pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.workspace_page;
@@ -1232,7 +1232,7 @@ pub(super) fn identity_row(app: &App, cx: &Cx) -> Row {
     )
 }
 
-pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row {
+pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let s = &app.scope.workspace_page;
     let running = s.socks5_addr.is_some();

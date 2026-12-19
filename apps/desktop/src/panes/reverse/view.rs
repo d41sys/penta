@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use penta_core::re::{Stage, XrefInfo, XrefKind};
+use domain::re::{Stage, XrefInfo, XrefKind};
 use weft::{
     Act, Align, Builtin, Cursor, Cx, DropAction, DropPayload, DropPhase, El, OpenOptions, col, el,
     row,
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Kind, Surface, Tokens, grid, space, text};
+use ui::{self, FadeScroll, Kind, Surface, Tokens, grid, space, text};
 
 const SPLIT_ROWS: &str = "reverse-split-rows";
 const SPLIT_COLS: &str = "reverse-split-cols";

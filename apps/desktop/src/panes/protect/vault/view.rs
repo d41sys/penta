@@ -7,8 +7,8 @@ use weft::{Align, Builtin, Cursor, Cx, El, col, el, row, wrap_row};
 use super::{Dialog, IdleLock, MIN_PASSPHRASE, Phase, PolicyDraft, SecretRow, State};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{self, Col};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
+use ui::grid::{self, Col};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 use zeroize::Zeroizing;
 
 /// What the table says in a value's place while it is hidden. The same for every secret: it

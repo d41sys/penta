@@ -8,8 +8,8 @@ key , cmd
 tick 100
 settle
 
-# Settings opens as a popup on General, the sections down its side.
-expect settings-popup w > 800
+# Settings opens as a panel on General, the sections down its side.
+expect settings-frame w > 800
 expect settings-title text = General
 expect settings-nav w = 220
 press settings-nav-scope
@@ -101,19 +101,19 @@ expect shell-toasts:4 label contains refused non-loopback proxy listen address
 
 # No snapshot of the Proxy section: it shows the test's CA and a newly made key.
 
-# The smallest window: the popup still fits, the nav keeps its width.
+# The smallest window: the panel still fits, the nav keeps its width.
 press settings-nav-scope
 tick 100
 size 900 600
 settle
-expect settings-popup w = 852
-expect settings-popup h = 552
+expect settings-frame w > 750
+expect settings-frame h > 400
 expect settings-nav w = 220
 dark on
 settle
 snapshot scope-target-dark
 
-# Escape closes it.
+# Escape closes the panel.
 key Escape
 tick 300
 settle

@@ -122,15 +122,14 @@ expect history-response-t0 text = HTTP/1.1 204 No Content
 press history-request-mode:1
 tick 100
 settle
-expect history-request-t0-n text = Name
-expect history-request-t1-n text = Start line
-expect history-request-t2-n text = Host
-expect history-request-t2-v text = cdn.example
+expect history-request-t0-n text = Start line
+expect history-request-t1-n text = Host
+expect history-request-t1-v text = cdn.example
 press history-response-mode:3
 tick 100
 settle
 expect history-response-t0 text = 00000000  48 54 54 50 2f 31 2e 31  20 32 30 34 20 4e 6f 20  |HTTP/1.1 204 No |
-expect history-request-t2-n text = Host
+expect history-request-t1-n text = Host
 
 # The arrow keys walk the grid; the views stay as chosen. #44 answered with a PNG.
 focus history-grid

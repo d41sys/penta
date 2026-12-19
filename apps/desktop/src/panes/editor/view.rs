@@ -14,8 +14,8 @@ use weft::{Align, Color, Cx, El, Family, Theme, col, list, memo, rich, row, span
 
 use super::headers;
 use crate::App;
-use crate::theme::{self, Syntax};
-use crate::ui::{self, FadeScroll, Tokens};
+use ui::theme::{self, Syntax};
+use ui::{self, FadeScroll, Tokens};
 
 /// Bytes the Hex view dumps at most (`MAX_HEX_DUMP_BYTES`).
 const MAX_HEX_BYTES: usize = 16_384;
@@ -172,7 +172,7 @@ impl SideView {
             Mode::Pretty => self.pretty.len(),
             Mode::Raw => self.raw.len(),
             Mode::Hex => self.hex.len(),
-            Mode::Headers => self.headers.len() + 2,
+            Mode::Headers => self.headers.len() + 1,
         }
     }
 
@@ -482,8 +482,7 @@ fn line(
                 .key(key),
         )),
         Mode::Headers => match i {
-            0 => headers::head(&ink.look, &key, ink.name_w, ink.wrap),
-            1 => headers::read_row(
+            0 => headers::read_row(
                 &ink.look,
                 &key,
                 ink.name_w,
@@ -491,7 +490,7 @@ fn line(
                 ("Start line", &side.start_line),
                 ink.of_syntax(Syntax::Kw),
             ),
-            n => match side.headers.get(n - 2) {
+            n => match side.headers.get(n - 1) {
                 Some((k, v)) => {
                     headers::read_row(&ink.look, &key, ink.name_w, ink.wrap, (k, v), ink.look.name)
                 }
@@ -662,9 +661,7 @@ impl SideView {
                 .join("\n"),
             Mode::Raw => self.raw.join("\n"),
             Mode::Hex => self.hex.join("\n"),
-            Mode::Headers => ["", self.start_line.as_str()]
-                .into_iter()
-                .map(str::to_string)
+            Mode::Headers => std::iter::once(self.start_line.clone())
                 .chain(self.headers.iter().map(|(k, v)| format!("{k}: {v}")))
                 .collect::<Vec<_>>()
                 .join("\n"),

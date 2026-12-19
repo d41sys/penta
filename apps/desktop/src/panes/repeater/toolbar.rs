@@ -12,7 +12,7 @@ use super::{
     set_target, show_send, step,
 };
 use crate::App;
-use crate::ui::{self, Item, Kind, Tokens, space};
+use ui::{self, Item, Kind, Tokens, space};
 
 /// The target field's room besides its words, and its floor and ceiling.
 const TARGET_PAD: f32 = 40.0;

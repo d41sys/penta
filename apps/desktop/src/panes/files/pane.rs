@@ -7,7 +7,6 @@ use super::doc::size_words;
 use super::tree::language;
 use super::{Body, Doc};
 use crate::App;
-use crate::ui;
 
 pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.files;

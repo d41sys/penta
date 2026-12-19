@@ -8,8 +8,8 @@ mod charts;
 mod host;
 mod model;
 
-use penta_agent::lesson_gate::{LessonStage, StagedLesson};
-use penta_core::{
+use agent::lesson_gate::{LessonStage, StagedLesson};
+use domain::{
     CommandAuditRecord, EventKind, LlmTurnRecord, RsiLessonRecord, TaskGoalRecord, WorkspaceEvent,
 };
 use weft::kit::Tone;
@@ -20,7 +20,7 @@ use crate::host::now_ms;
 use crate::panes::Pane;
 use crate::panes::history::{self, Log};
 use crate::panes::refresh::{Due, Refresh};
-use crate::ui::{
+use ui::{
     self, FadeScroll, Item, Kind, Size, Tokens, color, form, grid, space, text as role, text_w,
 };
 
@@ -194,10 +194,7 @@ pub fn on_lag(app: &mut App) {
         .outdated(app.pane_visible(Pane::Dashboard))
     {
         Due::Now => read_again(app),
-        Due::Later(wait) => app.spawn(
-            async move { tokio::time::sleep(wait).await },
-            |app, _, ()| read_again(app),
-        ),
+        Due::Later(wait) => app.later(wait, |app, _| read_again(app)),
         Due::Never => {}
     }
 }
@@ -610,7 +607,7 @@ fn reject_staged_action(app: &mut App, lesson_id: String) {
 // ---- View --------------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "dashboard-tabs",
         DashboardTab::ALL.map(DashboardTab::label),
@@ -2172,7 +2169,7 @@ fn goals_view(app: &App, cx: &Cx, size: Size) -> El<App> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use penta_core::{
+    use domain::{
         Actor, CommandAuditRecord, CoverageEntryRecord, EventBus, EventKind, FindingRecord,
         HypothesisRecord, LlmTurnRecord, PassiveAlertRecord, RsiLessonRecord, TaskGoalRecord,
         TrafficRecord, WorkspaceStore,
@@ -2515,7 +2512,7 @@ mod tests {
         assert_eq!(receipt.receipt_blake3.len(), 64);
         assert_eq!(
             receipt.verifier,
-            penta_agent::lesson_gate::PromotionVerifier::OperatorSignOff {
+            agent::lesson_gate::PromotionVerifier::OperatorSignOff {
                 reviewer: "lead-ops".to_string(),
             }
         );

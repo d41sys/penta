@@ -293,7 +293,7 @@ pub(super) fn view_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
         ThreatPreviewMode::Mermaid => 1,
         ThreatPreviewMode::Markdown => 2,
     }))
-    .on_select(|s, _, idx| {
+    .on_select(|s: &mut App, _, idx| {
         s.code_review.threat_preview_mode = match idx {
             1 => ThreatPreviewMode::Mermaid,
             2 => ThreatPreviewMode::Markdown,

@@ -8,7 +8,7 @@ use super::build::{self, Form, Kind as Session};
 use super::caps::{self, CAPABILITIES};
 use crate::App;
 use crate::panes::{Pane, terminal};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, part, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, part, space, text as role};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {

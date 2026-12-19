@@ -6,8 +6,8 @@
 
 use std::rc::Rc;
 
-use penta_core::FindingRecord;
-use penta_proxy::{CryptoAuditSeverity, GRADING_RULES, Probe, TlsAssessment, TlsFinding};
+use domain::FindingRecord;
+use proxy::{CryptoAuditSeverity, GRADING_RULES, Probe, TlsAssessment, TlsFinding};
 use weft::kit::{MenuOption, Tone};
 use weft::{Cursor, Cx, El, col, row};
 
@@ -16,9 +16,9 @@ use super::table::{Grid, grid};
 use super::tls_store;
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{Col, Ink, Table};
-use crate::ui::tool::{detail, tone_ink};
-use crate::ui::{self, FadeScroll, Held, Item, Kind, Tokens, grid as cells, space};
+use ui::grid::{Col, Ink, Table};
+use ui::tool::{detail, tone_ink};
+use ui::{self, FadeScroll, Held, Item, Kind, Tokens, grid as cells, space};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
@@ -155,7 +155,7 @@ pub(super) fn assess(app: &mut App) {
         async move {
             let policy = host.scope.lock().await.clone();
             let pacer = host.pacer.lock().await.clone();
-            let assessed = penta_proxy::assess_tls(&host_name, port, &policy, &pacer)
+            let assessed = proxy::assess_tls(&host_name, port, &policy, &pacer)
                 .await
                 .map_err(|e| e.to_string())?;
             let store = host.store.clone();
@@ -864,7 +864,7 @@ fn run_select(app: &App, cx: &Cx) -> Option<El<App>> {
             .options(labels)
             .selected(Some(tls.run))
             .open(tls.run_open)
-            .on_open(|s, open| s.blue_crypto.tls.run_open = open)
+            .on_open(|s: &mut App, open| s.blue_crypto.tls.run_open = open)
             .on_choose(|s, i| {
                 let tls = &mut s.blue_crypto.tls;
                 tls.run = i;
@@ -1056,5 +1056,5 @@ pub(super) const MAX_CERT_TEXT: usize = 120;
 
 /// A string a server chose (certificate subject, issuer or name), made safe to show.
 pub(super) fn shown(raw: &str) -> String {
-    ui::text::sanitize_identifier(raw, MAX_CERT_TEXT)
+    pty::sanitize_identifier(raw, MAX_CERT_TEXT)
 }

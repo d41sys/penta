@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use penta_core::review::{DismissReason, StepRole, TriageState, parse_sarif};
-use penta_core::{WorkspaceLayout, WorkspaceStore};
+use domain::review::{DismissReason, StepRole, TriageState, parse_sarif};
+use domain::{WorkspaceLayout, WorkspaceStore};
 use weft::Runtime;
 
 use super::state::{Item, Review};
@@ -417,7 +417,7 @@ fn sarif_goes_out_and_comes_back_with_its_columns_flows_fingerprints_and_suppres
     assert_eq!(got.f.trace.len(), sql.trace.len());
     assert_eq!(
         got.f.engine,
-        penta_core::review::Engine::Sarif,
+        domain::review::Engine::Sarif,
         "an import is another tool's"
     );
     assert!(
@@ -437,7 +437,7 @@ fn bad_input_gives_a_bounded_error_not_a_hang() {
     let mut w = window(|repo| {
         write_repo(repo);
         std::fs::write(repo.join("bad.sarif"), "{ not json").unwrap();
-        let huge = vec![b'a'; penta_core::review::MAX_SARIF_BYTES + 1];
+        let huge = vec![b'a'; domain::review::MAX_SARIF_BYTES + 1];
         std::fs::write(repo.join("huge.sarif"), huge).unwrap();
         // A source file past the viewer's limit.
         std::fs::write(repo.join("big.js"), "x".repeat(3 * 1024 * 1024)).unwrap();
@@ -590,7 +590,7 @@ fn a_hostile_report_cannot_dismiss_or_overwrite_a_built_in_finding() {
         .find(|i| i.f.fingerprint == target.fingerprint)
         .expect("the built-in finding is still there");
     assert_eq!(mine.f.message, target.message, "its own text");
-    assert_eq!(mine.f.engine, penta_core::review::Engine::Builtin);
+    assert_eq!(mine.f.engine, domain::review::Engine::Builtin);
     assert!(
         !w.r().triage.contains_key(&target.fingerprint),
         "not dismissed"
@@ -599,7 +599,7 @@ fn a_hostile_report_cannot_dismiss_or_overwrite_a_built_in_finding() {
         w.r()
             .items
             .iter()
-            .any(|i| i.f.message == "harmless" && i.f.engine == penta_core::review::Engine::Sarif),
+            .any(|i| i.f.message == "harmless" && i.f.engine == domain::review::Engine::Sarif),
         "the report's result is its own finding"
     );
 }

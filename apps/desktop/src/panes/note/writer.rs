@@ -76,7 +76,7 @@ pub(super) fn edit(app: &mut App, text: String) {
     let Some(draft) = app.note.drafts.get_mut(&path) else {
         return;
     };
-    draft.text = crate::ui::text::strip_bom(text);
+    draft.text = ui::text::strip_bom(text);
     // A write waiting for this note ends on what was typed last.
     if let Some(pending) = app.note.writer.pending.get_mut(&path) {
         *pending = draft.text.clone();

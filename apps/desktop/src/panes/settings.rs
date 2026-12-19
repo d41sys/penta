@@ -1,8 +1,14 @@
-//! Settings: a centred popup over the window (`open`, `overlay`). A nav down its left side
-//! lists the sections and a search that filters the rows of every section by name and words;
-//! the open section's groups sit beside it, each row a name and a line on what it does at the
-//! start and its control at the end ([`page`]). A panel too narrow for the nav folds it into a
-//! select above.
+//! Settings: a panel in the middle of the window, over a dim, that is no tab and no pane
+//! (`open`, `close`, `dialog`). A nav down its left side lists the
+//! sections and a search that filters the rows of every section by name and words; the open
+//! section's groups sit beside it, each row a name and a line on what it does at the start and
+//! its control at the end ([`page`]). A pane too narrow for the nav folds it into a select
+//! above.
+//!
+//! The person's own settings (appearance, layout, rendering, keyboard, terminal) are kept in
+//! one file, `settings.json`, which the pane's head shows; a saved edit to that file applies
+//! to the running app. The engagement's settings (proxy, scope, sessions, hosts, agents) stay
+//! with the workspace.
 //!
 //! Every setting shown changes the running app. The sections are one table ([`SPECS`]): a
 //! section is a [`Section`] variant, its entry, and the fn that makes its groups.
@@ -19,7 +25,6 @@ mod layout;
 mod logs;
 mod monitoring;
 mod network;
-mod page;
 mod prefs;
 mod rendering;
 mod sessions;
@@ -27,29 +32,62 @@ mod target;
 mod workbench;
 mod workspace_page;
 
-use penta_core::WorkspaceStore;
-use penta_pty::PtyConfig;
-use weft::motion::{Motion, Transition};
-use weft::{
-    Act, Align, Cx, Edges, El, Icon, Placement, Role, col, el, icon, overlay as layer, row,
-};
+use pty::PtyConfig;
+use settings::terminal::TerminalPrefs;
+use weft::kit::Dialog;
+use weft::{Act, Align, Builtin, Cx, Edges, El, Icon, Role, col, el, icon, row};
 
-use self::page::Group;
 use crate::App;
+use crate::backend::user_settings::UserSettings;
 use crate::shell::appearance::Appearance;
 use crate::shell::browser::BrowserView;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
-use crate::ui::{self, FadeScroll, Size, Tokens, space, text};
+use settings_ui::page::{self, Group};
+use ui::{self, FadeScroll, Size, Tokens, space, text};
 
-/// The popup's size when the window has the room.
-const PANEL: (f32, f32) = (880.0, 620.0);
-/// The popup keeps this far from the window's edges.
-const PANEL_MARGIN: f32 = space::XL;
+/// Whether structured app logs are also appended to the workspace log file.
+pub fn logs_write_to_file(app: &App) -> bool {
+    app.scope.logs.prefs.write_to_file
+}
+
+/// Current agent notification preferences (`Settings -> Agents -> Notifications`).
+pub fn agent_notification_prefs(app: &App) -> agent::AgentNotificationPrefs {
+    app.scope.agent_wb.settings.notifications.clone()
+}
+
+/// The open workspace's active session name, for the status bar.
+pub fn active_session_label(app: &App) -> &str {
+    app.scope
+        .sessions
+        .manager
+        .sessions
+        .iter()
+        .find(|s| s.id == app.scope.sessions.manager.active_session_id)
+        .map_or("Default session", |s| s.name.as_str())
+}
+
+/// The active remote host label (or `"Local"` when working locally), for the status bar.
+pub fn active_host_label(app: &App) -> &str {
+    app.scope
+        .hosts
+        .registry
+        .hosts
+        .first()
+        .map_or("Local", |h| h.name.as_str())
+}
+
+/// The panel's size, and the room it leaves round the window's edge.
+const PANEL_W: f32 = 1040.0;
+const PANEL_H: f32 = 720.0;
+const PANEL_MARGIN: f32 = 32.0;
 /// The nav down the panel's side.
 const NAV_W: f32 = 220.0;
 /// Below this width the nav folds into a select above the section.
 const FOLD_W: f32 = 640.0;
+/// The widest a section's rows run: past it a row's control is too far from its name to read
+/// as one line.
+const PAGE_MAX_W: f32 = 820.0;
 
 /// A section of Settings, in nav order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,8 +95,6 @@ pub enum Section {
     #[default]
     General,
     Appearance,
-    Layout,
-    Rendering,
     Sessions,
     Hosts,
     Proxy,
@@ -80,13 +116,13 @@ struct Spec {
     /// Reads what the section shows and is not read yet.
     load: fn(&mut App),
     /// Its groups of rows at a width class.
-    groups: fn(&App, &Cx, Size) -> Vec<Group>,
+    groups: fn(&App, &Cx, Size) -> Vec<Group<App>>,
     /// Its actions (a status, then Save and the like), pinned under the rows.
     actions: fn(&App, &Cx) -> Option<El<App>>,
 }
 
 /// The sections, in [`Section`]'s order.
-const SPECS: [Spec; 15] = [
+const SPECS: [Spec; 13] = [
     Spec {
         id: "general",
         label: "General",
@@ -99,25 +135,9 @@ const SPECS: [Spec; 15] = [
         id: "appearance",
         label: "Appearance",
         icon: icons::palette,
-        load: |_| {},
+        load: appearance::load,
         groups: appearance::groups,
         actions: appearance::actions,
-    },
-    Spec {
-        id: "layout",
-        label: "Layout",
-        icon: || weft::Builtin::Layout.icon(),
-        load: layout::load,
-        groups: layout::groups,
-        actions: layout::actions,
-    },
-    Spec {
-        id: "rendering",
-        label: "Rendering",
-        icon: || weft::Builtin::Sliders.icon(),
-        load: rendering::load,
-        groups: rendering::groups,
-        actions: rendering::actions,
     },
     Spec {
         id: "sessions",
@@ -210,11 +230,45 @@ const SPECS: [Spec; 15] = [
 ];
 
 impl Section {
-    pub const ALL: [Section; 15] = [
+    /// Whether the settings file changes any of this section's rows. A section whose settings
+    /// stay with the workspace never says so.
+    fn edited(self, file: &UserSettings) -> bool {
+        use settings::{keymap, layout, rendering, terminal};
+        // The appearance group's rows that General and Terminal show.
+        const START_UP: &str = "restore_tabs";
+        const TERMINAL_TEXT: &str = "terminal_text";
+        let appearance = |mine: &dyn Fn(&str) -> bool| {
+            file.changed(settings::APPEARANCE)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|keys| keys.keys().any(|key| mine(key)))
+        };
+        let any = |groups: &[&str]| groups.iter().any(|group| file.changed(group).is_some());
+        match self {
+            Section::General => appearance(&|key| key == START_UP),
+            Section::Appearance => {
+                appearance(&|key| key != START_UP && key != TERMINAL_TEXT)
+                    || any(&[layout::GROUP, layout::PRESETS_GROUP, rendering::GROUP])
+            }
+            Section::Terminal => {
+                any(&[terminal::GROUP, terminal::SECURITY_GROUP])
+                    || appearance(&|key| key == TERMINAL_TEXT)
+            }
+            Section::Keyboard => any(&[keymap::GROUP]),
+            Section::Sessions
+            | Section::Hosts
+            | Section::Proxy
+            | Section::Scope
+            | Section::Agents
+            | Section::Assistant
+            | Section::Logs
+            | Section::Monitoring
+            | Section::Advanced => false,
+        }
+    }
+
+    pub const ALL: [Section; 13] = [
         Section::General,
         Section::Appearance,
-        Section::Layout,
-        Section::Rendering,
         Section::Sessions,
         Section::Hosts,
         Section::Proxy,
@@ -248,7 +302,7 @@ impl Section {
 
 /// What the search finds: each section with rows that match, with just those groups and rows.
 /// Empty for an empty query. Rows do not depend on the width, so any class finds the same.
-fn results(app: &App, cx: &Cx, size: Size) -> Vec<(Section, Vec<Group>)> {
+fn results(app: &App, cx: &Cx, size: Size) -> Vec<(Section, Vec<Group<App>>)> {
     let terms = page::terms(&app.scope.query);
     if terms.is_empty() {
         return Vec::new();
@@ -264,7 +318,7 @@ fn results(app: &App, cx: &Cx, size: Size) -> Vec<(Section, Vec<Group>)> {
 
 /// The section on screen while a search is typed: the chosen one if the search finds rows in
 /// it, else the first the search finds. `None` when it finds nothing.
-fn shown_in(found: &[(Section, Vec<Group>)], chosen: Section) -> Option<Section> {
+fn shown_in(found: &[(Section, Vec<Group<App>>)], chosen: Section) -> Option<Section> {
     found
         .iter()
         .find(|(s, _)| *s == chosen)
@@ -274,7 +328,7 @@ fn shown_in(found: &[(Section, Vec<Group>)], chosen: Section) -> Option<Section>
 
 #[derive(Debug, Default)]
 pub struct State {
-    /// The popup is open.
+    /// Whether the panel is on screen.
     open: bool,
     section: Section,
     /// The nav's search.
@@ -320,15 +374,41 @@ impl State {
     }
 }
 
-/// Open Settings as the centred popup, on the section it was last on.
+/// Open the Settings panel, on the section it was last on.
 pub fn open(app: &mut App, _act: &mut Act) {
     app.scope.open = true;
     load(app);
 }
 
-/// Whether the popup is up: window shortcuts leave the panes behind it alone.
-pub fn is_open(app: &App) -> bool {
-    app.scope.open
+/// Close the Settings panel.
+fn close(app: &mut App) {
+    app.scope.open = false;
+    app.scope.nav_open = false;
+}
+
+/// The panel, while it is open: a dialog over a dim, the nav and the section inside it.
+pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    if !app.scope.open {
+        return Vec::new();
+    }
+    let t = cx.theme();
+    let (win_w, win_h) = cx.size();
+    let panel_w = PANEL_W.min(win_w - 2.0 * PANEL_MARGIN).max(0.0);
+    let panel_h = PANEL_H.min(win_h - 2.0 * PANEL_MARGIN).max(0.0);
+    // What the dialog keeps for itself: its padding, and the line with its title and close
+    // button, with the gap under it.
+    let pad = t.spacing.s5;
+    let head = t.text.lg.size * 1.5 + t.spacing.s4;
+    let (w, h) = (panel_w - 2.0 * pad, (panel_h - 2.0 * pad - head).max(0.0));
+    Dialog::new("settings-panel", "Settings")
+        .close_label("Close settings")
+        .size(panel_w)
+        .initial_focus("settings-search:input")
+        .on_dismiss(|s: &mut App, _| close(s))
+        .child(el().key("settings-body").w(w).h(h).child(frame(app, cx, w)))
+        .build(cx)
+        .into_iter()
+        .collect()
 }
 
 /// Open Settings on `section`.
@@ -336,15 +416,6 @@ pub fn open_section(app: &mut App, act: &mut Act, section: Section) {
     app.scope.section = section;
     app.scope.query.clear();
     open(app, act);
-}
-
-fn close(app: &mut App) {
-    let s = &mut app.scope;
-    s.open = false;
-    s.nav_open = false;
-    s.bind_open = false;
-    s.browser_open = false;
-    s.profile_open = false;
 }
 
 /// Read what the shown section needs and is not read yet; while a search is typed, what every
@@ -365,26 +436,68 @@ fn select_section(app: &mut App, section: Section) {
     load(app);
 }
 
-/// The Terminal section's shell, put on a new terminal's `cfg`: an empty setting keeps the
-/// login shell. An unreadable setting or a shell that is not there is an error.
-pub fn terminal_launch(store: &WorkspaceStore, cfg: &mut PtyConfig) -> Result<(), String> {
-    let saved = prefs::load_terminal_prefs(store)?;
-    cfg.shell = penta_pty::resolve_shell_setting(&saved.shell).map_err(|e| e.to_string())?;
-    cfg.native_prompt = saved.native_prompt;
+/// The Terminal section's shell and prompt, put on a new terminal's `cfg`: an empty setting
+/// keeps the login shell. A shell that is not there is an error.
+pub fn terminal_launch(prefs: &TerminalPrefs, cfg: &mut PtyConfig) -> Result<(), String> {
+    cfg.shell = pty::resolve_shell_setting(&prefs.shell).map_err(|e| e.to_string())?;
+    cfg.native_prompt = prefs.native_prompt;
     Ok(())
 }
 
-/// Whether selecting text in a terminal copies it. An unreadable setting is off.
-pub fn terminal_copy_on_select(store: &WorkspaceStore) -> bool {
-    prefs::load_terminal_prefs(store).is_ok_and(|p| p.copy_on_select)
-}
-
-/// The Terminal section's scrollback: the rows a new terminal keeps. An unreadable setting
-/// keeps the default.
-pub fn terminal_scrollback(store: &WorkspaceStore) -> usize {
-    prefs::load_terminal_prefs(store).map_or(crate::panes::terminal::SCROLLBACK_ROWS, |p| {
-        p.scrollback_rows()
-    })
+/// The settings file changed under the pane: each section's draft that has no unsaved edit
+/// follows the file. `drop_edits` takes the unsaved edits too: the file was put back at its
+/// defaults.
+pub fn settings_changed(app: &mut App, drop_edits: bool) {
+    fn follow<T: Clone + PartialEq>(
+        draft: &mut T,
+        saved: &mut Option<T>,
+        now: &T,
+        drop_edits: bool,
+    ) {
+        let unedited = saved.as_ref().is_some_and(|saved| saved == draft);
+        if drop_edits || unedited {
+            *draft = now.clone();
+        }
+        // A section not opened yet starts its draft from the file when it is.
+        if saved.is_some() {
+            *saved = Some(now.clone());
+        }
+    }
+    let (shell, scope) = (&app.shell, &mut app.scope);
+    follow(
+        &mut scope.rendering.prefs,
+        &mut scope.rendering.saved,
+        &shell.rendering_prefs,
+        drop_edits,
+    );
+    follow(
+        &mut scope.layout.prefs,
+        &mut scope.layout.saved,
+        &shell.layout_prefs,
+        drop_edits,
+    );
+    follow(
+        &mut scope.keyboard.prefs,
+        &mut scope.keyboard.saved,
+        &shell.keyboard_prefs,
+        drop_edits,
+    );
+    let wb = &mut scope.workbench;
+    follow(
+        &mut wb.terminal,
+        &mut wb.terminal_saved,
+        &shell.terminal_prefs,
+        drop_edits,
+    );
+    follow(
+        &mut wb.security,
+        &mut wb.security_saved,
+        &shell.terminal_security_prefs,
+        drop_edits,
+    );
+    if wb.terminal_saved.is_some() {
+        wb.shell_status = Some(prefs::validate_shell_setting(&wb.terminal.shell));
+    }
 }
 
 pub use self::network::on_file_choice;
@@ -397,64 +510,64 @@ fn change(app: &mut App, act: &mut Act, edit: impl FnOnce(&mut Appearance)) {
 
 // ---- The frame ----------------------------------------------------------------------------
 
-/// The popup's size: [`PANEL`], or less in a small window, keeping [`PANEL_MARGIN`] round it.
-fn panel_size(cx: &Cx) -> (f32, f32) {
-    let (w, h) = cx.size();
-    (
-        PANEL.0.min(w - 2.0 * PANEL_MARGIN).max(0.0),
-        PANEL.1.min(h - 2.0 * PANEL_MARGIN).max(0.0),
+/// The section column's width class in a frame `w` wide, once the inset each side of the rows
+/// is taken off.
+fn section_size(w: f32, inset: f32) -> Size {
+    let room = if w < FOLD_W { w } else { w - NAV_W - 1.0 };
+    Size::of(room.min(PAGE_MAX_W + 2.0 * inset) - 2.0 * inset)
+}
+
+/// The settings file's place in the head: a press shows it in the file manager. Nothing when
+/// the settings are kept in memory only.
+fn file_button(app: &App, cx: &Cx) -> Option<El<App>> {
+    let path = app.settings.path()?.to_path_buf();
+    Some(
+        ui::chrome_button(
+            "settings-file",
+            "Show settings.json, your settings as a file",
+            Builtin::File.icon(),
+        )
+        .on_press(move |s: &mut App, a: &mut Act| {
+            s.settings.ensure_on_disk();
+            a.reveal_in_file_manager(path.clone());
+        })
+        .build(cx),
     )
 }
 
-/// The section column's width class in a frame `w` wide.
-fn section_size(w: f32) -> Size {
-    if w < FOLD_W {
-        Size::of(w)
-    } else {
-        Size::of(w - NAV_W - 1.0)
-    }
-}
-
-/// The popup's layers while it is open: the dim over the window, then the panel.
-pub fn overlay(app: &App, cx: &Cx) -> Vec<El<App>> {
-    if !app.scope.open {
-        return Vec::new();
-    }
+/// Why the settings file does not read, above the section while it does not.
+fn file_problem(app: &App, cx: &Cx) -> Option<El<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let (win_w, win_h) = cx.size();
-    let (w, h) = panel_size(cx);
-    let gentle: Motion = t.motion.spring_gentle.into();
-    let dim = layer()
-        .key("settings-popup:scrim")
-        .passive()
-        .placement(Placement::default().margin(0.0))
-        .size(win_w, win_h)
-        .fill(ui::color::scrim(t))
-        .enter(Transition::fade(Motion::ease(t.motion.normal)))
-        .exit(Transition::fade(Motion::ease(t.motion.fast)));
-    let panel = layer()
-        .key("settings-popup")
-        .role(Role::Dialog)
-        .label("Settings")
-        .modal()
-        .size(w, h)
-        .radius(tk.radius.island)
-        .fill(ui::color::island(t))
-        .clip()
-        .initial_focus("settings-search:input")
-        .on_dismiss_with(|s: &mut App, _| close(s))
-        .enter(Transition::fade(gentle).scale(0.97))
-        .exit(Transition::fade(Motion::ease(t.motion.fast)).scale(0.97))
-        .child(frame(app, cx, w));
-    vec![dim, panel]
+    let why = app.settings.broken()?;
+    Some(
+        el().key("settings-file-problem")
+            .w_full()
+            .shrink(0.0)
+            .pad_edges(Edges {
+                top: 0.0,
+                right: tk.inset,
+                bottom: tk.inset,
+                left: tk.inset,
+            })
+            .child(
+                text::body(
+                    t,
+                    format!(
+                        "{why}. The last settings that read stay in use, and nothing is saved until the file is fixed."
+                    ),
+                )
+                .color(t.colors.danger)
+                .max_lines(3),
+            ),
+    )
 }
 
 /// The nav and the section, in a frame `w` wide.
 fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let size = section_size(w);
+    let size = section_size(w, tk.inset);
     let found = results(app, cx, size);
     let section = if app.scope.searching() {
         shown_in(&found, app.scope.section)
@@ -474,6 +587,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
     let head = row()
         .key("settings-head")
         .w_full()
+        .max_w(PAGE_MAX_W + 2.0 * tk.inset)
         .shrink(0.0)
         .pad_edges(Edges {
             top: tk.inset,
@@ -485,12 +599,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .align(Align::Center)
         .child(lead)
         .child(el().grow(1.0))
-        // Its inset from the panel's top and from its side are both the row's padding.
-        .child(
-            ui::chrome_button("settings-close", "Close settings", icons::close())
-                .on_press(|s: &mut App, _| close(s))
-                .build(cx),
-        );
+        .children(file_button(app, cx));
     let body = match section {
         Some(section) => {
             let groups = if app.scope.searching() {
@@ -502,7 +611,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
             } else {
                 (section.spec().groups)(app, cx, size)
             };
-            page::view(cx, &format!("settings-{}", section.id()), groups)
+            page::view(cx, &format!("settings-{}", section.id()), groups).max_w(PAGE_MAX_W)
         }
         None => ui::empty_state(
             cx,
@@ -518,6 +627,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .h(0.0)
         .min_h(0.0)
         .fade_scroll_y(cx, "settings-scroll", ui::Surface::Island)
+        .align(Align::Center)
         .pad_edges(Edges {
             top: 0.0,
             right: tk.inset,
@@ -531,10 +641,13 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .w(0.0)
         .min_w(0.0)
         .h_full()
+        // The page is a column of a readable width in the middle of the pane's room.
+        .align(Align::Center)
         .child(head)
+        .children(file_problem(app, cx))
         .child(scroll);
     let content = match section.and_then(|section| (section.spec().actions)(app, cx)) {
-        Some(bar) => content.child(bar),
+        Some(bar) => content.child(bar.max_w(PAGE_MAX_W + 2.0 * tk.inset)),
         None => content,
     };
     if folded {
@@ -634,12 +747,14 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
         .child(el().h(tk.block - space::XXS));
     if !s.searching() {
         for section in Section::ALL {
+            // A section the settings file changes says so.
+            let edited = section.edited(&app.settings);
             list = list.child(nav_row(
                 cx,
                 format!("settings-nav-{}", section.id()),
                 section.icon(),
                 section.label(),
-                None,
+                edited.then_some("Edited"),
                 current == Some(section),
                 section,
             ));
@@ -693,7 +808,7 @@ fn section_select(app: &App, cx: &Cx) -> El<App> {
         .options(Section::ALL.map(Section::label))
         .selected(at)
         .open(app.scope.nav_open)
-        .on_open(|s, open| s.scope.nav_open = open)
+        .on_open(|s: &mut App, open| s.scope.nav_open = open)
         .on_choose(|s, i| {
             if let Some(&section) = Section::ALL.get(i) {
                 s.scope.query.clear();
@@ -715,21 +830,21 @@ fn section_select(app: &App, cx: &Cx) -> El<App> {
 mod tests {
     use std::sync::Arc;
 
-    use penta_core::{BlobStore, WorkspaceStore};
-    use penta_policy::NoiseProfile;
-    use penta_pty::PtyConfig;
+    use domain::{BlobStore, WorkspaceStore};
+    use policy::NoiseProfile;
+    use pty::PtyConfig;
+    use settings::terminal::TerminalPrefs;
     use weft::{CornerStyle, Density, Runtime, Scheme};
 
-    use super::prefs::{
-        TERMINAL_PREFS_KV, TerminalPrefs, load_noise_profile, save_kv_json, save_noise_profile,
-    };
+    use super::prefs::{load_noise_profile, save_noise_profile};
     use super::{Section, load, open_section, terminal_launch};
     use crate::App;
     use crate::backend::approval_gate;
     use crate::backend::workspace_catalog::create_workspace_dir;
     use crate::host::Host;
+    use crate::panes::Pane;
     use crate::shell::appearance::{Appearance, TabsPlace, ThemePref};
-    use crate::theme::Accent;
+    use ui::theme::Accent;
 
     // ---- A headless window ----------------------------------------------------------------
 
@@ -756,7 +871,7 @@ mod tests {
 
     /// The Surfaces look: panes as islands with gaps, rounded corners and a focus edge.
     fn surfaces(rt: &mut Runtime<App>) {
-        appearance(rt, |a| a.look.parts = crate::ui::Parts::Surfaces);
+        appearance(rt, |a| a.look.parts = ui::Parts::Surfaces);
     }
 
     fn open_on(rt: &mut Runtime<App>, section: Section) {
@@ -798,36 +913,51 @@ mod tests {
 
     const ISLAND: &str = "shell-island-history";
 
-    // ---- The popup -------------------------------------------------------------------------
+    // ---- The pane ---------------------------------------------------------------------------
 
     #[test]
-    fn the_popup_opens_centred_fits_small_windows_and_escape_closes_it() {
+    fn settings_open_as_a_centred_panel_and_add_no_tab() {
         for size in [(900.0, 600.0), (1512.0, 949.0)] {
             let (_dir, mut rt) = window(size);
-            assert!(rt.rect_of("settings-popup").is_none());
+            assert!(rt.rect_of("settings-frame").is_none());
+            let tabs = rt.state().shell.tabs.len();
+            let island = rt.rect_of(ISLAND).unwrap();
             open_on(&mut rt, Section::Appearance);
-            let p = rt.rect_of("settings-popup").expect("the popup is open");
-            assert!(p.x >= super::PANEL_MARGIN - 0.5 && p.y >= super::PANEL_MARGIN - 0.5);
-            assert!(p.x + p.w <= size.0 - super::PANEL_MARGIN + 0.5);
-            assert!(p.y + p.h <= size.1 - super::PANEL_MARGIN + 0.5);
+            assert_eq!(rt.state().shell.tabs.len(), tabs, "no tab is added");
+            assert_eq!(rt.rect_of(ISLAND).unwrap(), island, "the layout stays");
+            let panel = rt.rect_of("settings-panel").expect("the panel");
+            assert!(panel.w <= super::PANEL_W + 0.5 && panel.h <= super::PANEL_H + 0.5);
             assert!(
-                ((p.x + p.w / 2.0) - size.0 / 2.0).abs() < 1.0,
-                "centred across"
+                panel.x >= super::PANEL_MARGIN - 0.5
+                    && panel.y >= super::PANEL_MARGIN - 0.5
+                    && panel.x + panel.w <= size.0 - super::PANEL_MARGIN + 0.5
+                    && panel.y + panel.h <= size.1 - super::PANEL_MARGIN + 0.5,
+                "the panel keeps its margin: {panel:?}"
+            );
+            let centre = (panel.x + panel.w / 2.0, panel.y + panel.h / 2.0);
+            assert!(
+                (centre.0 - size.0 / 2.0).abs() < 1.0 && (centre.1 - size.1 / 2.0).abs() < 1.0,
+                "the panel is centred: {panel:?}"
+            );
+            let frame = rt.rect_of("settings-frame").expect("the panel's body");
+            assert!(
+                frame.x >= panel.x
+                    && frame.y >= panel.y
+                    && frame.x + frame.w <= panel.x + panel.w + 0.5
+                    && frame.y + frame.h <= panel.y + panel.h + 0.5,
+                "the body sits inside the panel: {frame:?} in {panel:?}"
             );
             assert!(
-                ((p.y + p.h / 2.0) - size.1 / 2.0).abs() < 1.0,
-                "centred down"
+                frame.h > panel.h * 0.8,
+                "and fills it: {frame:?} in {panel:?}"
             );
             let nav = rt.rect_of("settings-nav").unwrap();
             assert_eq!(nav.w, super::NAV_W);
             assert!(rt.rect_of("settings-nav-advanced").is_some());
-            // The close button sits as far from the panel's top as from its side.
-            let close = rt.rect_of("settings-close").unwrap();
-            let top = close.y - p.y;
-            let side = p.x + p.w - (close.x + close.w);
+            let group = rt.rect_of("settings-appearance").expect("the section");
             assert!(
-                (top - side).abs() < 0.5,
-                "close inset {top} from the top, {side} from the side"
+                group.w <= super::PAGE_MAX_W + 0.5,
+                "rows stay readable in a wide panel: {group:?}"
             );
             let focus = rt.focused().map(|k| k.as_str().to_string());
             assert!(
@@ -836,9 +966,57 @@ mod tests {
                     .is_some_and(|k| k.starts_with("settings-search")),
                 "the search takes the focus: {focus:?}"
             );
+
+            // Opening Settings again changes the section and nothing else.
+            open_on(&mut rt, Section::Terminal);
+            assert_eq!(rt.state().shell.tabs.len(), tabs);
+            assert_eq!(rt.state().scope.section, Section::Terminal);
+            assert!(rt.rect_of("settings-terminal-shell").is_some());
+
+            // Escape closes it.
             rt.key_down(&weft::KeyEvent::new("Escape"));
-            assert!(!rt.state().scope.open, "Escape closes it");
+            for _ in 0..20 {
+                rt.advance(0.1);
+            }
+            assert!(rt.rect_of("settings-panel").is_none());
+            assert_eq!(rt.state().shell.tabs.len(), tabs);
         }
+    }
+
+    #[test]
+    fn appearance_holds_the_layout_and_rendering_rows() {
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Appearance);
+        assert!(rt.rect_of("settings-nav-layout").is_none());
+        assert!(rt.rect_of("settings-nav-rendering").is_none());
+        for row in ["settings-row-corners", "settings-row-layout-hide-side-tabs"] {
+            assert!(rt.rect_of(row).is_some(), "{row}");
+        }
+        search(&mut rt, "gpu");
+        assert_eq!(rt.state().scope.section, Section::Appearance);
+        assert!(rt.rect_of("settings-nav-appearance").is_some());
+        assert!(rt.rect_of("settings-appearance-part-0").is_some());
+    }
+
+    #[test]
+    fn one_save_keeps_the_layout_and_rendering_drafts() {
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Appearance);
+        rt.update(|app, _| {
+            app.scope.layout.prefs.hide_side_tabs = true;
+            app.scope.rendering.prefs.scroll_speed_pct = 150;
+        });
+        rt.run_proxied();
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+        assert!(rt.press_key("settings-save"));
+        rt.run_proxied();
+        rt.update(|app, _| {
+            assert_eq!(app.shell.rendering_prefs.scroll_speed_pct, 150);
+            assert!(app.shell.layout_prefs.hide_side_tabs);
+            assert!(!super::layout::dirty(app) && !super::rendering::dirty(app));
+        });
     }
 
     #[test]
@@ -850,8 +1028,6 @@ mod tests {
         rt.press_at(r.x + r.w / 2.0, r.y + r.h / 2.0);
         assert_eq!(rt.state().scope.section, Section::Terminal);
         assert!(rt.rect_of("settings-terminal-shell").is_some());
-        rt.press_at(1.0, 1.0);
-        assert!(!rt.state().scope.open, "a press outside closes it");
     }
 
     /// Types `query` into the search and lets the popup settle.
@@ -941,7 +1117,7 @@ mod tests {
             appearance(&mut rt, |a| a.look.corners = corners);
             open_on(&mut rt, Section::Proxy);
             seen.push((
-                radius(&mut rt, ISLAND),
+                radius(&mut rt, "settings-panel"),
                 radius(&mut rt, "settings-proxy-save"),
                 radius(&mut rt, "settings-proxy-state"),
             ));
@@ -1024,7 +1200,7 @@ mod tests {
         }
         let mut chosen = None;
         rt.update(|app, _| chosen = Some(app.shell.appearance.look.parts));
-        assert_eq!(chosen, Some(crate::ui::Parts::Surfaces));
+        assert_eq!(chosen, Some(ui::Parts::Surfaces));
         assert!(
             rt.rect_of(ISLAND).unwrap().x > 1.0,
             "Surfaces: panes are tiles"
@@ -1042,10 +1218,10 @@ mod tests {
     #[test]
     fn the_lines_look_takes_the_gaps_and_corners_away() {
         let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.look.parts = crate::ui::Parts::Surfaces);
+        appearance(&mut rt, |a| a.look.parts = ui::Parts::Surfaces);
         let islands = rt.rect_of(ISLAND).unwrap();
         assert!(radius(&mut rt, ISLAND) > 0.0);
-        appearance(&mut rt, |a| a.look.parts = crate::ui::Parts::Lines);
+        appearance(&mut rt, |a| a.look.parts = ui::Parts::Lines);
         let flush = rt.rect_of(ISLAND).unwrap();
         assert!(flush.x < islands.x && flush.w > islands.w);
         assert_eq!(radius(&mut rt, ISLAND), 0.0);
@@ -1138,6 +1314,7 @@ mod tests {
             rt.advance(0.1);
         }
         assert_eq!(gap(&mut rt), before + 2.0);
+        open_on(&mut rt, Section::Appearance);
         assert!(rt.press_key("settings-pane-gap-default"));
         rt.run_proxied();
         for _ in 0..5 {
@@ -1233,10 +1410,7 @@ mod tests {
         let (_dir, mut rt) = window((1512.0, 949.0));
         open_on(&mut rt, Section::Scope);
         let settings = drawn_text(&mut rt);
-        rt.update(|app, act| {
-            super::close(app);
-            app.open_in_new_tab(act, crate::panes::Pane::Scope);
-        });
+        rt.update(|app, act| app.open_in_new_tab(act, Pane::Scope));
         rt.run_proxied();
         for _ in 0..10 {
             rt.advance(0.1);
@@ -1324,7 +1498,7 @@ mod tests {
         rt.update(|app, _| {
             let host = app.host.clone().unwrap();
             let limits = RunLimits::load(&host.store).unwrap_or_default();
-            let mut config = penta_agent::AutonomousConfig::new("t");
+            let mut config = agent::AutonomousConfig::new("t");
             limits.apply(&mut config, false);
             turns = config.max_turns;
         });
@@ -1369,125 +1543,195 @@ mod tests {
 
     #[test]
     fn the_saved_shell_reaches_a_new_terminal() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
         let mut cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
-        terminal_launch(&store, &mut cfg).unwrap();
+        terminal_launch(&TerminalPrefs::default(), &mut cfg).unwrap();
         assert!(cfg.shell.is_none(), "no setting: the login shell");
+        assert!(cfg.native_prompt, "on until turned off");
 
         let prefs = TerminalPrefs {
             shell: "/bin/sh -l".into(),
+            native_prompt: false,
             ..TerminalPrefs::default()
         };
-        save_kv_json(&store, TERMINAL_PREFS_KV, &prefs).unwrap();
-        terminal_launch(&store, &mut cfg).unwrap();
+        terminal_launch(&prefs, &mut cfg).unwrap();
         let launch = cfg.shell.as_ref().expect("the saved shell");
         assert_eq!(launch.program, std::path::Path::new("/bin/sh"));
+        assert!(!cfg.native_prompt);
 
         let bad = TerminalPrefs {
             shell: "/nonexistent/penta-missing-shell".into(),
             ..TerminalPrefs::default()
         };
-        save_kv_json(&store, TERMINAL_PREFS_KV, &bad).unwrap();
-        assert!(terminal_launch(&store, &mut cfg).is_err());
+        assert!(terminal_launch(&bad, &mut cfg).is_err());
     }
 
     #[test]
-    fn the_saved_scrollback_sets_how_many_lines_a_new_terminal_keeps() {
-        use crate::panes::terminal::SCROLLBACK_ROWS;
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        assert_eq!(super::terminal_scrollback(&store), SCROLLBACK_ROWS);
+    fn the_scrollback_stepper_stays_within_what_a_terminal_keeps() {
+        use settings::terminal::SCROLLBACK_RANGE;
+        let mut stepped = usize::MAX;
+        settings_ui::page::nudge(&mut stepped, true, 1_000, SCROLLBACK_RANGE);
+        assert_eq!(stepped, SCROLLBACK_RANGE.1);
+        stepped = 0;
+        settings_ui::page::nudge(&mut stepped, false, 1_000, SCROLLBACK_RANGE);
+        assert_eq!(stepped, SCROLLBACK_RANGE.0);
+    }
 
-        // A blob from before the setting existed has no scrollback and keeps the default.
-        store
-            .set_kv(TERMINAL_PREFS_KV, r#"{"shell":"/bin/sh -l"}"#, 1)
-            .unwrap();
-        assert_eq!(super::terminal_scrollback(&store), SCROLLBACK_ROWS);
+    // ---- The settings file --------------------------------------------------------------------
 
-        let prefs = TerminalPrefs {
-            scrollback: 300,
-            ..TerminalPrefs::default()
-        };
-        save_kv_json(&store, TERMINAL_PREFS_KV, &prefs).unwrap();
-        let rows = super::terminal_scrollback(&store);
-        assert_eq!(rows, 300);
+    fn settings_json(dir: &std::path::Path) -> std::path::PathBuf {
+        let host = Host::open(dir).unwrap();
+        host.workspace_dir.join("settings.json")
+    }
 
-        for (blob, want) in [
-            (
-                r#"{"shell":"","scrollback":18446744073709551615}"#,
-                super::prefs::SCROLLBACK_RANGE.1,
-            ),
-            (
-                r#"{"shell":"","scrollback":0}"#,
-                super::prefs::SCROLLBACK_RANGE.0,
-            ),
-        ] {
-            store.set_kv(TERMINAL_PREFS_KV, blob, 2).unwrap();
-            let loaded = super::prefs::load_terminal_prefs(&store).unwrap();
-            assert_eq!(loaded.scrollback, want, "{blob}");
-            let mut stepped = usize::MAX;
-            super::page::nudge(&mut stepped, true, 1_000, super::prefs::SCROLLBACK_RANGE);
-            assert_eq!(stepped, super::prefs::SCROLLBACK_RANGE.1);
-            stepped = 0;
-            super::page::nudge(&mut stepped, false, 1_000, super::prefs::SCROLLBACK_RANGE);
-            assert_eq!(stepped, super::prefs::SCROLLBACK_RANGE.0);
+    #[test]
+    fn a_saved_setting_is_written_to_the_settings_file_and_read_at_the_next_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        rt.update(|app, act| {
+            open_section(app, act, Section::Terminal);
+            app.scope.workbench.terminal.scrollback = 300;
+            app.scope.workbench.terminal.copy_on_select = true;
+        });
+        rt.frame();
+        assert!(rt.press_key("settings-terminal-save"));
+        rt.update(|app, act| {
+            super::change(app, act, |a| a.theme = ThemePref::Dark);
+        });
+        let file = settings_json(&dir);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let json: serde_json::Value = jsonc(&text);
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "terminal": { "scrollback": 300, "copy_on_select": true },
+                "appearance": { "theme": "dark" },
+            }),
+            "only what differs from the defaults is written:\n{text}"
+        );
+        drop(rt);
+
+        let app = App::new(&dir, true);
+        assert_eq!(app.shell.terminal_prefs.scrollback, 300);
+        assert!(app.shell.terminal_prefs.copy_on_select);
+        assert_eq!(app.shell.appearance.theme, ThemePref::Dark);
+    }
+
+    /// `text` (JSON with comments) as plain JSON.
+    fn jsonc(text: &str) -> serde_json::Value {
+        let file = settings::file::SettingsFile::parse(text).unwrap();
+        file.changed_groups()
+            .map(|id| (id.to_string(), file.changed(id).cloned().unwrap()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    #[test]
+    fn an_edit_to_the_settings_file_applies_to_the_running_app() {
+        let (_temp, mut rt) = window((1280.0, 800.0));
+        let file = rt.update(|app, act| {
+            open_section(app, act, Section::Appearance);
+            app.settings.path().unwrap().to_path_buf()
+        });
+        std::fs::write(
+            &file,
+            "{\n  // by hand\n  \"rendering\": { \"scroll_speed_pct\": 150 },\n  \"appearance\": { \"theme\": \"dark\", \"status_bar\": false },\n}\n",
+        )
+        .unwrap();
+        rt.update(|app, act| app.reload_settings(act));
+        rt.update(|app, _| {
+            assert_eq!(app.shell.rendering_prefs.scroll_speed_pct, 150);
+            assert_eq!(
+                app.scope.rendering.prefs.scroll_speed_pct, 150,
+                "the open draft follows"
+            );
+            assert_eq!(app.shell.appearance.theme, ThemePref::Dark);
+            assert!(!app.shell.appearance.status_bar);
+        });
+        assert_eq!(rt.scheme(), Scheme::Dark);
+
+        assert!(Section::Appearance.edited(&rt.state().settings));
+        assert!(!Section::General.edited(&rt.state().settings));
+        assert!(!Section::Proxy.edited(&rt.state().settings));
+
+        // A change made in Settings keeps the comment the person wrote.
+        rt.update(|app, act| super::change(app, act, |a| a.status_bar = true));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("// by hand") && !text.contains("status_bar"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_settings_file_that_does_not_read_is_left_alone_and_the_last_good_settings_stay() {
+        let (_temp, mut rt) = window((1280.0, 800.0));
+        let file = rt.update(|app, act| {
+            super::change(app, act, |a| a.theme = ThemePref::Dark);
+            app.settings.path().unwrap().to_path_buf()
+        });
+        let broken = "{ \"appearance\": { \"theme\": \"light\" ";
+        std::fs::write(&file, broken).unwrap();
+        rt.update(|app, act| app.reload_settings(act));
+        rt.update(|app, act| {
+            assert_eq!(
+                app.shell.appearance.theme,
+                ThemePref::Dark,
+                "the last good value"
+            );
+            assert!(
+                app.settings
+                    .broken()
+                    .is_some_and(|why| why.contains("line 1"))
+            );
+            super::change(app, act, |a| a.theme = ThemePref::Light);
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+
+        std::fs::write(&file, "{ \"appearance\": { \"theme\": \"light\" } }").unwrap();
+        rt.update(|app, act| app.reload_settings(act));
+        rt.update(|app, _| {
+            assert_eq!(app.shell.appearance.theme, ThemePref::Light);
+            assert!(app.settings.broken().is_none());
+        });
+    }
+
+    #[test]
+    fn settings_an_earlier_build_kept_in_the_workspace_start_the_settings_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        {
+            let host = Host::open(&dir).unwrap();
+            host.store
+                .set_kv("weft_appearance", r#"{"theme":"dark","accent":"amber"}"#, 1)
+                .unwrap();
+            host.store
+                .set_kv(
+                    "weft_terminal_prefs",
+                    r#"{"shell":"/bin/sh -l","scrollback":2000}"#,
+                    1,
+                )
+                .unwrap();
         }
-
-        let wild = TerminalPrefs {
-            scrollback: 3,
-            ..TerminalPrefs::default()
-        };
-        save_kv_json(&store, TERMINAL_PREFS_KV, &wild).unwrap();
+        let app = App::new(&dir, true);
+        assert_eq!(app.shell.appearance.theme, ThemePref::Dark);
+        assert_eq!(app.shell.terminal_prefs.shell, "/bin/sh -l");
+        let text = std::fs::read_to_string(settings_json(&dir)).unwrap();
         assert_eq!(
-            super::terminal_scrollback(&store),
-            super::prefs::SCROLLBACK_RANGE.0
+            jsonc(&text),
+            serde_json::json!({
+                "appearance": { "theme": "dark" },
+                "terminal": { "shell": "/bin/sh -l" },
+            }),
+            "{text}"
         );
-    }
-
-    #[test]
-    fn the_prompt_and_copy_switches_are_read_back() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        let mut cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
-        assert!(!super::terminal_copy_on_select(&store), "off until chosen");
-        terminal_launch(&store, &mut cfg).unwrap();
-        assert!(cfg.native_prompt, "on until turned off");
-
-        // A blob from before these switches keeps both defaults.
-        store
-            .set_kv(TERMINAL_PREFS_KV, r#"{"shell":""}"#, 1)
-            .unwrap();
-        terminal_launch(&store, &mut cfg).unwrap();
-        assert!(cfg.native_prompt && !super::terminal_copy_on_select(&store));
-
-        let flipped = TerminalPrefs {
-            native_prompt: false,
-            copy_on_select: true,
-            ..TerminalPrefs::default()
-        };
-        save_kv_json(&store, TERMINAL_PREFS_KV, &flipped).unwrap();
-        terminal_launch(&store, &mut cfg).unwrap();
-        assert!(!cfg.native_prompt);
-        assert!(super::terminal_copy_on_select(&store));
-    }
-
-    #[test]
-    fn a_shell_saved_by_an_earlier_build_still_starts_terminals() {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        store
-            .set_kv("weft_general_prefs", r#"{"shell":"/bin/sh -l"}"#, 1)
-            .unwrap();
-        let mut cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
-        terminal_launch(&store, &mut cfg).unwrap();
-        let launch = cfg.shell.as_ref().expect("the earlier shell");
-        assert_eq!(launch.program, std::path::Path::new("/bin/sh"));
-        assert_eq!(
-            super::prefs::load_terminal_prefs(&store).unwrap().shell,
-            "/bin/sh -l"
-        );
-
-        // A save made here, even an empty one (the login shell), wins.
-        save_kv_json(&store, TERMINAL_PREFS_KV, &TerminalPrefs::default()).unwrap();
-        terminal_launch(&store, &mut cfg).unwrap();
-        assert!(cfg.shell.is_none());
     }
 
     /// Runs the app's tasks until `done` holds, for at most two seconds.
@@ -1574,17 +1818,17 @@ mod tests {
         let store = WorkspaceStore::open(dir.path().join("workspace.db")).expect("db");
         let blobs = BlobStore::open(dir.path().join("blobs")).expect("blobs");
         let orphan = blobs
-            .put(b"unreferenced payload bytes", &penta_core::blobs::pin())
+            .put(b"unreferenced payload bytes", &domain::blobs::pin())
             .expect("put orphan");
         assert!(blobs.get(&orphan).is_ok());
         let report = store.verify_workspace_integrity(&blobs).expect("verify");
         assert!(report.missing_or_corrupt.is_empty());
         // Written before the grace window, so the clean-up may take it.
-        let written = std::time::SystemTime::now() - 2 * penta_core::blobs::BLOB_REMOVAL_GRACE;
+        let written = std::time::SystemTime::now() - 2 * domain::blobs::BLOB_REMOVAL_GRACE;
         std::fs::File::open(dir.path().join("blobs").join(&orphan[..2]).join(&orphan))
             .and_then(|f| f.set_modified(written))
             .expect("backdate orphan");
-        let gate = penta_core::blobs::removal_gate();
+        let gate = domain::blobs::removal_gate();
         let referenced = store.referenced_blob_hashes().expect("refs");
         let gc = blobs
             .gc_unreferenced(&referenced, gate.release())

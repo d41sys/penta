@@ -11,9 +11,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use penta_agent::{LlmPoolEntry, LlmProviderKind};
-use penta_core::WorkspaceStore;
-use penta_policy::{ShellLaunch, resolve_shell_launch};
+use agent::{LlmPoolEntry, LlmProviderKind};
+use domain::WorkspaceStore;
+use policy::{ShellLaunch, resolve_shell_launch};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Host;
@@ -198,7 +198,7 @@ pub(crate) fn config_dir(host: &Host) -> PathBuf {
 /// Resolve an agent command line through `penta-policy`: split without a shell, executable on
 /// login `PATH` (or absolute / `~/`).
 pub(crate) fn resolve_agent_command(command: &str) -> Result<ShellLaunch, String> {
-    resolve_with_path(command, penta_pty::login_path())
+    resolve_with_path(command, pty::login_path())
 }
 
 fn resolve_with_path(command: &str, search_path: Option<&OsStr>) -> Result<ShellLaunch, String> {
@@ -209,7 +209,7 @@ fn resolve_with_path(command: &str, search_path: Option<&OsStr>) -> Result<Shell
 
 /// Detect known ACP agents installed on this machine using the login `PATH`.
 pub(crate) fn detect_acp_agents() -> Vec<DetectedAgent> {
-    detect_with_path(penta_pty::login_path())
+    detect_with_path(pty::login_path())
 }
 
 fn detect_with_path(search_path: Option<&OsStr>) -> Vec<DetectedAgent> {
@@ -398,7 +398,7 @@ pub(crate) fn validate(settings: &AgentSettings) -> Result<(), String> {
         for name in &a.env_names {
             if name.trim().is_empty()
                 || name.contains('=')
-                || penta_policy::sandbox::is_forbidden_env_key(name)
+                || policy::sandbox::is_forbidden_env_key(name)
             {
                 return Err(format!(
                     "{}: environment variable '{name}' is not allowed.",

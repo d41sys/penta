@@ -2,7 +2,7 @@
 //! the chosen alert over the exchange it was raised on (the shared message pair), with Promote
 //! to turn an alert into a finding.
 
-use penta_core::PassiveAlertRecord;
+use domain::PassiveAlertRecord;
 use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Align, ContextEvent, Cursor, Cx, El, col, row};
 
@@ -10,7 +10,7 @@ use super::model::{SEVERITIES, filter_passive_alerts, severity_bucket};
 use super::{Master, evidence, issues_placeholder, reload, select_alert};
 use crate::App;
 use crate::panes::message::{self, MenuKind, Message};
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
 
 pub(super) fn promote_passive(app: &mut App, alert_id: i64) {
     let Some(host) = app.host.clone() else {
@@ -140,15 +140,17 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             |_| alert(cx, selected),
             |w| {
                 selected.map(|_| {
-                    ui::part("findings-evidence")
-                        .title("Exchange")
-                        .body([evidence::exchange_pair(
-                            app,
-                            cx,
-                            w,
-                            "This alert has no exchange recorded.",
-                        )])
-                        .build(t)
+                    evidence::Evidence::Pair(
+                        ui::part("findings-evidence")
+                            .title("Exchange")
+                            .body([evidence::exchange_pair(
+                                app,
+                                cx,
+                                w,
+                                "This alert has no exchange recorded.",
+                            )])
+                            .build(t),
+                    )
                 })
             },
         )

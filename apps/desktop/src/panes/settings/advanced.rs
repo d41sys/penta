@@ -6,22 +6,20 @@ use std::path::PathBuf;
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, row};
 
-use super::page::{Group, Row};
-use super::prefs::{TERMINAL_PREFS_KV, TerminalPrefs, save_kv_json};
 use super::workspace_page;
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::agent::limits::RunLimits;
-use crate::shell::appearance::Appearance;
 use crate::shell::footer::shown_path;
-use crate::ui::{self, Kind, Size, Tokens, text};
+use settings_ui::page::{Group, Row};
+use ui::{self, Kind, Size, Tokens, text};
 
 pub(super) fn load(app: &mut App) {
     workspace_page::load(app);
 }
 
 /// A folder's row: where it is, and a button that shows it in the file manager.
-fn folder_row(app: &App, cx: &Cx, key: &str, label: &str, help: &str, path: PathBuf) -> Row {
+fn folder_row(app: &App, cx: &Cx, key: &str, label: &str, help: &str, path: PathBuf) -> Row<App> {
     let t = cx.theme();
     let shown = shown_path(app, &path);
     Row::stacked(
@@ -45,7 +43,7 @@ fn folder_row(app: &App, cx: &Cx, key: &str, label: &str, help: &str, path: Path
                 ui::button(
                     cx,
                     &format!("settings-{key}-show"),
-                    "Show in Finder",
+                    os::current_os_capabilities().file_manager_label,
                     Kind::Quiet,
                 )
                 .icon(Builtin::Folder)
@@ -55,24 +53,28 @@ fn folder_row(app: &App, cx: &Cx, key: &str, label: &str, help: &str, path: Path
     )
 }
 
-/// Puts the preferences back at their defaults: appearance and start-up, the terminal's shell
-/// and scrollback, the agent's run limits. The proxy, scope, providers, credentials and rules
-/// are engagement settings and stay.
+/// Puts the preferences back at their defaults: appearance, layout, rendering, keyboard,
+/// start-up, the terminal's shell and scrollback, and the agent's run limits. The proxy, scope,
+/// providers, credentials and rules are engagement settings and stay.
 pub(super) fn reset_preferences(app: &mut App, act: &mut Act) {
-    app.set_appearance(act, Appearance::default());
-    app.scope.workbench.terminal = TerminalPrefs::default();
-    app.scope.workbench.terminal_saved = Some(TerminalPrefs::default());
-    app.scope.workbench.shell_status = None;
+    let groups: Vec<&str> = settings::SETTING_GROUPS
+        .iter()
+        .map(|g| g.id)
+        .filter(|id| *id != settings::layout::PRESETS_GROUP)
+        .collect();
+    if let Err(e) = app.settings.reset(&groups) {
+        app.toast(Tone::Danger, format!("Preferences not reset: {e}"));
+        return;
+    }
+    app.take_settings(act, true);
+    app.shell.pending_prefix = None;
     app.scope.agent_page.limits = Some(RunLimits::default());
     let Some(host) = app.host.clone() else { return };
     app.spawn(
         async move {
-            tokio::task::spawn_blocking(move || {
-                save_kv_json(&host.store, TERMINAL_PREFS_KV, &TerminalPrefs::default())?;
-                RunLimits::default().save(&host.store, now_ms())
-            })
-            .await
-            .map_err(|e| e.to_string())?
+            tokio::task::spawn_blocking(move || RunLimits::default().save(&host.store, now_ms()))
+                .await
+                .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
             Ok(()) => app.toast(Tone::Success, "Preferences are back at their defaults."),
@@ -81,7 +83,7 @@ pub(super) fn reset_preferences(app: &mut App, act: &mut Act) {
     );
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
     let mut folders = Vec::new();
     if let Some(host) = &app.host {
         folders.push(folder_row(

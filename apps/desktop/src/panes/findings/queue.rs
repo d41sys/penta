@@ -20,10 +20,8 @@ use super::{
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, Message, Part};
-use crate::ui::listing as table;
-use crate::ui::{
-    self, FadeScroll, Held, Item, Kind, Size, Tokens, grid, space, text as role, text_w,
-};
+use ui::listing as table;
+use ui::{self, FadeScroll, Held, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
 
 /// The table's columns: the finding takes the room; the target, the time and last the class
 /// leave a narrow table, in that order.
@@ -155,7 +153,7 @@ fn table(
     width: f32,
 ) -> El<App> {
     let t = cx.theme();
-    let head: table::HeadFn = Rc::new(move |_, cx| {
+    let head: table::HeadFn<App> = Rc::new(move |_, cx| {
         let ink = grid::Ink::of(cx.theme());
         grid::Table::new(&ink, &COLS)
             .fit(width)
@@ -182,7 +180,7 @@ fn table(
             ))
     } else {
         let chosen_id = chosen.map(|c| c.finding.id.clone());
-        let row: table::RowFn = {
+        let row: table::RowFn<App> = {
             let (listing, chosen_id) = (Rc::clone(&listing), chosen_id.clone());
             Rc::new(move |app: &App, cx: &Cx, r: usize| {
                 let t = cx.theme();
@@ -325,7 +323,7 @@ fn target(cx: &Cx, issue: &IssueRow) -> El<App> {
 /// How to tell the finding is real, from the class's remediation entry.
 fn verify(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
-    let rem = penta_core::lookup_living_remediation(&issue.finding.vuln_class);
+    let rem = domain::lookup_living_remediation(&issue.finding.vuln_class);
     let words = if rem.verification_step.trim().is_empty() {
         role::body(t, "No verification step is on record for this class.")
             .color(t.colors.text_muted)

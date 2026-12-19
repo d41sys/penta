@@ -31,12 +31,12 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use penta_core::{
+use domain::{
     CoverageEntryRecord, EventKind, FindingLane, PassiveAlertRecord, SlaPolicy, TrafficRecord,
     WorkspaceEvent,
 };
 use weft::kit::{ContextMenuModel, Tone};
-use weft::{Act, Builtin, Cx, El, col};
+use weft::{Act, Builtin, Cx, El, col, el};
 
 use crate::App;
 use crate::host::now_ms;
@@ -45,16 +45,16 @@ use crate::panes::editor;
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
 use crate::panes::refresh::{Due, Refresh};
-use crate::ui::{self, Size};
 use edit::Draft;
 use issues::{DEFAULT_COLS, NCOLS};
+use ui::{self, Size};
 
-use crate::ui::listing::{self as table, Cache};
 pub(crate) use model::{
     DAY_MS, IssueRow, Mttr, WeekCount, load_issue_rows, mttr_by_severity, weekly_trend,
 };
 use model::{ExportFormat, FindingsTab, RedactedExport, lane_label, triage_label};
 pub(crate) use sla::mttr_days;
+use ui::listing::{self as table, Cache};
 
 /// The rows a table lists: places in the pane's issues.
 type Listing = table::Listing<usize>;
@@ -478,10 +478,7 @@ pub fn on_lag(app: &mut App) {
         .outdated(app.pane_visible(Pane::Findings))
     {
         Due::Now => read_again(app),
-        Due::Later(wait) => app.spawn(
-            async move { tokio::time::sleep(wait).await },
-            |app, _, ()| read_again(app),
-        ),
+        Due::Later(wait) => app.later(wait, |app, _| read_again(app)),
         Due::Never => {}
     }
 }
@@ -969,7 +966,7 @@ fn issues_placeholder(app: &App, cx: &Cx) -> Option<El<App>> {
 // ---- View --------------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "findings-tabs",
         FindingsTab::ALL.map(FindingsTab::label),
@@ -1084,7 +1081,7 @@ impl Master<'_> {
         cx: &Cx,
         list: impl FnOnce(f32) -> El<App>,
         detail: impl FnOnce(f32) -> El<App>,
-        evidence: impl FnOnce(f32) -> Option<El<App>>,
+        evidence: impl FnOnce(f32) -> Option<evidence::Evidence>,
     ) -> El<App> {
         let outer = ui::split(
             format!("{}-split", self.key),
@@ -1102,7 +1099,21 @@ impl Master<'_> {
         let side = layout.second;
         let detail = detail(side.0);
         let column = match evidence(side.0) {
-            Some(evidence) => ui::part(format!("{}-column", self.key))
+            Some(evidence::Evidence::Bare(bare)) => ui::part(format!("{}-column", self.key))
+                .body([col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .child(detail.w_full().grow(1.0).h(0.0))
+                    // What a split's bar is between two parts: a line in Lines, a gap in
+                    // Surfaces.
+                    .child(match ui::Tokens::of(cx.theme()).parts {
+                        ui::Parts::Lines => ui::divider(cx.theme()),
+                        ui::Parts::Surfaces => el().h(ui::Tokens::of(cx.theme()).gap).shrink(0.0),
+                    })
+                    .child(bare)])
+                .build(cx.theme()),
+            Some(evidence::Evidence::Pair(evidence)) => ui::part(format!("{}-column", self.key))
                 .body([ui::split(
                     format!("{}-detail-split", self.key),
                     "Resize the detail and the evidence",

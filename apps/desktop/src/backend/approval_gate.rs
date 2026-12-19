@@ -2,9 +2,9 @@
 //! terminal and plugin commands, custom tool runs, agent tool calls and ACP permission requests.
 //! Every gated action lands in the command audit that Analytics shows.
 
-use penta_agent::redact_acp_payload;
-use penta_core::{ApprovalRuleRecord, CommandAuditRecord, WorkspaceStore};
-use penta_policy::{
+use agent::redact_acp_payload;
+use domain::{ApprovalRuleRecord, CommandAuditRecord, WorkspaceStore};
+use policy::{
     ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, ApprovalRuleMatch, PolicyDecision,
     evaluate_approval_rules, evaluate_shell_command, evaluate_tool_call_rules, parse_approval_rule,
     score_command_risk,
@@ -173,8 +173,8 @@ pub fn gate_tool_call(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::{ApprovalRuleRecord, WorkspaceStore};
-    use penta_policy::PolicyDecision;
+    use domain::{ApprovalRuleRecord, WorkspaceStore};
+    use policy::PolicyDecision;
     use serde_json::json;
 
     use super::{gate_command, gate_tool_call, save_rule as save_validated};

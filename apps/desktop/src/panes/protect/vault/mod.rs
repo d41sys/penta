@@ -1,4 +1,4 @@
-//! The Vault section: the workspace's secret vault (`penta_protect::SecretVault`), the same
+//! The Vault section: the workspace's secret vault (`protect::SecretVault`), the same
 //! one `penta vault` works on. Its master key is sealed in `.penta-vault.key.enc` in the
 //! workspace's data folder under a passphrase, its sealed records are the workspace store's
 //! `vault_secrets` rows.
@@ -24,16 +24,16 @@ mod view;
 
 use std::time::SystemTime;
 
-use penta_protect::keychain::KdfCost;
-use penta_protect::{
+use protect::keychain::KdfCost;
+use protect::{
     AccessBundle, AuditDecision, ProtectionAuditLog, SecretMetadataSummary, SecretVault,
 };
 use weft::kit::Tone;
 use weft::{Act, El, el};
 use zeroize::Zeroizing;
 
+use crate::App;
 use crate::panes::Pane;
-use crate::{App, ui};
 use io::{Mode, Target};
 
 pub(super) use view::{dialogs, view};
@@ -609,7 +609,7 @@ fn on_screen(app: &App) -> bool {
         && app
             .shell
             .active_tab()
-            .is_some_and(|t| t.root.contains(Pane::Protect))
+            .is_some_and(|t| t.root.contains(Pane::Protect.into()))
 }
 
 /// Reads the idle time saved for this workspace; a missing or unknown value is the default.

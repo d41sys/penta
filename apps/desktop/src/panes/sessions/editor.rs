@@ -2,7 +2,7 @@
 //! and the fields of each action are rows of the shared rules form (`panes::filter_form`): a
 //! label column and its controls. A login macro's steps are a list of their own (`steps`).
 
-use penta_proxy::session_rules::{SessionAction, SessionRule};
+use proxy::session_rules::{SessionAction, SessionRule};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::App;
 use crate::panes::filter_form::{Form, check, chip, chip_w, chips, line};
-use crate::ui::{self, FadeScroll, Kind, Tokens, space};
+use ui::{self, FadeScroll, Kind, Tokens, space};
 
 /// A line of the form with one single-line field across it.
 pub(super) fn text_line(
@@ -448,7 +448,7 @@ fn action_block(
                                         Kind::Quiet,
                                     )
                                     .icon(Builtin::Plus)
-                                    .disabled(steps.len() >= penta_proxy::MAX_AUTH_MACRO_STEPS)
+                                    .disabled(steps.len() >= proxy::MAX_AUTH_MACRO_STEPS)
                                     .on_press(move |app: &mut App, _| add_step(app, idx))
                                     .build(cx),
                                 ),

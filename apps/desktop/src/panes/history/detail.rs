@@ -3,7 +3,7 @@
 //! selection). Every view of both sides is laid out once, off the UI thread, when the exchange
 //! is read (`DetailView::new`).
 
-use penta_core::{TrafficRecord, TrafficState};
+use domain::{TrafficRecord, TrafficState};
 use weft::kit::ContextMenuModel;
 use weft::{Cx, El};
 

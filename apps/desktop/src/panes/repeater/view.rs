@@ -7,7 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use penta_proxy::replay::{HttpVersion, RedirectStop};
+use proxy::replay::{HttpVersion, RedirectStop};
 use weft::kit::ContextMenuModel;
 use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
@@ -22,7 +22,7 @@ use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair, Status, Which};
 use crate::panes::editor::view::{DetailView, Mode, SideView};
 use crate::panes::message::{self, MenuKind, Message};
-use crate::ui::{self, Kind, Tokens, space};
+use ui::{self, Kind, Tokens, space};
 
 const EMPTY_TEXT: &str = "Press Send (⌘↵) to see the response here.";
 
@@ -380,7 +380,7 @@ pub(crate) fn find_reveal_response(_: &App, act: &mut Act, line: usize) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::HeaderList;
+    use domain::HeaderList;
     use weft::Runtime;
 
     use super::*;
@@ -459,7 +459,7 @@ mod tests {
         assert!(rt.press_key("repeater-response-mode:1"));
         rt.advance(0.1);
         rt.advance(0.1);
-        assert!(rt.rect_of("repeater-response-t1-n").is_some());
+        assert!(rt.rect_of("repeater-response-t0-n").is_some());
     }
 
     #[test]

@@ -5,13 +5,13 @@
 
 use std::path::Path;
 
-use penta_core::grc::catalogue::{Catalogue, CatalogueKind, CompactFile};
-use penta_core::grc::import::{
+use domain::grc::catalogue::{Catalogue, CatalogueKind, CompactFile};
+use domain::grc::import::{
     ImportOptions, MAX_IMPORT_BYTES, import_csv_catalogue, import_oscal_catalog, imported_id,
 };
-use penta_core::grc::posture::{EvidenceLink, Posture, ScanSession};
-use penta_core::grc::{ComplianceSnapshot, catalogue};
-use penta_policy::{WorkspaceRoot, read_picked_file};
+use domain::grc::posture::{EvidenceLink, Posture, ScanSession};
+use domain::grc::{ComplianceSnapshot, catalogue};
+use policy::{WorkspaceRoot, read_picked_file};
 use serde::{Deserialize, Serialize};
 
 use crate::host::{Host, now_ms};
@@ -113,7 +113,7 @@ fn bundled_entries() -> Vec<Entry> {
         .collect()
 }
 
-fn imported_entries(store: &penta_core::WorkspaceStore) -> Vec<Entry> {
+fn imported_entries(store: &domain::WorkspaceStore) -> Vec<Entry> {
     store
         .get_kv(KEY_IMPORTED)
         .ok()
@@ -122,7 +122,7 @@ fn imported_entries(store: &penta_core::WorkspaceStore) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
-fn load_catalogue(store: &penta_core::WorkspaceStore, id: &str) -> Result<Catalogue, String> {
+fn load_catalogue(store: &domain::WorkspaceStore, id: &str) -> Result<Catalogue, String> {
     if let Some(c) = Catalogue::bundled(id) {
         return Ok(c);
     }
@@ -134,7 +134,7 @@ fn load_catalogue(store: &penta_core::WorkspaceStore, id: &str) -> Result<Catalo
     Ok(Catalogue::from_compact(file, CatalogueKind::Imported))
 }
 
-fn open(store: &penta_core::WorkspaceStore, id: &str) -> Result<Opened, String> {
+fn open(store: &domain::WorkspaceStore, id: &str) -> Result<Opened, String> {
     let catalogue = load_catalogue(store, id)?;
     let posture = match store.get_kv(&key_posture(id)).map_err(|e| e.to_string())? {
         Some(text) => Posture::from_json(&text)?,
@@ -335,7 +335,7 @@ impl Host {
                             "{} ({}, started {})",
                             s.name,
                             s.target,
-                            crate::ui::utc_stamp(s.created_at_ms)
+                            ui::utc_stamp(s.created_at_ms)
                         ),
                         detail: format!(
                             "{}, {}",

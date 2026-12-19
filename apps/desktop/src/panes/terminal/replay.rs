@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use penta_pty::{Checking, Unchecked};
+use pty::{Checking, Unchecked};
 
 use super::blocks::{Git, Mark, Prompt};
 use super::{Life, TerminalTab};

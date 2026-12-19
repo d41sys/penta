@@ -1,10 +1,10 @@
-//! Reading a workspace file to look at: through `penta_policy::WorkspaceRoot`, never more than
+//! Reading a workspace file to look at: through `policy::WorkspaceRoot`, never more than
 //! [`VIEW_LIMIT`] bytes, and a file that is binary is described, not loaded; a longer one shows
 //! its head.
 
 use std::path::Path;
 
-use penta_policy::{EntryKind, FsConfinementError, WorkspaceRoot};
+use policy::{EntryKind, FsConfinementError, WorkspaceRoot};
 
 use crate::panes::notes::validate_workspace_user_rel_path;
 
@@ -71,7 +71,7 @@ fn head_text(bytes: Vec<u8>) -> String {
         Ok(_) => bytes.len(),
         Err(e) => e.valid_up_to(),
     };
-    crate::ui::text::sanitize_display(String::from_utf8_lossy(&bytes[..valid]).into_owned())
+    ui::text::sanitize_display(String::from_utf8_lossy(&bytes[..valid]).into_owned())
 }
 
 /// Text (exactly as the file has it) when the bytes are UTF-8 without a NUL near the start.

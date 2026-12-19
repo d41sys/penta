@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use penta_core::HeaderList;
-use penta_proxy::replay::{ReplayOptions, replay_with_options};
-use penta_proxy::sequencer::{AnalysisOptions, Padding, analyze_token_samples_with};
-use penta_proxy::{
+use domain::HeaderList;
+use proxy::replay::{ReplayOptions, replay_with_options};
+use proxy::sequencer::{AnalysisOptions, Padding, analyze_token_samples_with};
+use proxy::{
     CompiledTokenLocation, EntropyReport, FipsStatus, FipsTestResult, ReplayError, ReplayRequest,
     TokenLocation, ToolSource,
 };
@@ -18,8 +18,8 @@ use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::Message;
-use crate::ui::chart::{self, Group};
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::chart::{self, Group};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
 
 const MAX_CAPTURE_REQUESTS: usize = 5_000;
 const MAX_CAPTURE_DELAY_MS: u64 = 10_000;
@@ -1692,7 +1692,7 @@ fn tests_section(report: &EntropyReport, width: f32, cx: &Cx) -> El<App> {
 }
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "sequencer-mode",
         ["Live capture", "Manual load"],
@@ -2131,7 +2131,7 @@ fn samples_section(app: &App, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use penta_proxy::analyze_token_samples;
+    use proxy::analyze_token_samples;
 
     #[test]
     fn options_read_from_the_popover_fields() {
@@ -2247,7 +2247,10 @@ mod tests {
         assert_eq!(sq.body_text, "user=demo");
         assert_eq!(sq.location_kind, LocationKind::Cookie);
         assert_eq!(sq.location_value, "SESSIONID");
-        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Sequencer);
+        assert_eq!(
+            app.shell.tabs[app.shell.active].focus,
+            Pane::Sequencer.into()
+        );
 
         // A location already chosen stays.
         app.sequencer.location_kind = LocationKind::Header;

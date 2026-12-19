@@ -34,7 +34,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             LeftList::Files => 0,
             LeftList::Findings => 1,
         }))
-        .on_select(|s, _, i| {
+        .on_select(|s: &mut App, _, i| {
             s.code_review.review.left = if i == 1 {
                 LeftList::Findings
             } else {
@@ -87,7 +87,7 @@ fn filters(app: &App, cx: &Cx) -> El<App> {
         .options(StateFilter::ALL.map(StateFilter::label))
         .selected(StateFilter::ALL.iter().position(|f| *f == r.state_filter))
         .open(r.state_open)
-        .on_open(|s, open| s.code_review.review.state_open = open)
+        .on_open(|s: &mut App, open| s.code_review.review.state_open = open)
         .on_choose(|s, i| {
             if let Some(f) = StateFilter::ALL.get(i) {
                 s.code_review.review.state_filter = *f;

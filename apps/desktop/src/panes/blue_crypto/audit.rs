@@ -365,7 +365,7 @@ pub(super) fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(CRYPTO_TOOL_LABELS)
         .selected(Some(st.tool.index()))
         .open(st.tool_open)
-        .on_open(|s, open| s.blue_crypto.audit.tool_open = open)
+        .on_open(|s: &mut App, open| s.blue_crypto.audit.tool_open = open)
         .on_choose(|s, idx| {
             let audit = &mut s.blue_crypto.audit;
             audit.tool = CryptoTool::from_index(idx);

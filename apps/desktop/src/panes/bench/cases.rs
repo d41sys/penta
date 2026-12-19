@@ -5,14 +5,14 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use penta_workflow::{BenchCase, ImportFormat, TargetKind, import_benchmark};
 use weft::kit::{MenuOption, Tone};
 use weft::{Builtin, Cx, El, col, row};
+use workflow::{BenchCase, ImportFormat, TargetKind, import_benchmark};
 
 use super::Imported;
 use super::vgrid::{Cells, VGrid, vgrid};
 use crate::App;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid};
 
 const BODY: &str = "bench-cases-body";
 const PATH_MIN_W: f32 = 120.0;
@@ -72,7 +72,7 @@ pub(super) fn import(app: &mut App) {
     );
 }
 
-fn imported(app: &mut App, result: Result<penta_workflow::ImportReport, String>) {
+fn imported(app: &mut App, result: Result<workflow::ImportReport, String>) {
     let st = &mut app.bench;
     st.import_draft.importing = false;
     match result {
@@ -137,7 +137,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .options(ImportFormat::ALL.iter().map(|f| f.label().to_string()))
         .selected(ImportFormat::ALL.iter().position(|f| *f == d.format))
         .open(d.format_open)
-        .on_open(|s, open| s.bench.import_draft.format_open = open)
+        .on_open(|s: &mut App, open| s.bench.import_draft.format_open = open)
         .on_choose(|s, i| {
             if let Some(f) = ImportFormat::ALL.get(i) {
                 s.bench.import_draft.format = *f;
@@ -169,7 +169,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
             .options(st.imports.iter().map(|i| i.manifest.name.clone()))
             .selected(st.chosen_import)
             .open(d.imports_open)
-            .on_open(|s, open| s.bench.import_draft.imports_open = open)
+            .on_open(|s: &mut App, open| s.bench.import_draft.imports_open = open)
             .on_choose(choose_import)
             .max_w(240.0)
             .build(cx);
@@ -287,8 +287,7 @@ fn list_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
             "View only".to_string()
         } else if case.target.kind == TargetKind::Url {
             address_of(app, case).map_or("None".to_string(), |a| {
-                penta_workflow::parse_target_url(&a)
-                    .map_or("Not valid".to_string(), |u| u.authority())
+                workflow::parse_target_url(&a).map_or("Not valid".to_string(), |u| u.authority())
             })
         } else {
             String::new()
@@ -367,7 +366,7 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
             ),
         ),
     ];
-    if let penta_workflow::CaseScorer::Unsupported { reason } = &case.scorer {
+    if let workflow::CaseScorer::Unsupported { reason } = &case.scorer {
         rows.push(form::row(
             cx,
             "bench-case-reason-row",

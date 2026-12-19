@@ -11,7 +11,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(POLICY_INPUT_LABELS)
         .selected(Some(st.policy_input_kind.index()))
         .open(st.policy_input_open)
-        .on_open(|s, open| s.policy_grc.checks.policy_input_open = open)
+        .on_open(|s: &mut App, open| s.policy_grc.checks.policy_input_open = open)
         .on_choose(|s, idx| {
             s.policy_grc.checks.policy_input_kind = PolicyInputKind::from_index(idx)
         })
@@ -185,7 +185,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .options(DOMAIN_FILTER_LABELS)
                     .selected(Some(st.domain_filter.index()))
                     .open(st.domain_filter_open)
-                    .on_open(|s, open| s.policy_grc.checks.domain_filter_open = open)
+                    .on_open(|s: &mut App, open| s.policy_grc.checks.domain_filter_open = open)
                     .on_choose(|s, idx| {
                         s.policy_grc.checks.domain_filter = DomainFilter::from_index(idx);
                         s.policy_grc.checks.policy_sel = 0;

@@ -1,0 +1,25 @@
+[package]
+name = "pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-OS PTY terminal session bridge for Penta (Unix PTY + Windows ConPTY via portable-pty)."
+
+[dependencies]
+domain = { path = "../domain" }
+policy = { path = "../policy" }
+settings = { path = "../settings" }
+portable-pty.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", default-features = false, features = ["user", "term", "signal"] }
+sysinfo.workspace = true
+
+[lints]
+workspace = true

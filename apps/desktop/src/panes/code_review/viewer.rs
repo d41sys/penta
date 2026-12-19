@@ -5,12 +5,12 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use penta_core::review::{Level, StepRole};
+use domain::review::{Level, StepRole};
 use weft::{Align, Color, Cursor, Justify, Role, col, el, list, memo, rich, row, span, text};
 
 use super::state::{Doc, Load, Mark, Status, VRow};
 use super::*;
-use crate::theme::{self, Syntax};
+use ui::theme::{self, Syntax};
 
 /// The viewer's list and its scroller.
 pub(super) const LIST_KEY: &str = "code-review-viewer-list";
@@ -106,7 +106,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let mut actions = Vec::new();
     if let Some(file) = &v.file {
         let excluded = r.is_excluded(file);
-        let sensitive = penta_core::review::is_sensitive_path(file);
+        let sensitive = domain::review::is_sensitive_path(file);
         let f = file.clone();
         let label = if excluded {
             "Allow the agent to read this file"

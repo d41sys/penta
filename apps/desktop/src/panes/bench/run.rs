@@ -14,16 +14,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use penta_agent::{
+use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
     AutonomousRunOptions, ContextDocument, CredentialVault, FINISH_GOAL_TOOL, HttpLlmBackend,
     LlmBackend, LlmError, LlmTurnResponse, RunMode, StopReason, TokenUsage, ToolApprover, ToolCall,
     ToolDecision, ToolSchema, run_autonomous_loop_with_options, tool_reaches_target,
 };
-use penta_core::code_review::ConfinedRepo;
-use penta_core::{EventBus, WorkspaceStore};
-use penta_policy::{EgressPacer, NoiseProfile, ScopePolicy};
-use penta_workflow::{
+use domain::code_review::ConfinedRepo;
+use domain::{EventBus, WorkspaceStore};
+use policy::{EgressPacer, NoiseProfile, ScopePolicy};
+use workflow::{
     Attempt, AttemptStop, BenchCase, BenchManifest, CaseResult, RunConfig, TargetKind, TargetUrl,
     parse_target_url,
 };
@@ -479,7 +479,7 @@ async fn wait_for_stop(stop: &AtomicBool) {
 async fn run_attempt(
     job: &Job,
     case: &BenchCase,
-    target: Option<&Result<TargetUrl, penta_workflow::ManifestError>>,
+    target: Option<&Result<TargetUrl, workflow::ManifestError>>,
     backend: &HttpLlmBackend,
     stop: &Arc<AtomicBool>,
     index: usize,
@@ -610,7 +610,7 @@ async fn run_attempt(
 
     let started = Instant::now();
     enum Ended {
-        Loop(Result<penta_agent::AutonomousRunSummary, AgentLoopError>),
+        Loop(Result<agent::AutonomousRunSummary, AgentLoopError>),
         Timeout,
         Stopped,
     }

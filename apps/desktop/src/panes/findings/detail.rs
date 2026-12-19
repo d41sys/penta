@@ -2,8 +2,8 @@
 //! whose body reads Description, Reproduction, Remediation and Notes between hairlines.
 //! Evidence is its own part under it (`evidence::part`).
 
-use penta_agent::OwaspTop10;
-use penta_core::{FindingLane, SlaPolicy, lookup_living_remediation};
+use agent::OwaspTop10;
+use domain::{FindingLane, SlaPolicy, lookup_living_remediation};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, row, wrap_row};
 
@@ -15,7 +15,7 @@ use super::{
     IssueRow, edit, lane_label, lane_tone, now_ms, outcome_label, retest_selected, verdict_tone,
 };
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Tokens, space, text as role};
+use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
 use weft::col;
 
 /// Whether Retest has something to replay for `issue`.

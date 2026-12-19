@@ -12,8 +12,8 @@ mod net;
 use std::path::Path;
 
 use common::{T0, app, seed, seed_history};
+use domain::WorkspaceStore;
 use net::{echo_server, free_port};
-use penta_core::WorkspaceStore;
 
 /// Runs `scripts/<name>.weft` over its own seeded workspace.
 fn run(name: &str) {
@@ -61,6 +61,8 @@ scripts!(
     wave1,
     wave2,
     wave3,
+    stash,
+    docks,
     code_review,
     bench,
     dynamic_re,
@@ -74,7 +76,9 @@ scripts!(
     organizer,
     workflows,
     tools,
-    graph
+    graph,
+    note_editor,
+    authz_identities
 );
 
 #[test]
@@ -118,6 +122,7 @@ fn a_picture_of_history_in_each_appearance() {
 
 /// Scripts whose test sets up more than [`seed`] does.
 const TESTED_WITH_SETUP: &[&str] = &[
+    "findings_evidence",
     "repeater",
     "scope",
     "intercept",
@@ -186,7 +191,7 @@ fn history() {
 #[test]
 fn intercept() {
     let folder = seed("intercept");
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let port = free_port();
     let listener = format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#);
@@ -215,7 +220,7 @@ fn intercept() {
 fn repeater() {
     let port = echo_server();
     let folder = seed("repeater");
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let echo = format!("http://127.0.0.1:{port}");
     let tab = |id: &str, name: &str, target: &str, raw: String| {
@@ -271,10 +276,10 @@ fn repeater() {
 fn intruder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let lab = runtime
-        .block_on(penta_lab::start_practice_lab(0))
+        .block_on(lab::start_practice_lab(0))
         .expect("the practice lab starts");
     let folder = seed("intruder");
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let scope = r#"{"allow":[],"deny":[],"allow_loopback_lab":true,"rules":[]}"#;
     store.set_kv("desktop_scope", scope, T0).unwrap();
@@ -313,7 +318,7 @@ fn intruder() {
 #[test]
 fn scope() {
     let folder = seed("scope");
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let yaml = std::fs::read_to_string(&layout.config_file).unwrap();
     let locked = yaml.replace("passive_only_lock: false", "passive_only_lock: true");
     assert_ne!(yaml, locked, "the seeded penta.yaml has the lock setting");
@@ -390,15 +395,47 @@ fn scope() {
     );
 }
 
+/// Findings → Issues: a finding with no exchange bound shows the Evidence strip and one line,
+/// no request/response pair; one with an exchange bound shows the pair.
+#[test]
+fn findings_evidence() {
+    use domain::FindingRecord;
+
+    let folder = seed_history("findings_evidence");
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    for (id, title, traffic_id, at) in [
+        ("F-bare", "Verbose error page", None, T0),
+        ("F-bound", "Stored XSS in reviews", Some(1), T0 + 1),
+    ] {
+        store
+            .upsert_finding(&FindingRecord {
+                id: id.into(),
+                title: title.into(),
+                severity: "high".into(),
+                vuln_class: "CWE-79".into(),
+                status: "candidate".into(),
+                asset_id: None,
+                traffic_id,
+                summary: "Seeded for the evidence script.".into(),
+                poc_script: None,
+                created_at_ms: at,
+            })
+            .unwrap();
+    }
+    drop(store);
+    run_over(&folder, "findings_evidence");
+}
+
 /// The exploitation queue over two seeded candidates with exchange #1 bound as evidence:
 /// `scripts/findings.weft` presses the real buttons; afterwards the store holds the lanes the
 /// script left: F-xss exploited, F-idor back with the candidates, and one passive alert promoted.
 #[test]
 fn findings() {
-    use penta_core::{FindingEvidenceRecord, FindingLane, FindingRecord, PassiveAlertRecord};
+    use domain::{FindingEvidenceRecord, FindingLane, FindingRecord, PassiveAlertRecord};
 
     let folder = seed_history("findings");
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     for (id, title, severity, at) in [
         ("F-xss", "Stored XSS in reviews", "high", T0),

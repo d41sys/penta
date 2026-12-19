@@ -3,7 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use penta_policy::{EntryKind, FsConfinementError, WorkspaceRoot};
+use policy::{EntryKind, FsConfinementError, WorkspaceRoot};
 
 use super::{MAX_WORKSPACE_FILE_BYTES, WorkspaceFileEntry};
 
@@ -98,7 +98,7 @@ pub fn validate_workspace_file_size(byte_len: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Read a confined text file strictly through `penta_policy::WorkspaceRoot` with 4 MiB cap.
+/// Read a confined text file strictly through `policy::WorkspaceRoot` with 4 MiB cap.
 /// `None` when the file does not exist; every other failure is an error.
 pub fn read_confined_workspace_file(
     workspace_dir: &Path,
@@ -125,7 +125,7 @@ pub fn create_confined_workspace_file(workspace_dir: &Path, rel_path: &str) -> R
     write_confined_workspace_file(workspace_dir, rel_path, "")
 }
 
-/// Write a confined text file strictly through `penta_policy::WorkspaceRoot` with 4 MiB cap.
+/// Write a confined text file strictly through `policy::WorkspaceRoot` with 4 MiB cap.
 pub fn write_confined_workspace_file(
     workspace_dir: &Path,
     rel_path: &str,
@@ -145,7 +145,7 @@ pub(super) const MAX_LISTED_FILES: usize = 500;
 pub(super) const MAX_DIR_ENTRIES: usize = 4 * MAX_LISTED_FILES;
 
 /// List non-reserved, non-symlink files inside `workspace_dir`, through
-/// `penta_policy::WorkspaceRoot` (symlinks are never listed or entered).
+/// `policy::WorkspaceRoot` (symlinks are never listed or entered).
 pub fn list_confined_workspace_files(
     workspace_dir: &Path,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
@@ -193,7 +193,7 @@ pub(super) fn collect_confined_dir(
 }
 
 /// Delete a single regular, non-symlink user file inside `workspace_dir` through
-/// `penta_policy::WorkspaceRoot`. `false` when there is no such file.
+/// `policy::WorkspaceRoot`. `false` when there is no such file.
 pub fn delete_confined_workspace_file(
     workspace_dir: &Path,
     rel_path: &str,

@@ -1,7 +1,7 @@
 //! Knowledge & playbooks pane:
-//! - Offline Security Knowledge Base (`penta_agent::search_knowledge`) with a framework select
+//! - Offline Security Knowledge Base (`agent::search_knowledge`) with a framework select
 //!   and detail viewer
-//! - Methodology Playbook Skills (`penta_agent::list_playbook_skills` / `save_playbook_skill`)
+//! - Methodology Playbook Skills (`agent::list_playbook_skills` / `save_playbook_skill`)
 //!   with `SKILL.md` authoring and live Markdown preview
 //!
 //! The workspace's files and notes live in `panes::files` and `panes::note`; the confined file
@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use penta_agent::{
+use agent::{
     KnowledgeEntry, PlaybookSkill, list_playbook_skills, save_playbook_skill, search_knowledge,
 };
 use weft::kit::{Mdx, Tone};
@@ -18,7 +18,7 @@ use weft::{Act, Align, Builtin, Cx, El, Role, col, row, wrap_row};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, space};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, space};
 
 /// Hard size cap for workspace notes and text files (4 MiB).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -278,7 +278,7 @@ pub(super) fn list_row(t: &weft::Theme, key: String, label: String, chosen: bool
 // ---- View ---------------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("notes-tabs", TAB_LABELS, app.notes.tab.index())
 }
 
@@ -353,7 +353,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// A caption at a toolbar's end, cut under a tooltip when the row is short.
-fn bar_caption(t: &weft::Theme, words: String) -> Item {
+fn bar_caption(t: &weft::Theme, words: String) -> Item<App> {
     let w = ui::text_w(Tokens::of(t).text.caption.size, &words);
     Item::new(
         ui::text::caption(t, words.clone())
@@ -377,7 +377,7 @@ fn mode_segment(
     let size = app.pane_size(cx, Pane::Notes);
     ui::segmented(key, label, EDITOR_MODE_LABELS)
         .selected(Some(mode.index()))
-        .on_select(move |s, _, idx| *field(&mut s.notes) = EditorMode::from_index(idx))
+        .on_select(move |s: &mut App, _, idx| *field(&mut s.notes) = EditorMode::from_index(idx))
         .fold(size, app.notes.open == Some(menu), move |s, o| {
             s.notes.open = o.then_some(menu)
         })

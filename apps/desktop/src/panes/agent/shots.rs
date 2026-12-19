@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use penta_core::init_workspace;
+use domain::init_workspace;
 use serde_json::json;
 use weft::Runtime;
 use weft::script::{Options, run};

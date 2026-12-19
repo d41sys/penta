@@ -1,9 +1,9 @@
 //! The engines Policy & GRC had before it knew a catalogue, kept as tools under Checks:
 //!
-//! - `penta_workflow::policy_sspm`: policy-as-code and SSPM audit of pasted OPA/Rego, Kyverno,
+//! - `workflow::policy_sspm`: policy-as-code and SSPM audit of pasted OPA/Rego, Kyverno,
 //!   Terraform and SSPM JSON.
-//! - `penta_proxy::abuse_control`: the scoped abuse-control verification (live, scope-checked).
-//! - `penta_core::grc`: control drift (fed by the workspace's saved posture snapshot, or pasted),
+//! - `proxy::abuse_control`: the scoped abuse-control verification (live, scope-checked).
+//! - `domain::grc`: control drift (fed by the workspace's saved posture snapshot, or pasted),
 //!   evidence-backed vendor questionnaires and SAMM/CSF maturity scorecards (paste-in).
 //! - The retest attestation and board report (fed from the workspace's findings, or pasted).
 
@@ -19,8 +19,9 @@ mod tests;
 
 use std::sync::Arc;
 
-use penta_core::HeaderList;
-use penta_core::grc::{
+use ::policy::ActionRisk;
+use domain::HeaderList;
+use domain::grc::{
     ComplianceSnapshot, ControlDriftKind, ControlDriftReport, ControlRecord, ControlStatus,
     FrameworkId, MaturityScorecard, MaturityScorecardInput, NistCsfFunction, NistCsfFunctionScore,
     QuestionnaireAnswerStatus, QuestionnaireQuestion, RetestAttestation, RetestAttestationInput,
@@ -29,30 +30,29 @@ use penta_core::grc::{
     diff_compliance_snapshots, draft_tprm_questionnaire, render_grc_board_report_html,
     render_retest_attestation_html, render_retest_attestation_markdown,
 };
-use penta_policy::ActionRisk;
-use penta_proxy::abuse_control::{
+use proxy::abuse_control::{
     AceConfig, AceReport, AceScenarioKind, MAX_ACE_DELAY_MS, MAX_ACE_REQUESTS,
     default_ace_block_body_markers, default_ace_block_statuses, run_abuse_control_test_with_pacer,
 };
-use penta_workflow::policy_sspm::{
+use serde::{Deserialize, Serialize};
+use weft::kit::{CodeEditor, MenuOption, Tone};
+use weft::{Act, Builtin, Cx, El, col, row};
+use workflow::policy_sspm::{
     AuditDomain, DeviceTrustPosture, MAX_POLICY_FINDINGS, PolicyArtifact, PolicyArtifactKind,
     PolicySeverity, PolicySspmFinding, PolicySspmReport, SspmProvider, SspmSnapshot,
     audit_policy_and_sspm,
 };
-use penta_workflow::{WorkflowNodeKind, WorkflowSpec, find_builtin_workflow};
-use serde::{Deserialize, Serialize};
-use weft::kit::{CodeEditor, MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col, row};
+use workflow::{WorkflowNodeKind, WorkflowSpec, find_builtin_workflow};
 
 use self::engine::*;
 use self::labels::*;
 use self::samples::*;
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::tool::{
+use ui::tool::{
     detail, note, option_row, preview, region, result_scroll, select_w, summary, tone_ink,
 };
-use crate::ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
+use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
 
 pub(super) const TOOL_LABELS: [&str; 4] = [
     "Policy and SSPM",
@@ -521,7 +521,7 @@ pub(super) fn run_item(
     label: &str,
     disabled: bool,
     f: impl Fn(&mut App) + 'static,
-) -> Item {
+) -> Item<App> {
     let t = cx.theme();
     Item::new(
         ui::button(cx, key, label, Kind::Primary)
@@ -534,7 +534,7 @@ pub(super) fn run_item(
 }
 
 /// The name of what a tool's input holds, at the start of its bar.
-pub(super) fn bar_title(cx: &Cx, words: &str) -> Item {
+pub(super) fn bar_title(cx: &Cx, words: &str) -> Item<App> {
     let t = cx.theme();
     Item::new(
         ui::text::body_strong(t, words),

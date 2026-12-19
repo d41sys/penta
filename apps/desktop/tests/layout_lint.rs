@@ -72,7 +72,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use common::{T0, app, seed_history};
-use penta_core::WorkspaceStore;
+use domain::WorkspaceStore;
 use serde_json::Value;
 use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 
@@ -102,7 +102,7 @@ const EPS: f32 = 0.5;
 const CELL_PAD: f32 = 8.0;
 /// The longest thing a label calls a word.
 const DATA_TOKEN: usize = 32;
-/// The panes, by the prefix of their keys.
+/// The panes, by the prefix of their keys, and Settings, a panel over the window that is no pane.
 static PANES: LazyLock<Vec<String>> = LazyLock::new(|| {
     panes()
         .into_iter()
@@ -220,7 +220,7 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     // One folder per process: two runs at once must not wipe each other's workspace and trees.
     let folder = seed_history(&format!("lint-{case}-{}-{}", look.id(), std::process::id()));
     pane_seed::seed_panes(&folder);
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     // The proxy on a port of the case's own: the default one may be the owner's running app's.
     let listener = format!(
@@ -256,8 +256,7 @@ fn run(
     let folder = workspace(slot, look);
     if unreadable {
         // What a pane keeps in the store, saved as something it cannot read.
-        let layout =
-            penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+        let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
         let store = WorkspaceStore::open(&layout.db_file).unwrap();
         for kv in ["blue_incidents_v1", "remote_mcp_servers_json"] {
             store.set_kv(kv, "{ not json", T0).unwrap();
@@ -269,7 +268,7 @@ fn run(
             .unwrap();
         // A vault row with no key file to open it: the vault reads "Unreadable".
         store
-            .upsert_vault_secret_row(&penta_core::VaultSecretRow {
+            .upsert_vault_secret_row(&domain::VaultSecretRow {
                 canonical_key: "engagement/api/token".into(),
                 env: "engagement".into(),
                 folder: "api".into(),
@@ -464,8 +463,12 @@ fn pages_of(name: &str, pages: &mut Vec<(String, String)>) {
 /// `<id>.unreadable.pages` file is walked a second time, over a workspace whose stored lists do
 /// not parse, for the notices only that state shows.
 fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
-    let setup =
-        format!("key k cmd\ntick 100\nsettle\ntype {title}\ntick 100\nkey Enter\ntick 200\n");
+    // Settings opens from its shortcut; a pane from the command palette.
+    let setup = if id == "settings" {
+        "key , cmd\ntick 300\n".to_string()
+    } else {
+        format!("key k cmd\ntick 100\nsettle\ntype {title}\ntick 100\nkey Enter\ntick 200\n")
+    };
     let mut typer = Typer::new();
     let mut found = Vec::new();
     for look in Look::wanted() {
@@ -1099,13 +1102,8 @@ impl Lint<'_> {
                 );
             }
         }
-        // The Settings popup is a page of its own: its panel is judged as a pane's body is.
-        if n.key == "settings-popup" {
-            ctx.overlay = false;
-            ctx.zone = Zone::Body;
-            ctx.clip = n.b;
-            ctx.clip_by = n.key.clone();
-        } else if n.key == "settings-head" {
+        // The head of the Settings pane is chrome: the section's name and the settings file.
+        if n.key == "settings-head" {
             ctx.zone = Zone::Chrome;
         }
         // The words a tooltip repeats are its element's own or that element's one child.
@@ -2258,7 +2256,12 @@ static CARD_KEYS: LazyLock<Vec<CardKey>> = LazyLock::new(|| {
         }
     }
     let mut all = Vec::new();
-    for dir in ["src/panes", "src/shell", "src/ui"] {
+    for dir in [
+        "src/panes",
+        "src/shell",
+        "../../crates/ui/src",
+        "../../crates/settings_ui/src",
+    ] {
         files(Path::new(dir), &mut all);
     }
     let mut out = Vec::new();
@@ -2962,12 +2965,35 @@ fn repeater() {
     check("repeater", &["repeater", "split"]);
 }
 
+/// A view that sets its own `on_scroll` replaces the one `fade_scroll_*` set, and its fades
+/// stop following the view unless the handler calls `ui::track`.
+#[test]
+fn every_scroll_handler_that_replaces_the_fades_keeps_them_tracked() {
+    fn walk(dir: &Path, found: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let src = std::fs::read_to_string(&path).unwrap();
+                if src.contains(".on_scroll_with(") && !src.contains("track(") {
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for dir in ["src", "../../crates/ui/src", "../../crates/settings_ui/src"] {
+        walk(Path::new(dir), &mut found);
+    }
+    assert!(found.is_empty(), "no `track` in {found:?}");
+}
+
 /// Every pane, every page it lists, at every size and theme: `LAYOUT_LINT_PANE=<id>` runs one.
 #[test]
 fn every_pane() {
     let only = std::env::var("LAYOUT_LINT_PANE").ok();
-    // The shell's own pages are walked over HTTP History; Settings is the popup the palette's
-    // Settings row opens.
+    // The shell's own pages are walked over HTTP History; Settings opens over any pane.
     let panes: Vec<(String, String)> = panes()
         .into_iter()
         .chain([

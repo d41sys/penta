@@ -24,6 +24,5 @@ jobs:
         with:
           workspaces: |
             . -> target
-            apps/desktop -> target
       - name: The same gate as local
         run: make check

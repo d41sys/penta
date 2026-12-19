@@ -12,8 +12,10 @@ use super::session::rerun_in_pty;
 use super::view::{self, item_at};
 use crate::App;
 
-/// The id of the console's list, for scrolling it.
-const LINES: &str = "terminal-lines";
+/// The id of the current pane's console list, for scrolling it.
+fn lines(app: &App) -> String {
+    super::Of(app.terminal.current).key("terminal-lines")
+}
 
 /// The operator typed: the next jump starts from the end again.
 pub(super) fn typed(app: &mut App, sid: &str) {
@@ -53,32 +55,34 @@ pub(super) fn jump_prompt(app: &mut App, act: &mut Act, forward: bool) {
     match target {
         Some(start) => {
             tab.jump_from = Some(start);
-            act.scroll_center_row(LINES, item_at(&items, start));
+            act.scroll_center_row(lines(app), item_at(&items, start));
         }
         None if forward => {
             // Past the last prompt: the end.
             tab.jump_from = None;
-            act.scroll_center_row(LINES, items.len().saturating_sub(1));
+            act.scroll_center_row(lines(app), items.len().saturating_sub(1));
         }
         None => {}
     }
 }
 
-/// Shows row `line` of the active terminal's text (the row find counted): the view leaves the
+/// Shows row `line` of the text of the terminal find is open in (the row find counted): the view leaves the
 /// block that hides it unfolded while it is the current match.
 pub(crate) fn reveal_row(app: &App, act: &mut Act, line: usize) {
-    let Some(tab) = app.terminal.active_tab() else {
+    let of = super::Of(crate::shell::find::instance(app));
+    let Some(tab) = app.terminal.tab_of(of.0) else {
         return;
     };
     let abs = tab.screen.first_row() + line as u64;
     let items = view::items(tab, tab.shown_rows(), Some(abs));
-    act.scroll_center_row(LINES, item_at(&items, abs));
+    act.scroll_center_row(of.key("terminal-lines"), item_at(&items, abs));
 }
 
 pub(super) fn toggle_fold(app: &mut App, _: &mut Act, sid: &str, id: u64) {
+    let threshold = app.shell.terminal_security_prefs.fold_output_lines;
     if let Some(tab) = app.terminal.tab_by_id_mut(sid)
         && let Some(b) = tab.screen.blocks_mut().get_mut(id)
-        && (b.can_fold() || b.folded)
+        && (b.can_fold_at(threshold) || b.folded)
     {
         b.folded = !b.folded;
     }
@@ -140,11 +144,7 @@ pub(super) fn rerun(app: &mut App, _: &mut Act, sid: &str, id: u64) {
 
 /// A drag that selected text ended: copy it when Settings › Terminal › Copy on select is on.
 pub(super) fn selection_finished(app: &mut App, act: &mut Act) {
-    let on = app
-        .host
-        .as_ref()
-        .is_some_and(|h| crate::panes::settings::terminal_copy_on_select(&h.store));
-    if on {
+    if app.shell.terminal_prefs.copy_on_select {
         act.copy_selection();
     }
 }

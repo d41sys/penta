@@ -32,14 +32,14 @@ use std::sync::Arc;
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption};
 use weft::{Act, Align, Builtin, Color, Cx, El, Theme, col, el, row};
 
-use crate::ui::FadeScroll;
+use ui::FadeScroll;
 
 use super::view::{self, DetailView, Keys, Mode, SideView};
 use super::{Edits, InspectorState, OnText};
 use crate::App;
 use crate::host::Host;
 use crate::panes::message::Message;
-use crate::ui::{self, Size, Tokens, space};
+use ui::{self, Size, Tokens, space};
 
 /// The setting that holds whether messages wrap, one for every viewer.
 const WRAP_KEY: &str = "message.wrap";
@@ -1020,7 +1020,9 @@ mod tests {
                     assert!(rt.press_key(&format!("t-request-mode:menu:{mode}")));
                 }
                 assert!(rt.press_key("t-request-wrap"));
-                rows_do_not_overlap(&mut rt, 4, mode, &format!("{width} px, mode {mode}"));
+                // The Headers list has no heading row: one line fewer than the other views.
+                let rows = if mode == 1 { 3 } else { 4 };
+                rows_do_not_overlap(&mut rt, rows, mode, &format!("{width} px, mode {mode}"));
             }
         }
     }

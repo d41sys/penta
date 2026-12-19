@@ -555,7 +555,9 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
                 .options(SEVERITY_LABELS)
                 .selected(Some(st.new_inc_sev_idx))
                 .open(st.open == Some(OpenMenu::NewIncidentSeverity))
-                .on_open(|s, o| s.protect.open = o.then_some(OpenMenu::NewIncidentSeverity))
+                .on_open(|s: &mut App, o| {
+                    s.protect.open = o.then_some(OpenMenu::NewIncidentSeverity)
+                })
                 .on_choose(|s, idx| {
                     s.protect.new_inc_sev_idx = idx;
                     s.protect.open = None;
@@ -570,7 +572,7 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
                 .options(INCIDENT_STATUS_LABELS)
                 .selected(Some(st.new_inc_status_idx))
                 .open(st.open == Some(OpenMenu::NewIncidentStatus))
-                .on_open(|s, o| s.protect.open = o.then_some(OpenMenu::NewIncidentStatus))
+                .on_open(|s: &mut App, o| s.protect.open = o.then_some(OpenMenu::NewIncidentStatus))
                 .on_choose(|s, idx| {
                     s.protect.new_inc_status_idx = idx;
                     s.protect.open = None;
@@ -691,7 +693,9 @@ pub(super) fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueInc
                 .options(SEVERITY_LABELS)
                 .selected(Some(sev_idx))
                 .open(st.open == Some(OpenMenu::EditIncidentSeverity))
-                .on_open(|s, o| s.protect.open = o.then_some(OpenMenu::EditIncidentSeverity))
+                .on_open(|s: &mut App, o| {
+                    s.protect.open = o.then_some(OpenMenu::EditIncidentSeverity)
+                })
                 .on_choose(move |s, idx| {
                     s.protect.open = None;
                     let new_sev = SEVERITY_LABELS.get(idx).copied().unwrap_or("Medium");
@@ -721,7 +725,9 @@ pub(super) fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueInc
                 .options(INCIDENT_STATUS_LABELS)
                 .selected(Some(status_idx))
                 .open(st.open == Some(OpenMenu::EditIncidentStatus))
-                .on_open(|s, o| s.protect.open = o.then_some(OpenMenu::EditIncidentStatus))
+                .on_open(|s: &mut App, o| {
+                    s.protect.open = o.then_some(OpenMenu::EditIncidentStatus)
+                })
                 .on_choose(move |s, idx| {
                     s.protect.open = None;
                     let new_stat = INCIDENT_STATUS_LABELS.get(idx).copied().unwrap_or("Open");

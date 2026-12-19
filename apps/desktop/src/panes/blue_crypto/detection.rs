@@ -10,26 +10,26 @@
 //! no YAML anchors), a scan reads at most [`MAX_SCAN_EXCHANGES`] exchanges and stops at
 //! [`SCAN_BUDGET`], and a result is dropped when a newer run started.
 
-use penta_workflow::traffic_detection::{
-    Case, FIELD_MAP, MAX_RULE_BYTES, MAX_SCAN_EXCHANGES, Run, SCAN_BUDGET, event_from_json,
-    run_sigma,
-};
-use penta_workflow::{
-    DetectionRuleInput, DetectionRuleKind, DetectionTestCase, DetectionTestReport,
-    export_detection_rule_pack, run_detection_test_suite,
-};
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 use weft::kit::{CodeEditor, MenuOption, Tone};
 use weft::{Act, Cursor, Cx, El, col, row};
+use workflow::traffic_detection::{
+    Case, FIELD_MAP, MAX_RULE_BYTES, MAX_SCAN_EXCHANGES, Run, SCAN_BUDGET, event_from_json,
+    run_sigma,
+};
+use workflow::{
+    DetectionRuleInput, DetectionRuleKind, DetectionTestCase, DetectionTestReport,
+    export_detection_rule_pack, run_detection_test_suite,
+};
 
 use super::inset;
 use super::table::{Grid, grid};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{Col, Ink, Table};
-use crate::ui::tool::tone_ink;
-use crate::ui::{self, FadeScroll, Held, Item, Kind, grid as cells, space};
+use ui::grid::{Col, Ink, Table};
+use ui::tool::tone_ink;
+use ui::{self, FadeScroll, Held, Item, Kind, grid as cells, space};
 
 /// Most test cases kept.
 const MAX_CASES: usize = 200;
@@ -289,11 +289,9 @@ fn import(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let bytes = penta_policy::read_picked_file(
-                    std::path::Path::new(&path),
-                    MAX_RULE_BYTES as u64,
-                )
-                .map_err(|e| e.to_string())?;
+                let bytes =
+                    policy::read_picked_file(std::path::Path::new(&path), MAX_RULE_BYTES as u64)
+                        .map_err(|e| e.to_string())?;
                 String::from_utf8(bytes).map_err(|_| "The file is not UTF-8 text.".to_string())
             })
             .await
@@ -480,7 +478,7 @@ fn remove_case(app: &mut App) {
 
 // ---- Views --------------------------------------------------------------------------------
 
-fn lang_item(cx: &Cx, lang: Lang) -> Item {
+fn lang_item(cx: &Cx, lang: Lang) -> Item<App> {
     let t = cx.theme();
     let w: f32 = LANGS
         .iter()
@@ -719,7 +717,7 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(rules.clone())
         .selected((!rules.is_empty()).then(|| st.new_rule.min(rules.len() - 1)))
         .open(st.new_rule_open)
-        .on_open(|s, open| s.blue_crypto.detection.new_rule_open = open)
+        .on_open(|s: &mut App, open| s.blue_crypto.detection.new_rule_open = open)
         .on_choose(|s, i| {
             let st = &mut s.blue_crypto.detection;
             st.new_rule = i;

@@ -273,7 +273,7 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
 
 /// A changed file's hunks as text: each hunk's header, then its lines with their number and
 /// `+`, `-` or a space.
-pub(super) fn diff_file_text(file: &penta_core::FileDiff) -> String {
+pub(super) fn diff_file_text(file: &domain::FileDiff) -> String {
     let mut out = String::new();
     for hunk in &file.hunks {
         out.push_str(&hunk.header);

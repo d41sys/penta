@@ -1,5 +1,5 @@
 //! Finding personal data in the exchanges the workspace holds: one exchange's headers, cookies,
-//! path, query and bodies read with `penta_protect::find_pii_matches`, and a run over the
+//! path, query and bodies read with `protect::find_pii_matches`, and a run over the
 //! store that pages through the exchanges in order, off the UI thread, and hands each page of
 //! groups to a sink as it goes. Bounded per exchange and in total; it stops between exchanges
 //! when cancelled and its cursor says where to resume.
@@ -13,10 +13,10 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort, TrafficSortColumn};
-use penta_core::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
-use penta_policy::ScopePolicy;
-use penta_protect::{PiiCategory, PiiMatch, find_pii_matches};
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort, TrafficSortColumn};
+use domain::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
+use policy::ScopePolicy;
+use protect::{PiiCategory, PiiMatch, find_pii_matches};
 
 use super::model::{Dir, Group, GroupKey, Part, ScanFilter, mask};
 use crate::host::Host;
@@ -238,7 +238,7 @@ fn scan_exchange(
         }
         if let Some(raw) = hash.and_then(|h| blobs.get(h).ok()) {
             let encoding = headers.get("content-encoding");
-            let text = penta_proxy::decode_body_for_text(encoding, &raw);
+            let text = proxy::decode_body_for_text(encoding, &raw);
             let text = clip(&text, MAX_BODY_BYTES);
             let form = headers
                 .get("content-type")

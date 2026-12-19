@@ -1,6 +1,6 @@
 //! Session rules pane: ordered, workspace-persisted session handling rules applied to
 //! Scanner, Intruder, Repeater and Sequencer requests, persisted through
-//! `penta_proxy::session_rules::{load_session_rules, save_session_rules}`. One toolbar row, then
+//! `proxy::session_rules::{load_session_rules, save_session_rules}`. One toolbar row, then
 //! two parts: the rule list (`rules`) and the chosen rule's editor (`editor`), whose login
 //! macro steps are a list of their own (`steps`) with a panel per step.
 
@@ -12,18 +12,18 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use penta_proxy::session_rules::{
+use proxy::session_rules::{
     LoginStep, SessionAction, SessionCheck, SessionRule, SessionRuleTool, load_session_rules,
     save_session_rules,
 };
-use penta_proxy::{MAX_AUTH_MACRO_STEPS, TokenExtractor};
+use proxy::{MAX_AUTH_MACRO_STEPS, TokenExtractor};
 use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col, row};
 
 use crate::App;
 use crate::host::Host;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use ui::{self, Item, Kind, Size, Tokens, space};
 
 static NEXT_RULE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -649,7 +649,7 @@ fn visible_rules<'a>(rules: &'a [SessionRule], query: &str) -> Vec<(usize, &'a S
 }
 
 /// The header's sub-tabs (`panes::subtabs`): the pane has one view.
-pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
     Vec::new()
 }
 
@@ -831,7 +831,7 @@ fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use penta_core::WorkspaceStore;
+    use domain::WorkspaceStore;
 
     fn sample_macro_rule() -> SessionRule {
         SessionRule {

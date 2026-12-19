@@ -7,7 +7,7 @@ use weft::kit::ButtonVariant;
 use weft::{Align, Cx, El, col, el, row};
 
 use crate::App;
-use crate::ui::{self, Kind, Tokens, space};
+use ui::{self, Kind, Tokens, space};
 
 /// The label column's width beside its controls.
 const LABEL_W: f32 = 104.0;

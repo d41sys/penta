@@ -252,6 +252,22 @@ expect-missing shell-add:open-scope
 expect-missing shell-add:open-issues
 expect-missing shell-add:open-settings
 expect shell-add-menu max_y = 0
+
+# A filter that matches nothing leaves the popover as wide, and in the same place, as the
+# full list, with the empty note inside it.
+expect shell-add-grid w = 1020
+expect shell-add-grid x > 330
+expect shell-add-grid x < 331
+type zzzz
+tick 100
+settle
+expect-missing shell-add:open-proxy
+expect shell-add-grid w = 1020
+expect shell-add-grid x > 330
+expect shell-add-grid x < 331
+expect shell-add-body w = 1020
+expect shell-add-empty w = 1020
+shot /tmp/penta_shot/ShellTabs/launcher_empty.png
 key Escape
 tick 100
 settle
@@ -404,21 +420,13 @@ settle
 expect shell-island-history w > 720
 expect shell-island-history w < 770
 
-# Cmd+, opens Settings as a popup; Escape closes it.
+# Cmd+, opens Settings as a panel over the window, with no tab of its own.
 key , cmd
 tick 100
 settle
-expect settings-popup w > 100
-
-# Under Settings the pane shortcuts do nothing: Cmd+W closes no island, Cmd+2 opens nothing.
-key w cmd
-tick 100
-key 2 cmd
-tick 100
-settle
+expect settings-frame w > 100
+expect settings-panel w > 100
 expect shell-island-history w > 100
-expect shell-island-repeater w > 100
-expect-missing shell-island-intercept
 
 # Cmd+K opens the palette above Settings: a click on its Panes chip (at its place in the window)
 # reaches it. Escape closes the palette alone.
@@ -442,7 +450,7 @@ key Escape
 tick 300
 settle
 expect-missing shell-palette:search
-expect settings-popup w > 100
+expect settings-frame w > 100
 
 # A toast (a scope save) is kept in the notifications.
 expect-missing shell-bell-dot
@@ -456,6 +464,10 @@ key Escape
 tick 300
 settle
 expect-missing settings-nav
+expect-missing settings-panel
+expect shell-island-history w > 100
+expect shell-island-repeater w > 100
+expect-missing shell-island-intercept
 expect shell-island-history w > 100
 expect shell-bell-dot w = 6
 press shell-bell

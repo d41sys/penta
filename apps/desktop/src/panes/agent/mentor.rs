@@ -2,8 +2,8 @@
 //! events via `host.mentor` (`MentorLens::explain_event`). Mentor mode reads them with the
 //! question, and its empty chat offers a question per card.
 
-use penta_agent::{ContextDocument, MentorCard, MentorLens};
-use penta_core::WorkspaceEvent;
+use agent::{ContextDocument, MentorCard, MentorLens};
+use domain::WorkspaceEvent;
 
 use crate::App;
 
@@ -134,7 +134,7 @@ pub fn example_prompts(cards: &[MentorCard]) -> Vec<String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::{Actor, EventBus, EventKind};
+    use domain::{Actor, EventBus, EventKind};
     use serde_json::json;
 
     use super::*;

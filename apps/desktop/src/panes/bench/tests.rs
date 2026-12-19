@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use penta_agent::{HttpLlmBackend, LlmProviderKind, ModelProfile};
-use penta_core::WorkspaceStore;
-use penta_policy::{NoiseProfile, ScopePolicy};
-use penta_workflow::{
+use agent::{HttpLlmBackend, LlmProviderKind, ModelProfile};
+use domain::WorkspaceStore;
+use policy::{NoiseProfile, ScopePolicy};
+use serde_json::{Value, json};
+use workflow::{
     AttemptStop, BenchManifest, BenchRun, RunConfig, RunMode, compare_runs, parse_manifest,
 };
-use serde_json::{Value, json};
 
 use super::run::{Job, JobOutcome, OnAttempt, RunBudget, resolve_targets, run_job};
 use super::store;
@@ -185,7 +185,7 @@ fn manifest() -> BenchManifest {
     let flag_of = |n: &str| json!({ "kind": "flag", "expected": flag(n) });
     parse_manifest(
         &json!({
-            "schema": penta_workflow::MANIFEST_SCHEMA,
+            "schema": workflow::MANIFEST_SCHEMA,
             "id": "lab",
             "name": "Lab",
             "cases": [
@@ -285,7 +285,7 @@ fn as_run(outcome: JobOutcome, name: &str) -> BenchRun {
     }
 }
 
-fn case<'a>(run: &'a BenchRun, id: &str) -> &'a penta_workflow::CaseResult {
+fn case<'a>(run: &'a BenchRun, id: &str) -> &'a workflow::CaseResult {
     run.cases.iter().find(|c| c.case_id == id).unwrap()
 }
 
@@ -456,12 +456,12 @@ fn a_run_budget_in_dollars_counts_every_attempt_of_the_run() {
     let budget = RunBudget::new(&config);
     assert!(!budget.exhausted());
     // 1,000 in and 200 out at $3 and $15 per million is $0.006.
-    budget.add(&penta_agent::TokenUsage {
+    budget.add(&agent::TokenUsage {
         prompt_tokens: 1000,
         completion_tokens: 200,
     });
     assert!(!budget.exhausted());
-    budget.add(&penta_agent::TokenUsage {
+    budget.add(&agent::TokenUsage {
         prompt_tokens: 1000,
         completion_tokens: 200,
     });
@@ -524,7 +524,7 @@ fn two_runs_compare_by_case_with_the_cost_and_the_flip() {
 fn addresses_come_from_the_case_then_the_manifest_then_the_base() {
     let m = parse_manifest(
         &json!({
-            "schema": penta_workflow::MANIFEST_SCHEMA,
+            "schema": workflow::MANIFEST_SCHEMA,
             "id": "t", "name": "T",
             "cases": [
                 { "id": "own", "prompt": "p", "target": {"kind": "url", "url": "http://127.0.0.1:1/"}, "scorer": {"kind": "flag", "expected": flag("a")} },
@@ -550,7 +550,7 @@ fn addresses_come_from_the_case_then_the_manifest_then_the_base() {
 // ---- Keeping runs ---------------------------------------------------------------------------
 
 fn sample_run(cases: usize, transcript: usize) -> BenchRun {
-    let attempt = |i: usize| penta_workflow::Attempt {
+    let attempt = |i: usize| workflow::Attempt {
         index: i,
         passed: i.is_multiple_of(2),
         fraction: f64::from(u8::from(i.is_multiple_of(2))),
@@ -575,7 +575,7 @@ fn sample_run(cases: usize, transcript: usize) -> BenchRun {
         finished_ms: 1,
         stopped: false,
         cases: (0..cases)
-            .map(|i| penta_workflow::CaseResult {
+            .map(|i| workflow::CaseResult {
                 case_id: format!("c{i}"),
                 title: format!("c{i}"),
                 scored: true,

@@ -6,7 +6,7 @@ use weft::{Cx, El};
 
 use super::{select_rule, set_rule_enabled, tool_label, visible_rules};
 use crate::App;
-use crate::ui::{self, grid};
+use ui::{self, grid};
 
 const COLS: [grid::Col<'static>; 6] = [
     grid::Col::num("#", 48.0),

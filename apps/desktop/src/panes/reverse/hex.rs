@@ -11,7 +11,7 @@ use super::summary::{bytes_words, hex};
 use super::vlist::{Head, Row, VList, vlist};
 use super::{Doc, HEX_ROW, HEX_WINDOW, State, goto_offset, hex_window};
 use crate::App;
-use crate::ui::{self, Kind, grid, text};
+use ui::{self, Kind, grid, text};
 
 /// A hex row's words: the offset, the sixteen bytes, their text, and which parts of them are
 /// marked (character ranges in the line, `true` for the ones that mark the chosen bytes).

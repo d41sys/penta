@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use penta_core::init_workspace;
+use domain::init_workspace;
 use weft::Runtime;
 use weft::script::{Options, run};
 

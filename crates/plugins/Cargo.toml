@@ -1,0 +1,34 @@
+[package]
+name = "plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-bloat JIT plugin host: plugin.yaml, SHA-256 verification, MCP, sandboxed Luau, and Tier 0/1/2 runtimes."
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+flate2.workspace = true
+hex.workspace = true
+mlua.workspace = true
+domain = { path = "../domain" }
+policy = { path = "../policy" }
+protocol = { path = "../protocol" }
+settings = { path = "../settings" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+protect = { path = "../protect", default-features = false }
+
+[lints]
+workspace = true

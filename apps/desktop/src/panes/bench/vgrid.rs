@@ -7,7 +7,7 @@ use std::rc::Rc;
 use weft::{Act, Align, Cursor, Cx, El, KeyEvent, Role, ScrollState, col, list};
 
 use crate::App;
-use crate::ui::{self, grid};
+use ui::{self, grid};
 
 /// The cells of the row at a place: one per column of the model.
 pub(super) type Cells = Rc<dyn Fn(&App, &Cx, &grid::Ink, usize) -> Vec<Option<El<App>>>>;

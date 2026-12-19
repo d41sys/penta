@@ -19,7 +19,7 @@ use super::scene::{EDGE_STYLES, Scene, wire};
 use super::viewport::{NUDGE, STEP, Viewport};
 use super::{asset_message, group_color, marker, open_menu};
 use crate::App;
-use crate::ui::{self, Kind, Tokens, color, space, text as role};
+use ui::{self, Kind, Tokens, color, space, text as role};
 
 /// Under this scale a node is a mark, not an element with a label.
 pub const DETAIL_MIN: f32 = 0.5;

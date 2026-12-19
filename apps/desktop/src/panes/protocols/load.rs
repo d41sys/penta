@@ -5,12 +5,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use penta_core::protocols::capture::{Capture, Dir};
-use penta_core::protocols::{CaptureFormat, MAX_CAPTURE_BYTES};
+use domain::protocols::capture::{Capture, Dir};
+use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES};
 
 use super::model::{Analysis, Choice, Input, analyse};
 use crate::App;
-use crate::ui::Held;
+use ui::Held;
 
 /// What the pasted text is.
 pub(super) const PASTE_FORMATS: [&str; 4] = [
@@ -55,7 +55,7 @@ pub(super) enum Load {
 /// symbolic link, never more than the capture bound), so a 200 MB capture is refused before a
 /// byte of it is read.
 pub(super) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    penta_policy::read_picked_file(path, MAX_CAPTURE_BYTES as u64).map_err(|e| e.to_string())
+    policy::read_picked_file(path, MAX_CAPTURE_BYTES as u64).map_err(|e| e.to_string())
 }
 
 fn file_name(path: &Path) -> String {
@@ -85,7 +85,7 @@ pub(super) fn paste_input(text: &str, format: usize) -> Result<Input, String> {
     let name = "pasted text".to_string();
     match format {
         0 | 1 => {
-            let bytes = penta_core::protocols::text_to_bytes(text).map_err(|e| e.to_string())?;
+            let bytes = domain::protocols::text_to_bytes(text).map_err(|e| e.to_string())?;
             let format = if format == 1 {
                 Some(CaptureFormat::ModbusTcp)
             } else {
@@ -202,7 +202,7 @@ pub(super) fn start(app: &mut App, source: Source, choice: Choice) {
 async fn run_analysis(
     input: Input,
     choice: Choice,
-    keep: Option<penta_core::protocols::ProtocolCaptureReport>,
+    keep: Option<domain::protocols::ProtocolCaptureReport>,
 ) -> Result<Analysis, String> {
     tokio::task::spawn_blocking(move || analyse(input, &choice, keep))
         .await

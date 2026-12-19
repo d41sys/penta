@@ -15,17 +15,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use penta_core::WorkspaceStore;
-use penta_workflow::{
-    BenchmarkBudget, BenchmarkCheckResult, REGRESSION_CHECK_IDS, run_regression_checks,
-};
+use domain::WorkspaceStore;
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
+use workflow::{
+    BenchmarkBudget, BenchmarkCheckResult, REGRESSION_CHECK_IDS, run_regression_checks,
+};
 
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::comparer::{self, LineMark, SideBySideRow};
-use crate::ui;
 
 pub(super) use view::view;
 
@@ -897,7 +896,7 @@ mod tests {
 
     fn workspace(dir: &std::path::Path) -> std::path::PathBuf {
         let folder = dir.join("w");
-        penta_core::init_workspace(&folder.join(".penta/workspace"), "w", &[]).unwrap();
+        domain::init_workspace(&folder.join(".penta/workspace"), "w", &[]).unwrap();
         folder
     }
 

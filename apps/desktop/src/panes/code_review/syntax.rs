@@ -2,7 +2,7 @@
 //! languages the engine reads and the common neighbours. It never fails: text it does not
 //! know is drawn plain. Each line comes out as runs of `(text, Syntax)`.
 
-use crate::theme::Syntax;
+use ui::theme::Syntax;
 
 /// One coloured piece of a line.
 pub(super) type Run = (String, Syntax);

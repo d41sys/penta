@@ -1,10 +1,10 @@
 //! The context meter: what the next message would send, counted from the request itself (the
-//! messages and tool definitions `penta_agent::preview_request` builds for it, as the provider
+//! messages and tool definitions `agent::preview_request` builds for it, as the provider
 //! gets them), against what one run may spend (Settings > Agents > Run limits).
 
 use std::sync::Arc;
 
-use penta_agent::{
+use agent::{
     AgentMessage, LlmProviderKind, ReasoningEffort, RequestPreview, estimate_request_tokens,
     preview_request, request_body,
 };
@@ -43,7 +43,7 @@ pub fn count(host: &Host, plan: &RunPlan, target: &Target) -> Meter {
     let options = plan.options(&host.workspace_dir);
     let RequestPreview { messages, tools } =
         preview_request(&config, &plan.objective, &host.store, &options);
-    let weigh = |messages: &[AgentMessage], tools: &[penta_agent::ToolSchema]| {
+    let weigh = |messages: &[AgentMessage], tools: &[agent::ToolSchema]| {
         estimate_request_tokens(&request_body(
             target.kind,
             &target.model,

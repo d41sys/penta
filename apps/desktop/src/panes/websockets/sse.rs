@@ -1,14 +1,14 @@
 //! Server-sent events (the WebSockets pane's SSE mode): the newest events the proxy recorded,
 //! searched by type, id or data.
 
-use penta_core::SseEventRecord;
+use domain::SseEventRecord;
 use weft::kit::Tone;
 use weft::{Cx, El, col, el, list};
 
 use super::format_clock;
 use crate::App;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, row_of};
-use crate::ui::{self, FadeScroll, Size, grid};
+use ui::{self, FadeScroll, Size, grid};
 
 #[derive(Default)]
 pub struct State {

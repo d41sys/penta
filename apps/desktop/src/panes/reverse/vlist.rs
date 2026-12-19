@@ -8,7 +8,7 @@ use std::rc::Rc;
 use weft::{Act, Align, Cx, El, KeyEvent, Role, ScrollState, col, list};
 
 use crate::App;
-use crate::ui::{self, grid};
+use ui::{self, grid};
 
 /// Builds the head row.
 pub(super) type Head = Rc<dyn Fn() -> El<App>>;

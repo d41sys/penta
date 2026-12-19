@@ -5,21 +5,22 @@ use weft::{Align, Cx, El, col, row};
 
 use crate::App;
 use crate::shell::appearance::TERMINAL_TEXT_RANGE;
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use ui::{self, Kind, Size, Tokens, space, text};
 
 use super::change;
-use super::page::{self, Group, Row, Stepper, footer, status_text};
-use super::prefs::{
-    SCROLLBACK_RANGE, TERMINAL_PREFS_KV, TerminalPrefs, load_terminal_prefs, save_kv_json,
-    validate_shell_setting,
+use super::prefs::validate_shell_setting;
+use settings::terminal::{
+    ClipboardWritePolicy, FOLD_OUTPUT_LINES_RANGE, GROUP, SCROLLBACK_RANGE, SCROLLBACK_ROWS,
+    SECURITY_GROUP, TerminalPrefs, TerminalSecurityPrefs,
 };
+use settings_ui::page::{self, Group, Named, Row, Stepper, footer, status_text};
 
 #[derive(Debug, Default)]
 pub(super) struct WorkbenchState {
-    pub terminal_loaded: bool,
     pub terminal: TerminalPrefs,
     pub terminal_saved: Option<TerminalPrefs>,
-    pub terminal_saving: bool,
+    pub security: TerminalSecurityPrefs,
+    pub security_saved: Option<TerminalSecurityPrefs>,
     pub shell_status: Option<Result<Option<String>, String>>,
 }
 
@@ -28,67 +29,48 @@ impl WorkbenchState {
         self.terminal_saved
             .as_ref()
             .is_some_and(|saved| *saved != self.terminal)
+            || self
+                .security_saved
+                .as_ref()
+                .is_some_and(|saved| *saved != self.security)
     }
 }
 
+/// Start the drafts from what the settings file says, once.
 pub(super) fn load_terminal(app: &mut App) {
-    let Some(host) = app.host.clone() else { return };
-    app.scope.workbench.terminal_loaded = true;
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let prefs = load_terminal_prefs(&host.store)?;
-                let check = validate_shell_setting(&prefs.shell);
-                Ok::<_, String>((prefs, check))
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        |app, _, res| match res {
-            Ok((prefs, check)) => {
-                let wb = &mut app.scope.workbench;
-                wb.terminal = prefs.clone();
-                wb.terminal_saved = Some(prefs);
-                wb.shell_status = Some(check);
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Terminal settings: {e}")),
-        },
-    );
+    if app.scope.workbench.terminal_saved.is_some() {
+        return;
+    }
+    let prefs = app.shell.terminal_prefs.clone();
+    let sec = app.shell.terminal_security_prefs.clone();
+    let wb = &mut app.scope.workbench;
+    wb.shell_status = Some(validate_shell_setting(&prefs.shell));
+    wb.terminal = prefs.clone();
+    wb.terminal_saved = Some(prefs);
+    wb.security = sec.clone();
+    wb.security_saved = Some(sec);
 }
 
 fn save_terminal(app: &mut App) {
-    let Some(host) = app.host.clone() else { return };
-    if app.scope.workbench.terminal_saving {
-        return;
-    }
-    let prefs = app.scope.workbench.terminal.clone();
+    let prefs = app.scope.workbench.terminal.clone().normalized();
+    let sec = app.scope.workbench.security.clone().normalized();
     let check = validate_shell_setting(&prefs.shell);
     app.scope.workbench.shell_status = Some(check.clone());
     if let Err(err) = check {
         app.toast(Tone::Danger, format!("Shell not saved: {err}"));
         return;
     }
-    app.scope.workbench.terminal_saving = true;
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                save_kv_json(&host.store, TERMINAL_PREFS_KV, &prefs)?;
-                Ok::<_, String>(prefs)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        |app, _, res| {
-            app.scope.workbench.terminal_saving = false;
-            match res {
-                Ok(prefs) => {
-                    app.scope.workbench.terminal_saved = Some(prefs);
-                    app.toast(Tone::Success, "Shell saved. New terminals start with it.");
-                }
-                Err(e) => app.toast(Tone::Danger, format!("Shell not saved: {e}")),
-            }
-        },
-    );
+    if !app.save_setting(GROUP, &prefs) || !app.save_setting(SECURITY_GROUP, &sec) {
+        return;
+    }
+    app.shell.terminal_prefs = prefs.clone();
+    app.shell.terminal_security_prefs = sec.clone();
+    let wb = &mut app.scope.workbench;
+    wb.terminal = prefs.clone();
+    wb.terminal_saved = Some(prefs);
+    wb.security = sec.clone();
+    wb.security_saved = Some(sec);
+    app.toast(Tone::Success, "Terminal settings saved.");
 }
 
 /// The shell row's control: the command, and what it resolves to.
@@ -146,15 +128,13 @@ fn shell_control(app: &App, cx: &Cx) -> El<App> {
 }
 
 pub(super) fn load_terminal_section(app: &mut App) {
-    if !app.scope.workbench.terminal_loaded {
-        load_terminal(app);
-    }
+    load_terminal(app);
 }
 
-pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let wb = &app.scope.workbench;
-    let rows = wb.terminal.scrollback_rows();
-    let default_rows = crate::panes::terminal::SCROLLBACK_ROWS;
+    let rows = wb.terminal.clone().normalized().scrollback;
+    let default_rows = SCROLLBACK_ROWS;
     let scrollback = Stepper {
         base: "scrollback",
         shown: format!("{rows} lines"),
@@ -164,9 +144,9 @@ pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| nudge_scrollback(s, false),
-        |s, _| nudge_scrollback(s, true),
-        move |s, _| s.scope.workbench.terminal.scrollback = default_rows,
+        |s: &mut App, _| nudge_scrollback(s, false),
+        |s: &mut App, _| nudge_scrollback(s, true),
+        move |s: &mut App, _| s.scope.workbench.terminal.scrollback = default_rows,
     );
     let delta = app.shell.appearance.terminal_text;
     let tk = Tokens::of(cx.theme());
@@ -179,17 +159,17 @@ pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, a| {
+        |s: &mut App, a| {
             change(s, a, |ap| {
                 page::nudge(&mut ap.terminal_text, false, 1, TERMINAL_TEXT_RANGE)
             })
         },
-        |s, a| {
+        |s: &mut App, a| {
             change(s, a, |ap| {
                 page::nudge(&mut ap.terminal_text, true, 1, TERMINAL_TEXT_RANGE)
             })
         },
-        |s, a| change(s, a, |ap| ap.terminal_text = 0),
+        |s: &mut App, a| change(s, a, |ap| ap.terminal_text = 0),
     );
     vec![
         Group::new(
@@ -216,7 +196,7 @@ pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                     "Draw the prompt in Penta",
                     "Penta draws the directory, branch and last status above the prompt when the shell has Penta's hooks (zsh, bash). Applies to terminals you open after saving.",
                     wb.terminal.native_prompt,
-                    |s, _, on| s.scope.workbench.terminal.native_prompt = on,
+                    |s: &mut App, _, on| s.scope.workbench.terminal.native_prompt = on,
                 ),
             ],
         )
@@ -230,16 +210,100 @@ pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                     "Copy on select",
                     "Selecting text in a terminal copies it to the clipboard.",
                     wb.terminal.copy_on_select,
-                    |s, _, on| s.scope.workbench.terminal.copy_on_select = on,
+                    |s: &mut App, _, on| s.scope.workbench.terminal.copy_on_select = on,
                 ),
                 Row::auto(
-                cx,
-                size,
-                "settings-row-terminal-text",
-                "Text size",
-                "The size of the terminal's text. The interface's own size is under Appearance.",
-                text_size,
-            ),
+                    cx,
+                    size,
+                    "settings-row-terminal-text",
+                    "Text size",
+                    "The size of the terminal's text. The interface's own size is under Appearance.",
+                    text_size,
+                ),
+                Row::auto(
+                    cx,
+                    size,
+                    "settings-row-terminal-fold",
+                    "Fold output lines",
+                    "Auto-collapse command blocks longer than this many rows (0 disables folding).",
+                    Stepper {
+                        base: "terminal-fold",
+                        shown: if wb.security.fold_output_lines == 0 {
+                            "Off".to_string()
+                        } else {
+                            format!("{} lines", wb.security.fold_output_lines)
+                        },
+                        can_down: wb.security.fold_output_lines > FOLD_OUTPUT_LINES_RANGE.0,
+                        can_up: wb.security.fold_output_lines < FOLD_OUTPUT_LINES_RANGE.1,
+                        is_default: wb.security.fold_output_lines
+                            == TerminalSecurityPrefs::default().fold_output_lines,
+                    }
+                    .build(
+                        cx,
+                        |s: &mut App, _| {
+                            page::nudge(
+                                &mut s.scope.workbench.security.fold_output_lines,
+                                false,
+                                2,
+                                FOLD_OUTPUT_LINES_RANGE,
+                            )
+                        },
+                        |s: &mut App, _| {
+                            page::nudge(
+                                &mut s.scope.workbench.security.fold_output_lines,
+                                true,
+                                2,
+                                FOLD_OUTPUT_LINES_RANGE,
+                            )
+                        },
+                        |s: &mut App, _| {
+                            s.scope.workbench.security.fold_output_lines =
+                                TerminalSecurityPrefs::default().fold_output_lines
+                        },
+                    ),
+                ),
+                page::switch(
+                    cx,
+                    "terminal-lenses",
+                    "Security command lenses",
+                    "Render structured native tables for nmap, httpx, nuclei, ffuf, dig, curl, openssl, and git output.",
+                    wb.security.command_lenses_enabled,
+                    |s: &mut App, _, on| s.scope.workbench.security.command_lenses_enabled = on,
+                ),
+            ],
+        ),
+        Group::new(
+            "Security and paste guards",
+            vec![
+                page::choice(
+                    app,
+                    cx,
+                    size,
+                    Named {
+                        base: "terminal-osc52",
+                        label: "Clipboard write (OSC 52)",
+                        help: "Allow writes the text a program sends. Ask and Deny write nothing; Ask tells you when a program tried.",
+                    },
+                    &ClipboardWritePolicy::ALL.map(|p| (p, p.label())),
+                    wb.security.clipboard_write,
+                    |s: &mut App, _, v| s.scope.workbench.security.clipboard_write = v,
+                ),
+                page::switch(
+                    cx,
+                    "terminal-risky-paste",
+                    "Confirm risky or multi-line pastes",
+                    "Hold pastes containing shell pipes, destructive commands, or 4+ lines.",
+                    wb.security.paste.confirm_risky_paste,
+                    |s: &mut App, _, on| s.scope.workbench.security.paste.confirm_risky_paste = on,
+                ),
+                page::switch(
+                    cx,
+                    "terminal-quote-urls",
+                    "Quote URLs at prompt",
+                    "Automatically single-quote pasted http(s) URLs containing shell metacharacters.",
+                    wb.security.paste.quote_urls_at_prompt,
+                    |s: &mut App, _, on| s.scope.workbench.security.paste.quote_urls_at_prompt = on,
+                ),
             ],
         ),
     ]
@@ -267,7 +331,6 @@ pub(super) fn terminal_actions(app: &App, cx: &Cx) -> Option<El<App>> {
         vec![
             ui::button(cx, "settings-terminal-save", "Save", Kind::Primary)
                 .disabled(!dirty)
-                .loading(wb.terminal_saving)
                 .on_press(|s: &mut App, _| save_terminal(s))
                 .build(cx),
         ],

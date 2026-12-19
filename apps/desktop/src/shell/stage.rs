@@ -2,26 +2,21 @@
 //! tree drawn as islands with the gutters between them, and the side tab column when tabs go
 //! down the side.
 
-use weft::kit::Grip;
+use weft::kit::{ContextMenu, Grip, MenuOption};
 use weft::{
-    Act, Align, Cursor, Cx, DragEvent, DragPhase, Edges, El, Justify, Role, col, el, icon, row,
+    Act, Align, ContextEvent, Cursor, Cx, DragEvent, DragPhase, Edges, El, Justify, Role, col, el,
+    icon, row,
 };
 
 use super::{Axis, Node, Zone, icons, topbar};
 use crate::App;
-use crate::panes::{self, Pane};
-use crate::ui::{self, FadeScroll, Tokens, space, text};
+use crate::panes::{self, Block, Pane};
+use ui::{self, FadeScroll, Tokens, space, text};
 
-/// `--side-tabs-width`.
-const SIDE_TABS_W: f32 = 184.0;
 /// The Lines look's gutter: the hairline itself, so two panes share an edge.
 const FLUSH_GUTTER: f32 = 1.0;
 /// How far the grab area of a flush gutter reaches on each side of its line.
 const FLUSH_GRAB: f32 = space::XS;
-/// The accent rule under the focused pane's header in a split, in the Lines look.
-const FOCUS_RULE: f32 = 2.0;
-/// The slim opacity of an unfocused pane when the person dims them.
-const DIMMED_OPACITY: f32 = 0.6;
 /// The close button's glyph, smaller than the top bar's icons; its hit area is chrome high.
 const CLOSE_GLYPH: f32 = 12.0;
 /// The grip's width (`.tn-grip`); it is chrome high, like the close button.
@@ -38,15 +33,190 @@ const SWAP_INSET: f32 = 0.18;
 /// The island being dragged, faded.
 const HELD_OPACITY: f32 = 0.5;
 
-/// The room the islands share, the window less the top bar, the stage's padding and the side
-/// tab column.
+fn side_tabs_visible(app: &App) -> bool {
+    app.shell.appearance.tabs == super::appearance::TabsPlace::Side
+        && !app.shell.layout_prefs.hide_side_tabs
+}
+
+fn side_tabs_w(app: &App) -> f32 {
+    let w = app.shell.layout_prefs.side_tab_width.clamp(
+        super::layout_state::SIDE_TAB_WIDTH_RANGE.0,
+        super::layout_state::SIDE_TAB_WIDTH_RANGE.1,
+    );
+    f32::from(w)
+}
+
+/// The room the islands share: the stage's, less the parked panes' strip and the docks.
 fn room(app: &App, cx: &Cx) -> (f32, f32) {
+    let (w, h) = stage_room(app, cx);
+    let (left, right, bottom) = dock_rooms(app, cx);
+    (
+        (w - left - right).max(0.0),
+        (h - park_strip_h(app, cx) - bottom).max(0.0),
+    )
+}
+
+/// The width of the divider between a dock and the tabs, which sizes the dock.
+const DOCK_DIVIDER: f32 = space::MD;
+
+/// What the left, right and bottom dock take from the stage this frame, each with its
+/// divider; 0 for an empty edge.
+fn dock_rooms(app: &App, cx: &Cx) -> (f32, f32, f32) {
+    let (l, r, b) = app.shell.layout_runtime.docks.sizes(stage_room(app, cx));
+    let with = |size: f32| if size > 0.0 { size + DOCK_DIVIDER } else { 0.0 };
+    (with(l), with(r), with(b))
+}
+
+/// The box of the dock on `edge`, bar and pane together; `None` for an empty edge. A side
+/// dock is as tall as the stage, the bottom one as wide as the tabs between the side docks.
+fn dock_box(app: &App, cx: &Cx, edge: ::workspace::Edge) -> Option<(f32, f32)> {
+    app.shell.layout_runtime.docks.get(edge)?;
+    let (left, right, bottom) = dock_rooms(app, cx);
+    Some(match edge {
+        ::workspace::Edge::Left => ((left - DOCK_DIVIDER).max(0.0), stage_room(app, cx).1),
+        ::workspace::Edge::Right => ((right - DOCK_DIVIDER).max(0.0), stage_room(app, cx).1),
+        ::workspace::Edge::Bottom => (room(app, cx).0, (bottom - DOCK_DIVIDER).max(0.0)),
+    })
+}
+
+/// A docked pane's island: its dock's box less the bar over it and the border.
+fn dock_island(app: &App, cx: &Cx, edge: ::workspace::Edge) -> Option<(f32, f32)> {
+    let (w, h) = dock_box(app, cx, edge)?;
+    let border = island_edge(app);
+    let bar = Tokens::of(cx.theme()).bar_h + 1.0;
+    Some(((w - border).max(0.0), (h - border - bar).max(0.0)))
+}
+
+/// The pane docked on `edge`: a bar that names it, sends it back to a tab and closes it, and
+/// the pane under it.
+fn dock(app: &App, cx: &Cx, edge: ::workspace::Edge) -> Option<El<App>> {
+    let pane = app.shell.layout_runtime.docks.get(edge)?.pane;
+    let (w, h) = dock_box(app, cx, edge)?;
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let flush = app.shell.appearance.flush();
+    let id = edge.id();
+    let bar = row()
+        .key(format!("shell-dock-{id}-bar"))
+        .w_full()
+        .h(tk.bar_h)
+        .shrink(0.0)
+        .pad_start(tk.inset)
+        .pad_end(space::XS)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(icon(pane.icon()).size(tk.icon).color(t.colors.accent).el())
+        .child(
+            text::body_strong(t, panes::label(pane))
+                .key(format!("shell-dock-{id}-title"))
+                .max_lines(1)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            ui::chrome_button(
+                &format!("shell-dock-{id}-undock"),
+                "Move back to a tab",
+                weft::Builtin::Layout,
+            )
+            .on_press(move |s: &mut App, a: &mut Act| s.undock_pane(a, edge))
+            .build(cx),
+        )
+        .child(
+            ui::chrome_button(&format!("shell-dock-{id}-close"), "Close", icons::close())
+                .on_press(move |s: &mut App, a: &mut Act| s.close_pane(a, pane))
+                .build(cx),
+        );
+    let mut tile = col()
+        .key(format!("shell-dock-{id}"))
+        .role(Role::Group)
+        .label(format!("{} docked on the {id}", panes::label(pane)))
+        .w(w)
+        .h(h)
+        .shrink(0.0)
+        .fill(ui::color::island(t))
+        .clip()
+        .child(bar)
+        .child(ui::divider(t))
+        .child(col().w_full().grow(1.0).h(0.0).min_h(0.0).child(island(
+            app,
+            cx,
+            pane,
+            false,
+            false,
+            dock_island(app, cx, edge)?,
+        )));
+    if !flush {
+        tile = tile
+            .border(1.0, ui::color::hairline(t))
+            .radius(tk.radius.island);
+    }
+    Some(tile)
+}
+
+/// The divider between the dock on `edge` and the tabs: a drag sizes the dock.
+fn dock_divider(app: &App, cx: &Cx, edge: ::workspace::Edge) -> El<App> {
+    use ::workspace::Edge;
+    let t = cx.theme();
+    let side = edge.is_side();
+    // The drag starts from the size drawn, which a small window makes less than the size
+    // kept, and stops at the share of the stage the docks may take.
+    let (stage_w, stage_h) = stage_room(app, cx);
+    let (drawn, most) = match dock_box(app, cx, edge) {
+        Some((w, _)) if side => (w, stage_w * ::workspace::DOCK_SHARE),
+        Some((_, h)) => (h, stage_h * ::workspace::DOCK_SHARE),
+        None => (0.0, 0.0),
+    };
+    let mut divider = el()
+        .key(format!("shell-dock-{}-divider", edge.id()))
+        .role(Role::Separator)
+        .label(format!("Resize the {} dock", edge.id()))
+        .shrink(0.0)
+        .cursor(if side {
+            Cursor::ResizeX
+        } else {
+            Cursor::ResizeY
+        })
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .on_drag(move |s: &mut App, e: DragEvent| match e.phase {
+            DragPhase::Start => s.shell.dock_drag = drawn,
+            DragPhase::Move => {
+                let by = match edge {
+                    Edge::Left => e.dx,
+                    Edge::Right => -e.dx,
+                    Edge::Bottom => -e.dy,
+                };
+                let size = (s.shell.dock_drag + by).min(most);
+                s.shell.layout_runtime.docks.resize(edge, size);
+            }
+            DragPhase::End => s.save_tabs(),
+        });
+    divider = if side {
+        divider.w(DOCK_DIVIDER).h_full()
+    } else {
+        divider.h(DOCK_DIVIDER).w_full()
+    };
+    if app.shell.appearance.flush() {
+        let rule = if side {
+            el().w(1.0).h_full()
+        } else {
+            el().h(1.0).w_full()
+        };
+        divider = divider.child(rule.fill(ui::color::hairline(t)));
+    }
+    divider
+}
+
+/// The stage's room, the window less the top bar, the stage's padding, the files panel and
+/// the side tab column.
+fn stage_room(app: &App, cx: &Cx) -> (f32, f32) {
     let size = cx.size();
     let a = &app.shell.appearance;
     let pad = edge_gap(app);
     let side = files_w(app)
-        + if a.tabs == super::appearance::TabsPlace::Side {
-            SIDE_TABS_W + pad.max(pane_gap(app))
+        + if side_tabs_visible(app) {
+            side_tabs_w(app) + pad.max(pane_gap(app))
         } else {
             0.0
         };
@@ -58,7 +228,158 @@ fn room(app: &App, cx: &Cx) -> (f32, f32) {
     )
 }
 
-/// Between two islands (Settings › Appearance › Pane gap).
+/// The room the parked panes' strip takes under the islands; none while nothing is parked.
+fn park_strip_h(app: &App, cx: &Cx) -> f32 {
+    if app.shell.layout_runtime.parked.is_empty() {
+        0.0
+    } else {
+        Tokens::of(cx.theme()).chrome_h + space::SM
+    }
+}
+
+/// The parked panes, one button each under the islands: a press deals the pane back in.
+fn park_strip(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut strip = row()
+        .key("shell-park-strip")
+        .role(Role::Group)
+        .label("Parked panes")
+        .w_full()
+        .h(park_strip_h(app, cx))
+        .shrink(0.0)
+        .pad_edges(Edges {
+            top: space::SM,
+            left: if app.shell.appearance.flush() {
+                tk.inset
+            } else {
+                0.0
+            },
+            ..Edges::default()
+        })
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(text::caption(t, "Parked").key("shell-park-strip-label"));
+    for &pane in &app.shell.layout_runtime.parked {
+        strip = strip.child(
+            ui::chrome_button(
+                &format!("shell-park-{}", pane.id()),
+                &format!("Bring back {}", panes::label(pane)),
+                pane.icon(),
+            )
+            .on_press(move |s: &mut App, a: &mut Act| s.unpark_pane(a, pane))
+            .build(cx),
+        );
+    }
+    strip
+}
+
+/// The floating pane's box: at most this, and no more than this share of the stage.
+const FLOAT_SIZE: (f32, f32) = (480.0, 340.0);
+const FLOAT_SHARE: (f32, f32) = (0.5, 0.6);
+
+/// The floating pane's box, bar and island together.
+fn float_box(app: &App, cx: &Cx) -> (f32, f32) {
+    let (w, h) = room(app, cx);
+    (
+        FLOAT_SIZE.0.min(w * FLOAT_SHARE.0),
+        FLOAT_SIZE.1.min(h * FLOAT_SHARE.1),
+    )
+}
+
+/// The floating pane's island, the box less its bar and border.
+fn float_island(app: &App, cx: &Cx) -> (f32, f32) {
+    let (w, h) = float_box(app, cx);
+    let tk = Tokens::of(cx.theme());
+    ((w - 2.0).max(0.0), (h - 2.0 - tk.bar_h - 1.0).max(0.0))
+}
+
+/// The pane that floats over every tab, in its corner of the stage: a bar to move, dock and
+/// close it by, and the pane under it.
+fn floating(app: &App, cx: &Cx, pane: impl Into<Block>, corner: ::workspace::Corner) -> El<App> {
+    let pane = pane.into();
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let (w, h) = float_box(app, cx);
+    let (left, top) = corner.sides();
+    let bar = row()
+        .key("shell-float-bar")
+        .w_full()
+        .h(tk.bar_h)
+        .shrink(0.0)
+        .pad_start(tk.inset)
+        .pad_end(space::XS)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(icon(pane.icon()).size(tk.icon).color(t.colors.accent).el())
+        .child(
+            text::body_strong(t, panes::label(pane))
+                .key("shell-float-title")
+                .max_lines(1)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            ui::chrome_button(
+                "shell-float-move",
+                "Move to the next corner",
+                weft::Builtin::Move,
+            )
+            .on_press(|s: &mut App, _: &mut Act| {
+                s.shell.move_floating();
+            })
+            .build(cx),
+        )
+        .child(
+            ui::chrome_button(
+                "shell-float-dock",
+                "Dock back in a tab",
+                weft::Builtin::Layout,
+            )
+            .on_press(|s: &mut App, a: &mut Act| s.dock_floating_pane(a))
+            .build(cx),
+        )
+        .child(
+            ui::chrome_button("shell-float-close", "Close", icons::close())
+                .on_press(|s: &mut App, a: &mut Act| s.close_floating_pane(a))
+                .build(cx),
+        );
+    let edge = space::MD;
+    let mut tile = col()
+        .key("shell-float")
+        .role(Role::Group)
+        .label(format!("Floating {}", panes::label(pane)))
+        .absolute()
+        .w(w)
+        .h(h)
+        .fill(ui::color::island(t))
+        .border(1.0, ui::color::hairline(t))
+        .radius(tk.radius.island)
+        .shadow(t.shadows.high)
+        .clip()
+        .child(bar)
+        .child(ui::divider(t))
+        .child(col().w_full().grow(1.0).h(0.0).min_h(0.0).child(island(
+            app,
+            cx,
+            pane,
+            false,
+            false,
+            float_island(app, cx),
+        )));
+    tile = if left {
+        tile.left(edge)
+    } else {
+        tile.right(edge)
+    };
+    if top {
+        tile.top(edge)
+    } else {
+        tile.bottom(edge + park_strip_h(app, cx) + dock_rooms(app, cx).2)
+    }
+}
+
+/// Between two islands (Settings › Appearance › Block gap).
 fn pane_gap(app: &App) -> f32 {
     f32::from(app.shell.appearance.pane_gap)
 }
@@ -141,12 +462,15 @@ enum Header {
 }
 
 impl Header {
-    fn of(app: &App, cx: &Cx, pane: Pane, many: bool) -> Header {
-        if app
-            .shell
-            .appearance
-            .pane_headers
-            .shown(if many { 2 } else { 1 })
+    fn of(app: &App, cx: &Cx, pane: impl Into<Block>, many: bool) -> Header {
+        let pane = pane.into();
+        // A floating or docked pane is named by its own bar.
+        if !app.shell.aside(pane)
+            && app
+                .shell
+                .appearance
+                .pane_headers
+                .shown(if many { 2 } else { 1 })
         {
             Header::Full
         } else if !panes::subtabs(app, pane).is_empty()
@@ -183,7 +507,13 @@ fn sides(axis: Axis, ratio: f32, size: (f32, f32), gutter: f32) -> ((f32, f32), 
     }
 }
 
-fn find(node: &Node, pane: Pane, size: (f32, f32), gutter: f32) -> Option<(f32, f32)> {
+fn find(
+    node: &Node<Block>,
+    pane: impl Into<Block>,
+    size: (f32, f32),
+    gutter: f32,
+) -> Option<(f32, f32)> {
+    let pane = pane.into();
     match node {
         Node::Leaf(p) => (*p == pane).then_some(size),
         Node::Split(s) => {
@@ -195,23 +525,68 @@ fn find(node: &Node, pane: Pane, size: (f32, f32), gutter: f32) -> Option<(f32, 
 
 /// The size of `pane`'s body (its island less the edge and the header), when it is in view.
 /// Settings folds its navigation into a rail by it, as React's container query does.
-pub fn pane_body_size(app: &App, cx: &Cx, pane: Pane) -> Option<(f32, f32)> {
+pub fn pane_body_size(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<(f32, f32)> {
+    let pane = pane.into();
     let (w, h) = island_size(app, cx, pane)?;
     let edge = island_edge(app);
     let find = super::find::bar_height(app, cx, pane);
-    let many = !matches!(app.shell.active_tab()?.root, Node::Leaf(_));
+    let tab = app.shell.active_tab();
+    let zoomed = tab.is_some_and(|t| app.shell.zoomed.is_some_and(|z| t.root.contains(z)));
+    let many = !app.shell.aside(pane) && !zoomed && !matches!(tab?.root, Node::Leaf(_));
     let header = Header::of(app, cx, pane, many).height(Tokens::of(cx.theme()).bar_h);
     Some((w - edge, h - edge - header - find))
 }
 
 /// The width of `pane`'s body, when it is in view: [`pane_body_size`] without the height,
 /// which alone depends on the find bar (and its matching).
-pub fn pane_body_width(app: &App, cx: &Cx, pane: Pane) -> Option<f32> {
+pub fn pane_body_width(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<f32> {
+    let pane = pane.into();
     island_size(app, cx, pane).map(|(w, _)| w - island_edge(app))
 }
 
-fn island_size(app: &App, cx: &Cx, pane: Pane) -> Option<(f32, f32)> {
+impl App {
+    /// The width of `pane`'s body in this frame (0 when it is not shown).
+    pub fn pane_width(&self, cx: &Cx, pane: impl Into<Block>) -> f32 {
+        let pane = pane.into();
+        pane_body_width(self, cx, pane).unwrap_or(0.0)
+    }
+
+    /// `pane`'s width class.
+    pub fn pane_size(&self, cx: &Cx, pane: impl Into<Block>) -> ui::Size {
+        let pane = pane.into();
+        ui::Size::of(self.pane_width(cx, pane))
+    }
+
+    /// The height of `pane`'s body under a one-row toolbar (0 when it is not
+    /// shown): the span of a split that fills the rest of the pane.
+    pub fn below_toolbar(&self, cx: &Cx, pane: impl Into<Block>) -> f32 {
+        let pane = pane.into();
+        let tk = Tokens::of(cx.theme());
+        let body_h = pane_body_size(self, cx, pane).map_or(0.0, |(_, h)| h);
+        (body_h - tk.control_h - 2.0 * ui::space::SM).max(0.0)
+    }
+
+    /// The box under a one-row toolbar in `pane` (width, height): the span of a split that
+    /// fills the rest of the pane.
+    pub fn body_span(&self, cx: &Cx, pane: impl Into<Block>) -> (f32, f32) {
+        let pane = pane.into();
+        (self.pane_width(cx, pane), self.below_toolbar(cx, pane))
+    }
+}
+
+fn island_size(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<(f32, f32)> {
+    let pane = pane.into();
+    if app.shell.floating() == Some(pane) {
+        return Some(float_island(app, cx));
+    }
+    if let Some(edge) = app.shell.layout_runtime.docks.edge_of(pane) {
+        return dock_island(app, cx, edge);
+    }
     let tab = app.shell.active_tab()?;
+    // A zoomed pane has the tab's room to itself; the others are not drawn.
+    if let Some(zoomed) = app.shell.zoomed.filter(|z| tab.root.contains(*z)) {
+        return (zoomed == pane).then(|| room(app, cx));
+    }
     find(&tab.root, pane, room(app, cx), gutter_of(app))
 }
 
@@ -228,7 +603,7 @@ fn island_edge(app: &App) -> f32 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
     /// A pane, by its grip.
-    Pane(Pane),
+    Pane(Block),
     /// A tab, by the top bar's strip or the side column.
     Tab(u32),
 }
@@ -236,7 +611,11 @@ enum Held {
 /// What is being dragged over the stage, while something is.
 fn held(cx: &Cx) -> Option<Held> {
     let d = cx.drag()?;
-    if let Some(pane) = d.payload.strip_prefix(PANE_PAYLOAD).and_then(Pane::from_id) {
+    if let Some(pane) = d
+        .payload
+        .strip_prefix(PANE_PAYLOAD)
+        .and_then(|id| Block::parse(id, &Pane::ALL))
+    {
         return Some(Held::Pane(pane));
     }
     d.payload
@@ -246,7 +625,8 @@ fn held(cx: &Cx) -> Option<Held> {
 }
 
 /// The island header's sub-tabs (`panes::subtabs`), in the kit's sub-tab bar.
-fn subtab_strip(app: &App, cx: &Cx, pane: Pane) -> Option<El<App>> {
+fn subtab_strip(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<El<App>> {
+    let pane = pane.into();
     let tabs = panes::subtabs(app, pane);
     if tabs.is_empty() {
         return None;
@@ -261,7 +641,8 @@ fn subtab_strip(app: &App, cx: &Cx, pane: Pane) -> Option<El<App>> {
 }
 
 /// The six-dot handle a pane is dragged by, shown while the pointer is on its island.
-fn grip(cx: &Cx, pane: Pane) -> El<App> {
+fn grip(cx: &Cx, pane: impl Into<Block>) -> El<App> {
+    let pane = pane.into();
     let t = cx.theme();
     let tk = Tokens::of(t);
     row()
@@ -285,7 +666,8 @@ fn grip(cx: &Cx, pane: Pane) -> El<App> {
 /// Where a held pane lands on `target`: one drop target per zone, and the place it would take
 /// lit under the one the pointer is over. A held tab docks on an edge only (it has no pane to
 /// swap with).
-fn drop_layer(cx: &Cx, target: Pane, size: (f32, f32), held: Held) -> El<App> {
+fn drop_layer(cx: &Cx, target: impl Into<Block>, size: (f32, f32), held: Held) -> El<App> {
+    let target = target.into();
     let t = cx.theme();
     let tk = Tokens::of(t);
     let id = target.id();
@@ -385,7 +767,7 @@ fn drop_layer(cx: &Cx, target: Pane, size: (f32, f32), held: Held) -> El<App> {
                     if let Some(moved) = drop
                         .payload
                         .strip_prefix(PANE_PAYLOAD)
-                        .and_then(Pane::from_id)
+                        .and_then(|id| Block::parse(id, &Pane::ALL))
                     {
                         if s.shell.move_pane(moved, target, zone) {
                             s.save_tabs();
@@ -404,7 +786,15 @@ fn drop_layer(cx: &Cx, target: Pane, size: (f32, f32), held: Held) -> El<App> {
     layer
 }
 
-fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32, f32)) -> El<App> {
+fn island(
+    app: &App,
+    cx: &Cx,
+    pane: impl Into<Block>,
+    focused: bool,
+    many: bool,
+    size: (f32, f32),
+) -> El<App> {
+    let pane = pane.into();
     let t = cx.theme();
     let tk = Tokens::of(t);
     let id = pane.id();
@@ -482,6 +872,11 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         .grow(1.0)
         .h(0.0)
         .min_h(0.0);
+    let pad_h = f32::from(app.shell.layout_prefs.pane_padding_h);
+    let pad_v = f32::from(app.shell.layout_prefs.pane_padding_v);
+    if pad_h > 0.0 || pad_v > 0.0 {
+        body = body.pad_xy(pad_h, pad_v);
+    }
     if let Some(find) = super::find::bar(app, cx, pane) {
         body = body.child(find);
     }
@@ -503,28 +898,43 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         // in every pane.
         .on_drag(move |s: &mut App, e: weft::DragEvent| {
             if e.phase == weft::DragPhase::Start {
-                s.shell.focus(pane);
+                s.focus_pane(pane);
             }
         })
         .on_focus_change(move |s: &mut App, inside| {
             if inside {
-                s.shell.focus(pane);
+                s.focus_pane(pane);
             }
+        })
+        // A secondary press anywhere a pane's own content has no menu for: what the pane
+        // itself can do (split, float, zoom, dock, park, close).
+        .on_context_menu(move |s: &mut App, ev: ContextEvent| {
+            s.focus_pane(pane);
+            s.shell.chrome.menu_pane = Some(pane);
+            s.shell.chrome.pane_menu.open_at(ev.at);
         });
-    // In Lines the focused pane of a split has no box: a rule of the accent on its header's
-    // bottom edge marks it.
-    if flush && many && focused && header != Header::None {
-        tile = tile.child(
-            el().key(format!("shell-island-{id}-focus"))
-                .absolute()
+    // In Lines the panes share their edges and have no box, so the focused pane of a split
+    // gets its border as a layer over the whole island: it takes no room, and moving the focus
+    // moves nothing.
+    if flush && many && focused {
+        // Four lines, not one box over the island: a box would be what the pointer is on, and
+        // take the presses meant for what is under it.
+        let line = || el::<App>().absolute().fill(ui::color::island_focus(t));
+        tile = tile.children([
+            line()
+                .key(format!("shell-island-{id}-focus"))
                 .left(0.0)
-                .top(tk.bar_h + 1.0 - FOCUS_RULE)
-                .w_full()
-                .h(FOCUS_RULE)
-                .fill(t.colors.accent),
-        );
+                .right(0.0)
+                .top(0.0)
+                .h(1.0),
+            line().left(0.0).right(0.0).bottom(0.0).h(1.0),
+            line().top(0.0).bottom(0.0).left(0.0).w(1.0),
+            line().top(0.0).bottom(0.0).right(0.0).w(1.0),
+        ]);
     }
     match held(cx) {
+        // Nothing is dropped onto a floating or docked pane: it is in no tab.
+        _ if app.shell.aside(pane) => {}
         Some(Held::Pane(held)) if held == pane => tile = tile.opacity(HELD_OPACITY),
         Some(held @ Held::Pane(_)) => tile = tile.child(drop_layer(cx, pane, size, held)),
         // A tab held over its own islands has nothing to dock to.
@@ -533,8 +943,16 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         }
         _ => {}
     }
+    let pane_opacity = f32::from(app.shell.rendering_prefs.pane_opacity_pct) / 100.0;
+    let frost_px = f32::from(app.shell.rendering_prefs.glass_frost_pct) * 0.24;
+    if frost_px > 0.0 {
+        tile = tile.backdrop_blur(frost_px);
+    }
     if app.shell.appearance.dim_unfocused && many && !focused {
-        tile = tile.opacity(DIMMED_OPACITY);
+        let dimmed = app.shell.layout_prefs.unfocused_opacity() * pane_opacity;
+        tile = tile.opacity(dimmed);
+    } else if pane_opacity < 0.999 {
+        tile = tile.opacity(pane_opacity);
     }
     // `.tern-tile.focused`: the focus edge, on the focused island when a tab has several. A
     // tab with one pane has no edge, and the others have none either.
@@ -549,7 +967,119 @@ fn island(app: &App, cx: &Cx, pane: Pane, focused: bool, many: bool, size: (f32,
         };
         tile = tile.border(1.0, edge);
     }
-    tile.selected(edged)
+    let tile = tile.selected(edged);
+    if app.shell.chrome.menu_pane != Some(pane) {
+        return tile;
+    }
+    ContextMenu::new("shell-pane-menu", tile)
+        .items(pane_menu(app, cx, pane))
+        .bind(&app.shell.chrome.pane_menu, |s: &mut App| {
+            &mut s.shell.chrome.pane_menu
+        })
+        .build(cx)
+}
+
+/// What a pane's context menu offers: where the pane goes (beside a new terminal, over the
+/// tabs, to an edge of the window, to the parked strip) and closing it.
+fn pane_menu(app: &App, cx: &Cx, pane: Block) -> Vec<MenuOption<App>> {
+    use ::workspace::Edge;
+    let shell = &app.shell;
+    let aside = shell.aside(pane);
+    let in_tab = shell.tab_of(pane).is_some();
+    let splits = shell
+        .active_tab()
+        .is_some_and(|t| t.root.contains(pane) && !matches!(t.root, Node::Leaf(_)));
+    let zoomed = shell.zoomed == Some(pane);
+    let split = |axis: Axis| {
+        move |s: &mut App, a: &mut Act| {
+            s.focus_pane(pane);
+            s.split_another(a, axis, Pane::Terminal);
+        }
+    };
+    let docks = Edge::ALL
+        .into_iter()
+        .map(|edge| {
+            let words = match edge {
+                Edge::Left => "Left",
+                Edge::Right => "Right",
+                Edge::Bottom => "Bottom",
+            };
+            MenuOption::new(words)
+                .checked(shell.layout_runtime.docks.edge_of(pane) == Some(edge))
+                .on_press(move |s: &mut App, a| {
+                    if s.shell.dock_pane(pane, edge) {
+                        s.opened_active(a);
+                    }
+                })
+        })
+        .collect();
+    let mut items = vec![
+        MenuOption::new("Terminal to the right")
+            .icon(icons::columns_2())
+            .disabled(!in_tab)
+            .on_press(split(Axis::Right)),
+        MenuOption::new("Terminal below")
+            .icon(icons::rows_2())
+            .disabled(!in_tab)
+            .on_press(split(Axis::Down)),
+        MenuOption::separator(),
+    ];
+    if aside {
+        items.push(
+            MenuOption::new("Move back to a tab")
+                .icon(weft::Builtin::Layout)
+                .on_press(move |s: &mut App, a| {
+                    s.shell.reveal_in_tab(pane);
+                    s.opened_active(a);
+                }),
+        );
+    } else {
+        items.push(
+            MenuOption::new("Float over every tab")
+                .icon(weft::Builtin::Layers)
+                .shortcut(cx, "shell-float-pane")
+                .on_press(move |s: &mut App, a| {
+                    if s.shell.float_pane(pane) {
+                        s.opened_active(a);
+                    }
+                }),
+        );
+        items.push(
+            MenuOption::new(if zoomed { "Unzoom" } else { "Zoom" })
+                .icon(weft::Builtin::Expand)
+                .shortcut(cx, "shell-zoom-pane")
+                .disabled(!splits)
+                .on_press(move |s: &mut App, _| {
+                    s.focus_pane(pane);
+                    s.toggle_zoom_pane();
+                }),
+        );
+    }
+    items.push(
+        MenuOption::new("Dock")
+            .icon(weft::Builtin::Layout)
+            .submenu(docks),
+    );
+    if !aside {
+        items.push(
+            MenuOption::new("Park")
+                .icon(weft::Builtin::Layers)
+                .shortcut(cx, "shell-park-pane")
+                .on_press(move |s: &mut App, a| {
+                    if s.shell.park_pane(pane) {
+                        s.opened_active(a);
+                    }
+                }),
+        );
+    }
+    items.extend([
+        MenuOption::separator(),
+        MenuOption::new("Close")
+            .icon(icons::close())
+            .shortcut(cx, "shell-close-pane")
+            .on_press(move |s: &mut App, a| s.close_pane(a, pane)),
+    ]);
+    items
 }
 
 fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
@@ -620,7 +1150,15 @@ fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
     }
 }
 
-fn node(app: &App, cx: &Cx, n: &Node, size: (f32, f32), focus: Pane, alone: bool) -> El<App> {
+fn node(
+    app: &App,
+    cx: &Cx,
+    n: &Node<Block>,
+    size: (f32, f32),
+    focus: impl Into<Block>,
+    alone: bool,
+) -> El<App> {
+    let focus = focus.into();
     match n {
         Node::Leaf(p) => island(app, cx, *p, *p == focus, !alone, size),
         Node::Split(s) => {
@@ -655,11 +1193,24 @@ fn side_tabs(app: &App, cx: &Cx) -> El<App> {
     let mut list = col()
         .role(Role::TabList)
         .label("Workspace tabs")
-        .w(SIDE_TABS_W)
+        .w(side_tabs_w(app))
         .shrink(0.0)
         .h_full()
         .gap(space::XXS)
         .fade_scroll_y(cx, "shell-side-tabs", ui::Surface::Page);
+    if app.shell.layout_prefs.scroll_over_side_tabs {
+        list = list.on_wheel_with(|s: &mut App, a: &mut Act, w: weft::WheelEvent| {
+            let count = s.shell.tabs.len();
+            if count > 1 && w.dy.abs() >= 1.0 {
+                let next = if w.dy > 0.0 {
+                    (s.shell.active + 1) % count
+                } else {
+                    (s.shell.active + count - 1) % count
+                };
+                s.select_tab(a, next);
+            }
+        });
+    }
     for item in topbar::tab_items(app, cx, true) {
         list = list.child(item);
     }
@@ -694,14 +1245,19 @@ pub fn stage(app: &App, cx: &Cx) -> El<App> {
             ),
         )
     } else if let Some(tab) = app.shell.active_tab() {
-        let alone = matches!(tab.root, Node::Leaf(_));
+        let zoomed_pane = app.shell.zoomed.filter(|z| tab.root.contains(*z));
+        let alone = zoomed_pane.is_some() || matches!(tab.root, Node::Leaf(_));
+        let content = match zoomed_pane {
+            Some(z) => island(app, cx, z, true, false, room(app, cx)),
+            None => node(app, cx, &tab.root, room(app, cx), tab.focus, alone),
+        };
         col()
             .key("shell-tab-panel")
             .role(Role::TabPanel)
             .label(tab.title_in(app))
             .w_full()
             .h_full()
-            .child(node(app, cx, &tab.root, room(app, cx), tab.focus, alone))
+            .child(content)
     } else {
         ui::empty_state(
             cx,
@@ -736,12 +1292,50 @@ pub fn stage(app: &App, cx: &Cx) -> El<App> {
     if app.files.panel_open {
         stage = stage.child(files_panel(app, cx));
     }
-    if a.tabs == super::appearance::TabsPlace::Side {
+    if side_tabs_visible(app) {
         stage = stage
             .child(side_tabs(app, cx))
             .child(el().w(pad.max(pane_gap(app))).shrink(0.0));
     }
-    stage.child(col().grow(1.0).w(0.0).min_w(0.0).h_full().child(body))
+    let main = col().grow(1.0).w(0.0).min_w(0.0).h_full();
+    let parked = !app.shell.layout_runtime.parked.is_empty();
+    let floats = app
+        .shell
+        .layout_runtime
+        .floating
+        .filter(|_| app.open_error.is_none());
+    use ::workspace::Edge;
+    let docked = |edge| dock(app, cx, edge).filter(|_| app.open_error.is_none());
+    let (left, right, bottom) = (
+        docked(Edge::Left),
+        docked(Edge::Right),
+        docked(Edge::Bottom),
+    );
+    if !parked && floats.is_none() && left.is_none() && right.is_none() && bottom.is_none() {
+        return stage.child(main.child(body));
+    }
+    // The islands keep the room over the strip and the bottom dock; the floating pane lies
+    // over them, and the side docks stand beside it all.
+    let mut main = main.child(col().w_full().grow(1.0).h(0.0).min_h(0.0).child(body));
+    if parked {
+        main = main.child(park_strip(app, cx));
+    }
+    if let Some(bottom) = bottom {
+        main = main
+            .child(dock_divider(app, cx, Edge::Bottom))
+            .child(bottom);
+    }
+    if let Some((pane, corner)) = floats {
+        main = main.child(floating(app, cx, pane, corner));
+    }
+    if let Some(left) = left {
+        stage = stage.child(left).child(dock_divider(app, cx, Edge::Left));
+    }
+    stage = stage.child(main);
+    if let Some(right) = right {
+        stage = stage.child(dock_divider(app, cx, Edge::Right)).child(right);
+    }
+    stage
 }
 
 #[cfg(test)]
@@ -753,7 +1347,7 @@ mod tests {
     use crate::backend::workspace_catalog::create_workspace_dir;
 
     /// A window with a split of History and Repeater in the look `parts`.
-    fn split_window(parts: crate::ui::tokens::Parts) -> (tempfile::TempDir, Runtime<App>) {
+    fn split_window(parts: ui::tokens::Parts) -> (tempfile::TempDir, Runtime<App>) {
         let temp = tempfile::tempdir().unwrap();
         let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
         let mut rt = Runtime::new(
@@ -781,7 +1375,7 @@ mod tests {
     /// island gap, and a pane alone has no rule.
     #[test]
     fn lines_panes_are_flush_and_surfaces_panes_are_islands() {
-        use crate::ui::tokens::Parts;
+        use ui::tokens::Parts;
         let (_t, mut rt) = split_window(Parts::Lines);
         let a = rt.rect_of("shell-island-history").unwrap();
         let b = rt.rect_of("shell-island-repeater").unwrap();

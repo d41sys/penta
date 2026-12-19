@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use penta_agent::{ReasoningEffort, RunMode, StopReason};
+use agent::{ReasoningEffort, RunMode, StopReason};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use weft::kit::Tone;

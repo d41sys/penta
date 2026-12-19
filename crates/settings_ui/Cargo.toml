@@ -1,0 +1,19 @@
+[package]
+name = "settings_ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The Settings pane's building blocks on Penta's design system: searchable groups of rows and their controls."
+
+[dependencies]
+weft.workspace = true
+ui = { path = "../ui" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

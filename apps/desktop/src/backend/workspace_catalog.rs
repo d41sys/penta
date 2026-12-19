@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
-use penta_core::init_workspace;
+use domain::init_workspace;
 use serde::{Deserialize, Serialize};
 
 const MAX_RECENT: usize = 10;
@@ -45,10 +45,9 @@ impl RecentWorkspace {
 
 /// Location of Penta's shared desktop catalog (`~/.penta/desktop.json`).
 pub fn desktop_config_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|home| Path::new(home).is_absolute())
-        .map(|home| PathBuf::from(home).join(".penta/desktop.json"))
+    os::AppDirs::from_env()
+        .filter(|dirs| dirs.config_dir.is_absolute())
+        .map(|dirs| dirs.config_dir.join("desktop.json"))
 }
 
 impl WorkspaceCatalog {
@@ -226,7 +225,7 @@ pub fn create_workspace_dir(path: &Path, name: &str) -> Result<PathBuf, CreateEr
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use penta_core::{WorkspaceLayout, load_manifest};
+    use domain::{WorkspaceLayout, load_manifest};
 
     #[test]
     fn catalog_round_trips_with_private_permissions() {

@@ -11,14 +11,14 @@ mod sse;
 
 use std::fmt::Write as _;
 
-use penta_core::{EventKind, HeaderList, WorkspaceEvent};
+use domain::{EventKind, HeaderList, WorkspaceEvent};
 use weft::kit::MenuOption;
 use weft::{Act, Builtin, Cx, El, Role, col};
 
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::intercept::table::segmented_w;
-use crate::ui::{self, Column, Item, Size, Tokens};
+use ui::{self, Column, Item, Size, Tokens};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PayloadViewMode {
@@ -712,8 +712,8 @@ pub(super) fn format_header_lines(headers: &HeaderList) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::WorkspaceStore;
-    use penta_proxy::{
+    use domain::WorkspaceStore;
+    use proxy::{
         WsHandshakeAudit, WsMatchKind, WsRewriteRule, WsRuleDirection, analyze_ws_security,
         load_ws_rewrite_rules, save_ws_rewrite_rules,
     };
@@ -818,7 +818,7 @@ mod tests {
     fn a_recorded_frame_replays_with_its_opcode_and_bytes() {
         use super::host::WsPayload;
         use super::repeater::composer_seed;
-        use penta_proxy::WsOpcode;
+        use proxy::WsOpcode;
 
         // A binary frame is replayed as the same bytes, binary: not as the composer's last text.
         let png = WsPayload::from_bytes(&[0x89, b'P', b'N', b'G', 0xff]);
