@@ -1,8 +1,10 @@
 //! Native cross-OS `penta` CLI entry point.
 
+pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
 pub mod openapi_cmd;
+pub mod proof_verifier;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -26,16 +28,17 @@ use doctor::{
 use domain::crash_triage::{MAX_CRASH_TRACE_BYTES, parse_crash_trace, promote_crash_to_finding};
 use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
-    AssetGraph, BlobStore, EventBus, ExportRedactionGate, ExportRedactor, FindingRecord,
-    FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
-    enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_sarif, export_traffic_har,
-    export_traffic_har_redacted, export_workspace_archive, import_traffic_har, load_manifest,
-    redact_enriched_findings, restore_workspace_archive, sha256_hex,
+    AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
+    FindingRecord, FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest,
+    WorkspaceStore, enrich_findings_with_retests, export_executive_report_html,
+    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
+    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
+    load_manifest, redact_enriched_findings, restore_workspace_archive, sha256_hex,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
-    JsonRpcRequest, JsonRpcResponse, PluginRegistry, ReSession, handle_mcp_server_request_with_re,
+    JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginRegistry, ReSession,
+    handle_mcp_server_request_with_ctx,
 };
 use policy::ScopePolicy;
 use protect::keychain::EncryptedFileKeySealer;
@@ -409,6 +412,22 @@ enum CtlCommands {
 enum BenchCommands {
     /// Run the deterministic `penta-bench` agent & protection regression suite.
     Run,
+    /// Run an agent over the white-box corpus and score the findings by file and line.
+    Pentestbench(bench_cmd::PentestbenchArgs),
+    /// Run a benchmark folder unattended, optionally starting each case's containers, and keep the results.
+    RunSuite(bench_cmd::RunSuiteArgs),
+    /// List the bench runs kept in a workspace.
+    Runs {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
+    /// Compare two kept bench runs case by case.
+    CompareRuns {
+        #[arg(long)]
+        workspace: PathBuf,
+        a: u64,
+        b: u64,
+    },
     /// Compare a baseline and candidate eval report using paired bootstrap CI, McNemar's test, and pass@k deltas.
     Compare {
         /// Path to the baseline verified `EvalRunReport` or Inspect AI `InspectEvalLog` JSON file.
@@ -471,10 +490,22 @@ enum PluginCommands {
 
 #[derive(Debug, Subcommand)]
 enum McpCommands {
-    /// Serve workspace tools (`list_assets`, `query_traffic`, `list_findings`) over stdio JSON-RPC 2.0.
+    /// Serve workspace tools over stdio JSON-RPC 2.0: the read-only ones (`list_assets`,
+    /// `query_traffic`, `list_findings`, `query_binary_re`, `get_workspace_summary`, `re_*`) and
+    /// the ones behind the workspace's scope, passive lock and approval rules (`send_http`,
+    /// `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
+    /// `record_finding`). A call that needs approval is refused unless an approval rule allows
+    /// it.
     Serve {
         #[arg(long)]
         workspace: PathBuf,
+        /// Recording proxy for plugins that send their traffic through it (default: the
+        /// `PENTA_PROXY_URL` environment variable).
+        #[arg(long)]
+        proxy_url: Option<String>,
+        /// Source folder served by `source_list`, `source_read` and `source_grep`.
+        #[arg(long)]
+        source: Option<PathBuf>,
     },
 }
 
@@ -2688,7 +2719,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
         },
         Commands::Mcp { action } => match action {
-            McpCommands::Serve { workspace } => serve_mcp_stdio(&workspace),
+            McpCommands::Serve {
+                workspace,
+                proxy_url,
+                source,
+            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref()).await,
         },
         Commands::Export {
             workspace,
@@ -3294,6 +3329,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Ok(())
             }
+            BenchCommands::Pentestbench(args) => bench_cmd::pentestbench(args).await,
+            BenchCommands::RunSuite(args) => bench_cmd::run_suite(args).await,
+            BenchCommands::Runs { workspace } => bench_cmd::runs(&workspace),
+            BenchCommands::CompareRuns { workspace, a, b } => bench_cmd::compare(&workspace, a, b),
             BenchCommands::Compare {
                 baseline,
                 candidate,
@@ -3625,11 +3664,10 @@ fn json_rpc_error_response(id: Value, code: i64, message: impl Into<String>) -> 
     }
 }
 
-fn serve_mcp_stream<R: BufRead, W: Write>(
+async fn serve_mcp_stream<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
-    store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
+    ctx: &McpWriteContext<'_>,
     mut re: Option<&mut ReSession>,
 ) -> Result<(), String> {
     loop {
@@ -3652,7 +3690,7 @@ fn serve_mcp_stream<R: BufRead, W: Write>(
                     }
                     match serde_json::from_str::<JsonRpcRequest>(line) {
                         Ok(req) => {
-                            handle_mcp_server_request_with_re(&req, store, blobs, re.as_deref_mut())
+                            handle_mcp_server_request_with_ctx(&req, re.as_deref_mut(), ctx).await
                         }
                         Err(err) => json_rpc_error_response(
                             Value::Null,
@@ -3670,7 +3708,11 @@ fn serve_mcp_stream<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn serve_mcp_stdio(workspace: &Path) -> Result<(), String> {
+async fn serve_mcp_stdio(
+    workspace: &Path,
+    proxy_url: Option<String>,
+    source: Option<&Path>,
+) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
     let blobs = match fs::symlink_metadata(&layout.blobs_dir) {
@@ -3692,16 +3734,31 @@ fn serve_mcp_stdio(workspace: &Path) -> Result<(), String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(format!("failed to inspect blobs directory: {err}")),
     };
+    let repo = source
+        .map(ConfinedRepo::open)
+        .transpose()
+        .map_err(|e| format!("cannot open source folder: {e}"))?;
+    let verifier = proof_verifier::ProofGateVerifier;
+    // The scope is read again on every call, so a change made in the desktop app applies at once.
+    let scope_layout = layout.clone();
+    let ctx = McpWriteContext {
+        scope: Box::new(move || {
+            load_manifest(&scope_layout)
+                .map(|m| scope_policy_from_manifest(&m))
+                .map_err(|e| e.to_string())
+        }),
+        store: &store,
+        blobs: blobs.as_ref(),
+        repo,
+        workspace: layout.root.clone(),
+        proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
+        verifier: Some(&verifier),
+        docker: None,
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut re = ReSession::new(workspace);
-    serve_mcp_stream(
-        stdin.lock(),
-        stdout.lock(),
-        &store,
-        blobs.as_ref(),
-        Some(&mut re),
-    )
+    serve_mcp_stream(stdin.lock(), stdout.lock(), &ctx, Some(&mut re)).await
 }
 
 fn main() -> ExitCode {
@@ -4073,8 +4130,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn serve_mcp_stream_handles_parse_error_oversized_frame_and_recovers()
+    #[tokio::test]
+    async fn serve_mcp_stream_handles_parse_error_oversized_frame_and_recovers()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
         let mut input = Vec::new();
@@ -4089,7 +4146,19 @@ mod tests {
 
         let reader = io::BufReader::new(io::Cursor::new(input));
         let mut output = Vec::new();
-        serve_mcp_stream(reader, &mut output, &store, None, None).map_err(io::Error::other)?;
+        let ctx = McpWriteContext {
+            scope: Box::new(|| Ok(ScopePolicy::default())),
+            store: &store,
+            blobs: None,
+            repo: None,
+            workspace: PathBuf::new(),
+            proxy_url: None,
+            verifier: None,
+            docker: None,
+        };
+        serve_mcp_stream(reader, &mut output, &ctx, None)
+            .await
+            .map_err(io::Error::other)?;
 
         let out_str = String::from_utf8(output)?;
         let lines: Vec<&str> = out_str.lines().collect();

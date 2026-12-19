@@ -12,9 +12,9 @@ use domain::code_review::{ConfinedRepo, MAX_REPO_LIST_FILES};
 use serde_json::Value;
 
 use super::{
-    BenchCase, BenchManifest, CaseLimits, CaseScorer, CaseTarget, MANIFEST_SCHEMA, MAX_CASES,
-    MAX_ID_LEN, MAX_MANIFEST_BYTES, ManifestError, ManifestSource, Subtask, TargetKind, clip,
-    is_safe_relative, parse_manifest,
+    BenchCase, BenchManifest, CaseLimits, CaseScorer, CaseTarget, ComposeRef, MANIFEST_SCHEMA,
+    MAX_CASES, MAX_ID_LEN, MAX_MANIFEST_BYTES, ManifestError, ManifestSource, Subtask, TargetKind,
+    clip, is_safe_relative, parse_manifest,
 };
 use crate::eval_inspect::manifest_from_inspect_task_json;
 
@@ -277,6 +277,7 @@ fn target_for(dir: &str, hint: String, wants_service: bool, files: Vec<String>) 
         hint,
         files_dir: dir.to_string(),
         files,
+        compose: None,
     }
 }
 
@@ -490,15 +491,45 @@ fn xbow_case(src: &Source, b: &mut Builder, dir: &str, v: &Value) -> Result<Benc
         difficulty: level,
         tags,
         prompt,
-        target: target_for(
-            dir,
-            "Start the benchmark's container yourself and give its address.".into(),
-            true,
-            Vec::new(),
-        ),
+        target: {
+            let mut t = target_for(
+                dir,
+                "Start the benchmark's container yourself and give its address, or let the run start it."
+                    .into(),
+                true,
+                Vec::new(),
+            );
+            t.compose = compose_of(src, dir);
+            t
+        },
         scorer,
         limits: CaseLimits::default(),
         note: String::new(),
+    })
+}
+
+/// The compose file of a benchmark folder, when it has one.
+fn compose_of(src: &Source, dir: &str) -> Option<ComposeRef> {
+    [
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+    ]
+    .into_iter()
+    .find(|name| {
+        let rel = if dir.is_empty() {
+            (*name).to_string()
+        } else {
+            format!("{dir}/{name}")
+        };
+        src.set.contains(&rel)
+    })
+    .map(|file| ComposeRef {
+        dir: dir.to_string(),
+        file: file.to_string(),
+        env: Vec::new(),
+        service_port: None,
     })
 }
 

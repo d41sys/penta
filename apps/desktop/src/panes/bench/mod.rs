@@ -19,7 +19,6 @@ mod cases;
 mod compare;
 mod inspect;
 mod launch;
-mod run;
 mod runs;
 mod stats;
 mod store;
@@ -177,10 +176,10 @@ impl State {
     fn push_run(&mut self, mut run: BenchRun) -> u64 {
         self.next_id += 1;
         run.id = self.next_id;
-        store::fit_transcripts(&mut run);
+        workflow::fit_transcripts(&mut run);
         let id = run.id;
         self.runs.push(run);
-        if self.runs.len() > store::MAX_RUNS {
+        if self.runs.len() > workflow::MAX_RUNS {
             self.runs.remove(0);
         }
         self.choose_run(id);

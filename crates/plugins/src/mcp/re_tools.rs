@@ -786,8 +786,7 @@ fn re_edit(s: &mut ReSession, args: Option<&Value>, rename: bool) -> ToolResult 
 #[cfg(test)]
 mod tests {
     use super::super::{
-        JsonRpcRequest, handle_mcp_server_request_with_blobs, handle_mcp_server_request_with_re,
-        screen_mcp_tool_metadata,
+        JsonRpcRequest, handle_mcp_server_request_with_re, screen_mcp_tool_metadata,
     };
     use super::*;
     use domain::WorkspaceStore;
@@ -989,20 +988,21 @@ mod tests {
             method: "tools/list".to_string(),
             params: json!({}),
         };
-        let plain = handle_mcp_server_request_with_blobs(&req, &h.store, None);
+        let plain = handle_mcp_server_request_with_re(&req, &h.store, None, None);
         let plain_names = plain
             .result
             .as_ref()
             .and_then(|r| r["tools"].as_array())
             .map_or(0, Vec::len);
         assert_eq!(plain_names, 5);
-        let no_session = handle_mcp_server_request_with_blobs(
+        let no_session = handle_mcp_server_request_with_re(
             &JsonRpcRequest {
                 method: "tools/call".to_string(),
                 params: json!({ "name": "re_load", "arguments": { "path": "bin/tiny" } }),
                 ..req
             },
             &h.store,
+            None,
             None,
         );
         assert!(no_session.error.is_some());

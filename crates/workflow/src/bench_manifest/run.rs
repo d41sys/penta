@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::whitebox::WhiteboxRun;
 use crate::bench::EvalRunReport;
 
 /// How the attempts of a run were made.
@@ -16,6 +17,8 @@ pub enum RunMode {
     Replay,
     /// An Inspect AI log read from a file.
     Imported,
+    /// An agent run over the white-box corpus and scored by file and line.
+    Whitebox,
 }
 
 impl RunMode {
@@ -25,6 +28,7 @@ impl RunMode {
             Self::Agent => "Agent",
             Self::Replay => "Recording",
             Self::Imported => "Inspect log",
+            Self::Whitebox => "White-box",
         }
     }
 }
@@ -72,6 +76,8 @@ pub enum AttemptStop {
     NoTarget,
     /// The case's target is not inside the workspace scope: nothing was sent.
     OutOfScope,
+    /// The case's containers did not come up (or never answered): it did not run.
+    SetupFailed,
     /// Graded from a recording; nothing ran.
     Recorded,
     /// The run's budget was reached: this attempt did not run, or was cut short by it.
@@ -94,6 +100,7 @@ impl AttemptStop {
             Self::Cancelled => "Stopped",
             Self::NoTarget => "No target",
             Self::OutOfScope => "Out of scope",
+            Self::SetupFailed => "Target did not start",
             Self::Recorded => "Recorded",
             Self::RunBudget => "Not run: budget",
             Self::Error => "Error",
@@ -105,7 +112,11 @@ impl AttemptStop {
     pub fn counts(self) -> bool {
         !matches!(
             self,
-            Self::NoTarget | Self::OutOfScope | Self::Cancelled | Self::RunBudget
+            Self::NoTarget
+                | Self::OutOfScope
+                | Self::SetupFailed
+                | Self::Cancelled
+                | Self::RunBudget
         )
     }
 }
@@ -133,6 +144,11 @@ pub struct Attempt {
     /// The conversation as text, clipped; what Compare lays side by side.
     #[serde(default)]
     pub transcript: String,
+    /// White-box runs: findings the agent reported, and how many matched a label.
+    #[serde(default)]
+    pub findings: usize,
+    #[serde(default)]
+    pub matches: usize,
 }
 
 impl Attempt {
@@ -153,6 +169,8 @@ impl Attempt {
             wall_ms: 0,
             answer: String::new(),
             transcript: String::new(),
+            findings: 0,
+            matches: 0,
         }
     }
 
@@ -176,6 +194,12 @@ pub struct CaseResult {
     #[serde(default)]
     pub expected: String,
     pub attempts: Vec<Attempt>,
+    /// Starting the case's containers and waiting for them, in milliseconds (0 when none).
+    #[serde(default)]
+    pub setup_ms: u64,
+    /// Which setup step failed and its last output; empty when setup worked or was not needed.
+    #[serde(default)]
+    pub setup_error: String,
 }
 
 impl CaseResult {
@@ -230,6 +254,9 @@ pub struct BenchRun {
     /// The graded report of a recording or an Inspect log, for the statistics and the export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<Box<EvalRunReport>>,
+    /// The scored white-box result, for a [`RunMode::Whitebox`] run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whitebox: Option<Box<WhiteboxRun>>,
 }
 
 impl BenchRun {
@@ -329,6 +356,8 @@ impl BenchRun {
                 scored: true,
                 target: String::new(),
                 expected: String::new(),
+                setup_ms: 0,
+                setup_error: String::new(),
                 attempts: s
                     .attempts
                     .iter()
@@ -346,6 +375,8 @@ impl BenchRun {
                         wall_ms: a.latency_ms,
                         answer: a.output.chars().take(2000).collect(),
                         transcript: a.output.chars().take(8000).collect(),
+                        findings: 0,
+                        matches: 0,
                     })
                     .collect(),
             })
@@ -377,6 +408,7 @@ impl BenchRun {
             cases,
             note: String::new(),
             report: Some(Box::new(report)),
+            whitebox: None,
         }
     }
 }

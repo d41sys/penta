@@ -206,6 +206,21 @@ impl SandboxProfile {
             allow_read: Vec::new(),
         }
     }
+
+    /// A profile for the container CLI (`docker compose`) run in `working_dir`.
+    ///
+    /// The CLI only asks the container daemon over its socket, and the OS sandbox hides that
+    /// socket, so it runs without the OS sandbox: the environment is still stripped (see
+    /// [`SandboxProfile::env_allowlist`] for what the CLI needs), the output is capped and the
+    /// time is bounded. The containers themselves are the isolation boundary.
+    #[must_use]
+    pub fn for_container_runtime(working_dir: PathBuf, timeout_secs: u64) -> Self {
+        Self {
+            use_os_sandbox: false,
+            timeout_secs,
+            ..Self::for_workspace(working_dir, None)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

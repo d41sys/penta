@@ -10,10 +10,10 @@ use agent::{HttpLlmBackend, ModelProfile};
 use policy::NoiseProfile;
 use weft::kit::Tone;
 use workflow::{
-    BenchRun, EvalReplayConfig, RunConfig, RunMode, TokenPricing, run_eval_suite_replay,
+    BenchRun, EvalReplayConfig, Job, JobOutcome, OnAttempt, RunBudget, RunConfig, RunMode,
+    TokenPricing, resolve_targets, run_eval_suite_replay, run_job,
 };
 
-use super::run::{self, Job, JobOutcome, OnAttempt};
 use super::runs::{Mode, RunDialog};
 use super::templates::builtin_suite_template;
 use super::{Running, store};
@@ -158,7 +158,7 @@ pub(super) fn plan(app: &App, only_chosen: bool) -> Option<(Vec<String>, usize)>
         .filter(|c| !only_chosen || chosen.as_deref() == Some(c.id.as_str()))
         .map(|c| c.id.clone())
         .collect();
-    let targets = run::resolve_targets(manifest, &ids, &st.case_urls, &st.base_url);
+    let targets = resolve_targets(manifest, &ids, &st.case_urls, &st.base_url);
     let missing = manifest
         .cases
         .iter()
@@ -224,7 +224,7 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
     };
     let manifest = Arc::clone(&import.manifest);
     let targets: BTreeMap<String, String> =
-        run::resolve_targets(&manifest, &ids, &app.bench.case_urls, &app.bench.base_url);
+        resolve_targets(&manifest, &ids, &app.bench.case_urls, &app.bench.base_url);
     let est = estimate_of(&limits, ids.len());
     if est.over() && !d_confirmed(app, &est) {
         if let Some(d) = app.bench.dialog.as_mut() {
@@ -233,6 +233,7 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
         }
         return;
     }
+    let start_targets = app.bench.dialog.as_ref().is_some_and(|d| d.start_targets);
     let total = ids.len() * limits.repetitions;
     let stop = Arc::new(AtomicBool::new(false));
     let started = now_ms();
@@ -305,15 +306,21 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
             run_budget_tokens: limits.run_budget_tokens,
         };
         let job = Job {
-            budget: Arc::new(run::RunBudget::new(&config)),
+            budget: Arc::new(RunBudget::new(&config)),
             manifest: Arc::clone(&manifest),
             case_ids: ids,
             targets,
             config: config.clone(),
             scope,
             noise,
+            lifecycle: start_targets.then(|| workflow::TargetLifecycle {
+                runner: Arc::new(workflow::PolicyComposeRunner::from_environment(&[])),
+                probe: Arc::new(workflow::LoopbackProbe),
+                options: workflow::UpOptions::default(),
+                run_tag: format!("{started:x}"),
+            }),
         };
-        let outcome = run::run_job(job, Arc::new(backend), stop, on_attempt).await;
+        let outcome = run_job(job, Arc::new(backend), stop, on_attempt).await;
         Ok::<_, String>((manifest, config, outcome))
     };
     app.spawn(fut, move |app, _, result| match result {
@@ -448,6 +455,7 @@ fn finished(
         cases: outcome.cases,
         note: outcome.note,
         report: None,
+        whitebox: None,
     };
     add(app, run);
 }

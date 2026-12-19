@@ -598,9 +598,3 @@ fn diff_part(app: &App, cx: &Cx, cache: &Cache, a: &BenchRun, b: &BenchRun) -> E
         )
         .build(t)
 }
-
-/// The conversation of the case `id` in `run`.
-#[cfg(test)]
-pub(super) fn conversation_of(run: &BenchRun, id: &str) -> String {
-    conversation(run.cases.iter().find(|c| c.case_id == id))
-}
