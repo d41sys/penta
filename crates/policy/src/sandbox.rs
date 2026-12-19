@@ -287,7 +287,11 @@ impl SandboxProfile {
 pub struct SandboxOutcome {
     pub backend: SandboxBackend,
     pub exit_code: i32,
-    /// The signal that ended the process, when one did (`exit_code` is then -1).
+    /// The signal that ended the process, when one did (`exit_code` is then -1). Under
+    /// bubblewrap the kernel's signal is not visible: a child that died of signal `n` shows up
+    /// as exit code `128 + n`, and that is read back as the signal. A program that itself exits
+    /// with such a code is indistinguishable there, so the signal is a strong hint, not proof,
+    /// on that backend.
     #[serde(default)]
     pub signal: Option<i32>,
     pub stdout: String,

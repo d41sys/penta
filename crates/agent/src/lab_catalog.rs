@@ -33,13 +33,24 @@ fn root_path() -> String {
     "/".to_string()
 }
 
+/// Whether `banner` contains `want` not followed by more version characters: `Apache/2.4.49`
+/// is in `Apache/2.4.49 (Unix)` but not in `Apache/2.4.490` or `Apache/2.4.49.1`.
+fn has_whole(banner: &str, want: &str) -> bool {
+    banner.match_indices(want).any(|(at, _)| {
+        banner[at + want.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'))
+    })
+}
+
 impl CatalogEntry {
     /// Whether a `Server` header from the running image confirms this entry's version. An
     /// entry with no banner cannot be confirmed.
     #[must_use]
     pub fn confirms(&self, server_header: Option<&str>) -> bool {
         match (&self.banner, server_header) {
-            (Some(want), Some(got)) => got.contains(want.as_str()),
+            (Some(want), Some(got)) => has_whole(got, want),
             _ => false,
         }
     }
@@ -152,6 +163,10 @@ mod tests {
         assert!(e.confirms(Some("Apache/2.4.49 (Unix)")));
         assert!(!e.confirms(Some("Apache/2.4.51 (Unix)")));
         assert!(!e.confirms(None));
+        assert!(e.confirms(Some("Apache/2.4.49")));
+        assert!(!e.confirms(Some("Apache/2.4.490 (Unix)")));
+        assert!(!e.confirms(Some("Apache/2.4.49.1")));
+        assert!(!e.confirms(Some("Apache/2.4.49-rc1")));
         // A product the catalog does not know.
         let other = advisory("log4j-core", "2.0", "2.15.0");
         assert!(matches!(

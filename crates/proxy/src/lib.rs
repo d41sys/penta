@@ -37,6 +37,7 @@ pub mod oast_smtp;
 pub mod param_miner;
 pub mod passive;
 pub mod payloads;
+pub mod poc_identity;
 pub mod privacy_audit;
 pub mod race;
 mod raw_http;
@@ -762,7 +763,7 @@ async fn handle_proxy_request(
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state, conn).await);
     }
-    Ok(forward_http_request(req, state, None, false, conn).await)
+    Ok(forward_http_request(req, state, None, false, false, conn).await)
 }
 
 /// A TLS client that connected straight to the listener: the target host is the ClientHello's
@@ -814,7 +815,7 @@ async fn serve_invisible_tls<S>(
                 prefix: Bytes::from(hello),
                 inner: stream,
             };
-            serve_mitm(client, server_cfg, state, host, port, conn).await;
+            serve_mitm(client, server_cfg, state, host, port, false, conn).await;
         }
         Err(refusal) => {
             record_refusal(&state, &conn, &host, port, &refusal);
@@ -987,6 +988,7 @@ async fn forward_http_request(
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
+    poc_connect: bool,
     conn: job_egress::Conn,
 ) -> Response<Full<Bytes>> {
     let method = req.method().as_str().to_string();
@@ -1011,6 +1013,7 @@ async fn forward_http_request(
         Arc::clone(&state),
         mitm_host,
         upstream_tls,
+        poc_connect,
         &mut guard.in_flight,
         &conn,
     )
@@ -1100,6 +1103,7 @@ async fn forward_http_exchange(
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
+    poc_connect: bool,
     in_flight: &mut InFlightSlot,
     conn: &job_egress::Conn,
 ) -> Response<Full<Bytes>> {
@@ -1207,10 +1211,11 @@ async fn forward_http_exchange(
         .get_all(CRAWLER_TOOL_HEADER)
         .any(|v| v == CRAWLER_TOKEN.as_str());
     req_headers.remove(CRAWLER_TOOL_HEADER);
-    let from_poc = has_poc_identity(&req_headers);
-    if from_poc {
-        req_headers.remove("proxy-authorization");
-    }
+    // A client's proxy credential is the proxy's business: it identifies a PoC run and goes no
+    // further, and it is not recorded.
+    let from_poc =
+        poc_connect || poc_identity::identifies_run(req_headers.get_all("proxy-authorization"));
+    req_headers.remove("proxy-authorization");
     let (parts, body) = req.into_parts();
     let mut req_bytes =
         match read_incoming_body_bounded(&parts.headers, body, MAX_PROXY_BODY_BYTES).await {
@@ -2221,6 +2226,13 @@ async fn handle_connect(
     };
     let host = authority.host().to_string();
     let port = authority.port_u16().unwrap_or(443);
+    // The credential rides on the CONNECT; the requests inside the tunnel carry none.
+    let poc = poc_identity::identifies_run(
+        req.headers()
+            .get_all(hyper::header::PROXY_AUTHORIZATION)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    );
     let plan = match plan_tls_target(&state, &host, port, &conn).await {
         Ok(plan) => plan,
         Err(refusal) => {
@@ -2248,7 +2260,7 @@ async fn handle_connect(
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
             TlsPlan::Mitm(server_cfg) => {
-                serve_mitm(client, server_cfg, state, host, port, conn).await;
+                serve_mitm(client, server_cfg, state, host, port, poc, conn).await;
             }
         }
     });
@@ -2367,6 +2379,7 @@ async fn serve_mitm<S>(
     state: Arc<ProxyState>,
     host: String,
     port: u16,
+    poc: bool,
     conn: job_egress::Conn,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2380,7 +2393,9 @@ async fn serve_mitm<S>(
         let target = target.clone();
         let conn = conn.clone();
         async move {
-            Ok::<_, hyper::Error>(forward_http_request(req, state, Some(target), true, conn).await)
+            Ok::<_, hyper::Error>(
+                forward_http_request(req, state, Some(target), true, poc, conn).await,
+            )
         }
     });
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -2561,25 +2576,6 @@ pub(crate) fn redact_response_with_vault(
 /// Header Penta's browser crawler adds to its requests; the proxy strips it, records the
 /// exchange as crawler traffic and never holds it for interception.
 pub const CRAWLER_TOOL_HEADER: &str = "x-penta-tool";
-
-/// The user name a PoC run puts in its proxy URL. Clients send it as `Proxy-Authorization`;
-/// the proxy strips it and records the exchange as PoC traffic.
-pub const POC_PROXY_USER: &str = "penta-poc";
-
-/// Whether `headers` carry the PoC proxy identity (HTTP basic with [`POC_PROXY_USER`]).
-fn has_poc_identity(headers: &HeaderList) -> bool {
-    use base64::Engine as _;
-    headers.get_all("proxy-authorization").any(|v| {
-        v.strip_prefix("Basic ")
-            .and_then(|b| {
-                base64::engine::general_purpose::STANDARD
-                    .decode(b.trim())
-                    .ok()
-            })
-            .and_then(|raw| String::from_utf8(raw).ok())
-            .is_some_and(|c| c.split(':').next() == Some(POC_PROXY_USER))
-    })
-}
 
 /// Per-process secret value of [`CRAWLER_TOOL_HEADER`], so pages cannot claim to be the crawler.
 pub static CRAWLER_TOKEN: LazyLock<String> = LazyLock::new(|| {
@@ -2963,26 +2959,6 @@ mod traffic_provenance;
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_poc_identity_is_basic_auth_with_the_poc_user_and_nothing_else() {
-        use base64::Engine as _;
-        let basic = |c: &str| {
-            format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(c)
-            )
-        };
-        let with = |value: String| {
-            let mut h = HeaderList::new();
-            h.push("Proxy-Authorization", value);
-            h
-        };
-        assert!(has_poc_identity(&with(basic("penta-poc:run"))));
-        assert!(has_poc_identity(&with(basic("penta-poc:"))));
-        assert!(!has_poc_identity(&with(basic("someone:else"))));
-        assert!(!has_poc_identity(&with("Bearer penta-poc".into())));
-        assert!(!has_poc_identity(&HeaderList::new()));
-    }
     use std::fs;
 
     #[test]

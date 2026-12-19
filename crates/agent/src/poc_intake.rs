@@ -128,6 +128,8 @@ pub enum PocOracle {
     Http { oracle: Oracle },
     /// A process ended the way a bug ends it: a signal, an exit code, or a marker on a stream.
     ProcessExit {
+        /// Under bubblewrap this is read from an exit code of `128 + signal`, which a program
+        /// can also produce on purpose; see `SandboxOutcome::signal`.
         #[serde(default)]
         signal: Option<i32>,
         #[serde(default)]

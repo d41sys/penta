@@ -636,7 +636,11 @@ async fn up(a: UpArgs) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     if let Some(entry) = &catalog_entry {
         // The image tag is a claim; the running service has to say the version too.
-        let banner = match target.ports.first() {
+        let own_port = entry
+            .ports
+            .first()
+            .and_then(|c| target.ports.iter().find(|p| p.container_port == *c));
+        let banner = match own_port {
             Some(p) => server_header(p.host_port).await,
             None => None,
         };
