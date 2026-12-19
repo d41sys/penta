@@ -50,17 +50,17 @@ impl LlmBackend for ScriptedLlm {
         "scripted".into()
     }
 
+    /// Like a replay: old turns are dropped by message count, never summarized.
+    fn supports_summary(&self) -> bool {
+        false
+    }
+
     fn complete<'a>(
         &'a self,
         messages: &'a [AgentMessage],
-        tools: &'a [ToolSchema],
+        _tools: &'a [ToolSchema],
     ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
         Box::pin(async move {
-            // The tool-less request is the loop asking for a checkpoint: this script has none,
-            // so the loop falls back to dropping old turns.
-            if tools.is_empty() {
-                return Err(LlmError::InvalidResponse("no checkpoint scripted".into()));
-            }
             if let Ok(mut seen) = self.seen.lock() {
                 seen.push(messages.to_vec());
             }

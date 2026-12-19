@@ -1015,6 +1015,17 @@ pub async fn run_autonomous_loop_with_vault(
 }
 
 /// The goal of a run: only the autonomous agent works toward one.
+/// The most messages a request keeps before old turns are dropped without a summary. A backend
+/// that can summarize is limited by the context window instead, so the count is only a hard
+/// safety cap there.
+fn history_cap(config: &AutonomousConfig, summarizing: bool) -> usize {
+    if summarizing {
+        config.max_history_messages.saturating_mul(4)
+    } else {
+        config.max_history_messages
+    }
+}
+
 fn effective_goal(options: &AutonomousRunOptions) -> Option<&str> {
     options
         .goal
@@ -1173,12 +1184,8 @@ pub fn preview_request(
         tools,
         mut objective_idx,
     } = prepare_request(config, objective, store, options, &run_nonce);
-    drop_prior_turns(
-        &mut messages,
-        &mut objective_idx,
-        config.max_history_messages,
-    );
-    compact_history(&mut messages, config.max_history_messages);
+    drop_prior_turns(&mut messages, &mut objective_idx, history_cap(config, true));
+    compact_history(&mut messages, history_cap(config, true));
     RequestPreview { messages, tools }
 }
 
@@ -1248,6 +1255,7 @@ pub async fn run_autonomous_loop_with_options(
 
     let limits = backend.limits();
     let keep_tail = (config.max_history_messages / 3).clamp(6, 16);
+    let count_cap = history_cap(config, backend.supports_summary());
     let secrets = ctx.vault.secret_values();
     let mut next_summary_at = 0_usize;
     let mut total_prompt = 0_u64;
@@ -1259,14 +1267,10 @@ pub async fn run_autonomous_loop_with_options(
     let mut stop_reason = StopReason::TurnLimit;
 
     for turn_idx in 0..config.max_turns {
-        drop_prior_turns(
-            &mut messages,
-            &mut objective_idx,
-            config.max_history_messages,
-        );
+        drop_prior_turns(&mut messages, &mut objective_idx, count_cap);
         // The model writes a summary only when the request nears the window; the message
-        // count alone drops old turns for free (`compact_history` below). A failed summary is
-        // not retried until the history has grown by a tail's worth.
+        // count is a hard cap that drops old turns for free (`compact_history` below). A
+        // failed summary is not retried until the history has grown by a tail's worth.
         if messages.len() >= next_summary_at
             && compaction::needs_compaction(&messages, &tools, &limits)
         {
@@ -1293,7 +1297,7 @@ pub async fn run_autonomous_loop_with_options(
             total_prompt = total_prompt.saturating_add(usage.prompt_tokens);
             total_completion = total_completion.saturating_add(usage.completion_tokens);
         }
-        compact_history(&mut messages, config.max_history_messages);
+        compact_history(&mut messages, count_cap);
         if is_cancelled() {
             stop_reason = StopReason::Cancelled;
             break;

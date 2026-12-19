@@ -847,7 +847,7 @@ async fn message_count_alone_never_asks_the_model_for_a_summary() -> TestResult 
     .await?;
     assert_eq!(summary.stop_reason, StopReason::Answered);
     assert_eq!(summary_requests(&backend), 0);
-    assert!(backend.requests().iter().all(|(m, _)| m.len() <= 12));
+    assert!(backend.requests().iter().all(|(m, _)| m.len() <= 8 * 4 + 2));
     Ok(())
 }
 
@@ -1010,4 +1010,67 @@ fn an_override_below_the_default_floor_is_sent_as_given() {
         LlmPool::new(vec![entry], BreakerRegistry::new()).limits(),
         limits
     );
+}
+
+#[tokio::test]
+async fn a_summarizing_backend_reaches_the_summary_with_the_default_config() -> TestResult {
+    let env = Env::new("127.0.0.1:9")?;
+    let main_turns = AtomicUsize::new(0);
+    let backend = Scripted::new(move |_, _, tools| {
+        if is_summary_request(tools) {
+            return reply("## Targets and scope\nlab", vec![]);
+        }
+        let n = main_turns.fetch_add(1, Ordering::Relaxed);
+        if n < 40 {
+            reply(
+                "",
+                vec![call(
+                    &format!("t{n}"),
+                    "knowledge_lookup",
+                    json!({ "query": "injection", "limit": 20 }),
+                )],
+            )
+        } else {
+            reply("done", vec![])
+        }
+    })
+    .with_context(6_000);
+    let default = AutonomousConfig::new("default-config");
+    let mut config = default.clone();
+    config.max_turns = 50;
+    assert_eq!(config.max_history_messages, default.max_history_messages);
+    let events: Arc<Mutex<Vec<AgentRunEvent>>> = Arc::default();
+    let sink = Arc::clone(&events);
+    let summary = run_autonomous_loop_with_options(
+        &backend,
+        &config,
+        "Probe",
+        &env.ctx(),
+        &AutonomousRunOptions {
+            on_event: Some(Arc::new(move |e| {
+                if let Ok(mut events) = sink.lock() {
+                    events.push(e);
+                }
+            })),
+            ..AutonomousRunOptions::default()
+        },
+    )
+    .await?;
+    assert_eq!(summary.stop_reason, StopReason::Answered);
+    assert!(
+        events
+            .lock()
+            .map_err(|_| "poisoned")?
+            .iter()
+            .any(|e| matches!(e, AgentRunEvent::Compacted(r) if r.summarized)),
+        "the 80% summary never ran"
+    );
+    // The hard cap is four times the default history length.
+    assert!(
+        backend
+            .requests()
+            .iter()
+            .all(|(m, _)| m.len() <= default.max_history_messages * 4 + 2)
+    );
+    Ok(())
 }
