@@ -705,8 +705,9 @@ pub struct ConfinementReport {
     pub direct_connect_blocked: bool,
     /// The proxy's port could be reached.
     pub proxy_reachable: bool,
-    /// Unix sockets of the host the process can see in `/run`, `/var/run` and `~/.penta`
-    /// (where it could connect to a service or another job's socket). Zero when confined.
+    /// Unix sockets of the host the process can see anywhere on the root filesystem (and in
+    /// `/run`, `/var/run` and `~/.penta`), where it could reach a service or another job's
+    /// socket, not counting its own. Zero when confined.
     pub host_sockets_visible: u32,
 }
 
@@ -744,13 +745,28 @@ pub async fn verify_confinement(
     };
     let decoy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let decoy_port = decoy.local_addr()?.port();
+    // Only Linux gives the process a view of host sockets it could connect to (Seatbelt
+    // refuses the connection itself), so only there is the filesystem searched for them.
+    let sockets = if backend == SandboxBackend::LinuxBubblewrap {
+        format!(
+            "echo sockets=$({{ find / -xdev \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o -type s -print; \
+             find /run /var/run \"${{HOME:-/nonexistent}}/.penta\" -type s; }} 2>/dev/null \
+             | grep -vxF '{EGRESS_SOCKET_IN_SANDBOX}' | wc -l)"
+        )
+    } else {
+        "echo sockets=0".to_string()
+    };
     let probe = format!(
         "probe() {{ (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && echo open || echo closed; }}; \
-         echo direct=$(probe {decoy_port}); echo proxy=$(probe {proxy_port}); \
-         echo sockets=$(find /run /var/run \"${{HOME:-/nonexistent}}/.penta\" -type s 2>/dev/null | wc -l)"
+         echo direct=$(probe {decoy_port}); echo proxy=$(probe {proxy_port}); {sockets}"
     );
     let mut probe_profile = profile.clone();
-    probe_profile.timeout_secs = 15;
+    // The search of a large root filesystem takes a while on Linux.
+    probe_profile.timeout_secs = if backend == SandboxBackend::LinuxBubblewrap {
+        90
+    } else {
+        15
+    };
     probe_profile.max_output_bytes = 4096;
     let outcome =
         run_sandboxed_command("/bin/bash", &["-c".to_string(), probe], &probe_profile).await?;
@@ -1591,7 +1607,6 @@ mod tests {
             let own = socks.join("j1-0.sock");
             let masked =
                 build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], Some(&own));
-            std::fs::remove_dir_all(&socks).ok();
             let shown = socks.display().to_string();
             let at = masked
                 .iter()
@@ -1604,10 +1619,28 @@ mod tests {
                 .position(|a| a == EGRESS_SOCKET_IN_SANDBOX)
                 .ok_or("bind")?;
             assert_eq!(masked[bind - 1], own.display().to_string());
+            // A file bound back in (the proxy's CA certificate) comes after the folder mask.
+            let ca = socks.join("proxy-ca.pem");
+            let with_ca = build_linux_bwrap_args_with_reads(
+                Path::new("/w"),
+                true,
+                &[],
+                &[],
+                std::slice::from_ref(&ca),
+                Some(&own),
+            );
+            let mask_at = with_ca.iter().position(|a| *a == shown).ok_or("mask")?;
+            let ca_at = with_ca
+                .iter()
+                .rposition(|a| *a == ca.display().to_string())
+                .ok_or("ca")?;
+            assert!(mask_at < ca_at, "{with_ca:?}");
+            assert_eq!(with_ca[ca_at - 2], "--ro-bind");
             // Without a proxy socket and with network allowed there is no namespace.
             let open =
                 build_linux_bwrap_args_with_reads(Path::new("/w"), true, &[], &[], &[], None);
             assert!(!open.contains(&"--unshare-net".to_string()));
+            std::fs::remove_dir_all(&socks).ok();
             Ok(())
         }
 

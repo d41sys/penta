@@ -74,7 +74,7 @@ async fn sandboxed_tool_reaches_only_its_job_socket_through_the_relay()
                 job_id: "job-linux".to_string(),
                 tool_call_id: Some("call-1".to_string()),
             },
-            false,
+            &[],
             &dir,
             Path::new(env!("CARGO_BIN_EXE_cli")),
         )
@@ -86,7 +86,7 @@ async fn sandboxed_tool_reaches_only_its_job_socket_through_the_relay()
             job_id: "job-other".to_string(),
             tool_call_id: None,
         },
-        false,
+        &[],
         &dir,
     )?;
     let other_path = other.path().ok_or("unix binding")?.display().to_string();
@@ -125,6 +125,16 @@ echo HOSTSOCKETS=$(find /run /var/run -type s 2>/dev/null | wc -l)
         rows.iter()
             .all(|r| r.tool_call_id.as_deref() == Some("call-1"))
     );
+
+    // The pre-run probe holds, and notices a host socket anywhere on the root filesystem.
+    let clean = policy::verify_confinement(&profile).await?;
+    assert!(clean.holds(), "{clean:?}");
+    let stray =
+        std::path::PathBuf::from(format!("/var/tmp/penta-stray-{}.sock", std::process::id()));
+    let _listener = std::os::unix::net::UnixListener::bind(&stray)?;
+    let seen = policy::verify_confinement(&profile).await?;
+    std::fs::remove_file(&stray).ok();
+    assert!(seen.host_sockets_visible >= 1 && !seen.holds(), "{seen:?}");
     running.shutdown();
     std::fs::remove_dir_all(&dir).ok();
     Ok(())

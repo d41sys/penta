@@ -20,6 +20,8 @@ pub enum EgressDecision {
     BlockedDnsPin,
     BlockedEngagement,
     UpstreamError,
+    /// The client went away before the proxy had an upstream address to dial.
+    ClientAbortedBeforeConnect,
 }
 
 impl EgressDecision {
@@ -31,6 +33,7 @@ impl EgressDecision {
             Self::BlockedDnsPin => "blocked_dns_pin",
             Self::BlockedEngagement => "blocked_engagement",
             Self::UpstreamError => "upstream_error",
+            Self::ClientAbortedBeforeConnect => "client_aborted_before_connect",
         }
     }
 }

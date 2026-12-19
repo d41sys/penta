@@ -1485,11 +1485,7 @@ fn start_job(app: &mut App, p: Pending) {
                     // A tool that must use the proxy gets its own route to it, so what it sends
                     // is logged with the job (and, on Linux, it has no other way out).
                     let route = match proxy {
-                        Some(_) => {
-                            job_host
-                                .job_egress(&format!("plugin-job-{id}"), false)
-                                .await
-                        }
+                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}"), &[]).await,
                         None => None,
                     };
                     let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);
@@ -1544,11 +1540,7 @@ fn start_job(app: &mut App, p: Pending) {
                 }
                 Start::Binary { exe, args, proxy } => {
                     let route = match proxy {
-                        Some(_) => {
-                            job_host
-                                .job_egress(&format!("plugin-job-{id}"), false)
-                                .await
-                        }
+                        Some(_) => job_host.job_egress(&format!("plugin-job-{id}"), &[]).await,
                         None => None,
                     };
                     let proxy = route.as_ref().map(|r| r.proxy_url.clone()).or(proxy);

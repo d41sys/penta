@@ -500,13 +500,14 @@ fn gate_argv(
 /// that declares no effect counts as `read` when its risk is passive and as `mutate` otherwise.
 ///
 /// The engagement's `rules` decide what each class gets. What a manifest says about itself can
-/// only raise the class: a host process counts as `read` only when the command line is also one
-/// of the known read-only programs, whatever its manifest declares.
+/// only raise the class unless the run is `confined`: a host process counts as `read` only
+/// when the command line is also one of the known read-only programs.
 fn gate_effect(
     action: &PluginAction,
     program: &str,
     args: &[String],
     rules: &EffectRules,
+    confined: bool,
     policy: &ScopePolicy,
     approved: bool,
 ) -> Result<(), RunnerError> {
@@ -514,8 +515,13 @@ fn gate_effect(
         ActionRisk::Passive => EffectClass::Read,
         ActionRisk::Active | ActionRisk::Intrusive => EffectClass::Mutate,
     });
-    let observed = classify_shell(&quote_command(program, args)).0;
-    let declared = declared.max(observed);
+    // Inside an OS sandbox that holds the tool off the network (or to the proxy) and writes
+    // only to its own run folder, what the manifest says about itself is believed.
+    let declared = if confined {
+        declared
+    } else {
+        declared.max(classify_shell(&quote_command(program, args)).0)
+    };
     let verdict = evaluate_effect(
         &ToolAction::Plugin {
             manifest_effect: Some(declared),
@@ -1574,10 +1580,9 @@ pub fn plan_host_action(
     if let Some(target) = &program_target {
         gate_argv(&target.display().to_string(), &args, policy, approved)?;
     }
-    gate_effect(action, &program, &args, effects, policy, approved)?;
-
     let host = manifest.runtime.host.as_ref();
-    let cwd = match host.map(|h| h.cwd).unwrap_or_default() {
+    let cwd_kind = host.map(|h| h.cwd).unwrap_or_default();
+    let cwd = match cwd_kind {
         crate::manifest::HostCwd::Run => dirs.run_dir.clone(),
         crate::manifest::HostCwd::Source => dirs
             .source_dir
@@ -1591,6 +1596,12 @@ pub fn plan_host_action(
         .iter()
         .any(|r| r.tool == crate::manifest::RequiredTool::Docker);
     let sandbox = detect_sandbox_backend(!needs_docker);
+    let confined = match manifest.runtime.network.as_str() {
+        "none" => sandbox != SandboxBackend::RestrictedSubprocess,
+        "proxy_required" => proxy_only_enforced(sandbox),
+        _ => false,
+    } && cwd_kind == crate::manifest::HostCwd::Run;
+    gate_effect(action, &program, &args, effects, confined, policy, approved)?;
     let mut plan = finish_host_plan(
         manifest,
         action_name,

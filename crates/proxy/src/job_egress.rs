@@ -10,7 +10,9 @@ use bytes::Bytes;
 use domain::{Actor, EgressLogRow, EventBus, EventKind, WorkspaceStore};
 use http_body_util::Full;
 use hyper::Response;
-use policy::{EgressConfinement, EgressDecision, EgressRecord, EgressSink, EgressTag, JobPins};
+use policy::{
+    EgressConfinement, EgressDecision, EgressRecord, EgressSink, EgressTag, JobPins, ScopePolicy,
+};
 use serde_json::json;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::oneshot;
@@ -21,9 +23,14 @@ use crate::{ProxyState, RunningProxy, now_ms, serve_listener_connection};
 #[derive(Debug)]
 pub(crate) struct JobConn {
     pub tag: EgressTag,
-    /// The job may reach the system allowlist (model API hosts).
-    pub allow_system: bool,
+    /// The hosts this job may reach whatever the engagement scope says (its model API), on
+    /// port 443 only; `None` when it has none.
+    pub system_allow: Option<ScopePolicy>,
     pub pins: JobPins,
+}
+
+fn system_policy(hosts: &[String]) -> Option<ScopePolicy> {
+    (!hosts.is_empty()).then(|| ScopePolicy::new(hosts.to_vec(), Vec::new(), false))
 }
 
 /// `None` for a connection that did not come through a job socket.
@@ -167,12 +174,13 @@ impl Drop for JobSocket {
 impl RunningProxy {
     /// Listen on a new Unix socket in `dir` (created owner-only) for the job `tag`. Every
     /// connection on it is served like one on the proxy port, but is logged with the job and
-    /// tool call, and its DNS answers are pinned for the life of the job. `allow_system` lets
-    /// the job reach the proxy's system allowlist (model API hosts).
+    /// tool call, and its DNS answers are pinned for the life of the job. `system_hosts` are the
+    /// hosts the job may reach on port 443 whatever the engagement scope says (its model API):
+    /// a blind TLS tunnel, DNS-pinned against private addresses, logged as `system`.
     pub fn bind_job_socket(
         &self,
         tag: EgressTag,
-        allow_system: bool,
+        system_hosts: &[String],
         dir: &Path,
     ) -> std::io::Result<JobSocket> {
         std::fs::create_dir_all(dir)?;
@@ -196,7 +204,7 @@ impl RunningProxy {
         }
         let conn = Arc::new(JobConn {
             tag,
-            allow_system,
+            system_allow: system_policy(system_hosts),
             pins: JobPins::default(),
         });
         let state = Arc::clone(&self.state);
@@ -229,13 +237,13 @@ impl RunningProxy {
     pub async fn bind_job_port(
         &self,
         tag: EgressTag,
-        allow_system: bool,
+        system_hosts: &[String],
     ) -> std::io::Result<JobSocket> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let conn = Arc::new(JobConn {
             tag,
-            allow_system,
+            system_allow: system_policy(system_hosts),
             pins: JobPins::default(),
         });
         let state = Arc::clone(&self.state);
@@ -283,12 +291,12 @@ impl RunningProxy {
     pub async fn confine_job(
         &self,
         tag: EgressTag,
-        allow_system: bool,
+        system_hosts: &[String],
         socket_dir: &Path,
         relay_helper: &Path,
     ) -> std::io::Result<JobEgress> {
         if cfg!(target_os = "linux") {
-            let socket = self.bind_job_socket(tag.clone(), allow_system, socket_dir)?;
+            let socket = self.bind_job_socket(tag.clone(), system_hosts, socket_dir)?;
             let confinement = EgressConfinement {
                 tag,
                 host_socket: socket.path().map(Path::to_path_buf),
@@ -300,7 +308,7 @@ impl RunningProxy {
                 proxy_url: format!("http://{}", self.addr),
             })
         } else {
-            let socket = self.bind_job_port(tag, allow_system).await?;
+            let socket = self.bind_job_port(tag, system_hosts).await?;
             let proxy_url = socket
                 .addr()
                 .map_or_else(String::new, |addr| format!("http://{addr}"));

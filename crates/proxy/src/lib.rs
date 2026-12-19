@@ -352,22 +352,12 @@ pub struct ProxyStartOptions {
     pub upstream_tls: UpstreamTlsConfig,
     /// Also told of every egress decision, besides the workspace store that always keeps them.
     pub egress_sink: Option<Arc<dyn EgressSink>>,
-    /// Hosts (`api.example.com`, `*.example.com`) that jobs bound with `allow_system` reach
-    /// whatever the engagement scope says: the model API an agent needs. Blind TLS tunnel,
-    /// DNS-pinned against private addresses, logged as `system`.
-    pub system_allow_hosts: Vec<String>,
 }
 
 impl ProxyStartOptions {
     #[must_use]
     pub fn with_egress_sink(mut self, sink: Arc<dyn EgressSink>) -> Self {
         self.egress_sink = Some(sink);
-        self
-    }
-
-    #[must_use]
-    pub fn with_system_allow_hosts(mut self, hosts: Vec<String>) -> Self {
-        self.system_allow_hosts = hosts;
         self
     }
 
@@ -432,8 +422,6 @@ struct ProxyState {
     listen_port: u16,
     egress_store: job_egress::StoreSink,
     egress_extra: Option<Arc<dyn EgressSink>>,
-    /// The system allowlist as a scope; empty when none is configured.
-    system_allow: ScopePolicy,
 }
 
 impl ProxyState {
@@ -692,7 +680,6 @@ pub async fn start_proxy_with_options(
             bus: bus_for_log,
         },
         egress_extra: options.egress_sink,
-        system_allow: ScopePolicy::new(options.system_allow_hosts, Vec::new(), false),
     });
     let running_state = Arc::clone(&state);
 
@@ -1078,6 +1065,19 @@ impl Drop for EgressGuard {
         let Some((host, port, path)) = &self.target else {
             return;
         };
+        // Once the name was resolved the dial had started; before that nothing left the proxy.
+        let addrs = self.in_flight.pinned();
+        let (decision, reason) = if addrs.is_empty() {
+            (
+                EgressDecision::ClientAbortedBeforeConnect,
+                "the client closed the connection before the proxy connected upstream",
+            )
+        } else {
+            (
+                EgressDecision::UpstreamError,
+                "the client closed the connection before the exchange finished",
+            )
+        };
         self.state.record_egress(
             &self.conn,
             job_egress::Seen {
@@ -1085,11 +1085,9 @@ impl Drop for EgressGuard {
                 host,
                 port: *port,
                 path: Some(path.split(['?', '#']).next().unwrap_or(path)),
-                decision: EgressDecision::UpstreamError,
-                reason: Some(
-                    "the client closed the connection before the exchange finished".to_string(),
-                ),
-                addrs: self.in_flight.pinned(),
+                decision,
+                reason: Some(reason.to_string()),
+                addrs,
                 system: false,
                 traffic_id: self.in_flight.traffic_id(),
             },
@@ -2303,17 +2301,21 @@ async fn plan_tls_target(
 ) -> Result<TlsPlan, Refusal> {
     let pipeline = state.pipeline_snapshot();
     let host_port = format!("{host}:{port}");
+    let policy = state.scope_for(conn);
+    // The engagement ending ends everything a job can reach, its model API included.
+    if let Some(reason) = engagement_over(&policy) {
+        return Err(Refusal::Engagement(reason));
+    }
     if let Some(job) = conn
-        && job.allow_system
-        && state.system_allow.in_scope(&host_port)
+        && port == 443
+        && job
+            .system_allow
+            .as_ref()
+            .is_some_and(|hosts| hosts.in_scope(&host_port))
     {
         return connect_system(state, host, port)
             .await
             .map(TlsPlan::SystemTunnel);
-    }
-    let policy = state.scope_for(conn);
-    if let Some(reason) = engagement_over(&policy) {
-        return Err(Refusal::Engagement(reason));
     }
     // A job's connection is never tunneled unpinned: it is decrypted like any in-scope one, so
     // its address is pinned and checked.

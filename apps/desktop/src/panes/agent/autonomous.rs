@@ -816,7 +816,7 @@ async fn run_autonomous_task(req: RunRequest) {
     let pacer = Arc::new(host.pacer.lock().await.clone());
     // The run's own port on the proxy: what the agent sends is logged with the run.
     let job = host
-        .job_port(&format!("agent-{chat_id}-{}", now_ms()))
+        .job_port(&format!("agent-{chat_id}-{}", now_ms()), &[])
         .await;
     let proxy_url = match &job {
         Some(job) => job.addr().map(|a| format!("http://{a}")),

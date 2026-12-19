@@ -106,7 +106,7 @@ async fn allowed_request_is_logged_with_job_call_and_history_row()
     .await?;
     let socket = h
         .proxy
-        .bind_job_socket(tag("job-ok", "call-1"), false, &h.dir)?;
+        .bind_job_socket(tag("job-ok", "call-1"), &[], &h.dir)?;
 
     let resp = send_over_socket(
         socket.path().ok_or("unix binding")?,
@@ -180,7 +180,7 @@ async fn every_branch_writes_exactly_one_record() -> Result<(), Box<dyn std::err
         },
     ];
     for case in &cases {
-        let socket = h.proxy.bind_job_socket(tag(case.job, "c"), false, &h.dir)?;
+        let socket = h.proxy.bind_job_socket(tag(case.job, "c"), &[], &h.dir)?;
         send_over_socket(socket.path().ok_or("unix binding")?, &case.request).await?;
         let rows = h.store.egress_for_job(case.job)?;
         assert_eq!(rows.len(), 1, "{}: {rows:?}", case.job);
@@ -190,7 +190,7 @@ async fn every_branch_writes_exactly_one_record() -> Result<(), Box<dyn std::err
     }
 
     // Invisible TLS to an out-of-scope name is refused and logged once.
-    let socket = h.proxy.bind_job_socket(tag("tls", "c"), false, &h.dir)?;
+    let socket = h.proxy.bind_job_socket(tag("tls", "c"), &[], &h.dir)?;
     let stream = UnixStream::connect(socket.path().ok_or("unix binding")?).await?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -213,9 +213,7 @@ async fn a_job_running_past_the_engagement_is_cut_off() -> Result<(), Box<dyn st
     let lab = lab_server().await?;
     let expired = ScopePolicy::new(vec![lab.to_string()], vec![], true).with_expiry(1);
     let h = harness("expired", expired).await?;
-    let socket = h
-        .proxy
-        .bind_job_socket(tag("job-late", "c"), false, &h.dir)?;
+    let socket = h.proxy.bind_job_socket(tag("job-late", "c"), &[], &h.dir)?;
     let resp = send_over_socket(
         socket.path().ok_or("unix binding")?,
         &get(&format!("http://{lab}/"), &lab.to_string()),
@@ -233,7 +231,7 @@ async fn a_job_running_past_the_engagement_is_cut_off() -> Result<(), Box<dyn st
     // The same engagement over a CONNECT.
     let socket = h
         .proxy
-        .bind_job_socket(tag("job-late-tls", "c"), false, &h.dir)?;
+        .bind_job_socket(tag("job-late-tls", "c"), &[], &h.dir)?;
     send_over_socket(
         socket.path().ok_or("unix binding")?,
         "CONNECT x.example:443 HTTP/1.1\r\nHost: x.example:443\r\nConnection: close\r\n\r\n",
@@ -290,12 +288,13 @@ async fn system_allowlist_is_per_job_and_still_checks_the_address()
         BlobStore::open(dir.join("blobs"))?,
         EventBus::new(),
         "job-egress",
-        ProxyStartOptions::default().with_system_allow_hosts(vec!["localhost".to_string()]),
+        ProxyStartOptions::default(),
     )
     .await?;
     let connect =
         "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\nConnection: close\r\n\r\n";
-    for (job, system) in [("plain", false), ("agent", true)] {
+    let localhost = ["localhost".to_string()];
+    for (job, system) in [("plain", &[][..]), ("agent", &localhost[..])] {
         let socket = proxy.bind_job_socket(tag(job, "c"), system, &dir)?;
         let resp = send_over_socket(socket.path().ok_or("unix binding")?, connect).await?;
         assert!(resp.contains("403"), "{job}: {resp}");
@@ -345,7 +344,7 @@ async fn sandboxed_tool_can_only_reach_its_job_port() -> Result<(), Box<dyn std:
     .await?;
     let job = h
         .proxy
-        .bind_job_port(tag("job-sandbox", "call-7"), false)
+        .bind_job_port(tag("job-sandbox", "call-7"), &[])
         .await?;
     let port = job.addr().ok_or("tcp binding")?.port();
 
@@ -399,9 +398,7 @@ async fn a_job_is_never_passed_through_out_of_scope() -> Result<(), Box<dyn std:
     .await?;
     h.proxy
         .update_job_scope(ScopePolicy::new(vec![lab.to_string()], vec![], true));
-    let job = h
-        .proxy
-        .bind_job_socket(tag("job-pt", "c1"), false, &h.dir)?;
+    let job = h.proxy.bind_job_socket(tag("job-pt", "c1"), &[], &h.dir)?;
     let path = job.path().ok_or("unix binding")?;
 
     let ok = send_over_socket(path, &get(&format!("http://{lab}/a"), &lab.to_string())).await?;
@@ -459,7 +456,7 @@ async fn a_request_the_client_abandons_still_gets_an_egress_row()
     .await?;
     let job = h
         .proxy
-        .bind_job_socket(tag("job-gone", "c1"), false, &h.dir)?;
+        .bind_job_socket(tag("job-gone", "c1"), &[], &h.dir)?;
     let path = job.path().ok_or("unix binding")?;
     let mut client = UnixStream::connect(path).await?;
     client
@@ -478,7 +475,43 @@ async fn a_request_the_client_abandons_still_gets_an_egress_row()
     }
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].path.as_deref(), Some("/slow"));
-    assert_ne!(rows[0].decision, "allowed");
+    assert_eq!(rows[0].decision, "upstream_error");
+    h.proxy.shutdown();
+    std::fs::remove_dir_all(&h.dir).ok();
+    Ok(())
+}
+
+/// A job's system hosts are reached on port 443 only, and not at all once the engagement ends.
+#[tokio::test]
+async fn system_hosts_need_port_443_and_a_running_engagement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = harness(
+        "system-limits",
+        ScopePolicy::new(vec!["lab.example".to_string()], vec![], false),
+    )
+    .await?;
+    let localhost = ["localhost".to_string()];
+    let dial = |job: &'static str, authority: &'static str| {
+        let h = &h;
+        let localhost = &localhost;
+        async move {
+            let socket = h.proxy.bind_job_socket(tag(job, "c"), localhost, &h.dir)?;
+            let connect = format!(
+                "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            );
+            send_over_socket(socket.path().ok_or("unix binding")?, &connect).await?;
+            Ok::<_, Box<dyn std::error::Error>>(h.store.egress_for_job(job)?)
+        }
+    };
+    let rows = dial("odd-port", "localhost:8443").await?;
+    assert_eq!(rows[0].decision, "blocked_scope", "{rows:?}");
+    assert!(!rows[0].system);
+
+    h.proxy.update_job_scope(
+        ScopePolicy::new(vec!["lab.example".to_string()], vec![], false).with_expiry(1),
+    );
+    let rows = dial("ended", "localhost:443").await?;
+    assert_eq!(rows[0].decision, "blocked_engagement", "{rows:?}");
     h.proxy.shutdown();
     std::fs::remove_dir_all(&h.dir).ok();
     Ok(())

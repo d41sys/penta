@@ -237,7 +237,10 @@ impl Host {
                 ));
             }
             let listen_addr = load_listener(&store)?.listen_addr()?;
-            let policy = proxy_scope(&store, &*scope.lock().await);
+            // The scope lock comes before the proxy lock, as everywhere a scope change is pushed
+            // to the proxy; held to the end so a change made meanwhile is not lost.
+            let scope_guard = scope.lock().await;
+            let policy = proxy_scope(&store, &scope_guard);
             let store_for_scope = store.clone();
             let cfg = ProxyConfig {
                 listen_addr: listen_addr.to_string(),
@@ -259,14 +262,11 @@ impl Host {
                     .with_ca_dir(proxy_ca_dir(&workspace_dir))
                     .with_passthrough_out_of_scope(true)
                     .with_routing(ListenerRouting::default())
-                    .with_pipeline(pipeline)
-                    .with_system_allow_hosts(
-                        MODEL_API_HOSTS.iter().map(|h| (*h).to_string()).collect(),
-                    ),
+                    .with_pipeline(pipeline),
             )
             .await
             .map_err(|e| e.to_string())?;
-            push_scope(&running, &store_for_scope, &*scope.lock().await);
+            push_scope(&running, &store_for_scope, &scope_guard);
             restore_intercept_rules(&workspace_dir, &running.intercept);
             let addr = running.addr.to_string();
             *guard = Some(running);
@@ -670,7 +670,11 @@ impl Host {
     /// A loopback port of the running proxy that belongs to one job: what connects through it
     /// is logged with `job_id`. `None` while the proxy is not running. Keep the socket alive for
     /// the life of the job.
-    pub(crate) async fn job_port(&self, job_id: &str) -> Option<proxy::JobSocket> {
+    pub(crate) async fn job_port(
+        &self,
+        job_id: &str,
+        system_hosts: &[String],
+    ) -> Option<proxy::JobSocket> {
         let guard = self.proxy.lock().await;
         let running = guard.as_ref()?;
         running
@@ -679,7 +683,7 @@ impl Host {
                     job_id: job_id.to_string(),
                     tool_call_id: None,
                 },
-                false,
+                system_hosts,
             )
             .await
             .ok()
@@ -691,7 +695,7 @@ impl Host {
     pub(crate) async fn job_egress(
         &self,
         job_id: &str,
-        allow_system: bool,
+        system_hosts: &[String],
     ) -> Option<proxy::JobEgress> {
         let guard = self.proxy.lock().await;
         let running = guard.as_ref()?;
@@ -702,7 +706,7 @@ impl Host {
                     job_id: job_id.to_string(),
                     tool_call_id: None,
                 },
-                allow_system,
+                system_hosts,
                 &job_socket_dir(),
                 &helper,
             )
@@ -863,24 +867,6 @@ pub(crate) fn push_scope(running: &RunningProxy, store: &WorkspaceStore, scope: 
     running.update_scope(proxy_scope(store, scope));
     running.update_job_scope(scope.clone());
 }
-
-/// The model API hosts a job that is allowed system hosts may reach. Everything else a job
-/// sends goes through the engagement's scope.
-const MODEL_API_HOSTS: &[&str] = &[
-    "api.anthropic.com",
-    "api.openai.com",
-    "chatgpt.com",
-    "auth.openai.com",
-    "generativelanguage.googleapis.com",
-    "openrouter.ai",
-    "api.mistral.ai",
-    "api.x.ai",
-    "api.deepseek.com",
-    "api.githubcopilot.com",
-    "statsig.anthropic.com",
-    "console.anthropic.com",
-    "claude.ai",
-];
 
 /// The listener fields of the saved `proxy_listener_json` this front end applies.
 #[derive(Deserialize)]
@@ -1348,6 +1334,58 @@ mod unapplied_tests {
             .await
             .unwrap_err();
         assert!(refused.contains("upstream proxy rules"), "{refused}");
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Starting the proxy and saving the scope at the same moment must not deadlock: both take
+    /// the scope lock and the proxy lock, in the same order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn starting_the_proxy_while_the_scope_is_saved_does_not_deadlock() {
+        let dir = std::env::temp_dir().join(format!("penta-weft-lockorder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || Host::open(&dir)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        host.store
+            .set_kv(
+                LISTENER_KV,
+                &format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#),
+                1,
+            )
+            .unwrap();
+        let both = async {
+            for round in 0..10 {
+                let (started, saved) = tokio::join!(
+                    host.start_proxy(),
+                    host.update_scope(vec![format!("lab{round}.example")], vec![], false)
+                );
+                started.unwrap();
+                saved.unwrap();
+                // The next round starts a proxy on a free port again.
+                host.stop_proxy().await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), both)
+                .await
+                .is_ok(),
+            "start_proxy and update_scope deadlocked"
+        );
+        host.stop_proxy().await;
         tokio::task::spawn_blocking(move || drop(host))
             .await
             .unwrap();

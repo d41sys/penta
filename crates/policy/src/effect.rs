@@ -245,9 +245,8 @@ fn percent_decoded(text: &str) -> String {
     once(&once(text))
 }
 
-/// The risky word `path` names: a short word (`pay`, `drop`) as a whole word, a longer one
-/// anywhere (`deleteUser`, `account_delete`, `removeall`). Words split at punctuation and at
-/// camel-case humps.
+/// The risky word `path` names, as a whole word: words split at punctuation and at camel-case
+/// humps (`deleteUser`, `account_delete`), not inside a longer word (`removable`).
 fn risky_word(path: &str) -> Option<&'static str> {
     let decoded = percent_decoded(path);
     let mut spaced = String::with_capacity(decoded.len() + 8);
@@ -259,16 +258,14 @@ fn risky_word(path: &str) -> Option<&'static str> {
         prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
         spaced.push(c.to_ascii_lowercase());
     }
-    let squashed: String = spaced.chars().filter(char::is_ascii_alphanumeric).collect();
-    RISKY_PATH_WORDS.iter().copied().find(|word| {
-        if word.len() >= 6 {
-            squashed.contains(word)
-        } else {
-            spaced
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| w == *word)
-        }
-    })
+    spaced
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find_map(|word| {
+            RISKY_PATH_WORDS
+                .iter()
+                .copied()
+                .find(|risky| *risky == word)
+        })
 }
 
 /// The method a request asks for through a header, the `_method` query parameter or a form or

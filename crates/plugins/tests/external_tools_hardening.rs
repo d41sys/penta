@@ -1054,3 +1054,57 @@ fn plugin_actions_are_gated_by_their_effect_class() -> TestResult {
     let _ = std::fs::remove_dir_all(&ws);
     Ok(())
 }
+
+/// A shipped passive plugin is believed when the OS sandbox holds it off the network and to its
+/// own run folder; the same manifest with direct network access is not, and counts as mutating.
+#[cfg(unix)]
+#[test]
+fn a_shipped_passive_plugin_is_believed_only_inside_a_sandbox() -> TestResult {
+    let shipped =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/security-audit");
+    let yaml = std::fs::read_to_string(shipped.join("plugin.yaml"))?;
+    let guide = std::fs::read_to_string(shipped.join("GUIDE.md"))?;
+    let ws = temp_workspace("shipped")?;
+    let plan = |yaml: &str| -> Result<_, Box<dyn Error>> {
+        let dir = ws.join("plugins/security-audit");
+        std::fs::create_dir_all(dir.join("src"))?;
+        std::fs::create_dir_all(ws.join("skills/security-audit"))?;
+        std::fs::write(dir.join("plugin.yaml"), yaml)?;
+        std::fs::write(dir.join("GUIDE.md"), &guide)?;
+        let m = PluginManifest::load_from_dir(&dir)?.0;
+        let dirs = RunDirs::prepare(&ws, &m, "shipped-1")?;
+        let mut values = BTreeMap::new();
+        values.insert(
+            "repo".to_string(),
+            ParamValue::Text(ws.display().to_string()),
+        );
+        values.insert("request".to_string(), ParamValue::Text("audit".to_string()));
+        Ok(plan_host_action(
+            &m,
+            "advise",
+            &values,
+            &dirs,
+            &open_policy(),
+            &policy::EffectRules::default(),
+            false,
+        ))
+    };
+    let sandboxed =
+        policy::detect_sandbox_backend(true) != policy::SandboxBackend::RestrictedSubprocess;
+    let held = plan(&yaml)?;
+    if sandboxed {
+        assert!(held.is_ok(), "{held:?}");
+    } else {
+        assert!(
+            matches!(held, Err(RunnerError::ApprovalRequired(_))),
+            "{held:?}"
+        );
+    }
+    let direct = plan(&yaml.replace("network: none", "network: direct"))?;
+    assert!(
+        matches!(direct, Err(RunnerError::ApprovalRequired(_))),
+        "{direct:?}"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+    Ok(())
+}

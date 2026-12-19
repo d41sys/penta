@@ -66,7 +66,7 @@ async fn a_sandboxed_agent_session_is_tagged_confined_and_released_on_drop()
                 job_id: "acp-session-1".to_string(),
                 tool_call_id: None,
             },
-            false,
+            &[],
             &dir,
             &std::env::current_exe()?,
         )

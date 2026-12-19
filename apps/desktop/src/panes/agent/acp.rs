@@ -687,10 +687,15 @@ async fn agent_launch(
             policy::proxy_only_unavailable_reason()
         ));
     }
+    // The agent's own model API, on port 443; the rest of what it sends goes through the
+    // engagement's scope. The same either way the agent runs.
+    let system_hosts = super::settings::load_settings(host)
+        .map(|s| super::settings::provider_hosts(&agent.id, &s.providers))
+        .unwrap_or_default();
     let route = if sandboxed {
-        host.job_egress(&session, true).await
+        host.job_egress(&session, &system_hosts).await
     } else {
-        host.job_port(&session).await.map(|socket| {
+        host.job_port(&session, &system_hosts).await.map(|socket| {
             let proxy_url = socket
                 .addr()
                 .map_or_else(String::new, |a| format!("http://{a}"));
@@ -723,6 +728,9 @@ async fn agent_launch(
     let sandbox = sandboxed.then(|| {
         let mut profile = policy::SandboxProfile::for_workspace(cwd.clone(), proxy_url.clone());
         profile.proxy_only = true;
+        // `~/.penta` is hidden from the agent; the proxy's CA certificate, which its TLS
+        // clients must trust, is bound back in.
+        profile.allow_read.extend(ca_cert_path.iter().cloned());
         profile
     });
     Ok(AcpLaunch {

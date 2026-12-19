@@ -187,6 +187,42 @@ const AGENT_PRESETS: &[AgentPreset] = &[
     },
 ];
 
+/// The hosts an ACP agent's own model traffic goes to, and nothing else: a sandboxed session
+/// reaches these on port 443 whatever the engagement scope says. A known agent gets its
+/// vendor's hosts; any other (omp, a custom command) gets the HTTPS endpoints of the model
+/// providers configured here.
+pub(crate) fn provider_hosts(agent_id: &str, providers: &[LlmProvider]) -> Vec<String> {
+    let known: &[&str] = match agent_id {
+        "claude_code" => &[
+            "api.anthropic.com",
+            "statsig.anthropic.com",
+            "console.anthropic.com",
+            "claude.ai",
+        ],
+        "codex" => &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+        "gemini" => &[
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+        ],
+        "copilot" => &["api.githubcopilot.com", "api.github.com"],
+        _ => &[],
+    };
+    if !known.is_empty() {
+        return known.iter().map(|h| (*h).to_string()).collect();
+    }
+    let mut hosts: Vec<String> = providers
+        .iter()
+        .filter_map(|p| url::Url::parse(&p.base_url).ok())
+        .filter(|u| u.scheme() == "https")
+        .filter_map(|u| u.host_str().map(str::to_ascii_lowercase))
+        .filter(|h| h != "localhost" && h.parse::<std::net::IpAddr>().is_err())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
 type Secrets = BTreeMap<String, String>;
 
 fn home_dir() -> Option<PathBuf> {
@@ -618,6 +654,32 @@ pub(crate) fn remember_agent_model(host: &Host, agent_id: &str, model: &str) -> 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn an_agent_reaches_only_its_own_providers_hosts() {
+        let provider = |url: &str| LlmProvider {
+            id: "p".into(),
+            name: "p".into(),
+            kind: LlmKind::Openai,
+            base_url: url.into(),
+            model: "m".into(),
+            fallback: false,
+        };
+        let configured = [
+            provider("https://api.mistral.ai/v1/chat/completions"),
+            provider("http://127.0.0.1:11434/v1"),
+            provider("http://plain.example/v1"),
+        ];
+        let claude = provider_hosts("claude_code", &configured);
+        assert!(claude.contains(&"api.anthropic.com".to_string()));
+        assert!(
+            !claude
+                .iter()
+                .any(|h| h.contains("openai") || h.contains("mistral"))
+        );
+        assert_eq!(provider_hosts("omp", &configured), ["api.mistral.ai"]);
+        assert!(provider_hosts("custom", &[]).is_empty());
+    }
+
     use super::*;
 
     fn sample_settings() -> AgentSettings {
