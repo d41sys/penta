@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -475,7 +474,7 @@ pub struct RunPlan {
 
 impl RunPlan {
     /// The options this plan gives the loop, the same for a run and for counting its request.
-    pub fn options(&self, workspace_dir: &Path) -> AutonomousRunOptions {
+    pub fn options(&self, host: &Host) -> AutonomousRunOptions {
         let mut docs: Vec<ContextDocument> = self
             .setup
             .docs
@@ -488,7 +487,8 @@ impl RunPlan {
         docs.extend(self.extra_docs.iter().cloned());
         AutonomousRunOptions {
             history: self.history.clone(),
-            workspace_dir: Some(workspace_dir.to_path_buf()),
+            workspace_dir: Some(host.workspace_dir.clone()),
+            intel: settings::intel_client(host),
             selected_skills: self.setup.skills.iter().cloned().collect(),
             goal: self.goal.clone().filter(|_| self.setup.mode.acts()),
             context_documents: docs,
@@ -908,7 +908,7 @@ async fn run_autonomous_task(req: RunRequest) {
             }
             notify_ui(&event_ui, chat_id, Refresh::Chat);
         })),
-        ..plan.options(&host.workspace_dir)
+        ..plan.options(&host)
     };
 
     let ctx = AutonomousContext {

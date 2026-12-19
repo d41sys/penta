@@ -84,6 +84,8 @@ pub(crate) struct AgentSettings {
     pub default_provider: String,
     pub acp_agents: Vec<AcpAgentConfig>,
     pub default_acp_agent: String,
+    /// Agent runs skip CVE, KEV, EPSS and exploit-index lookups when set. Off by default.
+    pub offline_intel: bool,
 }
 
 impl AgentSettings {
@@ -330,6 +332,7 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         default_acp_agent: acp_agents.first().map(|a| a.id.clone()).unwrap_or_default(),
         providers,
         acp_agents,
+        offline_intel: false,
     }
 }
 
@@ -353,6 +356,21 @@ fn load_settings_locked(dir: &Path, store: &WorkspaceStore) -> Result<AgentSetti
 
 fn load_secrets_in(dir: &Path) -> Result<Secrets, String> {
     Ok(read_json(&dir.join(SECRETS_FILE))?.unwrap_or_default())
+}
+
+/// The client for public vulnerability feeds, or `None` when the user turned online intel off
+/// or saved upstream routing is set. This host cannot apply that routing, and a direct dial
+/// would go around it, so intel stays off just as sends do (`unapplied_routing`). Unreadable
+/// settings also fail closed; the run itself reports unreadable settings.
+pub(crate) fn intel_client(host: &Host) -> Option<std::sync::Arc<agent::IntelClient>> {
+    if load_settings(host).ok()?.offline_intel {
+        return None;
+    }
+    if !crate::host::unapplied_routing(&host.store).ok()?.is_empty() {
+        return None;
+    }
+    let egress = policy::IntelEgress::new().ok()?;
+    Some(std::sync::Arc::new(agent::IntelClient::new(egress)))
 }
 
 /// Load the per-user agent settings (seeding defaults on first launch).
@@ -612,7 +630,18 @@ mod tests {
                 model: String::new(),
             }],
             default_acp_agent: "omp".into(),
+            offline_intel: false,
         }
+    }
+
+    #[test]
+    fn online_intel_is_on_unless_the_saved_file_says_otherwise() {
+        let legacy: AgentSettings =
+            serde_json::from_str(r#"{"default_provider":"p1"}"#).expect("legacy file");
+        assert!(!legacy.offline_intel, "a file without the key stays online");
+        let off: AgentSettings =
+            serde_json::from_str(r#"{"offline_intel":true}"#).expect("saved file");
+        assert!(off.offline_intel);
     }
 
     #[test]

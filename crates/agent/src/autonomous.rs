@@ -36,7 +36,7 @@ use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
 use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
 };
-use crate::knowledge::search_knowledge;
+use crate::knowledge::{IntelClient, KbSet, exploit_search_tool, knowledge_lookup_tool};
 use crate::llm::{
     LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelLimits, ModelProfile,
     ReasoningEffort, build_llm_http_client, read_bounded_json_response,
@@ -576,6 +576,10 @@ pub struct AutonomousRunOptions {
     pub on_event: Option<AgentEventCallback>,
     /// What the run may do; only `Act` runs tools that reach the target.
     pub mode: RunMode,
+    /// Online CVE/KEV/EPSS and exploit lookups through `policy::IntelEgress`. `None` keeps the
+    /// run offline: `knowledge_lookup` answers from the bundled index and `exploit_search` is
+    /// not offered.
+    pub intel: Option<Arc<IntelClient>>,
 }
 
 /// What a run may do. `Act` is the autonomous agent. `Ask` answers a question and `Plan` writes a
@@ -592,7 +596,12 @@ pub enum RunMode {
 }
 
 /// The tools `Ask` and `Plan` keep: the ones that only read the workspace.
-const READ_ONLY_TOOLS: &[&str] = &["search_traffic", "list_assets", "knowledge_lookup"];
+const READ_ONLY_TOOLS: &[&str] = &[
+    "search_traffic",
+    "list_assets",
+    "knowledge_lookup",
+    "exploit_search",
+];
 
 impl RunMode {
     fn role_prompt(self) -> &'static str {
@@ -678,7 +687,8 @@ const MAX_SELECTED_SKILL_BYTES: usize = 16 * 1024;
 const GOAL_NUDGE: &str = "Keep working toward the goal. Call `finish_goal` with status \"achieved\" once it is done, or \"impossible\" with the reason if it cannot be done.";
 
 /// Built-in tools that only read the workspace; every other tool (including remote MCP tools)
-/// can send traffic to the target.
+/// can send traffic to the target. `exploit_search` is not here: its query leaves for a public
+/// host, so "ask before touching the target" mode asks first.
 const WORKSPACE_ONLY_TOOLS: &[&str] = &[
     "search_traffic",
     "list_assets",
@@ -714,6 +724,7 @@ impl fmt::Debug for AutonomousRunOptions {
             .field("goal", &self.goal)
             .field("on_event", &self.on_event.as_ref().map(|_| "<callback>"))
             .field("mode", &self.mode)
+            .field("intel", &self.intel.is_some())
             .finish()
     }
 }
@@ -753,6 +764,12 @@ impl AutonomousRunOptions {
         self.remote_mcp = Some(registry);
         self
     }
+
+    #[must_use]
+    pub fn with_intel(mut self, client: Arc<IntelClient>) -> Self {
+        self.intel = Some(client);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -769,6 +786,21 @@ pub struct AutonomousRunSummary {
     /// The conversation without the system prompt; pass it as `history` to continue.
     #[serde(default)]
     pub messages: Vec<AgentMessage>,
+}
+
+fn exploit_search_schema() -> ToolSchema {
+    ToolSchema {
+        name: "exploit_search".to_string(),
+        description: "Search the public exploit index for published exploits (title, URL, type, date). Only the query text leaves the machine, so use a product, version or CVE id, never target secrets.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "2-100 characters." },
+                "limit": { "type": "integer", "default": 5 }
+            },
+            "required": ["query"]
+        }),
+    }
 }
 
 fn finish_goal_schema() -> ToolSchema {
@@ -991,11 +1023,13 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "knowledge_lookup".to_string(),
-            description: "Search Penta's offline OWASP WSTG, MITRE ATT&CK, and CWE security knowledge pack.".to_string(),
+            description: "Look up Penta's offline security knowledge base by identifier or keywords: CWE, CAPEC, MITRE ATT&CK (Enterprise, Mobile, ICS, Cloud), D3FEND, ATLAS, OWASP WSTG, ASVS, API Top 10, MASTG and LLM Top 10. Every record carries its source and version for citation, and an identifier (CWE-79, CAPEC-66, T1190, D3-AH, AML.T0051, WSTG-INFO-01, API1, LLM01) returns its relations to other sets. With online=true a CVE id (CVE-YYYY-NNNN) returns the CVE record, CISA KEV membership and EPSS score when online intel is enabled; only the CVE id leaves the machine.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
+                    "source": { "type": "string", "enum": KbSet::ALL.map(KbSet::as_str), "description": "Restrict to one dataset." },
+                    "online": { "type": "boolean", "default": false, "description": "Query public CVE/KEV/EPSS feeds for a CVE id." },
                     "limit": { "type": "integer", "default": 5 }
                 },
                 "required": ["query"]
@@ -1139,6 +1173,9 @@ fn prepare_request(
         && let Some(remote_mcp) = options.remote_mcp.as_deref()
     {
         tools.extend(remote_mcp.tool_schemas());
+    }
+    if options.intel.is_some() && options.mode != RunMode::Mentor {
+        tools.push(exploit_search_schema());
     }
     let goal = effective_goal(options);
     if goal.is_some() {
@@ -1620,8 +1657,7 @@ pub async fn run_autonomous_loop_with_options(
                     &run_nonce,
                     pacer.as_ref(),
                     ctx,
-                    options.remote_mcp.as_deref(),
-                    options.repo_root.as_deref(),
+                    options,
                     &mut store_fault,
                 ) => Some(outcome),
                 () = cancellation(cancel) => None,
@@ -1700,10 +1736,12 @@ async fn execute_agent_tool(
     run_nonce: &str,
     pacer: &EgressPacer,
     ctx: &AutonomousContext<'_>,
-    remote_mcp: Option<&RemoteMcpRegistry>,
-    repo_root: Option<&Path>,
+    options: &AutonomousRunOptions,
     store_fault: &mut Option<String>,
 ) -> (String, Option<FindingRecord>) {
+    let remote_mcp = options.remote_mcp.as_deref();
+    let repo_root = options.repo_root.as_deref();
+    let intel = options.intel.as_deref();
     let policy = ctx.policy;
     let store = ctx.store;
     let blobs = ctx.blobs;
@@ -1903,20 +1941,14 @@ async fn execute_agent_tool(
                 Err(e) => (format!("verify_poc error: {e}"), None),
             }
         }
-        "knowledge_lookup" => {
-            let query = call.arguments["query"].as_str().unwrap_or("");
-            // ARTEX `knowledge.Search`: a missing or non-positive limit means 5, capped at 20.
-            let limit = call.arguments["limit"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .map_or(5, |n| n.min(20));
-            let hits = search_knowledge(query, None, limit);
-            (
-                serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_string()),
-                None,
-            )
-        }
+        "knowledge_lookup" => (
+            knowledge_lookup_tool(&call.arguments, intel, run_nonce).await,
+            None,
+        ),
+        "exploit_search" => (
+            exploit_search_tool(&call.arguments, intel, run_nonce).await,
+            None,
+        ),
         "upsert_hypothesis" => {
             let id = call.arguments["id"]
                 .as_str()
@@ -3817,6 +3849,12 @@ mod tests {
     use lab::start_practice_lab;
 
     #[test]
+    fn exploit_search_needs_approval_but_knowledge_lookup_does_not() {
+        assert!(tool_reaches_target("exploit_search"));
+        assert!(!tool_reaches_target("knowledge_lookup"));
+    }
+
+    #[test]
     fn compact_history_preserves_tool_adjacency_and_avoids_consecutive_users() {
         let mut messages = vec![
             AgentMessage::System {
@@ -4019,8 +4057,15 @@ mod tests {
                 "test_role": "user_a",
             }),
         };
-        let (diff_out, _) =
-            execute_agent_tool(&diff_call, nonce, &pacer, &ctx, None, None, &mut None).await;
+        let (diff_out, _) = execute_agent_tool(
+            &diff_call,
+            nonce,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            &mut None,
+        )
+        .await;
         assert!(diff_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(diff_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -4029,8 +4074,15 @@ mod tests {
             name: "list_assets".to_string(),
             arguments: json!({}),
         };
-        let (assets_out, _) =
-            execute_agent_tool(&assets_call, nonce, &pacer, &ctx, None, None, &mut None).await;
+        let (assets_out, _) = execute_agent_tool(
+            &assets_call,
+            nonce,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            &mut None,
+        )
+        .await;
         assert!(assets_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(assets_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -4044,7 +4096,15 @@ mod tests {
                     "outcome": "no_issue_found",
                 }),
             };
-            let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None, None, &mut None).await;
+            let _ = execute_agent_tool(
+                &cov_call,
+                nonce,
+                &pacer,
+                &ctx,
+                &AutonomousRunOptions::default(),
+                &mut None,
+            )
+            .await;
         }
         assert_eq!(store.list_coverage_entries()?.len(), 5);
 
@@ -4057,7 +4117,15 @@ mod tests {
                 "outcome": "needs_followup",
             }),
         };
-        let _ = execute_agent_tool(&recheck, nonce, &pacer, &ctx, None, None, &mut None).await;
+        let _ = execute_agent_tool(
+            &recheck,
+            nonce,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            &mut None,
+        )
+        .await;
         let cov = store.list_coverage_entries()?;
         assert_eq!(
             cov.len(),
