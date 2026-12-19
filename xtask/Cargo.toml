@@ -7,8 +7,11 @@ publish = false
 description = "Cross-OS workspace verification and architecture layer-DAG checker."
 
 [dependencies]
+flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

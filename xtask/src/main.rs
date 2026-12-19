@@ -6,6 +6,8 @@ use std::process::{Command, ExitCode};
 
 use serde::Deserialize;
 
+mod kb;
+
 #[derive(Deserialize)]
 struct CargoMetadata {
     packages: Vec<Package>,
@@ -166,8 +168,11 @@ fn main() -> ExitCode {
     let res = match cmd.as_str() {
         "layers" => check_layers(),
         "check" => check_all(),
+        "kb-gen" => kb::run(&env::args().skip(2).collect::<Vec<_>>()),
         _ => {
-            println!("Usage: cargo xtask <layers|check>");
+            println!(
+                "Usage: cargo xtask <layers|check|kb-gen [--check] [--offline] [--cache DIR]>"
+            );
             Ok(())
         }
     };

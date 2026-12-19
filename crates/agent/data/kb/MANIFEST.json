@@ -1,0 +1,216 @@
+{
+  "schema": 1,
+  "sets": [
+    {
+      "attribution": "CWE is a trademark of The MITRE Corporation. Copyright (c) 2006-2026, The MITRE Corporation. Used under the CWE Terms of Use, https://cwe.mitre.org/about/termsofuse.html",
+      "feeds": [
+        "https://cwe.mitre.org/data/csv/1000.csv.zip",
+        "https://cwe-api.mitre.org/api/v1/cwe/version"
+      ],
+      "file": "mitre.json.gz",
+      "license": "MITRE CWE Terms of Use",
+      "license_file": "licenses/cwe.txt",
+      "name": "Common Weakness Enumeration (weaknesses, research concepts view)",
+      "pin": null,
+      "records": 957,
+      "retrieved": "2026-12-19",
+      "set": "cwe",
+      "source": "https://cwe.mitre.org/",
+      "version": "4.22"
+    },
+    {
+      "attribution": "CAPEC is a trademark of The MITRE Corporation. Copyright (c) 2007-2026, The MITRE Corporation. Used under the CAPEC Terms of Use, https://capec.mitre.org/about/termsofuse.html",
+      "feeds": [
+        "https://capec.mitre.org/data/csv/1000.csv.zip",
+        "https://capec.mitre.org/data/xml/capec_latest.xml"
+      ],
+      "file": "mitre.json.gz",
+      "license": "MITRE CAPEC Terms of Use",
+      "license_file": "licenses/capec.txt",
+      "name": "Common Attack Pattern Enumeration and Classification",
+      "pin": null,
+      "records": 559,
+      "retrieved": "2026-12-19",
+      "set": "capec",
+      "source": "https://capec.mitre.org/",
+      "version": "3.9"
+    },
+    {
+      "attribution": "(c) 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation. ATT&CK is a registered trademark of The MITRE Corporation.",
+      "feeds": [
+        "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack-20.1.json"
+      ],
+      "file": "mitre.json.gz",
+      "license": "MITRE ATT&CK Terms of Use",
+      "license_file": "licenses/attack.txt",
+      "name": "MITRE ATT&CK Enterprise",
+      "pin": null,
+      "records": 765,
+      "retrieved": "2026-12-19",
+      "set": "attack_enterprise",
+      "source": "https://attack.mitre.org/",
+      "version": "20.1"
+    },
+    {
+      "attribution": "(c) 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation. ATT&CK is a registered trademark of The MITRE Corporation.",
+      "feeds": [
+        "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/mobile-attack/mobile-attack-20.1.json"
+      ],
+      "file": "mitre.json.gz",
+      "license": "MITRE ATT&CK Terms of Use",
+      "license_file": "licenses/attack.txt",
+      "name": "MITRE ATT&CK Mobile",
+      "pin": null,
+      "records": 150,
+      "retrieved": "2026-12-19",
+      "set": "attack_mobile",
+      "source": "https://attack.mitre.org/",
+      "version": "20.1"
+    },
+    {
+      "attribution": "(c) 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation. ATT&CK is a registered trademark of The MITRE Corporation.",
+      "feeds": [
+        "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/ics-attack/ics-attack-20.1.json"
+      ],
+      "file": "mitre.json.gz",
+      "license": "MITRE ATT&CK Terms of Use",
+      "license_file": "licenses/attack.txt",
+      "name": "MITRE ATT&CK ICS",
+      "pin": null,
+      "records": 169,
+      "retrieved": "2026-12-19",
+      "set": "attack_ics",
+      "source": "https://attack.mitre.org/",
+      "version": "20.1"
+    },
+    {
+      "attribution": "(c) 2026 The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation. ATT&CK is a registered trademark of The MITRE Corporation.",
+      "feeds": [
+        "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack-20.1.json"
+      ],
+      "file": "mitre.json.gz",
+      "license": "MITRE ATT&CK Terms of Use",
+      "license_file": "licenses/attack.txt",
+      "name": "MITRE ATT&CK Cloud (Enterprise techniques for IaaS, SaaS, Office Suite and Identity Provider)",
+      "pin": null,
+      "records": 160,
+      "retrieved": "2026-12-19",
+      "set": "attack_cloud",
+      "source": "https://attack.mitre.org/matrices/enterprise/cloud/",
+      "version": "20.1"
+    },
+    {
+      "attribution": "D3FEND is a trademark of The MITRE Corporation. Copyright (c) 2022 The MITRE Corporation, MIT License.",
+      "feeds": [
+        "https://d3fend.mitre.org/ontologies/d3fend.json",
+        "https://d3fend.mitre.org/resources/d3fend-full-mappings.csv"
+      ],
+      "file": "mitre.json.gz",
+      "license": "MIT",
+      "license_file": "licenses/d3fend.txt",
+      "name": "MITRE D3FEND",
+      "pin": null,
+      "records": 466,
+      "retrieved": "2026-12-19",
+      "set": "d3fend",
+      "source": "https://d3fend.mitre.org/",
+      "version": "1.6.0"
+    },
+    {
+      "attribution": "Copyright 2021-2026 MITRE, Apache License 2.0. ATLAS is a trademark of The MITRE Corporation.",
+      "feeds": [
+        "https://raw.githubusercontent.com/mitre-atlas/atlas-data/v2026.11/dist/v6/ATLAS-2026.11.yaml"
+      ],
+      "file": "mitre.json.gz",
+      "license": "Apache-2.0",
+      "license_file": "licenses/atlas.txt",
+      "name": "MITRE ATLAS",
+      "pin": "v2026.11",
+      "records": 295,
+      "retrieved": "2026-12-19",
+      "set": "atlas",
+      "source": "https://atlas.mitre.org/",
+      "version": "2026.11"
+    },
+    {
+      "attribution": "OWASP Foundation, licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/). Titles are reproduced and descriptions are shortened excerpts.",
+      "feeds": [
+        "https://github.com/OWASP/wstg @ v4.2"
+      ],
+      "file": "owasp.json.gz",
+      "license": "CC-BY-SA-4.0",
+      "license_file": "licenses/owasp-cc-by-sa-4.0.txt",
+      "name": "OWASP Web Security Testing Guide",
+      "pin": "dd33419e10edb22b78d89325a6c2aad9f184e3a2",
+      "records": 109,
+      "retrieved": "2026-12-19",
+      "set": "wstg",
+      "source": "https://owasp.org/www-project-web-security-testing-guide/",
+      "version": "4.2"
+    },
+    {
+      "attribution": "OWASP Foundation, licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/). Titles are reproduced and descriptions are shortened excerpts.",
+      "feeds": [
+        "https://github.com/OWASP/ASVS @ v5.0.0_release"
+      ],
+      "file": "owasp.json.gz",
+      "license": "CC-BY-SA-4.0",
+      "license_file": "licenses/owasp-cc-by-sa-4.0.txt",
+      "name": "OWASP Application Security Verification Standard",
+      "pin": "5cf9b032440be53ce345ab3c130fda46ba1ce7a2",
+      "records": 345,
+      "retrieved": "2026-12-19",
+      "set": "asvs",
+      "source": "https://owasp.org/www-project-application-security-verification-standard/",
+      "version": "5.0.0"
+    },
+    {
+      "attribution": "OWASP Foundation, licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/). Titles are reproduced and descriptions are shortened excerpts.",
+      "feeds": [
+        "https://github.com/OWASP/API-Security @ v2.7.0"
+      ],
+      "file": "owasp.json.gz",
+      "license": "CC-BY-SA-4.0",
+      "license_file": "licenses/owasp-cc-by-sa-4.0.txt",
+      "name": "OWASP API Security Top 10",
+      "pin": "c697e4d031b7a4966863a4923f46d9c666c4b449",
+      "records": 10,
+      "retrieved": "2026-12-19",
+      "set": "api_top10",
+      "source": "https://owasp.org/API-Security/",
+      "version": "2023"
+    },
+    {
+      "attribution": "OWASP Foundation, licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/). Titles are reproduced and descriptions are shortened excerpts.",
+      "feeds": [
+        "https://github.com/OWASP/mastg @ v2.0.0"
+      ],
+      "file": "owasp.json.gz",
+      "license": "CC-BY-SA-4.0",
+      "license_file": "licenses/owasp-cc-by-sa-4.0.txt",
+      "name": "OWASP Mobile Application Security Testing Guide",
+      "pin": "990472dbcffe126f5556045d60270c4ffdfdde72",
+      "records": 292,
+      "retrieved": "2026-12-19",
+      "set": "mastg",
+      "source": "https://mas.owasp.org/MASTG/",
+      "version": "2.0.0"
+    },
+    {
+      "attribution": "OWASP Foundation, licensed CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/). Titles are reproduced and descriptions are shortened excerpts.",
+      "feeds": [
+        "https://github.com/OWASP/www-project-top-10-for-large-language-model-applications @ 2024"
+      ],
+      "file": "owasp.json.gz",
+      "license": "CC-BY-SA-4.0",
+      "license_file": "licenses/owasp-cc-by-sa-4.0.txt",
+      "name": "OWASP Top 10 for LLM Applications",
+      "pin": "015452af4fff135ed4d6f07f6f3de8cfcb46c38f",
+      "records": 10,
+      "retrieved": "2026-12-19",
+      "set": "llm_top10",
+      "source": "https://genai.owasp.org/llm-top-10/",
+      "version": "2025"
+    }
+  ]
+}
