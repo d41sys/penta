@@ -1,0 +1,68 @@
+apiVersion: penta/v1
+id: amass
+name: amass
+version: 4.2.0
+summary: Passive DNS enumeration with relations; names and addresses land in the asset graph, never in scope.
+suite: app-web
+license: Apache-2.0
+
+capabilities:
+  - subdomain-discovery
+  - dns-mapping
+  - passive-recon
+
+suggest_when:
+  tech: []
+  asset_types:
+    - host
+
+risk: passive
+
+runtime:
+  tier: 1
+  ephemeral_supported: true
+  network: proxy_required
+  filesystem: none
+  binary:
+    entrypoint: amass
+    artifacts:
+      darwin-arm64:
+        url: https://github.com/owasp-amass/amass/releases/download/v4.2.0/amass_Darwin_arm64.zip
+        sha256: "4b1f30bb50fd9df218259854bfd47b7b2b9e818bdb64909e0105f120a2ca0014"
+      linux-amd64:
+        url: https://github.com/owasp-amass/amass/releases/download/v4.2.0/amass_Linux_amd64.zip
+        sha256: "abef624f84b21fb45d4b9d39693863c6bf4e9ddb94830f797c129d03937a7f03"
+
+actions:
+  - name: enumerate
+    description: Enumerate names and DNS records of one domain from public sources. Results are unreviewed assets; scope is unchanged.
+    risk: passive
+    long_running: true
+    args_template:
+      - "enum"
+      - "-d"
+      - "{{domain}}"
+      - "-timeout"
+      - "{{minutes}}"
+      - "-nocolor"
+      - "-passive"
+      - "-dir"
+      - "amass-db"
+      - "-o"
+      - "amass.txt"
+    params:
+      domain:
+        type: host
+        required: true
+        scope_checked: true
+        description: Registered domain to enumerate, for example example.com.
+      minutes:
+        type: integer
+        required: true
+        description: Stop after this many minutes.
+    outputs:
+      - path_glob: amass.txt
+        format: txt
+        ingest_as: "scan:host_list"
+
+guide: GUIDE.md

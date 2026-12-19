@@ -19,7 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent::{
     AutonomousConfig, AutonomousContext, AutonomousRunOptions, CredentialVault, HttpLlmBackend,
     IntelClient, LlmProviderKind, ModelProfile, ReplayLlmBackend, ScanFormat, cve_intel,
-    exploit_search, ingest_scan_output, run_autonomous_loop, run_autonomous_loop_with_options,
+    exploit_search, ingest_apk_manifest, ingest_aws_iam_policy, ingest_scan_output,
+    run_autonomous_loop, run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
@@ -238,17 +239,52 @@ enum Commands {
         #[command(subcommand)]
         action: ArchiveCommands,
     },
-    /// Deterministically ingest external scanner output (`nmap`, `nuclei`, `httpx`, `ffuf`) into the workspace ledger.
+    /// Deterministically ingest external tool output into the workspace ledger. `--format` is a
+    /// scan format (`nmap`, `nuclei`, `httpx`, `ffuf`, `trivy`, `capa`, `floss`, `sarif`,
+    /// `host_list`, `prowler`, `kube_bench`, `checkov`, `osv`, `cyclonedx`, `js`, `k8s_rbac`,
+    /// `bloodhound`), `apk` (an Android package) or `aws-iam` (a policy document, needs `--principal`).
     Ingest {
         #[arg(long)]
         workspace: PathBuf,
-        #[arg(long, value_enum)]
-        format: IngestFormat,
+        #[arg(long)]
+        format: String,
         #[arg(long)]
         input: PathBuf,
+        /// Asset id of the identity an `aws-iam` policy belongs to, for example `aws:iam:<role-arn>`.
+        #[arg(long)]
+        principal: Option<String>,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Compare two binaries (ELF, Mach-O or PE): sections, strings, imports and mitigations that changed.
+    ReDiff {
+        #[arg(long)]
+        left: PathBuf,
+        #[arg(long)]
+        right: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Index related binaries and print a YARA-X rule from the rare strings, imports and sections they all share.
+    ReFamily {
+        /// A sample of the family; give at least two.
+        #[arg(long = "sample", required = true, num_args = 1..)]
+        samples: Vec<PathBuf>,
+        #[arg(long, default_value = "family")]
+        rule_name: String,
+    },
+    /// Decide whether a CVE is patched: installed version against the advisory's fixed version, and optionally lifted code or strings against its guard and vulnerable patterns.
+    PatchCheck {
+        /// JSON advisory: `cve_id`, `package`, `ecosystem`, `fixed_version`, `required_guard_patterns`, `vulnerable_patterns`.
+        #[arg(long)]
+        advisory: PathBuf,
+        #[arg(long)]
+        installed: Option<String>,
+        /// Text file of lifted code or strings from the installed build.
+        #[arg(long)]
+        code: Option<PathBuf>,
     },
     /// Dissect a protocol capture (`pcap`, `ble`, `can`, `modbus`) or triage a crash trace (`crash`), optionally promoting findings to the workspace ledger.
     IngestCapture {
@@ -829,21 +865,21 @@ enum ArchiveCommands {
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum IngestFormat {
-    Nmap,
-    Nuclei,
-    Httpx,
-    Ffuf,
+/// What `penta ingest --format` names.
+enum IngestKind {
+    Scan(ScanFormat),
+    Apk,
+    AwsIam,
 }
 
-impl From<IngestFormat> for ScanFormat {
-    fn from(value: IngestFormat) -> Self {
-        match value {
-            IngestFormat::Nmap => Self::NmapXml,
-            IngestFormat::Nuclei => Self::NucleiJsonl,
-            IngestFormat::Httpx => Self::HttpxJson,
-            IngestFormat::Ffuf => Self::FfufJson,
+impl IngestKind {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "apk" => Ok(Self::Apk),
+            "aws-iam" | "aws_iam" => Ok(Self::AwsIam),
+            other => ScanFormat::parse(other)
+                .map(Self::Scan)
+                .ok_or_else(|| format!("unknown ingest format '{raw}'")),
         }
     }
 }
@@ -2339,16 +2375,100 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
     }
 }
 
+fn execute_re_diff_cmd(left: &Path, right: &Path, as_json: bool) -> Result<(), String> {
+    let triage = |path: &Path| {
+        let bytes = read_bounded_bytes_no_symlink(path, MAX_INGEST_FILE_BYTES)?;
+        domain::static_re::triage_binary(&bytes)
+            .map_err(|e| format!("cannot triage '{}': {e}", path.display()))
+    };
+    let report = domain::diff_binary_reports(&triage(left)?, &triage(right)?);
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        println!(
+            "similarity {:.3}, size delta {} bytes, {} section change(s), +{}/-{} imports, +{}/-{} strings, {} mitigation change(s)",
+            report.jaccard_similarity,
+            report.size_delta,
+            report.section_diffs.len(),
+            report.added_imports.len(),
+            report.removed_imports.len(),
+            report.added_strings.len(),
+            report.removed_strings.len(),
+            report.mitigation_deltas.len(),
+        );
+    }
+    Ok(())
+}
+
+fn execute_re_family_cmd(samples: &[PathBuf], rule_name: &str) -> Result<(), String> {
+    if samples.len() < 2 {
+        return Err("a family needs at least two --sample files".to_string());
+    }
+    let mut index = domain::CorpusPivotIndex::new();
+    let mut hashes = Vec::new();
+    for path in samples {
+        let bytes = read_bounded_bytes_no_symlink(path, MAX_INGEST_FILE_BYTES)?;
+        let report = domain::static_re::triage_binary(&bytes)
+            .map_err(|e| format!("cannot triage '{}': {e}", path.display()))?;
+        index.insert_report(&report)?;
+        hashes.push(report.sha256);
+    }
+    let refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    let rule = index
+        .generate_family_yara_x_rule(rule_name, &refs)
+        .map_err(|e| format!("no family rule: {e}"))?;
+    println!("{rule}");
+    Ok(())
+}
+
+fn execute_patch_check_cmd(
+    advisory: &Path,
+    installed: Option<&str>,
+    code: Option<&Path>,
+) -> Result<(), String> {
+    let advisory: domain::CvePatchAdvisory =
+        serde_json::from_str(&read_bounded_utf8_file(advisory, MAX_INGEST_FILE_BYTES)?)
+            .map_err(|e| format!("invalid advisory JSON: {e}"))?;
+    let code = code
+        .map(|p| read_bounded_utf8_file(p, MAX_INGEST_FILE_BYTES))
+        .transpose()?;
+    let assessment = domain::evaluate_cve_patch_status(&advisory, installed, code.as_deref());
+    let text = serde_json::to_string_pretty(&assessment).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
 fn execute_ingest_cmd(
     workspace: &Path,
-    format: IngestFormat,
+    format: &str,
     input: &Path,
+    principal: Option<&str>,
     as_json: bool,
 ) -> Result<(), String> {
-    let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
+    let kind = IngestKind::parse(format)?;
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-    let report = ingest_scan_output(format.into(), &raw, &store)?;
+    let report = match kind {
+        IngestKind::Scan(scan) => {
+            let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
+            ingest_scan_output(scan, &raw, &store)?
+        }
+        IngestKind::Apk => {
+            let bytes = read_bounded_bytes_no_symlink(input, MAX_INGEST_FILE_BYTES)?;
+            let name = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("app.apk");
+            ingest_apk_manifest(&bytes, name, &store)?
+        }
+        IngestKind::AwsIam => {
+            let principal = principal
+                .ok_or_else(|| "--format aws-iam needs --principal <asset id>".to_string())?;
+            let raw = read_bounded_utf8_file(input, MAX_INGEST_FILE_BYTES)?;
+            ingest_aws_iam_policy(principal, &raw, &store)?
+        }
+    };
     if as_json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         println!("{text}");
@@ -3325,8 +3445,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             workspace,
             format,
             input,
+            principal,
             json: as_json,
-        } => execute_ingest_cmd(&workspace, format, &input, as_json),
+        } => execute_ingest_cmd(&workspace, &format, &input, principal.as_deref(), as_json),
+        Commands::ReDiff { left, right, json } => execute_re_diff_cmd(&left, &right, json),
+        Commands::ReFamily { samples, rule_name } => execute_re_family_cmd(&samples, &rule_name),
+        Commands::PatchCheck {
+            advisory,
+            installed,
+            code,
+        } => execute_patch_check_cmd(&advisory, installed.as_deref(), code.as_deref()),
         Commands::IngestCapture {
             workspace,
             format,

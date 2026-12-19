@@ -238,6 +238,8 @@ pub enum OutputFormat {
     Md,
     Pdf,
     Csv,
+    /// Plain text, one record per line.
+    Txt,
 }
 
 impl OutputFormat {
@@ -250,6 +252,7 @@ impl OutputFormat {
             Self::Md => "md",
             Self::Pdf => "pdf",
             Self::Csv => "csv",
+            Self::Txt => "txt",
         }
     }
 }
@@ -260,7 +263,8 @@ pub struct ActionOutputFile {
     /// Relative glob: `*` and `?` inside one path segment, no `**`.
     pub path_glob: String,
     pub format: OutputFormat,
-    /// `finding_candidate` (Findings), `asset_<kind>` (asset graph) or `artifact` (kept with the run).
+    /// `finding_candidate` (Findings), `asset_<kind>` (asset graph), `scan:<format>` (a native
+    /// scanner parser) or `artifact` (kept with the run).
     pub ingest_as: String,
 }
 
@@ -269,6 +273,9 @@ pub struct ActionOutputFile {
 pub enum IngestTarget {
     Findings,
     Assets(String),
+    /// The named native scanner parser (`ingest_as: scan:<format>`); the name is checked when
+    /// the run ends, against the formats the agent crate parses.
+    Scan(String),
     Artifact,
 }
 
@@ -280,17 +287,31 @@ impl ActionOutputFile {
     }
 }
 
-/// The sink an `ingest_as` value names (`finding_candidate`, `sarif`, `asset_<kind>` or anything
-/// else, which is kept with the run).
+/// The sink an `ingest_as` value names (`finding_candidate`, `sarif`, `asset_<kind>`,
+/// `scan:<format>` or anything else, which is kept with the run).
 #[must_use]
 pub fn ingest_target(ingest_as: &str) -> IngestTarget {
     match ingest_as {
         "finding_candidate" | "sarif" => IngestTarget::Findings,
-        other => match other.strip_prefix("asset_") {
-            Some(kind) => IngestTarget::Assets(kind.to_string()),
-            None => IngestTarget::Artifact,
-        },
+        other => {
+            if let Some(format) = other.strip_prefix("scan:") {
+                IngestTarget::Scan(format.to_string())
+            } else if let Some(kind) = other.strip_prefix("asset_") {
+                IngestTarget::Assets(kind.to_string())
+            } else {
+                IngestTarget::Artifact
+            }
+        }
     }
+}
+
+/// A scanner format name is lowercase ASCII letters, digits and underscores.
+fn is_scan_format_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// The asset kind an `asset_<kind>` output lands as: a snake_case `AssetKind` name, or one of
@@ -1212,10 +1233,13 @@ impl PluginManifest {
                 let known = matches!(ingest, "finding_candidate" | "sarif" | "artifact")
                     || ingest
                         .strip_prefix("asset_")
-                        .is_some_and(|k| asset_kind_for(k).is_some());
+                        .is_some_and(|k| asset_kind_for(k).is_some())
+                    || ingest
+                        .strip_prefix("scan:")
+                        .is_some_and(is_scan_format_name);
                 if !known {
                     return Err(ctx(format!(
-                        "unsupported ingest_as '{ingest}' (expected finding_candidate, asset_<kind> or artifact)"
+                        "unsupported ingest_as '{ingest}' (expected finding_candidate, asset_<kind>, scan:<format> or artifact)"
                     )));
                 }
                 let fits = match out.target() {
@@ -1226,6 +1250,13 @@ impl PluginManifest {
                     IngestTarget::Assets(_) => {
                         matches!(out.format, OutputFormat::Json | OutputFormat::Jsonl)
                     }
+                    IngestTarget::Scan(_) => matches!(
+                        out.format,
+                        OutputFormat::Json
+                            | OutputFormat::Jsonl
+                            | OutputFormat::Sarif
+                            | OutputFormat::Txt
+                    ),
                     IngestTarget::Artifact => true,
                 };
                 if !fits {

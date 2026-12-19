@@ -92,8 +92,8 @@
       "capabilities": ["http-probe", "tech-detect"],
       "suggest_tech": [],
       "manifest_path": "examples/plugins/httpx/plugin.yaml",
-      "manifest_sha256": "3548f431ddbde0018bc23e53208e3bbbdbf9a9379b093bdccf91a7c607cbad91",
-      "bundle_sha256": "bde2b2d4fc7794ab889fcc115bfebca0698a9ae75a507d6bd004d5a062a9f93b",
+      "manifest_sha256": "02362ea9eaffc8606ce57c201bfabda418bc80b2e4aec3c5a9a8bb9bb9808e8d",
+      "bundle_sha256": "8ca83c1088635f398e831cde4dc8d46682c54bee6fa598c64888535d933e3697",
       "ephemeral_supported": true
     },
     {
@@ -122,8 +122,8 @@
       "capabilities": ["template-scan", "cve-check"],
       "suggest_tech": ["nginx", "spring", "wordpress"],
       "manifest_path": "examples/plugins/nuclei/plugin.yaml",
-      "manifest_sha256": "d88e66ef9446a4ec020d3b603ac95c6622d5667f33819d567098996758ca6b60",
-      "bundle_sha256": "fe4a458d2bfae82eeeaf1e886627729ce3554e11fdbc710a03b886a8a9c1f982",
+      "manifest_sha256": "c230dcba19e3cf47d7c4d9baabc75f998dd8edb1dd78636a9ca6a800f81a53f2",
+      "bundle_sha256": "d2a9b435ef1ccb1902ceff567a54301bc2269b52b0e413af3ce538c4c0147682",
       "ephemeral_supported": true
     },
     {
@@ -132,14 +132,14 @@
       "version": "2.3.0",
       "summary": "Inspect, decode, and audit JSON Web Tokens for alg=none and weak signing keys.",
       "suite": "app-web",
-      "tier": 1,
+      "tier": 3,
       "risk": "active",
       "capabilities": ["jwt-audit", "auth-test"],
       "suggest_tech": ["jwt"],
       "manifest_path": "examples/plugins/jwt-tool/plugin.yaml",
-      "manifest_sha256": "e39f425f7ee5db178b1e0b34ee8475670f6238649afb559694ca4a9f2da1897a",
-      "bundle_sha256": "40310fadc8634f3058bde228d07d0b7b61cf8aa6426a4a159e5c9f475745e7c5",
-      "ephemeral_supported": true
+      "manifest_sha256": "269e681e00d4fdba75948235eb5220f0acc06ece01de821a0e079cb4e020e97f",
+      "bundle_sha256": "37ac05d1c79bcc23b125a6ff8c61a8b410f284428df1f7d956464349d3397fee",
+      "ephemeral_supported": false
     },
     {
       "id": "opengrep",
@@ -152,8 +152,8 @@
       "capabilities": ["sast-scan", "greybox-audit"],
       "suggest_tech": [],
       "manifest_path": "examples/plugins/opengrep/plugin.yaml",
-      "manifest_sha256": "e0a3569d8217af62b364601a4235fc99f0ca0b8c6af849243241d3751b5b1d41",
-      "bundle_sha256": "1c7e67a6d32f3d222cc783cc96acd09f265c5d6159f6e35a3d5476b3228c365f",
+      "manifest_sha256": "a30d30633faae517d6829e0f4caf069d365f603b2030c6541c98d365bea33488",
+      "bundle_sha256": "1cd3ca2d582957b15c126deded9342692fa0cc40f59123d112f18bfbdc1c72b7",
       "ephemeral_supported": true
     },
     {
@@ -162,14 +162,14 @@
       "version": "1.8.12",
       "summary": "Automated SQL injection detection and proof-of-concept extraction tool.",
       "suite": "app-web",
-      "tier": 2,
+      "tier": 3,
       "risk": "intrusive",
       "capabilities": ["sqli-test"],
       "suggest_tech": ["sql", "mysql", "postgres", "sqlite"],
       "manifest_path": "examples/plugins/sqlmap/plugin.yaml",
-      "manifest_sha256": "30eda36e1e5bd3109a470f324ef0735aeee7bce1b6632e9583cb76477a7aa7ff",
-      "bundle_sha256": "b2395b07cd5b95edd93c245b13c560cbb43b4a203839bf0e7d8c4aeda236ccdd",
-      "ephemeral_supported": true
+      "manifest_sha256": "7cb63b5d3e932f42e0fb4776ea247221254c190021be912b58b27c019d379a72",
+      "bundle_sha256": "e8fdfb677b7ae3d72c0a128bcdb99ca5c555009bcc43fae904dbec103ba23144",
+      "ephemeral_supported": false
     },
     {
       "id": "nmap",
@@ -182,23 +182,23 @@
       "capabilities": ["port-scan", "service-fingerprint"],
       "suggest_tech": ["ssh", "smb", "ldap", "postgres"],
       "manifest_path": "examples/plugins/nmap/plugin.yaml",
-      "manifest_sha256": "f411c64d6c9024b2842da02e2ef0e097d132ba10cc75e8028d2a571a129f50a8",
-      "bundle_sha256": "b4ebfa1756844d32310edbd558e6d640973867053164e48e391053fbd36f1de2",
+      "manifest_sha256": "e4b074e3bf1dbefc5b5250c66dae6623c60df7ca7a1925664164d0b480049ab0",
+      "bundle_sha256": "c11f07c01059175d55753385c71ec32d29c2cafb679aba15bc7dc2a3879d75c7",
       "ephemeral_supported": true
     },
     {
       "id": "trivy",
       "name": "trivy",
-      "version": "0.58.1",
-      "summary": "Passive container image, Kubernetes IaC, SBOM, and misconfiguration scanner.",
+      "version": "0.77.0",
+      "summary": "Scans images, IaC and lockfiles for vulnerabilities and misconfigurations against an offline database.",
       "suite": "infra-ad-cloud",
       "tier": 1,
       "risk": "passive",
-      "capabilities": ["container-scan", "iac-scan", "sbom-sca"],
+      "capabilities": ["container-scan", "iac-scan", "sca"],
       "suggest_tech": ["docker", "kubernetes", "terraform"],
       "manifest_path": "examples/plugins/trivy/plugin.yaml",
-      "manifest_sha256": "8024f8a194f3241d0db3cbc708c230a2a3ea8866a509ceb816e8026ed6bb987a",
-      "bundle_sha256": "5ab02d455682828a2352f36d0c340749b2f895c5e887c3f21c1d010ae239c75e",
+      "manifest_sha256": "d80a052858fe525929c58a118d2b350575f769b18437ce1d13d4644e22c4552c",
+      "bundle_sha256": "fcdeabbd7fe153923383118e359e0bdb134ab53f88e71fa0b330433fb4faa856",
       "ephemeral_supported": true
     },
     {
@@ -212,8 +212,8 @@
       "capabilities": ["mobile-decompile", "static-mobile-audit"],
       "suggest_tech": ["android", "apk"],
       "manifest_path": "examples/plugins/jadx/plugin.yaml",
-      "manifest_sha256": "6d875b36ea49be502551fe3bce33b6c460911568154cade1be4a07103da660ed",
-      "bundle_sha256": "68b77992831f0afffe7cb7303755a050317c7dc5655e21a13a01f0afd64f6ba9",
+      "manifest_sha256": "9fc5c652c2a7b38b93d7367a75abb0935ab8bfbcaebc5eb8594242141a74c753",
+      "bundle_sha256": "30478b4e47bff445c63a891b95821dc1018d98c5290ea7010d5b4b9650ea4cb5",
       "ephemeral_supported": true
     },
     {
@@ -287,8 +287,8 @@
       "capabilities": ["yara-scan", "dfir-triage"],
       "suggest_tech": ["elf", "pe", "firmware"],
       "manifest_path": "examples/plugins/yara-x/plugin.yaml",
-      "manifest_sha256": "ccd99a3dbae1788db197992228a5f6a364be9bc7e4cf172eec7609ff469800f7",
-      "bundle_sha256": "2d65f2c8a52e0fd825e98805c0606c61dc93108bc92df3024e24cbfd631a6ebf",
+      "manifest_sha256": "6ca68e3a94301871a48a61d7aaf9e3a868e37d2765af492c5a5a0b87f45a924a",
+      "bundle_sha256": "04007d7253d7eaf9738a27d8eeb1e9845136832741fb1df1d179270ff021e733",
       "ephemeral_supported": true
     },
     {
@@ -302,8 +302,8 @@
       "capabilities": ["binary-lift", "deobfuscate", "static-binary-re"],
       "suggest_tech": ["elf", "pe", "macho", "dex", "wasm"],
       "manifest_path": "examples/plugins/kraftwerk/plugin.yaml",
-      "manifest_sha256": "6b1797aaaaa73992e721a154f3699783063218ed8b4e58f6e035da6426a478b2",
-      "bundle_sha256": "a1af6e883e858b1e3f9a58cb7c9cd6480b23835d9a4678e7adaf200323d20e9b",
+      "manifest_sha256": "a3b29c708ffe928a31129eb94f223af1bb9117a37bf2b00d556db70ba3476565",
+      "bundle_sha256": "54001c3c08db02d350137e32ae86411da9af1334d29afdbaab4959941afdcc28",
       "ephemeral_supported": true
     },
     {
@@ -317,8 +317,8 @@
       "capabilities": ["string-deobfuscate", "dfir-triage", "malware-strings"],
       "suggest_tech": ["pe", "elf", "shellcode", "dotnet"],
       "manifest_path": "examples/plugins/floss/plugin.yaml",
-      "manifest_sha256": "bb9847d3ce6f8f9d2bacd813664fb4c967ec459beaf1e955ff1cbd32412b76be",
-      "bundle_sha256": "a8f0f9faec008fc18309b078c720eadc25b34a40571c07bcdb410b55192e1d9b",
+      "manifest_sha256": "d4cbab467031c5e1dc108ff5a45b1af26cc2ea95dfb2b9a3b6d36b6d2781f7b0",
+      "bundle_sha256": "0b762b877dc0fa605f032caaeffcb2531aa44403e7e4a53899b50a885ff5dde0",
       "ephemeral_supported": true
     },
     {
@@ -332,8 +332,8 @@
       "capabilities": ["capability-detect", "attack-mapping", "dfir-triage"],
       "suggest_tech": ["pe", "elf", "dotnet"],
       "manifest_path": "examples/plugins/capa/plugin.yaml",
-      "manifest_sha256": "09b410b00622eed5c1efd84ba6d654945662a7b9bacfe0258ee449792aefa496",
-      "bundle_sha256": "acdaecc357b2bc43d191e47339c68d82fc73a1365a0a25010628da3ba8f4baf4",
+      "manifest_sha256": "1e36e087b8d57372a04bee43b9a14a4fff0a5df0a231b508d363543f6d7d9e72",
+      "bundle_sha256": "96287ee440989daff40a6c871c61b52cbcffeb359a117dc89458b1a104e0e908",
       "ephemeral_supported": true
     },
     {
@@ -347,8 +347,8 @@
       "capabilities": ["browser-intercept", "spa-crawl", "mobile-emulation"],
       "suggest_tech": ["react", "nextjs", "vue", "angular", "spa"],
       "manifest_path": "examples/plugins/playwright/plugin.yaml",
-      "manifest_sha256": "da4751318a8b51f027d79a72bc64b22fe0b069b35b16af4be7243ffa27a4b07a",
-      "bundle_sha256": "d4d3a2d0f33a93e5db68d15fff35fcd0c373838cf88e1b08608ec296ccc36ece",
+      "manifest_sha256": "36202fe2309b23b3747ebfe48e98ff46e4f868663a6ac041a2dd9787f17eda09",
+      "bundle_sha256": "71878843e3413671bdcb4a3906e8577c1f39137f117b578737cc5f316290960b",
       "ephemeral_supported": true
     },
     {
@@ -620,6 +620,111 @@
       "manifest_sha256": "610809fb1d1b7a42b69836794fee2c5a9a6da1ffa0d770f8b42caf8a1f3e4a1c",
       "bundle_sha256": "df25885e0179273eccb9a3a10281a2e6ffda1927a8258218e84bb5d65087ba66",
       "ephemeral_supported": false
+    },
+    {
+      "id": "subfinder",
+      "name": "subfinder",
+      "version": "2.17.0",
+      "summary": "Passive subdomain discovery from public sources; names land in the asset graph, never in scope.",
+      "suite": "app-web",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["subdomain-discovery", "passive-recon"],
+      "suggest_tech": [],
+      "manifest_path": "examples/plugins/subfinder/plugin.yaml",
+      "manifest_sha256": "bd6b07bbc6f8f219be711f695ed9610374ca5c7848fff7f4316cb7a07ccbf2c3",
+      "bundle_sha256": "343525d440a37f815792b68b5d9374ace06ec66e169074be96123f56002e9254",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "amass",
+      "name": "amass",
+      "version": "4.2.0",
+      "summary": "Passive DNS enumeration with relations; names and addresses land in the asset graph, never in scope.",
+      "suite": "app-web",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["subdomain-discovery", "dns-mapping", "passive-recon"],
+      "suggest_tech": [],
+      "manifest_path": "examples/plugins/amass/plugin.yaml",
+      "manifest_sha256": "6c8d139ed36945cbc92ddd5b5960b21ed2ff864bce56d0f30e881c2120cebdfc",
+      "bundle_sha256": "1d79e6c96d5a68b6f5f518432c21e27bb4c22ca92e300afe0ac9f50610782fca",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "prowler",
+      "name": "prowler",
+      "version": "5.55.0",
+      "summary": "Cloud security posture checks for AWS and Azure with compliance mappings; failed checks become findings.",
+      "suite": "infra-ad-cloud",
+      "tier": 3,
+      "risk": "passive",
+      "capabilities": ["cloud-posture", "compliance-audit"],
+      "suggest_tech": ["aws", "azure"],
+      "manifest_path": "examples/plugins/prowler/plugin.yaml",
+      "manifest_sha256": "c0b464d36203da3bb61ceea1ccb282a8b03b1a48b840563782fe1b5d6cf6cf78",
+      "bundle_sha256": "133809dda8594a1bac29c3b1fe7c28a5d3f913a11427e2267120b9949bdd0436",
+      "ephemeral_supported": false
+    },
+    {
+      "id": "kube-bench",
+      "name": "kube-bench",
+      "version": "0.17.0",
+      "summary": "Checks a Kubernetes node against the CIS benchmark; failed and manual checks become findings with control ids.",
+      "suite": "infra-ad-cloud",
+      "tier": 3,
+      "risk": "passive",
+      "capabilities": ["cis-benchmark", "kubernetes-audit"],
+      "suggest_tech": ["kubernetes"],
+      "manifest_path": "examples/plugins/kube-bench/plugin.yaml",
+      "manifest_sha256": "f58ec951a38644cb7aa0850e2a6afd45b5edb2b5cb2467d9fc39c062998bac31",
+      "bundle_sha256": "4073708a1113630a2a80b941920bc8a36a34c205c3e84e499c731757c10e26dc",
+      "ephemeral_supported": false
+    },
+    {
+      "id": "checkov",
+      "name": "checkov",
+      "version": "3.4.15",
+      "summary": "Static analysis of Terraform, Kubernetes and Docker files; failed checks become findings with check ids.",
+      "suite": "infra-ad-cloud",
+      "tier": 3,
+      "risk": "passive",
+      "capabilities": ["iac-scan", "policy-as-code"],
+      "suggest_tech": ["terraform", "cloudformation", "kubernetes", "docker"],
+      "manifest_path": "examples/plugins/checkov/plugin.yaml",
+      "manifest_sha256": "5044c2593dea97adeb475b54b64c83546c5122fe6c946b097847b8f5b5a512d2",
+      "bundle_sha256": "b97e060acac43cf4258c4c649f0a81d2ffb9df2eecebf053592abb5874836ecd",
+      "ephemeral_supported": false
+    },
+    {
+      "id": "osv-scanner",
+      "name": "osv-scanner",
+      "version": "2.8.0",
+      "summary": "Dependency vulnerability scanner for lockfiles, with an offline mode; advisories become findings.",
+      "suite": "appsec-supply-chain",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["sbom-sca", "lockfile-scan"],
+      "suggest_tech": ["npm", "pypi", "cargo", "golang", "maven"],
+      "manifest_path": "examples/plugins/osv-scanner/plugin.yaml",
+      "manifest_sha256": "79cf91b08c2fc8e7f292d16ba1fe8519f4f099dc8b44d14d85bc162f13c3ac91",
+      "bundle_sha256": "5b938422df4815345d77ff37eddd555c8369b441cc4161fca0c3fc2143b4ad5c",
+      "ephemeral_supported": true
+    },
+    {
+      "id": "syft",
+      "name": "syft",
+      "version": "1.58.0",
+      "summary": "Generates a CycloneDX 1.6 software bill of materials for a directory; packages land in the asset graph.",
+      "suite": "appsec-supply-chain",
+      "tier": 1,
+      "risk": "passive",
+      "capabilities": ["sbom-generate", "supply-chain"],
+      "suggest_tech": [],
+      "manifest_path": "examples/plugins/syft/plugin.yaml",
+      "manifest_sha256": "c78453b465087032fb2e4871a125b4aeca3543e5158592a8fc3dc9036d55fe7a",
+      "bundle_sha256": "2d1bcd0afed2e438d3c54f156588765df4a1699e483f45bcf9b00f04d3e1404b",
+      "ephemeral_supported": true
     }
   ]
 }

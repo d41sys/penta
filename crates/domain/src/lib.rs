@@ -21,6 +21,7 @@ pub mod grc;
 pub mod har;
 pub mod headers;
 pub mod hosts;
+pub mod identity_graph;
 pub mod js_deobf;
 pub mod monitor;
 pub mod notify;
@@ -139,6 +140,9 @@ pub use hosts::{
     DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
     HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,
     PINNED_HOST_KEYS_KV, PinnedHostKey, REMOTE_HOSTS_KV, RemoteHostProfile, parse_ssh_config,
+};
+pub use identity_graph::{
+    IdentityAttackEdge, parse_aws_iam_policy_json, parse_bloodhound_edges_json, parse_k8s_rbac_yaml,
 };
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,

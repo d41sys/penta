@@ -301,6 +301,11 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
             match target {
                 IngestTarget::Findings => findings.push(action.name.as_str()),
                 IngestTarget::Assets(_) => assets.push(action.name.as_str()),
+                // A native parser writes findings and assets both.
+                IngestTarget::Scan(_) => {
+                    findings.push(action.name.as_str());
+                    assets.push(action.name.as_str());
+                }
                 IngestTarget::Artifact => {}
             }
         }

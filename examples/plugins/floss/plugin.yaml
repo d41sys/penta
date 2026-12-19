@@ -32,12 +32,10 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/mandiant/flare-floss/releases/download/v3.1.1/floss-v3.1.1-macos.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "000000000000000000000000000000000000000000000000000000000000000e"
+        sha256: "1f272641485a70ad848d97ad4e5c89b69ae5a50b71e2e8f7b6ad650750af49d1"
       linux-amd64:
         url: https://github.com/mandiant/flare-floss/releases/download/v3.1.1/floss-v3.1.1-linux.zip
-        # Pin verified upstream SHA-256 before enabling remote download
-        sha256: "000000000000000000000000000000000000000000000000000000000000000f"
+        sha256: "40c05a869f34f7e2417b17ca290cc54bd3671ee1f0a2d9bd5103284c01a54666"
 
 actions:
   - name: extract_strings

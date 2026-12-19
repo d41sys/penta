@@ -576,12 +576,12 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
 
     let registry = PluginRegistry::load(&registry_path)?;
     validate_registry_digests(&registry)?;
-    assert_eq!(registry.plugins.len(), 36);
-    assert_eq!(registry.plugins_in_suite("infra-ad-cloud").len(), 5);
+    assert_eq!(registry.plugins.len(), 43);
+    assert_eq!(registry.plugins_in_suite("infra-ad-cloud").len(), 8);
 
     // Preserve single-match tech suggestions across existing suites.
     assert_eq!(registry.suggest_by_tech("mcp").len(), 1);
-    assert_eq!(registry.suggest_by_tech("kubernetes").len(), 1);
+    assert_eq!(registry.suggest_by_tech("kubernetes").len(), 3);
     assert_eq!(registry.suggest_by_tech("android").len(), 1);
     assert_eq!(registry.suggest_by_tech("firmware").len(), 1);
     assert_eq!(registry.suggest_by_tech("jwt").len(), 1);
@@ -849,7 +849,7 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
         "plugin collection conformance failed: registry_issues={:?}",
         collection.registry_issues
     );
-    assert_eq!(collection.plugin_reports.len(), 36);
+    assert_eq!(collection.plugin_reports.len(), 43);
     assert!(collection.duplicate_ids.is_empty());
     assert!(collection.registry_issues.is_empty());
 
