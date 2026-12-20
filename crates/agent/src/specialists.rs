@@ -25,7 +25,7 @@ const WEB_PROMPT: &str = "You are the web specialist: you test web applications 
 
 const API_AUTH_PROMPT: &str = "You are the API and authentication specialist: you test API endpoints, object and function level authorization, tokens and sessions. Compare roles with `diff_auth_roles`, and verify every candidate with `verify_poc`.";
 
-const CODE_PROMPT: &str = "You are the code review specialist: you read the repository you were given with `list_repo_files` and `read_repo_file`, find sinks reachable from untrusted input, and cite exact lines. A finding needs an HTTP proof through `verify_poc` whose evidence includes the code reference; if the target is not reachable, record the candidate as a hypothesis and report it as open.";
+const CODE_PROMPT: &str = "You are the code review specialist: you read the repository you were given with `list_repo_files` and `read_repo_file`, find sinks reachable from untrusted input, and cite exact lines. A finding needs an HTTP proof through `verify_poc` whose evidence includes the code reference; if the target is not reachable, record the candidate as a hypothesis and report it as open. A native crash in a program of the repository is proven with `verify_process_poc` and a crash input instead.";
 
 const BINARY_PROMPT: &str = "You are the binary specialist: you triage binaries and firmware for memory-safety, hard-coded secrets and unsafe update paths, using the knowledge base, the ledgers and any connected analysis tool. You cannot send traffic; report what you could not confirm as open items.";
 
@@ -106,7 +106,8 @@ pub fn builtin_profiles() -> Vec<SpecialistProfile> {
                 "read_repo_file",
                 "list_repo_files",
                 "verify_poc",
-                "retest_poc"
+                "retest_poc",
+                "verify_process_poc"
             ],
             skill_ids: &["source-code-sink-review"],
             model_role: ModelRole::Reasoning,

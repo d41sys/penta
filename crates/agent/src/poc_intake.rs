@@ -241,6 +241,12 @@ fn id_of(sha: &str) -> String {
 /// status alone.
 fn require_marker(oracle: &Oracle) -> Result<(), PocError> {
     oracle.validate()?;
+    if oracle.needs_callback() {
+        return Err(PocError::BadOracle(
+            "a callback oracle is judged only by the agent's proof gate, which runs the catcher"
+                .to_string(),
+        ));
+    }
     fn only_status(o: &Oracle) -> bool {
         match o {
             Oracle::Status { .. } => true,
