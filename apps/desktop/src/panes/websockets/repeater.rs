@@ -18,6 +18,7 @@ use super::{
     spaced_hex, text_to_hex,
 };
 use crate::App;
+use crate::panes::Pane;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, num, row_of};
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, text as role, text_w};
 
@@ -41,6 +42,8 @@ pub struct State {
     pub payload_mode_open: bool,
     pub message: String,
     pub frames: Vec<WebSocketFrameRecord>,
+    /// The composer's share beside (or over) the session's frames, as last dragged.
+    split: ui::SplitState,
     reading: bool,
     again: bool,
 }
@@ -60,6 +63,7 @@ impl Default for State {
             payload_mode_open: false,
             message: String::new(),
             frames: Vec::new(),
+            split: ui::SplitState::default(),
             reading: false,
             again: false,
         }
@@ -601,46 +605,33 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         );
     }
 
-    let body = if size == Size::Compact {
-        col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(
-                col()
-                    .w_full()
-                    .grow(0.55)
-                    .h(0.0)
-                    .child(composer_panel(app, cx, size, width)),
-            )
-            .child(ui::divider(t))
-            .child(
-                col()
-                    .w_full()
-                    .grow(0.45)
-                    .h(0.0)
-                    .child(log_panel(app, cx, size)),
-            )
-    } else {
-        row()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(col().w(0.0).grow(0.45).h_full().child(composer_panel(
-                app,
-                cx,
-                size,
-                width * 0.45,
-            )))
-            .child(ui::vdivider(t))
-            .child(
-                col()
-                    .w(0.0)
-                    .grow(0.55)
-                    .h_full()
-                    .child(log_panel(app, cx, size)),
-            )
-    };
+    // The composer beside the session's frames (over them in a compact pane), the divider
+    // moving the share.
+    let compact = size == Size::Compact;
+    let height = (app.below_toolbar(cx, Pane::WebSockets) - tk.control_h - 2.0 * tk.gap).max(0.0);
+    let split = ui::split(
+        "websockets-rep-split",
+        "Resize the composer and the frames",
+        &s.split,
+        (width, height),
+    )
+    .stack(compact)
+    .initial(if compact { 0.55 } else { 0.45 })
+    .min(260.0, 260.0);
+    let composer_w = split.layout().first.0;
+    let body = split
+        .build(
+            cx,
+            ui::part("websockets-rep-composer-part")
+                .body([composer_panel(app, cx, size, composer_w)])
+                .build(t),
+            ui::part("websockets-rep-log-part")
+                .body([log_panel(app, cx, size)])
+                .build(t),
+            |app| &mut app.websockets.repeater.split,
+        )
+        .grow(1.0)
+        .h(0.0);
 
     col()
         .key("websockets-repeater")

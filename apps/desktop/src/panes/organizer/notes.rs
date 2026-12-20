@@ -23,6 +23,8 @@ const AREA_H: f32 = 104.0;
 
 #[derive(Default)]
 pub(super) struct Notes {
+    /// The note area is shown under the item.
+    pub(super) open: bool,
     /// What the area holds: the shown item's note.
     pub(super) draft: String,
     /// Texts waiting for their write, by item: the latest of each.
@@ -185,6 +187,23 @@ fn stored(o: &mut State, id: i64, text: String) {
         d.item.notes = text;
         o.notes.failed = false;
     }
+}
+
+/// The button that shows and hides the note area. A dot after the name says the item has a note.
+pub(super) fn toggle(app: &App, cx: &Cx, item: &OrganizerItem) -> El<App> {
+    let label = if item.notes.is_empty() {
+        "Notes"
+    } else {
+        "Notes •"
+    };
+    ui::chip_toggle(
+        cx,
+        "organizer-notes-toggle",
+        label,
+        app.organizer.notes.open,
+    )
+    .on_change(|app: &mut App, _, on| app.organizer.notes.open = on)
+    .build(cx)
 }
 
 /// The note area of `item` with its header: the name, what it says about saving and the area.

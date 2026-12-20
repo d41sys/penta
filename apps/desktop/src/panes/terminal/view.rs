@@ -377,8 +377,9 @@ fn cursor_y(items: &[Item], abs: u64, paint: &Paint) -> f32 {
         .sum()
 }
 
-/// The height of a native prompt bar and of a block's status line.
-const BAR_H: f32 = 32.0;
+/// The height of a native prompt bar and of a block's status line, its hairline included: room
+/// for a 32 px button with 4 px either side, so the buttons never touch the hairline.
+const BAR_H: f32 = 41.0;
 /// The height of a fold placeholder and of a refusal's line (it grows with its words).
 const FURNITURE_H: f32 = BAR_H;
 

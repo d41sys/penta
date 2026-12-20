@@ -147,7 +147,7 @@ fn loading(cx: &Cx, path: &Path, (stage, done, total): (Stage, u64, u64)) -> El<
 // ---- The three parts -----------------------------------------------------------------------
 
 /// What the summary, the navigator and the main view get in a pane too narrow to set the
-/// navigator beside the main view: each its own height, in a scroll.
+/// navigator beside the main view: each its own height to start with, in a scroll.
 const STACKED_PART_H: [f32; 3] = [220.0, 360.0, 560.0];
 
 /// The summary over the navigator beside the main view.
@@ -177,17 +177,43 @@ fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
     .bounds(0.2, 0.6);
     let layout = cols.layout();
     if layout.stacked {
-        let part =
-            |el: El<App>, h: f32| col().w_full().h(h).shrink(0.0).child(el.w_full().h_full());
+        // The three parts one over the other in a scroll, each as high as its share of the
+        // `STACKED_PART_H` they start at, the two dividers moving the shares.
         let [summary_h, nav_h, main_h] = STACKED_PART_H;
+        let total = (w, summary_h + nav_h + main_h + 2.0 * ui::DIVIDER);
+        let rows = ui::split(
+            SPLIT_ROWS,
+            "Resize the file summary",
+            &s.splits.get(SPLIT_ROWS),
+            total,
+        )
+        .axis(ui::Axis::Vertical)
+        .min(120.0, 240.0)
+        .initial_px(summary_h)
+        .bounds(0.1, 0.9);
+        let below = rows.layout().second;
+        let cols = ui::split(
+            SPLIT_COLS,
+            "Resize the navigator",
+            &s.splits.get(SPLIT_COLS),
+            below,
+        )
+        .axis(ui::Axis::Vertical)
+        .min(120.0, 120.0)
+        .initial_px(nav_h)
+        .bounds(0.1, 0.9);
+        let nav = nav::part(app, cx, doc, w);
+        let main = main_part(app, cx, doc, w);
+        let lower = cols.build(cx, nav, main, |app| app.reverse.splits.at(SPLIT_COLS));
+        let all = rows.build(cx, summary::part(cx, doc), lower, |app| {
+            app.reverse.splits.at(SPLIT_ROWS)
+        });
         return col()
             .w_full()
             .grow(1.0)
             .h(0.0)
             .fade_scroll_y(cx, "reverse-stacked-scroll", ui::Surface::Island)
-            .child(part(summary::part(cx, doc), summary_h))
-            .child(part(nav::part(app, cx, doc, w), nav_h))
-            .child(part(main_part(app, cx, doc, w), main_h));
+            .child(col().w_full().h(total.1).shrink(0.0).child(all));
     }
     let nav = nav::part(app, cx, doc, layout.first.0);
     let main = main_part(app, cx, doc, layout.second.0);

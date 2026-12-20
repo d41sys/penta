@@ -309,7 +309,8 @@ fn body(app: &App, cx: &Cx) -> El<App> {
         detail_split(app, cx, cols.second, compact),
         |s| s.dynamic_re.protocols.splits.at("protocols-main"),
     );
-    let run = run.build(cx, send_part(app, cx), results_part(app, cx), |s| {
+    let results = results_part(app, cx, run.layout().second);
+    let run = run.build(cx, send_part(app, cx), results, |s| {
         s.dynamic_re.protocols.splits.at("protocols-run")
     });
     bottom
@@ -345,7 +346,7 @@ fn compact_body(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<Ap
         .child(part(fields))
         .child(part(bytes))
         .child(part(send_part(app, cx)))
-        .child(part(results_part(app, cx)))
+        .child(part(results_part(app, cx, (width, COMPACT_PART_H))))
 }
 
 /// A split of this pane under its toolbar (stacked when compact), its divider kept in the
@@ -399,17 +400,20 @@ fn messages_part(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<A
                         .max_lines(3)
                         .tooltip(note),
                 )
+                // The strip is a column: the button sits on a row of its own, as wide as its words.
                 .child(
-                    ui::button(cx, "protocols-framing", "Change framing", Kind::Quiet)
-                        .on_press(|s: &mut App, _| {
-                            let st = &mut s.dynamic_re.protocols;
-                            st.panel = if st.panel == Panel::Framing {
-                                Panel::None
-                            } else {
-                                Panel::Framing
-                            };
-                        })
-                        .build(cx),
+                    row().child(
+                        ui::button(cx, "protocols-framing", "Change framing", Kind::Quiet)
+                            .on_press(|s: &mut App, _| {
+                                let st = &mut s.dynamic_re.protocols;
+                                st.panel = if st.panel == Panel::Framing {
+                                    Panel::None
+                                } else {
+                                    Panel::Framing
+                                };
+                            })
+                            .build(cx),
+                    ),
                 ),
         );
         c.child(
@@ -511,8 +515,9 @@ fn send_part(app: &App, cx: &Cx) -> El<App> {
         .build(t)
 }
 
-fn results_part(app: &App, cx: &Cx) -> El<App> {
+fn results_part(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let t = cx.theme();
+    let body = (span.0, (span.1 - Tokens::of(t).bar_h).max(0.0));
     let n = app.dynamic_re.protocols.run.rows.len();
     let count = (n > 0).then(|| n.to_string());
     let strip = ui::part::title_strip(
@@ -525,7 +530,7 @@ fn results_part(app: &App, cx: &Cx) -> El<App> {
     );
     ui::part("protocols-results-part")
         .bar(strip)
-        .body([run::results_view(app, cx)])
+        .body([run::results_view(app, cx, body)])
         .build(t)
 }
 

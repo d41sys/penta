@@ -27,6 +27,8 @@ press organizer-manual-save
 tick 300
 settle
 == notes
+press organizer-notes-toggle
+tick 100
 focus organizer-notes-input:area
 type first line
 key Enter
@@ -36,6 +38,8 @@ type third line
 tick 100
 settle
 == stash-latest
+press organizer-notes-toggle
+tick 100
 press organizer-stash-latest
 tick 300
 settle

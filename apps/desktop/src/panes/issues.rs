@@ -4,13 +4,15 @@
 //! raise (`proxy::issue_defs`), searched and sorted, with each one's description,
 //! remediation and references.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use domain::{EventKind, FindingRecord, PassiveAlertRecord, WorkspaceEvent};
 use proxy::issue_defs::{self, IssueDef, Severity};
 use weft::kit::Choice;
-use weft::{Act, Align, Builtin, Cx, El, col, row};
+use weft::{Act, Align, Builtin, Cx, El, Role, ScrollState, col, el, list, row};
 
 use crate::App;
 use crate::host::Host;
@@ -134,26 +136,16 @@ pub(crate) fn raised_of(
 
 /// The issues of one definition (or one undefined key) and where they were raised.
 #[derive(Clone, Debug)]
-pub struct IssueGroup<'a> {
+pub struct IssueGroup {
     pub key: String,
     pub def: Option<&'static IssueDef>,
     pub name: String,
     /// The highest severity raised.
     pub severity: Option<Severity>,
-    /// Newest first.
-    pub instances: Vec<&'a Raised>,
-}
-
-impl IssueGroup<'_> {
     /// How many distinct hosts the instances were raised on.
-    fn hosts(&self) -> usize {
-        self.instances
-            .iter()
-            .filter(|r| !r.host.is_empty())
-            .map(|r| r.host.as_str())
-            .collect::<HashSet<_>>()
-            .len()
-    }
+    pub hosts: usize,
+    /// Places in the raised issues, newest first.
+    pub instances: Vec<usize>,
 }
 
 fn contains(hay: &str, needle: &str) -> bool {
@@ -185,11 +177,11 @@ pub(crate) fn count_by_host(raised: &[Raised]) -> HashMap<String, usize> {
 /// `raised` grouped by key, keeping the instances raised on host name `host` (exactly, when
 /// given) that `query` matches (its host, path, title, rule id or definition name; case does
 /// not matter). Highest severity first, then the most raised, then by name.
-fn group<'a>(raised: &'a [Raised], host: Option<&str>, query: &str) -> Vec<IssueGroup<'a>> {
+fn group(raised: &[Raised], host: Option<&str>, query: &str) -> Vec<IssueGroup> {
     let q = query.trim().to_ascii_lowercase();
-    let mut groups: Vec<IssueGroup<'a>> = Vec::new();
+    let mut groups: Vec<IssueGroup> = Vec::new();
     let mut at: HashMap<&str, usize> = HashMap::new();
-    for r in raised {
+    for (place, r) in raised.iter().enumerate() {
         if host.is_some_and(|h| r.host.is_empty() || hostname_of(&r.host) != h) {
             continue;
         }
@@ -208,16 +200,25 @@ fn group<'a>(raised: &'a [Raised], host: Option<&str>, query: &str) -> Vec<Issue
                 def,
                 name: name.to_string(),
                 severity: None,
+                hosts: 0,
                 instances: Vec::new(),
             });
             groups.len() - 1
         });
         let g = &mut groups[i];
         g.severity = g.severity.max(r.severity);
-        g.instances.push(r);
+        g.instances.push(place);
     }
     for g in &mut groups {
-        g.instances.sort_by_key(|r| Reverse(r.created_at_ms));
+        g.instances
+            .sort_by_key(|&i| Reverse(raised[i].created_at_ms));
+        g.hosts = g
+            .instances
+            .iter()
+            .map(|&i| raised[i].host.as_str())
+            .filter(|h| !h.is_empty())
+            .collect::<HashSet<_>>()
+            .len();
     }
     groups.sort_by(|a, b| {
         b.severity
@@ -317,6 +318,11 @@ impl Host {
 pub struct State {
     mode: Mode,
     raised: Vec<Raised>,
+    /// Moves whenever `raised` is read again.
+    rev: u64,
+    /// The groups of `raised` for the host and search they were made for, kept until one
+    /// changes.
+    groups: RefCell<Option<(u64, Rc<Vec<IssueGroup>>)>>,
     loaded: bool,
     loading: bool,
     pending_reload: bool,
@@ -333,6 +339,21 @@ pub struct State {
     sort_open: bool,
     chosen_def: Option<&'static str>,
     splits: ui::Splits,
+}
+
+impl State {
+    /// The groups Found lists: made again only when the issues, the host or the search change.
+    fn groups(&self) -> Rc<Vec<IssueGroup>> {
+        let stamp = ui::listing::stamp((self.rev, &self.host, &self.found_query));
+        if let Some((held, groups)) = &*self.groups.borrow()
+            && *held == stamp
+        {
+            return Rc::clone(groups);
+        }
+        let groups = Rc::new(group(&self.raised, self.host.as_deref(), &self.found_query));
+        *self.groups.borrow_mut() = Some((stamp, Rc::clone(&groups)));
+        groups
+    }
 }
 
 pub fn opened(app: &mut App, _act: &mut Act) {
@@ -354,6 +375,7 @@ fn reload(app: &mut App) {
         match result {
             Ok(raised) => {
                 s.raised = raised;
+                s.rev += 1;
                 s.error = None;
             }
             Err(e) => s.error = Some(e),
@@ -567,16 +589,16 @@ fn place(app: &App, cx: &Cx, key: &'static str) -> ui::Split {
 }
 
 const GROUP_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::fill("Issue", 200.0),
-    grid::Col::text("Severity", 104.0),
+    grid::Col::fill("Issue", 96.0),
+    grid::Col::text("Severity", 88.0),
     grid::Col::num("Hosts", 56.0).drops(1),
     grid::Col::num("Count", 64.0),
 ];
 
 const INSTANCE_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::text("Severity", 104.0),
-    grid::Col::text("Host", 160.0),
-    grid::Col::fill("Where", 160.0),
+    grid::Col::text("Severity", 88.0),
+    grid::Col::text("Host", 128.0),
+    grid::Col::fill("Where", 96.0),
     grid::Col::text("Kind", 104.0).drops(1),
 ];
 
@@ -590,7 +612,7 @@ const DEF_COLS: [grid::Col<'static>; 4] = [
 fn found(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let s = &app.issues;
-    let groups = group(&s.raised, s.host.as_deref(), &s.found_query);
+    let groups = s.groups();
     if groups.is_empty() {
         return if s.raised.is_empty() {
             ui::empty_state(
@@ -626,8 +648,8 @@ fn found(app: &App, cx: &Cx) -> El<App> {
     let chosen = s
         .chosen_group
         .as_deref()
-        .and_then(|k| groups.iter().find(|g| g.key == k))
-        .unwrap_or(&groups[0]);
+        .and_then(|k| groups.iter().position(|g| g.key == k))
+        .unwrap_or(0);
     let rows = groups
         .iter()
         .enumerate()
@@ -635,7 +657,7 @@ fn found(app: &App, cx: &Cx) -> El<App> {
             let key = g.key.clone();
             table
                 .row(
-                    g.key == chosen.key,
+                    i == chosen,
                     vec![
                         Some(grid::words(&ink, g.name.clone(), ink.body)),
                         Some(ui::tag(
@@ -643,7 +665,7 @@ fn found(app: &App, cx: &Cx) -> El<App> {
                             severity_words(g.severity),
                             ui::tool::severity_tone(severity_words(g.severity)),
                         )),
-                        Some(grid::figure(&ink, g.hosts().to_string())),
+                        Some(grid::figure(&ink, g.hosts.to_string())),
                         Some(grid::figure(&ink, g.instances.len().to_string())),
                     ],
                 )
@@ -670,16 +692,16 @@ fn found(app: &App, cx: &Cx) -> El<App> {
             Some(note),
         )])
         .build(t);
-    let detail = group_detail(cx, chosen, layout.second.0);
+    let detail = group_detail(cx, &groups, chosen, layout.second.0);
     split
         .build(cx, list, detail, |app| app.issues.splits.at(FOUND_SPLIT))
         .grow(1.0)
         .h(0.0)
 }
 
-fn group_detail(cx: &Cx, g: &IssueGroup<'_>, width: f32) -> El<App> {
+fn group_detail(cx: &Cx, groups: &Rc<Vec<IssueGroup>>, chosen: usize, width: f32) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let g = &groups[chosen];
     let mut lead = vec![
         ui::tag(
             cx,
@@ -708,64 +730,108 @@ fn group_detail(cx: &Cx, g: &IssueGroup<'_>, width: f32) -> El<App> {
         .into_iter()
         .collect();
     let head = ui::strip(cx, "issues-group-head").child(ui::strip_head(cx, lead, Vec::new()));
-    let table = grid::Table::new(&ink, &INSTANCE_COLS).fit(width);
-    let rows = g
-        .instances
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let source = r.source.clone();
-            let place = if r.path.is_empty() {
-                r.title.clone()
-            } else {
-                r.path.clone()
-            };
-            let host = if r.host.is_empty() {
-                "No host".to_string()
-            } else {
-                r.host.clone()
-            };
-            table
-                .row(
-                    false,
-                    vec![
-                        Some(ui::tag(
-                            cx,
-                            severity_words(r.severity),
-                            ui::tool::severity_tone(severity_words(r.severity)),
-                        )),
-                        Some(grid::mono(&ink, host, ink.body)),
-                        Some(grid::mono(&ink, place, ink.body)),
-                        Some(grid::words(
-                            &ink,
-                            match r.source {
-                                Source::Finding(_) => "Finding",
-                                Source::Alert(_) => "Passive alert",
-                            },
-                            ink.muted,
-                        )),
-                    ],
-                )
-                .key(format!("issues-instance-{i}"))
-                .cursor(weft::Cursor::Pointer)
-                .tooltip("Open in Findings")
-                .on_press_with(move |app: &mut App, act| open_instance(app, act, &source))
-        })
-        .collect();
     ui::part("issues-found-detail")
         .title(g.name.clone())
         .actions(actions)
         .body([
             head,
-            table.list(
-                cx,
-                "issues-instances",
-                "issues-instances-scroll",
-                rows,
-                None,
-            ),
+            instances(cx, Rc::clone(groups), chosen, width)
+                .grow(1.0)
+                .h(0.0),
         ])
         .build(t)
+}
+
+/// The instances of group `at`: a virtual grid, so a group of thousands builds the rows in
+/// sight only. Each opens in Findings.
+fn instances(cx: &Cx, groups: Rc<Vec<IssueGroup>>, at: usize, width: f32) -> El<App> {
+    const KEY: &str = "issues-instances";
+    let ink = grid::Ink::of(cx.theme());
+    let row_h = ink.row_h;
+    let count = groups[at].instances.len();
+    let keys = Rc::clone(&groups);
+    let grid = list(
+        KEY,
+        count + 1,
+        move |i| match i.checked_sub(1).and_then(|r| keys[at].instances.get(r)) {
+            Some(place) => format!("issues-instance-{place}"),
+            None => format!("{KEY}:head"),
+        },
+        move |app: &App, cx: &Cx, i| {
+            let ink = grid::Ink::of(cx.theme());
+            let table = grid::Table::new(&ink, &INSTANCE_COLS).fit(width);
+            let Some(r) = i.checked_sub(1) else {
+                return table.head();
+            };
+            match groups[at]
+                .instances
+                .get(r)
+                .and_then(|&place| app.issues.raised.get(place))
+            {
+                Some(r) => instance_row(cx, &table, &ink, r),
+                None => el(),
+            }
+        },
+    )
+    .role(Role::Grid)
+    .label("Instances")
+    .a11y_grid(count + 1, INSTANCE_COLS.len())
+    .estimate(move |_| row_h)
+    .sticky_header_rows(1, |_| 0)
+    .w_full()
+    .h_full()
+    .scroll()
+    .hide_bar_x()
+    .hide_bar_y()
+    .on_scroll_with(move |_: &mut App, a: &mut Act, st: ScrollState| {
+        if !ui::track(KEY, &st) {
+            a.view_unchanged();
+        }
+    });
+    col().w_full().h_full().child(grid).children(ui::fades_over(
+        cx,
+        KEY,
+        ui::Surface::Island,
+        row_h,
+    ))
+}
+
+fn instance_row(cx: &Cx, table: &grid::Table<'_>, ink: &grid::Ink, r: &Raised) -> El<App> {
+    let source = r.source.clone();
+    let place = if r.path.is_empty() {
+        r.title.clone()
+    } else {
+        r.path.clone()
+    };
+    let host = if r.host.is_empty() {
+        "No host".to_string()
+    } else {
+        r.host.clone()
+    };
+    table
+        .row(
+            false,
+            vec![
+                Some(ui::tag(
+                    cx,
+                    severity_words(r.severity),
+                    ui::tool::severity_tone(severity_words(r.severity)),
+                )),
+                Some(grid::mono(ink, host, ink.body)),
+                Some(grid::mono(ink, place, ink.body)),
+                Some(grid::words(
+                    ink,
+                    match r.source {
+                        Source::Finding(_) => "Finding",
+                        Source::Alert(_) => "Passive alert",
+                    },
+                    ink.muted,
+                )),
+            ],
+        )
+        .cursor(weft::Cursor::Pointer)
+        .tooltip("Open in Findings")
+        .on_press_with(move |app: &mut App, act| open_instance(app, act, &source))
 }
 
 fn definitions_view(app: &App, cx: &Cx) -> El<App> {
@@ -1036,12 +1102,16 @@ mod tests {
         let groups = group(&raised, None, "");
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].key, "Manual thing", "highest severity first");
-        assert_eq!(groups[0].instances[0].host, "shop.example:443");
+        assert_eq!(raised[groups[0].instances[0]].host, "shop.example:443");
         let g = &groups[1];
         assert_eq!(g.name, issue_defs::find(rule).unwrap().name);
-        assert_eq!((g.instances.len(), g.hosts()), (2, 2));
+        assert_eq!((g.instances.len(), g.hosts), (2, 2));
         assert_eq!(g.severity, Some(Severity::Medium));
-        assert_eq!(g.instances[0].source, Source::Alert(2), "newest first");
+        assert_eq!(
+            raised[g.instances[0]].source,
+            Source::Alert(2),
+            "newest first"
+        );
 
         let api = group(&raised, None, "API.example");
         assert_eq!(api.len(), 1);
@@ -1117,5 +1187,96 @@ mod tests {
         let found = definitions(&rule.to_ascii_lowercase(), SortKey::Name, false, &none);
         assert!(found.iter().any(|d| d.id == rule));
         assert!(definitions("no such issue anywhere", SortKey::Name, false, &none).is_empty());
+    }
+
+    /// One issue with `n` instances, over a workspace open on Issues.
+    fn window(n: usize) -> (tempfile::TempDir, weft::Runtime<App>) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = weft::Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        for _ in 0..20 {
+            rt.advance(0.05);
+            rt.frame();
+        }
+        rt.update(|app, act| app.open_pane(act, Pane::Issues));
+        for _ in 0..20 {
+            rt.run_proxied();
+            rt.advance(0.05);
+            rt.finish_rows();
+            rt.frame();
+        }
+        rt.update(|app, _| {
+            let rule = passive_id();
+            app.issues.rev += 1;
+            app.issues.raised = raised_of(
+                Vec::new(),
+                (0..n as i64)
+                    .map(|i| {
+                        alert(
+                            i + 1,
+                            rule,
+                            "low",
+                            &format!("h{}.example:443", i % 37),
+                            None,
+                        )
+                    })
+                    .collect(),
+            );
+            app.issues.loaded = true;
+        });
+        for _ in 0..20 {
+            rt.advance(0.05);
+            rt.frame();
+        }
+        (temp, rt)
+    }
+
+    #[test]
+    fn a_long_instance_list_builds_only_the_rows_in_sight() {
+        let (_temp, mut rt) = window(2000);
+        assert!(rt.rect_of("issues-groups").is_some(), "Issues is on screen");
+        let before = rt.stats();
+        let frames = 20u32;
+        for i in 0..frames {
+            // Each frame runs the view again, as a change of state does.
+            rt.update(|app, _| {
+                app.issues.found_query = if i % 2 == 0 {
+                    String::new()
+                } else {
+                    "h".into()
+                }
+            });
+            rt.frame();
+        }
+        let mid = rt.stats();
+        let per_view = (mid.rows_built - before.rows_built) / u64::from(frames);
+        assert!(
+            per_view < 100,
+            "{per_view} rows built per view frame for 2000 instances"
+        );
+        for _ in 0..frames {
+            rt.wheel(900.0, 400.0, 0.0, -120.0);
+            rt.frame();
+        }
+        let after = rt.stats();
+        let per_scroll = (after.rows_built - mid.rows_built) / u64::from(frames);
+        assert!(
+            per_scroll < 100,
+            "{per_scroll} rows built per scrolled frame for 2000 instances"
+        );
+        assert!(
+            after.elements_alive < 3000,
+            "{} elements alive for 2000 instances",
+            after.elements_alive
+        );
     }
 }

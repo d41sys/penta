@@ -3,7 +3,7 @@
 //! and the dialog that binds one more.
 
 use weft::kit::Tone;
-use weft::{Cx, El, row};
+use weft::{Cx, El};
 
 use super::model::POE_LEVELS;
 use super::{OpenMenu, Panel, pick_evidence, reload};
@@ -116,28 +116,63 @@ fn exchange_label(app: &App, ex: &Exchange) -> String {
     }
 }
 
-/// The evidence part of an issue, by how much room it needs.
-pub(super) enum Evidence {
-    /// The strip over the pair of the chosen exchange: takes a share of the detail's column.
-    Pair(El<App>),
-    /// No exchange is bound: the strip and one line, as tall as they are.
-    Bare(El<App>),
+/// The Bind button of the evidence of an issue, in the issue list.
+fn bind_button(cx: &Cx) -> El<App> {
+    ui::button(cx, "findings-bind", "Bind exchange", ui::Kind::Quiet)
+        .icon(weft::Builtin::Plus)
+        .on_press(|app: &mut App, _| app.findings.panel = Some(Panel::Bind))
+        .build(cx)
 }
 
-/// The evidence part of `issue`: a strip with the exchange chooser (when it stands on several)
-/// and, in the issue list, Bind; the pair of the chosen exchange under it. With no exchange
-/// bound there is no pair, only the strip and a line saying so.
+/// The evidence of `issue` when no exchange is bound: a section of the detail like its others
+/// (title, how many exchanges, Bind in the issue list, and a line saying so). `None` when there
+/// is an exchange: `part` shows it.
+pub(super) fn empty(cx: &Cx, issue: &super::IssueRow, bind: bool) -> Option<El<App>> {
+    if !exchanges_of(issue).is_empty() {
+        return None;
+    }
+    let t = cx.theme();
+    let mut actions = vec![
+        role::label(t, ui::count_label(0, "exchange", "exchanges"))
+            .color(t.colors.text_muted)
+            .shrink(0.0),
+    ];
+    let words = if bind {
+        actions.push(bind_button(cx));
+        "Bind one by its History number."
+    } else {
+        "No exchange is bound to this finding."
+    };
+    Some(super::detail::section(
+        cx,
+        "findings-evidence",
+        "Evidence",
+        actions,
+        vec![
+            role::body(t, words)
+                .color(t.colors.text_muted)
+                .key("findings-evidence-none"),
+        ],
+    ))
+}
+
+/// The evidence part of `issue` when it stands on an exchange: a strip with the exchange
+/// chooser (when it stands on several) and, in the issue list, Bind; the pair of the chosen
+/// exchange under it. `None` when no exchange is bound (see `empty`).
 pub(super) fn part(
     app: &App,
     cx: &Cx,
     width: f32,
     issue: &super::IssueRow,
     bind: bool,
-) -> Evidence {
+) -> Option<El<App>> {
     let t = cx.theme();
     let f = &app.findings;
     let all = exchanges_of(issue);
-    let pick = f.evidence_pick.min(all.len().saturating_sub(1));
+    if all.is_empty() {
+        return None;
+    }
+    let pick = f.evidence_pick.min(all.len() - 1);
     let mut actions = Vec::new();
     if all.len() > 1 {
         actions.push(
@@ -157,12 +192,7 @@ pub(super) fn part(
         );
     }
     if bind {
-        actions.push(
-            ui::button(cx, "findings-bind", "Bind exchange", ui::Kind::Quiet)
-                .icon(weft::Builtin::Plus)
-                .on_press(|app: &mut App, _| app.findings.panel = Some(Panel::Bind))
-                .build(cx),
-        );
+        actions.push(bind_button(cx));
     }
     let count = ui::count_label(all.len(), "exchange", "exchanges");
     let strip = ui::part::title_strip(
@@ -186,26 +216,7 @@ pub(super) fn part(
                     .max_lines(2),
             )
         });
-    if all.is_empty() {
-        let tk = ui::Tokens::of(t);
-        let words = if bind {
-            "Bind one by its History number."
-        } else {
-            "No exchange is bound to this finding."
-        };
-        return Evidence::Bare(
-            ui::part("findings-evidence")
-                .bar(strip)
-                .body([row().w_full().pad_xy(tk.inset, ui::space::SM).child(
-                    role::label(t, words)
-                        .color(t.colors.text_muted)
-                        .key("findings-evidence-none"),
-                )])
-                .build(t)
-                .shrink(0.0),
-        );
-    }
-    Evidence::Pair(
+    Some(
         ui::part("findings-evidence")
             .bar(strip)
             .body(note.into_iter().chain([exchange_pair(app, cx, width, "")]))

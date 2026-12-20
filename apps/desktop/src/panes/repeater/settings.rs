@@ -8,7 +8,7 @@
 
 use proxy::replay::RedirectMode;
 use weft::kit::Tone;
-use weft::{Builtin, Cx, El, col, wrap_row};
+use weft::{Builtin, Cx, El, col, row, wrap_row};
 
 use super::{
     Busy, Open, RACE_MAX, RACE_MIN, Tab, add_cookie, probe, race, run_macro, save_macro,
@@ -277,10 +277,12 @@ fn cookie_jar(app: &App, cx: &Cx) -> El<App> {
             |s, v| s.repeater.session.cookie_value = v,
         ))
         .child(
-            ui::button(cx, "repeater-cookie-add", "Add cookie", Kind::Quiet)
-                .icon(Builtin::Plus)
-                .on_press(|s: &mut App, _| add_cookie(s))
-                .build(cx),
+            row().child(
+                ui::button(cx, "repeater-cookie-add", "Add cookie", Kind::Quiet)
+                    .icon(Builtin::Plus)
+                    .on_press(|s: &mut App, _| add_cookie(s))
+                    .build(cx),
+            ),
         );
     let mut rows = vec![form::stacked(
         cx,
@@ -357,9 +359,11 @@ fn macros(app: &App, cx: &Cx) -> El<App> {
             |s, v| s.repeater.session.macro_key = v,
         ))
         .child(
-            ui::button(cx, "repeater-macro-save", "Save macro", Kind::Quiet)
-                .on_press(|s: &mut App, _| save_macro(s))
-                .build(cx),
+            row().child(
+                ui::button(cx, "repeater-macro-save", "Save macro", Kind::Quiet)
+                    .on_press(|s: &mut App, _| save_macro(s))
+                    .build(cx),
+            ),
         );
     let mut rows = vec![form::stacked(
         cx,

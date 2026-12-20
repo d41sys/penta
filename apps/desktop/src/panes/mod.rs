@@ -9,6 +9,8 @@ pub mod collaborator;
 pub mod comparer;
 pub mod dashboard;
 pub mod decoder;
+#[cfg(test)]
+mod dividers;
 pub mod dynamic_re;
 pub mod editor;
 pub mod extensions;

@@ -1,6 +1,7 @@
 //! The chosen finding's detail: a part whose strip holds its title and Edit and Retest, and
-//! whose body reads Description, Reproduction, Remediation and Notes between hairlines.
-//! Evidence is its own part under it (`evidence::part`).
+//! whose body reads one section after another: Description, Reproduction, Remediation, Evidence
+//! (when no exchange is bound; else it is its own part under it, `evidence::part`), Notes and
+//! Details.
 
 use agent::OwaspTop10;
 use domain::{FindingLane, SlaPolicy, lookup_living_remediation};
@@ -12,7 +13,8 @@ use super::model::{
     SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, triage_label,
 };
 use super::{
-    IssueRow, edit, lane_label, lane_tone, now_ms, outcome_label, retest_selected, verdict_tone,
+    IssueRow, edit, evidence, lane_label, lane_tone, now_ms, outcome_label, retest_selected,
+    verdict_tone,
 };
 use crate::App;
 use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
@@ -123,7 +125,9 @@ pub(super) fn part(app: &App, cx: &Cx, _width: f32) -> El<App> {
         .child(description)
         .child(reproduction(cx, issue))
         .child(remediation(cx, issue))
-        .child(notes(cx, issue, &f.sla));
+        .children(evidence::empty(cx, issue, true))
+        .child(notes(cx, issue))
+        .child(details(cx, issue, &f.sla));
     ui::part("findings-detail")
         .bar(strip)
         .body([scroll])
@@ -154,8 +158,10 @@ pub(super) fn meta(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
                 Tone::Neutral,
             ))
             .children(due_words(issue, sla, now).map(|words| {
+                let stamp = issue.due_ms(sla).map(ui::utc_stamp).unwrap_or_default();
                 role::label(t, words.clone())
                     .key("findings-detail-due")
+                    .tooltip(stamp)
                     .color(if issue.is_overdue(sla, now) {
                         t.colors.danger
                     } else {
@@ -184,55 +190,26 @@ pub(super) fn owasp_words(issue: &IssueRow) -> String {
     )
 }
 
-/// The most a proof of concept's well is tall before it scrolls, px.
+/// The most a proof of concept's code is tall before it scrolls, px.
 const POC_MAX_H: f32 = 160.0;
 
-/// The proof of concept and what was replayed of it, under `title`: the PoC as a part of its
-/// own (a strip with Copy PoC, the code on the well), then each retest's verdict.
+/// The proof of concept and what was replayed of it, as a section under `title`: Copy PoC on
+/// its heading row, the code, then each retest's verdict.
 pub(super) fn poc_section(cx: &Cx, key: &str, title: &str, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let poc = issue
         .finding
         .poc_script
         .as_deref()
         .filter(|s| !s.trim().is_empty());
-    let mut sec = col().key(key).w_full().shrink(0.0);
-    sec = match poc {
-        Some(poc) => {
-            // The well is as tall as the code up to POC_MAX_H, its words set in a MD all round.
-            let line_h = tk.text.label.line + 2.0 * space::XXS;
-            let words_h = poc.split('\n').count() as f32 * line_h + 2.0 * space::MD;
-            let held = if tk.parts == ui::Parts::Surfaces {
-                tk.gap + tk.inset
-            } else {
-                0.0
-            };
-            let h = tk.control_h + 2.0 * space::XS + held + words_h.min(POC_MAX_H);
-            let part = ui::part(format!("{key}-poc"))
-                .title(title)
-                .actions(copy_poc(cx, issue))
-                .well(
-                    ui::code_view("findings-poc", poc.to_string(), ui::text_version(poc)).build(cx),
-                )
-                .build(t)
-                .w_full()
-                .shrink(0.0)
-                .h(h);
-            sec.child(part)
-        }
-        None => sec.child(section(
-            cx,
-            &format!("{key}-poc"),
-            title,
-            Vec::new(),
-            vec![
-                role::body(t, "No PoC recorded. Edit adds a curl command or script.")
-                    .color(t.colors.text_muted),
-            ],
-        )),
-    };
     let mut body: Vec<El<App>> = Vec::new();
+    body.push(match poc {
+        Some(poc) => ui::code_view("findings-poc", poc.to_string(), ui::text_version(poc))
+            .max_height(POC_MAX_H)
+            .build(cx),
+        None => role::body(t, "No PoC recorded. Edit adds a curl command or script.")
+            .color(t.colors.text_muted),
+    });
     if issue.retests.is_empty() {
         body.push(
             role::body(
@@ -284,14 +261,7 @@ pub(super) fn poc_section(cx: &Cx, key: &str, title: &str, issue: &IssueRow) -> 
             );
         }
     }
-    sec.child(
-        col()
-            .w_full()
-            .shrink(0.0)
-            .pad_xy(tk.inset, tk.block)
-            .gap(space::SM)
-            .children(body),
-    )
+    section(cx, key, title, copy_poc(cx, issue), body)
 }
 
 /// The PoC's Copy button, when there is a PoC.
@@ -346,42 +316,74 @@ fn remediation(cx: &Cx, issue: &IssueRow) -> El<App> {
     )
 }
 
-fn notes(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
+fn notes(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
     let note = if issue.verification_note.trim().is_empty() {
         role::body(t, "No verification note.").color(t.colors.text_muted)
     } else {
         role::body(t, issue.verification_note.clone())
     };
+    section(cx, "findings-sec-notes", "Notes", Vec::new(), vec![note])
+}
+
+/// A labelled value of the details: plain words, or mono when `code` (an id, a hash, a vector).
+fn fact(t: &weft::Theme, label: &str, value: String, code: bool) -> El<App> {
+    if code {
+        ui::form::fact(t, label, value)
+    } else {
+        row()
+            .w_full()
+            .gap(space::SM)
+            .align(Align::Center)
+            .child(role::label(t, label).w(112.0).shrink(0.0))
+            .child(role::label(t, value).color(t.colors.text_body).min_w(0.0))
+    }
+}
+
+/// What else is known of the finding: lane, when it closes or closed, PoE level, update time,
+/// and its fingerprint, CVSS vector and id.
+fn details(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
+    let t = cx.theme();
+    // A due date is in the summary line; here only what it does not say.
     let lifecycle = match (issue.due_ms(sla), issue.closed_at_ms) {
-        (Some(due), _) => ui::form::fact(t, "Due", ui::utc_stamp(due)),
-        (None, Some(closed)) => ui::form::fact(t, "Closed", ui::utc_stamp(closed)),
-        (None, None) if issue.lane == FindingLane::Refuted => {
-            ui::form::fact(t, "Due", "Not due: not exploitable".to_string())
-        }
-        (None, None) => ui::form::fact(t, "Closed", "No close time on record".to_string()),
+        (Some(_), _) => None,
+        (None, Some(closed)) => Some(fact(t, "Closed", ui::utc_stamp(closed), false)),
+        (None, None) if issue.lane == FindingLane::Refuted => Some(fact(
+            t,
+            "Due",
+            "Not due: not exploitable".to_string(),
+            false,
+        )),
+        (None, None) => Some(fact(
+            t,
+            "Closed",
+            "No close time on record".to_string(),
+            false,
+        )),
     };
     section(
         cx,
-        "findings-sec-notes",
-        "Notes",
+        "findings-sec-details",
+        "Details",
         Vec::new(),
-        vec![
-            note,
-            ui::form::fact(t, "Lane", lane_label(issue.lane).to_string()),
-            lifecycle,
-            ui::form::fact(t, "PoE level", issue.poe_level.clone()),
-            ui::form::fact(t, "Fingerprint", issue.fingerprint.clone()),
-            ui::form::fact(
-                t,
-                "CVSS vector",
-                issue
-                    .cvss_vector
-                    .clone()
-                    .unwrap_or_else(|| "Not scored".to_string()),
-            ),
-            ui::form::fact(t, "Finding ID", issue.finding.id.clone()),
-            ui::form::fact(t, "Updated", ui::utc_stamp(issue.updated_ms)),
-        ],
+        [fact(t, "Lane", lane_label(issue.lane).to_string(), false)]
+            .into_iter()
+            .chain(lifecycle)
+            .chain([
+                fact(t, "PoE level", issue.poe_level.clone(), false),
+                fact(t, "Fingerprint", issue.fingerprint.clone(), true),
+                fact(
+                    t,
+                    "CVSS vector",
+                    issue
+                        .cvss_vector
+                        .clone()
+                        .unwrap_or_else(|| "Not scored".to_string()),
+                    true,
+                ),
+                fact(t, "Finding ID", issue.finding.id.clone(), true),
+                fact(t, "Updated", ui::utc_stamp(issue.updated_ms), false),
+            ])
+            .collect(),
     )
 }

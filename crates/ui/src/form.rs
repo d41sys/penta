@@ -4,9 +4,11 @@
 //!
 //! Type is fixed here: a row's label is `body_strong` (13/600), its help `label` (12, muted,
 //! up to four lines), a section's title `title` (15/600) and its description `body`, muted.
-//! A section's rows are a group: one well (grey fill, the control radius, a 1 px line in Lines)
-//! with hairlines between the rows, its title over it and its notes under it. A switch or a
-//! select stays on its label's line ([`inline`]), never alone under it.
+//! A section's rows are a group with hairlines between the rows, its title over it and its notes
+//! under it: in Surfaces the group is a card; in Lines it is the rows alone, on the title's
+//! line, with no rule under the title. A switch or a select stays on its label's line
+//! ([`inline`]), never alone under it. The [`actions`] that end a form sit under its rows,
+//! parted by a gap, not a rule.
 
 use weft::{Align, Cx, El, Theme, col, el};
 
@@ -133,6 +135,29 @@ pub fn field<S: 'static>(cx: &Cx, key: &str, label: &str, control: El<S>) -> El<
         .child(weft::row().w_full().child(control))
 }
 
+/// The row of buttons that ends a form (Cancel, Save at its end, a side action at its start),
+/// put under the form's rows rather than among them: parted from the last row by a gap, never
+/// a hairline. Keyed `key`; `buttons` in a row (a grown spacer among them pushes the rest to the
+/// end).
+pub fn actions<S: 'static>(key: &str, buttons: impl IntoIterator<Item = El<S>>) -> El<S> {
+    col()
+        .w_full()
+        .pad_edges(weft::Edges {
+            top: space::LG,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .child(
+            weft::row()
+                .key(key)
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .children(buttons),
+        )
+}
+
 /// Rows with a hairline between them, none above the first or below the last.
 pub fn rows<S: 'static>(cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<S>>) -> El<S> {
     let t = cx.theme();
@@ -173,15 +198,24 @@ pub fn section_notes<'a, S: 'static>(
     if let Some(d) = description {
         head = head.child(text::body(t, d).color(t.colors.text_muted));
     }
-    let group = col()
-        .key(format!("{key}-group"))
-        .w_full()
-        .pad_xy(tk.inset, 0.0)
-        .child(rows(cx, &format!("{key}-rows"), body));
-    // Lines: rows under a hairline, no box. Surfaces: a card.
+    // Surfaces: a card, its rows inset in it. Lines: the rows alone, on the title's line.
+    let inset = match tk.parts {
+        Parts::Lines => 0.0,
+        Parts::Surfaces => tk.inset,
+    };
+    let rows = rows(cx, &format!("{key}-rows"), body);
+    // Only a card is a group (`-group`, what the kit frames); Lines draws the rows alone.
     let group = match tk.parts {
-        Parts::Lines => col().w_full().child(divider(t)).child(group),
-        Parts::Surfaces => frame(group, t, None),
+        Parts::Lines => rows,
+        Parts::Surfaces => frame(
+            col()
+                .key(format!("{key}-group"))
+                .w_full()
+                .pad_xy(inset, 0.0)
+                .child(rows),
+            t,
+            None,
+        ),
     };
     let mut notes = notes.into_iter().peekable();
     let notes = notes.peek().is_some().then(|| {
@@ -189,7 +223,7 @@ pub fn section_notes<'a, S: 'static>(
             .key(format!("{key}-notes"))
             .w_full()
             .gap(space::XS)
-            .pad_xy(tk.inset, 0.0)
+            .pad_xy(inset, 0.0)
             .children(notes.map(|n| text::label(t, n).color(t.colors.text_muted).max_lines(6)))
     });
     col()

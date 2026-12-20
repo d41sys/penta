@@ -895,17 +895,16 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .on_change(|app: &mut App, _, v| app.tools.ct_schema = v)
                 .build(cx),
         ),
-        row()
-            .key("tools-ct-save-row")
-            .w_full()
-            .pad_xy(0.0, tk.block)
-            .child(el().grow(1.0))
-            .child(
-                ui::button(cx, "tools-ct-save", "Save tool", Kind::Primary)
-                    .on_press(|app, _| save_custom_tool(app))
-                    .build(cx),
-            ),
     ];
+    let save = form::actions(
+        "tools-ct-save-row",
+        [
+            el().grow(1.0),
+            ui::button(cx, "tools-ct-save", "Save tool", Kind::Primary)
+                .on_press(|app, _| save_custom_tool(app))
+                .build(cx),
+        ],
+    );
 
     let approval = st.ct_pending_approval.as_ref().map(|approval| {
         col().key("tools-ct-approval").w_full().child(
@@ -1051,13 +1050,18 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             None,
             template_rows,
         ))
-        .child(form::section(
-            cx,
-            "tools-ct-input",
-            "Run input",
-            None,
-            input_rows,
-        ));
+        .child(
+            col()
+                .w_full()
+                .child(form::section(
+                    cx,
+                    "tools-ct-input",
+                    "Run input",
+                    None,
+                    input_rows,
+                ))
+                .child(save),
+        );
 
     let title = match st.ct_name.trim() {
         "" => "Custom tool".to_string(),

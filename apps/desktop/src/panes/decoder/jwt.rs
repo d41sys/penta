@@ -576,10 +576,11 @@ fn token_part(w: &Workbench, cx: &Cx) -> El<App> {
         && let Err(err) = &w.result
     {
         well = well.child(
-            col().w_full().pad_xy(0.0, 0.0).child(
-                Banner::callout("decoder-jwt-error", Tone::Danger, err.clone())
-                    .title("Not a JWT")
-                    .build(cx),
+            col().w_full().pad_xy(tk.inset, 0.0).child(
+                ui::text::label(t, err.clone())
+                    .key("decoder-jwt-error")
+                    .color(t.colors.danger)
+                    .max_lines(3),
             ),
         );
     }
@@ -825,9 +826,9 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     if let Some(err) = &w.sign_error {
         rows.push(
             col().w_full().pad_xy(0.0, tk.block).child(
-                Banner::callout("decoder-jwt-sign-error", Tone::Danger, err.clone())
-                    .title("Could not sign")
-                    .build(cx),
+                ui::text::label(t, format!("Could not sign: {err}"))
+                    .key("decoder-jwt-sign-error")
+                    .color(t.colors.danger),
             ),
         );
     }
@@ -984,9 +985,9 @@ fn built_result(cx: &Cx, key: &str, shown: &Result<Built, String>) -> El<App> {
         .pad_xy(0.0, tk.block);
     match shown {
         Err(e) => body.child(
-            Banner::callout(format!("{key}-error"), Tone::Danger, e.clone())
-                .title("Could not build the token")
-                .build(cx),
+            ui::text::label(t, format!("Could not build the token: {e}"))
+                .key(format!("{key}-error"))
+                .color(t.colors.danger),
         ),
         Ok(built) => {
             let (copy, load) = (built.token.clone(), built.token.clone());
@@ -1050,9 +1051,9 @@ fn keys_list(app: &App, size: Size, cx: &Cx) -> El<App> {
                 .color(t.colors.text_muted),
         ),
         Keys::Failed(e) => list.child(
-            Banner::callout("decoder-jwt-keys-error", Tone::Danger, e.clone())
-                .title("Could not read the key list")
-                .build(cx),
+            ui::text::label(t, format!("Could not read the key list: {e}"))
+                .key("decoder-jwt-keys-error")
+                .color(t.colors.danger),
         ),
         Keys::Loaded(keys) if keys.is_empty() => list.child(
             ui::text::label(

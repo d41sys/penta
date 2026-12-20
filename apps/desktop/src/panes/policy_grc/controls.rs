@@ -612,14 +612,16 @@ pub(super) fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .w_full(),
         )
         .field(
-            ui::button(cx, "policy-grc-import-pick", "Choose a file…", Kind::Quiet)
-                .on_press(|_: &mut App, act: &mut Act| {
-                    act.open_panel(
-                        super::FILE_TAG,
-                        weft::OpenOptions::new().title("Import catalogue"),
-                    );
-                })
-                .build(cx),
+            weft::row().child(
+                ui::button(cx, "policy-grc-import-pick", "Choose a file…", Kind::Quiet)
+                    .on_press(|_: &mut App, act: &mut Act| {
+                        act.open_panel(
+                            super::FILE_TAG,
+                            weft::OpenOptions::new().title("Import catalogue"),
+                        );
+                    })
+                    .build(cx),
+            ),
         )
         .field(form::field(cx, "policy-grc-import-path-field", "Or type its path", path))
         .focus("policy-grc-import-path:input");

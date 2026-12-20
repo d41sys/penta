@@ -724,7 +724,8 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
             st.new_rule_open = false;
         })
         .max_w(320.0)
-        .build(cx);
+        .build(cx)
+        .w_full();
     let expect = ui::segmented(
         "blue-crypto-det-new-expect",
         "What the rule should do",
@@ -741,11 +742,20 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
             "Name a captured exchange by its id, or write an event. Run the rules first so the case can name one of them.",
         ),
         [
-            ui::form::field(cx, "blue-crypto-det-new-rule-field", "Rule", rule_select),
-            ui::form::field(
+            // The rules' titles are long: the select takes its own line, up to 320 px.
+            ui::form::stacked(
+                cx,
+                "blue-crypto-det-new-rule-field",
+                "Rule",
+                "",
+                rule_select,
+            ),
+            ui::form::row(
                 cx,
                 "blue-crypto-det-new-label-field",
+                ui::Size::of(width),
                 "Name",
+                "",
                 ui::field(
                     cx,
                     "blue-crypto-det-new-label",
@@ -754,12 +764,15 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 )
                 .placeholder("What this case shows")
                 .on_change(|s: &mut App, _, v| s.blue_crypto.detection.new_label = v)
-                .build(cx),
+                .build(cx)
+                .w(280.0),
             ),
-            ui::form::field(
+            ui::form::row(
                 cx,
                 "blue-crypto-det-new-exchange-field",
+                ui::Size::of(width),
                 "Exchange id",
+                "",
                 ui::field(
                     cx,
                     "blue-crypto-det-new-exchange",
@@ -768,12 +781,14 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 )
                 .placeholder("An id from History, or empty")
                 .on_change(|s: &mut App, _, v| s.blue_crypto.detection.new_exchange = v)
-                .build(cx),
+                .build(cx)
+                .w(280.0),
             ),
-            ui::form::field(
+            ui::form::stacked(
                 cx,
                 "blue-crypto-det-new-event-field",
                 "Event",
+                "",
                 ui::text_area("blue-crypto-det-new-event", "Event as JSON", &st.new_event)
                     .placeholder(r#"{"cs-uri-stem": "/admin", "cs-user-agent": "sqlmap"}"#)
                     .mono()
@@ -781,7 +796,14 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .on_change(|s: &mut App, _, v: String| s.blue_crypto.detection.new_event = v)
                     .build(cx),
             ),
-            ui::form::field(cx, "blue-crypto-det-new-expect-field", "Expect", expect),
+            ui::form::row(
+                cx,
+                "blue-crypto-det-new-expect-field",
+                ui::Size::of(width),
+                "Expect",
+                "",
+                expect,
+            ),
         ],
     );
     let actions = row()

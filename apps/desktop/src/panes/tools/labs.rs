@@ -303,47 +303,45 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                 None => format!("curl -s \"http://127.0.0.1:PORT{}\"", lab.starter_endpoint),
             };
             let (copy_ep, curl_cmd) = (shown.clone(), curl.clone());
-            let actions = row()
-                .key("tools-lab-actions")
-                .w_full()
-                .pad_xy(0.0, tk.block)
-                .gap(tk.gap)
-                .child(el().grow(1.0))
-                .child(
-                    ui::button(
-                        cx,
-                        &format!("tools-lab-copy-{}", lab.id),
-                        "Copy URL",
-                        Kind::Ghost,
-                    )
-                    .disabled(full.is_none())
-                    .on_press(move |app: &mut App, act| {
-                        act.copy(copy_ep.clone());
-                        app.toast(Tone::Neutral, "Copied the lab endpoint URL.");
-                    })
-                    .build(cx),
-                )
-                .children(full.clone().map(|u| {
-                    ui::button(
-                        cx,
-                        &format!("tools-lab-open-{}", lab.id),
-                        "Open",
-                        Kind::Ghost,
-                    )
-                    .on_press(move |_, act| act.open_url(u.clone()))
-                    .build(cx)
-                }))
-                .child(
-                    ui::button(
-                        cx,
-                        &format!("tools-lab-curl-{}", lab.id),
-                        "Paste curl",
-                        Kind::Quiet,
-                    )
-                    .disabled(full.is_none())
-                    .on_press(move |app, act| terminal::paste_command(app, act, &curl_cmd))
-                    .build(cx),
-                );
+            let actions = form::actions(
+                "tools-lab-actions",
+                std::iter::once(el().grow(1.0))
+                    .chain(std::iter::once(
+                        ui::button(
+                            cx,
+                            &format!("tools-lab-copy-{}", lab.id),
+                            "Copy URL",
+                            Kind::Ghost,
+                        )
+                        .disabled(full.is_none())
+                        .on_press(move |app: &mut App, act| {
+                            act.copy(copy_ep.clone());
+                            app.toast(Tone::Neutral, "Copied the lab endpoint URL.");
+                        })
+                        .build(cx),
+                    ))
+                    .chain(full.clone().map(|u| {
+                        ui::button(
+                            cx,
+                            &format!("tools-lab-open-{}", lab.id),
+                            "Open",
+                            Kind::Ghost,
+                        )
+                        .on_press(move |_, act| act.open_url(u.clone()))
+                        .build(cx)
+                    }))
+                    .chain(std::iter::once(
+                        ui::button(
+                            cx,
+                            &format!("tools-lab-curl-{}", lab.id),
+                            "Paste curl",
+                            Kind::Quiet,
+                        )
+                        .disabled(full.is_none())
+                        .on_press(move |app, act| terminal::paste_command(app, act, &curl_cmd))
+                        .build(cx),
+                    )),
+            );
             let version = ui::text_version(&curl);
             let page = col()
                 .key(format!("tools-lab-card-{}", lab.id))
@@ -392,18 +390,20 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                         ),
                     ],
                 ))
-                .child(form::section(
-                    cx,
-                    "tools-lab-try",
-                    "Try it",
-                    None,
-                    [
-                        ui::code_view("tools-lab-curl-view", curl, version)
-                            .max_height(120.0)
-                            .build(cx),
-                        actions,
-                    ],
-                ));
+                .child(
+                    col()
+                        .w_full()
+                        .child(form::section(
+                            cx,
+                            "tools-lab-try",
+                            "Try it",
+                            None,
+                            [ui::code_view("tools-lab-curl-view", curl, version)
+                                .max_height(120.0)
+                                .build(cx)],
+                        ))
+                        .child(actions),
+                );
             ui::part("tools-lab-detail")
                 .title(lab.title)
                 .body([page])

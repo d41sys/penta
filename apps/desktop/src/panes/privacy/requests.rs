@@ -529,6 +529,7 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
     let mut status = col()
         .key("privacy-req-status")
         .w_full()
+        .align(Align::Start)
         .gap(ui::space::SM)
         .child(steps(cx, r));
     if let Some(next) = r.step.next() {
@@ -738,7 +739,7 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
         })
         .max_w(140.0)
         .build(cx);
-    let mut rows = vec![
+    let rows = [
         ui::form::inline(
             cx,
             "privacy-check-method-row",
@@ -815,6 +816,7 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
     let mut tail = col()
         .key("privacy-check-tail")
         .w_full()
+        .align(Align::Start)
         .gap(ui::space::SM)
         .child(
             ui::button(
@@ -881,16 +883,20 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
             );
         }
     }
-    rows.push(tail);
-    ui::form::section(
-        cx,
-        "privacy-check",
-        "Erasure check",
-        Some(
-            "Calls the erasure endpoint through the workspace scope, then looks for the canary in the checked URLs and in stored traffic. Only the verdict and receipt are kept with the request.",
-        ),
-        rows,
-    )
+    // The run and what it found end the form under its rows, parted by a gap, not a rule.
+    col()
+        .w_full()
+        .gap(ui::space::LG)
+        .child(ui::form::section(
+            cx,
+            "privacy-check",
+            "Erasure check",
+            Some(
+                "Calls the erasure endpoint through the workspace scope, then looks for the canary in the checked URLs and in stored traffic. Only the verdict and receipt are kept with the request.",
+            ),
+            rows,
+        ))
+        .child(tail)
 }
 
 // ---- The tab ------------------------------------------------------------------------------

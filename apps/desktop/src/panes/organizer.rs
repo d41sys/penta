@@ -2154,10 +2154,19 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
 
     // The item's own line is a heading on the island, not a strip: the request and the
     // response under it have the strips.
-    let heading = ui::heading_bar(t, "organizer-detail-strip", &title, [status_sel, move_sel]);
+    let heading = ui::heading_bar(
+        t,
+        "organizer-detail-strip",
+        &title,
+        [notes::toggle(app, cx, item), status_sel, move_sel],
+    );
     ui::part("organizer-detail")
         .bar(heading)
-        .body([messages, notes::area(app, cx, item)])
+        .body(if o.notes.open {
+            vec![messages, notes::area(app, cx, item)]
+        } else {
+            vec![messages]
+        })
         .build(t)
 }
 

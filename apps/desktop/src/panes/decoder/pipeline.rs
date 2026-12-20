@@ -4,7 +4,7 @@
 use proxy::DecoderStep;
 use proxy::decoder::is_printable_text;
 use proxy::decoder_crypto::AesMode;
-use weft::kit::{Banner, Tone};
+use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row, wrap_row};
 
 use super::{
@@ -125,9 +125,10 @@ fn input_part(app: &App, room: f32, cx: &Cx) -> El<App> {
     let mut well = col().w_full().grow(1.0).min_h(0.0);
     if let Some(err) = &d.pipeline_error {
         well = well.child(
-            Banner::callout("decoder-input-error", Tone::Danger, err.clone())
-                .title("Input error")
-                .build(cx),
+            ui::text::label(t, err.clone())
+                .key("decoder-input-error")
+                .color(t.colors.danger)
+                .pad_xy(Tokens::of(t).inset, space::SM),
         );
     }
     let editor = ui::text_area("decoder-input", "Decoder input", &d.input)

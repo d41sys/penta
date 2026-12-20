@@ -1424,31 +1424,30 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                 .child(entry),
         );
     }
-    rules.push(
-        row()
-            .key("intruder-extract-add-row")
-            .w_full()
-            .pad_xy(0.0, tk.block)
-            .child(
-                ui::button(cx, "intruder-extract-add", "Add extract rule", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| {
-                        app.intruder.grep.extract.push(ExtractRule {
-                            name: String::new(),
-                            pattern: String::new(),
-                        });
-                    })
-                    .build(cx),
-            )
-            .child(el().grow(1.0)),
+    let add = form::actions(
+        "intruder-extract-add-row",
+        [
+            ui::button(cx, "intruder-extract-add", "Add extract rule", Kind::Quiet)
+                .icon(Builtin::Plus)
+                .on_press(|app: &mut App, _| {
+                    app.intruder.grep.extract.push(ExtractRule {
+                        name: String::new(),
+                        pattern: String::new(),
+                    });
+                })
+                .build(cx),
+        ],
     );
-    let extract = form::section(
-        cx,
-        "intruder-extract-section",
-        "Grep extract",
-        Some("Each rule adds a Results column with the text its regex captures."),
-        rules,
-    );
+    let extract = col()
+        .w_full()
+        .child(form::section(
+            cx,
+            "intruder-extract-section",
+            "Grep extract",
+            Some("Each rule adds a Results column with the text its regex captures."),
+            rules,
+        ))
+        .child(add);
 
     col()
         .key("intruder-settings")

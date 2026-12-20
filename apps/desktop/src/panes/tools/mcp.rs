@@ -674,30 +674,27 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .on_change(|app: &mut App, _, v| app.tools.mcp_allow_local = v)
                 .build(cx),
         ),
-        row()
-            .key("tools-mcp-add-actions")
-            .w_full()
-            .pad_xy(0.0, tk.block)
-            .gap(tk.gap)
-            .child(el().grow(1.0))
-            .child({
-                let mut actions = ui::button_row("tools-mcp-add-group");
-                if st.mcp_adding && !st.mcp_servers.is_empty() {
-                    actions = actions.button("tools-mcp-add-cancel", "Cancel", Kind::Quiet, |b| {
-                        b.on_press(|app: &mut App, _| app.tools.mcp_adding = false)
-                    });
-                }
-                let off = st.mcp_url.trim().is_empty();
-                actions
-                    .button("tools-mcp-add-btn", "Add server", Kind::Primary, move |b| {
-                        b.disabled(off).on_press(|app: &mut App, _| {
-                            add_mcp_server(app);
-                            app.tools.mcp_adding = false;
-                        })
-                    })
-                    .build(cx)
-            }),
     ];
+    let actions = form::actions(
+        "tools-mcp-add-actions",
+        [el().grow(1.0), {
+            let mut actions = ui::button_row("tools-mcp-add-group");
+            if st.mcp_adding && !st.mcp_servers.is_empty() {
+                actions = actions.button("tools-mcp-add-cancel", "Cancel", Kind::Quiet, |b| {
+                    b.on_press(|app: &mut App, _| app.tools.mcp_adding = false)
+                });
+            }
+            let off = st.mcp_url.trim().is_empty();
+            actions
+                .button("tools-mcp-add-btn", "Add server", Kind::Primary, move |b| {
+                    b.disabled(off).on_press(|app: &mut App, _| {
+                        add_mcp_server(app);
+                        app.tools.mcp_adding = false;
+                    })
+                })
+                .build(cx)
+        }],
+    );
     let page = col()
         .key("tools-mcp-add")
         .w_full()
@@ -711,7 +708,8 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             "Connection",
             Some("Requests stay in scope, with SSRF checks when the connection opens."),
             rows,
-        ));
+        ))
+        .child(actions);
     ui::part("tools-mcp-add-part")
         .title("Add server")
         .body([page])

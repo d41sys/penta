@@ -23,12 +23,15 @@
 //! 5. `clip`: nothing is cut off by the window, its island or a scroll view; a text that does
 //!    not fit truncates under a tooltip; no text in a control wraps; no grid or field scrolls
 //!    sideways at rest (a clipped placeholder, a half-cut column).
-//! 6. `stretch`: a segmented control's segments and a select hug their labels.
+//! 6. `stretch`: a segmented control's segments, a select and a button hug their labels.
 //!
 //! 7. `rules`: a boundary has one device. Two parallel rules within 24 px of each other with
 //!    nothing but padding between them are one too many, and a rule directly under a section or
-//!    region title (a heading, or 15+ px at 600) draws a line under a name for the content it
-//!    names. The island header's rule is the one structural rule and is exempt from the second.
+//!    region title (a heading, or 15+ px at 600), on its own or opening the group under it,
+//!    draws a line under a name for the content it names. The island header's rule is the one
+//!    structural rule and is exempt from the second. A rule has room on both sides: text or a
+//!    control within 4 px of it is flush. Actions that end a group are parted from its rows by
+//!    a gap, never by a rule over them.
 //!    The tree has no fill or border field (Weft's `tree` step is outside this repo), so a rule is
 //!    a childless box at most 1.5 px high and 24 px wide, and "a rule plus a surface step" is not
 //!    detected.
@@ -96,6 +99,9 @@ const CHROME_CONTROL_H: f32 = 28.0;
 const SEGMENT_PAD: f32 = 12.0;
 /// How much wider than its shown label a select may be: room for a longer option.
 const SELECT_SLACK: f32 = 160.0;
+/// How much wider than its words a button may be: its padding, an icon and its gap, and room
+/// for the longer words of another state ("Run" / "Running…").
+const BUTTON_SLACK: f32 = 96.0;
 const SIZES: [(u32, u32); 5] = [(480, 820), (680, 820), (900, 600), (1280, 800), (1512, 949)];
 const EPS: f32 = 0.5;
 /// A grid cell's padding at its end.
@@ -1570,6 +1576,26 @@ impl Lint<'_> {
                 );
             }
         }
+        // A button with words hugs them (its padding, an icon and its gap): one stretched across
+        // a column, its words in the middle, reads as a bar, not a button. A row that is a
+        // button (a list's header, its words at the start) is not one.
+        if n.role == "button"
+            && let Some(label) = first_text(n)
+        {
+            let words = label.text.as_deref().unwrap_or("");
+            let content = self.content_width(label, words);
+            let start = label.b.x - n.b.x;
+            let end = n.b.right() - (label.b.x + content);
+            let centred = (start - end).abs() < 0.25 * (start + end);
+            if !words.trim().is_empty() && centred && n.b.w - content > BUTTON_SLACK {
+                self.report(
+                    ctx,
+                    Rule::Stretch,
+                    n,
+                    format!("button {:.0} px wide for a {content:.0} px label", n.b.w),
+                );
+            }
+        }
     }
 
     /// The box is narrower than the text's longest word at the smallest scale size. A run of
@@ -2605,7 +2631,60 @@ fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
             });
         }
     }
-    title_rules(lint, scope, &ctx);
+    title_rules(lint, scope, &ctx, false);
+}
+
+/// The text or control of `n` nearest its top (`top`) or its bottom edge: its y (top) or
+/// bottom, and its name. A region that fills to its edges (an editor, a canvas) has none.
+fn edge_leaf(n: &Node, top: bool) -> Option<(f32, String)> {
+    if n.leaving || n.overlay || n.b.nothing() || code_editor(n) || markdown(n) || canvas(n) {
+        return None;
+    }
+    if n.content() {
+        // A text area fills its region to the edges, as an editor does; a one-line field is a
+        // row's content.
+        let multiline = n.role == "textbox" && n.b.h > 48.0;
+        return (!multiline).then(|| (if top { n.b.y } else { n.b.bottom() }, n.name()));
+    }
+    let edges = n.kids.iter().filter_map(|k| edge_leaf(k, top));
+    if top {
+        edges.min_by(|a, b| a.0.total_cmp(&b.0))
+    } else {
+        edges.max_by(|a, b| a.0.total_cmp(&b.0))
+    }
+}
+
+/// Whether `n` holds a control within `depth` levels of it: a header bar's tools sit on the bar's
+/// own line, where a help icon deep in a section's title does not make the title a bar.
+fn bar_control(n: &Node, depth: u8) -> bool {
+    !n.b.nothing() && (n.control() || depth > 0 && n.kids.iter().any(|k| bar_control(k, depth - 1)))
+}
+
+/// The rule `n` starts with: its first drawn descendant, when that is a rule.
+fn lead_rule(n: &Node) -> Option<&Node> {
+    if hline(n) {
+        return Some(n);
+    }
+    lead_rule(n.kids.iter().find(|k| !k.b.nothing())?)
+}
+
+/// Whether `n` holds buttons and nothing else that shows: an action row.
+fn only_buttons(n: &Node) -> bool {
+    fn walk(n: &Node, buttons: &mut usize) -> bool {
+        if n.b.nothing() || n.leaving {
+            return true;
+        }
+        if n.role == "button" {
+            *buttons += 1;
+            return true;
+        }
+        if n.content() || hline(n) {
+            return false;
+        }
+        n.kids.iter().all(|k| walk(k, buttons))
+    }
+    let mut buttons = 0;
+    walk(n, &mut buttons) && buttons > 0
 }
 
 /// A title in `n` that ends within 24 px above `y`: a heading, or text of 15+ px at 600.
@@ -2629,7 +2708,10 @@ fn title_above(lint: &mut Lint, n: &Node, y: f32) -> Option<String> {
     n.kids.iter().find_map(|k| title_above(lint, k, y))
 }
 
-fn title_rules(lint: &mut Lint, n: &Node, ctx: &Ctx) {
+fn title_rules(lint: &mut Lint, n: &Node, ctx: &Ctx, lifted: bool) {
+    // Menus and the palette (overlays) keep their own separators; the checks of a pane's
+    // groups below skip them.
+    let lifted = lifted || n.overlay;
     if n.leaving || n.b.empty() && !n.kids.is_empty() {
         return;
     }
@@ -2647,10 +2729,16 @@ fn title_rules(lint: &mut Lint, n: &Node, ctx: &Ctx) {
             if k.b.nothing() {
                 continue;
             }
-            if hline(k)
+            // The rule may open a wrapper (a group under its title) rather than stand alone; a
+            // header bar's rule (a title with its tools) is the bar's edge, not a line under it.
+            if let Some(rule) = lead_rule(k)
                 && let Some(p) = before
-                && !hline(p)
-                && let Some(title) = title_above(lint, p, k.b.y)
+                && lead_rule(p).is_none()
+                // A split's divider bar is a handle, not a line under what sits above it.
+                && !k.key.contains(":divider")
+                && !rule.key.contains(":divider")
+                && (hline(k) || !bar_control(p, 2) && !lifted)
+                && let Some(title) = title_above(lint, p, rule.b.y)
             {
                 let anchor = if n.key.is_empty() { "row" } else { &n.key };
                 lint.out.push(Finding {
@@ -2658,16 +2746,69 @@ fn title_rules(lint: &mut Lint, n: &Node, ctx: &Ctx) {
                     place: lint.place.clone(),
                     look: Some(lint.look),
                     rule: Rule::Rules,
-                    element: format!("{anchor}/rule@y{:.0}", k.b.y),
+                    element: format!("{anchor}/rule@y{:.0}", rule.b.y),
                     detail: format!("a rule directly under the title {title}"),
                 });
             }
             before = Some(k);
         }
+        // Actions end a group parted from its rows by a gap, not by a rule over them.
+        let shown: Vec<&Node> = n.kids.iter().filter(|k| !k.b.nothing()).collect();
+        // A rule between rows has room on both sides: text or a control of the row next to it
+        // within 4 px is flush (content put among rows without a row's padding).
+        for (i, r) in shown.iter().enumerate() {
+            if lifted || !hline(r) || r.key.contains(":divider") {
+                continue;
+            }
+            let above = i
+                .checked_sub(1)
+                .and_then(|j| edge_leaf(shown[j], false))
+                .map(|(y, name)| (r.b.y - y, name));
+            let below = shown
+                .get(i + 1)
+                .and_then(|k| edge_leaf(k, true))
+                .map(|(y, name)| (y - r.b.bottom(), name));
+            if let Some((d, name)) = [above, below]
+                .into_iter()
+                .flatten()
+                .find(|(d, _)| (-EPS..4.0).contains(d))
+            {
+                let anchor = if n.key.is_empty() { "row" } else { &n.key };
+                lint.out.push(Finding {
+                    owner: ctx.owner.clone(),
+                    place: lint.place.clone(),
+                    look: Some(lint.look),
+                    rule: Rule::Rules,
+                    element: format!("{anchor}/rule@y{:.0}", r.b.y),
+                    detail: format!(
+                        "{name} is {:.0} px from the rule: give it a row's padding",
+                        d.max(0.0)
+                    ),
+                });
+            }
+        }
+        if !lifted
+            && let [.., p, last] = shown[..]
+            && hline(p)
+            && only_buttons(last)
+        {
+            let anchor = if n.key.is_empty() { "row" } else { &n.key };
+            lint.out.push(Finding {
+                owner: ctx.owner.clone(),
+                place: lint.place.clone(),
+                look: Some(lint.look),
+                rule: Rule::Rules,
+                element: format!("{anchor}/rule@y{:.0}", p.b.y),
+                detail: format!(
+                    "a rule over the actions {}: part them from the rows by a gap",
+                    last.name()
+                ),
+            });
+        }
     }
     for k in &n.kids {
         if !(k.overlay && !n.overlay) {
-            title_rules(lint, k, ctx);
+            title_rules(lint, k, ctx, lifted);
         }
     }
 }

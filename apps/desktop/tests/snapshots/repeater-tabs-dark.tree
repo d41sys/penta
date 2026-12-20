@@ -104,7 +104,7 @@ generic #shell @0,0,1512,949
         generic @346.98,131,124.03,32
          combobox #repeater-history @346.98,131,124.03,32 lb="No sends yet" tab
           generic #repeater-history:body @360.98,132,74.03,30
-           text @360.98,139.5,74.03,15 t="No sends yet"
+           text @360.98,139.5,74.03,15 t="No sends yet" tip="No sends yet"
           generic #repeater-history:chevron @439.01,133,28,28
            image @446.01,140,14,14 deco
          generic @346.98,163,124.03,0
