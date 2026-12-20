@@ -154,8 +154,9 @@ fn observed() -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Loc {
     Reg(String),
-    /// A frame slot, as `<base><±offset>` (`rbp-0x8`, `sp+0x10`).
-    Mem(String),
+    /// A frame slot, as `<base><±offset>` (`rbp-0x8`, `sp+0x10`), and the bytes read from it
+    /// (0 when the width is not known).
+    Mem(String, u8),
 }
 
 #[derive(Debug)]
@@ -171,6 +172,49 @@ enum Effect {
     },
     CallResult,
     Unknown(String),
+    /// Unknown because the local's address was taken: something else may have written it.
+    /// Also recorded as a reason the answer is partial.
+    Escaped(String),
+}
+
+/// How far above a taken frame address a local still counts as reachable through it (a buffer's
+/// later bytes), in bytes.
+const ESCAPE_SPAN: i64 = 64;
+
+/// A store set against the local a search follows.
+enum Overlap {
+    None,
+    Exact,
+    Partial(String),
+}
+
+fn ptr_width(op: &str) -> Option<u8> {
+    [
+        ("byte ptr ", 1),
+        ("word ptr ", 2),
+        ("dword ptr ", 4),
+        ("qword ptr ", 8),
+        ("xmmword ptr ", 16),
+    ]
+    .iter()
+    .find_map(|(p, w)| op.trim_start().starts_with(p).then_some(*w))
+}
+
+/// The base and signed offset of a slot key built by [`slot_key`].
+fn key_parts(key: &str) -> (String, i64) {
+    let cut = key
+        .char_indices()
+        .skip(1)
+        .find(|(_, c)| matches!(c, '+' | '-'))
+        .map_or(key.len(), |(i, _)| i);
+    let (base, rest) = key.split_at(cut);
+    let off = rest
+        .strip_prefix('-')
+        .map(|d| (true, d))
+        .or_else(|| rest.strip_prefix('+').map(|d| (false, d)))
+        .and_then(|(neg, d)| parse_imm(d).map(|v| if neg { -(v as i64) } else { v as i64 }))
+        .unwrap_or(0);
+    (base.to_string(), off)
 }
 
 struct Abi {
@@ -450,6 +494,8 @@ struct Tracer<'a> {
     preds: Vec<Vec<usize>>,
     steps: usize,
     reasons: BTreeSet<String>,
+    /// Frame addresses the function takes (`lea reg, [rbp-8]`, `add x0, sp, #8`).
+    taken: Vec<(String, i64)>,
 }
 
 struct Pending {
@@ -464,7 +510,7 @@ impl<'a> Tracer<'a> {
     fn new(bin: &'a Binary, project: &'a Project, f: &'a Function) -> Result<Self, ReError> {
         let arch = bin.image.arch;
         let abi = abi_of(arch, bin.image.format)?;
-        let insns = f
+        let insns: Vec<Insn> = f
             .insns
             .iter()
             .map(|d| {
@@ -492,6 +538,22 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
+        let taken: Vec<(String, i64)> = insns
+            .iter()
+            .filter_map(|x| match arch {
+                Arch::Aarch64 if x.m == "add" && x.ops.len() == 3 => {
+                    let (base, _) = reg(arch, &x.ops[1])?;
+                    (base == "sp" || base == "x29")
+                        .then(|| parse_imm(&x.ops[2]).map(|o| (base, o as i64)))
+                        .flatten()
+                }
+                Arch::Aarch64 => None,
+                _ if x.m == "lea" && x.ops.len() == 2 => {
+                    frame_slot(arch, &x.ops[1]).map(|(b, o)| (reg(arch, &b).map_or(b, |r| r.0), o))
+                }
+                _ => None,
+            })
+            .collect();
         let mut reasons = BTreeSet::new();
         if f.insns.iter().any(|d| d.flow == Flow::IndirectJump) {
             reasons.insert(
@@ -513,6 +575,7 @@ impl<'a> Tracer<'a> {
             preds,
             steps: 0,
             reasons,
+            taken,
         })
     }
 
@@ -553,6 +616,44 @@ impl<'a> Tracer<'a> {
         self.reg(op).map(|r| r.0)
     }
 
+    /// Whether the function takes the address of the local `slot`: a call or a store through
+    /// a pointer may then have written it.
+    fn escaped(&self, slot: &str) -> bool {
+        let (base, off) = key_parts(slot);
+        self.taken
+            .iter()
+            .any(|(b, a)| *b == base && (0..ESCAPE_SPAN).contains(&(off - a)))
+    }
+
+    /// Bytes a memory operand moves: its size prefix, else the register's width.
+    fn mem_width(&self, mem: &str, reg_op: Option<&str>) -> u8 {
+        ptr_width(mem)
+            .or_else(|| reg_op.and_then(|o| self.reg(o)).map(|(_, bits)| bits / 8))
+            .unwrap_or(0)
+    }
+
+    /// A store of `width` bytes at `base+off` against the local `slot` read with `read` bytes.
+    fn overlap(&self, base: &str, off: i64, width: u8, slot: &str, read: u8) -> Overlap {
+        let (lb, lo) = key_parts(slot);
+        let canon = reg(self.arch, base).map_or_else(|| base.to_string(), |r| r.0);
+        if canon != lb {
+            return Overlap::None;
+        }
+        let sw = i64::from(if width == 0 { read.max(1) } else { width });
+        let rw = if read == 0 { sw } else { i64::from(read) };
+        if !(off < lo + rw && lo < off + sw) {
+            return Overlap::None;
+        }
+        if off == lo && sw == rw {
+            Overlap::Exact
+        } else {
+            Overlap::Partial(format!(
+                "a {sw}-byte store at {} overlaps the {rw}-byte local at [{slot}]",
+                slot_key(&canon, off)
+            ))
+        }
+    }
+
     /// The effect of the instruction `i` on `loc` (x86-64).
     fn effect(&self, loc: &Loc, i: usize) -> Effect {
         let d = self.f.insns[i];
@@ -562,7 +663,13 @@ impl<'a> Tracer<'a> {
             return self.call_effect(r, &d, i);
         }
         if matches!(d.flow, Flow::Call | Flow::IndirectCall) {
-            return Effect::None;
+            return match loc {
+                Loc::Mem(slot, _) if self.escaped(slot) => Effect::Escaped(format!(
+                    "the address of the local [{slot}] is taken, so the call to {} may have written it",
+                    self.callee_name(&d, i)
+                )),
+                _ => Effect::None,
+            };
         }
         match self.arch {
             Arch::Aarch64 => self.a64_effect(loc, &d, i),
@@ -600,7 +707,7 @@ impl<'a> Tracer<'a> {
     }
 
     /// The effect of copying `src` (an operand) into the destination.
-    fn effect_of_operand(&self, src: &str, d: &Decoded) -> Effect {
+    fn effect_of_operand(&self, src: &str, d: &Decoded, dst: Option<&str>) -> Effect {
         if let Some(r) = self.reg_name(src) {
             return if r == "xzr" {
                 Effect::Const(0)
@@ -610,7 +717,7 @@ impl<'a> Tracer<'a> {
         }
         if is_mem(src) {
             if let Some((b, o)) = frame_slot(self.arch, src) {
-                return Effect::Copy(Loc::Mem(slot_key(&b, o)));
+                return Effect::Copy(Loc::Mem(slot_key(&b, o), self.mem_width(src, dst)));
             }
             return Effect::Load {
                 memory: src.to_string(),
@@ -653,7 +760,7 @@ impl<'a> Tracer<'a> {
                         if width < 32 {
                             return Effect::Derive(loc.clone(), false);
                         }
-                        self.effect_of_operand(&ops[1], d)
+                        self.effect_of_operand(&ops[1], d, Some(&ops[0]))
                     }
                     "lea" if ops.len() == 2 => {
                         if let Some(a) = d.data {
@@ -671,6 +778,13 @@ impl<'a> Tracer<'a> {
                         }
                     }
                     "xor" | "sub" if ops.len() == 2 && ops[0] == ops[1] => Effect::Const(0),
+                    // `imul r, src, imm`: the result is `src * imm`; the old `r` plays no part.
+                    "imul" if ops.len() == 3 => {
+                        match self.effect_of_operand(&ops[1], d, Some(&ops[0])) {
+                            Effect::Copy(l) => Effect::Derive(l, false),
+                            e => e,
+                        }
+                    }
                     "add" | "sub" | "and" | "or" | "xor" | "shl" | "shr" | "sar" | "sal"
                     | "rol" | "ror" | "adc" | "sbb" | "imul" | "inc" | "dec" | "neg" | "not"
                     | "bswap" => {
@@ -692,21 +806,35 @@ impl<'a> Tracer<'a> {
                     }
                 }
             }
-            Loc::Mem(slot) => {
-                let Some(dst) = ops.first() else {
+            Loc::Mem(slot, read) => {
+                let Some(dst) = ops.first().filter(|o| is_mem(o)) else {
                     return Effect::None;
                 };
-                let hit = is_mem(dst)
-                    && frame_slot(self.arch, dst).is_some_and(|(b, o)| slot_key(&b, o) == *slot);
-                if !hit {
+                if x86_reads_only(m) {
                     return Effect::None;
+                }
+                let Some((b, o)) = frame_slot(self.arch, dst) else {
+                    return if self.escaped(slot) {
+                        Effect::Escaped(format!(
+                            "the address of the local [{slot}] is taken, so the store `{m} {}` through a pointer may have written it",
+                            ops.join(", ")
+                        ))
+                    } else {
+                        Effect::None
+                    };
+                };
+                let width = self.mem_width(dst, ops.get(1).map(String::as_str));
+                match self.overlap(&b, o, width, slot, *read) {
+                    Overlap::None => return Effect::None,
+                    Overlap::Partial(why) => return Effect::Unknown(why),
+                    Overlap::Exact => {}
                 }
                 match m {
                     "mov" | "movabs" if ops.len() == 2 => {
                         if is_mem(&ops[1]) {
                             Effect::Unknown("a memory-to-memory move".to_string())
                         } else {
-                            self.effect_of_operand(&ops[1], d)
+                            self.effect_of_operand(&ops[1], d, None)
                         }
                     }
                     "add" | "sub" | "and" | "or" | "xor" | "shl" | "shr" | "sar" | "inc"
@@ -714,7 +842,6 @@ impl<'a> Tracer<'a> {
                         let lost = ops.get(1).is_some_and(|o| self.reg_name(o).is_some());
                         Effect::Derive(loc.clone(), lost)
                     }
-                    _ if x86_reads_only(m) => Effect::None,
                     _ => Effect::Unknown(format!(
                         "the local is written by `{m}`, which is not modelled"
                     )),
@@ -751,7 +878,7 @@ impl<'a> Tracer<'a> {
                 }
                 match m {
                     "mov" | "movz" | "movn" if ops.len() == 2 => {
-                        let e = self.effect_of_operand(&ops[1], d);
+                        let e = self.effect_of_operand(&ops[1], d, None);
                         match (m, e) {
                             ("movn", Effect::Const(v)) => Effect::Const(!v),
                             (_, e) => e,
@@ -770,14 +897,16 @@ impl<'a> Tracer<'a> {
                     "add" if d.data.is_some() => d.data.map_or(Effect::None, Effect::Const),
                     "add" | "sub" | "and" | "orr" | "eor" | "lsl" | "lsr" | "asr" | "mul"
                     | "neg" | "mvn" | "sxtw" | "uxtw" | "uxtb" | "uxth" | "sxtb" | "sxth"
-                    | "ubfx" | "sbfx" | "bfi" | "ror" => {
+                    | "ubfx" | "sbfx" | "bfi" | "bfxil" | "ror" => {
                         let Some(src) = ops.get(1).and_then(|o| self.reg_name(o)) else {
                             return Effect::Unknown(format!("`{m}` has no register source"));
                         };
-                        if src == "xzr" {
+                        if src == "xzr" && !matches!(m, "bfi" | "bfxil") {
                             return Effect::Const(0);
                         }
-                        let lost = ops.get(2).is_some_and(|o| self.reg_name(o).is_some());
+                        // `bfi`/`bfxil` keep the destination's other bits: both registers feed it.
+                        let lost = matches!(m, "bfi" | "bfxil")
+                            || ops.get(2).is_some_and(|o| self.reg_name(o).is_some());
                         Effect::Derive(Loc::Reg(src), lost)
                     }
                     _ if m.starts_with("ldr") || m.starts_with("ldur") || m.starts_with("ldar") => {
@@ -787,7 +916,14 @@ impl<'a> Tracer<'a> {
                         if (m == "ldr" || m == "ldur")
                             && let Some((b, o)) = frame_slot(self.arch, mem)
                         {
-                            return Effect::Copy(Loc::Mem(slot_key(&b, o)));
+                            let width = match m.trim_start_matches("ldur").trim_start_matches("ldr")
+                            {
+                                "b" | "sb" => 1,
+                                "h" | "sh" => 2,
+                                "sw" => 4,
+                                _ => self.mem_width(mem, Some(&ops[0])),
+                            };
+                            return Effect::Copy(Loc::Mem(slot_key(&b, o), width));
                         }
                         Effect::Load {
                             memory: mem.clone(),
@@ -799,7 +935,7 @@ impl<'a> Tracer<'a> {
                     }
                 }
             }
-            Loc::Mem(slot) => {
+            Loc::Mem(slot, read) => {
                 if !(m.starts_with("str") || m.starts_with("stur") || m == "stp") {
                     return Effect::None;
                 }
@@ -807,29 +943,41 @@ impl<'a> Tracer<'a> {
                     return Effect::None;
                 };
                 let Some((b, o)) = frame_slot(self.arch, mem) else {
-                    return Effect::None;
-                };
-                let pick = if m == "stp" {
-                    if slot_key(&b, o) == *slot {
-                        ops.first()
-                    } else if slot_key(&b, o + 8) == *slot {
-                        ops.get(1)
+                    return if self.escaped(slot) {
+                        Effect::Escaped(format!(
+                            "the address of the local [{slot}] is taken, so the store `{m} {}` through a pointer may have written it",
+                            ops.join(", ")
+                        ))
                     } else {
-                        return Effect::None;
-                    }
-                } else if slot_key(&b, o) == *slot {
-                    ops.first()
-                } else {
-                    return Effect::None;
+                        Effect::None
+                    };
                 };
-                match pick {
-                    Some(src) if m.starts_with("strb") || m.starts_with("strh") => {
-                        let _ = src;
-                        Effect::Unknown("a narrow store into the local".to_string())
+                let width_of = |src: &str| -> u8 {
+                    if m.ends_with('b') {
+                        1
+                    } else if m.ends_with('h') {
+                        2
+                    } else {
+                        self.mem_width("", Some(src))
                     }
-                    Some(src) => self.effect_of_operand(src, d),
-                    None => Effect::None,
+                };
+                let mut stores: Vec<(i64, &String)> = Vec::new();
+                if let Some(first) = ops.first() {
+                    stores.push((o, first));
+                    if m == "stp"
+                        && let Some(second) = ops.get(1)
+                    {
+                        stores.push((o + i64::from(width_of(first).max(1)), second));
+                    }
                 }
+                for (so, src) in stores {
+                    match self.overlap(&b, so, width_of(src), slot, *read) {
+                        Overlap::None => {}
+                        Overlap::Partial(why) => return Effect::Unknown(why),
+                        Overlap::Exact => return self.effect_of_operand(src, d, None),
+                    }
+                }
+                Effect::None
             }
         }
     }
@@ -914,6 +1062,14 @@ impl<'a> Tracer<'a> {
                         out.push(self.origin(ValueSource::Unknown { reason }, Some(i), &p.via));
                         done = true;
                     }
+                    Effect::Escaped(reason) => {
+                        self.reasons.insert(
+                            "the address of a local is taken: calls and stores through pointers may change it, so its origin across them is unknown"
+                                .to_string(),
+                        );
+                        out.push(self.origin(ValueSource::Unknown { reason }, Some(i), &p.via));
+                        done = true;
+                    }
                 }
                 if done {
                     break;
@@ -967,7 +1123,7 @@ impl<'a> Tracer<'a> {
                     ),
                 },
             },
-            Loc::Mem(slot) => {
+            Loc::Mem(slot, _) => {
                 let positive = slot
                     .split_once('+')
                     .is_some_and(|(b, _)| b == "rbp" || b == "x29");

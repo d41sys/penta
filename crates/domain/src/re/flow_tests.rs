@@ -332,7 +332,7 @@ fn each_pseudocode_line_cites_the_instruction_it_comes_from() -> TestResult {
     let ev = bin.decompile_evidence(&p, fx.main, q(100))?;
     assert!(!ev.status.is_partial(), "{:?}", ev.status);
     let mut cited = 0;
-    for l in &ev.lines.items {
+    for l in &ev.evidence {
         let Some(addr) = l.addr else {
             assert!(l.bytes.is_none() && l.file_offset.is_none(), "{l:?}");
             continue;
@@ -353,16 +353,14 @@ fn each_pseudocode_line_cites_the_instruction_it_comes_from() -> TestResult {
     }
     assert!(cited >= 5, "{ev:#?}");
     let call = ev
-        .lines
-        .items
+        .evidence
         .iter()
         .find(|l| l.text.contains(&format!("FUN_{:x}();", fx.helper)))
         .ok_or("call line")?;
     assert_eq!(call.addr, Some(fx.call_site));
     // `if (eax == 0)` is the compare and the jump: the compare is the lowest instruction.
     let cond = ev
-        .lines
-        .items
+        .evidence
         .iter()
         .find(|l| l.text.trim_start().starts_with("if ("))
         .ok_or("if line")?;
@@ -455,5 +453,213 @@ fn aarch64_constants_survive_a_store_and_a_load_of_a_frame_slot() -> TestResult 
     let c = bin.caller_args(&project, sink, 0)?;
     assert_eq!(c.call_sites.len(), 1);
     assert_eq!(c.register, "x0");
+    Ok(())
+}
+
+const PROLOGUE: &[u8] = &[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10];
+const STORE_Q0: &[u8] = &[0x48, 0xc7, 0x45, 0xf8, 0, 0, 0, 0]; // mov qword [rbp-8], 0
+const STORE_D5: &[u8] = &[0xc7, 0x45, 0xf8, 5, 0, 0, 0]; // mov dword [rbp-8], 5
+const STORE_D7_HI: &[u8] = &[0xc7, 0x45, 0xfc, 7, 0, 0, 0]; // mov dword [rbp-4], 7
+const LEA_RSI_SLOT: &[u8] = &[0x48, 0x8d, 0x75, 0xf8]; // lea rsi, [rbp-8]
+const LEA_RAX_SLOT: &[u8] = &[0x48, 0x8d, 0x45, 0xf8]; // lea rax, [rbp-8]
+const STORE_VIA_RAX: &[u8] = &[0xc7, 0x00, 9, 0, 0, 0]; // mov dword [rax], 9
+const LOAD_RDI: &[u8] = &[0x48, 0x8b, 0x7d, 0xf8]; // mov rdi, [rbp-8]
+const LOAD_EDI: &[u8] = &[0x8b, 0x7d, 0xf8]; // mov edi, [rbp-8]
+
+enum Op {
+    Raw(&'static [u8]),
+    Call,
+}
+
+/// One function per body, 0x40 apart after a `sink`; the result is each function's last call.
+fn locals_program(bodies: &[Vec<Op>]) -> (Vec<u8>, Vec<u64>) {
+    let mut c = Code::new();
+    c.raw(&[0xc3]);
+    let mut last_calls = Vec::new();
+    let mut syms = vec![("sink".to_string(), SINK, 2u8)];
+    for (n, body) in bodies.iter().enumerate() {
+        let at = ELF_TEXT + 0x40 * (n as u64 + 1);
+        c.pad_to(at);
+        syms.push((format!("f{n}"), at, 2));
+        let mut last = at;
+        for op in body {
+            match op {
+                Op::Raw(b) => {
+                    c.raw(b);
+                }
+                Op::Call => last = c.call(SINK),
+            }
+        }
+        c.raw(&[0xc9, 0xc3]);
+        last_calls.push(last);
+    }
+    let symbols: Vec<(&str, u64, u8)> = syms.iter().map(|(n, a, t)| (n.as_str(), *a, *t)).collect();
+    (
+        elf64(0x3e, ELF_TEXT + 0x40, &c.bytes, b"pad\0", &symbols),
+        last_calls,
+    )
+}
+
+fn origin_of_arg0(bytes: Vec<u8>, call: u64) -> Result<ValueOrigin, Box<dyn std::error::Error>> {
+    let bin = Binary::analyze(bytes, &Control::default())?;
+    let project = Project::new(bin.blake3());
+    Ok(bin.value_origin(&project, call, &Target::Arg(0), false)?)
+}
+
+fn unknown_with(r: &ValueOrigin, words: &str) -> bool {
+    matches!(&r.sources[0].source, ValueSource::Unknown { reason } if reason.contains(words))
+}
+
+#[test]
+fn a_local_whose_address_is_taken_is_unknown_across_calls_and_stores_through_pointers() -> TestResult
+{
+    use Op::{Call, Raw};
+    let (bytes, calls) = locals_program(&[
+        // The address goes to a call that may write it.
+        vec![
+            Raw(PROLOGUE),
+            Raw(STORE_Q0),
+            Raw(LEA_RSI_SLOT),
+            Call,
+            Raw(LOAD_RDI),
+            Call,
+        ],
+        // The same without the address taken: the stored constant stands.
+        vec![Raw(PROLOGUE), Raw(STORE_Q0), Call, Raw(LOAD_RDI), Call],
+        // A store through a pointer to the local.
+        vec![
+            Raw(PROLOGUE),
+            Raw(STORE_Q0),
+            Raw(LEA_RAX_SLOT),
+            Raw(STORE_VIA_RAX),
+            Raw(LOAD_RDI),
+            Call,
+        ],
+    ]);
+    let r = origin_of_arg0(bytes.clone(), calls[0])?;
+    assert!(unknown_with(&r, "taken"), "{r:#?}");
+    assert!(r.status.is_partial(), "{:?}", r.status);
+    assert!(
+        r.status
+            .partial_reasons
+            .iter()
+            .any(|w| w.contains("address of a local")),
+        "{:?}",
+        r.status
+    );
+    let r = origin_of_arg0(bytes.clone(), calls[1])?;
+    assert!(
+        matches!(r.sources[0].source, ValueSource::Constant { value: 0, .. }),
+        "{r:#?}"
+    );
+    assert!(!r.status.is_partial(), "{:?}", r.status);
+    let r = origin_of_arg0(bytes, calls[2])?;
+    assert!(unknown_with(&r, "through a pointer"), "{r:#?}");
+    Ok(())
+}
+
+#[test]
+fn a_store_of_another_width_or_overlapping_the_local_makes_it_unknown() -> TestResult {
+    use Op::{Call, Raw};
+    let (bytes, calls) = locals_program(&[
+        // A dword store over a qword local: its upper half is stale.
+        vec![
+            Raw(PROLOGUE),
+            Raw(STORE_Q0),
+            Raw(STORE_D5),
+            Raw(LOAD_RDI),
+            Call,
+        ],
+        // A dword store inside the qword local, at its upper half.
+        vec![
+            Raw(PROLOGUE),
+            Raw(STORE_Q0),
+            Raw(STORE_D7_HI),
+            Raw(LOAD_RDI),
+            Call,
+        ],
+        // The same width and offset: the stored constant stands.
+        vec![
+            Raw(PROLOGUE),
+            Raw(STORE_Q0),
+            Raw(STORE_D5),
+            Raw(LOAD_EDI),
+            Call,
+        ],
+        // A neighbouring dword that does not touch the local.
+        vec![
+            Raw(PROLOGUE),
+            Raw(STORE_D5),
+            Raw(STORE_D7_HI),
+            Raw(LOAD_EDI),
+            Call,
+        ],
+    ]);
+    for k in [0, 1] {
+        let r = origin_of_arg0(bytes.clone(), calls[k])?;
+        assert!(unknown_with(&r, "overlaps"), "{k}: {r:#?}");
+    }
+    for (k, v) in [(2, 5), (3, 5)] {
+        let r = origin_of_arg0(bytes.clone(), calls[k])?;
+        assert!(
+            matches!(r.sources[0].source, ValueSource::Constant { value, .. } if value == v),
+            "{k}: {r:#?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_three_operand_imul_follows_its_source_register_not_its_destination() -> TestResult {
+    use Op::{Call, Raw};
+    // imul rax, rcx, 5; mov rdi, rax
+    let (bytes, calls) = locals_program(&[vec![
+        Raw(&[0x48, 0x6b, 0xc1, 0x05]),
+        Raw(&[0x48, 0x89, 0xc7]),
+        Call,
+    ]]);
+    let r = origin_of_arg0(bytes, calls[0])?;
+    match &r.sources[0].source {
+        ValueSource::Parameter { location, .. } => assert_eq!(location, "rcx", "{r:#?}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!r.status.is_partial(), "{:?}", r.status);
+    Ok(())
+}
+
+#[test]
+fn aarch64_bfi_depends_on_both_registers_and_says_so() -> TestResult {
+    fn word(w: u32) -> [u8; 4] {
+        w.to_le_bytes()
+    }
+    let sink = ELF_TEXT;
+    let f = ELF_TEXT + 0x40;
+    let mut code = Vec::new();
+    code.extend(word(0xd65f_03c0)); // sink: ret
+    while ELF_TEXT + code.len() as u64 != f {
+        code.extend(word(0xd503_201f));
+    }
+    code.extend(word(0xd280_0061)); // movz x1, #3
+    code.extend(word(0xb378_1c20)); // bfi x0, x1, #8, #8
+    let bl_at = f + 8;
+    let off = (sink.wrapping_sub(bl_at) as i64 / 4) as u32 & 0x03ff_ffff;
+    code.extend(word(0x9400_0000 | off)); // bl sink
+    code.extend(word(0xd65f_03c0));
+    let bytes = elf64(0xb7, f, &code, b"pad\0", &[("sink", sink, 2), ("f", f, 2)]);
+    let r = origin_of_arg0(bytes, bl_at)?;
+    assert!(
+        r.sources
+            .iter()
+            .any(|o| matches!(o.source, ValueSource::Constant { value: 3, .. })),
+        "{r:#?}"
+    );
+    assert!(
+        r.status
+            .partial_reasons
+            .iter()
+            .any(|w| w.contains("second operand")),
+        "{:?}",
+        r.status
+    );
     Ok(())
 }

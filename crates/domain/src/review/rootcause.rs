@@ -345,7 +345,29 @@ fn check_read(
         }
         Citation::Bytes(proof) => match ctx.binary {
             None => ClaimCheck::Unciteable("no binary to check against".into()),
-            Some(bin) if verify_byte_ground_proof(bin, proof) => ClaimCheck::Verified,
+            Some(bin) if verify_byte_ground_proof(bin, proof) => {
+                // What the claim says the bytes are must be the bytes cited.
+                let held: Option<String> = proof
+                    .file_offset
+                    .checked_add(proof.byte_len)
+                    .and_then(|end| bin.get(proof.file_offset..end))
+                    .map(|b| {
+                        b.iter()
+                            .map(|x| format!("{x:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    });
+                match (
+                    needs.iter().find(|n| Some(n.as_str()) != held.as_deref()),
+                    held,
+                ) {
+                    (Some(said), Some(held)) => ClaimCheck::Mismatch(format!(
+                        "the claim says the bytes are `{said}`; {:#x}+{} holds `{held}`",
+                        proof.file_offset, proof.byte_len
+                    )),
+                    _ => ClaimCheck::Verified,
+                }
+            }
             Some(_) => ClaimCheck::Mismatch(format!(
                 "bytes {:#x}+{} do not match their proof",
                 proof.file_offset, proof.byte_len
@@ -478,12 +500,16 @@ fn locate(
     };
     let in_frame_function = |start: u64| symbol.is_none_or(|s| s.addr == start);
     let direct = frame.pc.map(|pc| (pc, ""));
-    let by_module = module_offset(&frame.location).map(|off| {
-        (
-            bin.image_base().wrapping_add(off),
-            " (the address is the module offset added to the image base)",
-        )
-    });
+    // A module offset is the analysed binary's only when the frame's function is one of its
+    // symbols: a library's offset can land on unrelated code here.
+    let by_module = module_offset(&frame.location)
+        .filter(|_| symbol.is_some())
+        .map(|off| {
+            (
+                bin.image_base().wrapping_add(off),
+                " (the address is the module offset added to the image base)",
+            )
+        });
     for (addr, note) in [direct, by_module].into_iter().flatten() {
         if let Some((insn, start)) = find(addr)
             && in_frame_function(start)
@@ -562,7 +588,7 @@ pub fn trace_binary(poc_id: &str, crash: &CrashTriageReport, bin: &crate::re::Bi
                     frame.index, s.insn.addr, s.insn.text, s.insn.bytes, s.note
                 )
             };
-            let claim = b.read(&text, c, &[]);
+            let claim = b.read(&text, c, &[&s.insn.bytes]);
             if faulting {
                 top_insn = Some((
                     claim.clone(),
@@ -927,5 +953,63 @@ mod tests {
         assert!(fault.text.contains("48 89 37"), "{}", fault.text);
         let res = check_claims(&rc, &ctx(None, Some(&c.elf), Some(&crash)));
         assert!(res.iter().all(|(_, r)| r.ok()), "{res:?}");
+    }
+
+    #[test]
+    fn a_library_frame_is_not_placed_in_the_binary_by_its_module_offset() {
+        let c = crashing();
+        let bin =
+            Binary::analyze(c.elf.clone(), &Control::default()).unwrap_or_else(|e| panic!("{e}"));
+        // An offset into libc that, added to this binary's image base, lands inside its code.
+        let off = c.fault_pc - bin.image_base();
+        let text = format!(
+            "{}    #4 0x7f0000001234 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+{off:#x})\n",
+            trace_text(&c)
+        );
+        let crash = parse_crash_trace(&text).unwrap_or_else(|e| panic!("{e}"));
+        let frame = crash.frames.last().unwrap_or_else(|| panic!("no frames"));
+        assert!(frame.location.contains("libc.so.6+"), "{frame:?}");
+        let rc = trace_binary("poc-4", &crash, &bin);
+        assert!(
+            !rc.claims
+                .iter()
+                .any(|c| c.text.starts_with("Frame #4 calls the frame above it")),
+            "{:?}",
+            rc.claims
+        );
+        // The binary's own frames are still placed.
+        assert!(
+            rc.claims
+                .iter()
+                .any(|c| c.text.starts_with("Frame #1 calls the frame above it"))
+        );
+    }
+
+    #[test]
+    fn a_claim_whose_bytes_are_not_the_bytes_it_cites_fails_the_check() {
+        let c = crashing();
+        let crash = parse_crash_trace(&trace_text(&c)).unwrap_or_else(|e| panic!("{e}"));
+        let bin =
+            Binary::analyze(c.elf.clone(), &Control::default()).unwrap_or_else(|e| panic!("{e}"));
+        let mut rc = trace_binary("poc-5", &crash, &bin);
+        let res = check_claims(&rc, &ctx(None, Some(&c.elf), Some(&crash)));
+        assert!(res.iter().all(|(_, r)| r.ok()), "{res:?}");
+        // Point the faulting-instruction claim at other (valid) bytes, keeping its words.
+        let claim = rc
+            .claims
+            .iter_mut()
+            .find(|c| c.text.starts_with("The top frame stands at"))
+            .unwrap_or_else(|| panic!("no instruction claim"));
+        let off = 0x1000 + 0x20;
+        claim.basis = Basis::Read {
+            cite: Citation::bytes(&c.elf, off, 3).unwrap_or_else(|e| panic!("{e}")),
+        };
+        let id = claim.id.clone();
+        let res = check_claims(&rc, &ctx(None, Some(&c.elf), Some(&crash)));
+        let verdict = res.iter().find(|(i, _)| *i == id).map(|(_, r)| r);
+        assert!(
+            matches!(verdict, Some(ClaimCheck::Mismatch(m)) if m.contains("holds")),
+            "{verdict:?}"
+        );
     }
 }
