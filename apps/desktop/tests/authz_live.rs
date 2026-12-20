@@ -73,6 +73,9 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
             T0,
         )
         .unwrap();
+    // The lab is on this machine: replays are not paced (Balanced allows 10 a second, and the
+    // wide check sends 400).
+    store.set_kv("noise_profile", "off", T0).unwrap();
     record(
         &store,
         &blobs,
