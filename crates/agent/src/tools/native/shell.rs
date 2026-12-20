@@ -171,7 +171,7 @@ impl NativeEngine for ShellExec {
                 EffectAction::Ask if !cx.approved => {
                     return Err(ToolError::ApprovalRequired(verdict.reason));
                 }
-                EffectAction::Ask | EffectAction::Allow => {}
+                EffectAction::Ask | EffectAction::Allow | EffectAction::Warn => {}
             }
 
             let scratch = scratch_dir(cx)?;

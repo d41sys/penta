@@ -304,7 +304,7 @@ impl NativeEngine for ExchangeReplay {
                 EffectAction::Ask if !cx.approved => {
                     return Err(ToolError::ApprovalRequired(verdict.reason));
                 }
-                EffectAction::Ask | EffectAction::Allow => {}
+                EffectAction::Ask | EffectAction::Allow | EffectAction::Warn => {}
             }
 
             let host = reqwest::Url::parse(&req.url)
