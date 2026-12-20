@@ -1,5 +1,5 @@
-//! Built-in and workspace-confined Markdown security review playbooks (`skills/<id>/SKILL.md`)
-//! inspired by ARTEX (`skills/*/SKILL.md`).
+//! Built-in and workspace-confined Markdown security review playbooks (`skills/<id>/SKILL.md`).
+//! The built-in texts live in `crates/agent/playbooks/<id>.md` and are compiled in.
 
 use std::path::Path;
 
@@ -25,63 +25,343 @@ const BUILTIN_SKILLS: &[(&str, &str, &str, &str, &str)] = &[
         "API Surface & Endpoint Review",
         "Structured checklist for mapping in-scope origins, REST/GraphQL routes, and auth boundaries.",
         "Recon",
-        "# API Surface & Endpoint Review\n\n## Objective\nDocument every authorized host, route, HTTP method, and authentication requirement before deeper testing.\n\n## Checklist\n1. Confirm workspace scope allowlist and Noise Profile (`quiet` or `balanced`).\n2. Record baseline requests through the local MITM proxy and verify Asset Graph nodes.\n3. Inspect response headers (`CSP`, `HSTS`, `X-Content-Type-Options`, `CORS`) in HTTP History.\n4. Log tested routes and negative outcomes in the Coverage Ledger.\n",
+        include_str!("../playbooks/api-surface-review.md"),
     ),
     (
         "authorization-role-diff",
         "Role & Object Authorization Audit",
         "Systematic OWASP WSTG-ATHZ-04 workflow using sealed Vault credentials and Repeater Role Diff.",
         "Authorization",
-        "# Role & Object Authorization Audit\n\n## Objective\nVerify that every object-level and function-level endpoint enforces server-side ownership checks.\n\n## Checklist\n1. Seal `user_a` and `user_b` tokens in the AES-256-GCM Credential Vault.\n2. Identify resource-scoped routes (e.g., `/api/invoices/{id}`, `/api/users/{id}`).\n3. Run **Role Diff** in Repeater to compare baseline vs. cross-user responses.\n4. Confirm findings with a minimal reproducible PoC and record CWE-639 remediation notes.\n",
+        include_str!("../playbooks/authorization-role-diff.md"),
     ),
     (
         "jwt-session-hardening",
         "JWT & Session Hardening Review",
         "OWASP WSTG-SESS-10 verification steps for token signatures, claims, and cookie flags.",
         "Authentication",
-        "# JWT & Session Hardening Review\n\n## Objective\nVerify cryptographic signature enforcement, claim validation, and secure session cookie attributes.\n\n## Checklist\n1. Confirm unsigned or algorithm-confused tokens are rejected (`CWE-347`).\n2. Verify `exp`, `iss`, and `aud` claims are validated server-side.\n3. Check session cookies for `HttpOnly`, `Secure`, and `SameSite` attributes.\n4. Document verified observations with linked HTTP History evidence.\n",
+        include_str!("../playbooks/jwt-session-hardening.md"),
     ),
     (
         "ssrf-redirect-guard",
         "Outbound Fetch & Redirect Boundary Check",
         "Verify URL-fetching endpoints enforce destination allowlists and dial-time IP validation.",
         "Network",
-        "# Outbound Fetch & Redirect Boundary Check\n\n## Objective\nEnsure server-side URL fetchers and redirect handlers cannot reach internal or untrusted origins (`CWE-918`, `CWE-601`).\n\n## Checklist\n1. Identify webhook, preview, import, or redirect parameters.\n2. Confirm non-HTTP schemes and private/link-local targets are blocked.\n3. Verify HTTP redirects are re-validated against destination policies.\n4. Record clean checks in the Coverage Ledger as `no_issue_found`.\n",
+        include_str!("../playbooks/ssrf-redirect-guard.md"),
     ),
     (
         "source-code-sink-review",
         "Source Code Sink Review",
         "Trace untrusted input to dangerous sinks in a repository and cite the exact lines.",
         "Code",
-        "# Source Code Sink Review\n\n## Objective\nFind code paths where attacker-controlled input reaches a dangerous sink, and cite them.\n\n## Checklist\n1. List the repository files and read the routing, authentication and input-parsing code first.\n2. Trace each request parameter to queries, shell calls, file paths, template rendering, deserialization and outbound fetches.\n3. Note the check that should stand between the input and the sink, and whether it is missing or bypassable.\n4. Cite file and line range as evidence, then prove reachability over HTTP with `verify_poc`.\n",
+        include_str!("../playbooks/source-code-sink-review.md"),
     ),
     (
         "binary-triage-checklist",
         "Binary & Firmware Triage",
         "First-pass triage of a binary: protections, strings, secrets, update path and risky imports.",
         "Binary",
-        "# Binary & Firmware Triage\n\n## Objective\nDecide where a binary deserves a closer look, without running it against anything out of scope.\n\n## Checklist\n1. Record format, architecture and exploit mitigations (PIE, NX, RELRO, stack canaries).\n2. Look for hard-coded credentials, keys and update URLs in strings.\n3. List risky imports (unbounded copies, format strings, command execution).\n4. Record each result in the Coverage Ledger and keep unconfirmed leads as open hypotheses.\n",
+        include_str!("../playbooks/binary-triage-checklist.md"),
     ),
     (
         "cloud-config-review",
         "Cloud & Infrastructure Configuration Review",
         "Review identity, network exposure and secret handling of a cloud or infrastructure setup.",
         "Cloud",
-        "# Cloud & Infrastructure Configuration Review\n\n## Objective\nFind misconfigurations that expose data or widen access.\n\n## Checklist\n1. Review identity policies for wildcard actions and resources, and for roles that can be assumed broadly.\n2. Check storage, databases and admin interfaces for public exposure.\n3. Check where secrets live and how they are rotated.\n4. Record each surface in the Coverage Ledger with the outcome and the reason.\n",
+        include_str!("../playbooks/cloud-config-review.md"),
     ),
     (
         "ai-feature-abuse-review",
         "AI Feature Abuse Review",
         "Review LLM-backed features for prompt injection, tool abuse and unsafe output handling.",
         "AI",
-        "# AI Feature Abuse Review\n\n## Objective\nFind ways untrusted content can steer an LLM feature into actions its user did not intend (OWASP LLM Top 10).\n\n## Checklist\n1. List the content sources the model reads and the tools or data it can reach.\n2. Check whether model output is rendered, executed or sent onward without encoding or confirmation.\n3. Check that the model's permissions are no wider than its user's.\n4. Record each result in the Coverage Ledger; keep unproven leads as hypotheses.\n",
+        include_str!("../playbooks/ai-feature-abuse-review.md"),
     ),
     (
         "finding-retest-closure",
         "Finding Retest & Remediation Verification",
         "Re-verify remediated issues without overwriting original proof-of-concept evidence.",
         "Verification",
-        "# Finding Retest & Remediation Verification\n\n## Objective\nConfirm whether a previously verified finding is still reproduced or fixed after patching.\n\n## Checklist\n1. Open the finding in **Findings** and review the original PoC and expected behavior.\n2. Click **Retest** to replay the scoped check and record a `reproduced`, `fixed`, or `inconclusive` verdict.\n3. Export the updated Markdown or SARIF 2.1.0 report with retest history.\n",
+        include_str!("../playbooks/finding-retest-closure.md"),
+    ),
+    (
+        "ad-kerberos-assessment",
+        "Active Directory & Kerberos Assessment",
+        "Assess a Windows domain's Kerberos, delegation, certificate and signing posture from exposure and exported configuration, without guessing or cracking credentials.",
+        "Active Directory",
+        include_str!("../playbooks/ad-kerberos-assessment.md"),
+    ),
+    (
+        "oauth-oidc-flow-review",
+        "OAuth 2.0 & OpenID Connect Flow Review",
+        "Test authorization-code, implicit and device flows for redirect, state, PKCE, scope and token-binding weaknesses.",
+        "Authentication",
+        include_str!("../playbooks/oauth-oidc-flow-review.md"),
+    ),
+    (
+        "saml-sso-review",
+        "SAML Single Sign-On Review",
+        "Check SAML service providers for signature wrapping, assertion replay, audience and XML parsing flaws.",
+        "Authentication",
+        include_str!("../playbooks/saml-sso-review.md"),
+    ),
+    (
+        "jwt-key-confusion-forgery",
+        "JWT Forgery & Key-Handling Attacks",
+        "Try algorithm confusion, weak secrets, header-injected keys and key-id abuse against token verification.",
+        "Authentication",
+        include_str!("../playbooks/jwt-key-confusion-forgery.md"),
+    ),
+    (
+        "k8s-rbac-escape-review",
+        "Kubernetes RBAC & Container Escape Review",
+        "Review cluster roles, service-account reach, pod security and node exposure for privilege escalation paths.",
+        "Cloud",
+        include_str!("../playbooks/k8s-rbac-escape-review.md"),
+    ),
+    (
+        "cicd-pipeline-review",
+        "CI/CD Pipeline Security Review",
+        "Review build pipelines for injectable workflows, over-broad tokens, unpinned actions and secret exposure.",
+        "Supply Chain",
+        include_str!("../playbooks/cicd-pipeline-review.md"),
+    ),
+    (
+        "android-app-review",
+        "Android App Review",
+        "Decompile and test an Android app for exported components, insecure storage, weak transport and embedded secrets.",
+        "Mobile",
+        include_str!("../playbooks/android-app-review.md"),
+    ),
+    (
+        "ios-app-review",
+        "iOS App Review",
+        "Test an iOS app's storage, transport, URL handling and entitlements from a decrypted bundle and its traffic.",
+        "Mobile",
+        include_str!("../playbooks/ios-app-review.md"),
+    ),
+    (
+        "request-smuggling-review",
+        "HTTP Request Smuggling & Desync Review",
+        "Probe front-end and back-end disagreement over message framing: length headers, chunking, HTTP/2 downgrade.",
+        "Network",
+        include_str!("../playbooks/request-smuggling-review.md"),
+    ),
+    (
+        "web-cache-poisoning-review",
+        "Web Cache Poisoning & Deception Review",
+        "Find unkeyed inputs that change a cached response, and paths that make private pages cacheable.",
+        "Web",
+        include_str!("../playbooks/web-cache-poisoning-review.md"),
+    ),
+    (
+        "graphql-security-review",
+        "GraphQL API Security Review",
+        "Test introspection, authorization per resolver, query cost, batching and injection in GraphQL endpoints.",
+        "API",
+        include_str!("../playbooks/graphql-security-review.md"),
+    ),
+    (
+        "grpc-security-review",
+        "gRPC Service Security Review",
+        "Enumerate services through reflection or definitions and test authentication, authorization and input handling per method.",
+        "API",
+        include_str!("../playbooks/grpc-security-review.md"),
+    ),
+    (
+        "websocket-security-review",
+        "WebSocket Security Review",
+        "Test handshake origin checks, per-message authorization, injection and cross-site hijacking of WebSocket channels.",
+        "Web",
+        include_str!("../playbooks/websocket-security-review.md"),
+    ),
+    (
+        "ssrf-cloud-metadata",
+        "SSRF & Cloud Metadata Exposure",
+        "Prove whether server-side fetches can reach instance metadata, internal services and link-local addresses.",
+        "Network",
+        include_str!("../playbooks/ssrf-cloud-metadata.md"),
+    ),
+    (
+        "deserialization-review",
+        "Insecure Deserialization Review",
+        "Find where untrusted bytes become objects, and show reachability of dangerous classes without running payloads that harm the target.",
+        "Code",
+        include_str!("../playbooks/deserialization-review.md"),
+    ),
+    (
+        "race-condition-testing",
+        "Race Condition & Limit-Overrun Testing",
+        "Find time-of-check/time-of-use gaps in redeem, transfer, vote and rate-limited flows with synchronized request bursts.",
+        "Web",
+        include_str!("../playbooks/race-condition-testing.md"),
+    ),
+    (
+        "supply-chain-dependency-review",
+        "Software Supply Chain & Dependency Review",
+        "Inventory dependencies, find known-vulnerable and confusable packages, and check lockfile, registry and build integrity.",
+        "Supply Chain",
+        include_str!("../playbooks/supply-chain-dependency-review.md"),
+    ),
+    (
+        "llm-agent-tool-abuse",
+        "LLM Agent & Tool-Calling Abuse Review",
+        "Test agents that call tools for indirect prompt injection, confused-deputy actions, memory poisoning and data exfiltration channels.",
+        "AI",
+        include_str!("../playbooks/llm-agent-tool-abuse.md"),
+    ),
+    (
+        "firmware-extraction-analysis",
+        "Firmware Extraction & Analysis",
+        "Unpack a firmware image, inventory its contents, and look for credentials, update-path weaknesses and risky services.",
+        "Binary",
+        include_str!("../playbooks/firmware-extraction-analysis.md"),
+    ),
+    (
+        "smart-contract-audit",
+        "Smart Contract Audit",
+        "Review Solidity contracts for access control, reentrancy, arithmetic and oracle flaws; use static analysis and property fuzzing.",
+        "Blockchain",
+        include_str!("../playbooks/smart-contract-audit.md"),
+    ),
+    (
+        "tls-pki-review",
+        "TLS & PKI Review",
+        "Grade a service's protocol versions, ciphers and certificates, and review how certificates are issued, pinned and renewed.",
+        "Network",
+        include_str!("../playbooks/tls-pki-review.md"),
+    ),
+    (
+        "aws-iam-review",
+        "AWS Identity & Access Review",
+        "Review IAM policies, trust relationships, public resources and logging for privilege escalation and exposure.",
+        "Cloud",
+        include_str!("../playbooks/aws-iam-review.md"),
+    ),
+    (
+        "azure-entra-review",
+        "Azure & Entra ID Review",
+        "Review Entra ID roles, app registrations, conditional access and Azure resource exposure.",
+        "Cloud",
+        include_str!("../playbooks/azure-entra-review.md"),
+    ),
+    (
+        "gcp-iam-review",
+        "Google Cloud IAM Review",
+        "Review GCP IAM bindings, service accounts, project exposure and organization policy.",
+        "Cloud",
+        include_str!("../playbooks/gcp-iam-review.md"),
+    ),
+    (
+        "container-image-review",
+        "Container Image Review",
+        "Inspect images for vulnerable packages, baked-in secrets, root users, and risky layers before deployment.",
+        "Infrastructure",
+        include_str!("../playbooks/container-image-review.md"),
+    ),
+    (
+        "iac-misconfiguration-review",
+        "Infrastructure-as-Code Misconfiguration Review",
+        "Review Terraform, CloudFormation and Kubernetes manifests for exposure and weak defaults before they are applied.",
+        "Infrastructure",
+        include_str!("../playbooks/iac-misconfiguration-review.md"),
+    ),
+    (
+        "secrets-exposure-hunt",
+        "Secrets Exposure Hunt",
+        "Find credentials in repositories, history, artifacts and responses, then check whether they still work within scope.",
+        "Code",
+        include_str!("../playbooks/secrets-exposure-hunt.md"),
+    ),
+    (
+        "business-logic-abuse",
+        "Business Logic Abuse Review",
+        "Test workflows for step skipping, price and quantity tampering, state confusion and abuse of legitimate features.",
+        "Web",
+        include_str!("../playbooks/business-logic-abuse.md"),
+    ),
+    (
+        "file-upload-review",
+        "File Upload Security Review",
+        "Test upload handlers for type confusion, executable content, path traversal, size abuse and stored script execution.",
+        "Web",
+        include_str!("../playbooks/file-upload-review.md"),
+    ),
+    (
+        "xxe-injection-review",
+        "XML External Entity Review",
+        "Test every XML-consuming feature for external entity, DTD and entity-expansion handling.",
+        "Web",
+        include_str!("../playbooks/xxe-injection-review.md"),
+    ),
+    (
+        "ssti-review",
+        "Server-Side Template Injection Review",
+        "Detect template engines that evaluate user input, identify the engine, and show impact safely.",
+        "Web",
+        include_str!("../playbooks/ssti-review.md"),
+    ),
+    (
+        "sql-injection-review",
+        "SQL & NoSQL Injection Review",
+        "Find injectable parameters by response differences, confirm with safe payloads, and trace them in source.",
+        "Web",
+        include_str!("../playbooks/sql-injection-review.md"),
+    ),
+    (
+        "xss-csrf-cors-review",
+        "XSS, CSRF & CORS Review",
+        "Test browser-side trust: script injection, request forgery protections and cross-origin resource sharing.",
+        "Web",
+        include_str!("../playbooks/xss-csrf-cors-review.md"),
+    ),
+    (
+        "password-reset-mfa-review",
+        "Password Reset & MFA Flow Review",
+        "Test account recovery and second-factor flows for takeover, enumeration and bypass.",
+        "Authentication",
+        include_str!("../playbooks/password-reset-mfa-review.md"),
+    ),
+    (
+        "open-redirect-path-traversal-review",
+        "Open Redirect & Path Traversal Review",
+        "Test redirect targets and file-path parameters for escapes, encodings and normalization differences.",
+        "Web",
+        include_str!("../playbooks/open-redirect-path-traversal-review.md"),
+    ),
+    (
+        "api-rate-limit-mass-assignment",
+        "API Rate Limit & Mass Assignment Review",
+        "Check API resource limits, object property handling and excessive data exposure.",
+        "API",
+        include_str!("../playbooks/api-rate-limit-mass-assignment.md"),
+    ),
+    (
+        "subdomain-takeover-exposure-review",
+        "External Exposure & Subdomain Takeover Review",
+        "Enumerate in-scope names, find dangling records and forgotten services, and check what each exposes.",
+        "Recon",
+        include_str!("../playbooks/subdomain-takeover-exposure-review.md"),
+    ),
+    (
+        "log-monitoring-detection-review",
+        "Detection & Logging Coverage Review",
+        "Check that the attacks tested here would have been seen: log sources, alert rules and response paths.",
+        "Verification",
+        include_str!("../playbooks/log-monitoring-detection-review.md"),
+    ),
+    (
+        "memory-forensics-triage",
+        "Memory & Artifact Forensics Triage",
+        "Triage a memory image or suspicious artifact for processes, network use, persistence and known malicious patterns.",
+        "Binary",
+        include_str!("../playbooks/memory-forensics-triage.md"),
+    ),
+    (
+        "fuzzing-harness-triage",
+        "Fuzzing & Crash Triage",
+        "Plan a bounded fuzzing run for a parser or binary, then triage crashes into reachable, exploitable and noise.",
+        "Binary",
+        include_str!("../playbooks/fuzzing-harness-triage.md"),
     ),
 ];
 
@@ -200,6 +480,91 @@ pub fn list_playbook_skills(workspace_dir: Option<&Path>) -> Vec<PlaybookSkill> 
     }
 
     skills
+}
+
+/// Lower-case words of `text`, stemmed alike on both sides of a match (a plural and its singular
+/// compare equal), without short words and the most common English ones.
+fn match_words(text: &str) -> std::collections::BTreeSet<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "are", "was", "all", "any",
+        "can", "not", "but", "its", "has", "have", "use", "using", "test", "tests", "check",
+        "find", "review", "each", "than", "then", "when", "which", "what", "how", "our", "you",
+        "your", "does", "should", "must", "only", "also", "may", "one", "per", "see", "app",
+        "please", "need", "want", "run", "look", "here", "there", "been", "would", "were", "will",
+        "about", "over", "them", "they", "their", "some", "more", "most", "just", "like", "very",
+        "nothing", "match", "matches", "who", "why", "where", "make", "made", "get", "got", "too",
+    ];
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_ascii_lowercase)
+        .filter(|w| !STOP.contains(&w.as_str()))
+        .map(|w| {
+            if let Some(stem) = w.strip_suffix("ies").filter(|s| s.len() >= 3) {
+                format!("{stem}y")
+            } else if let Some(stem) = w.strip_suffix('s').filter(|s| s.len() >= 4) {
+                stem.to_string()
+            } else {
+                w
+            }
+        })
+        .collect()
+}
+
+/// Lowest [`rank_playbooks`] score that counts as a match: one distinctive word in a playbook's
+/// name or summary, or several in its body.
+pub const MIN_PLAYBOOK_MATCH: f32 = 5.0;
+
+/// The playbooks whose id, name, summary and text best match `text` (a goal, objective or
+/// question), best first, at most `limit`, each scoring at least `min_score`.
+///
+/// Every distinct word of `text` scores by how rare it is among the playbooks (a word in every
+/// playbook scores nothing), three times as much in the id, name or summary as in the body.
+/// Ties go to the smaller id, so the order is stable.
+#[must_use]
+pub fn rank_playbooks<'a>(
+    skills: &'a [PlaybookSkill],
+    text: &str,
+    limit: usize,
+    min_score: f32,
+) -> Vec<&'a PlaybookSkill> {
+    let query = match_words(text);
+    if query.is_empty() || skills.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let docs: Vec<(
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    )> = skills
+        .iter()
+        .map(|s| {
+            (
+                match_words(&format!("{} {} {}", s.id, s.name, s.summary)),
+                match_words(&s.markdown),
+            )
+        })
+        .collect();
+    let total = skills.len() as f32;
+    let mut scored: Vec<(f32, &PlaybookSkill)> = Vec::new();
+    for (skill, (head, body)) in skills.iter().zip(&docs) {
+        let mut score = 0.0_f32;
+        for word in &query {
+            let in_head = head.contains(word);
+            let in_body = in_head || body.contains(word);
+            if !in_body {
+                continue;
+            }
+            let df = docs
+                .iter()
+                .filter(|(h, b)| h.contains(word) || b.contains(word))
+                .count() as f32;
+            score += (total / df).ln() * if in_head { 3.0 } else { 1.0 };
+        }
+        if score >= min_score {
+            scored.push((score, skill));
+        }
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored.into_iter().take(limit).map(|(_, s)| s).collect()
 }
 
 fn skill_title(markdown: &str) -> Option<&str> {
@@ -539,7 +904,188 @@ pub(crate) fn is_safe_skill_id(id: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    fn builtin() -> Vec<PlaybookSkill> {
+        list_playbook_skills(None)
+    }
+
+    #[test]
+    fn there_are_many_builtin_playbooks_each_complete() {
+        let all = builtin();
+        assert!(all.len() >= 39, "{} playbooks", all.len());
+        let ids: BTreeSet<_> = all.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids.len(), all.len(), "ids are unique");
+        for skill in &all {
+            assert!(is_safe_skill_id(&skill.id), "{}", skill.id);
+            assert!(!skill.summary.trim().is_empty(), "{}", skill.id);
+            assert!(
+                skill.markdown.starts_with(&format!("# {}\n", skill.name)),
+                "{} starts with its name",
+                skill.id
+            );
+            for part in ["## Objective", "## Checklist", "## Penta tools"] {
+                assert!(skill.markdown.contains(part), "{} lacks {part}", skill.id);
+            }
+            assert!(
+                skill.markdown.len() < 16 * 1024,
+                "{} fits the prompt cap",
+                skill.id
+            );
+        }
+    }
+
+    /// Names of every tool, plugin and plugin action a playbook may point to.
+    fn known_tool_names() -> (
+        BTreeSet<String>,
+        std::collections::BTreeMap<String, BTreeSet<String>>,
+    ) {
+        let mut tools: BTreeSet<String> = crate::autonomous::agent_tool_schemas()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        tools.extend(
+            [
+                "active_scan",
+                "browser_xss_check",
+                "code_review",
+                "cve_lookup",
+                "desync_probe",
+                "intruder_attack",
+                "oast_create_payload",
+                "oast_poll",
+                "race_burst",
+                "secret_scan",
+                "tls_grade",
+                "read_repo_file",
+                "list_repo_files",
+                "exploit_search",
+            ]
+            .map(String::from),
+        );
+        let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
+        let mut plugins = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(plugins_dir).expect("examples/plugins") {
+            let entry = entry.expect("entry");
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let yaml = std::fs::read_to_string(entry.path().join("plugin.yaml")).expect("manifest");
+            let actions = yaml
+                .lines()
+                .filter_map(|l| l.strip_prefix("  - name: "))
+                .map(|a| a.trim().to_string())
+                .collect();
+            plugins.insert(id, actions);
+        }
+        (tools, plugins)
+    }
+
+    #[test]
+    fn every_tool_a_playbook_names_exists() {
+        let (tools, plugins) = known_tool_names();
+        let backticked = |line: &str| -> Vec<String> {
+            line.split('`')
+                .skip(1)
+                .step_by(2)
+                .map(String::from)
+                .collect()
+        };
+        for skill in builtin() {
+            let section = skill
+                .markdown
+                .split("## Penta tools\n")
+                .nth(1)
+                .expect("tools section");
+            assert!(
+                section.lines().filter(|l| l.starts_with("- ")).count() >= 3
+                    || skill.id == "finding-retest-closure"
+                    || skill.id == "jwt-session-hardening",
+                "{}",
+                skill.id
+            );
+            for line in section.lines().filter(|l| l.starts_with("- ")) {
+                let names = backticked(line);
+                if let Some(rest) = line.strip_prefix("- plugin ") {
+                    let (ids, action) = rest.split_once(", action ").expect("plugin line shape");
+                    let action = action.split('`').nth(1).expect("action");
+                    let ids = backticked(ids);
+                    assert!(!ids.is_empty());
+                    assert!(
+                        ids.iter()
+                            .any(|id| plugins.get(id).is_some_and(|a| a.contains(action))),
+                        "{}: no plugin among {ids:?} has action {action}",
+                        skill.id
+                    );
+                } else {
+                    assert_eq!(names.len(), 1, "{}: {line}", skill.id);
+                    assert!(
+                        tools.contains(&names[0]),
+                        "{}: unknown tool {}",
+                        skill.id,
+                        names[0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_playbook_recommends_guessing_passwords() {
+        for skill in builtin() {
+            let text = skill.markdown.to_ascii_lowercase();
+            for banned in [
+                "hydra",
+                "password spray",
+                "brute-force login",
+                "kerberoast ",
+            ] {
+                assert!(!text.contains(banned), "{} mentions {banned}", skill.id);
+            }
+        }
+    }
+
+    #[test]
+    fn ranking_finds_the_playbook_that_fits_the_words() {
+        let all = builtin();
+        let top = |q: &str| {
+            rank_playbooks(&all, q, 3, MIN_PLAYBOOK_MATCH)
+                .first()
+                .map(|s| s.id.clone())
+        };
+        assert_eq!(
+            top("Kerberos service tickets in the domain").as_deref(),
+            Some("ad-kerberos-assessment")
+        );
+        assert_eq!(
+            top("smuggling via Transfer-Encoding and Content-Length").as_deref(),
+            Some("request-smuggling-review")
+        );
+        assert_eq!(
+            top("GraphQL introspection and query depth").as_deref(),
+            Some("graphql-security-review")
+        );
+        assert_eq!(
+            top("audit the Solidity reentrancy in our vault contract").as_deref(),
+            Some("smart-contract-audit")
+        );
+        assert_eq!(
+            top("S3 bucket policy and IAM PassRole escalation").as_deref(),
+            Some("aws-iam-review")
+        );
+        assert_eq!(top("zzzz qqqq nothing matches here"), None);
+        assert!(rank_playbooks(&all, "", 3, 0.0).is_empty());
+    }
+
+    #[test]
+    fn ranking_is_stable_and_bounded() {
+        let all = builtin();
+        let a = rank_playbooks(&all, "token signature oauth redirect", 4, 1.0);
+        let b = rank_playbooks(&all, "token signature oauth redirect", 4, 1.0);
+        assert_eq!(a, b);
+        assert!(a.len() <= 4);
+        assert!(rank_playbooks(&all, "token oauth", 0, 0.0).is_empty());
+    }
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 

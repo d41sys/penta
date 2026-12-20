@@ -58,7 +58,7 @@ use crate::refute::{
     SubmittedVerdict, build_packet, record_failed_review, refute_finding, retest_refusal,
     submit_verdict_schema, without_method_override,
 };
-use crate::skills::list_playbook_skills;
+use crate::skills::{MIN_PLAYBOOK_MATCH, PlaybookSkill, list_playbook_skills, rank_playbooks};
 use crate::swarm::{
     AgentId, COORDINATOR_TOOLS, Delegator, Inbox, SharedBudget, coordinator_tool,
     coordinator_tool_schemas,
@@ -69,6 +69,9 @@ use crate::vault::{AuthRole, CredentialVault};
 use crate::verifier::{is_sensitive_header, run_proof};
 
 const MAX_SKILLS_PROMPT_BYTES: usize = 8 * 1024;
+/// Built-in playbooks named in the prompt: the best matches, padded to the shorter count.
+const LISTED_BUILTIN_PLAYBOOKS: usize = 8;
+const MIN_LISTED_BUILTIN_PLAYBOOKS: usize = 4;
 const MAX_TASK_GOALS_PROMPT_BYTES: usize = 4 * 1024;
 
 /// Maximum number of remote MCP tools pinned from a single server.
@@ -580,6 +583,9 @@ pub struct AutonomousRunOptions {
     pub workspace_dir: Option<PathBuf>,
     /// Source tree the agent is reviewing; findings may cite lines from it as evidence.
     pub repo_root: Option<PathBuf>,
+    /// When set, the repository tools show and read only these files (paths relative to
+    /// `repo_root`): a run scoped to a change set.
+    pub repo_scope: Option<Arc<std::collections::BTreeSet<String>>>,
     pub pacer: Option<Arc<EgressPacer>>,
     pub stream_callback: Option<StreamCallback>,
     pub remote_mcp: Option<Arc<RemoteMcpRegistry>>,
@@ -986,7 +992,7 @@ impl GateAction {
                         verdict.preview = None;
                     }
                     Some(ToolError::ApprovalRequired(reason))
-                        if verdict.action == EffectAction::Allow =>
+                        if verdict.action < EffectAction::Ask =>
                     {
                         verdict.action = EffectAction::Ask;
                         verdict.reason = format!("{}; {reason}", verdict.reason);
@@ -1062,6 +1068,12 @@ impl AutonomousRunOptions {
     #[must_use]
     pub fn with_repo_root(mut self, dir: impl Into<PathBuf>) -> Self {
         self.repo_root = Some(dir.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_repo_scope(mut self, files: Arc<std::collections::BTreeSet<String>>) -> Self {
+        self.repo_scope = Some(files);
         self
     }
 
@@ -1147,6 +1159,62 @@ fn registry_notice(dropped: usize) -> Option<String> {
             "{dropped} more tool(s) are installed but not offered in this run: a request carries at most {MAX_REGISTRY_TOOLS} registry tools. Native tools come first, then plugin actions by name."
         )
     })
+}
+
+/// The argument a model sets to ask what the gate would do with a call without making it.
+const DRY_RUN_ARG: &str = "dry_run";
+
+fn add_dry_run(schema: &mut ToolSchema) {
+    if let Some(props) = schema
+        .parameters
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            DRY_RUN_ARG.to_string(),
+            json!({
+                "type": "boolean",
+                "description": "Set true to learn what the effect gate would do with this call (run, run with a warning, ask the operator, refuse) and what would be sent. Nothing is sent or run."
+            }),
+        );
+    }
+}
+
+fn is_dry_run(call: &ToolCall) -> bool {
+    call.arguments.get(DRY_RUN_ARG) == Some(&Value::Bool(true))
+}
+
+/// The answer to a dry run. The call itself never runs, whatever the verdict.
+fn dry_run_text(verdict: Option<&EffectVerdict>, operator_present: bool) -> String {
+    let Some(verdict) = verdict else {
+        return "Dry run: nothing was sent or run. There is no engagement record, so the effect gate has nothing to evaluate; a real call would be refused or run without a preview.".to_string();
+    };
+    let outcome = match verdict.action {
+        EffectAction::Allow => "it would run at once",
+        EffectAction::Warn => {
+            "it would run, with a warning logged and a policy note added to the result"
+        }
+        EffectAction::Ask if operator_present => "it would wait for the operator's approval",
+        EffectAction::Ask => {
+            "it would need the operator's approval and no operator is available, so it would not run"
+        }
+        EffectAction::Block => "it would be refused",
+    };
+    let mut out = format!(
+        "Dry run: nothing was sent or run.\nEffect class: {}\nGate: {outcome} ({}).\nThe scope check runs again when the call is made.",
+        verdict.class.as_str(),
+        verdict.reason
+    );
+    if let Some(preview) = &verdict.preview {
+        out.push_str(&format!("\nWould do: {}", preview.title));
+        for line in &preview.lines {
+            out.push_str(&format!("\n  {line}"));
+        }
+        if preview.truncated {
+            out.push_str("\n  (preview cut short)");
+        }
+    }
+    out
 }
 
 fn descriptor_schema(descriptor: &ToolDescriptor) -> ToolSchema {
@@ -1659,7 +1727,16 @@ fn prepare_request(
     };
     // `Ask` and `Plan` keep the registry tools that neither reach a target nor write.
     let (registry, dropped) = registry_view(options);
-    tools.extend(registry.iter().map(descriptor_schema));
+    tools.extend(registry.iter().map(|d| {
+        let mut schema = descriptor_schema(d);
+        if d.effect.class != EffectClass::Read {
+            add_dry_run(&mut schema);
+        }
+        schema
+    }));
+    if let Some(http) = tools.iter_mut().find(|t| t.name == "http_request") {
+        add_dry_run(http);
+    }
     if options.mode == RunMode::Act {
         if options.repo_root.is_some() {
             tools.extend(repo_tool_schemas());
@@ -1686,7 +1763,7 @@ fn prepare_request(
 
     let noise_guidance = config.noise_profile.spec().prompt_guidance;
     let skills_block = if config.inject_skills {
-        build_skills_prompt_block(workspace_dir, run_nonce)
+        build_skills_prompt_block(workspace_dir, objective, run_nonce)
     } else {
         String::new()
     };
@@ -2433,6 +2510,22 @@ pub async fn run_autonomous_loop_with_options(
                 record(CallOutcome::Done(INTERRUPTED_OUTCOME_UNKNOWN), &messages)?;
                 continue;
             }
+            if is_dry_run(call) {
+                let text = dry_run_text(verdict.as_ref(), options.approver.is_some());
+                emit(AgentRunEvent::ToolResult {
+                    call_id: call.id.clone(),
+                    result: text.clone(),
+                    rejected: false,
+                });
+                messages.push(AgentMessage::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: text.clone(),
+                });
+                record(CallOutcome::Done(&text), &messages)?;
+                continue;
+            }
+            let mut warning = None;
             if let Some(verdict) = &verdict {
                 let rule = options
                     .approval_rule
@@ -2460,6 +2553,13 @@ pub async fn run_autonomous_loop_with_options(
                             ),
                         )?;
                         continue;
+                    }
+                    EffectAction::Warn => {
+                        warning = Some(format!(
+                            "[POLICY NOTE] The engagement rules allow this {} call with a warning, and it was logged: {}",
+                            verdict.class.as_str(),
+                            verdict.reason
+                        ));
                     }
                     EffectAction::Ask | EffectAction::Allow => {}
                 }
@@ -2550,7 +2650,12 @@ pub async fn run_autonomous_loop_with_options(
                 Actor::Agent,
                 EventKind::AgentToolInvoked,
                 format!("Agent invoked tool '{}'", call.name),
-                json!({ "session_id": config.session_id, "tool": call.name, "call_id": call.id }),
+                json!({
+                    "session_id": config.session_id,
+                    "tool": call.name,
+                    "call_id": call.id,
+                    "warning": warning,
+                }),
             );
             if let Some(ledger) = &options.ledger {
                 ledger.begin(
@@ -2591,6 +2696,10 @@ pub async fn run_autonomous_loop_with_options(
                 continue;
             };
 
+            if let Some(note) = &warning {
+                result_text.push_str("\n\n");
+                result_text.push_str(note);
+            }
             let canonical_args = serde_json::to_string(&call.arguments).unwrap_or_default();
             if let Some(nudge) = anti_poll.observe(&call.name, &canonical_args, &result_text) {
                 result_text.push_str("\n\n[GUARDRAIL] ");
@@ -3092,7 +3201,13 @@ async fn execute_agent_tool_in_scope(
                 );
             };
             (
-                repo_tool(&call.name, &call.arguments, root, run_nonce),
+                repo_tool(
+                    &call.name,
+                    &call.arguments,
+                    root,
+                    options.repo_scope.as_deref(),
+                    run_nonce,
+                ),
                 None,
             )
         }
@@ -3380,7 +3495,13 @@ const MAX_REPO_TOOL_BYTES: usize = 16 * 1024;
 const MAX_REPO_LISTING: usize = 500;
 
 /// `list_repo_files` and `read_repo_file`, confined to `root`.
-fn repo_tool(name: &str, args: &Value, root: &Path, run_nonce: &str) -> String {
+fn repo_tool(
+    name: &str,
+    args: &Value,
+    root: &Path,
+    scope: Option<&std::collections::BTreeSet<String>>,
+    run_nonce: &str,
+) -> String {
     let repo = match domain::code_review::ConfinedRepo::open(root) {
         Ok(r) => r,
         Err(e) => return format!("{name} error: {e}"),
@@ -3392,13 +3513,26 @@ fn repo_tool(name: &str, args: &Value, root: &Path, run_nonce: &str) -> String {
             .unwrap_or(200)
             .min(MAX_REPO_LISTING);
         return match repo.list_files(limit) {
-            Ok(files) => frame_untrusted_output(run_nonce, "repo_files", &files.join("\n")),
+            Ok(files) => {
+                let shown: Vec<String> = files
+                    .into_iter()
+                    .filter(|f| scope.is_none_or(|s| s.contains(f)))
+                    .collect();
+                frame_untrusted_output(run_nonce, "repo_files", &shown.join("\n"))
+            }
             Err(e) => format!("list_repo_files error: {e}"),
         };
     }
     let Some(path) = args["path"].as_str() else {
         return "read_repo_file error: missing 'path'".to_string();
     };
+    if let Some(scope) = scope
+        && !scope.contains(path.trim_start_matches("./"))
+    {
+        return format!(
+            "read_repo_file error: '{path}' is not part of the change set under review; only the changed files can be read in this run."
+        );
+    }
     let text = match repo.read_file_to_string(path) {
         Ok(t) => t,
         Err(e) => return format!("read_repo_file error: {e}"),
@@ -3832,7 +3966,11 @@ pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
-fn build_skills_prompt_block(workspace_dir: Option<&Path>, run_nonce: &str) -> String {
+fn build_skills_prompt_block(
+    workspace_dir: Option<&Path>,
+    objective: &str,
+    run_nonce: &str,
+) -> String {
     let list = list_playbook_skills(workspace_dir);
     if list.is_empty() {
         return String::new();
@@ -3862,7 +4000,23 @@ fn build_skills_prompt_block(workspace_dir: Option<&Path>, run_nonce: &str) -> S
         }
     }
 
-    for skill in list.iter().filter(|s| s.builtin).take(6) {
+    // The playbooks that fit the objective first, then the first built-ins up to a short list.
+    let builtins: Vec<PlaybookSkill> = list.iter().filter(|s| s.builtin).cloned().collect();
+    let mut listed: Vec<&PlaybookSkill> = rank_playbooks(
+        &builtins,
+        objective,
+        LISTED_BUILTIN_PLAYBOOKS,
+        MIN_PLAYBOOK_MATCH / 2.0,
+    );
+    for skill in &builtins {
+        if listed.len() >= MIN_LISTED_BUILTIN_PLAYBOOKS {
+            break;
+        }
+        if !listed.iter().any(|l| l.id == skill.id) {
+            listed.push(skill);
+        }
+    }
+    for skill in listed {
         let line = format!("- {}: {}", skill.name, skill.summary);
         if line.len().saturating_add(1) > remaining {
             break;
@@ -3873,7 +4027,7 @@ fn build_skills_prompt_block(workspace_dir: Option<&Path>, run_nonce: &str) -> S
 
     let mut out = String::new();
     if !builtin_lines.is_empty() {
-        out.push_str("\nAvailable security playbooks:\n");
+        out.push_str("\nAvailable security playbooks (the best fits for this task; the operator can select any of the others):\n");
         out.push_str(&builtin_lines.join("\n"));
     }
     if !custom_buf.trim().is_empty() {

@@ -258,3 +258,133 @@ async fn the_passive_lock_admits_reads_only() -> TestResult {
     );
     Ok(())
 }
+
+fn dry(id: &str, method: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: "http_request".into(),
+        arguments: json!({
+            "method": method,
+            "url": "http://127.0.0.1:9/api/items/1",
+            "dry_run": true
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_warned_class_runs_unattended_and_the_model_is_told() -> TestResult {
+    let mut warned = (*common::active_engagement()).clone();
+    warned.rules.effects = warned
+        .rules
+        .effects
+        .clone()
+        .with(policy::EffectClass::Mutate, EffectAction::Warn);
+    let backend = Script::new(vec![
+        turn(vec![http("post", "POST"), http("get", "GET")]),
+        turn(vec![]),
+    ]);
+    let out = run(&backend, &lab_policy(), with(Arc::new(warned))).await?;
+    assert_eq!(
+        out.summary?.tool_calls_executed, 2,
+        "no operator was needed"
+    );
+    let results = tool_results(&out.events);
+    assert!(!results[0].1, "the warned call ran: {results:?}");
+    assert!(
+        results[0].2.contains("[POLICY NOTE]") && results[0].2.contains("with a warning"),
+        "{results:?}"
+    );
+    assert!(
+        !results[1].2.contains("[POLICY NOTE]"),
+        "a read is not flagged"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dry_run_reports_the_gate_and_never_runs_the_call() -> TestResult {
+    let backend = Script::new(vec![
+        turn(vec![
+            dry("post", "POST"),
+            dry("delete", "DELETE"),
+            dry("get", "GET"),
+        ]),
+        turn(vec![]),
+    ]);
+    let out = run(&backend, &lab_policy(), with(common::active_engagement())).await?;
+    assert_eq!(out.summary?.tool_calls_executed, 0, "nothing ran");
+    let results = tool_results(&out.events);
+    assert!(
+        results.iter().all(|(_, rejected, _)| !rejected),
+        "{results:?}"
+    );
+    assert!(
+        results[0].2.contains("Dry run")
+            && results[0].2.contains("Effect class: mutate")
+            && results[0].2.contains("no operator is available"),
+        "{results:?}"
+    );
+    assert!(results[1].2.contains("it would be refused"), "{results:?}");
+    assert!(results[2].2.contains("it would run at once"), "{results:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn warn_survives_a_serde_round_trip_and_sits_between_allow_and_ask() -> TestResult {
+    let rules: policy::EffectRules =
+        serde_json::from_value(json!({ "mutate": "warn", "noisy": "ask" }))?;
+    assert_eq!(
+        rules.action(policy::EffectClass::Mutate),
+        EffectAction::Warn
+    );
+    assert_eq!(serde_json::to_value(EffectAction::Warn)?, json!("warn"));
+    assert!(EffectAction::Allow < EffectAction::Warn && EffectAction::Warn < EffectAction::Ask);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_scoped_to_a_change_set_lists_and_reads_only_the_changed_files() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("penta-repo-scope-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(dir.join("src/changed.rs"), "fn changed() {}\n")?;
+    std::fs::write(dir.join("src/untouched.rs"), "fn untouched() {}\n")?;
+    let read = |id: &str, path: &str| ToolCall {
+        id: id.into(),
+        name: "read_repo_file".into(),
+        arguments: json!({ "path": path }),
+    };
+    let backend = Script::new(vec![
+        turn(vec![
+            ToolCall {
+                id: "list".into(),
+                name: "list_repo_files".into(),
+                arguments: json!({}),
+            },
+            read("r1", "src/changed.rs"),
+            read("r2", "src/untouched.rs"),
+            read("r3", "./src/untouched.rs"),
+        ]),
+        turn(vec![]),
+    ]);
+    let options = with(common::active_engagement())
+        .with_repo_root(&dir)
+        .with_repo_scope(Arc::new(["src/changed.rs".to_string()].into()));
+    let out = run(&backend, &lab_policy(), options).await?;
+    out.summary?;
+    let results = tool_results(&out.events);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        results[0].2.contains("src/changed.rs") && !results[0].2.contains("untouched"),
+        "{results:?}"
+    );
+    assert!(results[1].2.contains("fn changed"), "{results:?}");
+    assert!(
+        results[2].2.contains("not part of the change set"),
+        "{results:?}"
+    );
+    assert!(
+        results[3].2.contains("not part of the change set"),
+        "a ./ prefix does not escape the scope: {results:?}"
+    );
+    Ok(())
+}

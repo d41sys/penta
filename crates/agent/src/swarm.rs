@@ -54,6 +54,8 @@ pub const COORDINATOR_TOOLS: [&str; 4] = [
 pub const MAX_AGENTS: usize = 32;
 /// Agents of a tree that work at the same time; the rest wait their turn.
 pub const DEFAULT_MAX_CONCURRENT: usize = 4;
+/// Playbooks matched to a specialist's task, besides its fixed ones.
+const MATCHED_PLAYBOOKS: usize = 3;
 /// Levels below the root a tree may reach.
 pub const DEFAULT_MAX_DEPTH: usize = 2;
 const MAX_STEER_BYTES: usize = 4_000;
@@ -420,6 +422,8 @@ pub struct SwarmConfig {
     pub pacer: Option<Arc<EgressPacer>>,
     pub noise: NoiseProfile,
     pub repo_root: Option<PathBuf>,
+    /// Files the repository tools are limited to (a change set under review).
+    pub repo_scope: Option<Arc<std::collections::BTreeSet<String>>>,
     pub workspace_dir: Option<PathBuf>,
     pub remote_mcp: Option<Arc<RemoteMcpRegistry>>,
     pub intel: Option<Arc<IntelClient>>,
@@ -451,6 +455,7 @@ impl SwarmConfig {
             pacer: None,
             noise: NoiseProfile::default(),
             repo_root: None,
+            repo_scope: None,
             workspace_dir: None,
             remote_mcp: None,
             intel: None,
@@ -701,6 +706,28 @@ impl SwarmRuntime {
         Ok((id, cancel, inbox))
     }
 
+    /// The playbooks a specialist follows: its fixed list, then up to
+    /// [`MATCHED_PLAYBOOKS`] more whose description fits the task's objective. A delegating
+    /// agent tests nothing itself and gets none.
+    fn skills_for(&self, profile: &SpecialistProfile, objective: &str) -> Vec<String> {
+        let mut ids: Vec<String> = profile.skill_ids.iter().map(|s| (*s).to_string()).collect();
+        if profile.delegates() {
+            return ids;
+        }
+        let all = crate::skills::list_playbook_skills(self.cfg.workspace_dir.as_deref());
+        for skill in crate::skills::rank_playbooks(
+            &all,
+            objective,
+            MATCHED_PLAYBOOKS,
+            crate::skills::MIN_PLAYBOOK_MATCH,
+        ) {
+            if !ids.contains(&skill.id) {
+                ids.push(skill.id.clone());
+            }
+        }
+        ids
+    }
+
     fn options_for(
         &self,
         id: AgentId,
@@ -716,11 +743,12 @@ impl SwarmRuntime {
         Some(AutonomousRunOptions {
             workspace_dir: self.cfg.workspace_dir.clone(),
             repo_root: self.cfg.repo_root.clone(),
+            repo_scope: self.cfg.repo_scope.clone(),
             pacer: self.cfg.pacer.clone(),
             remote_mcp: self.cfg.remote_mcp.clone(),
             approver: self.cfg.approver.as_ref().map(|f| f(id, profile.id)),
             cancel: Some(cancel),
-            selected_skills: profile.skill_ids.iter().map(|s| (*s).to_string()).collect(),
+            selected_skills: self.skills_for(profile, &task.objective),
             goal: Some(task.objective.clone()),
             on_event,
             mode: RunMode::Act,
