@@ -59,6 +59,7 @@ fn root_cause_descriptor() -> ToolDescriptor {
             writes_workspace: true,
         },
         origin: ToolOrigin::Native,
+        tags: plugins::tags(["binary", "web", "code"]),
         targets: Vec::new(),
     }
 }
