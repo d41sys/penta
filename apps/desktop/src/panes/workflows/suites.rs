@@ -72,7 +72,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .on_press(move |s: &mut App| s.workflows.selected_suite_id = Some(sid.clone()))
             })
             .collect();
-        table.list(
+        table.body(
             cx,
             "workflows-suites-left",
             "workflows-suites-list",
@@ -81,7 +81,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
         )
     };
     let master = ui::part("workflows-suites-list-part")
-        .title("Domain suites")
+        .bar(table.strip(t, "workflows-suites-list-part-strip"))
         .body([list_body])
         .build(t);
 

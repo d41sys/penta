@@ -216,8 +216,8 @@ fn suites_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .key(format!("workflows-bench-suite-{SUITE_ID}"))
         .label(SUITE_NAME);
     ui::part("workflows-bench-suites")
-        .title("Suites")
-        .body([table.list(
+        .bar(table.strip(t, "workflows-bench-suites-strip"))
+        .body([table.body(
             cx,
             "workflows-bench-suites-table",
             "workflows-bench-suites-scroll",
@@ -231,7 +231,9 @@ fn history_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.workflows.regression;
-    let part = ui::part("workflows-bench-history").title("Run history");
+    let table = grid::Table::new(&ink, &HISTORY).fit(width);
+    let part =
+        ui::part("workflows-bench-history").bar(table.strip(t, "workflows-bench-history-strip"));
     if st.loading {
         return part
             .body([ui::loading_state(
@@ -252,7 +254,6 @@ fn history_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             )])
             .build(t);
     }
-    let table = grid::Table::new(&ink, &HISTORY).fit(width);
     let rows = st
         .runs
         .iter()
@@ -284,7 +285,7 @@ fn history_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .on_press(move |s: &mut App| choose_run(s, id))
         })
         .collect();
-    part.body([table.list(
+    part.body([table.body(
         cx,
         "workflows-bench-history-table",
         "workflows-bench-history-scroll",

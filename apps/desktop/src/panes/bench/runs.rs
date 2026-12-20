@@ -299,8 +299,8 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         })
         .collect();
     ui::part("bench-runs-list")
-        .title("Runs")
-        .body([table.list(cx, "bench-runs-table", "bench-runs-scroll", rows, None)])
+        .bar(table.strip(t, "bench-runs-list-strip"))
+        .body([table.body(cx, "bench-runs-table", "bench-runs-scroll", rows, None)])
         .build(t)
 }
 

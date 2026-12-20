@@ -8,7 +8,9 @@ use weft::kit::{CodeEditor, Tone};
 use weft::{Cx, El, Role, col};
 
 use crate::App;
-use crate::panes::intercept::table::{W, cell, empty, fit, head, note, num, row_of, words};
+use crate::panes::intercept::table::{
+    W, cell, empty, fit, note, num, row_of, strip as strip_of, words,
+};
 use ui::{self, FadeScroll, Size, grid};
 
 #[derive(Default)]
@@ -80,7 +82,6 @@ fn hook_row(app: &App, cx: &Cx, hook: &LuauHookRecord, size: Size) -> El<App> {
 /// The hooks table, filtered by `query`, with the note that this app shows them read-only.
 pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
     let s = &app.match_replace.script;
     let region = col().key("intercept-hooks").w_full().h_full().child(note(
         cx,
@@ -112,16 +113,21 @@ pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
             None,
         ));
     }
-    region
-        .child(head("intercept-hooks-head", &ink, &columns(&ink, size)))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "intercept-hooks-scroll", ui::Surface::Island)
-                .child(rows),
-        )
+    region.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "intercept-hooks-scroll", ui::Surface::Island)
+            .child(rows),
+    )
+}
+
+/// The hooks table's column names, the strip of the hooks part.
+pub fn strip(cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
+    let ink = grid::Ink::of(t);
+    strip_of(t, "intercept-hooks-head", &ink, &columns(&ink, size))
 }
 
 pub fn has_hooks(app: &App) -> bool {

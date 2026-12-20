@@ -1983,6 +1983,24 @@ fn is_part(n: &Node) -> bool {
     !n.key.is_empty() && n.kids.iter().any(|k| k.key == format!("{}-body", n.key))
 }
 
+/// The header row `n` opens with (a row of words with its hairline along its bottom), through
+/// the first thing drawn in each wrapper.
+fn opening_head(n: &Node) -> Option<&Node> {
+    if n.role == "row" {
+        let ruled = n
+            .kids
+            .last()
+            .is_some_and(|k| hline(k) && (k.b.bottom() - n.b.bottom()).abs() <= 1.0);
+        return (ruled && !has_control(n)).then_some(n);
+    }
+    opening_head(n.kids.iter().find(|k| !k.b.nothing())?)
+}
+
+/// Whether `n` holds a control.
+fn has_control(n: &Node) -> bool {
+    !n.b.nothing() && (n.control() || n.kids.iter().any(has_control))
+}
+
 /// The part `n` is or opens with: through wrappers that hold one thing, to a depth of five. A
 /// nested split (three regions: one beside two) counts when both its sides do; the gutter round
 /// it is the split's own, a rule in Lines and the gap in Surfaces.
@@ -2071,6 +2089,27 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
                     );
                 }
             }
+        }
+        // A part's strip and a table's header row one on the other are two headers for one
+        // list: the columns' names are the strip (`grid::Table::part`). A strip with tools is
+        // the part's bar and stays.
+        if is_part(n)
+            && let Some(strip) = n.kids.iter().find(|k| k.key == format!("{}-strip", n.key))
+            && !has_control(strip)
+            && let Some(body) = n.kids.iter().find(|k| k.key == format!("{}-body", n.key))
+            && let Some(head) = opening_head(body)
+            // Flush in Lines; a well's gap under the strip in Surfaces.
+            && head.b.y <= strip.b.bottom() + 16.0 + EPS
+        {
+            lint.report(
+                ctx,
+                Rule::Parts,
+                head,
+                format!(
+                    "a header row under the title strip {}: make the columns' names the strip",
+                    strip.name()
+                ),
+            );
         }
         if lint.look == Look::Surfaces && n.key.ends_with(":divider") && n.b.w.min(n.b.h) <= 1.5 {
             lint.report(ctx, Rule::Parts, n, "a line between surfaces".to_string());

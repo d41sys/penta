@@ -10,7 +10,9 @@ use weft::kit::{Dialog, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use crate::App;
-use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
+use crate::panes::intercept::table::{
+    W, cell, data, empty, fit, head, note, row_of, strip as strip_of, words,
+};
 use ui::{self, FadeScroll, Kind as Button, Size, Tokens, grid, space, text as role};
 
 /// Placeholders the proxy fills itself (`BUILTIN_VARIABLES` in penta-proxy).
@@ -1023,7 +1025,6 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule, size: Size) ->
 /// The rules table, filtered by `query`; its empty state says how to fill it.
 pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.match_replace.http;
     let mut region = col().key("intercept-rewrite").w_full().h_full();
     if !s.problems.is_empty() {
@@ -1055,10 +1056,6 @@ pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
             Some(add),
         ));
     }
-    let cols: Vec<(&str, W)> = columns(&ink, size)
-        .into_iter()
-        .map(|(_, title, w)| (title, w))
-        .collect();
     let mut rows = col().key("intercept-rewrite-rows").w_full();
     let mut shown = 0;
     for (i, rule) in s.rules.iter().enumerate() {
@@ -1083,9 +1080,18 @@ pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
             .fade_scroll_y(cx, "intercept-rewrite-scroll", ui::Surface::Island)
             .child(rows)
     };
-    region
-        .child(head("intercept-rewrite-head", &ink, &cols))
-        .child(list)
+    region.child(list)
+}
+
+/// The rules table's column names, the strip of the rules part.
+pub fn strip(cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
+    let cols: Vec<(&str, W)> = columns(&ink, size)
+        .into_iter()
+        .map(|(_, title, w)| (title, w))
+        .collect();
+    strip_of(t, "intercept-rewrite-head", &ink, &cols)
 }
 
 /// Whether the editor has something to show: a saved rule or a new one being written.

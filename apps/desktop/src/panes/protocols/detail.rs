@@ -4,7 +4,6 @@
 use std::rc::Rc;
 
 use domain::protocols::fields::{self, Field};
-use weft::kit::Tone;
 use weft::{Align, Cx, El, Justify, Role, col, el, list, row};
 
 use super::model::{Analysis, edit_schema, message_fields};
@@ -54,7 +53,7 @@ const FIELD_COLS: [grid::Col<'static>; 6] = [
 ];
 
 /// The field tree of the chosen message.
-pub(super) fn fields_view(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32, f32)) -> El<App> {
+pub(super) fn fields_part(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32, f32)) -> El<App> {
     let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let st = &app.dynamic_re.protocols;
     let table = grid::Table::new(&ink, &FIELD_COLS).fit(room.0);
@@ -90,55 +89,58 @@ pub(super) fn fields_view(app: &App, cx: &Cx, view: &Rc<Held<View>>, room: (f32,
                 .on_press(move |s: &mut App| super::select_field(s, i))
         })
         .collect();
-    let note = (view.fields.len() > MAX_FIELDS)
-        .then(|| format!("{} of {} fields shown.", MAX_FIELDS, view.fields.len()));
-    let tree = table.list(
+    let words = provenance(view);
+    let note = if view.fields.len() > MAX_FIELDS {
+        format!(
+            "{} of {} fields shown. {words}",
+            MAX_FIELDS,
+            view.fields.len()
+        )
+    } else {
+        words
+    };
+    let tree = table.body(
         cx,
         "protocols-fields",
         "protocols-fields-scroll",
         rows,
-        note,
+        Some(note),
     );
     // The strip needs room for rows above it; a short part leaves the reasons to the tooltips.
     let why = st
         .field
         .and_then(|i| view.fields.get(i))
         .filter(|_| room.1 >= 300.0);
-    match why {
-        Some(f) => {
-            let t = cx.theme();
-            col().w_full().grow(1.0).h(0.0).child(tree).child(
-                ui::strip(cx, "protocols-field-why")
-                    .child(
-                        ui::text::body_strong(t, format!("{}: {}", f.name, f.kind.label()))
-                            .min_w(0.0),
-                    )
-                    .child(ui::text::body(
-                        t,
-                        if f.why.is_empty() {
-                            "Read from the protocol's own format, not guessed.".to_string()
-                        } else {
-                            f.why.clone()
-                        },
-                    )),
-            )
-        }
+    let t = cx.theme();
+    let body = match why {
+        Some(f) => col().w_full().grow(1.0).h(0.0).child(tree).child(
+            ui::strip(cx, "protocols-field-why")
+                .child(
+                    ui::text::body_strong(t, format!("{}: {}", f.name, f.kind.label())).min_w(0.0),
+                )
+                .child(ui::text::body(
+                    t,
+                    if f.why.is_empty() {
+                        "Read from the protocol's own format, not guessed.".to_string()
+                    } else {
+                        f.why.clone()
+                    },
+                )),
+        ),
         None => tree,
-    }
+    };
+    ui::part("protocols-fields-part")
+        .bar(table.strip(t, "protocols-fields-part-strip"))
+        .body([body])
+        .build(t)
 }
 
-/// What the strip over the fields says about where they came from.
-pub(super) fn provenance(view: &View) -> (String, Tone) {
+/// What the fields' note says about where they came from.
+fn provenance(view: &View) -> String {
     match view.protocol {
-        Some(name) => (format!("{name}, decoded"), Tone::Success),
-        None if view.sample >= 2 => (
-            format!("Guessed from {} messages", view.sample),
-            Tone::Neutral,
-        ),
-        None => (
-            "Not enough messages to guess fields".to_string(),
-            Tone::Warning,
-        ),
+        Some(name) => format!("{name}, decoded"),
+        None if view.sample >= 2 => format!("Guessed from {} messages", view.sample),
+        None => "Not enough messages to guess fields".to_string(),
     }
 }
 

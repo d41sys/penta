@@ -167,58 +167,51 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
                 .build(t)
         }
         _ => {
-            let (title, body) = if !st.has_scanned && st.redacted_output.is_none() {
-                (
-                    "Findings",
-                    ui::empty_state(
-                        cx,
-                        "protect-secrets-idle",
-                        "Nothing scanned yet",
-                        Some(
-                            "Scan finds secrets and personal data; Redact writes a copy safe to export.",
-                        ),
+            let empty = |body: El<App>| {
+                let count = st
+                    .has_scanned
+                    .then(|| ui::count_label(st.scan_hits.len(), "finding", "findings"));
+                ui::part("protect-scan-result")
+                    .bar(ui::part::title_strip(
+                        t,
+                        "protect-scan-result-strip",
+                        Some("Findings"),
+                        count.as_deref(),
                         None,
-                    ),
-                )
-            } else if st.scan_hits.is_empty() && st.has_scanned {
-                (
-                    "Findings",
-                    ui::empty_state(
-                        cx,
-                        "protect-scan-clean",
-                        "No secrets found",
-                        Some("The scan found no secret or personal data in this text."),
-                        None,
-                    ),
-                )
-            } else if !st.has_scanned {
-                (
-                    "Findings",
-                    ui::empty_state(
-                        cx,
-                        "protect-scan-none",
-                        "Not scanned",
-                        Some("Scan the text to list what it leaks."),
-                        None,
-                    ),
-                )
-            } else {
-                ("Findings", view_scan_hits(cx, size, &st.scan_hits, hits_w))
+                        [],
+                    ))
+                    .body([body])
+                    .build(t)
             };
-            let count = st
-                .has_scanned
-                .then(|| ui::count_label(st.scan_hits.len(), "finding", "findings"));
-            ui::part("protect-scan-result")
-                .bar(ui::part::title_strip(
-                    t,
-                    "protect-scan-result-strip",
-                    Some(title),
-                    count.as_deref(),
+            if !st.has_scanned && st.redacted_output.is_none() {
+                empty(ui::empty_state(
+                    cx,
+                    "protect-secrets-idle",
+                    "Nothing scanned yet",
+                    Some(
+                        "Scan finds secrets and personal data; Redact writes a copy safe to export.",
+                    ),
                     None,
-                    [],
                 ))
-                .body([body])
-                .build(t)
+            } else if st.scan_hits.is_empty() && st.has_scanned {
+                empty(ui::empty_state(
+                    cx,
+                    "protect-scan-clean",
+                    "No secrets found",
+                    Some("The scan found no secret or personal data in this text."),
+                    None,
+                ))
+            } else if !st.has_scanned {
+                empty(ui::empty_state(
+                    cx,
+                    "protect-scan-none",
+                    "Not scanned",
+                    Some("Scan the text to list what it leaks."),
+                    None,
+                ))
+            } else {
+                view_scan_hits(cx, size, &st.scan_hits, hits_w)
+            }
         }
     };
 
@@ -274,5 +267,14 @@ fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El
                 .key(format!("protect-hit-{idx}"))
         })
         .collect();
-    table.list(cx, "protect-hits", "protect-hits-scroll", rows, None)
+    ui::part("protect-scan-result")
+        .bar(table.strip(t, "protect-scan-result-strip"))
+        .body([table.body(
+            cx,
+            "protect-hits",
+            "protect-hits-scroll",
+            rows,
+            Some(ui::count_label(hits.len(), "finding", "findings")),
+        )])
+        .build(t)
 }

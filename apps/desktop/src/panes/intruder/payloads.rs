@@ -8,7 +8,7 @@
 use proxy::replay::RedirectMode;
 use proxy::{ExtractRule, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS};
 use weft::kit::{Banner, MenuOption};
-use weft::{Builtin, Cx, El, col, el, row, wrap_row};
+use weft::{Builtin, Cursor, Cx, El, col, el, row, wrap_row};
 
 use proxy::payloads::MAX_ITERATOR_POSITIONS;
 use weft::kit::Tone;
@@ -221,7 +221,12 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let size = Size::of(split.layout().second.0);
 
     let list = ui::part("intruder-payload-sets")
-        .title("Payload sets")
+        .bar({
+            let ink = grid::Ink::under_strip(t, ui::Surface::Island);
+            grid::Table::new(&ink, &SET_COLS)
+                .fit(list_w)
+                .strip(t, "intruder-payload-sets-strip")
+        })
         .body([col()
             .w_full()
             .grow(1.0)
@@ -258,17 +263,18 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
 }
 
 /// The payload sets, one row each: its number, its type and how many payloads it holds.
+const SET_COLS: [grid::Col<'static>; 3] = [
+    grid::Col::num("Set", 48.0),
+    grid::Col::fill("Type", 120.0),
+    grid::Col::num("Payloads", 88.0),
+];
+
 fn sets_table(app: &App, cx: &Cx, width: f32, set_count: usize, active: usize) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.intruder;
-    const COLS: [grid::Col; 3] = [
-        grid::Col::num("Set", 48.0),
-        grid::Col::fill("Type", 120.0),
-        grid::Col::num("Payloads", 88.0),
-    ];
-    let table = grid::Table::new(&ink, &COLS).fit(width);
-    let lines = (0..set_count)
+    let table = grid::Table::new(&ink, &SET_COLS).fit(width);
+    let rows = (0..set_count)
         .map(|i| {
             let set = s.payload_sets.get(i);
             let kind = set.map_or(PayloadKind::List, |x| x.kind);
@@ -282,24 +288,31 @@ fn sets_table(app: &App, cx: &Cx, width: f32, set_count: usize, active: usize) -
                 .and_then(|p| p.payload_counts.get(i))
                 .copied()
                 .unwrap_or_else(|| set.map_or(0, |x| x.parsed_items().len()));
-            grid::Line::new(
-                format!("intruder-payload-set:{i}"),
-                vec![
-                    grid::figure(&ink, (i + 1).to_string()),
-                    grid::words(&ink, label, ink.body),
-                    grid::figure(&ink, count.to_string()),
-                ],
-            )
-            .chosen(i == active, move |app: &mut App| {
-                app.intruder.set_menu_open = false;
-                app.intruder.active_set = i;
-            })
+            table
+                .row(
+                    i == active,
+                    [
+                        grid::figure(&ink, (i + 1).to_string()),
+                        grid::words(&ink, label, ink.body),
+                        grid::figure(&ink, count.to_string()),
+                    ]
+                    .map(Some),
+                )
+                .key(format!("intruder-payload-set:{i}"))
+                .cursor(Cursor::Pointer)
+                .on_press(move |app: &mut App| {
+                    app.intruder.set_menu_open = false;
+                    app.intruder.active_set = i;
+                })
         })
-        .collect();
-    col()
-        .key("intruder-payload-sets-list")
-        .w_full()
-        .child(table.block("intruder-payload-sets-table", lines))
+        .collect::<Vec<_>>();
+    col().key("intruder-payload-sets-list").w_full().child(
+        col()
+            .key("intruder-payload-sets-table")
+            .w_full()
+            .shrink(0.0)
+            .children(rows),
+    )
 }
 
 /// The first payloads of the chosen set as the attack would send them, after processing and

@@ -32,6 +32,15 @@ pub(super) struct VGrid {
 }
 
 pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
+    grid_view(cx, g, true)
+}
+
+/// [`vgrid`] without its head row: the part's strip (see [`grid::Table::strip`]) is the head.
+pub(super) fn vgrid_rows(cx: &Cx, g: VGrid) -> El<App> {
+    grid_view(cx, g, false)
+}
+
+fn grid_view(cx: &Cx, g: VGrid, head: bool) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
     let row_h = ink.row_h;
@@ -48,10 +57,12 @@ pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
         under_strip,
     } = g;
     let scroll_key = key.to_string();
+    // Rows start after the head row when there is one.
+    let top = usize::from(head);
     let mut view = list(
         key,
-        count + 1,
-        move |i| match i.checked_sub(1) {
+        count + top,
+        move |i| match i.checked_sub(top) {
             Some(r) => format!("{row_key}{r}"),
             None => format!("{key}:head"),
         },
@@ -61,7 +72,7 @@ pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
                 None => grid::Ink::of(cx.theme()),
             };
             let table = grid::Table::new(&ink, cols).fit(width);
-            match i.checked_sub(1) {
+            match i.checked_sub(top) {
                 Some(r) => table
                     .row(chosen == Some(r), cells(s, cx, &ink, r))
                     .key(format!("{row_key}{r}"))
@@ -73,9 +84,8 @@ pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
     )
     .role(Role::Grid)
     .label(label)
-    .a11y_grid(count + 1, cols.len())
+    .a11y_grid(count + top, cols.len())
     .estimate(move |_| row_h)
-    .sticky_header_rows(1, |_| 0)
     .w_full()
     .h_full()
     .scroll()
@@ -98,7 +108,7 @@ pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
             return true;
         }
         choose(s, to);
-        a.scroll_to_row(key, to + 1, Align::Stretch);
+        a.scroll_to_row(key, to + top, Align::Stretch);
         true
     })
     .on_scroll_with(move |_: &mut App, a: &mut Act, st: ScrollState| {
@@ -106,6 +116,9 @@ pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
             a.view_unchanged();
         }
     });
+    if head {
+        view = view.sticky_header_rows(1, |_| 0);
+    }
     if let Some(at) = chosen {
         view = view.active_descendant(format!("{row_key}{at}"));
     }

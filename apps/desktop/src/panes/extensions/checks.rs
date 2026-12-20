@@ -76,14 +76,16 @@ pub(super) fn view_yaml_templates(app: &App, cx: &Cx, width: f32, size: Size) ->
             None,
         )
     } else {
-        table.list(cx, "extensions-tpl-list", "extensions-tpl-left", rows, None)
+        table.body(
+            cx,
+            "extensions-tpl-list",
+            "extensions-tpl-left",
+            rows,
+            Some(ui::count_label(st.templates.len(), "check", "checks")),
+        )
     };
     let master = ui::part("extensions-tpl-master")
-        .title("Checks")
-        .actions([
-            role::label(t, ui::count_label(st.templates.len(), "check", "checks"))
-                .color(t.colors.text_muted),
-        ])
+        .bar(table.strip(t, "extensions-tpl-master-strip"))
         .body([list])
         .build(t);
 

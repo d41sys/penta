@@ -519,11 +519,6 @@ fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
             None,
         )
     } else {
-        let head = Rc::new(move |_: &App, cx: &Cx| {
-            Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
-                .fit(width)
-                .head()
-        });
         let held = Rc::clone(&listing);
         grid(
             cx,
@@ -533,22 +528,16 @@ fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
                 label: "Personal data found in traffic",
                 listing,
                 columns: COLS.len(),
-                head,
                 row: Rc::new(move |a, c, r| row_of(a, c, width, &held, r)),
                 chosen: app.privacy.traffic.chosen,
                 choose,
+                note: ui::count_label(shown, "row", "rows"),
             },
         )
     };
-    let count = ui::count_label(shown, "row", "rows");
-    let strip = ui::part::title_strip(
-        cx.theme(),
-        "privacy-pii-strip",
-        Some("Personal data found"),
-        Some(&count),
-        None,
-        [],
-    );
+    let strip = Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+        .fit(width)
+        .strip(cx.theme(), "privacy-pii-strip");
     ui::part("privacy-pii")
         .bar(strip)
         .body([body])

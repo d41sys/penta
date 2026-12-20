@@ -201,11 +201,9 @@ fn table(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
     let t = cx.theme();
     let st = &app.blue_crypto.inventory;
     let count = st.shown.as_ref().map_or(0, |s| s.len());
-    let head = Rc::new(move |_: &App, cx: &Cx| {
-        Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
-            .fit(width)
-            .head()
-    });
+    let strip = Table::new(&Ink::of(t), &COLS)
+        .fit(width)
+        .strip(t, "blue-crypto-inv-strip");
     let chosen = st.chosen.and_then(|c| {
         st.shown
             .as_ref()
@@ -219,7 +217,7 @@ fn table(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
             label: "Cryptographic assets",
             count,
             columns: COLS.len(),
-            head,
+            head: None,
             row: Rc::new(move |a, c, r| row_of(a, c, width, r)),
             chosen,
             choose: Some(choose_at),
@@ -232,15 +230,10 @@ fn table(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
         weak,
         ui::count_label(built.exchanges, "exchange", "exchanges"),
     );
-    let strip = ui::part::title_strip(
-        t,
-        "blue-crypto-inv-strip",
-        Some("Cryptographic assets"),
-        Some(&words),
-        None,
-        [],
-    );
-    ui::part("blue-crypto-inv").bar(strip).body([body]).build(t)
+    ui::part("blue-crypto-inv")
+        .bar(strip)
+        .body([body, ui::grid::note(cx, words)])
+        .build(t)
 }
 
 fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {

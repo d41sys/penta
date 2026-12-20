@@ -306,22 +306,14 @@ fn locked_part(app: &App, cx: &Cx) -> El<App> {
 
 fn secrets_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let st = &app.protect.vault;
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let table = grid::Table::new(&ink, &COLS).fit(width);
-    let hint = st
-        .shown
-        .as_ref()
-        .map(|_| "A shown value hides again by itself".to_string());
-    let bar = ui::part::title_strip(
-        t,
-        "protect-vault-secrets-strip",
-        Some("Secrets"),
-        Some(&ui::count_label(st.secrets.len(), "secret", "secrets")),
-        None,
-        hint.map(|h| ui::text::label(t, h).color(t.colors.text_muted).shrink(0.0)),
-    );
+    let count = ui::count_label(st.secrets.len(), "secret", "secrets");
+    let note = match st.shown {
+        Some(_) => format!("{count} · A shown value hides again by itself"),
+        None => count,
+    };
     let body = if st.secrets.is_empty() {
         ui::empty_state(
             cx,
@@ -343,17 +335,16 @@ fn secrets_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .iter()
             .map(|r| secret_row(cx, &table, &ink, st, r))
             .collect();
-        table.list(
+        table.body(
             cx,
             "protect-vault-table",
             "protect-vault-scroll",
             rows,
-            None,
+            Some(note),
         )
     };
-    let _ = tk;
     ui::part("protect-vault-secrets")
-        .bar(bar)
+        .bar(table.strip(t, "protect-vault-secrets-strip"))
         .body([body])
         .build(t)
 }

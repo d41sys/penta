@@ -8,7 +8,9 @@ use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use super::http;
 use crate::App;
-use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
+use crate::panes::intercept::table::{
+    W, cell, data, empty, fit, note, row_of, strip as strip_of, words,
+};
 use ui::{self, FadeScroll, Kind, Size, grid};
 
 const DIRECTIONS: &[(WsRuleDirection, &str)] = &[
@@ -311,7 +313,6 @@ fn rule_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
 /// The rules table, filtered by `query`.
 pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.match_replace.ws;
     let mut region = col().key("websockets-rules").w_full().h_full();
     if let Some(err) = &s.save_error {
@@ -361,22 +362,26 @@ pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
             None,
         ));
     }
-    let cols = rule_cols(&ink, size);
-    region
-        .child(head("websockets-rules-head", &ink, &cols))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "websockets-rules-scroll", ui::Surface::Island)
-                .child(
-                    col()
-                        .key("websockets-rules-rows")
-                        .w_full()
-                        .children(shown.iter().map(|&at| rule_row(app, cx, at, size))),
-                ),
-        )
+    region.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "websockets-rules-scroll", ui::Surface::Island)
+            .child(
+                col()
+                    .key("websockets-rules-rows")
+                    .w_full()
+                    .children(shown.iter().map(|&at| rule_row(app, cx, at, size))),
+            ),
+    )
+}
+
+/// The rules table's column names, the strip of the rules part.
+pub fn strip(cx: &Cx, size: Size) -> El<App> {
+    let t = cx.theme();
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
+    strip_of(t, "websockets-rules-head", &ink, &rule_cols(&ink, size))
 }
 
 /// A new rule in the editor.

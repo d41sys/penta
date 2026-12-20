@@ -139,25 +139,6 @@ fn row_of(app: &App, cx: &Cx, width: f32, rows: &[InvRow], at: usize) -> El<App>
 fn table(app: &App, cx: &Cx, width: f32, held: &Rc<Held<Vec<InvRow>>>) -> El<App> {
     let list = listing(app, held);
     let (rows_for_row, chosen) = (Rc::clone(held), chosen_at(app, held));
-    let head = Rc::new(move |_: &App, cx: &Cx| {
-        Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
-            .fit(width)
-            .head()
-    });
-    let body = grid(
-        cx,
-        Grid {
-            key: "privacy-inv-grid",
-            row_key: "privacy-inv-row-",
-            label: "Records of processing",
-            listing: list,
-            columns: COLS.len(),
-            head,
-            row: Rc::new(move |a, c, r| row_of(a, c, width, &rows_for_row, r)),
-            chosen,
-            choose,
-        },
-    );
     let hosts = held
         .iter()
         .map(|r| r.host.as_str())
@@ -168,14 +149,23 @@ fn table(app: &App, cx: &Cx, width: f32, held: &Rc<Held<Vec<InvRow>>>) -> El<App
         ui::count_label(held.len(), "record", "records"),
         ui::count_label(hosts, "host", "hosts"),
     );
-    let strip = ui::part::title_strip(
-        cx.theme(),
-        "privacy-inv-strip",
-        Some("Records of processing"),
-        Some(&count),
-        None,
-        [],
+    let body = grid(
+        cx,
+        Grid {
+            key: "privacy-inv-grid",
+            row_key: "privacy-inv-row-",
+            label: "Records of processing",
+            listing: list,
+            columns: COLS.len(),
+            row: Rc::new(move |a, c, r| row_of(a, c, width, &rows_for_row, r)),
+            chosen,
+            choose,
+            note: count,
+        },
     );
+    let strip = Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+        .fit(width)
+        .strip(cx.theme(), "privacy-inv-strip");
     ui::part("privacy-inv")
         .bar(strip)
         .body([body])

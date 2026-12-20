@@ -683,8 +683,8 @@ fn found(app: &App, cx: &Cx) -> El<App> {
         ui::count_label(groups.len(), "issue", "issues")
     );
     let list = ui::part("issues-found-list")
-        .title("Issues")
-        .body([table.list(
+        .bar(table.strip(t, "issues-found-list-strip"))
+        .body([table.body(
             cx,
             "issues-groups",
             "issues-groups-scroll",
@@ -885,8 +885,8 @@ fn definitions_view(app: &App, cx: &Cx) -> El<App> {
         .collect();
     let note = ui::count_label(defs.len(), "definition", "definitions");
     let list = ui::part("issues-defs-list")
-        .title("Definitions")
-        .body([table.list(cx, "issues-defs", "issues-defs-scroll", rows, Some(note))])
+        .bar(table.strip(t, "issues-defs-list-strip"))
+        .body([table.body(cx, "issues-defs", "issues-defs-scroll", rows, Some(note))])
         .build(t);
     let detail = definition_detail(cx, chosen, typical(chosen, &highest));
     split

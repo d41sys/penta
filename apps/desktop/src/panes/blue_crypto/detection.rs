@@ -624,7 +624,7 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
                 label: "Matches",
                 count,
                 columns: MATCH_COLS.len(),
-                head,
+                head: Some(head),
                 row: Rc::new(move |a, c, r| match_row(a, c, width, r)),
                 chosen: None,
                 choose: None,

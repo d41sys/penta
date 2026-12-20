@@ -671,7 +671,14 @@ fn saved_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.tools;
     let ink = grid::Ink::of(t);
-    let part = ui::part("tools-ct-saved").title("Saved tools");
+    let part = ui::part("tools-ct-saved");
+    let cols = [
+        grid::Col::fill("Saved tool", 120.0),
+        grid::Col::text("Kind", 88.0),
+        grid::Col::text("", Tokens::of(t).control_h + 2.0 * Tokens::of(t).gap),
+    ];
+    let table = grid::Table::new(&ink, &cols).fit(width);
+    let part = part.bar(table.strip(t, "tools-ct-saved-strip"));
     if st.custom_tools.is_empty() {
         return part
             .body([ui::empty_state(
@@ -687,12 +694,6 @@ fn saved_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             )])
             .build(t);
     }
-    let cols = [
-        grid::Col::fill("Saved tool", 120.0),
-        grid::Col::text("Kind", 88.0),
-        grid::Col::text("", Tokens::of(t).control_h + 2.0 * Tokens::of(t).gap),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
     let rows = st
         .custom_tools
         .iter()
@@ -736,7 +737,7 @@ fn saved_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .on_press(move |app: &mut App| app.tools.load_custom_tool_into_editor(&rec_click))
         })
         .collect();
-    part.body([table.list(cx, "tools-ct-list", "tools-ct-list-scroll", rows, None)])
+    part.body([table.body(cx, "tools-ct-list", "tools-ct-list-scroll", rows, None)])
         .build(t)
 }
 
@@ -872,30 +873,29 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .build(cx),
         ));
     }
-    let input_rows = [
-        form::stacked(
-            cx,
-            "tools-ct-params-row",
-            "Parameters",
-            "A JSON object; dry run and execute fill the template with it.",
-            ui::text_area("tools-ct-params", "Parameters JSON", st.ct_params.clone())
-                .placeholder("{\"id\":\"101\"}")
-                .mono()
-                .on_change(|app: &mut App, _, v| app.tools.ct_params = v)
-                .build(cx),
-        ),
-        form::stacked(
-            cx,
-            "tools-ct-schema-row",
-            "Parameter schema",
-            "Optional JSON Schema the parameters must match.",
-            ui::text_area("tools-ct-schema", "JSON Schema", st.ct_schema.clone())
-                .placeholder("{\"type\":\"object\"}")
-                .mono()
-                .on_change(|app: &mut App, _, v| app.tools.ct_schema = v)
-                .build(cx),
-        ),
-    ];
+    // The schema is part of the tool, saved with it; the parameters are what one run fills in.
+    template_rows.push(form::stacked(
+        cx,
+        "tools-ct-schema-row",
+        "Parameter schema",
+        "Optional JSON Schema the parameters must match.",
+        ui::text_area("tools-ct-schema", "JSON Schema", st.ct_schema.clone())
+            .placeholder("{\"type\":\"object\"}")
+            .mono()
+            .on_change(|app: &mut App, _, v| app.tools.ct_schema = v)
+            .build(cx),
+    ));
+    let input_rows = [form::stacked(
+        cx,
+        "tools-ct-params-row",
+        "Parameters",
+        "A JSON object; dry run and execute fill the template with it.",
+        ui::text_area("tools-ct-params", "Parameters JSON", st.ct_params.clone())
+            .placeholder("{\"id\":\"101\"}")
+            .mono()
+            .on_change(|app: &mut App, _, v| app.tools.ct_params = v)
+            .build(cx),
+    )];
     let save = form::actions(
         "tools-ct-save-row",
         [
@@ -943,6 +943,8 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
     });
 
+    // The tool, what it sends, saving it; then a run's input and what the run gave, in the
+    // order they happen.
     let mut body = col()
         .key("tools-ct-editor")
         .w_full()
@@ -950,7 +952,27 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "tools-ct-tab", ui::Surface::Island)
         .pad_xy(tk.inset, tk.inset)
-        .gap(space::XL);
+        .gap(space::XL)
+        .child(form::section(cx, "tools-ct-tool", "Tool", None, tool_rows))
+        .child(
+            col()
+                .w_full()
+                .child(form::section(
+                    cx,
+                    "tools-ct-template",
+                    "Template",
+                    None,
+                    template_rows,
+                ))
+                .child(save),
+        )
+        .child(form::section(
+            cx,
+            "tools-ct-input",
+            "Run input",
+            None,
+            input_rows,
+        ));
 
     if let Some(dry) = &st.ct_dry_run {
         let color = match dry.policy_decision.as_str() {
@@ -1041,28 +1063,6 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             ],
         ));
     }
-    body = body
-        .child(form::section(cx, "tools-ct-tool", "Tool", None, tool_rows))
-        .child(form::section(
-            cx,
-            "tools-ct-template",
-            "Template",
-            None,
-            template_rows,
-        ))
-        .child(
-            col()
-                .w_full()
-                .child(form::section(
-                    cx,
-                    "tools-ct-input",
-                    "Run input",
-                    None,
-                    input_rows,
-                ))
-                .child(save),
-        );
-
     let title = match st.ct_name.trim() {
         "" => "Custom tool".to_string(),
         name => name.to_string(),

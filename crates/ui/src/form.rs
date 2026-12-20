@@ -8,7 +8,8 @@
 //! under it: in Surfaces the group is a card; in Lines it is the rows alone, on the title's
 //! line, with no rule under the title. A switch or a select stays on its label's line
 //! ([`inline`]), never alone under it. The [`actions`] that end a form sit under its rows,
-//! parted by a gap, not a rule.
+//! parted by a gap, not a rule. A form is at most [`COLUMN_W`] wide, so a control stays near its
+//! label on a wide pane.
 
 use weft::{Align, Cx, El, Theme, col, el};
 
@@ -152,6 +153,7 @@ pub fn actions<S: 'static>(key: &str, buttons: impl IntoIterator<Item = El<S>>) 
             weft::row()
                 .key(key)
                 .w_full()
+                .max_w(COLUMN_W)
                 .gap(space::SM)
                 .align(Align::Center)
                 .children(buttons),
@@ -161,7 +163,7 @@ pub fn actions<S: 'static>(key: &str, buttons: impl IntoIterator<Item = El<S>>) 
 /// Rows with a hairline between them, none above the first or below the last.
 pub fn rows<S: 'static>(cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<S>>) -> El<S> {
     let t = cx.theme();
-    let mut c = col().key(key).w_full();
+    let mut c = col().key(key).w_full().max_w(COLUMN_W);
     for (i, r) in rows.into_iter().enumerate() {
         if i > 0 {
             c = c.child(divider(t));
@@ -229,6 +231,7 @@ pub fn section_notes<'a, S: 'static>(
     col()
         .key(key)
         .w_full()
+        .max_w(COLUMN_W)
         .gap(tk.gap)
         .child(head)
         .child(group)

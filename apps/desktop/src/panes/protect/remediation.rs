@@ -149,8 +149,8 @@ pub(super) fn view_remediation(app: &App, cx: &Cx, size: Size, pane_w: f32) -> E
         })
         .collect();
     let master = ui::part("protect-rem-master")
-        .title("Classes")
-        .body([table.list(cx, "protect-rem-list-table", "protect-rem-list", rows, None)])
+        .bar(table.strip(t, "protect-rem-master-strip"))
+        .body([table.body(cx, "protect-rem-list-table", "protect-rem-list", rows, None)])
         .build(t);
 
     let refs = if rem.standard_refs.is_empty() {

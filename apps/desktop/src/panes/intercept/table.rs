@@ -41,15 +41,22 @@ const NUMERIC: [&str; 5] = ["#", "Length", "Sent", "Received", "Version"];
 /// A table's head: label cells on the grid's metrics, the hairline under it; a [`NUMERIC`]
 /// title aligns with its figures.
 pub fn head(key: &str, ink: &grid::Ink, cols: &[(&str, W)]) -> El<App> {
-    grid::head_row(
-        ink,
-        0.0,
-        cols.iter().enumerate().map(|(i, (label, w))| {
+    grid::head_row(ink, 0.0, head_cells(ink, cols)).key(key.to_string())
+}
+
+/// A table's column names as a part's strip (see [`grid::strip_row`]): the part has no title.
+pub fn strip(t: &Theme, key: &str, ink: &grid::Ink, cols: &[(&str, W)]) -> El<App> {
+    grid::strip_row(t, key, 0.0, head_cells(ink, cols))
+}
+
+fn head_cells(ink: &grid::Ink, cols: &[(&str, W)]) -> Vec<El<App>> {
+    cols.iter()
+        .enumerate()
+        .map(|(i, (label, w))| {
             let numeric = NUMERIC.contains(label);
             sized(grid::header_cell(ink, i, px(*w), label, numeric), *w)
-        }),
-    )
-    .key(key.to_string())
+        })
+        .collect()
 }
 
 /// A body cell holding `inner`.

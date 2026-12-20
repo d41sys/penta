@@ -121,13 +121,16 @@ pub(super) const ROUTE_COLS: [grid::Col<'static>; 5] = [
     grid::Col::num("Assets", 56.0),
 ];
 
-pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
+/// The routes' body, the strip naming its columns (only when there are rows) and the chosen
+/// route's detail strip.
+pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>, Option<El<App>>) {
     let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let t = cx.theme();
     let st = &app.code_review;
     if st.routes_busy {
         return (
             ui::loading_state(cx, "code-review-routes-loading", "Extracting routes…"),
+            None,
             None,
         );
     }
@@ -136,6 +139,7 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
             ui::error_state(cx, "code-review-routes-error", err, |s: &mut App, _| {
                 extract_and_correlate_routes_action(s)
             }),
+            None,
             None,
         );
     }
@@ -161,6 +165,7 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                 ),
             ),
             None,
+            None,
         );
     };
     if index.correlations.is_empty() {
@@ -174,6 +179,7 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                 ),
                 None,
             ),
+            None,
             None,
         );
     }
@@ -203,15 +209,22 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                 .on_press(move |s: &mut App| s.code_review.selected_route = Some(idx))
         })
         .collect();
-    let table = grid::Table::new(&ink, &ROUTE_COLS).list(
+    let count = if st.routes.len() > MAX_ROUTE_ROWS {
+        format!("{MAX_ROUTE_ROWS} of {} routes", st.routes.len())
+    } else {
+        ui::count_label(st.routes.len(), "route", "routes")
+    };
+    let columns = grid::Table::new(&ink, &ROUTE_COLS);
+    let bar = columns.strip(t, "code-review-routes-pane-strip");
+    let table = columns.body(
         cx,
         "code-review-routes",
         "code-review-routes-scroll",
         rows,
-        None,
+        Some(count),
     );
     let Some(corr) = st.selected_route.and_then(|i| index.correlations.get(i)) else {
-        return (table, None);
+        return (table, Some(bar), None);
     };
     let loc = format!("{}:{}", corr.route.file_path, corr.route.line);
     let mut strip = ui::strip(cx, "code-review-route-detail")
@@ -228,7 +241,7 @@ pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
         );
         strip = strip.child(ui::text::caption(t, hit.clone()).min_w(0.0).tooltip(hit));
     }
-    (table, Some(strip))
+    (table, Some(bar), Some(strip))
 }
 
 pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
@@ -444,24 +457,18 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         RulesView::BuiltIn => builtin_view(app, cx, size),
         RulesView::Variant => variant_view(app, cx),
         RulesView::Routes => {
-            let (table, strip) = routes_parts(app, cx);
-            let st = &app.code_review;
-            let count = if st.routes.len() > MAX_ROUTE_ROWS {
-                format!("{MAX_ROUTE_ROWS} of {} routes", st.routes.len())
-            } else {
-                ui::count_label(st.routes.len(), "route", "routes")
-            };
+            let (table, bar, strip) = routes_parts(app, cx);
             let span = (
                 app.pane_width(cx, Pane::CodeReview),
                 app.below_toolbar(cx, Pane::CodeReview),
             );
-            let routes = ui::region(
-                cx,
-                "code-review-routes-pane",
-                "Routes",
-                vec![ui::text::caption(cx.theme(), count)],
-                table,
-            );
+            let routes = match bar {
+                Some(bar) => ui::part("code-review-routes-pane")
+                    .bar(bar)
+                    .body([table])
+                    .build(cx.theme()),
+                None => ui::region(cx, "code-review-routes-pane", "Routes", Vec::new(), table),
+            };
             over_detail(
                 app,
                 cx,
@@ -516,22 +523,21 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
                 .on_press(move |s: &mut App| s.code_review.selected_rule = i)
         })
         .collect();
-    let list = ui::region(
-        cx,
-        "code-review-rules-pane",
-        "Built-in rules",
-        vec![ui::text::caption(
-            t,
-            ui::count_label(domain::review::RULES.len(), "rule", "rules"),
-        )],
-        grid::Table::new(&ink, &RULE_COLS).list(
+    let table = grid::Table::new(&ink, &RULE_COLS);
+    let list = ui::part("code-review-rules-pane")
+        .bar(table.strip(t, "code-review-rules-pane-strip"))
+        .body([table.body(
             cx,
             "code-review-rules",
             "code-review-rules-scroll",
             rows,
-            None,
-        ),
-    );
+            Some(ui::count_label(
+                domain::review::RULES.len(),
+                "rule",
+                "rules",
+            )),
+        )])
+        .build(t);
     let detail = match domain::review::RULES.get(st.selected_rule) {
         // The rule's name and level lead, its id and languages under them; then the two
         // answers, each a named block of a readable width.

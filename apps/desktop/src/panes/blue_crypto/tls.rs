@@ -413,10 +413,9 @@ fn targets_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .iter()
             .position(|a| a.target() == c)
     });
-    let head = Rc::new(move |_: &App, cx: &Cx| {
-        let ink = Ink::under_strip(cx.theme(), ui::Surface::Island);
-        Table::new(&ink, &TARGET_COLS).fit(width).head()
-    });
+    let strip = Table::new(&Ink::of(t), &TARGET_COLS)
+        .fit(width)
+        .strip(t, "blue-crypto-tls-targets-strip");
     let body = grid(
         cx,
         Grid {
@@ -425,23 +424,18 @@ fn targets_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             label: "Assessed targets",
             count,
             columns: TARGET_COLS.len(),
-            head,
+            head: None,
             row: Rc::new(move |a, c, r| target_row(a, c, width, r)),
             chosen,
             choose: Some(choose_target),
         },
     );
-    let strip = ui::part::title_strip(
-        t,
-        "blue-crypto-tls-targets-strip",
-        Some("Targets"),
-        Some(&ui::count_label(count, "target", "targets")),
-        None,
-        [],
-    );
     ui::part("blue-crypto-tls-targets")
         .bar(strip)
-        .body([body])
+        .body([
+            body,
+            ui::grid::note(cx, ui::count_label(count, "target", "targets")),
+        ])
         .build(t)
 }
 

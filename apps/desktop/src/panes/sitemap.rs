@@ -1766,8 +1766,10 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let total = requests.len();
     let chosen_id = s.chosen_exchange();
     let room = width.max(240.0);
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let head = grid::Table::new(&ink, &REQUEST_COLS).fit(room).head();
+    let ink = grid::Ink::of(t);
+    let strip = grid::Table::new(&ink, &REQUEST_COLS)
+        .fit(room)
+        .strip(t, "sitemap-requests-strip");
 
     let req_list = list(
         "sitemap-inspector-grid",
@@ -1821,25 +1823,17 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         },
     );
 
-    let strip = ui::part::title_strip(
-        t,
-        "sitemap-requests-strip",
-        Some("Requests"),
-        Some(&ui::count_label(total, "request", "requests")),
-        None,
-        [],
-    );
     ui::part("sitemap-requests")
         .bar(strip)
-        .body([
-            head,
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "sitemap-inspector-scroll", ui::Surface::Island)
-                .child(req_list.w_full()),
-        ])
+        .body([col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "sitemap-inspector-scroll", ui::Surface::Island)
+            .child(req_list.w_full())
+            .child(col().w_full().pad_xy(Tokens::of(t).inset, space::SM).child(
+                ui::text::caption(t, ui::count_label(total, "request", "requests")).w_full(),
+            ))])
         .build(t)
 }
 

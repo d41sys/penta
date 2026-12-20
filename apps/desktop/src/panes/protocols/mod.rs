@@ -452,27 +452,13 @@ fn detail_parts(app: &App, cx: &Cx, room: (f32, f32), bytes_w: f32) -> (El<App>,
     let t = cx.theme();
     let st = &app.dynamic_re.protocols;
     match &st.view {
-        Some(v) => {
-            let (words, tone) = detail::provenance(v);
-            let strip = ui::part::title_strip(
-                t,
-                "protocols-fields-part-strip",
-                Some("Fields"),
-                None,
-                Some((words, tone)),
-                Vec::new(),
-            );
-            (
-                ui::part("protocols-fields-part")
-                    .bar(strip)
-                    .body([detail::fields_view(app, cx, v, room)])
-                    .build(t),
-                ui::part("protocols-bytes-part")
-                    .title("Bytes")
-                    .body([detail::hex_view(app, cx, v, bytes_w)])
-                    .build(t),
-            )
-        }
+        Some(v) => (
+            detail::fields_part(app, cx, v, room),
+            ui::part("protocols-bytes-part")
+                .title("Bytes")
+                .body([detail::hex_view(app, cx, v, bytes_w)])
+                .build(t),
+        ),
         None => (
             ui::part("protocols-fields-part")
                 .title("Fields")

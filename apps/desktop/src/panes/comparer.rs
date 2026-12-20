@@ -1326,15 +1326,14 @@ fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     }
 
     ui::part("comparer-inputs")
-        .bar(ui::part::title_strip(
-            t,
-            "comparer-inputs-strip",
-            Some("Items"),
-            Some(&ui::count_label(c.items.len(), "item", "items")),
-            None,
-            [],
+        .bar(table.strip(t, "comparer-inputs-strip"))
+        .well(table.body(
+            cx,
+            "comparer-items",
+            "comparer-items-scroll",
+            rows,
+            Some(ui::count_label(c.items.len(), "item", "items")),
         ))
-        .well(table.list(cx, "comparer-items", "comparer-items-scroll", rows, None))
         .build(t)
 }
 
