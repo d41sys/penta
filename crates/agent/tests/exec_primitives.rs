@@ -1429,3 +1429,57 @@ async fn a_scripted_login_reads_the_csrf_token_and_both_requests_reach_history()
     step(json!({ "action": "close" })).await?;
     Ok(())
 }
+
+/// The CLI's way: no per-job ports, only a listener that refuses everything out of scope
+/// (started without pass-through) named as the route.
+#[tokio::test]
+async fn the_browser_works_through_a_scope_enforcing_listener_and_stays_in_scope() -> TestResult {
+    if proxy::browser::find_chromium().is_none() {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    }
+    let (port, _posts, _hosts) = login_app().await?;
+    let (other_port, other_hits) = recording_target().await?;
+    let mut fx = Fixture::new("browserlistener")?;
+    let policy = loopback_scope();
+    let listener = proxy::start_proxy(
+        proxy::ProxyConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..proxy::ProxyConfig::default()
+        },
+        policy.clone(),
+        fx.store.clone(),
+        fx.blobs.clone(),
+        EventBus::new(),
+        "exec-primitives-cli",
+    )
+    .await?;
+    let url = format!("http://{}", listener.addr);
+    fx.proxy_url = Some(url.clone());
+    fx.ca_spki = Some(listener.ca_spki_sha256.clone());
+    fx.egress = Some(Arc::new(plugins::ScopeEnforcingListener::new(url)));
+    let host = NativeTools::new();
+    let step = |args: Value| {
+        let (host, fx, policy) = (&host, &fx, &policy);
+        async move {
+            host.call("browser_session", &args, &fx.cx(policy, true))
+                .await
+        }
+    };
+    let opened =
+        step(json!({ "action": "navigate", "url": format!("http://127.0.0.1:{port}/login") }))
+            .await?;
+    assert!(opened.text.contains("Go"), "{}", opened.text);
+    let probe = format!(
+        "fetch('http://localhost:{other_port}/secret', {{mode: 'no-cors'}}).then(() => 'sent', () => 'refused')"
+    );
+    step(json!({ "action": "eval", "expression": probe })).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        other_hits.lock().map_err(|e| e.to_string())?.is_empty(),
+        "the out-of-scope server was reached"
+    );
+    step(json!({ "action": "close" })).await?;
+    drop(listener);
+    Ok(())
+}

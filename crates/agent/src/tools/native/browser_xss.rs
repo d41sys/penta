@@ -39,16 +39,42 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Most connections the forwarder carries at once; more wait for one to finish.
+#[cfg(unix)]
+const MAX_FORWARDED_CONNECTIONS: usize = 64;
+
 /// A loopback port the browser can use that forwards to the job's socket (Linux routes are
 /// a Unix socket, which a browser cannot name).
+///
+/// Accepted exposure: the port (and, on macOS, the job's own proxy port) answers any local
+/// process of the same user, not only the browser, and traffic through it is still tagged with
+/// the job and judged by the scope like the browser's own. A per-run proxy credential would
+/// close that, but Chromium takes one only through a CDP `Fetch.authRequired` handler on every
+/// request and the job ports do not ask for one, so a local process of the operator's own user
+/// is trusted here as it is for the proxy listener itself.
 #[cfg(unix)]
 async fn loopback_for(socket: std::path::PathBuf) -> Result<(String, StopOnDrop), ToolError> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(failed)?;
     let addr = listener.local_addr().map_err(failed)?;
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_FORWARDED_CONNECTIONS));
     let task = tokio::spawn(async move {
-        let _ = policy::egress_relay::serve(listener, socket).await;
+        loop {
+            let Ok(permit) = std::sync::Arc::clone(&permits).acquire_owned().await else {
+                return;
+            };
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                if let Ok(mut upstream) = tokio::net::UnixStream::connect(&socket).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+                drop(permit);
+            });
+        }
     });
     Ok((format!("http://{addr}"), StopOnDrop(task)))
 }
