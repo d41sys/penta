@@ -1185,11 +1185,16 @@ fn is_dry_run(call: &ToolCall) -> bool {
 }
 
 /// The answer to a dry run. The call itself never runs, whatever the verdict.
-fn dry_run_text(verdict: Option<&EffectVerdict>, operator_present: bool) -> String {
+fn dry_run_text(
+    verdict: Option<&EffectVerdict>,
+    rule: Option<ApprovalRuleAction>,
+    operator_present: bool,
+    held_by_taint: bool,
+) -> String {
     let Some(verdict) = verdict else {
         return "Dry run: nothing was sent or run. There is no engagement record, so the effect gate has nothing to evaluate; a real call would be refused or run without a preview.".to_string();
     };
-    let outcome = match verdict.action {
+    let outcome = match verdict.with_approval_rule(rule) {
         EffectAction::Allow => "it would run at once",
         EffectAction::Warn => {
             "it would run, with a warning logged and a policy note added to the result"
@@ -1205,6 +1210,13 @@ fn dry_run_text(verdict: Option<&EffectVerdict>, operator_present: bool) -> Stri
         verdict.class.as_str(),
         verdict.reason
     );
+    if held_by_taint {
+        out.push_str(if operator_present {
+            "\nTaint hold: an earlier tool result held instruction-like content, so this call would also wait for the operator's approval."
+        } else {
+            "\nTaint hold: an earlier tool result held instruction-like content and no operator is available, so this call would not run."
+        });
+    }
     if let Some(preview) = &verdict.preview {
         out.push_str(&format!("\nWould do: {}", preview.title));
         for line in &preview.lines {
@@ -2511,7 +2523,19 @@ pub async fn run_autonomous_loop_with_options(
                 continue;
             }
             if is_dry_run(call) {
-                let text = dry_run_text(verdict.as_ref(), options.approver.is_some());
+                let rule = options
+                    .approval_rule
+                    .as_ref()
+                    .and_then(|lookup| lookup(call));
+                let held = taint.is_tainted()
+                    && tool_risk(call, |name| {
+                        options
+                            .remote_mcp
+                            .as_deref()
+                            .and_then(|r| r.get_pin(name))
+                            .is_some_and(|pin| pin.read_only)
+                    }) >= ActionRisk::Active;
+                let text = dry_run_text(verdict.as_ref(), rule, options.approver.is_some(), held);
                 emit(AgentRunEvent::ToolResult {
                     call_id: call.id.clone(),
                     result: text.clone(),
@@ -3512,14 +3536,20 @@ fn repo_tool(
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(200)
             .min(MAX_REPO_LISTING);
+        if let Some(scope) = scope {
+            // The change set is the listing; walking the tree first could cut a late file off.
+            let shown: Vec<&str> = scope
+                .iter()
+                .map(String::as_str)
+                .filter(|f| {
+                    std::fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.file_type().is_file())
+                })
+                .take(limit)
+                .collect();
+            return frame_untrusted_output(run_nonce, "repo_files", &shown.join("\n"));
+        }
         return match repo.list_files(limit) {
-            Ok(files) => {
-                let shown: Vec<String> = files
-                    .into_iter()
-                    .filter(|f| scope.is_none_or(|s| s.contains(f)))
-                    .collect();
-                frame_untrusted_output(run_nonce, "repo_files", &shown.join("\n"))
-            }
+            Ok(files) => frame_untrusted_output(run_nonce, "repo_files", &files.join("\n")),
             Err(e) => format!("list_repo_files error: {e}"),
         };
     }

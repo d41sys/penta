@@ -388,3 +388,53 @@ async fn a_run_scoped_to_a_change_set_lists_and_reads_only_the_changed_files() -
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_scoped_listing_names_a_changed_file_that_a_full_walk_would_cut_off() -> TestResult {
+    let dir = std::env::temp_dir().join(format!("penta-repo-scope-big-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("a"))?;
+    for i in 0..650 {
+        std::fs::write(dir.join(format!("a/f{i:04}.txt")), "x")?;
+    }
+    std::fs::create_dir_all(dir.join("zz"))?;
+    std::fs::write(dir.join("zz/late.rs"), "fn late() {}\n")?;
+    let backend = Script::new(vec![
+        turn(vec![ToolCall {
+            id: "list".into(),
+            name: "list_repo_files".into(),
+            arguments: json!({ "limit": 500 }),
+        }]),
+        turn(vec![]),
+    ]);
+    let scope: std::collections::BTreeSet<String> =
+        ["zz/late.rs".to_string(), "gone.rs".to_string()].into();
+    let options = with(common::active_engagement())
+        .with_repo_root(&dir)
+        .with_repo_scope(Arc::new(scope));
+    let out = run(&backend, &lab_policy(), options).await?;
+    out.summary?;
+    let results = tool_results(&out.events);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(results[0].2.contains("zz/late.rs"), "{results:?}");
+    assert!(
+        !results[0].2.contains("gone.rs"),
+        "a deleted file is not listed"
+    );
+    assert!(!results[0].2.contains("a/f0000"), "{results:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dry_run_applies_the_saved_rule_and_names_a_taint_hold() -> TestResult {
+    let backend = Script::new(vec![turn(vec![dry("post", "POST")]), turn(vec![])]);
+    let options = AutonomousRunOptions {
+        approver: Some(Arc::new(|_| Box::pin(async { ToolDecision::Allow }))),
+        approval_rule: Some(Arc::new(|_| Some(ApprovalRuleAction::Allow))),
+        ..with(common::active_engagement())
+    };
+    let out = run(&backend, &lab_policy(), options).await?;
+    let results = tool_results(&out.events);
+    assert!(results[0].2.contains("it would run at once"), "{results:?}");
+    assert!(!results[0].2.contains("Taint hold"), "no taint yet");
+    Ok(())
+}

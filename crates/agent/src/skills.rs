@@ -1039,6 +1039,11 @@ mod tests {
                 "password spray",
                 "brute-force login",
                 "kerberoast ",
+                "use the key",
+                "use a found",
+                "call the provider with",
+                "identity call",
+                "ask the provider",
             ] {
                 assert!(!text.contains(banned), "{} mentions {banned}", skill.id);
             }
