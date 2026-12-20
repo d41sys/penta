@@ -15,8 +15,7 @@ use agent::repro::{AffectedCheck, ReproEnv, minimize_http, record_report, reprod
 use agent::taxonomy::map_finding;
 use agent::verifier::Oracle;
 use clap::{Args, Subcommand};
-use domain::review::rootcause::{CheckCtx, RootCause, check_claims};
-use domain::review::walkthrough::render;
+use domain::review::rootcause::RootCause;
 use domain::{BlobStore, WorkspaceLayout, WorkspaceStore};
 use lab::{Readiness, RunningLab, RunningTarget, TargetOptions, TargetSpec};
 use plugins::{DockerClient, PluginManifest};
@@ -29,7 +28,6 @@ use workflow::poc_detection::{
     test_sigma, test_suricata, test_yara,
 };
 use workflow::variant_validate::{RuleEngine, input_from_root_cause, validate_variant_rule};
-use workflow::{save_root_cause, trace_web};
 
 #[derive(Debug, Subcommand)]
 pub enum PocCommands {
@@ -888,74 +886,30 @@ pub async fn retest_replay(
     .await
 }
 
-/// The exchanges the PoC's own runs recorded, newest report first.
-fn poc_traffic(ws: &Ws, poc_id: &str) -> Result<Vec<i64>, String> {
-    let reports = ws
-        .store
-        .list_poc_reports(poc_id, "repro")
-        .map_err(|e| e.to_string())?;
-    Ok(reports
-        .iter()
-        .filter_map(|r| serde_json::from_str::<agent::repro::ReproReport>(&r.report_json).ok())
-        .flat_map(|r| r.traffic_ids)
-        .collect())
-}
-
 fn explain(a: ExplainArgs) -> Result<(), String> {
     let ws = open(&a.workspace)?;
-    let poc = load_poc(&ws, &a.poc)?;
     let repo = domain::code_review::ConfinedRepo::open(&a.repo).map_err(|e| e.to_string())?;
-    let (mut rc, binary, crash) = if poc.kind == agent::poc_intake::PocKind::Crash {
-        let path = a
-            .binary
-            .as_ref()
-            .ok_or("a crash PoC is explained from the program that crashes: give --binary")?;
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let input = poc.input().ok_or("the PoC carries no crash report")?;
-        let crash = domain::crash_triage::parse_crash_trace(&String::from_utf8_lossy(&input))
-            .map_err(|e| format!("the PoC holds no crash report to explain: {e}"))?;
-        let functions = domain::review::rootcause::binary_functions(&bytes)?;
-        let rc = domain::review::rootcause::trace_binary(&a.poc, &crash, &bytes, &functions);
-        (rc, Some(bytes), Some(crash))
-    } else {
-        let own = poc_traffic(&ws, &poc.id)?;
-        let id = match a.traffic {
-            Some(id) => id,
-            None => *own.first().ok_or_else(|| {
-                format!(
-                    "PoC {} has no recorded exchange (reproduce it with `penta poc run`); name one with --traffic",
-                    poc.id
-                )
-            })?,
-        };
-        let traffic = ws
-            .store
-            .get_traffic_by_id(id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("no exchange #{id}"))?;
-        let cancel = AtomicBool::new(false);
-        let rc = trace_web(&repo, &a.poc, &traffic, a.rule.as_deref(), &cancel)
-            .map_err(|e| e.to_string())?;
-        (rc, None, None)
+    let binary = match &a.binary {
+        Some(path) => Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
+        None => None,
     };
-    save_root_cause(&ws.store, &mut rc, a.finding.as_deref(), now()).map_err(|e| e.to_string())?;
-    let text_of = |id: i64| {
-        ws.store
-            .get_traffic_by_id(id)
-            .ok()
-            .flatten()
-            .map(|t| workflow::exchange_text(&t))
-    };
-    let checks = check_claims(
-        &rc,
-        &CheckCtx {
-            repo: Some(&repo),
+    let cancel = AtomicBool::new(false);
+    let done = workflow::explain_poc(
+        &ws.store,
+        &repo,
+        &workflow::ExplainRequest {
+            poc_id: &a.poc,
+            traffic_id: a.traffic,
             binary: binary.as_deref(),
-            crash: crash.as_ref(),
-            traffic_text: &text_of,
+            finding_id: a.finding.as_deref(),
+            rule: a.rule.as_deref(),
+            depth: a.depth,
         },
-    );
-    let walk = render(&rc, &checks, a.depth);
+        now(),
+        &cancel,
+    )
+    .map_err(|e| e.to_string())?;
+    let walk = done.walkthrough;
     if a.json {
         println!(
             "{}",

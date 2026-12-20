@@ -16,8 +16,10 @@
 //!   COFF symbol table is not read.
 
 pub mod analysis;
+pub mod dataflow;
 pub mod decompile;
 pub mod disasm;
+pub mod evidence;
 pub mod loader;
 pub mod project;
 #[cfg(any(test, feature = "samples"))]
@@ -33,6 +35,10 @@ use crate::static_re::{PagedReQuery, PagedReResult, ReQueryError};
 pub use analysis::{
     Block, Control, FunctionSource, MAX_RE_ANALYSIS_BYTES, MAX_RE_FUNCTIONS, MAX_RE_STRINGS,
     MAX_RE_XREFS, ReString, Stage, Xref, XrefKind,
+};
+pub use dataflow::{CallerArg, CallerArgs, Origin, Target, ValueOrigin, ValueSource};
+pub use evidence::{
+    Completeness, DecompileEvidence, EvidenceLine, InsnCite, NameSource, Status, absence_note,
 };
 pub use loader::{Arch, Export, FatSlice, Format, Import, Section, Segment, Symbol, SymbolKind};
 pub use project::{MAX_RE_PROJECT_BYTES, Project, project_path, validate_name};
@@ -131,12 +137,18 @@ pub struct FunctionInfo {
     pub source: FunctionSource,
     /// The function only jumps to an import.
     pub thunk: bool,
+    /// Where `name` comes from.
+    pub named_by: NameSource,
 }
 
 /// One line of a disassembly listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListingLine {
     pub addr: u64,
+    /// Length of the instruction in bytes.
+    pub size: u8,
+    /// Where the instruction's first byte is in the file.
+    pub file_offset: Option<u64>,
     /// Instruction bytes in lowercase hex, space-separated.
     pub bytes: String,
     pub mnemonic: String,
@@ -219,6 +231,9 @@ pub struct Binary {
     stub_names: BTreeMap<u64, usize>,
     slot_names: BTreeMap<u64, usize>,
     symbol_names: BTreeMap<u64, String>,
+    /// What the analysis could not cover (functions cut or not found, references or strings
+    /// past a cap); every answer from this binary is partial because of them.
+    coverage: Vec<String>,
     /// Shannon entropy of each section's file bytes, in thousandths of a bit per byte, in the
     /// order of the image's sections.
     section_entropy: Vec<u32>,
@@ -258,17 +273,18 @@ impl Binary {
         let (mut by_from, xrefs_capped) = analysis::xrefs(&image, &discovery.functions, ctl)?;
         let (strings, capped) = analysis::strings(&image, &file, ctl)?;
         let mut notes = std::mem::take(&mut image.notes);
-        notes.extend(discovery.notes);
+        let mut coverage = discovery.notes;
         if xrefs_capped {
-            notes.push(format!(
+            coverage.push(format!(
                 "more than {MAX_RE_XREFS} references: later ones are not listed"
             ));
         }
         if capped {
-            notes.push(format!(
+            coverage.push(format!(
                 "more than {MAX_RE_STRINGS} strings: later ones are not listed"
             ));
         }
+        notes.extend(coverage.iter().cloned());
         let mut retyped = false;
         for x in &mut by_from {
             if x.kind == XrefKind::Data && strings.binary_search_by_key(&x.to, |s| s.addr).is_ok() {
@@ -369,6 +385,7 @@ impl Binary {
             stub_names,
             slot_names,
             symbol_names,
+            coverage,
             section_entropy,
             segment_entropy,
             entropy_map,
@@ -502,6 +519,7 @@ impl Binary {
             instructions: f.insns.len(),
             source: f.source,
             thunk: f.thunk_of.is_some(),
+            named_by: self.view(project).name_source(f.start),
         }
     }
 
@@ -631,6 +649,8 @@ impl Binary {
             });
         ListingLine {
             addr: d.addr,
+            size: d.len,
+            file_offset: self.file_offset_of(d.addr),
             bytes: hex_bytes(raw),
             mnemonic,
             operands,
@@ -744,6 +764,8 @@ impl Binary {
                     let n = step.min(rest.len());
                     lines.push(ListingLine {
                         addr: a,
+                        size: u8::try_from(n).unwrap_or(u8::MAX),
+                        file_offset: self.file_offset_of(a),
                         bytes: hex_bytes(&rest[..n]),
                         mnemonic: ".byte".to_string(),
                         operands: rest[..n]
@@ -770,6 +792,17 @@ impl Binary {
         let f = self.need_function(addr)?;
         let name = self.function_name(project, f.start);
         decompile::decompile(self.image.arch, f, &name, &self.view(project))
+    }
+
+    fn decompile_traced(
+        &self,
+        project: &Project,
+        addr: u64,
+    ) -> Result<(&Function, decompile::Decompiled), ReError> {
+        let f = self.need_function(addr)?;
+        let name = self.function_name(project, f.start);
+        let d = decompile::decompile_traced(self.image.arch, f, &name, &self.view(project))?;
+        Ok((f, d))
     }
 
     /// The pseudo-C of the function holding `addr`, paged by line.
@@ -1090,39 +1123,52 @@ struct View<'a> {
     project: &'a Project,
 }
 
-impl Resolve for View<'_> {
-    fn name(&self, addr: u64) -> Option<String> {
+impl View<'_> {
+    /// The name of `addr` and where it comes from.
+    fn named(&self, addr: u64) -> Option<(String, NameSource)> {
         if let Some(n) = self.project.names.get(&addr) {
-            return Some(n.clone());
+            return Some((n.clone(), NameSource::User));
         }
         let b = self.bin;
         if let Some(f) = b.function_starting(addr)
             && let Some(i) = f.thunk_of
             && let Some(imp) = b.image.imports.get(i)
         {
-            return Some(imp.name.clone());
+            return Some((imp.name.clone(), NameSource::Import));
         }
         if let Some(imp) = b
             .stub_names
             .get(&addr)
             .and_then(|&i| b.image.imports.get(i))
         {
-            return Some(imp.name.clone());
+            return Some((imp.name.clone(), NameSource::Import));
         }
         if let Some(s) = b.symbol_names.get(&addr) {
-            return Some(s.clone());
+            return Some((s.clone(), NameSource::SymbolTable));
         }
         if let Some(imp) = b
             .slot_names
             .get(&addr)
             .and_then(|&i| b.image.imports.get(i))
         {
-            return Some(format!("__imp_{}", imp.name));
+            return Some((format!("__imp_{}", imp.name), NameSource::Import));
         }
         if b.function_starting(addr).is_some() {
-            return Some(format!("FUN_{addr:x}"));
+            return Some((format!("FUN_{addr:x}"), NameSource::Heuristic));
         }
-        b.is_jump_target(addr).then(|| format!("LAB_{addr:x}"))
+        b.is_jump_target(addr)
+            .then(|| (format!("LAB_{addr:x}"), NameSource::Heuristic))
+    }
+
+    fn name_source(&self, addr: u64) -> NameSource {
+        self.named(addr)
+            .map_or(NameSource::Heuristic, |(_, source)| source)
+    }
+}
+
+impl Resolve for View<'_> {
+    fn name(&self, addr: u64) -> Option<String> {
+        self.named(addr).map(|(name, _)| name)
     }
 
     fn literal(&self, addr: u64) -> Option<String> {
@@ -1289,5 +1335,7 @@ fn page_mapped<S, T>(
     })
 }
 
+#[cfg(test)]
+mod flow_tests;
 #[cfg(test)]
 mod tests;

@@ -89,7 +89,10 @@ pub use policy_sspm::{
     PolicySspmError, PolicySspmFinding, PolicySspmReport, SspmBaselinePolicy, SspmProvider,
     SspmSnapshot, audit_policy_and_sspm, audit_policy_and_sspm_with_policy,
 };
-pub use rootcause::{MAX_CALL_DEPTH, TraceError, exchange_text, save_root_cause, trace_web};
+pub use rootcause::{
+    ExplainError, ExplainRequest, Explained, MAX_CALL_DEPTH, TraceError, exchange_text,
+    explain_poc, save_root_cause, trace_web,
+};
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,
     WorkflowSpecError,

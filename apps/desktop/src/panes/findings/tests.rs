@@ -1014,3 +1014,68 @@ fn every_report_format_carries_the_engagement_record() {
         }
     }
 }
+
+#[test]
+fn a_findings_stored_poc_is_traced_to_the_handler_and_the_trace_is_stored() {
+    use super::trace::trace_finding;
+    let dir = std::env::temp_dir().join(format!("penta-find-trace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.js"),
+        "const app = require('express')();\nfunction runQuery(sql) {\n  return db.query(sql);\n}\napp.get('/api/search', (req, res) => {\n  res.json(runQuery(\"SELECT * FROM t WHERE n='\" + req.query.q + \"'\"));\n});\n",
+    )
+    .unwrap();
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    let traffic = store
+        .record_traffic(&TrafficRecord {
+            id: 0,
+            timestamp_ms: 1,
+            method: "GET".into(),
+            host: "127.0.0.1".into(),
+            path: "/api/search?q=%27".into(),
+            status_code: 500,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: String::new(),
+            response_headers_json: String::new(),
+            scheme: domain::TrafficScheme::Http,
+            tool: domain::TrafficTool::Poc,
+            http_version: "HTTP/1.1".into(),
+            state: domain::TrafficState::default(),
+            state_reason: String::new(),
+        })
+        .unwrap();
+    let mut f = issue("F-trace", "SQL injection", "high", "pending").finding;
+    f.traffic_id = Some(traffic);
+    store
+        .upsert_finding_dedup_with_fingerprint(&f, "fp-trace")
+        .unwrap();
+    let id = store.list_findings().unwrap()[0].id.clone();
+
+    // No PoC yet: the answer says what to do.
+    let err = trace_finding(&store, &id, &dir, 5).unwrap_err();
+    assert!(err.contains("no stored PoC"), "{err}");
+
+    store
+        .put_poc_artifact(&domain::PocArtifactRow {
+            id: "poc-ft".into(),
+            source_sha256: "x".into(),
+            kind: "curl".into(),
+            status: "ready".into(),
+            artifact_json: r#"{"id":"poc-ft","source_sha256":"x","kind":"curl","status":"ready"}"#
+                .into(),
+            finding_id: Some(id.clone()),
+            created_at_ms: 1,
+        })
+        .unwrap();
+    let t = trace_finding(&store, &id, &dir, 5).unwrap();
+    assert_eq!(t.poc_id, "poc-ft");
+    assert_eq!(t.dropped, 0);
+    assert!(
+        t.lines.iter().any(|l| l.contains("search")),
+        "{:?}",
+        t.lines
+    );
+    assert!(store.latest_root_cause(Some(&id), None).unwrap().is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}

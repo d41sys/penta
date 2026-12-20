@@ -330,6 +330,26 @@ impl Host {
         }
     }
 
+    /// Trace the root cause of a finding from its stored PoC and the source folder.
+    pub fn findings_trace_root_cause(
+        &self,
+        finding_id: String,
+        repo_root: Option<std::path::PathBuf>,
+    ) -> impl Future<Output = Result<super::trace::RootCauseTrace, String>> + Send + 'static {
+        let store = self.store.clone();
+        async move {
+            let repo = repo_root.ok_or_else(|| {
+                "Open the source folder in Code review first: the trace reads the code from it."
+                    .to_string()
+            })?;
+            tokio::task::spawn_blocking(move || {
+                super::trace::trace_finding(&store, &finding_id, &repo, now_ms())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
     /// Promote a passive alert to a finding with triage & evidence binding.
     pub fn findings_promote_passive(
         &self,
