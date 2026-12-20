@@ -36,7 +36,7 @@ use domain::{
     WorkspaceEvent,
 };
 use weft::kit::{ContextMenuModel, Tone};
-use weft::{Act, Builtin, Cx, El, col, el};
+use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::host::now_ms;
@@ -1088,7 +1088,7 @@ impl Master<'_> {
         cx: &Cx,
         list: impl FnOnce(f32) -> El<App>,
         detail: impl FnOnce(f32) -> El<App>,
-        evidence: impl FnOnce(f32) -> Option<evidence::Evidence>,
+        evidence: impl FnOnce(f32) -> Option<El<App>>,
     ) -> El<App> {
         let size = if self.width < STACK_BELOW_W {
             Size::Compact
@@ -1113,21 +1113,7 @@ impl Master<'_> {
         let side = layout.second;
         let detail = detail(side.0);
         let column = match evidence(side.0) {
-            Some(evidence::Evidence::Bare(bare)) => ui::part(format!("{}-column", self.key))
-                .body([col()
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .child(detail.w_full().grow(1.0).h(0.0))
-                    // What a split's bar is between two parts: a line in Lines, a gap in
-                    // Surfaces.
-                    .child(match ui::Tokens::of(cx.theme()).parts {
-                        ui::Parts::Lines => ui::divider(cx.theme()),
-                        ui::Parts::Surfaces => el().h(ui::Tokens::of(cx.theme()).gap).shrink(0.0),
-                    })
-                    .child(bare)])
-                .build(cx.theme()),
-            Some(evidence::Evidence::Pair(evidence)) => ui::part(format!("{}-column", self.key))
+            Some(evidence) => ui::part(format!("{}-column", self.key))
                 .body([ui::split(
                     format!("{}-detail-split", self.key),
                     "Resize the detail and the evidence",

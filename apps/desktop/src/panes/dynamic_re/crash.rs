@@ -280,14 +280,8 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let st = &app.dynamic_re.crash;
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let count = ui::count_label(st.crashes.len(), "crash", "crashes");
-    let bar = ui::part::title_strip(
-        t,
-        "dynamic-re-crash-list-strip",
-        Some("Crashes"),
-        Some(&count),
-        None,
-        [],
-    );
+    let table = grid::Table::new(&ink, &LIST_COLS).fit(width);
+    let bar = table.strip(t, "dynamic-re-crash-list-strip");
     if st.crashes.is_empty() {
         return part("dynamic-re-crash-list")
             .bar(bar)
@@ -300,7 +294,6 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             )])
             .build(t);
     }
-    let table = grid::Table::new(&ink, &LIST_COLS).fit(width);
     let rows = st
         .crashes
         .iter()
@@ -330,12 +323,12 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .collect();
     part("dynamic-re-crash-list")
         .bar(bar)
-        .body([table.list(
+        .body([table.body(
             cx,
             "dynamic-re-crash-table",
             "dynamic-re-crash-list-scroll",
             rows,
-            None,
+            Some(count),
         )])
         .build(t)
 }

@@ -419,6 +419,7 @@ fn table(
     scroll: &str,
     entries: Vec<Entry>,
     selected: Option<usize>,
+    note: String,
 ) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::of(t);
@@ -459,22 +460,20 @@ fn table(
                 .on_press(move |app: &mut App| press(app))
         })
         .collect();
-    table.list(cx, key, scroll, rows, None)
+    table.body(cx, key, scroll, rows, Some(note))
 }
 
-/// A list's part: its title and count in the strip, `body` under it.
-fn list_part(cx: &Cx, key: &str, title: &str, count: &str, body: El<App>) -> El<App> {
+/// A list's part: the columns' names are its strip, `body` under it.
+fn list_part(cx: &Cx, key: &str, width: f32, body: Vec<El<App>>) -> El<App> {
     let t = cx.theme();
+    let ink = grid::Ink::of(t);
     ui::part(key)
-        .bar(ui::part::title_strip(
-            t,
-            &format!("{key}-strip"),
-            Some(title),
-            Some(count),
-            None,
-            [],
-        ))
-        .body([body])
+        .bar(
+            grid::Table::new(&ink, &COLS)
+                .fit(width)
+                .strip(t, &format!("{key}-strip")),
+        )
+        .body(body)
         .build(t)
 }
 
@@ -502,7 +501,6 @@ fn toolbar(app: &App, cx: &Cx, key: &str, width: f32, size: Size, search: El<App
 // ---- Installed ----------------------------------------------------------------------------
 
 pub(super) fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
-    let t = cx.theme();
     let st = &app.extensions;
     let cat = &st.catalog;
     let rows = installed_rows(st);
@@ -607,6 +605,7 @@ pub(super) fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<A
             "extensions-installed-scroll",
             entries,
             selected,
+            count,
         )
     };
     let load_error = match &st.plugins.list {
@@ -618,17 +617,12 @@ pub(super) fn view_installed(app: &App, cx: &Cx, width: f32, size: Size) -> El<A
         )),
         _ => None,
     };
-    let list = ui::part("extensions-installed-list")
-        .bar(ui::part::title_strip(
-            t,
-            "extensions-installed-list-strip",
-            Some("Installed"),
-            Some(&count),
-            None,
-            [],
-        ))
-        .body(load_error.into_iter().chain([body]))
-        .build(t);
+    let list = list_part(
+        cx,
+        "extensions-installed-list",
+        width,
+        load_error.into_iter().chain([body]).collect(),
+    );
     let detail = selected.map(|i| installed_detail(app, cx, size, &rows[i]));
     col()
         .key("extensions-installed-tab")
@@ -1053,9 +1047,10 @@ pub(super) fn view_available(app: &App, cx: &Cx, width: f32, size: Size) -> El<A
             "extensions-available-scroll",
             entries,
             selected,
+            count,
         )
     };
-    let list = list_part(cx, "extensions-available-list", "Available", &count, body);
+    let list = list_part(cx, "extensions-available-list", width, vec![body]);
     let detail = selected.map(|i| available_detail(app, cx, size, rows[i]));
     col()
         .key("extensions-available-tab")

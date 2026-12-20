@@ -100,7 +100,7 @@ pub(super) fn view_canonical(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<
                     })
             })
             .collect();
-        table.list(
+        table.body(
             cx,
             "workflows-list-pane",
             "workflows-list-scroll",
@@ -109,7 +109,7 @@ pub(super) fn view_canonical(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<
         )
     };
     let master = ui::part("workflows-list")
-        .title("Workflows")
+        .bar(table.strip(t, "workflows-list-strip"))
         .body([list_body])
         .build(t);
 

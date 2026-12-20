@@ -555,11 +555,12 @@ fn results_part(
                 .key("authz-matrix-head")
                 .w(left_w)
                 .shrink(0.0)
-                .child(request.head()),
+                .child(request.strip(t, "authz-matrix-request-strip")),
         )
         .children((!identity_cols.is_empty()).then(|| {
-            let names = grid::head_row(
-                &ink,
+            let names = grid::strip_row(
+                t,
+                "authz-matrix-names-strip",
                 identities.min_w(),
                 columns.iter().enumerate().map(|(ci, name)| {
                     grid::header_cell(&ink, ci, 140.0, name, false).key(format!("authz-head-{ci}"))
@@ -590,7 +591,6 @@ fn results_part(
         .grow(1.0)
         .h(0.0)
         .min_h(0.0)
-        .child(head)
         .child(
             col()
                 .w_full()
@@ -603,10 +603,7 @@ fn results_part(
     if let Some(row) = chosen {
         body.push(chosen_strip(app, cx, row));
     }
-    ui::part("authz-matrix")
-        .title("Results")
-        .body(body)
-        .build(t)
+    ui::part("authz-matrix").bar(head).body(body).build(t)
 }
 
 /// A cell: the identity's colour, the status it got and what that means, pressable.

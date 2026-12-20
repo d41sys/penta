@@ -31,6 +31,9 @@ tick 300
 settle
 expect organizer-item-1 w > 100
 expect organizer-item-2 w > 100
+expect-missing organizer-notes-input:area
+press organizer-notes-toggle
+tick 100
 expect organizer-notes-input:area w > 200
 expect organizer-notes-input:area value = ""
 

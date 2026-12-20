@@ -82,7 +82,7 @@ pub(super) fn list(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .on_press(move |app: &mut App| select_rule(app, id.clone()))
             })
             .collect();
-        table.list(
+        table.body(
             cx,
             "sessions-rules-table",
             "sessions-rules-scroll",
@@ -91,7 +91,7 @@ pub(super) fn list(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
     };
     ui::part("sessions-rules")
-        .title("Rules")
+        .bar(table.strip(t, "sessions-rules-strip"))
         .body([body])
         .build(t)
 }

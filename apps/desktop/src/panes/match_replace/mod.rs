@@ -193,9 +193,10 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         Mode::Script => script::editor_title(app),
     };
     let list = ui::part("match-replace-rules")
-        .title(match s.mode {
-            Mode::Script => "Hooks",
-            _ => "Rules",
+        .bar(match s.mode {
+            Mode::Http => http::strip(cx, size),
+            Mode::WebSocket => ws::strip(cx, size),
+            Mode::Script => script::strip(cx, size),
         })
         .body([first])
         .build(cx.theme());

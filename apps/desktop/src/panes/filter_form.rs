@@ -104,7 +104,8 @@ pub fn check(cx: &Cx, key: &str, label: &str, on: bool, f: impl Fn(&mut App) + '
         )
 }
 
-/// A chip of a set: outlined, filled while on, as wide as its grid cell.
+/// A chip of a set: outlined, filled while on, as wide as its label needs, at its grid cell's
+/// start.
 pub fn chip(
     cx: &Cx,
     key: String,
@@ -122,7 +123,7 @@ pub fn chip(
         let side = tk.icon * 0.75;
         b = b.lead(el().size(side, side).radius(tk.radius.tag).fill(c));
     }
-    b.build(cx).w_full()
+    b.build(cx)
 }
 
 /// How wide a chip with `label` needs to be.

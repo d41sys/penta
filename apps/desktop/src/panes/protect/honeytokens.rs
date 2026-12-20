@@ -211,17 +211,16 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
             None,
         )
     } else {
-        table.list(cx, "protect-ht-table", "protect-ht-scroll", rows, None)
+        table.body(
+            cx,
+            "protect-ht-table",
+            "protect-ht-scroll",
+            rows,
+            Some(ui::count_label(st.ht_rows.len(), "canary", "canaries")),
+        )
     };
     let list_part = ui::part("protect-ht-list")
-        .bar(ui::part::title_strip(
-            t,
-            "protect-ht-list-strip",
-            Some("Honeytokens"),
-            Some(&ui::count_label(st.ht_rows.len(), "canary", "canaries")),
-            None,
-            [],
-        ))
+        .bar(table.strip(t, "protect-ht-list-strip"))
         .body([list])
         .build(t);
 

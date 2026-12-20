@@ -1549,8 +1549,9 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             None => ui::loading_state(cx, "collaborator-loading", "Reading the listeners…"),
         }
     } else {
-        // The payload and its controls over what called back or what was handed out; the first
-        // keeps exactly its height, the divider only names the two.
+        // The payload and its controls over what called back or what was handed out; the
+        // first starts at the height its controls need, which it keeps at least, and the
+        // divider moves the share.
         let top = payload_h(&tk);
         let split = ui::split(
             "collaborator-top-split",
@@ -1560,8 +1561,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         )
         .axis(ui::Axis::Vertical)
         .initial_px(top)
-        .min(top, 120.0)
-        .max_first(top);
+        .min(top, 120.0);
         let rest = split.layout().second;
         let lower = match s.tab {
             Tab::Interactions => interactions_view(app, cx, size, rest),

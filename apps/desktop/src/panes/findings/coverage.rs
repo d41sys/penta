@@ -170,8 +170,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     )
     .axis(ui::Axis::Vertical)
     .initial_px(form_h)
-    .min(form_h, 120.0)
-    .max_first(form_h);
+    .min(form_h, 120.0);
     let form_part = ui::part("findings-cov-form-region")
         .title("Record coverage")
         .body([col().w_full().pad_xy(tk.inset, tk.block).child(form)])

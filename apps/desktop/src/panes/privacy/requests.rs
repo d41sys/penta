@@ -427,25 +427,6 @@ fn row_of(app: &App, cx: &Cx, width: f32, listing: &Listing, row: usize) -> El<A
 fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
     let list = listing(app);
     let held = Rc::clone(&list);
-    let head = Rc::new(move |_: &App, cx: &Cx| {
-        Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
-            .fit(width)
-            .head()
-    });
-    let body = grid(
-        cx,
-        Grid {
-            key: "privacy-req-grid",
-            row_key: "privacy-req-row-",
-            label: "Data-subject requests",
-            listing: list,
-            columns: COLS.len(),
-            head,
-            row: Rc::new(move |a, c, r| row_of(a, c, width, &held, r)),
-            chosen: app.privacy.requests.chosen.map(|c| c as usize),
-            choose,
-        },
-    );
     let t = today();
     let reqs = &app.privacy.saved.requests;
     let open = reqs.iter().filter(|r| r.closed_on.is_none()).count();
@@ -457,14 +438,23 @@ fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
     if late > 0 {
         count.push_str(&format!(", {late} overdue"));
     }
-    let strip = ui::part::title_strip(
-        cx.theme(),
-        "privacy-req-strip",
-        Some("Requests"),
-        Some(&count),
-        None,
-        [],
+    let body = grid(
+        cx,
+        Grid {
+            key: "privacy-req-grid",
+            row_key: "privacy-req-row-",
+            label: "Data-subject requests",
+            listing: list,
+            columns: COLS.len(),
+            row: Rc::new(move |a, c, r| row_of(a, c, width, &held, r)),
+            chosen: app.privacy.requests.chosen.map(|c| c as usize),
+            choose,
+            note: count,
+        },
     );
+    let strip = Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+        .fit(width)
+        .strip(cx.theme(), "privacy-req-strip");
     ui::part("privacy-req")
         .bar(strip)
         .body([body])
@@ -529,6 +519,7 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
     let mut status = col()
         .key("privacy-req-status")
         .w_full()
+        .align(Align::Start)
         .gap(ui::space::SM)
         .child(steps(cx, r));
     if let Some(next) = r.step.next() {
@@ -738,7 +729,7 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
         })
         .max_w(140.0)
         .build(cx);
-    let mut rows = vec![
+    let rows = [
         ui::form::inline(
             cx,
             "privacy-check-method-row",
@@ -815,6 +806,7 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
     let mut tail = col()
         .key("privacy-check-tail")
         .w_full()
+        .align(Align::Start)
         .gap(ui::space::SM)
         .child(
             ui::button(
@@ -881,16 +873,20 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
             );
         }
     }
-    rows.push(tail);
-    ui::form::section(
-        cx,
-        "privacy-check",
-        "Erasure check",
-        Some(
-            "Calls the erasure endpoint through the workspace scope, then looks for the canary in the checked URLs and in stored traffic. Only the verdict and receipt are kept with the request.",
-        ),
-        rows,
-    )
+    // The run and what it found end the form under its rows, parted by a gap, not a rule.
+    col()
+        .w_full()
+        .gap(ui::space::LG)
+        .child(ui::form::section(
+            cx,
+            "privacy-check",
+            "Erasure check",
+            Some(
+                "Calls the erasure endpoint through the workspace scope, then looks for the canary in the checked URLs and in stored traffic. Only the verdict and receipt are kept with the request.",
+            ),
+            rows,
+        ))
+        .child(tail)
 }
 
 // ---- The tab ------------------------------------------------------------------------------

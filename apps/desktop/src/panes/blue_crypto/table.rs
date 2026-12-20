@@ -25,7 +25,8 @@ pub(super) struct Grid {
     pub(super) label: &'static str,
     pub(super) count: usize,
     pub(super) columns: usize,
-    pub(super) head: HeadFn,
+    /// The head row, sticky over the rows; none when the part's strip names the columns.
+    pub(super) head: Option<HeadFn>,
     pub(super) row: RowFn,
     /// The place of the chosen row.
     pub(super) chosen: Option<usize>,
@@ -33,31 +34,33 @@ pub(super) struct Grid {
     pub(super) choose: Option<fn(&mut App, usize)>,
 }
 
-/// The virtual grid: the head as the list's first (sticky) row, then a row per place.
+/// The virtual grid: the head, when there is one, as the list's first (sticky) row, then a row
+/// per place.
 pub(super) fn grid(cx: &Cx, g: Grid) -> El<App> {
     let t = cx.theme();
     let row_h = grid::Ink::of(t).row_h;
     let (key, row_key, count) = (g.key, g.row_key, g.count);
     let scroll_key = key.to_string();
-    let head = Rc::clone(&g.head);
+    let head = g.head.clone();
+    let top = usize::from(head.is_some());
     let build = Rc::clone(&g.row);
     let mut grid = list(
         key,
-        count + 1,
-        move |i| match i.checked_sub(1) {
+        count + top,
+        move |i| match i.checked_sub(top) {
             Some(at) => format!("{row_key}{at}"),
             None => format!("{key}:head"),
         },
-        move |s: &App, cx: &Cx, i| match i.checked_sub(1) {
-            Some(r) => build(s, cx, r),
-            None => head(s, cx),
+        move |s: &App, cx: &Cx, i| match (i.checked_sub(top), &head) {
+            (Some(r), _) => build(s, cx, r),
+            (None, Some(head)) => head(s, cx),
+            (None, None) => col(),
         },
     )
     .role(Role::Grid)
     .label(g.label)
-    .a11y_grid(count + 1, g.columns)
+    .a11y_grid(count + top, g.columns)
     .estimate(move |_| row_h)
-    .sticky_header_rows(1, |_| 0)
     .w_full()
     .h_full()
     .scroll()
@@ -72,7 +75,7 @@ pub(super) fn grid(cx: &Cx, g: Grid) -> El<App> {
                 a.view_unchanged();
                 return false;
             };
-            on_key(s, a, count, chosen, choose, ev, key, row_h)
+            on_key(s, a, count, chosen, choose, ev, key, row_h, top)
         }
     })
     .on_scroll_with(move |_: &mut App, a: &mut Act, st: ScrollState| {
@@ -82,6 +85,9 @@ pub(super) fn grid(cx: &Cx, g: Grid) -> El<App> {
             a.view_unchanged();
         }
     });
+    if top == 1 {
+        grid = grid.sticky_header_rows(1, |_| 0);
+    }
     if let Some(at) = g.chosen {
         grid = grid.active_descendant(format!("{row_key}{at}"));
     }
@@ -106,6 +112,7 @@ fn on_key(
     ev: &KeyEvent,
     key: &str,
     row_h: f32,
+    top: usize,
 ) -> bool {
     let m = ev.mods;
     if count == 0 || m.alt || m.shift {
@@ -122,7 +129,7 @@ fn on_key(
         return true;
     }
     choose(app, to);
-    // The head is the list's first row.
-    act.scroll_to_row(key, to + 1, Align::Stretch);
+    // The head, when there is one, is the list's first row.
+    act.scroll_to_row(key, to + top, Align::Stretch);
     true
 }

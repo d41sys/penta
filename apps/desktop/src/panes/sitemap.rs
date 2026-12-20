@@ -45,6 +45,14 @@ const TREE_W: f32 = 320.0;
 const TREE_H: f32 = 200.0;
 /// The tree's title strip, which the delete panel hangs from.
 const TREE_STRIP: &str = "sitemap-tree-strip";
+/// The deepest level the tree indents: a path nested deeper keeps this indent, so the label
+/// and the chevron of a row never run out of room beside the count.
+const INDENT_LEVELS: usize = 8;
+
+/// A row's start inset: one step per level of depth, up to [`INDENT_LEVELS`].
+fn indent_of(inset: f32, depth: usize) -> f32 {
+    inset + depth.min(INDENT_LEVELS) as f32 * space::LG
+}
 
 fn record_scheme(record: &TrafficRecord) -> &'static str {
     match record.scheme {
@@ -1603,7 +1611,7 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
             } else {
                 format!("/{}", node.label)
             };
-            let indent = tk.inset + (node.depth as f32) * space::LG;
+            let indent = indent_of(tk.inset, node.depth);
             let text_color = if node.in_scope {
                 t.colors.text_body
             } else {
@@ -1758,8 +1766,10 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let total = requests.len();
     let chosen_id = s.chosen_exchange();
     let room = width.max(240.0);
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let head = grid::Table::new(&ink, &REQUEST_COLS).fit(room).head();
+    let ink = grid::Ink::of(t);
+    let strip = grid::Table::new(&ink, &REQUEST_COLS)
+        .fit(room)
+        .strip(t, "sitemap-requests-strip");
 
     let req_list = list(
         "sitemap-inspector-grid",
@@ -1813,25 +1823,17 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         },
     );
 
-    let strip = ui::part::title_strip(
-        t,
-        "sitemap-requests-strip",
-        Some("Requests"),
-        Some(&ui::count_label(total, "request", "requests")),
-        None,
-        [],
-    );
     ui::part("sitemap-requests")
         .bar(strip)
-        .body([
-            head,
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "sitemap-inspector-scroll", ui::Surface::Island)
-                .child(req_list.w_full()),
-        ])
+        .body([col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "sitemap-inspector-scroll", ui::Surface::Island)
+            .child(req_list.w_full())
+            .child(col().w_full().pad_xy(Tokens::of(t).inset, space::SM).child(
+                ui::text::caption(t, ui::count_label(total, "request", "requests")).w_full(),
+            ))])
         .build(t)
 }
 
@@ -2170,6 +2172,36 @@ mod tests {
             findings,
             mime: Mime::Html,
         }
+    }
+
+    #[test]
+    fn a_path_nested_deep_keeps_its_row_indent_within_the_cap() {
+        let deep = format!("/{}", ["d"; 40].join("/"));
+        let mut s = State::default();
+        s.apply_rows(vec![row(
+            1,
+            1,
+            ("http", "127.0.0.1:54321", &deep),
+            200,
+            true,
+            0,
+        )]);
+        s.filter.text = "d".to_string();
+        s.rebuild_visible();
+        assert_eq!(s.visible.len(), 41, "the host and every folder show");
+        let last = s.visible.last().unwrap();
+        assert_eq!(last.depth, 40);
+        let cap = indent_of(0.0, INDENT_LEVELS);
+        let widest = s
+            .visible
+            .iter()
+            .map(|v| indent_of(0.0, v.depth))
+            .fold(0.0, f32::max);
+        assert_eq!(widest, cap, "no row indents past {INDENT_LEVELS} levels");
+        assert!(
+            indent_of(0.0, 3) < indent_of(0.0, 4),
+            "shallow levels still step in"
+        );
     }
 
     #[test]

@@ -79,7 +79,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         cx,
         |w| table(app, cx, Rc::clone(&listing), chosen, w),
         |_| plan(app, cx, chosen),
-        |w| chosen.map(|issue| evidence::part(app, cx, w, issue, false)),
+        |w| chosen.and_then(|issue| evidence::part(app, cx, w, issue, false)),
     )
     .w_full()
     .grow(1.0)
@@ -284,7 +284,8 @@ fn plan(app: &App, cx: &Cx, chosen: Option<&IssueRow>) -> El<App> {
             "Proof of concept",
             issue,
         ))
-        .child(verify(cx, issue));
+        .child(verify(cx, issue))
+        .children(evidence::empty(cx, issue, false));
     ui::part("findings-plan")
         .bar(strip)
         .body([run_bar(app, cx, issue), ui::divider(t), scroll])

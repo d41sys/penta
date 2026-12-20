@@ -168,6 +168,7 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
             )
         })
         .unwrap_or_default();
+    let mut files_bar = None;
     let files_body = if st.diff_busy {
         ui::loading_state(cx, "code-review-diff-loading", "Running git diff…")
     } else if let Some(err) = &st.diff_error {
@@ -206,12 +207,14 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
                     .on_press(move |s: &mut App| s.code_review.selected_diff_file = Some(idx))
             })
             .collect();
-        grid::Table::new(&ink, &DIFF_COLS).list(
+        let table = grid::Table::new(&ink, &DIFF_COLS);
+        files_bar = Some(table.strip(t, "code-review-diff-pane-strip"));
+        table.body(
             cx,
             "code-review-diff-results",
             "code-review-diff-scroll",
             rows,
-            None,
+            Some(caption),
         )
     } else {
         ui::empty_state(
@@ -222,13 +225,19 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
             None,
         )
     };
-    let files = ui::region(
-        cx,
-        "code-review-diff-pane",
-        "Changed files",
-        vec![ui::text::caption(t, caption)],
-        files_body,
-    );
+    let files = match files_bar {
+        Some(bar) => ui::part("code-review-diff-pane")
+            .bar(bar)
+            .body([files_body])
+            .build(t),
+        None => ui::region(
+            cx,
+            "code-review-diff-pane",
+            "Changed files",
+            Vec::new(),
+            files_body,
+        ),
+    };
 
     let chosen = st
         .parsed_diff

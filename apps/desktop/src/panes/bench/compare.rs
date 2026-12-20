@@ -7,7 +7,7 @@ use weft::kit::{MenuOption, Tone};
 use weft::{Builtin, Cx, El, col, row};
 use workflow::{BenchRun, CaseResult, RunComparison, compare_runs};
 
-use super::vgrid::{Cells, VGrid, vgrid};
+use super::vgrid::{Cells, VGrid, vgrid_rows};
 use super::{duration, pct, stats, usd};
 use crate::App;
 use crate::panes::comparer::{self, LineMark, SideBySideRow};
@@ -477,20 +477,28 @@ fn metrics_part(cx: &Cx, a: &BenchRun, b: &BenchRun) -> El<App> {
                 .key(format!("bench-compare-metric-{i}"))
         })
         .collect();
-    ui::part("bench-compare-metrics")
-        .title("Measures")
-        .actions([ui::tag(
+    // The warning closes the measures, toned: these scores are not the published ones.
+    let warning = row()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(Tokens::of(t).inset, space::SM)
+        .child(ui::tag(
             cx,
             "Not comparable to published scores",
             Tone::Warning,
-        )])
-        .body([table.list(
-            cx,
-            "bench-compare-metrics-table",
-            "bench-compare-metrics-scroll",
-            rows,
-            None,
-        )])
+        ));
+    ui::part("bench-compare-metrics")
+        .bar(table.strip(t, "bench-compare-metrics-strip"))
+        .body([
+            table.body(
+                cx,
+                "bench-compare-metrics-table",
+                "bench-compare-metrics-scroll",
+                rows,
+                None,
+            ),
+            warning,
+        ])
         .build(t)
 }
 
@@ -506,17 +514,7 @@ fn side_words(side: Option<workflow::CaseSide>) -> (String, Tone) {
 
 fn cases_part(app: &App, cx: &Cx, cache: &Cache, width: f32) -> El<App> {
     let t = cx.theme();
-    let part = ui::part("bench-compare-cases").title("Cases");
-    let flips = cache.cmp.flips();
-    let part = part.actions([ui::text::caption(
-        t,
-        format!(
-            "{} of {}, {} flipped",
-            cache.shown.len(),
-            cache.cmp.rows.len(),
-            flips
-        ),
-    )]);
+    let part = ui::part("bench-compare-cases");
     if cache.shown.is_empty() {
         let (title, message) = if cache.cmp.rows.is_empty() {
             ("No cases", "Neither run has a case.")
@@ -527,6 +525,7 @@ fn cases_part(app: &App, cx: &Cx, cache: &Cache, width: f32) -> El<App> {
             )
         };
         return part
+            .title("Cases")
             .body([ui::empty_state(
                 cx,
                 "bench-compare-cases-empty",
@@ -582,22 +581,36 @@ fn cases_part(app: &App, cx: &Cx, cache: &Cache, width: f32) -> El<App> {
         ]
     });
     let _ = app;
-    part.body([vgrid(
-        cx,
-        VGrid {
-            key: "bench-compare-cases-grid",
-            row_key: "bench-compare-case-",
-            label: "Cases in both runs",
-            cols: &DELTAS,
-            width: width - 2.0 * Tokens::of(cx.theme()).inset,
-            count: cache.shown.len(),
-            chosen: app.bench.compare.chosen,
-            cells,
-            choose: choose_row,
-            under_strip: Some(ui::Surface::Island),
-        },
-    )])
-    .build(t)
+    let grid_w = width - 2.0 * Tokens::of(cx.theme()).inset;
+    let strip = grid::Table::new(&grid::Ink::of(t), &DELTAS)
+        .fit(grid_w)
+        .strip(t, "bench-compare-cases-strip");
+    let words = format!(
+        "{} of {}, {} flipped",
+        cache.shown.len(),
+        cache.cmp.rows.len(),
+        cache.cmp.flips()
+    );
+    part.bar(strip)
+        .body([
+            vgrid_rows(
+                cx,
+                VGrid {
+                    key: "bench-compare-cases-grid",
+                    row_key: "bench-compare-case-",
+                    label: "Cases in both runs",
+                    cols: &DELTAS,
+                    width: grid_w,
+                    count: cache.shown.len(),
+                    chosen: app.bench.compare.chosen,
+                    cells,
+                    choose: choose_row,
+                    under_strip: Some(ui::Surface::Island),
+                },
+            ),
+            grid::note(cx, words),
+        ])
+        .build(t)
 }
 
 fn diff_part(app: &App, cx: &Cx, cache: &Cache, a: &BenchRun, b: &BenchRun) -> El<App> {
@@ -606,6 +619,7 @@ fn diff_part(app: &App, cx: &Cx, cache: &Cache, a: &BenchRun, b: &BenchRun) -> E
     let part = ui::part("bench-compare-diff").title("Conversation");
     let Some(diff) = &cache.diff else {
         return part
+            .title("Cases")
             .body([ui::empty_state(
                 cx,
                 "bench-compare-diff-empty",

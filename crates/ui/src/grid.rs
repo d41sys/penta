@@ -336,13 +336,6 @@ impl<'a> Table<'a> {
         rows: Vec<El<S>>,
         note: Option<String>,
     ) -> El<S> {
-        let tk = Tokens::of(cx.theme());
-        let note = note.filter(|n| !n.is_empty()).map(|n| {
-            col()
-                .w_full()
-                .pad_xy(tk.inset, super::space::SM)
-                .child(super::text::caption(cx.theme(), n).w_full().max_lines(4))
-        });
         col()
             .key(key)
             .w_full()
@@ -350,16 +343,69 @@ impl<'a> Table<'a> {
             .h(0.0)
             .min_h(0.0)
             .child(self.head())
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .h(0.0)
-                    .fade_scroll_y(cx, scroll_key, Surface::Island)
-                    .children(rows)
-                    .children(note),
-            )
+            .child(Self::scroll(cx, scroll_key, rows, note))
     }
+
+    /// The columns' names as a part's strip keyed `key` (goes in [`super::Part::bar`]): a list
+    /// that is a whole part has one header, never a title strip over a header row. What a title
+    /// would count goes in the list's note, under the rows.
+    pub fn strip<S>(&self, t: &Theme, key: &str) -> El<S> {
+        let ink = &self.ink;
+        let cells = self.keep.iter().enumerate().map(|(d, &i)| {
+            let c = &self.cols[i];
+            Self::sized(c, header_cell(ink, d, c.w, c.title, c.numeric))
+        });
+        strip_row(t, key, self.min_w(), cells)
+    }
+
+    /// [`Table::list`] under [`Table::strip`]: the rows and the note, no header row of its own.
+    pub fn body<S: 'static>(
+        &self,
+        cx: &Cx,
+        key: &str,
+        scroll_key: &str,
+        rows: Vec<El<S>>,
+        note: Option<String>,
+    ) -> El<S> {
+        col()
+            .key(key)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .min_h(0.0)
+            .child(Self::scroll(cx, scroll_key, rows, note))
+    }
+
+    /// The rows of a list, scrolling in `scroll_key`, `note` closing them.
+    fn scroll<S: 'static>(
+        cx: &Cx,
+        scroll_key: &str,
+        rows: Vec<El<S>>,
+        note: Option<String>,
+    ) -> El<S> {
+        let note = note.filter(|n| !n.is_empty()).map(|n| self::note(cx, n));
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, scroll_key, Surface::Island)
+            .children(rows)
+            .children(note)
+    }
+}
+
+/// What closes a list under its rows: how many it draws of how many, in a caption on the pane
+/// inset. A list whose head is the part's strip says its count here.
+pub fn note<S>(cx: &Cx, words: impl Into<String>) -> El<S> {
+    col()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(Tokens::of(cx.theme()).inset, super::space::SM)
+        .child(
+            super::text::caption(cx.theme(), words)
+                .w_full()
+                .max_lines(4),
+        )
 }
 
 /// What a press on a [`Line`] does.
@@ -412,6 +458,28 @@ pub fn head_row<S>(ink: &Ink, min_w: f32, cells: impl IntoIterator<Item = El<S>>
                 .h(1.0)
                 .fill(ink.line),
         )
+}
+
+/// A header's `cells` (see [`header_cell`]) as a part's strip keyed `key`: the strip's tint and
+/// height, no hairline. Goes in [`super::Part::bar`] in place of a title, so a part that is a
+/// table has one header. [`Table::strip`] is this for a [`Table`].
+pub fn strip_row<S>(
+    t: &Theme,
+    key: &str,
+    min_w: f32,
+    cells: impl IntoIterator<Item = El<S>>,
+) -> El<S> {
+    let tk = Tokens::of(t);
+    row()
+        .key(key)
+        .role(Role::Row)
+        .w_full()
+        .min_w(min_w)
+        .h(tk.control_h + 2.0 * super::space::XS)
+        .shrink(0.0)
+        .fill(color::strip(t))
+        .align(Align::Center)
+        .children(cells)
 }
 
 /// A row of `cells`: the selection tint when `selected`, a `tint` of its own (a highlight)

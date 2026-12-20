@@ -390,17 +390,16 @@ pub(super) fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -
             ),
         )
     } else {
-        table.list(cx, "protect-blue-table", "protect-blue-list", rows, None)
+        table.body(
+            cx,
+            "protect-blue-table",
+            "protect-blue-list",
+            rows,
+            Some(ui::count_label(visible.len(), "incident", "incidents")),
+        )
     };
     let master = ui::part("protect-blue-left")
-        .bar(ui::part::title_strip(
-            t,
-            "protect-blue-left-strip",
-            Some("Incidents"),
-            Some(&ui::count_label(visible.len(), "incident", "incidents")),
-            None,
-            [],
-        ))
+        .bar(table.strip(t, "protect-blue-left-strip"))
         .body([list])
         .build(t);
 

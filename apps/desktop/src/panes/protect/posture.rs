@@ -324,7 +324,7 @@ pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
             ),
         )
     } else {
-        table.list(
+        table.body(
             cx,
             "protect-posture-table",
             "protect-posture-scroll",
@@ -333,7 +333,7 @@ pub(super) fn view_posture(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
         )
     };
     let list_part = ui::part("protect-posture-list")
-        .title("Controls")
+        .bar(table.strip(t, "protect-posture-list-strip"))
         .body([list])
         .build(t);
 

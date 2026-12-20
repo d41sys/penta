@@ -511,12 +511,13 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
             .key("scans-task-list")
             .w_full()
             .shrink(0.0)
-            .child(table.head())
             .children(rows)
     } else {
-        table.list(cx, "scans-task-list", "scans-task-rows", rows, None)
+        table.body(cx, "scans-task-list", "scans-task-rows", rows, None)
     };
-    part.body([list]).build(t)
+    part.bar(table.strip(t, "scans-results-strip"))
+        .body([list])
+        .build(t)
 }
 
 #[cfg(test)]

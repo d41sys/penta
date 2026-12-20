@@ -140,17 +140,15 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             |_| alert(cx, selected),
             |w| {
                 selected.map(|_| {
-                    evidence::Evidence::Pair(
-                        ui::part("findings-evidence")
-                            .title("Exchange")
-                            .body([evidence::exchange_pair(
-                                app,
-                                cx,
-                                w,
-                                "This alert has no exchange recorded.",
-                            )])
-                            .build(t),
-                    )
+                    ui::part("findings-evidence")
+                        .title("Exchange")
+                        .body([evidence::exchange_pair(
+                            app,
+                            cx,
+                            w,
+                            "This alert has no exchange recorded.",
+                        )])
+                        .build(t)
                 })
             },
         )

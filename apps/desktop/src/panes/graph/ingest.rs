@@ -72,45 +72,41 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .on_change(|app: &mut App, _, v: String| app.graph.ingest_payload = v)
             .build(cx),
     ));
-    import_rows.push(
-        row()
-            .key("graph-ingest-actions")
-            .w_full()
-            .pad_xy(0.0, tk.block)
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(
-                ui::button(cx, "graph-ingest-sample", "Load sample", Kind::Ghost)
-                    .on_press(|app: &mut App, _| {
-                        let sample = app.graph.ingest_kind.sample_payload();
-                        app.graph.ingest_payload = sample.to_string();
-                    })
-                    .build(cx),
-            )
-            .child(el().grow(1.0))
-            .child(
-                ui::button(
-                    cx,
-                    "graph-ingest-run",
-                    if g.ingest_busy {
-                        "Importing…"
-                    } else {
-                        "Import"
-                    },
-                    Kind::Primary,
-                )
-                .disabled(g.ingest_busy || g.ingest_payload.trim().is_empty())
-                .on_press(|app: &mut App, _| run_ingest(app))
+    let actions = form::actions(
+        "graph-ingest-actions",
+        [
+            ui::button(cx, "graph-ingest-sample", "Load sample", Kind::Ghost)
+                .on_press(|app: &mut App, _| {
+                    let sample = app.graph.ingest_kind.sample_payload();
+                    app.graph.ingest_payload = sample.to_string();
+                })
                 .build(cx),
-            ),
+            el().grow(1.0),
+            ui::button(
+                cx,
+                "graph-ingest-run",
+                if g.ingest_busy {
+                    "Importing…"
+                } else {
+                    "Import"
+                },
+                Kind::Primary,
+            )
+            .disabled(g.ingest_busy || g.ingest_payload.trim().is_empty())
+            .on_press(|app: &mut App, _| run_ingest(app))
+            .build(cx),
+        ],
     );
-    let import = form::section(
-        cx,
-        "graph-ingest-import",
-        "Import",
-        Some("Deterministic: the same input always adds the same nodes."),
-        import_rows,
-    );
+    let import = col()
+        .w_full()
+        .child(form::section(
+            cx,
+            "graph-ingest-import",
+            "Import",
+            Some("Deterministic: the same input always adds the same nodes."),
+            import_rows,
+        ))
+        .child(actions);
 
     let enrich = form::section(
         cx,

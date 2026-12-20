@@ -85,6 +85,8 @@ pub struct State {
     pub wrap: bool,
     /// The response shows its rendered view (a half that has one) instead of a mode.
     pub render: bool,
+    /// The share of the height the request keeps when the halves stack (the divider's place).
+    split: ui::SplitState,
     open: Option<Which>,
     pub(super) request_inspector: InspectorState,
     pub(super) response_inspector: InspectorState,
@@ -97,6 +99,7 @@ impl Default for State {
             response: Mode::Pretty,
             wrap: false,
             render: false,
+            split: ui::SplitState::default(),
             open: None,
             request_inspector: InspectorState::default(),
             response_inspector: InspectorState::default(),
@@ -483,33 +486,53 @@ impl<'a> Pair<'a> {
                 halves.push(side(cx, (key, state, get), which, half, half_w, hide));
             }
         }
-        let mut inner = if stacked { col() } else { row() }.key(format!("{key}-halves"));
-        for (i, half) in halves.into_iter().enumerate() {
-            if i > 0 {
-                let rule = match (lines, stacked) {
-                    (true, true) => ui::divider(t),
-                    (true, false) => ui::vdivider(t),
-                    (false, true) => el().h(ui::DIVIDER),
-                    (false, false) => el().w(ui::DIVIDER),
-                };
-                inner = inner.child(rule.shrink(0.0).key(format!("{key}-rule")));
+        let mut halves = halves.into_iter();
+        let (first, second) = (halves.next(), halves.next());
+        let body = match (stacked, first, second) {
+            (true, Some(first), Some(second)) => {
+                // The halves share the pane's height with a divider the operator drags; under two
+                // halves' least they scroll. The height is the scroll view's of the last frame.
+                let least_each = stacked_h(t);
+                let least = count as f32 * least_each + sep;
+                let scroll = format!("{key}-pair-scroll");
+                let height = cx
+                    .scroll(&scroll)
+                    .map_or(least, |s| s.viewport.h)
+                    .max(least);
+                let split = ui::split(
+                    format!("{key}-split"),
+                    "Resize the request and the response",
+                    &state.split,
+                    (width, height),
+                )
+                .axis(ui::Axis::Vertical)
+                .min(least_each, least_each)
+                .bounds(0.05, 0.95);
+                col()
+                    .fade_scroll_y(cx, &scroll, ui::Surface::Island)
+                    .w_full()
+                    .h_full()
+                    .child(
+                        split
+                            .build(cx, first, second, move |app| &mut get(app).split)
+                            .min_h(least),
+                    )
             }
-            inner = inner.child(if stacked {
-                half.w_full().h(0.0).grow(1.0).min_h(stacked_h(t))
-            } else {
-                half.w(0.0).grow(1.0).h_full()
-            });
-        }
-        let body = if stacked {
-            // The halves share the pane's height; under two halves' least they scroll.
-            let least = count as f32 * stacked_h(t) + sep;
-            col()
-                .fade_scroll_y(cx, &format!("{key}-pair-scroll"), ui::Surface::Island)
-                .w_full()
-                .h_full()
-                .child(inner.w_full().h_full().min_h(least))
-        } else {
-            inner.w_full().h_full()
+            (_, first, second) => {
+                let mut inner = row().key(format!("{key}-halves"));
+                for (i, half) in first.into_iter().chain(second).enumerate() {
+                    if i > 0 {
+                        let rule = if lines {
+                            ui::vdivider(t)
+                        } else {
+                            el().w(ui::DIVIDER)
+                        };
+                        inner = inner.child(rule.shrink(0.0).key(format!("{key}-rule")));
+                    }
+                    inner = inner.child(half.w(0.0).grow(1.0).h_full());
+                }
+                inner.w_full().h_full()
+            }
         };
         // Flush with its region: the halves are parts (tinted strip, body; tiles in Surfaces)
         // and this holds them as one part for the split.

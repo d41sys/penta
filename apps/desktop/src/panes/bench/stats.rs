@@ -311,11 +311,17 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let st = &app.bench.stats;
     let pane_w = app.pane_width(cx, Pane::Bench);
-    let metrics_w = if size == Size::Wide {
-        pane_w - 400.0 - 1.0
-    } else {
-        pane_w
-    };
+    // The comparison beside the CI gate (over it unless the pane is wide), the divider moving
+    // the share.
+    let split = super::place(app, cx, "bench-stats-split")
+        .stack(size != Size::Wide)
+        .initial(if size == Size::Wide {
+            ((pane_w - 400.0) / pane_w.max(1.0)).clamp(0.3, 0.7)
+        } else {
+            0.6
+        })
+        .min(360.0, 320.0);
+    let metrics_w = split.layout().first.0;
     let (caption, body) = if let Some(err) = &st.paired_error {
         (
             String::new(),
@@ -438,25 +444,13 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         Vec::new(),
         gate_body(app, cx),
     );
-    if size == Size::Wide {
-        row()
-            .key("bench-paired-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(metrics.w(0.0).grow(1.0).h_full())
-            .child(ui::vdivider(t))
-            .child(gate.w(400.0).shrink(0.0).h_full())
-    } else {
-        col()
-            .key("bench-paired-body")
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .child(metrics.w_full().grow(3.0).h(0.0))
-            .child(ui::divider(t))
-            .child(gate.w_full().grow(2.0).h(0.0))
-    }
+    split
+        .build(cx, metrics, gate, |s| {
+            s.bench.splits.at("bench-stats-split")
+        })
+        .key("bench-paired-body")
+        .grow(1.0)
+        .h(0.0)
 }
 
 fn mcnemar_row(cx: &Cx, table: &grid::Table, mc: &McNemarResult) -> El<App> {

@@ -578,6 +578,11 @@ fn severity_word(sev: WsSecuritySeverity) -> &'static str {
     }
 }
 
+/// [`empty`] in place of a table: no strip of column names to head it.
+fn empty_part(key: &str, title: &str, words: &str, cx: &Cx) -> (Option<El<App>>, El<App>) {
+    (None, empty(key, title, words, cx))
+}
+
 /// An empty region: what belongs here and what to do next.
 fn empty(key: &str, title: &str, words: &str, cx: &Cx) -> El<App> {
     ui::empty_state(cx, key, title, Some(words), None)
@@ -788,35 +793,32 @@ fn unowned_row(app: &App, cx: &Cx, width: f32) -> El<App> {
         .on_press(select_unowned)
 }
 
-/// The head over the rows, which scroll under it.
+/// The rows, scrolling, `note` (how many) closing them; their head is the part's strip.
 fn table_list(
     cx: &Cx,
     key: &str,
-    head: El<App>,
     rows: usize,
+    note: String,
     key_of: impl Fn(usize) -> String + 'static,
     row_of: impl Fn(&App, &Cx, usize) -> El<App> + 'static,
 ) -> El<App> {
-    col()
-        .key(format!("{key}-table"))
-        .w_full()
-        .h_full()
-        .child(head)
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
-                .child(list(format!("{key}-rows"), rows, key_of, row_of).w_full()),
-        )
+    col().key(format!("{key}-table")).w_full().h_full().child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
+            .child(list(format!("{key}-rows"), rows, key_of, row_of).w_full())
+            .child(grid::note(cx, note)),
+    )
 }
 
-fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The connections' strip (their column names) and body; no strip when an empty state stands in.
+fn connections(app: &App, cx: &Cx, width: f32) -> (Option<El<App>>, El<App>) {
     let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let s = &app.websockets.history;
     if let Some(e) = &s.conns_error {
-        return empty(
+        return empty_part(
             "websockets-conns-error",
             "The connections could not be read",
             e,
@@ -825,14 +827,14 @@ fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
     }
     if s.connections.is_empty() && s.unowned == 0 {
         if s.reading_conns {
-            return empty(
+            return empty_part(
                 "websockets-conns-loading",
                 "Loading connections",
                 "Reading the captured WebSocket connections.",
                 cx,
             );
         }
-        return empty(
+        return empty_part(
             "websockets-conns-empty",
             "No WebSocket connections yet",
             "Start the proxy, then open a page that uses WebSockets, such as the practice lab's /ws-lab page.",
@@ -841,7 +843,7 @@ fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
     }
     let ids = shown_connections(app);
     if ids.is_empty() && s.unowned == 0 {
-        return empty(
+        return empty_part(
             "websockets-conns-hidden",
             "No connection in scope",
             "Turn off In scope only in the Filter panel to see every connection.",
@@ -851,13 +853,15 @@ fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
     let unowned = s.unowned > 0;
     let rows = ids.len() + usize::from(unowned);
     let cols = conn_cols(&ink);
-    let head = Table::new(&ink, &cols).fit(width).head();
+    let strip = Table::new(&ink, &cols)
+        .fit(width)
+        .strip(cx.theme(), "websockets-conns-strip");
     let key_ids = ids.clone();
-    table_list(
+    let body = table_list(
         cx,
         "websockets-conns",
-        head,
         rows,
+        ui::count_label(rows, "connection", "connections"),
         move |i| {
             key_ids
                 .get(i)
@@ -877,14 +881,16 @@ fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
             None if unowned => unowned_row(a, c, width),
             None => el(),
         },
-    )
+    );
+    (Some(strip), body)
 }
 
-fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The frames' strip (their column names) and body; no strip when an empty state stands in.
+fn frames(app: &App, cx: &Cx, width: f32) -> (Option<El<App>>, El<App>) {
     let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let s = &app.websockets.history;
     if s.selected_connection.is_none() && !s.no_connection {
-        return empty(
+        return empty_part(
             "websockets-frames-none",
             "No connection selected",
             "Select a connection to list its frames.",
@@ -892,7 +898,7 @@ fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
         );
     }
     if let Some(e) = &s.frames_error {
-        return empty(
+        return empty_part(
             "websockets-frames-error",
             "The frames could not be read",
             e,
@@ -901,14 +907,14 @@ fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
     }
     if s.frames.is_empty() {
         if s.reading_frames {
-            return empty(
+            return empty_part(
                 "websockets-frames-loading",
                 "Loading frames",
                 "Reading the frames of this connection.",
                 cx,
             );
         }
-        return empty(
+        return empty_part(
             "websockets-frames-empty",
             "No frames recorded",
             "Frames exchanged on this connection appear here live.",
@@ -918,7 +924,7 @@ fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
     let shown = match shown_frames(app) {
         Ok(shown) => shown,
         Err(e) => {
-            return empty(
+            return empty_part(
                 "websockets-frames-bad-search",
                 "The search is not a valid regex",
                 &e,
@@ -927,7 +933,7 @@ fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
         }
     };
     if shown.is_empty() {
-        return empty(
+        return empty_part(
             "websockets-frames-hidden",
             "No frame matches",
             "Clear the search or reset the Filter panel to see every frame.",
@@ -937,12 +943,19 @@ fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ids: Vec<i64> = shown.iter().map(|f| f.id).collect();
     let rows_ids = ids.clone();
     let cols = frame_cols(app, &ink);
-    let head = Table::new(&ink, &cols).fit(width).head();
+    let strip = Table::new(&ink, &cols)
+        .fit(width)
+        .strip(cx.theme(), "websockets-frames-strip");
+    let count = format!(
+        "{} of {}",
+        ids.len(),
+        ui::count_label(s.frames.len(), "frame", "frames")
+    );
     let table = table_list(
         cx,
         "websockets-frames",
-        head,
         ids.len(),
+        count,
         move |i| format!("ws-frame-{}", ids.get(i).copied().unwrap_or_default()),
         move |a, c, i| {
             let id = rows_ids.get(i).copied();
@@ -958,12 +971,18 @@ fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
             }
         },
     );
-    ContextMenu::new("websockets-frame-menu", table)
+    let body = ContextMenu::new("websockets-frame-menu", table)
         .items(frame_menu(app))
         .bind(&app.websockets.history.menu, |s: &mut App| {
             &mut s.websockets.history.menu
         })
-        .build(cx)
+        .build(cx);
+    (Some(strip), body)
+}
+
+/// A part's title strip, for the empty state that has no columns to name.
+fn title(key: &str, words: &str, t: &weft::Theme) -> El<App> {
+    ui::part::title_strip(t, key, Some(words), None, None, [])
 }
 
 /// The connections beside the chosen connection's frames, each a part.
@@ -980,35 +999,15 @@ pub fn tables(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App> {
     .bounds(0.2, 0.8)
     .stack(size == Size::Compact);
     let layout = split.layout();
-    let shown = shown_connections(app).len() + usize::from(s.history.unowned > 0);
-    let frames_count = if s.history.selected_connection.is_some() || s.history.no_connection {
-        shown_frames(app)
-            .ok()
-            .map(|f| format!("{} of {}", f.len(), s.history.frames.len()))
-    } else {
-        None
-    };
+    let (conns_strip, conns_body) = connections(app, cx, layout.first.0);
     let conns = ui::part("websockets-conns")
-        .bar(ui::part::title_strip(
-            t,
-            "websockets-conns-strip",
-            Some("Connections"),
-            Some(&shown.to_string()),
-            None,
-            [],
-        ))
-        .body([connections(app, cx, layout.first.0)])
+        .bar(conns_strip.unwrap_or_else(|| title("websockets-conns-strip", "Connections", t)))
+        .body([conns_body])
         .build(t);
+    let (frames_strip, frames_body) = frames(app, cx, layout.second.0);
     let frames = ui::part("websockets-frames")
-        .bar(ui::part::title_strip(
-            t,
-            "websockets-frames-strip",
-            Some("Frames"),
-            frames_count.as_deref(),
-            None,
-            [],
-        ))
-        .body([frames(app, cx, layout.second.0)])
+        .bar(frames_strip.unwrap_or_else(|| title("websockets-frames-strip", "Frames", t)))
+        .body([frames_body])
         .build(t);
     split.build(cx, conns, frames, |s| &mut s.websockets.tables_split)
 }

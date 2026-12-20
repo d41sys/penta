@@ -612,6 +612,9 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
 
     let row_h = tk.control_h;
     let (cols, kinds) = result_cols(s.shown_columns);
+    let strip = grid::Table::new(&ink, &cols)
+        .fit(width)
+        .strip(t, "intruder-results-strip");
     let (keys, shown) = (Rc::clone(&visible), Rc::clone(&visible));
     let body: El<App> = if visible.is_empty() {
         ui::empty_state(
@@ -622,7 +625,6 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             None,
         )
     } else {
-        let head = grid::Table::new(&ink, &cols).fit(width).head();
         let cols = Rc::new(cols);
         let kinds = Rc::new(kinds);
         col()
@@ -630,7 +632,6 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(head)
             .child(
                 col()
                     .w_full()
@@ -665,7 +666,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             )
     };
     let table = ui::part("intruder-results")
-        .title("Results")
+        .bar(strip)
         .body([body])
         .build(t);
 

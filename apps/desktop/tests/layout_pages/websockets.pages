@@ -87,7 +87,7 @@ press ws-frame-1
 tick 300
 settle
 == frame-menu
-secondary-press-at 1000 250
+secondary-press-at 1000 222
 tick 100
 settle
 expect websockets-frame-menu:menu:6 label = Highlight

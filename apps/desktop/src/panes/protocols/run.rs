@@ -667,7 +667,7 @@ const RESULT_COLS: [grid::Col<'static>; 7] = [
 ];
 
 /// What a run sent and what came back, a row each, and the chosen row's reply as bytes.
-pub(super) fn results_view(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn results_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let t = cx.theme();
     let run = &app.dynamic_re.protocols.run;
     if let Some(e) = &run.error {
@@ -745,11 +745,9 @@ pub(super) fn results_view(app: &App, cx: &Cx) -> El<App> {
     };
     let dump = hex_dump(&r.reply);
     let version = ui::text_version(&dump);
-    col()
+    let reply = col()
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(col().w_full().grow(2.0).h(0.0).child(table))
+        .h_full()
         .child(
             ui::strip(cx, "protocols-reply-strip").child(ui::text::body_strong(
                 t,
@@ -766,7 +764,20 @@ pub(super) fn results_view(app: &App, cx: &Cx) -> El<App> {
                 .grow(1.0)
                 .h(0.0)
                 .child(ui::code_view("protocols-reply", dump, version).build(cx)),
-        )
+        );
+    // The results over the chosen reply, the divider moving the share.
+    ui::split(
+        "protocols-reply-split",
+        "Resize the results and the reply",
+        &app.dynamic_re.protocols.splits.get("protocols-reply-split"),
+        span,
+    )
+    .over(0.6)
+    .build(cx, table, reply, |s| {
+        s.dynamic_re.protocols.splits.at("protocols-reply-split")
+    })
+    .grow(1.0)
+    .h(0.0)
 }
 
 /// `bytes` as a dump, 16 to a line: offset, hex, text.

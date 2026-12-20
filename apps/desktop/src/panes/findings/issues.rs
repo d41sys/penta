@@ -535,7 +535,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             |w| {
                 issue
                     .filter(|_| f.draft.is_none())
-                    .map(|issue| evidence::part(app, cx, w, issue, true))
+                    .and_then(|issue| evidence::part(app, cx, w, issue, true))
             },
         )
         .w_full()
