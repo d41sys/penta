@@ -185,6 +185,7 @@ impl NativeEngine for BrowserSession {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web"]),
             targets: vec![TargetParam {
                 name: "url".to_string(),
                 kind: TargetKind::Url,

@@ -647,6 +647,7 @@ impl ToolHost for BigOutput {
                 reaches_target: false,
                 writes_workspace: false,
             },
+            tags: Vec::new(),
             origin: plugins::ToolOrigin::Native,
             targets: Vec::new(),
         }]

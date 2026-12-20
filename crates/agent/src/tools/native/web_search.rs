@@ -98,6 +98,7 @@ impl NativeEngine for WebSearch {
                 writes_workspace: false,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["core"]),
             targets: Vec::new(),
         }
     }

@@ -38,6 +38,7 @@ impl NativeEngine for IacScan {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["code", "cloud"]),
             targets: Vec::new(),
         }
     }

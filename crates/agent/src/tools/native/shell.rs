@@ -131,6 +131,7 @@ impl NativeEngine for ShellExec {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["core"]),
             targets: Vec::new(),
         }
     }

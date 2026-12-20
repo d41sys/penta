@@ -116,6 +116,7 @@ impl NativeEngine for ExchangeView {
                 writes_workspace: false,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web", "api"]),
             targets: Vec::new(),
         }
     }
@@ -239,6 +240,7 @@ impl NativeEngine for ExchangeReplay {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web", "api"]),
             targets: vec![TargetParam {
                 name: "url".to_string(),
                 kind: TargetKind::Url,

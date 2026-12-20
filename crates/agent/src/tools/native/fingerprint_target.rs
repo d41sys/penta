@@ -252,6 +252,7 @@ impl NativeEngine for FingerprintTarget {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web", "api"]),
             targets: Vec::new(),
         }
     }

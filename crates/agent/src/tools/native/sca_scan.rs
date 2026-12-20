@@ -85,6 +85,7 @@ impl NativeEngine for ScaScan {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["code", "cloud"]),
             targets: Vec::new(),
         }
     }

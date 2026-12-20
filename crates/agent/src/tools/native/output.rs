@@ -110,6 +110,7 @@ impl NativeEngine for ReadOutput {
                 writes_workspace: false,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["core"]),
             targets: Vec::new(),
         }
     }
