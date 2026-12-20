@@ -496,6 +496,8 @@ impl CallbackCatcher {
     }
 }
 
+const AIMED_AT_CATCHER: &str = "the request is aimed at the callback catcher itself, so a callback would prove nothing; send it to the target";
+
 const OAST_URL: &str = "{{OAST_URL}}";
 const OAST_HOST: &str = "{{OAST_HOST}}";
 const OAST_TOKEN: &str = "{{OAST_TOKEN}}";
@@ -523,10 +525,7 @@ impl CallbackProbe<'_> {
                 .is_some_and(|(host, _)| host == zone || host.ends_with(&format!(".{zone}")))
         });
         if aims_at_catcher(&self.http_base, &sent.url) || at_zone {
-            return Err(VerifyError::InvalidSpec(
-                "the request is aimed at the callback catcher itself, so a callback would prove nothing; send it to the target"
-                    .to_string(),
-            ));
+            return Err(VerifyError::InvalidSpec(AIMED_AT_CATCHER.to_string()));
         }
         Ok(sent)
     }
@@ -548,6 +547,30 @@ impl CallbackProbe<'_> {
         })
     }
 
+    /// Whether a request that will dial one of `peers` would reach the catcher itself. The
+    /// names a URL can use for this machine are endless, so this compares what the name
+    /// resolved to with the catcher's address: the same ip and port, or any address of this
+    /// machine when the catcher is on one (it may be bound to all interfaces).
+    async fn refuses_peer(&self, peers: &[std::net::SocketAddr]) -> bool {
+        let Some((host, port)) = authority_of(&self.http_base) else {
+            return false;
+        };
+        let catcher_ips: Vec<IpAddr> = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![canonical_ip(ip)],
+            Err(_) => tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(|addrs| addrs.map(|a| canonical_ip(a.ip())).collect())
+                .unwrap_or_default(),
+        };
+        peers.iter().any(|peer| {
+            let ip = canonical_ip(peer.ip());
+            peer.port() == port
+                && catcher_ips
+                    .iter()
+                    .any(|c| *c == ip || (is_local_ip(*c) && is_local_ip(ip)))
+        })
+    }
+
     /// The callbacks for `token`, waiting up to `wait` for the first.
     async fn hits(&self, token: &str, wait: Duration) -> Result<Vec<CallbackHit>, VerifyError> {
         let started = Instant::now();
@@ -564,20 +587,39 @@ impl CallbackProbe<'_> {
     }
 }
 
-/// `host` and port of `url`, lower-case, with the scheme's default port.
+/// `ip` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) turned into the IPv4 address.
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// `host` and port of `url`: an IP address in canonical form, or a lower-case name without a
+/// trailing dot, and the scheme's default port when none is given.
 fn authority_of(url: &str) -> Option<(String, u16)> {
     let u = Url::parse(url).ok()?;
-    Some((
-        u.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase(),
-        u.port_or_known_default()?,
-    ))
+    let host = match u.host()? {
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => canonical_ip(IpAddr::V6(ip)).to_string(),
+        url::Host::Domain(name) => name.trim_end_matches('.').to_ascii_lowercase(),
+    };
+    Some((host, u.port_or_known_default()?))
 }
 
 fn is_loopback_name(host: &str) -> bool {
     host == "localhost"
+        || host.ends_with(".localhost")
         || host
             .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+            .is_ok_and(|ip| canonical_ip(ip).is_loopback() || ip.is_unspecified())
+}
+
+/// Whether `ip` is an address of this machine: loopback, or one an interface holds (a socket
+/// can bind to it).
+fn is_local_ip(ip: IpAddr) -> bool {
+    let ip = canonical_ip(ip);
+    ip.is_loopback() || ip.is_unspecified() || std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
 /// Whether `url` points at the catcher whose callback base is `http_base`: the same host and
@@ -731,6 +773,19 @@ pub async fn send_limited(
     proxy_url: Option<&str>,
     max_bytes: usize,
 ) -> Result<Observation, VerifyError> {
+    send_guarded(policy, req, proxy_url, max_bytes, None).await
+}
+
+/// [`send_limited`] that also refuses to dial the callback catcher of `catcher`, judged on the
+/// addresses the host name resolved to when the connection is made. Through an upstream proxy
+/// the proxy resolves the name, so only the check on the URL applies.
+async fn send_guarded(
+    policy: &ScopePolicy,
+    req: &PocRequest,
+    proxy_url: Option<&str>,
+    max_bytes: usize,
+    catcher: Option<&CallbackProbe<'_>>,
+) -> Result<Observation, VerifyError> {
     let method_str = req.method.trim().to_ascii_uppercase();
     if method_str.is_empty() {
         return Err(VerifyError::InvalidSpec(
@@ -818,6 +873,11 @@ pub async fn send_limited(
             return Err(VerifyError::PolicyDenied(
                 "DNS pinning returned no allowed addresses".to_string(),
             ));
+        }
+        if let Some(probe) = catcher
+            && probe.refuses_peer(&pinned).await
+        {
+            return Err(VerifyError::InvalidSpec(AIMED_AT_CATCHER.to_string()));
         }
         builder = builder.no_proxy();
         if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
@@ -937,7 +997,14 @@ async fn sample(
         let probe = probe.ok_or(VerifyError::NoCallbackCatcher)?;
         let token = proxy::generate_oast_identifier();
         let sent = probe.request_for(req, &token)?;
-        let mut obs = send_once(policy, &sent, proxy_url).await?;
+        let mut obs = send_guarded(
+            policy,
+            &sent,
+            proxy_url,
+            MAX_POC_RESPONSE_BYTES,
+            Some(probe),
+        )
+        .await?;
         obs.callbacks = probe.hits(&token, wait).await?;
         all.push(obs);
     }
@@ -2033,5 +2100,85 @@ mod tests {
         assert!(slot.is_catcher_url("http://localhost:9/"));
         assert!(!slot.is_catcher_url("http://127.0.0.1:10/"));
         assert!(!CallbackCatcher::default().is_catcher_url("http://127.0.0.1:9/"));
+    }
+
+    #[test]
+    fn every_spelling_of_the_catcher_host_is_recognised_lexically() {
+        let base = "http://127.0.0.1:4000/cb";
+        for url in [
+            "http://127.0.0.1:4000/x",
+            "http://[::ffff:127.0.0.1]:4000/x",
+            "http://[::ffff:7f00:1]:4000/x",
+            "http://localhost:4000/x",
+            "http://localhost.:4000/x",
+            "http://app.localhost:4000/x",
+            "http://2130706433:4000/x",
+            "http://127.1:4000/x",
+        ] {
+            assert!(aims_at_catcher(base, url), "{url}");
+        }
+        assert!(!aims_at_catcher(base, "http://127.0.0.1:4001/x"));
+        assert!(!aims_at_catcher(base, "http://203.0.113.9:4000/x"));
+        // A mapped catcher address is the same address.
+        assert!(aims_at_catcher(
+            "http://[::ffff:127.0.0.1]:4000/cb",
+            "http://127.0.0.1:4000/"
+        ));
+    }
+
+    #[tokio::test]
+    async fn what_a_name_resolved_to_is_compared_with_the_catchers_address() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let probe = |base: &str| CallbackProbe {
+            store: &store,
+            http_base: base.to_string(),
+            dns_zone: None,
+        };
+        let at = |s: &str| -> std::net::SocketAddr { s.parse().unwrap_or_else(|_| unreachable!()) };
+        let local = probe("http://127.0.0.1:4000/cb");
+        // A host name that resolved to loopback, plain or mapped, on the catcher's port.
+        assert!(local.refuses_peer(&[at("127.0.0.1:4000")]).await);
+        assert!(local.refuses_peer(&[at("[::ffff:127.0.0.1]:4000")]).await);
+        assert!(
+            local
+                .refuses_peer(&[at("203.0.113.1:80"), at("127.0.0.2:4000")])
+                .await
+        );
+        assert!(!local.refuses_peer(&[at("127.0.0.1:4001")]).await);
+        assert!(!local.refuses_peer(&[at("203.0.113.1:4000")]).await);
+        // A catcher bound to all interfaces is reached through any address of this machine.
+        let wide = probe("http://0.0.0.0:4000/cb");
+        assert!(wide.refuses_peer(&[at("127.0.0.1:4000")]).await);
+        // A catcher on a remote address is reached only through that address.
+        let remote = probe("http://203.0.113.7:4000/cb");
+        assert!(remote.refuses_peer(&[at("203.0.113.7:4000")]).await);
+        assert!(!remote.refuses_peer(&[at("127.0.0.1:4000")]).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_request_that_dials_the_catcher_is_refused_before_it_is_sent() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let catcher = catcher(&store).await?;
+        let probe = CallbackProbe {
+            store: &store,
+            http_base: catcher.callback_base(),
+            dns_zone: None,
+        };
+        let policy = ScopePolicy::new(
+            vec!["127.0.0.1".to_string(), "::ffff:7f00:1".to_string()],
+            vec![],
+            true,
+        );
+        let at = catcher.listen_addr;
+        // The same address under a spelling the lexical check never sees is still dialled.
+        let req = get(format!("http://[::ffff:7f00:1]:{}/cb/x", at.port()));
+        let refused = send_guarded(&policy, &req, None, 1024, Some(&probe)).await;
+        assert!(
+            matches!(&refused, Err(VerifyError::InvalidSpec(m)) if m.contains("catcher itself")),
+            "{refused:?}"
+        );
+        assert!(store.list_oast_callbacks(10)?.is_empty());
+        Ok(())
     }
 }
