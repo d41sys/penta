@@ -1017,9 +1017,11 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
             .titlebar(),
     );
     // The content is centred on the window's buttons: what a taller bar (a larger UI font)
-    // adds goes below it.
+    // adds goes below it. Any room of the bar no control takes (its padding, the gaps between
+    // its parts) moves the window and zooms it on a double click.
     row()
         .key("shell-topbar")
+        .titlebar()
         .w_full()
         .h(tk.bar_h)
         .shrink(0.0)
