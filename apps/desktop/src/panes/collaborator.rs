@@ -3565,14 +3565,21 @@ mod tests {
             .await
             .unwrap();
 
-        // Drive the test mail until it waits on the network, then leave it in flight.
-        let mut in_flight = Box::pin(host.collaborator_smtp_test());
-        assert!(
-            tokio::time::timeout(std::time::Duration::ZERO, &mut in_flight)
-                .await
-                .is_err(),
-            "the test mail is still being sent"
-        );
+        // Drive a test mail until it waits on the network, then leave it in flight. On a fast
+        // machine the whole exchange with the listener can finish in that first step: send
+        // another.
+        let mut finished = Vec::new();
+        let in_flight = loop {
+            let mut mail = Box::pin(host.collaborator_smtp_test());
+            match tokio::time::timeout(std::time::Duration::ZERO, &mut mail).await {
+                Err(_) => break mail,
+                Ok(done) if finished.len() < 20 => finished.push(done.map(|(to, _)| to)),
+                Ok(done) => panic!(
+                    "no test mail stayed in flight: {:?}, {finished:?}",
+                    done.map(|(to, _)| to)
+                ),
+            }
+        };
         let stopped = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             host.collaborator_smtp_stop(),

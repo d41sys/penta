@@ -834,12 +834,12 @@ mod tests {
     use settings::terminal::TerminalPrefs;
     use weft::{CornerStyle, Density, Runtime, Scheme};
 
-    use super::prefs::{load_noise_profile, save_noise_profile};
+    use super::prefs::save_noise_profile;
     use super::{Section, load, open_section, terminal_launch};
     use crate::App;
     use crate::backend::approval_gate;
     use crate::backend::workspace_catalog::create_workspace_dir;
-    use crate::host::Host;
+    use crate::host::{Host, load_noise_profile};
     use crate::panes::Pane;
     use crate::shell::appearance::{Appearance, TabsPlace, ThemePref};
     use ui::theme::Accent;
@@ -1786,6 +1786,21 @@ mod tests {
         assert_eq!(load_noise_profile(&store), NoiseProfile::Quiet);
         save_noise_profile(&store, NoiseProfile::Aggressive).unwrap();
         assert_eq!(load_noise_profile(&store), NoiseProfile::Aggressive);
+    }
+
+    #[test]
+    fn a_reopened_workspace_paces_with_its_saved_noise_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        {
+            let host = Host::open(&dir).unwrap();
+            save_noise_profile(&host.store, NoiseProfile::Quiet).unwrap();
+        }
+        let host = Host::open(&dir).unwrap();
+        let profile = host
+            .runtime
+            .block_on(async { host.pacer.lock().await.profile() });
+        assert_eq!(profile, NoiseProfile::Quiet);
     }
 
     #[test]
