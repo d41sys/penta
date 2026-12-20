@@ -176,6 +176,13 @@ press shell-avatar-about
 tick 100
 settle
 expect shell-about w > 300
+# A dialog leaves the header to the window: its edges and its tools move and zoom it; the
+# dialog itself and the page under its dim do not.
+expect-titlebar 2 20 yes
+expect-titlebar 1507 20 yes
+expect-titlebar 1450 20 yes
+expect-titlebar 756 475 no
+expect-titlebar 20 600 no
 press shell-about:close
 tick 300
 settle
