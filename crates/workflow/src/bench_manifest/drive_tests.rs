@@ -151,6 +151,7 @@ pub(super) fn backend(addr: SocketAddr) -> Arc<HttpLlmBackend> {
                 base_url: format!("http://{addr}/v1/chat/completions"),
                 model: "fake-model".into(),
                 limits_override: None,
+                capabilities: agent::ModelCapabilities::default(),
             },
             None,
         )

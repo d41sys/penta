@@ -70,6 +70,7 @@ fn event_kind(event: &AgentRunEvent) -> &'static str {
         AgentRunEvent::Compacted(_) => "compacted",
         AgentRunEvent::Tainted { .. } => "tainted",
         AgentRunEvent::Notice { .. } => "notice",
+        AgentRunEvent::ModelRefused { .. } => "model_refused",
         AgentRunEvent::ToolDeferred { .. } => "tool_deferred",
         AgentRunEvent::ApprovalResolved { .. } => "approval_resolved",
         AgentRunEvent::WaitingApproval { .. } => "waiting_approval",

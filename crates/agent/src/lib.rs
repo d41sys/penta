@@ -29,6 +29,7 @@ pub mod poc_intake;
 pub mod pool;
 pub mod pricing;
 pub mod proof_gate;
+pub mod refusal;
 pub mod refute;
 pub mod repro;
 pub mod routing;
@@ -111,27 +112,29 @@ pub use lesson_gate::{
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
 pub use llm::{
-    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ModelRouter,
-    ReasoningEffort, TaskTier,
+    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelCapabilities, ModelLimits, ModelProfile,
+    ModelRouter, ReasoningEffort,
 };
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
-    MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
+    MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, RefusalRecord, SseStreamParser,
+    StreamCallback,
 };
 pub use pricing::{Price, price_for};
 pub use proof_gate::{
     DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedProof, ParsedSubmission,
     parse_retest, parse_submission, submit_finding,
 };
+pub use refusal::{Refusal, RefusalKind, detect_refusal};
 pub use refute::{
     EvidenceItem, PocSpec, REFUTE_POLICY_KV, RefutationPacket, RefuteError, RefuteOptions,
     RefutePolicy, RefuterConfig, ReviewError, SUBMIT_VERDICT_TOOL, SubmittedVerdict, build_packet,
     record_failed_review, refute_finding, review_stored_finding,
 };
 pub use routing::{
-    BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
-    ProposalState, SessionBranch, SessionBranchTree,
+    BranchError, BranchTurn, MIN_AGENT_CONTEXT_TOKENS, ModelRole, ModelRoleRouting,
+    PlaybookRefinementProposal, ProposalState, RoleError, SessionBranch, SessionBranchTree,
 };
 pub use self_debug::{
     ASSISTANT_MEMORY_DIR, AppDiagnosticSnapshot, AssistantMemoryStore, AssistantPrefs,
@@ -407,6 +410,7 @@ mod tests {
                 base_url: format!("http://{llm_addr}/v1/chat/completions"),
                 model: "gpt-test".to_string(),
                 limits_override: None,
+                capabilities: crate::llm::ModelCapabilities::default(),
             },
             Some("sk-test".to_string()),
         );

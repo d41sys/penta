@@ -1317,6 +1317,7 @@ dependencies = [
  "proxy",
  "re",
  "remote",
+ "serde",
  "serde_json",
  "settings",
  "tar",

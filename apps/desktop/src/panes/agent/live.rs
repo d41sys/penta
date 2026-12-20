@@ -95,6 +95,8 @@ fn provider_entry(id: &str, model: &str, addr: SocketAddr) -> LlmProvider {
         base_url: format!("http://{addr}/v1/chat/completions"),
         model: model.to_string(),
         fallback: false,
+        capabilities: agent::ModelCapabilities::default(),
+        limits: None,
     }
 }
 

@@ -83,6 +83,7 @@ pub fn http_backend(
             base_url: base_url.to_string(),
             model: model.to_string(),
             limits_override: None,
+            capabilities: agent::ModelCapabilities::default(),
         },
         api_key_env.and_then(|name| std::env::var(name).ok()),
     )

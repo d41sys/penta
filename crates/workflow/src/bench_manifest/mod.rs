@@ -12,6 +12,7 @@ pub mod compose_safety;
 pub mod drive;
 pub mod import;
 pub mod lifecycle;
+pub mod model_matrix;
 pub mod records;
 pub mod run;
 pub mod whitebox;
@@ -27,6 +28,7 @@ use url::Url;
 pub use drive::{Job, JobOutcome, OnAttempt, RunBudget, TargetLifecycle, resolve_targets, run_job};
 pub use import::{ImportFormat, ImportReport, SkippedItem, import_benchmark};
 pub use lifecycle::{ComposeRunner, EnvKind, EnvVar, LifecycleError, PolicyComposeRunner};
+pub use model_matrix::{ModelComparison, ModelRow};
 pub use records::{
     Loaded, MAX_RUNS, RUNS_KV, decode, encode, fit_transcripts, load_runs, save_runs,
 };

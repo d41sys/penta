@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use agent::{LlmPoolEntry, LlmProviderKind};
+use agent::{LlmPool, LlmPoolEntry, LlmProviderKind, ModelCapabilities, ModelLimits, ModelRole};
 use domain::WorkspaceStore;
 use policy::{ShellLaunch, resolve_shell_launch};
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,12 @@ pub(crate) struct LlmProvider {
     /// Tried, in list order, when the default provider fails (401/402/429/5xx).
     #[serde(default)]
     pub fallback: bool,
+    /// What the model can do; blank fields follow a guess from the model name and URL.
+    #[serde(default)]
+    pub capabilities: ModelCapabilities,
+    /// Context window and reply cap, when the built-in table has the wrong ones.
+    #[serde(default)]
+    pub limits: Option<ModelLimits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +91,7 @@ const fn sandbox_on() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AgentSettings {
     pub providers: Vec<LlmProvider>,
@@ -99,8 +105,30 @@ pub(crate) struct AgentSettings {
     /// The provider the coordinator and the code, binary and AI specialists use; empty uses
     /// the run's own model.
     pub reasoning_provider: String,
+    /// The provider for quick, cheap work (the `/btw` explainer); empty uses the run's own
+    /// model.
+    pub smol_provider: String,
+    /// A model that declines a step hands it to the next provider. On by default.
+    pub refusal_failover: bool,
     /// Autonomous runs start a coordinator that delegates to specialists. Off by default.
     pub use_specialists: bool,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            providers: Vec::new(),
+            default_provider: String::new(),
+            acp_agents: Vec::new(),
+            default_acp_agent: String::new(),
+            offline_intel: false,
+            reviewer_provider: String::new(),
+            reasoning_provider: String::new(),
+            smol_provider: String::new(),
+            refusal_failover: true,
+            use_specialists: false,
+        }
+    }
 }
 
 impl AgentSettings {
@@ -146,6 +174,26 @@ pub(crate) struct LlmConfigPayload {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
+    pub capabilities: ModelCapabilities,
+    pub limits: Option<ModelLimits>,
+}
+
+impl LlmConfigPayload {
+    /// The first entry of a failover pool for this provider.
+    pub(crate) fn pool_entry(&self) -> LlmPoolEntry {
+        LlmPoolEntry {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            provider: self.provider.into(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            api_key: (!self.api_key.trim().is_empty()).then(|| self.api_key.clone()),
+            enabled: true,
+            priority: 0,
+            limits_override: self.limits,
+            capabilities: self.capabilities,
+        }
+    }
 }
 
 struct AgentPreset {
@@ -349,6 +397,8 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         base_url: "http://127.0.0.1:11434/v1/chat/completions".to_string(),
         model: "llama3.1".to_string(),
         fallback: false,
+        capabilities: ModelCapabilities::default(),
+        limits: None,
     }];
     if let Ok(Some(raw)) = store.get_kv(LEGACY_POOL_KEY)
         && let Ok(legacy) = serde_json::from_str::<Vec<LlmPoolEntry>>(&raw)
@@ -364,6 +414,8 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
             base_url: entry.base_url,
             model: entry.model,
             fallback: entry.enabled,
+            capabilities: entry.capabilities,
+            limits: entry.limits_override,
         }));
     }
     let acp_agents: Vec<AcpAgentConfig> = detected
@@ -387,6 +439,8 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         offline_intel: false,
         reviewer_provider: String::new(),
         reasoning_provider: String::new(),
+        smol_provider: String::new(),
+        refusal_failover: true,
         use_specialists: false,
     }
 }
@@ -593,6 +647,8 @@ pub(crate) fn llm_config(
         base_url: provider.base_url.clone(),
         model: provider.model.clone(),
         api_key,
+        capabilities: provider.capabilities,
+        limits: provider.limits,
     }))
 }
 
@@ -611,6 +667,8 @@ pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<Ll
     if let Some(saved) = settings.providers.iter().find(|p| is_primary(p)) {
         primary.id.clone_from(&saved.id);
         primary.name.clone_from(&saved.name);
+        primary.capabilities = saved.capabilities;
+        primary.limits_override = saved.limits;
     }
     let fallbacks: Vec<LlmPoolEntry> = settings
         .providers
@@ -626,10 +684,20 @@ pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<Ll
             api_key: secrets.get(&provider_key_slot(&p.id)).cloned(),
             enabled: true,
             priority,
-            limits_override: None,
+            limits_override: p.limits,
+            capabilities: p.capabilities,
         })
         .collect();
     std::iter::once(primary).chain(fallbacks).collect()
+}
+
+/// The failover pool of `entries` for `role`: a model that cannot serve the role is skipped,
+/// and a refusal moves on to the next one unless Settings turned that off.
+pub(crate) fn llm_pool(host: &Host, entries: Vec<LlmPoolEntry>, role: ModelRole) -> LlmPool {
+    let refusal_failover = load_settings(host).map_or(true, |s| s.refusal_failover);
+    LlmPool::new(entries, host.llm_breakers.clone())
+        .with_role(role)
+        .with_refusal_failover(refusal_failover)
 }
 
 /// Return the operator-configured environment variables for `agent` from the owner-only secrets file.
@@ -673,6 +741,8 @@ mod tests {
             base_url: url.into(),
             model: "m".into(),
             fallback: false,
+            capabilities: ModelCapabilities::default(),
+            limits: None,
         };
         let configured = [
             provider("https://api.mistral.ai/v1/chat/completions"),
@@ -701,6 +771,8 @@ mod tests {
                 base_url: "https://api.example/v1/chat/completions".into(),
                 model: "gpt".into(),
                 fallback: false,
+                capabilities: ModelCapabilities::default(),
+                limits: None,
             }],
             default_provider: "p1".into(),
             acp_agents: vec![AcpAgentConfig {
@@ -715,8 +787,41 @@ mod tests {
             offline_intel: false,
             reviewer_provider: String::new(),
             reasoning_provider: String::new(),
+            smol_provider: String::new(),
+            refusal_failover: true,
             use_specialists: false,
         }
+    }
+
+    #[test]
+    fn model_capabilities_round_trip_and_older_files_keep_failover_on() {
+        let old: AgentSettings = serde_json::from_str(
+            r#"{"providers":[{"id":"p1","name":"Main","kind":"openai","base_url":"https://a.test/v1","model":"m"}],"default_provider":"p1"}"#,
+        )
+        .expect("a file from before capabilities");
+        assert!(
+            old.refusal_failover,
+            "refusal failover is on unless turned off"
+        );
+        assert_eq!(old.providers[0].capabilities, ModelCapabilities::default());
+        assert!(old.smol_provider.is_empty());
+
+        let mut settings = sample_settings();
+        settings.refusal_failover = false;
+        settings.smol_provider = "p1".into();
+        settings.providers[0].capabilities = ModelCapabilities {
+            tool_calling: Some(false),
+            offensive_suitable: true,
+            ..ModelCapabilities::default()
+        };
+        settings.providers[0].limits = Some(ModelLimits {
+            context_tokens: 64_000,
+            max_output_tokens: 4096,
+        });
+        let back: AgentSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).expect("serialises"))
+                .expect("reads back");
+        assert_eq!(back, settings);
     }
 
     #[test]

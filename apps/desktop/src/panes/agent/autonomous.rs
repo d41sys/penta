@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
-    AutonomousContext, AutonomousRunOptions, ContextDocument, LlmPool, LlmPoolEntry,
-    LlmProviderKind, PlaybookSkill, StopReason, ToolApproval, ToolApprover, ToolCall, ToolDecision,
+    AutonomousContext, AutonomousRunOptions, ContextDocument, LlmPoolEntry, LlmProviderKind,
+    ModelRole, PlaybookSkill, StopReason, ToolApproval, ToolApprover, ToolCall, ToolDecision,
     list_playbook_skills, run_autonomous_loop_with_options,
 };
 use agent::{ToolGateOutcome, decide_tool_call, evaluate_tool_gate};
@@ -779,17 +779,7 @@ pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result
     };
     match settings::llm_config(host, id)? {
         Some(cfg) => Ok(Resolved {
-            entry: LlmPoolEntry {
-                id: cfg.id.clone(),
-                name: cfg.name.clone(),
-                provider: cfg.provider.into(),
-                base_url: cfg.base_url,
-                model: cfg.model,
-                api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key),
-                enabled: true,
-                priority: 0,
-                limits_override: None,
-            },
+            entry: cfg.pool_entry(),
             name: cfg.name,
             kind: cfg.provider,
         }),
@@ -808,6 +798,7 @@ pub(super) fn resolve_provider(host: &Host, backend: Option<&Backend>) -> Result
                 enabled: true,
                 priority: 0,
                 limits_override: None,
+                capabilities: agent::ModelCapabilities::default(),
             },
             name: "Ollama".to_string(),
             kind: LlmKind::Ollama,
@@ -1068,6 +1059,13 @@ fn record_event(
             at_ms: now_ms(),
             text: message,
         }),
+        AgentRunEvent::ModelRefused { model, next, .. } => task.push(AgentEntry::Assistant {
+            at_ms: now_ms(),
+            text: match next {
+                Some(next) => format!("{model} declined this step; {next} took it over."),
+                None => format!("{model} declined this step and no other model was left to try."),
+            },
+        }),
     }
 }
 
@@ -1157,7 +1155,7 @@ async fn run_autonomous_task(req: RunRequest) {
         None
     };
     let entries = settings::llm_pool_entries(&host, entry);
-    let pool = LlmPool::new(entries, host.llm_breakers.clone())
+    let pool = settings::llm_pool(&host, entries, ModelRole::Default)
         .with_reasoning_effort(plan.setup.effort.reasoning());
 
     let config = run_config(
