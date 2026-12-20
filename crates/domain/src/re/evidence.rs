@@ -130,7 +130,10 @@ pub struct DecompileEvidence {
     pub inferred: Vec<String>,
     /// What is read from the file.
     pub observed: Vec<String>,
-    pub lines: PagedReResult<EvidenceLine>,
+    /// The pseudo-C lines of the page, as text.
+    pub lines: PagedReResult<String>,
+    /// What each line of `lines.items` is read from, in the same order and of the same length.
+    pub evidence: Vec<EvidenceLine>,
 }
 
 const ASSUMES: [&str; 3] = [
@@ -247,7 +250,7 @@ impl Binary {
         let total = d.lines.len();
         let start = q.offset.min(total);
         let end = start.saturating_add(q.limit).min(total);
-        let items = (start..end)
+        let evidence: Vec<EvidenceLine> = (start..end)
             .map(|i| {
                 let text = d.lines[i].clone();
                 let Some(src) = d.sources[i] else {
@@ -293,9 +296,10 @@ impl Binary {
                 offset: q.offset,
                 limit: q.limit,
                 has_more: end < total,
-                items,
+                items: evidence.iter().map(|l| l.text.clone()).collect(),
                 binary_blake3: self.blake3.clone(),
             },
+            evidence,
         })
     }
 }

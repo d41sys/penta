@@ -459,7 +459,7 @@ pub(super) fn tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "re_decompile",
-            "description": format!("Structured pseudo-C of the function holding an address, paged by line. Loops and if/else are recovered where the graph allows; anything else is a labelled goto. Calls show the callee's name and string literals are inlined, but there are no types, variables or call arguments, and instructions without a translation appear as __asm(\"...\"). Each line carries addr, size, bytes and file_offset of the lowest instruction it comes from (none for braces and labels; source_is says when the line merges several instructions). The answer has status complete or partial with partial_reasons (indirect jumps, untranslated instructions, cut functions), the names' named_by (user, import, symbol_table, heuristic), and which keys are inferred and which are observed. {paged_note}"),
+            "description": format!("Structured pseudo-C of the function holding an address, paged by line. Loops and if/else are recovered where the graph allows; anything else is a labelled goto. Calls show the callee's name and string literals are inlined, but there are no types, variables or call arguments, and instructions without a translation appear as __asm(\"...\"). `lines.items` are the pseudo-C lines as text; the parallel `evidence` array (same length and order) gives, per line, addr, size, bytes and file_offset of the lowest instruction it comes from (none for braces and labels; source_is says when the line merges several instructions). The answer has status complete or partial with partial_reasons (indirect jumps, untranslated instructions, cut functions), the names' named_by (user, import, symbol_table, heuristic), and which keys are inferred and which are observed. {paged_note}"),
             "inputSchema": schema(&["handle", "address"], props(vec![
                 ("handle", handle_prop()),
                 ("address", address_prop("Function start or an address inside the function.")),
@@ -1164,7 +1164,7 @@ mod tests {
             .as_array()
             .ok_or("dec")?
             .iter()
-            .filter_map(|l| l["text"].as_str())
+            .filter_map(Value::as_str)
             .collect();
         let text = text.join("\n");
         assert!(text.contains("rdi = \"tool fixture\";"), "{text}");
@@ -1283,9 +1283,15 @@ mod tests {
         )?;
         assert_eq!(dec["status"], "complete");
         assert_eq!(dec["function"]["named_by"], "symbol_table");
-        let call = dec["lines"]["items"]
+        // `lines.items` stays plain strings; `evidence` is parallel to it.
+        assert_eq!(
+            dec["lines"]["items"].as_array().map(Vec::len),
+            dec["evidence"].as_array().map(Vec::len)
+        );
+        assert!(dec["lines"]["items"][0].is_string());
+        let call = dec["evidence"]
             .as_array()
-            .ok_or("lines")?
+            .ok_or("evidence")?
             .iter()
             .find(|l| {
                 l["text"]
