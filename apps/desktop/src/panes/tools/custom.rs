@@ -747,25 +747,22 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.tools;
     let is_http = st.custom_kind() == "http";
-    let field_w = 280.0;
-
+    // Text boxes sit under their labels, as wide as the form; selects and the switch stay on
+    // their label's line.
     let mut tool_rows = vec![
-        form::row(
+        form::stacked(
             cx,
             "tools-ct-name-row",
-            size,
             "Name",
             "",
             ui::field(cx, "tools-ct-name", "Name", st.ct_name.as_str())
                 .placeholder("Tool name")
                 .on_change(|app: &mut App, _, v| app.tools.ct_name = v)
-                .build(cx)
-                .w(field_w),
+                .build(cx),
         ),
-        form::row(
+        form::stacked(
             cx,
             "tools-ct-desc-row",
-            size,
             "Description",
             "Say passive to lock it to read-only methods.",
             ui::field(
@@ -776,8 +773,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             )
             .placeholder("What it does")
             .on_change(|app: &mut App, _, v| app.tools.ct_description = v)
-            .build(cx)
-            .w(field_w),
+            .build(cx),
         ),
         form::row(
             cx,

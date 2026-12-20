@@ -477,15 +477,28 @@ fn metrics_part(cx: &Cx, a: &BenchRun, b: &BenchRun) -> El<App> {
                 .key(format!("bench-compare-metric-{i}"))
         })
         .collect();
+    // The warning closes the measures, toned: these scores are not the published ones.
+    let warning = row()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(Tokens::of(t).inset, space::SM)
+        .child(ui::tag(
+            cx,
+            "Not comparable to published scores",
+            Tone::Warning,
+        ));
     ui::part("bench-compare-metrics")
         .bar(table.strip(t, "bench-compare-metrics-strip"))
-        .body([table.body(
-            cx,
-            "bench-compare-metrics-table",
-            "bench-compare-metrics-scroll",
-            rows,
-            Some("Not comparable to published scores".to_string()),
-        )])
+        .body([
+            table.body(
+                cx,
+                "bench-compare-metrics-table",
+                "bench-compare-metrics-scroll",
+                rows,
+                None,
+            ),
+            warning,
+        ])
         .build(t)
 }
 
