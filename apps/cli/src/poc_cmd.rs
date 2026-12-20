@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use agent::cve_advisory::{CveAdvisory, resolve_cve};
 use agent::fixcheck::{BenignCheck, DockerHarness, FixCheckInput, record_fix, verify_fix};
 use agent::minimize::Budget;
+use agent::poc_fetch::{fetch_script, into_poc};
 use agent::poc_intake::{PocArtifact, PocOracle, PocSource, ScriptLang, parse_poc};
 use agent::repro::{AffectedCheck, ReproEnv, minimize_http, record_report, reproduce, work_dir_in};
 use agent::taxonomy::map_finding;
@@ -43,6 +44,8 @@ pub enum PocCommands {
         #[arg(long)]
         proxy: Option<String>,
     },
+    /// Fetch the public script a stored lead points at (https, allowlisted hosts, size-capped, never executed), screen it for decoys, pin its SHA-256 and store it as a script PoC; with `--run` reproduce it in a lab.
+    Fetch(FetchArgs),
     /// Start a target in the lab from a compose file or an image.
     Up(UpArgs),
     /// Reproduce a stored PoC against a target (three runs and a control) and record the result.
@@ -108,6 +111,37 @@ pub struct ImportArgs {
     /// Attach the PoC to a finding.
     #[arg(long)]
     finding: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct FetchArgs {
+    #[arg(long)]
+    workspace: PathBuf,
+    /// A lead id stored by `penta poc resolve` (`poc-...`).
+    lead: String,
+    /// `python`, `shell` or `node`; by default from the file name or its first line.
+    #[arg(long)]
+    lang: Option<String>,
+    /// Refuse the file unless it has this SHA-256 (the one you reviewed).
+    #[arg(long)]
+    sha256: Option<String>,
+    /// Response body regex that proves the attack worked.
+    #[arg(long)]
+    oracle_body: Option<String>,
+    /// `Name=regex` on a response header.
+    #[arg(long)]
+    oracle_header: Option<String>,
+    /// The whole oracle as JSON (for a process oracle).
+    #[arg(long)]
+    oracle_json: Option<String>,
+    /// Upstream proxy for the fetch.
+    #[arg(long)]
+    proxy: Option<String>,
+    /// After storing, reproduce the PoC against `--target` or `--lab` through the sandboxed repro.
+    #[arg(long, default_value_t = false)]
+    run: bool,
+    #[command(flatten)]
+    target: TargetArgs,
 }
 
 #[derive(Debug, Args)]
@@ -437,6 +471,7 @@ pub async fn run(cmd: PocCommands) -> Result<(), String> {
             cve,
             proxy,
         } => resolve(&workspace, &cve, proxy.as_deref()).await,
+        PocCommands::Fetch(a) => fetch(a).await,
         PocCommands::Up(a) => up(a).await,
         PocCommands::Run(a) => run_poc(a).await,
         PocCommands::Down { workspace, name } => down(&workspace, &name).await,
@@ -457,16 +492,24 @@ pub async fn run(cmd: PocCommands) -> Result<(), String> {
 }
 
 fn oracle_from(a: &ImportArgs) -> Result<Option<PocOracle>, String> {
-    if let Some(j) = &a.oracle_json {
+    oracle_of(&a.oracle_json, &a.oracle_body, &a.oracle_header)
+}
+
+fn oracle_of(
+    json: &Option<String>,
+    body: &Option<String>,
+    header: &Option<String>,
+) -> Result<Option<PocOracle>, String> {
+    if let Some(j) = json {
         return serde_json::from_str(j)
             .map(Some)
             .map_err(|e| format!("--oracle-json: {e}"));
     }
     let mut parts = Vec::new();
-    if let Some(p) = &a.oracle_body {
+    if let Some(p) = body {
         parts.push(Oracle::BodyRegex { pattern: p.clone() });
     }
-    if let Some(h) = &a.oracle_header {
+    if let Some(h) = header {
         let (name, pattern) = h.split_once('=').ok_or("--oracle-header is Name=regex")?;
         parts.push(Oracle::HeaderRegex {
             name: name.to_string(),
@@ -554,6 +597,79 @@ async fn resolve(workspace: &Path, cve: &str, proxy: Option<&str>) -> Result<(),
     Ok(())
 }
 
+async fn fetch(a: FetchArgs) -> Result<(), String> {
+    let ws = open(&a.workspace)?;
+    let lead = load_poc(&ws, &a.lead)?;
+    let url = match (lead.status, lead.lead_url.as_deref()) {
+        (agent::poc_intake::PocStatus::Lead, Some(u)) => u.to_string(),
+        _ => {
+            return Err(format!(
+                "{} is not a lead; leads come from `penta poc resolve`",
+                a.lead
+            ));
+        }
+    };
+    let lang = match a.lang.as_deref() {
+        None => None,
+        Some("python") => Some(ScriptLang::Python),
+        Some("shell") => Some(ScriptLang::Shell),
+        Some("node") => Some(ScriptLang::Node),
+        Some(other) => return Err(format!("unknown script language '{other}'")),
+    };
+    let oracle = oracle_of(&a.oracle_json, &a.oracle_body, &a.oracle_header)?;
+    let client = crate::intel_client(a.proxy.as_deref())?;
+    let fetched = fetch_script(&client, &url, lang, a.sha256.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "fetched {} ({} bytes, {:?}); sha256 {} (pass --sha256 to pin it); screened, not executed",
+        fetched.url, fetched.bytes, fetched.lang, fetched.sha256
+    );
+    let Some(oracle) = oracle else {
+        println!(
+            "unproven: no oracle was declared, so nothing was stored to run. Review the script, then repeat with --oracle-body, --oracle-header or --oracle-json (and --sha256 {})",
+            fetched.sha256
+        );
+        return Ok(());
+    };
+    let poc = into_poc(&lead, &fetched, oracle).map_err(|e| e.to_string())?;
+    store_poc(&ws, &poc, None)?;
+    println!(
+        "PoC {} stored from lead {}; it runs only in the sandbox, against a lab target",
+        poc.id, a.lead
+    );
+    if !a.run {
+        println!(
+            "run it with: penta poc run --workspace {} --poc {} --lab",
+            a.workspace.display(),
+            poc.id
+        );
+        return Ok(());
+    }
+    run_poc(RunArgs {
+        workspace: a.workspace,
+        poc: poc.id,
+        target: a.target,
+        runs: 3,
+        finding: None,
+        cve: lead.cve,
+        package: None,
+        observed_version: None,
+        proxy_url: None,
+        target_binary: None,
+        minimize: false,
+        json: false,
+    })
+    .await
+}
+
+/// The warning for a catalogue entry nobody has booted and banner-checked yet.
+fn unverified_notice(entry: &agent::lab_catalog::CatalogEntry) -> Option<String> {
+    entry.verified_on.is_none().then(|| {
+        "UNVERIFIED catalogue entry (not yet booted and checked by `penta lab verify`); the image may not show the version it claims".to_string()
+    })
+}
+
 async fn up(a: UpArgs) -> Result<(), String> {
     let ws = open(&a.workspace)?;
     let mut ports = a.ports.clone();
@@ -561,26 +677,24 @@ async fn up(a: UpArgs) -> Result<(), String> {
     let mut catalog_entry: Option<agent::lab_catalog::CatalogEntry> = None;
     let spec = match (&a.compose, &a.image, &a.cve) {
         (None, None, Some(cve)) => {
-            let advisory = load_advisory(&ws, cve)?;
-            let mut catalog = agent::lab_catalog::builtin();
-            if let Some(extra) = &a.catalog {
-                let text = std::fs::read_to_string(extra).map_err(|e| e.to_string())?;
-                let mut more: Vec<agent::lab_catalog::CatalogEntry> =
-                    serde_json::from_str(&text).map_err(|e| format!("--catalog: {e}"))?;
-                more.append(&mut catalog);
-                catalog = more;
-            }
-            let entry =
-                agent::lab_catalog::choose(&advisory, &catalog).map_err(|e| e.to_string())?;
+            let catalog = crate::lab_cmd::catalog_with(a.catalog.as_deref())?;
+            // A CVE the catalogue lists needs no stored advisory; any other needs the
+            // affected range `poc resolve` stored.
+            let entry = match agent::lab_catalog::for_cve(cve, &catalog) {
+                Some(e) => e,
+                None => {
+                    let advisory = load_advisory(&ws, cve)?;
+                    agent::lab_catalog::choose(&advisory, &catalog).map_err(|e| e.to_string())?
+                }
+            };
             println!("{cve}: using {} (version {})", entry.image, entry.version);
+            if let Some(line) = unverified_notice(entry) {
+                println!("{line}");
+            }
             catalog_entry = Some(entry.clone());
             ports.clone_from(&entry.ports);
             ready_path.clone_from(&entry.ready_path);
-            TargetSpec::Image {
-                reference: entry.image.clone(),
-                ports: entry.ports.clone(),
-                env: BTreeMap::new(),
-            }
+            entry.target_spec()
         }
         (Some(c), None, None) => TargetSpec::Compose {
             yaml: std::fs::read_to_string(c).map_err(|e| e.to_string())?,
@@ -603,16 +717,19 @@ async fn up(a: UpArgs) -> Result<(), String> {
         }
         _ => return Err("name exactly one of --compose, --image or --cve".to_string()),
     };
-    let ready = Readiness {
-        ports: ports.clone(),
-        http: ports.first().map(|p| lab::HttpReady {
-            port: *p,
-            path: ready_path.clone(),
-            status: a.ready_status,
-            contains: a.ready_contains.clone(),
-        }),
-        timeout_s: a.ready_timeout_s,
-        interval_s: 2,
+    let ready = match &catalog_entry {
+        Some(entry) => entry.readiness(a.ready_timeout_s),
+        None => Readiness {
+            ports: ports.clone(),
+            http: ports.first().map(|p| lab::HttpReady {
+                port: *p,
+                path: ready_path.clone(),
+                status: a.ready_status,
+                contains: a.ready_contains.clone(),
+            }),
+            timeout_s: a.ready_timeout_s,
+            interval_s: 2,
+        },
     };
     let client = DockerClient::prepare().await.map_err(|e| e.to_string())?;
     let file = target_file(&ws, &a.name)?;
@@ -636,22 +753,19 @@ async fn up(a: UpArgs) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     if let Some(entry) = &catalog_entry {
         // The image tag is a claim; the running service has to say the version too.
-        let own_port = entry
-            .ports
-            .first()
-            .and_then(|c| target.ports.iter().find(|p| p.container_port == *c));
-        let banner = match own_port {
-            Some(p) => server_header(p.host_port).await,
-            None => None,
-        };
-        if entry.confirms(banner.as_deref()) {
+        let seen = agent::lab_catalog::probe_target(
+            entry,
+            &target,
+            std::time::Duration::from_secs(a.ready_timeout_s.min(120)),
+        )
+        .await;
+        if seen.confirmed {
             target.fingerprint.observed_version = Some(entry.version.clone());
         } else {
             let _ = lab::tear_down(&client, &target).await;
             return Err(format!(
-                "the running image did not confirm version {}: its Server header is {}; the target was taken down",
-                entry.version,
-                banner.as_deref().unwrap_or("missing")
+                "the running image did not confirm version {}: it answered {}; the target was taken down",
+                entry.version, seen.observed
             ));
         }
     }
@@ -662,33 +776,6 @@ async fn up(a: UpArgs) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     println!("target '{}' is up: {}", a.name, target.urls.join(", "));
     Ok(())
-}
-
-/// The `Server` header a loopback port answers `GET /` with.
-async fn server_header(port: u16) -> Option<String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let probe = async {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .ok()?;
-        s.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await
-            .ok()?;
-        let mut buf = Vec::new();
-        s.take(16 * 1024).read_to_end(&mut buf).await.ok()?;
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        text.lines()
-            .take_while(|l| !l.trim().is_empty())
-            .find_map(|l| {
-                let (n, v) = l.split_once(':')?;
-                n.eq_ignore_ascii_case("server")
-                    .then(|| v.trim().to_string())
-            })
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(10), probe)
-        .await
-        .ok()
-        .flatten()
 }
 
 async fn down(workspace: &Path, name: &str) -> Result<(), String> {
@@ -1203,6 +1290,19 @@ async fn nuclei(a: NucleiArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_entry_that_was_never_verified_is_flagged() -> Result<(), String> {
+        let mut entry = agent::lab_catalog::builtin()
+            .into_iter()
+            .next()
+            .ok_or("empty catalogue")?;
+        entry.verified_on = None;
+        assert!(unverified_notice(&entry).is_some_and(|l| l.starts_with("UNVERIFIED")));
+        entry.verified_on = Some("2026-12-20".into());
+        assert_eq!(unverified_notice(&entry), None);
+        Ok(())
+    }
 
     #[test]
     fn the_exchange_sets_of_a_detection_test_must_not_overlap() {

@@ -5,7 +5,9 @@ pub mod describe_cmd;
 pub mod diff_cmd;
 pub mod doctor;
 pub mod injection_bench_cmd;
+pub mod intel_cmd;
 pub mod jobs_cmd;
+pub mod lab_cmd;
 pub mod openapi_cmd;
 pub mod poc_cmd;
 pub mod proof_verifier;
@@ -234,7 +236,7 @@ enum Commands {
         /// Deterministically replay a previously recorded LLM session ID offline.
         #[arg(long)]
         replay_session: Option<String>,
-        /// Keep the run offline: no CVE/KEV/EPSS or exploit-index lookups (on by default).
+        /// Keep the run offline: no CVE/KEV/EPSS or exploit-index lookups on the network. CVE ids and exploit searches are answered from the workspace's snapshot (`penta intel sync`) when it has one.
         #[arg(long)]
         offline_intel: bool,
         /// Send intel lookups through this proxy (http, https, socks5 or socks5h URL with port).
@@ -609,6 +611,11 @@ enum IntelCommands {
     Cve {
         /// CVE identifier, e.g. CVE-2021-44228.
         id: String,
+        /// Read the offline snapshot instead of the network.
+        #[arg(long)]
+        offline: bool,
+        #[command(flatten)]
+        at: intel_cmd::Where,
     },
     /// Search the public exploit index.
     Exploits {
@@ -616,6 +623,11 @@ enum IntelCommands {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Build the offline intel snapshot (NVD with CPE ranges, KEV, EPSS, exploit-database,
+    /// nuclei-template and Metasploit module indexes, lab images) with a hash manifest.
+    Sync(intel_cmd::SyncArgs),
+    /// List the CVEs whose stated versions cover a product and version, from the snapshot.
+    Vulns(intel_cmd::VulnsArgs),
 }
 
 /// The one client for public intel feeds; every request goes through the policy allowlist.
@@ -638,6 +650,14 @@ enum LabCommands {
         #[arg(long, default_value_t = 3000)]
         port: u16,
     },
+    /// List the CVE lab catalogue: vulnerable images `poc up --cve` can start.
+    Catalog(lab_cmd::CatalogArgs),
+    /// Boot catalogue entries, check that each running service shows the version the entry
+    /// claims, and take them down again. Pulls images.
+    Verify(lab_cmd::VerifyArgs),
+    /// Turn a compose-based vulnerable-environment index (checkout or archive) into catalogue
+    /// entries.
+    Import(lab_cmd::ImportArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -3034,6 +3054,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Ok(())
             }
+            LabCommands::Catalog(a) => lab_cmd::catalog(&a),
+            LabCommands::Verify(a) => lab_cmd::verify(a).await,
+            LabCommands::Import(a) => lab_cmd::import_index(&a),
             LabCommands::Start { port } => {
                 let running = start_practice_lab(port).await.map_err(|e| e.to_string())?;
                 println!(
@@ -3810,7 +3833,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Commands::Intel { proxy, action } => {
             let client = intel_client(proxy.as_deref())?;
             let rendered = match action {
-                IntelCommands::Cve { id } => {
+                IntelCommands::Sync(a) => {
+                    intel_cmd::run_sync(&a, &client).await?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                IntelCommands::Vulns(a) => {
+                    intel_cmd::run_vulns(&a)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                IntelCommands::Cve {
+                    id,
+                    offline: true,
+                    at,
+                } => {
+                    println!("{}", intel_cmd::offline_cve(&id, &at)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                IntelCommands::Cve { id, .. } => {
                     let intel = cve_intel(&id, &client).await.map_err(|e| e.to_string())?;
                     serde_json::to_string_pretty(&intel)
                 }

@@ -98,7 +98,9 @@ pub(crate) struct AgentSettings {
     pub default_provider: String,
     pub acp_agents: Vec<AcpAgentConfig>,
     pub default_acp_agent: String,
-    /// Agent runs skip CVE, KEV, EPSS and exploit-index lookups when set. Off by default.
+    /// Agent runs make no CVE, KEV, EPSS or exploit-index lookups on the network when set; CVE ids
+    /// and exploit searches are answered from the workspace's offline snapshot when it has one.
+    /// Off by default.
     pub offline_intel: bool,
     /// The provider whose model reviews findings; empty uses the model that found them.
     pub reviewer_provider: String,

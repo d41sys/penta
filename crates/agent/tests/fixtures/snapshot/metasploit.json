@@ -1,0 +1,23 @@
+{
+ "exploit_multi/http/apache_normalize_path_rce": {
+  "name": "Apache 2.4.49/2.4.50 Traversal RCE",
+  "fullname": "exploit/multi/http/apache_normalize_path_rce",
+  "references": [
+   "CVE-2021-41773",
+   "CVE-2021-42013",
+   "URL-https://httpd.apache.org",
+   "EDB-50383"
+  ],
+  "type": "exploit",
+  "rank": 600
+ },
+ "auxiliary_scanner/http/apache_optionsbleed": {
+  "name": "Apache Optionsbleed Scanner",
+  "fullname": "auxiliary/scanner/http/apache_optionsbleed",
+  "references": [
+   "CVE-2017-9798"
+  ],
+  "type": "auxiliary",
+  "rank": 300
+ }
+}

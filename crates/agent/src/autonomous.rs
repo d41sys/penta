@@ -43,6 +43,7 @@ use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
 };
 use crate::inbox::{ApprovalFeed, Resolved, ResolvedOutcome};
+use crate::knowledge::snapshot::IntelSnapshot;
 use crate::knowledge::{IntelClient, KbSet, exploit_search_tool, knowledge_lookup_tool};
 use crate::ledger::{CallLedger, CallOutcome, Effect, ResumeState, Snapshot};
 use crate::llm::{
@@ -1311,7 +1312,7 @@ pub struct AutonomousRunSummary {
 fn exploit_search_schema() -> ToolSchema {
     ToolSchema {
         name: "exploit_search".to_string(),
-        description: "Search the public exploit index for published exploits (title, URL, type, date). Only the query text leaves the machine, so use a product, version or CVE id, never target secrets.".to_string(),
+        description: "Search the public exploit index for published exploits (title, URL, type, date); offline it searches the snapshot's exploit, template and module titles. Only the query text leaves the machine, so use a product, version or CVE id, never target secrets.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -1695,7 +1696,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "knowledge_lookup".to_string(),
-            description: "Look up Penta's offline security knowledge base by identifier or keywords: CWE, CAPEC, MITRE ATT&CK (Enterprise, Mobile, ICS, Cloud), D3FEND, ATLAS, OWASP WSTG, ASVS, API Top 10, MASTG and LLM Top 10. Every record carries its source and version for citation, and an identifier (CWE-79, CAPEC-66, T1190, D3-AH, AML.T0051, WSTG-INFO-01, API1, LLM01) returns its relations to other sets. With online=true a CVE id (CVE-YYYY-NNNN) returns the CVE record, CISA KEV membership and EPSS score when online intel is enabled; only the CVE id leaves the machine.".to_string(),
+            description: "Look up Penta's offline security knowledge base by identifier or keywords: CWE, CAPEC, MITRE ATT&CK (Enterprise, Mobile, ICS, Cloud), D3FEND, ATLAS, OWASP WSTG, ASVS, API Top 10, MASTG and LLM Top 10. Every record carries its source and version for citation, and an identifier (CWE-79, CAPEC-66, T1190, D3-AH, AML.T0051, WSTG-INFO-01, API1, LLM01) returns its relations to other sets. With online=true a CVE id (CVE-YYYY-NNNN) returns the CVE record, CISA KEV membership and EPSS score when online intel is enabled; only the CVE id leaves the machine. When online intel is off and the workspace has an offline snapshot (`penta intel sync`), a CVE id is answered from it, with the linked public exploits, scanner templates, framework modules and lab image.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1904,7 +1905,9 @@ fn prepare_request(
     {
         tools.extend(remote_mcp.tool_schemas());
     }
-    if options.intel.is_some() && options.mode != RunMode::Mentor {
+    if (options.intel.is_some() || offline_snapshot(options).map_or(true, |s| s.is_some()))
+        && options.mode != RunMode::Mentor
+    {
         tools.push(exploit_search_schema());
     }
     let goal = effective_goal(options);
@@ -3013,6 +3016,27 @@ async fn execute_agent_tool(
     }
 }
 
+fn is_cve_query(args: &Value) -> bool {
+    args["query"]
+        .as_str()
+        .is_some_and(|q| crate::knowledge::validate_cve_id(q).is_ok())
+}
+
+/// The workspace's offline intel snapshot, for a run with no online intel client.
+///
+/// A snapshot that exists but fails verification is an error the lookup tools report, not "none".
+fn offline_snapshot(
+    options: &AutonomousRunOptions,
+) -> Result<Option<Arc<IntelSnapshot>>, crate::knowledge::snapshot::SnapshotError> {
+    let Some(dir) = options.workspace_dir.as_deref() else {
+        return Ok(None);
+    };
+    if options.intel.is_some() {
+        return Ok(None);
+    }
+    IntelSnapshot::of_workspace(dir)
+}
+
 async fn execute_agent_tool_in_scope(
     call: &ToolCall,
     run_nonce: &str,
@@ -3025,6 +3049,13 @@ async fn execute_agent_tool_in_scope(
     let remote_mcp = options.remote_mcp.as_deref();
     let repo_root = options.repo_root.as_deref();
     let intel = options.intel.as_deref();
+    let snapshot = offline_snapshot(options);
+    let snapshot_fault = |tool: &str| {
+        snapshot
+            .as_ref()
+            .err()
+            .map(|e| format!("{tool} error: {e}"))
+    };
     let policy = ctx.policy;
     let store = ctx.store;
     let blobs = ctx.blobs;
@@ -3578,11 +3609,23 @@ async fn execute_agent_tool_in_scope(
             None,
         ),
         "knowledge_lookup" => (
-            knowledge_lookup_tool(&call.arguments, intel, run_nonce).await,
+            match snapshot_fault("knowledge_lookup") {
+                Some(fault) if intel.is_none() && is_cve_query(&call.arguments) => fault,
+                _ => {
+                    let snap = snapshot.as_ref().ok().and_then(Option::as_deref);
+                    knowledge_lookup_tool(&call.arguments, intel, snap, run_nonce).await
+                }
+            },
             None,
         ),
         "exploit_search" => (
-            exploit_search_tool(&call.arguments, intel, run_nonce).await,
+            match snapshot_fault("exploit_search") {
+                Some(fault) if intel.is_none() => fault,
+                _ => {
+                    let snap = snapshot.as_ref().ok().and_then(Option::as_deref);
+                    exploit_search_tool(&call.arguments, intel, snap, run_nonce).await
+                }
+            },
             None,
         ),
         "upsert_hypothesis" => {

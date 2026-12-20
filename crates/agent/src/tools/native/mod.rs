@@ -7,6 +7,7 @@ mod browser_xss;
 mod code_review;
 mod cve_lookup;
 mod desync;
+mod fingerprint_target;
 mod intruder;
 mod oast;
 mod race;
@@ -74,6 +75,7 @@ impl NativeTools {
                 Box::new(secret_scan::SecretScan),
                 Box::new(tls_grade::TlsGrade),
                 Box::new(cve_lookup::CveLookup),
+                Box::new(fingerprint_target::FingerprintTarget),
             ],
         }
     }
