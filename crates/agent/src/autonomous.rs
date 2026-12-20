@@ -63,7 +63,7 @@ use crate::swarm::{
     AgentId, COORDINATOR_TOOLS, Delegator, Inbox, SharedBudget, coordinator_tool,
     coordinator_tool_schemas,
 };
-use crate::taint::{TaintState, TaintSummary, tool_risk};
+use crate::taint::{TaintState, TaintSummary, held_while_tainted};
 use crate::tool_args;
 use crate::vault::{AuthRole, CredentialVault};
 use crate::verifier::{is_sensitive_header, run_proof};
@@ -2387,12 +2387,16 @@ pub async fn run_autonomous_loop_with_options(
                             .collect()
                     })
                     .unwrap_or_default();
-                let summary = call
+                let mut summary = call
                     .arguments
                     .get("summary")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                if let Some(notice) = taint.summary_notice() {
+                    summary.push_str("\n\n");
+                    summary.push_str(&notice);
+                }
                 let achieved =
                     call.arguments.get("status").and_then(Value::as_str) == Some("achieved");
                 finished_goal = Some((
@@ -2465,17 +2469,17 @@ pub async fn run_autonomous_loop_with_options(
                 }
             }
             let held_by_taint = taint.is_tainted()
-                && tool_risk(call, |name| {
+                && held_while_tainted(call, |name| {
                     options
                         .remote_mcp
                         .as_deref()
                         .and_then(|r| r.get_pin(name))
                         .is_some_and(|pin| pin.read_only)
-                }) >= ActionRisk::Active;
+                });
             if held_by_taint && options.approver.is_none() {
                 skip(
                     &mut messages,
-                    "Not run: an earlier tool result held instruction-like content and no operator is available to approve a call that changes state. Read-only calls still run. The tool did not run.".into(),
+                    "Not run: an earlier tool result held instruction-like content and no operator is available to approve a call that changes state or records a verified finding. Read-only calls still run. The tool did not run.".into(),
                 )?;
                 continue;
             }

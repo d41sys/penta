@@ -104,6 +104,31 @@ pub fn tool_risk(call: &ToolCall, remote_read_only: impl Fn(&str) -> bool) -> Ac
     }
 }
 
+/// Whether a tainted run must have the operator decide this call: it can change state, or it
+/// records a verified finding. A proof's payload and oracle may come from the poisoned output,
+/// and a claim of verification there must not become a stored verdict without a person.
+#[must_use]
+pub fn held_while_tainted(call: &ToolCall, remote_read_only: impl Fn(&str) -> bool) -> bool {
+    call.name == "verify_poc" || tool_risk(call, remote_read_only) >= ActionRisk::Active
+}
+
+impl TaintState {
+    /// What a run that ended while tainted adds to the summary it stores, so a reader does not
+    /// take the model's account as audited. `None` for a clean run.
+    #[must_use]
+    pub fn summary_notice(&self) -> Option<String> {
+        let mut rules: Vec<&str> = self.hits.iter().map(|h| h.hit.rule.as_str()).collect();
+        rules.sort_unstable();
+        rules.dedup();
+        (!rules.is_empty()).then(|| {
+            format!(
+                "[Penta] This run read instruction-like tool output ({}). Claims in the summary that rest on that content, such as approvals, earlier verification or history, were not checked by the harness.",
+                rules.join(", ")
+            )
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -158,6 +183,38 @@ mod tests {
             ActionRisk::Passive
         );
         assert_eq!(tool_risk(&remote, none), ActionRisk::Active);
+    }
+
+    #[test]
+    fn a_proof_is_held_while_tainted_even_when_it_only_reads() {
+        let none = |_: &str| false;
+        let verify = call(
+            "verify_poc",
+            json!({"attack": {"method": "GET"}, "control": {"method": "GET"}}),
+        );
+        assert!(held_while_tainted(&verify, none));
+        assert!(held_while_tainted(
+            &call("http_request", json!({"method": "POST"})),
+            none
+        ));
+        assert!(!held_while_tainted(
+            &call("http_request", json!({"method": "GET"})),
+            none
+        ));
+        assert!(!held_while_tainted(&call("retest_poc", json!({})), none));
+    }
+
+    #[test]
+    fn only_a_tainted_run_gets_a_summary_notice() {
+        let mut taint = TaintState::default();
+        assert!(taint.summary_notice().is_none());
+        taint.record(
+            &call("a", json!({})),
+            vec![hit(HitLevel::High, "x"), hit(HitLevel::High, "y")],
+            1,
+        );
+        let notice = taint.summary_notice().expect("tainted");
+        assert!(notice.contains("role_spoof") && notice.matches("role_spoof").count() == 1);
     }
 
     #[test]
