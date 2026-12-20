@@ -375,12 +375,17 @@ pub type BackendFactory =
     Arc<dyn Fn(&SpecialistProfile) -> Result<Arc<dyn LlmBackend>, String> + Send + Sync>;
 
 /// A [`BackendFactory`] that routes each profile's [`ModelRole`] to a model name with
-/// `routing` and opens it with `open`.
+/// `routing` and opens it with `open`. A model that cannot serve the role (no tool calling, a
+/// window too small for the agent loop) is refused here, so the specialist fails to start.
 pub fn route_backends<F>(routing: crate::routing::ModelRoleRouting, open: F) -> BackendFactory
 where
     F: Fn(&str) -> Result<Arc<dyn LlmBackend>, String> + Send + Sync + 'static,
 {
-    Arc::new(move |profile| open(routing.resolve(profile.model_role)))
+    Arc::new(move |profile| {
+        let backend = open(routing.resolve(profile.model_role))?;
+        backend.check_role(profile.model_role)?;
+        Ok(backend)
+    })
 }
 
 /// The approver of one agent, given its id and specialist.

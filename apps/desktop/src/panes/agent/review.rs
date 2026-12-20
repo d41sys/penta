@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use agent::{
-    AutonomousContext, AutonomousRunOptions, BackendFactory, LlmBackend, LlmPool, LlmPoolEntry,
-    ModelRole, RefuteOptions, RefutePolicy, RefuterConfig, review_stored_finding,
+    AutonomousContext, AutonomousRunOptions, BackendFactory, LlmBackend, LlmPoolEntry, ModelRole,
+    RefuteOptions, RefutePolicy, RefuterConfig, review_stored_finding,
 };
 use domain::FindingRefutationRecord;
 
@@ -37,13 +37,18 @@ fn options_with(
     finder: &LlmPoolEntry,
     policy: RefutePolicy,
 ) -> Result<RefuteOptions, String> {
-    let chosen = settings::load_settings(host)?.reviewer_provider;
-    let entry = if chosen.is_empty() {
-        finder.clone()
-    } else {
-        entry_of(host, &chosen)?
+    // The reviewer thinks hard: its own provider, else the reasoning one, else the finder's.
+    let saved = settings::load_settings(host)?;
+    let entry = match [&saved.reviewer_provider, &saved.reasoning_provider]
+        .into_iter()
+        .find(|id| !id.is_empty())
+    {
+        Some(id) => entry_of(host, id)?,
+        None => finder.clone(),
     };
-    let pool = LlmPool::new(vec![entry], host.llm_breakers.clone());
+    let pool = settings::llm_pool(host, vec![entry], ModelRole::Reasoning);
+    pool.check_role(ModelRole::Reasoning)
+        .map_err(|e| format!("The reviewer model cannot be used: {e}"))?;
     Ok(RefuteOptions {
         reviewer: Arc::new(pool),
         config: RefuterConfig {
@@ -123,22 +128,24 @@ pub(super) fn specialist_backends(
     run_entry: LlmPoolEntry,
     effort: Option<agent::ReasoningEffort>,
 ) -> Result<BackendFactory, String> {
-    let reasoning = settings::load_settings(&host)?.reasoning_provider;
-    let reasoning_entry = if reasoning.is_empty() {
-        None
-    } else {
-        Some(entry_of(&host, &reasoning)?)
-    };
+    let saved = settings::load_settings(&host)?;
+    let pick = |id: &str| (!id.is_empty()).then(|| entry_of(&host, id)).transpose();
+    let reasoning_entry = pick(&saved.reasoning_provider)?;
+    let smol_entry = pick(&saved.smol_provider)?;
     Ok(Arc::new(move |profile| {
-        let primary = match (profile.model_role, &reasoning_entry) {
-            (ModelRole::Reasoning, Some(entry)) => entry.clone(),
+        let primary = match (profile.model_role, &reasoning_entry, &smol_entry) {
+            (ModelRole::Reasoning, Some(entry), _) | (ModelRole::Smol, _, Some(entry)) => {
+                entry.clone()
+            }
             _ => run_entry.clone(),
         };
-        let pool = LlmPool::new(
+        let pool = settings::llm_pool(
+            &host,
             settings::llm_pool_entries(&host, primary),
-            host.llm_breakers.clone(),
+            profile.model_role,
         )
         .with_reasoning_effort(effort);
+        pool.check_role(profile.model_role)?;
         Ok(Arc::new(pool) as Arc<dyn LlmBackend>)
     }))
 }

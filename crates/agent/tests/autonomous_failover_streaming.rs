@@ -116,6 +116,7 @@ async fn live_openai_sse_streaming_delivers_incremental_chunks_and_telemetry()
             enabled: true,
             priority: 1,
             limits_override: None,
+            capabilities: agent::ModelCapabilities::default(),
         }],
         BreakerRegistry::new(),
     );
@@ -195,6 +196,7 @@ async fn live_anthropic_sse_streaming_delivers_incremental_chunks()
             enabled: true,
             priority: 1,
             limits_override: None,
+            capabilities: agent::ModelCapabilities::default(),
         }],
         BreakerRegistry::new(),
     );
@@ -271,6 +273,7 @@ async fn safe_window_failover_on_429_and_500_streams_from_secondary_with_exact_t
                     enabled: true,
                     priority: 1,
                     limits_override: None,
+                    capabilities: agent::ModelCapabilities::default(),
                 },
                 LlmPoolEntry {
                     id: "secondary".to_string(),
@@ -282,6 +285,7 @@ async fn safe_window_failover_on_429_and_500_streams_from_secondary_with_exact_t
                     enabled: true,
                     priority: 2,
                     limits_override: None,
+                    capabilities: agent::ModelCapabilities::default(),
                 },
             ],
             BreakerRegistry::new(),
@@ -365,6 +369,7 @@ async fn mid_stream_abort_after_first_chunk_does_not_failover_to_secondary()
                 enabled: true,
                 priority: 1,
                 limits_override: None,
+                capabilities: agent::ModelCapabilities::default(),
             },
             LlmPoolEntry {
                 id: "secondary".to_string(),
@@ -376,6 +381,7 @@ async fn mid_stream_abort_after_first_chunk_does_not_failover_to_secondary()
                 enabled: true,
                 priority: 2,
                 limits_override: None,
+                capabilities: agent::ModelCapabilities::default(),
             },
         ],
         BreakerRegistry::new(),
@@ -491,6 +497,7 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
             enabled: true,
             priority: 1,
             limits_override: None,
+            capabilities: agent::ModelCapabilities::default(),
         }],
         BreakerRegistry::new(),
     );
@@ -726,6 +733,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
             enabled: true,
             priority: 1,
             limits_override: None,
+            capabilities: agent::ModelCapabilities::default(),
         }],
         BreakerRegistry::new(),
     );
@@ -856,6 +864,7 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
             enabled: true,
             priority: 1,
             limits_override: None,
+            capabilities: agent::ModelCapabilities::default(),
         }],
         BreakerRegistry::new(),
     );
@@ -976,6 +985,7 @@ async fn pooled_btw_side_question_fails_over_with_zero_tools_and_nonce_framing()
                 enabled: true,
                 priority: 1,
                 limits_override: None,
+                capabilities: agent::ModelCapabilities::default(),
             },
             LlmPoolEntry {
                 id: "btw-secondary".to_string(),
@@ -987,6 +997,7 @@ async fn pooled_btw_side_question_fails_over_with_zero_tools_and_nonce_framing()
                 enabled: true,
                 priority: 2,
                 limits_override: None,
+                capabilities: agent::ModelCapabilities::default(),
             },
         ],
         BreakerRegistry::new(),

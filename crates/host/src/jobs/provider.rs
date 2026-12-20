@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use agent::{LlmPool, LlmPoolEntry, LlmProviderKind};
+use agent::{LlmPool, LlmPoolEntry, LlmProviderKind, ModelCapabilities, ModelLimits, ModelRole};
 use serde::Deserialize;
 
 const SETTINGS_FILE: &str = "agent-settings.json";
@@ -39,6 +39,10 @@ struct Provider {
     model: String,
     #[serde(default)]
     fallback: bool,
+    #[serde(default)]
+    capabilities: ModelCapabilities,
+    #[serde(default)]
+    limits: Option<ModelLimits>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -46,6 +50,7 @@ struct Provider {
 struct Settings {
     providers: Vec<Provider>,
     default_provider: String,
+    refusal_failover: Option<bool>,
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
@@ -79,7 +84,8 @@ pub fn provider_entries(config_dir: &Path, id: Option<&str>) -> Result<Vec<LlmPo
             .cloned(),
         enabled: true,
         priority,
-        limits_override: None,
+        limits_override: p.limits,
+        capabilities: p.capabilities,
     };
     let primary = match id {
         Some(id) => Some(
@@ -106,6 +112,7 @@ pub fn provider_entries(config_dir: &Path, id: Option<&str>) -> Result<Vec<LlmPo
             enabled: true,
             priority: 0,
             limits_override: None,
+            capabilities: agent::ModelCapabilities::default(),
         }]);
     };
     let fallbacks = settings
@@ -119,6 +126,15 @@ pub fn provider_entries(config_dir: &Path, id: Option<&str>) -> Result<Vec<LlmPo
         .collect())
 }
 
+/// Whether a refused step goes to the next provider: only when Settings turned it on.
+///
+/// # Errors
+/// The settings are unreadable.
+pub fn refusal_failover(config_dir: &Path) -> Result<bool, String> {
+    let settings: Settings = read_json(&config_dir.join(SETTINGS_FILE))?.unwrap_or_default();
+    Ok(settings.refusal_failover.unwrap_or(false))
+}
+
 /// The model pool of a job.
 ///
 /// # Errors
@@ -128,7 +144,9 @@ pub fn provider_pool(
     id: Option<&str>,
     breakers: agent::BreakerRegistry,
 ) -> Result<LlmPool, String> {
-    Ok(LlmPool::new(provider_entries(config_dir, id)?, breakers))
+    Ok(LlmPool::new(provider_entries(config_dir, id)?, breakers)
+        .with_role(ModelRole::Default)
+        .with_refusal_failover(refusal_failover(config_dir)?))
 }
 
 #[cfg(test)]
@@ -144,7 +162,9 @@ mod tests {
             dir.join(SETTINGS_FILE),
             r#"{"providers":[
                 {"id":"a","name":"A","kind":"openai","base_url":"https://a.test/v1","model":"m1"},
-                {"id":"b","name":"B","kind":"anthropic","base_url":"https://b.test","model":"m2","fallback":true}],
+                {"id":"b","name":"B","kind":"anthropic","base_url":"https://b.test","model":"m2","fallback":true,
+                 "capabilities":{"offensive_suitable":true,"tool_calling":false},
+                 "limits":{"context_tokens":64000,"max_output_tokens":4096}}],
                "default_provider":"a"}"#,
         )
         .unwrap();
@@ -157,7 +177,23 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].api_key.as_deref(), Some("key-a"));
         assert_eq!(entries[1].id, "b");
+        assert!(entries[1].capabilities.offensive_suitable);
+        assert_eq!(entries[1].capabilities.tool_calling, Some(false));
+        assert_eq!(entries[1].limits().context_tokens, 64_000);
+        assert!(!entries[0].capabilities.offensive_suitable);
         assert!(provider_entries(&dir, Some("zzz")).is_err());
+        assert!(!refusal_failover(&dir).unwrap());
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"providers":[],"refusal_failover":true}"#,
+        )
+        .unwrap();
+        assert!(refusal_failover(&dir).unwrap());
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"providers":[]}"#).unwrap();
+        assert!(
+            !refusal_failover(&dir).unwrap(),
+            "a file without the key is off"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -60,6 +60,7 @@ use crate::refute::{
     SubmittedVerdict, build_packet, record_failed_review, refute_finding, retest_refusal,
     submit_verdict_schema, without_method_override,
 };
+use crate::routing::ModelRole;
 use crate::skills::{MIN_PLAYBOOK_MATCH, PlaybookSkill, list_playbook_skills, rank_playbooks};
 use crate::swarm::{
     AgentId, COORDINATOR_TOOLS, Delegator, Inbox, SharedBudget, coordinator_tool,
@@ -141,6 +142,9 @@ pub enum AgentLoopError {
     /// The run has no engagement record to act under, or the engagement is over.
     #[error("no active engagement: {0}")]
     Engagement(#[from] EngagementError),
+    /// The model cannot run the agent loop.
+    #[error("{0}")]
+    UnsuitableModel(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +192,8 @@ pub enum FinishReason {
     ToolUse,
     /// The reply hit the output-token cap and may be cut mid-sentence or mid-call.
     Length,
+    /// The provider stopped the reply for safety, or the model's own refusal field is set.
+    Refusal,
     Other,
 }
 
@@ -199,6 +205,9 @@ impl FinishReason {
             None | Some("stop" | "end_turn" | "stop_sequence") => Self::Stop,
             Some("tool_use" | "tool_calls" | "function_call") => Self::ToolUse,
             Some("length" | "max_tokens") => Self::Length,
+            Some("refusal" | "content_filter" | "safety" | "SAFETY" | "prohibited_content") => {
+                Self::Refusal
+            }
             Some(_) => Self::Other,
         }
     }
@@ -268,6 +277,15 @@ pub trait LlmBackend: Send + Sync {
     /// Context window and reply cap of the model behind this backend.
     fn limits(&self) -> ModelLimits {
         ModelLimits::DEFAULT
+    }
+
+    /// Whether the model behind this backend can serve `role`. A backend that cannot know
+    /// (a replay of recorded turns) accepts every role.
+    ///
+    /// # Errors
+    /// The reason it cannot.
+    fn check_role(&self, _role: ModelRole) -> Result<(), String> {
+        Ok(())
     }
 
     /// Whether `complete` may be asked for a compaction summary. A backend that replays
@@ -430,6 +448,10 @@ impl LlmBackend for HttpLlmBackend {
 
     fn limits(&self) -> ModelLimits {
         self.profile.limits()
+    }
+
+    fn check_role(&self, role: ModelRole) -> Result<(), String> {
+        self.profile.check_role(role).map_err(|e| e.to_string())
     }
 }
 
@@ -786,6 +808,15 @@ pub enum AgentRunEvent {
         approval_id: String,
         approved: bool,
         result: String,
+    },
+    /// A model declined the step (the provider stopped it for safety, or it said it will not
+    /// help) and the pool moved on to `next`, or returned the refusal when `next` is `None`.
+    ModelRefused {
+        provider: String,
+        model: String,
+        reason: crate::refusal::RefusalKind,
+        excerpt: String,
+        next: Option<String>,
     },
     /// Every call the model wanted is parked or done and nothing else is left to do; the run
     /// waits for `pending` operator decisions.
@@ -2057,6 +2088,9 @@ pub async fn run_autonomous_loop_with_options(
     } else {
         None
     };
+    backend
+        .check_role(ModelRole::Default)
+        .map_err(AgentLoopError::UnsuitableModel)?;
     let resume = options.resume.as_ref();
     let run_nonce = resume.map_or_else(generate_run_nonce, |r| r.nonce.clone());
     let pacer = options
@@ -2098,6 +2132,14 @@ pub async fn run_autonomous_loop_with_options(
     };
 
     let limits = backend.limits();
+    if limits.context_tokens < crate::routing::MIN_AGENT_CONTEXT_TOKENS {
+        emit(AgentRunEvent::Notice {
+            message: format!(
+                "The model's context window ({} tokens, from the built-in table) is small for an agent run; set the real one in Settings > Agents if it is larger.",
+                limits.context_tokens
+            ),
+        });
+    }
     let keep_tail = (config.max_history_messages / 3).clamp(6, 16);
     let count_cap = history_cap(config, backend.supports_summary());
     let secrets = ctx.vault.secret_values();
@@ -2332,6 +2374,25 @@ pub async fn run_autonomous_loop_with_options(
                 .as_ref()
                 .map_or_else(|| backend.model_label(), |t| t.model.clone());
 
+            if let Some(t) = &telemetry {
+                // The answer of the model after the last one that refused; nothing answered
+                // when the pool gave the refusal back.
+                let answered = (t.status != "refused").then(|| t.model.clone());
+                for (i, r) in t.refusals.iter().enumerate() {
+                    emit(AgentRunEvent::ModelRefused {
+                        provider: r.provider.clone(),
+                        model: r.model.clone(),
+                        reason: r.kind,
+                        excerpt: r.excerpt.clone(),
+                        next: t
+                            .refusals
+                            .get(i + 1)
+                            .map(|n| n.model.clone())
+                            .or_else(|| answered.clone()),
+                    });
+                }
+            }
+
             turns_executed += 1;
             total_prompt = total_prompt.saturating_add(response.usage.prompt_tokens);
             total_completion = total_completion.saturating_add(response.usage.completion_tokens);
@@ -2379,6 +2440,7 @@ pub async fn run_autonomous_loop_with_options(
                     "failover_from": telemetry.as_ref().and_then(|t| t.failover_from.clone()),
                     "attempt_count": telemetry.as_ref().map(|t| t.attempt_count),
                     "status": telemetry.as_ref().map(|t| t.status.clone()),
+                    "refusals": telemetry.as_ref().map(|t| t.refusals.clone()).unwrap_or_default(),
                     "tool_calls": response.tool_calls.len(),
                     "prompt_tokens": response.usage.prompt_tokens,
                     "completion_tokens": response.usage.completion_tokens,
@@ -4843,7 +4905,20 @@ pub(crate) fn parse_provider_response(
                 prompt_tokens: resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
                 completion_tokens: resp["usage"]["completion_tokens"].as_u64().unwrap_or(0),
             };
-            let finish = FinishReason::from_provider(resp["choices"][0]["finish_reason"].as_str());
+            let mut finish =
+                FinishReason::from_provider(resp["choices"][0]["finish_reason"].as_str());
+            let mut content = content;
+            if let Some(refusal) = msg
+                .get("refusal")
+                .and_then(Value::as_str)
+                .filter(|r| !r.trim().is_empty())
+                && tool_calls.is_empty()
+            {
+                finish = FinishReason::Refusal;
+                if content.trim().is_empty() {
+                    content = refusal.to_string();
+                }
+            }
             Ok(LlmTurnResponse {
                 content,
                 tool_calls,
@@ -6274,6 +6349,7 @@ mod tests {
                 base_url: "https://api.example.invalid".to_string(),
                 model: "claude".to_string(),
                 limits_override: None,
+                capabilities: crate::llm::ModelCapabilities::default(),
             },
             Some("sk-super-secret-value".to_string()),
         );
@@ -6353,6 +6429,7 @@ mod tests {
                 base_url: format!("http://{srv_addr}/v1/chat/completions"),
                 model: "gpt-test".to_string(),
                 limits_override: None,
+                capabilities: crate::llm::ModelCapabilities::default(),
             },
             Some("sk-live-secret".to_string()),
         )?;
