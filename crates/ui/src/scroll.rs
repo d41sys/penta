@@ -210,11 +210,6 @@ pub fn viewport(key: &str) -> Option<(f32, f32)> {
     drawn(key).map(|d| d.viewport)
 }
 
-/// Whether the scroll view `key` has more content than it shows along y, as it last said so.
-pub fn overflows_y(key: &str) -> bool {
-    drawn(key).is_some_and(|d| d.edges.y != More::default())
-}
-
 fn drawn(key: &str) -> Option<Drawn> {
     SEEN.with(|seen| seen.borrow().get(key).copied())
 }

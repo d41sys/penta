@@ -4,7 +4,7 @@ use agent::{
     ImportedSkillPackage, SkillPackage, import_skill_package, list_skill_packages,
     remove_skill_package, set_skill_package_enabled,
 };
-use weft::kit::Banner;
+use weft::kit::{Banner, MenuOption};
 
 use super::*;
 
@@ -412,8 +412,23 @@ pub(super) fn skills_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     );
     ui::toolbar("notes-skills-toolbar", width)
         .start(Item::new(field, FIELD_W))
-        .start(Item::new(create, create_w))
-        .start(Item::new(import, import_w))
+        .start(
+            Item::new(create, create_w).fold(
+                2,
+                MenuOption::new(create_label)
+                    .icon(Builtin::Plus)
+                    .disabled(st.new_skill_id.trim().is_empty())
+                    .on_press(|s: &mut App, _| create_new_playbook_skill(s)),
+            ),
+        )
+        .start(
+            Item::new(import, import_w).fold(
+                1,
+                MenuOption::new(import_label)
+                    .icon(Builtin::Upload)
+                    .on_press(|s: &mut App, _| open_import(s)),
+            ),
+        )
         .end(Item::new(mode, mode_segment_w(t)))
         .build(app, cx)
 }
@@ -546,7 +561,7 @@ fn note_line(t: &weft::Theme, key: &str, words: El<App>) -> El<App> {
         .min_h(tk.row_h)
         .pad_xy(tk.inset, space::XS)
         .align(Align::Center)
-        .child(words.min_w(0.0))
+        .child(words.w(0.0).grow(1.0).min_w(0.0).max_lines(3).wrap(true))
 }
 
 fn skills_list_part(app: &App, cx: &Cx, active: Option<&PlaybookSkill>) -> El<App> {

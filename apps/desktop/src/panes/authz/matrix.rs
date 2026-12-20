@@ -660,7 +660,8 @@ fn chosen_strip(app: &App, cx: &Cx, row: &MatrixRow) -> El<App> {
         ui::text::data_muted(t, format!("{} {}", row.method, row.url))
             .max_lines(1)
             .min_w(0.0)
-            .shrink(1.0),
+            .shrink(1.0)
+            .tooltip(format!("{} {}", row.method, row.url)),
     ];
     let mut actions = Vec::new();
     if row.replay_traffic_id.is_some() && row.original_traffic_id.is_some() {

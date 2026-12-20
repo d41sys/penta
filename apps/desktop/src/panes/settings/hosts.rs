@@ -226,6 +226,61 @@ fn scan_ssh_config(app: &mut App) {
     );
 }
 
+/// The login fields and the Add button: one line when there is room, two when compact so
+/// that each placeholder reads whole.
+fn host_login_line(cx: &Cx, st: &HostsSettingsState, size: Size) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let field = |cx: &Cx, key: &str, label: &str, value: &str, hint: &str| {
+        ui::field(cx, key, label, value.to_string()).placeholder(hint)
+    };
+    let user = field(
+        cx,
+        "settings-host-user",
+        "Username",
+        &st.draft_user,
+        "analyst",
+    )
+    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_user = v)
+    .build(cx)
+    .grow(1.0)
+    .min_w(0.0);
+    let jump = field(
+        cx,
+        "settings-host-jump",
+        "Jump host (optional)",
+        &st.draft_jump,
+        "bastion.lab.local",
+    )
+    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_jump = v)
+    .build(cx)
+    .grow(1.0)
+    .min_w(0.0);
+    let keychain = field(
+        cx,
+        "settings-host-keychain",
+        "Keychain ref (optional)",
+        &st.draft_keychain_ref,
+        "keychain:lab-key",
+    )
+    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_keychain_ref = v)
+    .build(cx)
+    .grow(1.0)
+    .min_w(0.0);
+    let add = ui::button(cx, "settings-host-add", "Add host", Kind::Primary)
+        .on_press(|s: &mut App, _| add_draft_host(s))
+        .build(cx);
+    let line = || row().w_full().gap(tk.gap);
+    if size == Size::Compact {
+        col()
+            .w_full()
+            .gap(space::SM)
+            .child(line().child(user).child(jump))
+            .child(line().child(keychain).child(add))
+    } else {
+        line().child(user).child(jump).child(keychain).child(add)
+    }
+}
+
 pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let st = &app.scope.hosts;
     let p = &st.prefs;
@@ -273,50 +328,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                         .w(84.0),
                 ),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .child(
-                    ui::field(cx, "settings-host-user", "Username", st.draft_user.clone())
-                        .placeholder("analyst")
-                        .on_change(|s: &mut App, _, v| s.scope.hosts.draft_user = v)
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "settings-host-jump",
-                        "Jump host (optional)",
-                        st.draft_jump.clone(),
-                    )
-                    .placeholder("bastion.lab.local")
-                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_jump = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "settings-host-keychain",
-                        "Keychain ref (optional)",
-                        st.draft_keychain_ref.clone(),
-                    )
-                    .placeholder("keychain:lab-key")
-                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_keychain_ref = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "settings-host-add", "Add host", Kind::Primary)
-                        .on_press(|s: &mut App, _| add_draft_host(s))
-                        .build(cx),
-                ),
-        );
+        .child(host_login_line(cx, st, size));
     if let Some(ref err) = st.form_error {
         form_col = form_col.child(
             text::caption(t, err.clone())

@@ -69,22 +69,24 @@ pub(super) fn view_luau_scripts(app: &App, cx: &Cx, width: f32, size: Size) -> E
     let has_selected = st.selected_script_id.is_some();
     let mut history_opts = vec!["Sample exchange".to_string()];
     history_opts.extend(st.history_choices.iter().map(|h| h.label.clone()));
-    let name_w = if size == Size::Wide { 220.0 } else { 160.0 };
     let msg_w = if size == Size::Wide { 260.0 } else { 180.0 };
+    let name = ui::field(
+        cx,
+        "extensions-script-name",
+        "Script name",
+        st.script_name.as_str(),
+    )
+    .placeholder("Script name")
+    .on_change(|app: &mut App, _, v| app.extensions.script_name = v)
+    .build(cx);
+    // Narrower, the name takes the room the others leave, down to what shows its placeholder.
+    let name = if size == Size::Wide {
+        Item::new(name.w(220.0), 220.0)
+    } else {
+        Item::fill(name, 120.0)
+    };
     let bar = ui::toolbar("extensions-script-bar", detail_w)
-        .start(Item::new(
-            ui::field(
-                cx,
-                "extensions-script-name",
-                "Script name",
-                st.script_name.as_str(),
-            )
-            .placeholder("Script name")
-            .on_change(|app: &mut App, _, v| app.extensions.script_name = v)
-            .build(cx)
-            .w(name_w),
-            name_w,
-        ))
+        .start(name)
         .start(Item::new(
             ui::field(
                 cx,

@@ -252,7 +252,11 @@ pub(super) fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -
             "Search incidents or IOCs",
             st.incident_search.clone(),
         )
-        .placeholder("Search incidents or IOCs")
+        .placeholder(if size == Size::Compact {
+            "Search incidents"
+        } else {
+            "Search incidents or IOCs"
+        })
         .on_change(|s: &mut App, _, v| s.protect.incident_search = v)
         .build(cx)
         .w(search_w),
@@ -325,7 +329,9 @@ pub(super) fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -
         app.body_span(cx, Pane::Protect),
     )
     .master(size);
-    let list_w = split.layout().first.0;
+    let layout = split.layout();
+    let list_w = layout.first.0;
+    let detail_size = Size::of(layout.second.0);
     let cols = [
         Col::fill("Incident", 120.0),
         Col::text("Severity", 80.0).drops(1),
@@ -402,7 +408,7 @@ pub(super) fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -
         ("New incident", view_new_incident(app, cx))
     } else {
         match selected {
-            Some(inc) => ("Incident", view_incident_detail(app, cx, size, inc)),
+            Some(inc) => ("Incident", view_incident_detail(app, cx, detail_size, inc)),
             None => (
                 "Incident",
                 ui::empty_state(

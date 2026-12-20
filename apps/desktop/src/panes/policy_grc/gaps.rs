@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use domain::grc::posture::{Counts, GapKind, ImplStatus};
-use weft::kit::Tone;
+use weft::kit::{MenuOption, Tone};
 use weft::{Act, Cx, El, col, el};
 
 use super::controls::status_tone;
@@ -81,7 +81,6 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         })
         .max_w(200.0)
         .build(cx);
-    let search_w = (width * 0.26).clamp(160.0, 300.0);
     let search = ui::field(
         cx,
         "policy-grc-gap-search",
@@ -90,8 +89,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     )
     .placeholder("Search id or title…")
     .on_change(|s: &mut App, _, v| s.policy_grc.gap_query = v)
-    .build(cx)
-    .w(search_w);
+    .build(cx);
     let count = ui::count_label(listing.len(), "gap", "gaps");
     let count_w = text_w(tk.text.label.size, &count) + space::XS;
     let go = ui::button(cx, "policy-grc-gap-open", "Open in Controls", Kind::Quiet)
@@ -99,22 +97,47 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .on_press(|s: &mut App, _| model::select_tab(s, Tab::Controls))
         .build(cx);
     let go_w = text_w(tk.text.label.size, "Open in Controls") + 2.0 * space::MD + space::XS;
-    let bar = ui::toolbar("policy-grc-gaps-bar", width)
-        .start(Item::new(family, select_w(t, &family_labels, 240.0)))
-        .start(Item::new(kind, select_w(t, &kind_labels, 200.0)))
-        .start(Item::new(search, search_w))
-        .end(Item::new(
-            role::label(t, count)
-                .key("policy-grc-gap-count")
-                .tabular_nums(),
-            count_w,
-        ))
-        .end(Item::new(go, go_w))
-        .build(app, cx);
+    let family = Item::new(family, select_w(t, &family_labels, 240.0));
+    let kind = Item::new(kind, select_w(t, &kind_labels, 200.0));
+    let count = Item::new(
+        role::label(t, count.clone())
+            .key("policy-grc-gap-count")
+            .tabular_nums(),
+        count_w,
+    )
+    .fold_info(1, count);
+    let go = Item::new(go, go_w).fold(
+        2,
+        MenuOption::new("Open in Controls")
+            .disabled(st.selected.is_none())
+            .on_press(|s: &mut App, _| model::select_tab(s, Tab::Controls)),
+    );
+    let bar = if super::two_rows(width) {
+        let filters = ui::toolbar("policy-grc-gaps-filter-bar", width)
+            .start(family)
+            .start(kind)
+            .end(count)
+            .build(app, cx);
+        let find = ui::toolbar("policy-grc-gaps-bar", width)
+            .start(Item::fill(search, 120.0))
+            .end(go)
+            .build(app, cx);
+        col().w_full().child(filters).child(find)
+    } else {
+        ui::toolbar("policy-grc-gaps-bar", width)
+            .start(family)
+            .start(kind)
+            .start(Item::fill(search, 160.0))
+            .end(count)
+            .end(go)
+            .build(app, cx)
+    };
+    let counts = counts_words(&Counts::of(&open.cat, &open.posture));
     let summary = ui::strip(cx, "policy-grc-gaps-summary").child(
-        role::label(t, counts_words(&Counts::of(&open.cat, &open.posture)))
+        role::label(t, counts.clone())
             .color(t.colors.text_muted)
-            .max_lines(1),
+            .max_lines(1)
+            .tooltip(counts),
     );
 
     let head: listing::HeadFn<App> = Rc::new(move |_: &App, cx: &Cx| {

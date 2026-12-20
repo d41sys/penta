@@ -357,10 +357,11 @@ fn bar_caption(t: &weft::Theme, words: String) -> Item<App> {
     let w = ui::text_w(Tokens::of(t).text.caption.size, &words);
     Item::new(
         ui::text::caption(t, words.clone())
-            .tooltip(words)
+            .tooltip(words.clone())
             .min_w(0.0),
         w,
     )
+    .fold_info(0, words)
 }
 
 /// Edit, Split or Preview for the text `field` picks out of the state, folding to a menu

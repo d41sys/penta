@@ -219,8 +219,8 @@ pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
 pub(super) const TRIAGE_COLS: [grid::Col<'static>; 5] = [
     grid::Col::text("Priority", 88.0),
     grid::Col::text("Severity", 88.0),
-    grid::Col::text("SLA", 120.0),
-    grid::Col::num("EPSS", 64.0),
+    grid::Col::text("SLA", 120.0).drops(2),
+    grid::Col::num("EPSS", 64.0).drops(1),
     grid::Col::fill("Title", 140.0),
 ];
 
@@ -334,13 +334,14 @@ pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
         }
         TriageView::Queue => {}
     }
+    let table = grid::Table::new(&ink, &TRIAGE_COLS).fit(app.pane_width(cx, Pane::CodeReview));
     let rows = st
         .triage_queue
         .iter()
         .enumerate()
         .map(|(idx, entry)| {
             let f = &entry.finding;
-            grid::Table::new(&ink, &TRIAGE_COLS)
+            table
                 .row(
                     st.selected_triage == Some(idx),
                     vec![
@@ -368,7 +369,7 @@ pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                 .on_press(move |s: &mut App| s.code_review.selected_triage = Some(idx))
         })
         .collect();
-    let table = grid::Table::new(&ink, &TRIAGE_COLS).list(
+    let table = table.list(
         cx,
         "code-review-triage",
         "code-review-triage-list",

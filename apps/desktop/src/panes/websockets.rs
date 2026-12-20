@@ -211,6 +211,7 @@ pub struct State {
     pub filter_open: bool,
     pub columns: Columns,
     pub columns_open: bool,
+    pub mode_open: bool,
     /// The tables' share of the body, as last dragged.
     pub split: ui::SplitState,
     /// The connections' share of the tables, as last dragged.
@@ -229,6 +230,7 @@ impl Default for State {
             filter_open: false,
             columns: Columns::default(),
             columns_open: false,
+            mode_open: false,
             split: ui::SplitState::new(SPLIT),
             tables_split: ui::SplitState::default(),
             history: history::State::default(),
@@ -425,7 +427,12 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let s = &app.websockets;
     let ws = s.mode == Mode::WebSocket;
-    let modes_w = segmented_w(t, &MODES);
+    let compact = Size::of(width) == Size::Compact;
+    let modes_w = if compact {
+        ui::control_w(t, MODES[0], true)
+    } else {
+        segmented_w(t, &MODES)
+    };
     let search_w =
         (width - 2.0 * tk.inset - modes_w - 3.0 * tk.control_h - 4.0 * tk.gap).clamp(160.0, 320.0);
     let search = ui::field(cx, "websockets-search", "Search payloads", &s.search)
@@ -441,6 +448,10 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         .selected(Some(s.mode as usize))
         .on_select(|s: &mut App, _, i| {
             s.websockets.mode = if i == 1 { Mode::Sse } else { Mode::WebSocket };
+            s.websockets.mode_open = false;
+        })
+        .fold(Size::of(width), s.mode_open, |s: &mut App, open| {
+            s.websockets.mode_open = open
         })
         .build(cx);
     let mut bar = ui::toolbar("websockets-toolbar", width)

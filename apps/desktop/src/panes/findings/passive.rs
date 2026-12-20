@@ -76,7 +76,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         "Search passive alerts",
         f.passive_search.clone(),
     )
-    .placeholder("Search rule, host, path, severity…")
+    .placeholder("Search alerts")
     .on_change(|app: &mut App, _, v| {
         app.findings.passive_search = v;
         super::sync_exchange(app);

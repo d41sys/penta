@@ -23,6 +23,7 @@ mod model;
 #[cfg(test)]
 mod tests;
 
+use ui::{Tokens, space};
 use weft::{Act, Builtin, Cx, El, col};
 
 pub use model::State;
@@ -80,6 +81,23 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &weft::FileChoice) 
     }
 }
 
+/// Under this width a toolbar of selects and a search field takes two rows.
+const TWO_ROWS_BELOW: f32 = 800.0;
+
+fn two_rows(width: f32) -> bool {
+    width < TWO_ROWS_BELOW
+}
+
+/// What the second toolbar row takes from the body when [`two_rows`].
+fn extra_bar_h(cx: &Cx, width: f32) -> f32 {
+    if two_rows(width) {
+        let tk = Tokens::of(cx.theme());
+        tk.control_h + 2.0 * space::SM
+    } else {
+        0.0
+    }
+}
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, PANE);
     let size: Size = app.pane_size(cx, PANE);
@@ -87,7 +105,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         Tab::Controls => controls::view(app, cx, size, width),
         Tab::Evidence => evidence::view(app, cx, size, width),
         Tab::Gaps => gaps::view(app, cx, width),
-        Tab::Export => export::view(app, cx, size, width),
+        Tab::Export => export::view(app, cx, width),
         Tab::Checks => checks::view(app, cx),
     };
     col().key("policy-grc-root").w_full().h_full().child(body)

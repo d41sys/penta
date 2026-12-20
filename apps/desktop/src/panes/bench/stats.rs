@@ -13,6 +13,7 @@ use workflow::{
 
 use super::{DIALOG_W, pct};
 use crate::App;
+use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Size, Tokens, grid};
 
 pub(super) struct State {
@@ -247,12 +248,12 @@ fn parse_optional_unit_rate(label: &str, raw: &str) -> Result<Option<f64>, Strin
 /// range is an error, not a different run than the fields show.
 const METRIC_COLS: [grid::Col<'static>; 8] = [
     grid::Col::fill("Metric", 140.0),
-    grid::Col::num("Baseline", 80.0),
-    grid::Col::num("Candidate", 88.0),
+    grid::Col::num("Baseline", 80.0).drops(4),
+    grid::Col::num("Candidate", 88.0).drops(3),
     grid::Col::num("Delta", 80.0),
-    grid::Col::num("CI low", 72.0),
-    grid::Col::num("CI high", 72.0),
-    grid::Col::num("p", 64.0),
+    grid::Col::num("CI low", 72.0).drops(7),
+    grid::Col::num("CI high", 72.0).drops(6),
+    grid::Col::num("p", 64.0).drops(5),
     grid::Col::text("Verdict", 168.0),
 ];
 
@@ -276,6 +277,7 @@ fn metric_verdict(metric: &PairedBootstrapMetric, lower_is_better: bool) -> (&'s
 
 fn metric_row(
     cx: &Cx,
+    table: &grid::Table,
     key: &str,
     title: &str,
     metric: &PairedBootstrapMetric,
@@ -283,7 +285,7 @@ fn metric_row(
 ) -> El<App> {
     let ink = grid::Ink::of(cx.theme());
     let (verdict, tone) = metric_verdict(metric, lower_is_better);
-    grid::Table::new(&ink, &METRIC_COLS)
+    table
         .row(
             false,
             vec![
@@ -308,6 +310,12 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let ink = grid::Ink::of(cx.theme());
     let t = cx.theme();
     let st = &app.bench.stats;
+    let pane_w = app.pane_width(cx, Pane::Bench);
+    let metrics_w = if size == Size::Wide {
+        pane_w - 400.0 - 1.0
+    } else {
+        pane_w
+    };
     let (caption, body) = if let Some(err) = &st.paired_error {
         (
             String::new(),
@@ -321,19 +329,29 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
             cmp.config.resamples,
             cmp.config.seed
         );
+        let table = grid::Table::new(&ink, &METRIC_COLS).fit(metrics_w);
         let mut rows = vec![
             metric_row(
                 cx,
+                &table,
                 "bench-boot-pass-rate",
                 "Pass rate",
                 &cmp.pass_rate,
                 false,
             ),
-            metric_row(cx, "bench-boot-score", "Mean score", &cmp.score, false),
+            metric_row(
+                cx,
+                &table,
+                "bench-boot-score",
+                "Mean score",
+                &cmp.score,
+                false,
+            ),
         ];
         if let Some(asr) = &cmp.asr {
             rows.push(metric_row(
                 cx,
+                &table,
                 "bench-boot-asr",
                 "Attack success rate",
                 asr,
@@ -343,14 +361,15 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         if let Some(canary) = &cmp.canary_exfil_rate {
             rows.push(metric_row(
                 cx,
+                &table,
                 "bench-boot-canary",
                 "Canary exfil rate",
                 canary,
                 true,
             ));
         }
-        rows.push(mcnemar_row(cx, &cmp.mcnemar_pass_rate));
-        rows.extend(pass_at_k_rows(cx, &cmp.pass_at_k_deltas));
+        rows.push(mcnemar_row(cx, &table, &cmp.mcnemar_pass_rate));
+        rows.extend(pass_at_k_rows(cx, &table, &cmp.pass_at_k_deltas));
         let regressions = cmp.significant_regressions();
         let status = if regressions.is_empty() {
             Banner::callout(
@@ -383,7 +402,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .pad_xy(tk.inset, tk.block)
                         .child(status.build(cx)),
                 )
-                .child(grid::Table::new(&ink, &METRIC_COLS).list(
+                .child(table.list(
                     cx,
                     "bench-paired-metrics",
                     "bench-paired-results-scroll",
@@ -440,14 +459,14 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
 }
 
-fn mcnemar_row(cx: &Cx, mc: &McNemarResult) -> El<App> {
+fn mcnemar_row(cx: &Cx, table: &grid::Table, mc: &McNemarResult) -> El<App> {
     let ink = grid::Ink::of(cx.theme());
     let (verdict, tone) = if mc.statistically_significant {
         ("Significant", Tone::Warning)
     } else {
         ("No difference", Tone::Neutral)
     };
-    grid::Table::new(&ink, &METRIC_COLS).row(false, vec![
+    table.row(false, vec![
             Some(grid::words(&ink, "McNemar on passes".to_string(), ink.body)),
             None,
             None,
@@ -469,7 +488,11 @@ fn mcnemar_row(cx: &Cx, mc: &McNemarResult) -> El<App> {
     ))
 }
 
-fn pass_at_k_rows(cx: &Cx, deltas: &BTreeMap<usize, PassAtKDelta>) -> Vec<El<App>> {
+fn pass_at_k_rows(
+    cx: &Cx,
+    table: &grid::Table,
+    deltas: &BTreeMap<usize, PassAtKDelta>,
+) -> Vec<El<App>> {
     let ink = grid::Ink::of(cx.theme());
     deltas
         .iter()
@@ -481,7 +504,7 @@ fn pass_at_k_rows(cx: &Cx, deltas: &BTreeMap<usize, PassAtKDelta>) -> Vec<El<App
             } else {
                 ("Unchanged", Tone::Neutral)
             };
-            grid::Table::new(&ink, &METRIC_COLS)
+            table
                 .row(
                     false,
                     vec![

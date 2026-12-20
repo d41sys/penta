@@ -126,7 +126,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         "Benchmark to import",
         d.path.clone(),
     )
-    .placeholder("Folder or file of the benchmark")
+    .placeholder("Folder or file")
     .on_change(|s: &mut App, _, v| {
         s.bench.import_draft.path = v;
         s.bench.import_draft.error = None;
@@ -146,24 +146,20 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         })
         .max_w(FORMAT_W)
         .build(cx);
-    let go = ui::button(
-        cx,
-        "bench-import-go",
-        if d.importing {
-            "Importing…"
-        } else {
-            "Import"
-        },
-        Kind::Primary,
-    )
-    .icon(Builtin::Download)
-    .disabled(d.importing)
-    .on_press(|s: &mut App, _| import(s))
-    .build(cx);
+    let go_label = if d.importing {
+        "Importing…"
+    } else {
+        "Import"
+    };
+    let go = ui::button(cx, "bench-import-go", go_label, Kind::Primary)
+        .icon(Builtin::Download)
+        .disabled(d.importing)
+        .on_press(|s: &mut App, _| import(s))
+        .build(cx);
     let mut bar = ui::toolbar("bench-toolbar", pane_w)
         .start(Item::fill(path, PATH_MIN_W))
         .start(Item::new(format, FORMAT_W))
-        .start(Item::new(go, ui::control_w(t, "Importing…", true)));
+        .start(Item::new(go, ui::control_w(t, go_label, true)));
     if st.imports.len() > 1 {
         let select = ui::select("bench-import-chosen", "Benchmark")
             .options(st.imports.iter().map(|i| i.manifest.name.clone()))
@@ -206,7 +202,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     };
     let outer = super::place(app, cx, BODY).list_detail(grid::cols_w(&COLS) - 150.0, 280.0);
     let left = list_part(app, cx, import, outer.layout().first.0);
-    let right = detail_part(app, cx, import);
+    let right = detail_part(app, cx, import, outer.layout().second.0);
     outer
         .build(cx, left, right, |s| s.bench.splits.at(BODY))
         .grow(1.0)
@@ -328,7 +324,7 @@ fn list_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
     .build(t)
 }
 
-fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
+fn detail_part(app: &App, cx: &Cx, import: &Imported, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let part = ui::part("bench-case-detail").title("Case");
@@ -339,7 +335,7 @@ fn detail_part(app: &App, cx: &Cx, import: &Imported) -> El<App> {
     else {
         return part.body([about(app, cx, import)]).build(t);
     };
-    let size = Size::Regular;
+    let size = Size::of(width);
     let id = case.id.clone();
     let mut rows = vec![
         form::row(

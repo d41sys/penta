@@ -50,6 +50,7 @@ pub struct State {
     /// The shown note: 0 is the workspace note, then the index in order.
     active: usize,
     mode: Mode,
+    mode_open: bool,
     md: Markdown<App>,
     writer: writer::Writer,
     panel: Option<Panel>,
@@ -66,6 +67,7 @@ impl Default for State {
             drafts: HashMap::new(),
             active: 0,
             mode: Mode::Formatted,
+            mode_open: false,
             md: crate::panes::notes::new_markdown_doc("note-md-preview", ""),
             writer: writer::Writer::default(),
             panel: None,

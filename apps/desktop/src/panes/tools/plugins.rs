@@ -229,8 +229,12 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
 }
 
-/// The guide beside the run form (over it in a narrow region).
+/// The guide beside the run form (over it in a narrow region); with no tool chosen, the
+/// guide's empty state alone.
 fn detail(app: &App, cx: &Cx, width: f32, body_h: f32) -> El<App> {
+    let Some(tool) = app.tools.shown_tool() else {
+        return guide_part(app, cx, width).w_full().grow(1.0).h(0.0);
+    };
     let split = ui::split(
         "tools-detail-split",
         "Drag to resize",
@@ -242,7 +246,7 @@ fn detail(app: &App, cx: &Cx, width: f32, body_h: f32) -> El<App> {
     .bounds(0.3, 0.7);
     let layout = split.layout();
     let guide = guide_part(app, cx, layout.first.0);
-    let run = run_part(app, cx, layout.second.0);
+    let run = run_part(app, cx, layout.second.0, tool);
     split
         .build(cx, guide, run, |s| s.tools.splits.at("tools-detail-split"))
         .w_full()
@@ -907,23 +911,11 @@ fn install_section(cx: &Cx, size: Size, tool: &Tool) -> El<App> {
     form::section(cx, "tools-install-section", "Install", None, rows)
 }
 
-/// The run form: the options, then the run bar with the command they make.
-fn run_part(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The run form of `tool`: the options, then the run bar with the command they make.
+fn run_part(app: &App, cx: &Cx, width: f32, tool: &Tool) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.tools;
-    let Some(tool) = st.shown_tool() else {
-        return ui::part("tools-run")
-            .title("Run")
-            .body([ui::empty_state(
-                cx,
-                "tools-run-empty",
-                "No tool chosen",
-                Some("Its options and the command they make show here."),
-                None,
-            )])
-            .build(t);
-    };
     let size = Size::of(width);
 
     let mut form_col = col()

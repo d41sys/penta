@@ -52,10 +52,10 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
     .initial(if compact { 0.4 } else { 0.5 });
     let hits_w = split.layout().second.0;
 
-    let loc_w = if size == Size::Compact { 150.0 } else { 220.0 };
+    let loc_w = if size == Size::Compact { 100.0 } else { 220.0 };
     let (scan_l, redact_l) = ("Scan", "Redact");
     let mut bar = ui::toolbar("protect-secrets-toolbar", pane_w)
-        .start(Item::new(
+        .start(Item::fill(
             ui::field(
                 cx,
                 "protect-scan-loc",
@@ -64,8 +64,7 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
             )
             .placeholder("Surface or file name")
             .on_change(|s: &mut App, _, v| s.protect.scan_location = v)
-            .build(cx)
-            .w(loc_w),
+            .build(cx),
             loc_w,
         ))
         .start(Item::new(
@@ -115,21 +114,31 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
         .as_ref()
         .filter(|_| st.secrets_view == SecretsView::Redacted);
     if let Some(redacted) = redacted_shown {
-        let copy = redacted.clone();
-        bar = bar.end(Item::new(
-            ui::icon_button(
-                cx,
-                "protect-copy-redacted",
-                "Copy redacted text",
-                Builtin::Copy,
-            )
-            .on_press(move |s: &mut App, act: &mut Act| {
-                act.copy(copy.clone());
+        let copy = |redacted: String| {
+            move |s: &mut App, act: &mut Act| {
+                act.copy(redacted.clone());
                 s.toast(Tone::Success, "Copied the redacted text.");
-            })
-            .build(cx),
-            tk.control_h,
-        ));
+            }
+        };
+        bar = bar.end(
+            Item::new(
+                ui::icon_button(
+                    cx,
+                    "protect-copy-redacted",
+                    "Copy redacted text",
+                    Builtin::Copy,
+                )
+                .on_press(copy(redacted.clone()))
+                .build(cx),
+                tk.control_h,
+            )
+            .fold(
+                2,
+                MenuOption::new("Copy redacted text")
+                    .icon(Builtin::Copy)
+                    .on_press(copy(redacted.clone())),
+            ),
+        );
     }
 
     let input = ui::part("protect-scan-input-part")

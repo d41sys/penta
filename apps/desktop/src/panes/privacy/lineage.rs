@@ -540,8 +540,8 @@ fn linddun_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
     Table::new(
         &ink,
         &[
-            Col::fill("Category", 160.0),
-            Col::num("Findings", 80.0),
+            Col::fill("Category", 120.0),
+            Col::num("Findings", 80.0).drops(1),
             Col::text("Highest severity", 128.0),
         ],
     )

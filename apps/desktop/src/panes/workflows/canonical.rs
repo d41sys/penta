@@ -114,7 +114,7 @@ pub(super) fn view_canonical(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<
         .build(t);
 
     let detail = match selected {
-        Some(wf) => view_workflow_detail(app, cx, size, wf),
+        Some(wf) => view_workflow_detail(app, cx, Size::of(split.layout().second.0), wf),
         None => ui::part("workflows-detail")
             .title("Workflow")
             .body([ui::empty_state(
@@ -370,12 +370,10 @@ fn view_workflow_detail(app: &App, cx: &Cx, size: Size, wf: &WorkflowSpec) -> El
             ),
     };
 
-    let scroll = col()
+    let content = col()
         .key("workflows-detail-pane")
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, "workflows-detail-scroll", ui::Surface::Island)
+        .shrink(0.0)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
         .child(head)
@@ -401,6 +399,12 @@ fn view_workflow_detail(app: &App, cx: &Cx, size: Size, wf: &WorkflowSpec) -> El
                 .child(ui::text::title(t, "Last run"))
                 .child(last_run),
         );
+    let scroll = col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "workflows-detail-scroll", ui::Surface::Island)
+        .child(content);
     ui::part("workflows-detail")
         .title("Workflow")
         .body([scroll])

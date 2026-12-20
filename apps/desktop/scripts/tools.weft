@@ -39,7 +39,7 @@ expect-missing tools-plugin-row-httpx
 expect-missing tools-plugin-row-yara-x
 # The chosen tool is gone from the list: no guide or form beside it.
 expect tools-guide-empty w > 100
-expect tools-run-empty w > 100
+expect-missing tools-run
 key a cmd
 key Backspace
 tick 100

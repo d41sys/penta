@@ -4,7 +4,7 @@
 
 use weft::Builtin;
 use weft::kit::MenuOption;
-use weft::{Cx, El};
+use weft::{Cx, El, col};
 
 use super::settings;
 use super::{
@@ -41,6 +41,23 @@ fn select_w<'a>(tk: &Tokens, options: impl IntoIterator<Item = &'a str>) -> f32 
         .map(|o| ui::text_w(tk.text.label.size, o))
         .fold(0.0, f32::max);
     longest + space::LG + space::XXL
+}
+
+/// Whether the target gets a row of its own over the buttons: what Send, Settings and More leave
+/// is under the target's floor.
+pub(super) fn two_rows(tk: &Tokens, width: f32, sending: bool) -> bool {
+    let cancel_w = if sending {
+        button_w(tk, "Cancel", false) + tk.gap
+    } else {
+        0.0
+    };
+    let fixed = button_w(tk, "Send", true) + cancel_w + 2.0 * tk.control_h + 3.0 * tk.gap;
+    width - 2.0 * tk.inset - fixed < TARGET_MIN_W
+}
+
+/// The height of that second row.
+pub(super) fn row_h(tk: &Tokens) -> f32 {
+    tk.control_h + 2.0 * space::SM
 }
 
 /// Which select or folded segment is open, and the handler that opens or shuts it.
@@ -132,7 +149,18 @@ pub(super) fn action_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
     .w(target_w)
     .tooltip("Origin a request line with a path is sent to");
 
-    let mut bar = ui::toolbar("repeater-toolbar", width).start(Item::new(target, target_w));
+    let two = two_rows(&tk, width, sending);
+    let mut bar = ui::toolbar("repeater-toolbar", width);
+    let target_row = if two {
+        Some(
+            ui::toolbar("repeater-target-bar", width)
+                .start(Item::fill(target, 80.0))
+                .build(app, cx),
+        )
+    } else {
+        bar = bar.start(Item::new(target, target_w));
+        None
+    };
     if sending {
         bar = bar.start(Item::new(
             ui::button(cx, "repeater-cancel", "Cancel", Kind::Quiet)
@@ -155,65 +183,70 @@ pub(super) fn action_bar(app: &App, tab: &Tab, width: f32, cx: &Cx) -> El<App> {
         .build(cx)
         .tooltip("Redirects, connection, Content-Length, race, probe, session cookies and macros")
         .children(settings_open.then(|| settings::panel(app, tab, cx)));
-    bar.start(Item::new(
-        ui::button(cx, "repeater-send", "Send", Kind::Primary)
-            .icon(Builtin::Send)
-            .loading(sending)
-            .disabled(busy || app.host.is_none())
-            .on_press(|s: &mut App, _| send(s))
-            .build(cx)
-            .tooltip("Send the request through the scope policy (⌘↵)"),
-        send_w,
-    ))
-    .start(
-        Item::new(
-            ui::icon_button(cx, "repeater-back", "Previous send", Builtin::ChevronLeft)
-                .disabled(!can_back)
-                .on_press(|s: &mut App, _| step(s, -1))
-                .build(cx),
-            tk.control_h,
-        )
-        .fold(
-            2,
-            entry("Previous send")
-                .disabled(!can_back)
-                .on_press(|s: &mut App, _| step(s, -1)),
-        ),
-    )
-    .start(
-        Item::new(history, history_w)
-            .fold(1, entry("Sends").disabled(count == 0).submenu(sends_menu)),
-    )
-    .start(
-        Item::new(
-            ui::icon_button(cx, "repeater-forward", "Next send", Builtin::ChevronRight)
-                .disabled(!can_forward)
-                .on_press(|s: &mut App, _| step(s, 1))
-                .build(cx),
-            tk.control_h,
-        )
-        .fold(
-            2,
-            entry("Next send")
-                .disabled(!can_forward)
-                .on_press(|s: &mut App, _| step(s, 1)),
-        ),
-    )
-    .end(Item::new(settings, tk.control_h))
-    .more(
-        entry(&format!(
-            "Copy as {}",
-            SNIPPETS[r.snippet.min(SNIPPETS.len() - 1)].1
+    let bar = bar
+        .start(Item::new(
+            ui::button(cx, "repeater-send", "Send", Kind::Primary)
+                .icon(Builtin::Send)
+                .loading(sending)
+                .disabled(busy || app.host.is_none())
+                .on_press(|s: &mut App, _| send(s))
+                .build(cx)
+                .tooltip("Send the request through the scope policy (⌘↵)"),
+            send_w,
         ))
-        .icon(Builtin::Copy)
-        .on_press(copy_code),
-    )
-    .more(entry("Code language").submenu(snippet_menu))
-    .more(
-        entry(&format!("Race {} copies", race_count(&r.race_count)))
-            .icon(Builtin::Play)
-            .disabled(busy)
-            .on_press(|s: &mut App, _| race(s)),
-    )
-    .build(app, cx)
+        .start(
+            Item::new(
+                ui::icon_button(cx, "repeater-back", "Previous send", Builtin::ChevronLeft)
+                    .disabled(!can_back)
+                    .on_press(|s: &mut App, _| step(s, -1))
+                    .build(cx),
+                tk.control_h,
+            )
+            .fold(
+                2,
+                entry("Previous send")
+                    .disabled(!can_back)
+                    .on_press(|s: &mut App, _| step(s, -1)),
+            ),
+        )
+        .start(
+            Item::new(history, history_w)
+                .fold(1, entry("Sends").disabled(count == 0).submenu(sends_menu)),
+        )
+        .start(
+            Item::new(
+                ui::icon_button(cx, "repeater-forward", "Next send", Builtin::ChevronRight)
+                    .disabled(!can_forward)
+                    .on_press(|s: &mut App, _| step(s, 1))
+                    .build(cx),
+                tk.control_h,
+            )
+            .fold(
+                2,
+                entry("Next send")
+                    .disabled(!can_forward)
+                    .on_press(|s: &mut App, _| step(s, 1)),
+            ),
+        )
+        .end(Item::new(settings, tk.control_h))
+        .more(
+            entry(&format!(
+                "Copy as {}",
+                SNIPPETS[r.snippet.min(SNIPPETS.len() - 1)].1
+            ))
+            .icon(Builtin::Copy)
+            .on_press(copy_code),
+        )
+        .more(entry("Code language").submenu(snippet_menu))
+        .more(
+            entry(&format!("Race {} copies", race_count(&r.race_count)))
+                .icon(Builtin::Play)
+                .disabled(busy)
+                .on_press(|s: &mut App, _| race(s)),
+        )
+        .build(app, cx);
+    match target_row {
+        Some(first) => col().w_full().child(first).child(bar),
+        None => bar,
+    }
 }

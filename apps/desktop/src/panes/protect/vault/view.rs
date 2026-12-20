@@ -25,11 +25,12 @@ const COLS: [Col<'static>; 6] = [
 ];
 
 /// The header part's height for each state: its strip and the rows under it.
-fn header_h(tk: &Tokens, phase: Phase) -> f32 {
+fn header_h(tk: &Tokens, phase: Phase, size: Size) -> f32 {
     let strip = tk.control_h + 2.0 * space::XS;
     let row = tk.control_h + 2.0 * tk.block;
     let words = 2.0 * tk.block + 36.0;
     match phase {
+        Phase::Unlocked | Phase::Checking if size == Size::Compact => strip + words + row,
         Phase::Unlocked => strip + row,
         Phase::Checking => strip + row,
         Phase::Locked | Phase::Unreadable => strip + words + row,
@@ -49,16 +50,21 @@ pub(in crate::panes::protect) fn view(app: &App, cx: &Cx, size: Size, pane_w: f3
             "protect-vault-body-split",
             "Resize secrets and policy",
             &app.protect.splits.get("protect-vault-body-split"),
-            (pane_w, (body_h - header_h(&tk, st.phase)).max(0.0)),
+            (pane_w, (body_h - header_h(&tk, st.phase, size)).max(0.0)),
         )
         .master(size)
-        .initial_px(440.0);
+        .min(340.0, 380.0);
+        let inner = if inner.layout().stacked {
+            inner.initial(0.4)
+        } else {
+            inner.initial_px(440.0)
+        };
         let lay = inner.layout();
         inner
             .build(
                 cx,
                 secrets_part(app, cx, lay.first.0),
-                policy_part(app, cx, size),
+                policy_part(app, cx, Size::of(lay.second.0)),
                 |s: &mut App| s.protect.splits.at("protect-vault-body-split"),
             )
             .grow(1.0)
@@ -73,9 +79,9 @@ pub(in crate::panes::protect) fn view(app: &App, cx: &Cx, size: Size, pane_w: f3
         (pane_w, body_h),
     )
     .axis(ui::Axis::Vertical)
-    .initial_px(header_h(&tk, st.phase))
-    .min(header_h(&tk, Phase::Unlocked), 160.0)
-    .max_first(header_h(&tk, Phase::Missing) + 120.0)
+    .initial_px(header_h(&tk, st.phase, size))
+    .min(header_h(&tk, Phase::Unlocked, size), 160.0)
+    .max_first(header_h(&tk, Phase::Missing, size) + 120.0)
     .build(cx, header, rest, |s: &mut App| {
         s.protect.splits.at("protect-vault-split")
     })
@@ -200,7 +206,9 @@ fn state_part(app: &App, cx: &Cx, size: Size) -> El<App> {
             ui::text::label(t, super::strength_hint(&st.passphrase))
                 .key("protect-vault-hint")
                 .color(t.colors.text_muted)
-                .w_full(),
+                .w_full()
+                .max_lines(2)
+                .wrap(true),
         );
     }
     if let Some(note) = st.notice.as_ref() {

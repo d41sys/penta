@@ -16,9 +16,9 @@ pub(super) fn load(app: &mut App) {
     }
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     vec![
-        browser_group(app, cx),
+        browser_group(app, cx, size),
         Group::new(
             "Start-up",
             vec![page::switch(
@@ -55,7 +55,7 @@ fn save_browser_prefs(app: &mut App, prefs: BrowserPrefs) {
 /// What the testing browser rows say about it.
 const BROWSER_NOTE: &str = "Open browser starts it through the proxy with the Penta CA trusted. Chrome for Testing and Chromium do not update themselves or ask you to sign in, so runs stay repeatable.";
 
-fn browser_group(app: &App, cx: &Cx) -> Group<App> {
+fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let Some(view) = &app.scope.browsers else {
@@ -227,8 +227,9 @@ fn browser_group(app: &App, cx: &Cx) -> Group<App> {
     Group::new(
         "Testing browser",
         vec![
-            Row::inline(
+            Row::auto(
                 cx,
+                size,
                 "settings-row-browser",
                 "Browser",
                 "The browser Open browser starts.",

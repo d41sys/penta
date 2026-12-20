@@ -13,8 +13,8 @@ use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
 use super::wire::content_length_mismatch;
 use super::{
-    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop, strip,
-    toolbar,
+    Busy, Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop,
+    strip, toolbar,
 };
 use crate::App;
 use crate::http_text::response_text;
@@ -284,6 +284,11 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .map(|s| hop_row(tab, s, cx));
         // `below_toolbar` leaves the toolbar's row out; the tab strip and the chain are ours.
         let used = strip::strip_h(&tk)
+            + if toolbar::two_rows(&tk, width, r.busy == Some(Busy::Send)) {
+                toolbar::row_h(&tk)
+            } else {
+                0.0
+            }
             + if hops.is_some() {
                 tk.control_h + 2.0 * space::SM
             } else {

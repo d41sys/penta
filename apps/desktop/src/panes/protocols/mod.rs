@@ -34,7 +34,7 @@ use self::load::{Load, PASTE_FORMATS, Source};
 use self::model::{Analysis, Choice, FramingForm, WIDTHS, field_at};
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, Held, Item, Kind, Size, Tokens, form};
+use ui::{self, FadeScroll, Held, Item, Kind, Size, Tokens, form};
 
 /// The native file panel's tag (`panes::on_file_choice`).
 pub const FILE_TAG: &str = "protocols-open";
@@ -295,6 +295,9 @@ fn body(app: &App, cx: &Cx) -> El<App> {
         app.pane_width(cx, Pane::DynamicRe),
         app.below_toolbar(cx, Pane::DynamicRe),
     );
+    if span.0 < SIDE_BY_SIDE_W {
+        return compact_body(app, cx, a, span.0);
+    }
     let bottom = place(app, cx, "protocols-bottom", compact, span).over(0.62);
     let rows = bottom.layout();
     let main = place(app, cx, "protocols-main", compact, rows.first).list_detail(340.0, 380.0);
@@ -315,6 +318,34 @@ fn body(app: &App, cx: &Cx) -> El<App> {
         })
         .grow(1.0)
         .h(0.0)
+}
+
+/// The room one part gets in a compact pane, where the parts follow one another in a scroll
+/// instead of sharing a height too short for all five.
+const COMPACT_PART_H: f32 = 320.0;
+/// Under this pane width the list and its detail would stack, and five stacked parts have no room: they scroll.
+const SIDE_BY_SIDE_W: f32 = 780.0;
+
+fn compact_body(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<App> {
+    let part = |el: El<App>| {
+        col()
+            .w_full()
+            .h(COMPACT_PART_H)
+            .shrink(0.0)
+            .child(el.w_full().h_full())
+    };
+    let (fields, bytes) = detail_parts(app, cx, (width, COMPACT_PART_H), width);
+    col()
+        .key("protocols-compact")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "protocols-compact-scroll", ui::Surface::Island)
+        .child(part(messages_part(app, cx, a, width)))
+        .child(part(fields))
+        .child(part(bytes))
+        .child(part(send_part(app, cx)))
+        .child(part(results_part(app, cx)))
 }
 
 /// A split of this pane under its toolbar (stacked when compact), its divider kept in the
@@ -405,9 +436,18 @@ fn messages_part(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<A
 fn detail_split(app: &App, cx: &Cx, span: (f32, f32), compact: bool) -> El<App> {
     let split = place(app, cx, "protocols-detail", compact, span).over(0.5);
     let lay = split.layout();
+    let (fields, bytes) = detail_parts(app, cx, lay.first, lay.second.0);
+    split.build(cx, fields, bytes, |s| {
+        s.dynamic_re.protocols.splits.at("protocols-detail")
+    })
+}
+
+/// The chosen message's fields and bytes, each a part: `room` is the fields' box, `bytes_w`
+/// the bytes' width.
+fn detail_parts(app: &App, cx: &Cx, room: (f32, f32), bytes_w: f32) -> (El<App>, El<App>) {
     let t = cx.theme();
     let st = &app.dynamic_re.protocols;
-    let (fields, bytes) = match &st.view {
+    match &st.view {
         Some(v) => {
             let (words, tone) = detail::provenance(v);
             let strip = ui::part::title_strip(
@@ -421,11 +461,11 @@ fn detail_split(app: &App, cx: &Cx, span: (f32, f32), compact: bool) -> El<App> 
             (
                 ui::part("protocols-fields-part")
                     .bar(strip)
-                    .body([detail::fields_view(app, cx, v, lay.first)])
+                    .body([detail::fields_view(app, cx, v, room)])
                     .build(t),
                 ui::part("protocols-bytes-part")
                     .title("Bytes")
-                    .body([detail::hex_view(app, cx, v, lay.second.0)])
+                    .body([detail::hex_view(app, cx, v, bytes_w)])
                     .build(t),
             )
         }
@@ -451,10 +491,7 @@ fn detail_split(app: &App, cx: &Cx, span: (f32, f32), compact: bool) -> El<App> 
                 )])
                 .build(t),
         ),
-    };
-    split.build(cx, fields, bytes, |s| {
-        s.dynamic_re.protocols.splits.at("protocols-detail")
-    })
+    }
 }
 
 fn send_part(app: &App, cx: &Cx) -> El<App> {

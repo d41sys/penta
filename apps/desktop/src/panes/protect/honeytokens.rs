@@ -133,11 +133,11 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
 
     let act_w = 2.0 * tk.control_h + 3.0 * tk.gap;
     let cols = [
-        Col::fill("Label", 140.0),
+        Col::fill("Label", 120.0),
         Col::text("Kind", 140.0).drops(2),
         Col::text("Placement", 160.0).drops(1),
         Col::num("Triggers", 80.0),
-        Col::text("Value", 180.0),
+        Col::text("Value", 160.0),
         Col::text("", act_w),
     ];
     let table = grid::Table::new(&ink, &cols).fit(table_w);

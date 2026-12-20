@@ -83,7 +83,7 @@ pub(super) fn reset_preferences(app: &mut App, act: &mut Act) {
     );
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let mut folders = Vec::new();
     if let Some(host) = &app.host {
         folders.push(folder_row(
@@ -116,8 +116,9 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
     groups.push(
         Group::new(
             "Reset",
-            vec![Row::inline(
+            vec![Row::auto(
                 cx,
+                size,
                 "settings-row-reset-all",
                 "Reset preferences",
                 "Appearance, start-up, the terminal and the agent's run limits go back to their defaults.",

@@ -30,6 +30,9 @@ const MAX_RENDERED_DIFF_LINES: usize = 500;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// The item list beside the diff (wide) or over it (compact), px.
 const LIST_W: f32 = 360.0;
+/// The result beside the list needs this much for its strip and legend; a narrower pane puts
+/// the list over it.
+const RESULT_MIN_W: f32 = 480.0;
 /// An A or B mark: room for its letter.
 const MARK_W: f32 = 16.0;
 /// The recent exchanges in the Add panel scroll past this.
@@ -76,6 +79,8 @@ pub enum DiffMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
     Mode,
+    /// The layout menu, when a narrow result folds its segments.
+    Layout,
     /// The masks popover.
     Masks,
 }
@@ -953,7 +958,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             &c.split,
             (width, app.below_toolbar(cx, Pane::Comparer)),
         );
-        let split = if size == Size::Compact {
+        let split = if width < LIST_W + RESULT_MIN_W {
             split
                 .axis(ui::Axis::Vertical)
                 .initial_px(LIST_H)
@@ -1435,6 +1440,11 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                             },
                         );
                     })
+                    .fold(
+                        Size::of(width),
+                        c.open == Some(Open::Layout),
+                        |s: &mut App, open| s.comparer.open = open.then_some(Open::Layout),
+                    )
                     .build(cx),
             );
         }

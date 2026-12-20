@@ -209,7 +209,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .build(app, cx)
 }
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.bench;
     if st.loading {
         return ui::loading_state(cx, "bench-runs-loading", "Loading earlier runs…");
@@ -238,17 +238,17 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
             None,
         );
     }
-    let left = list_part(app, cx, size);
-    let case_grid = cases_part(app, cx);
-    let attempt = attempt_part(app, cx);
+    let body = super::place(app, cx, BODY).list_detail(300.0, 320.0);
+    let layout = body.layout();
+    let left = list_part(app, cx, layout.first.0);
+    let case_grid = cases_part(app, cx, layout.second.0);
+    let attempt = attempt_part(app, cx, layout.second.0);
     let right = super::place(app, cx, RIGHT)
         .over(0.5)
         .build(cx, case_grid, attempt, |s| s.bench.splits.at(RIGHT))
         .grow(1.0)
         .h(0.0);
-    super::place(app, cx, BODY)
-        .list_detail(300.0, 320.0)
-        .build(cx, left, right, |s| s.bench.splits.at(BODY))
+    body.build(cx, left, right, |s| s.bench.splits.at(BODY))
         .grow(1.0)
         .h(0.0)
 }
@@ -260,12 +260,11 @@ const RUN_COLS: [grid::Col<'static>; 4] = [
     grid::Col::num("Time", 80.0).drops(2),
 ];
 
-fn list_part(app: &App, cx: &Cx, _size: Size) -> El<App> {
+fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.bench;
-    let width = app.pane_width(cx, crate::panes::Pane::Bench) * 0.4;
-    let table = grid::Table::new(&ink, &RUN_COLS).fit(width.max(300.0));
+    let table = grid::Table::new(&ink, &RUN_COLS).fit(width);
     let rows = st
         .runs
         .iter()
@@ -346,7 +345,7 @@ fn choose_case_row(app: &mut App, at: usize) {
     }
 }
 
-fn cases_part(app: &App, cx: &Cx) -> El<App> {
+fn cases_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let part = ui::part("bench-run-cases").title("Cases");
     let Some(run) = app.bench.chosen() else {
@@ -461,8 +460,7 @@ fn cases_part(app: &App, cx: &Cx) -> El<App> {
             row_key: "bench-run-case-",
             label: "Cases of the run",
             cols: &CASE_COLS,
-            width: grid::cols_w(&CASE_COLS)
-                .max(app.pane_width(cx, crate::panes::Pane::Bench) * 0.55),
+            width,
             count: run.cases.len(),
             chosen,
             cells,
@@ -473,21 +471,25 @@ fn cases_part(app: &App, cx: &Cx) -> El<App> {
     part.body(body).build(t)
 }
 
-fn fact(cx: &Cx, key: &str, label: &str, value: String) -> El<App> {
+fn fact(cx: &Cx, key: &str, size: Size, label: &str, value: String) -> El<App> {
     form::row(
         cx,
         key,
-        Size::Regular,
+        size,
         label,
         "",
-        ui::text::data(cx.theme(), value).w_full(),
+        ui::text::data(cx.theme(), value)
+            .w_full()
+            .wrap(true)
+            .break_words(true),
     )
 }
 
-fn attempt_part(app: &App, cx: &Cx) -> El<App> {
+fn attempt_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let part = ui::part("bench-run-attempt").title("Attempt");
+    let size = Size::of(width);
     let Some((run, case)) = app.bench.chosen().and_then(|r| {
         let id = app.bench.chosen_case.as_ref()?;
         Some((r, r.cases.iter().find(|c| &c.case_id == id)?))
@@ -524,6 +526,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
             fact(
                 cx,
                 "bench-attempt-wb-score",
+                size,
                 "Matched",
                 format!(
                     "{} of {} findings, F1 {:.1}%",
@@ -532,7 +535,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
                     a.fraction * 100.0
                 ),
             ),
-            fact(cx, "bench-attempt-wb-end", "Ended", a.error.clone()),
+            fact(cx, "bench-attempt-wb-end", size, "Ended", a.error.clone()),
         ];
         return part.body(rows).build(t);
     }
@@ -583,6 +586,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
         fact(
             cx,
             "bench-attempt-result",
+            size,
             "Result",
             format!(
                 "{verdict}, ended by {}",
@@ -592,6 +596,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
         fact(
             cx,
             "bench-attempt-work",
+            size,
             "Work",
             format!(
                 "{}, {}, {} tokens",
@@ -603,6 +608,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
         fact(
             cx,
             "bench-attempt-spend",
+            size,
             "Cost and time",
             format!("{}, {}", usd(attempt.cost_usd), duration(attempt.wall_ms)),
         ),
@@ -611,6 +617,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
         rows.push(fact(
             cx,
             "bench-attempt-target",
+            size,
             "Target",
             case.target.clone(),
         ));
@@ -619,6 +626,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
         rows.push(fact(
             cx,
             "bench-attempt-error",
+            size,
             "Problem",
             attempt.error.clone(),
         ));
@@ -627,6 +635,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
         rows.push(fact(
             cx,
             "bench-attempt-answer",
+            size,
             "Answer",
             attempt.answer.clone(),
         ));
@@ -635,6 +644,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
         rows.push(fact(
             cx,
             "bench-attempt-expected",
+            size,
             "Expected",
             case.expected.clone(),
         ));

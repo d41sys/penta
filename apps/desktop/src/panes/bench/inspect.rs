@@ -259,17 +259,17 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
 
 const PLUGIN_COLS: [grid::Col<'static>; 5] = [
     grid::Col::fill("Plugin", 140.0),
-    grid::Col::text("Version", 80.0),
-    grid::Col::num("Tier", 48.0),
+    grid::Col::text("Version", 80.0).drops(2),
+    grid::Col::num("Tier", 48.0).drops(1),
     grid::Col::text("Risk", 88.0),
     grid::Col::text("Status", 120.0),
 ];
 
 const NODE_COLS: [grid::Col<'static>; 4] = [
     grid::Col::fill("Step", 140.0),
-    grid::Col::text("Id", 140.0),
+    grid::Col::text("Id", 140.0).drops(1),
     grid::Col::text("Risk", 88.0),
-    grid::Col::text("Next", 140.0),
+    grid::Col::text("Next", 140.0).drops(2),
 ];
 
 pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
@@ -332,6 +332,8 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         s.bench.inspect.view_open = open
     })
     .build(cx);
+    let place = super::place(app, cx, BODY).list_detail(240.0, grid::cols_w(&NODE_COLS));
+    let width = place.layout().second.0;
     let mut trailing = vec![view_tabs];
     let body = match st.view {
         InspectView::Task => {
@@ -376,7 +378,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                     .build(cx)
                     .tooltip("Open Tools"),
             );
-            plugins_table(app, cx)
+            plugins_table(app, cx, width)
         }
         InspectView::Workflow => {
             trailing.push(
@@ -390,7 +392,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .build(cx)
                 .tooltip("Open Workflows"),
             );
-            workflow_table(app, cx)
+            workflow_table(app, cx, width)
         }
     };
     let right = ui::part("bench-plugins-right")
@@ -398,15 +400,15 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         .actions(trailing)
         .body([body])
         .build(t);
-    super::place(app, cx, BODY)
-        .list_detail(240.0, grid::cols_w(&NODE_COLS))
+    place
         .build(cx, log, right, |s| s.bench.splits.at(BODY))
         .grow(1.0)
         .h(0.0)
 }
 
-fn plugins_table(app: &App, cx: &Cx) -> El<App> {
+fn plugins_table(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
+    let table = grid::Table::new(&ink, &PLUGIN_COLS).fit(width);
     let rows = app
         .bench
         .inspect
@@ -418,7 +420,7 @@ fn plugins_table(app: &App, cx: &Cx) -> El<App> {
                 (true, true) => ("On PATH", Tone::Success),
                 (true, false) => ("Not installed", Tone::Neutral),
             };
-            grid::Table::new(&ink, &PLUGIN_COLS)
+            table
                 .row(
                     false,
                     vec![
@@ -441,17 +443,12 @@ fn plugins_table(app: &App, cx: &Cx) -> El<App> {
                 })
         })
         .collect();
-    grid::Table::new(&ink, &PLUGIN_COLS).list(
-        cx,
-        "bench-plugins",
-        "bench-plugins-scroll",
-        rows,
-        None,
-    )
+    table.list(cx, "bench-plugins", "bench-plugins-scroll", rows, None)
 }
 
-fn workflow_table(app: &App, cx: &Cx) -> El<App> {
+fn workflow_table(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
+    let table = grid::Table::new(&ink, &NODE_COLS).fit(width);
     let Some(wf) = &app.bench.inspect.w20 else {
         return ui::empty_state(
             cx,
@@ -471,7 +468,7 @@ fn workflow_table(app: &App, cx: &Cx) -> El<App> {
             } else {
                 node.next.join(", ")
             };
-            grid::Table::new(&ink, &NODE_COLS)
+            table
                 .row(
                     false,
                     vec![
@@ -488,7 +485,7 @@ fn workflow_table(app: &App, cx: &Cx) -> El<App> {
                 .key(format!("bench-w20-node-{idx}"))
         })
         .collect();
-    grid::Table::new(&ink, &NODE_COLS).list(
+    table.list(
         cx,
         "bench-w20",
         "bench-w20-scroll",

@@ -529,7 +529,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             cx,
             |w| table(app, cx, Rc::clone(&listing), w),
             |w| match &f.draft {
-                Some(draft) => edit::part(app, cx, size, draft),
+                Some(draft) => edit::part(app, cx, Size::of(w), draft),
                 None => detail::part(app, cx, w),
             },
             |w| {

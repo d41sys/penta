@@ -48,6 +48,10 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32, size: Size) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let st = &app.code_review;
     let r = &st.review;
+    let range = r.source == Source::Range;
+    // A git range needs two more fields: the source folds into a menu and Open into an icon.
+    let slim = size == Size::Compact || (range && size == Size::Regular);
+    let slim_size = if slim { Size::Compact } else { size };
     let source = ui::segmented(
         "code-review-source",
         "What to review",
@@ -67,21 +71,19 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32, size: Size) -> El<App> {
             },
         );
     })
-    .fold(size, false, |_, _| {})
+    .fold(slim_size, false, |_, _| {})
     .build(cx);
-    let source_w = if size == Size::Compact { 140.0 } else { 196.0 };
-    let range = r.source == Source::Range;
-    let ref_w = 120.0;
-    let open_w = 104.0;
-    let fixed = source_w + open_w + if range { 2.0 * ref_w + 24.0 } else { 0.0 };
-    let path_w = (pane_w - 2.0 * tk.inset - fixed - 3.0 * tk.gap).max(160.0);
+    let source_w = if slim { 140.0 } else { 196.0 };
+    let ref_w = if slim { 80.0 } else { 120.0 };
+    let open_w = if slim { tk.control_h } else { 104.0 };
+    let path_min = if slim { 96.0 } else { 160.0 };
     let path = ui::field(
         cx,
         "code-review-repo-path",
         "Folder to review",
         st.repo_path.clone(),
     )
-    .placeholder("Folder to review")
+    .placeholder(if slim { "Folder" } else { "Folder to review" })
     .leading_icon(Builtin::Folder)
     .on_change(|s: &mut App, _, v| {
         s.code_review.repo_path = v;
@@ -89,25 +91,33 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32, size: Size) -> El<App> {
         s.code_review.opened_repo_root = None;
     })
     .on_submit(|s: &mut App, _| open_folder(s))
-    .build(cx)
-    .w(path_w);
-    let open = ui::button(
-        cx,
-        "code-review-open-repo",
-        if r.job == Some(Job::Load) {
-            "Opening…"
-        } else {
-            "Open"
-        },
-        Kind::Quiet,
-    )
-    .icon(Builtin::Folder)
-    .disabled(r.job.is_some())
-    .on_press(|s: &mut App, _| open_folder(s))
     .build(cx);
+    let opening = r.job == Some(Job::Load);
+    let open = if slim {
+        ui::icon_button(
+            cx,
+            "code-review-open-repo",
+            if opening { "Opening…" } else { "Open" },
+            Builtin::Folder,
+        )
+        .disabled(r.job.is_some())
+        .on_press(|s: &mut App, _| open_folder(s))
+        .build(cx)
+    } else {
+        ui::button(
+            cx,
+            "code-review-open-repo",
+            if opening { "Opening…" } else { "Open" },
+            Kind::Quiet,
+        )
+        .icon(Builtin::Folder)
+        .disabled(r.job.is_some())
+        .on_press(|s: &mut App, _| open_folder(s))
+        .build(cx)
+    };
     let mut bar = ui::toolbar("code-review-toolbar", pane_w)
         .start(Item::new(source, source_w))
-        .start(Item::new(path, path_w));
+        .start(Item::fill(path, path_min));
     if range {
         let base = ui::field(
             cx,

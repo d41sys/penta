@@ -146,6 +146,10 @@ fn loading(cx: &Cx, path: &Path, (stage, done, total): (Stage, u64, u64)) -> El<
 
 // ---- The three parts -----------------------------------------------------------------------
 
+/// What the summary, the navigator and the main view get in a pane too narrow to set the
+/// navigator beside the main view: each its own height, in a scroll.
+const STACKED_PART_H: [f32; 3] = [220.0, 360.0, 560.0];
+
 /// The summary over the navigator beside the main view.
 fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
     let s = &app.reverse;
@@ -172,6 +176,19 @@ fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
     .initial_px(400.0)
     .bounds(0.2, 0.6);
     let layout = cols.layout();
+    if layout.stacked {
+        let part =
+            |el: El<App>, h: f32| col().w_full().h(h).shrink(0.0).child(el.w_full().h_full());
+        let [summary_h, nav_h, main_h] = STACKED_PART_H;
+        return col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "reverse-stacked-scroll", ui::Surface::Island)
+            .child(part(summary::part(cx, doc), summary_h))
+            .child(part(nav::part(app, cx, doc, w), nav_h))
+            .child(part(main_part(app, cx, doc, w), main_h));
+    }
     let nav = nav::part(app, cx, doc, layout.first.0);
     let main = main_part(app, cx, doc, layout.second.0);
     let lower = cols.build(cx, nav, main, |app| app.reverse.splits.at(SPLIT_COLS));

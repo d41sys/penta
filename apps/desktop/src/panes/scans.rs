@@ -476,11 +476,11 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let cols = [
         grid::Col::fill("Scan", 160.0),
-        grid::Col::fill("Target", 180.0).drops(2),
-        grid::Col::text("Profile", 160.0),
+        grid::Col::fill("Target", 180.0).drops(3),
+        grid::Col::text("Profile", 160.0).drops(1),
         grid::Col::text("Status", 150.0),
         grid::Col::num("Findings", 88.0),
-        grid::Col::num("Started", 88.0).drops(1),
+        grid::Col::num("Started", 88.0).drops(2),
     ];
     let table = grid::Table::new(&ink, &cols).fit(width);
     let rows: Vec<El<App>> = visible

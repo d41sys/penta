@@ -995,13 +995,14 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
         )
         .axis(ui::Axis::Vertical)
         .bounds(0.2, 0.8);
+        let pair_w = split.layout().second.0;
         split
             .build(
                 cx,
                 ui::part(log.key("traffic"))
                     .body([grid::region(app, cx, log).w_full().grow(1.0).h(0.0)])
                     .build(cx.theme()),
-                detail::pair(app, cx, width, log),
+                detail::pair(app, cx, pair_w, log),
                 log.split_get(),
             )
             .w_full()

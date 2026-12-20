@@ -1434,7 +1434,8 @@ fn main_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let compact = Size::of(width) == Size::Compact;
 
     let search_w = if compact {
-        (width * 0.4).clamp(120.0, 200.0)
+        let tk = Tokens::of(t);
+        (width - 2.0 * tk.inset - 140.0 - 3.0 * tk.control_h - 4.0 * tk.gap).clamp(96.0, 200.0)
     } else {
         control_w(t, "Search method, URL or notes", true).clamp(170.0, 260.0)
     };
@@ -2201,7 +2202,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let main_w = if compact {
         width
     } else {
-        (width - SIDEBAR_W).max(260.0)
+        (width - SIDEBAR_W - 1.0).max(260.0)
     };
 
     let split = ui::split(

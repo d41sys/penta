@@ -594,7 +594,7 @@ fn col_w(ink: &grid::Ink, widest: &str) -> f32 {
 fn conn_cols(ink: &grid::Ink) -> [Col<'static>; 6] {
     [
         Col::num("#", col_w(ink, "999")),
-        Col::fill("URL", 160.0),
+        Col::fill("URL", 96.0),
         Col::text("Frames", col_w(ink, "999/999")),
         Col::text("Source", col_w(ink, "Repeater")).drops(2),
         Col::text("Opened", col_w(ink, "00:00:00.000")).drops(3),
@@ -1171,17 +1171,28 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .payload
             .clone()
             .map(|p| (detail.frame.opcode.clone(), p));
-        actions.push(
+        let to_resend = move |app: &mut App, _: &mut Act| resend(app, conn_id, frame.clone());
+        actions.push(if size == Size::Compact {
+            ui::icon_button(
+                cx,
+                "websockets-detail-to-repeater",
+                "Resend frame",
+                Builtin::Send,
+            )
+            .on_press(to_resend)
+            .build(cx)
+            .shrink(0.0)
+        } else {
             ui::button(
                 cx,
                 "websockets-detail-to-repeater",
                 "Resend frame",
                 Kind::Quiet,
             )
-            .on_press(move |app: &mut App, _| resend(app, conn_id, frame.clone()))
+            .on_press(to_resend)
             .build(cx)
-            .tooltip("Open this frame in Resend, on a copy of its connection"),
-        );
+            .tooltip("Open this frame in Resend, on a copy of its connection")
+        });
     }
     if reading {
         actions.push(ui::wrap_toggle(
@@ -1221,14 +1232,18 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         DetailView::Resend => "Resend",
         DetailView::Security => "Security",
     };
-    let meta = s.detail.as_ref().filter(|_| reading).map(|d| {
-        format!(
-            "{}, {}, {}",
-            direction_label(&d.frame.direction),
-            d.frame.opcode,
-            format_bytes(d.frame.payload_len)
-        )
-    });
+    let meta = s
+        .detail
+        .as_ref()
+        .filter(|_| reading && size == Size::Wide)
+        .map(|d| {
+            format!(
+                "{}, {}, {}",
+                direction_label(&d.frame.direction),
+                d.frame.opcode,
+                format_bytes(d.frame.payload_len)
+            )
+        });
     let bar = ui::part::title_strip(
         t,
         "websockets-detail-strip",

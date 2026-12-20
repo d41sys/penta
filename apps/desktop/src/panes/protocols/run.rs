@@ -602,21 +602,21 @@ pub(super) fn form_view(app: &App, cx: &Cx) -> El<App> {
                 .child(form::field(cx, "protocols-host-field", "Host", host).grow(1.0))
                 .child(form::field(cx, "protocols-port-field", "Port", port)),
         )
+        .child(form::field(cx, "protocols-count-field", "Messages", count))
         .child(
             row()
                 .w_full()
                 .gap(tk.gap)
-                .align(weft::Align::End)
+                .align(weft::Align::Center)
                 .child(send)
-                .child(form::field(cx, "protocols-count-field", "Messages", count))
                 .child(seq),
         )
+        .child(form::field(cx, "protocols-cases-field", "Cases", cases))
         .child(
             row()
                 .w_full()
                 .gap(tk.gap)
-                .align(weft::Align::End)
-                .child(form::field(cx, "protocols-cases-field", "Cases", cases))
+                .align(weft::Align::Center)
                 .child(fuzz_button)
                 .child(stop_button),
         )

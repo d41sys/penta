@@ -12,7 +12,7 @@ use crate::App;
 use crate::panes::Pane;
 use crate::panes::comparer::line_rows;
 use ui::tool::tone_ink;
-use ui::{self, Item, Kind, Size, Tokens, form, grid, space};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
 const SUITES: [grid::Col<'static>; 3] = [
     grid::Col::fill("Suite", 120.0),
@@ -27,6 +27,9 @@ const HISTORY: [grid::Col<'static>; 5] = [
     grid::Col::num("Failed", 60.0),
     grid::Col::num("Duration", 72.0).drops(2),
 ];
+
+/// Under this width the case's expected and actual stack: side by side each gets too little.
+const SIDE_BY_SIDE_MIN_W: f32 = 480.0;
 
 const CASES: [grid::Col<'static>; 3] = [
     grid::Col::fill("Case", 160.0),
@@ -82,7 +85,7 @@ pub(in crate::panes::workflows) fn view(app: &App, cx: &Cx, size: Size, pane_w: 
     .build(
         cx,
         cases_part(app, cx, layout.second.0),
-        case_part(app, cx),
+        case_part(app, cx, layout.second.0),
         |s| s.workflows.splits.at("workflows-bench-right-split"),
     )
     .grow(1.0)
@@ -455,7 +458,7 @@ fn summary_row(cx: &Cx, run: &Run) -> El<App> {
 }
 
 /// The chosen case: what it said, then what it expected beside what it got.
-fn case_part(app: &App, cx: &Cx) -> El<App> {
+fn case_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.workflows.regression;
@@ -540,6 +543,38 @@ fn case_part(app: &App, cx: &Cx) -> El<App> {
             m.f1_score
         );
         head = head.child(ui::text::data_muted(t, line.as_str()).tooltip(line));
+    }
+
+    if width < SIDE_BY_SIDE_MIN_W {
+        let block = |key: &str, label: &str, text: &str| {
+            col()
+                .w_full()
+                .gap(space::XS)
+                .child(ui::text::label(t, label).color(t.colors.text_muted))
+                .child(
+                    ui::code_view(key, text, ui::text_version(text))
+                        .max_height(160.0)
+                        .build(cx),
+                )
+        };
+        let stacked = col()
+            .w_full()
+            .shrink(0.0)
+            .pad_xy(tk.inset, tk.gap)
+            .gap(tk.block)
+            .child(block("workflows-bench-expected", "Expected", &expected))
+            .child(block("workflows-bench-actual", "Actual", &actual));
+        return part
+            .well(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .fade_scroll_y(cx, "workflows-bench-detail-scroll", ui::Surface::Well)
+                    .child(head)
+                    .child(stacked),
+            )
+            .build(t);
     }
 
     let side = |label: &str| {

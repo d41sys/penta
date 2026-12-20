@@ -315,14 +315,14 @@ fn run_check(app: &mut App, id: u32) {
 
 const COLS: [Col<'static>; 9] = [
     Col::text("Request", 96.0),
-    Col::text("Type", 108.0),
-    Col::text("Regime", 68.0).drops(3),
-    Col::fill("Reference", 120.0),
-    Col::text("Received", 100.0).drops(2),
+    Col::text("Type", 108.0).drops(1),
+    Col::text("Regime", 68.0).drops(5),
+    Col::fill("Reference", 120.0).drops(2),
+    Col::text("Received", 100.0).drops(4),
     Col::text("Due", 156.0),
     Col::text("Time left", 120.0),
-    Col::text("Step", 148.0).drops(1),
-    Col::text("Identity", 96.0).drops(4),
+    Col::text("Step", 148.0).drops(3),
+    Col::text("Identity", 96.0).drops(6),
 ];
 
 /// What the days left say: words and the tone they are drawn in.
@@ -784,12 +784,14 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
             "optional",
             |c, v| c.extra = v,
         ),
-        ui::form::inline(
+        ui::form::row(
             cx,
             "privacy-check-options-row",
+            size,
             "Options",
             "",
-            row()
+            weft::wrap_row()
+                .w_full()
                 .gap(ui::space::SM)
                 .child(
                     ui::chip_toggle(cx, "privacy-check-pre", "Look before erasing", c.pre_check)

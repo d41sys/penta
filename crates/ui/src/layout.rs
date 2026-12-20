@@ -399,7 +399,12 @@ pub fn empty_state<S: 'static>(
                 .max_w(360.0)
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(text::title(t, title))
+                // A narrow region wraps the title rather than cutting it.
+                .child(
+                    text::title(t, title)
+                        .max_lines(3)
+                        .text_align(weft::TextAlign::Center),
+                )
                 .children(message.map(|m| {
                     text::body(t, m)
                         .color(t.colors.text_muted)

@@ -1018,7 +1018,7 @@ fn overview_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .fade_scroll_y(cx, "dashboard-overview-scroll", ui::Surface::Island)
         .gap(space::LG)
         .child(stat_rows)
-        .child(charts::view(cx, size, &a.traffic))
+        .child(charts::view(cx, size, width, &a.traffic))
         .child(severity)
         .child(remediation)
         .child(llm)
@@ -1301,7 +1301,11 @@ fn logs_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         "Search logs",
         d.logs_search.clone(),
     )
-    .placeholder("Search model, command, actor, summary…")
+    .placeholder(if size == Size::Wide {
+        "Search model, command, actor, summary…"
+    } else {
+        "Search logs"
+    })
     .on_change(|app: &mut App, _, v| app.dashboard.logs_search = v)
     .build(cx)
     .w(search_w);

@@ -14,10 +14,10 @@ use weft::{Act, Align, Builtin, Cx, El, col, row};
 
 use crate::App;
 use crate::host::Host;
-use crate::panes::intercept::table::{control_w, segmented_w};
+use crate::panes::intercept::table::control_w;
 use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, findings};
-use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
+use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space, text_w};
 
 /// Newest passive alerts read; the findings are read whole.
 const ALERT_LIMIT: usize = 10_000;
@@ -440,7 +440,11 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.issues;
-    let modes_w = segmented_w(t, &MODES);
+    let modes_w = MODES
+        .iter()
+        .map(|l| text_w(tk.text.body.size, l) + 2.0 * space::MD + space::XXS)
+        .sum::<f32>()
+        + 2.0 * space::XXS;
     let defs = s.mode == Mode::Definitions;
     let settings_w = if defs { tk.control_h + tk.gap } else { 0.0 };
     // The host Found is narrowed to, as a chip that removes it.

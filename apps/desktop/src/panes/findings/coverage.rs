@@ -53,8 +53,8 @@ pub(super) fn add_coverage(app: &mut App) {
 /// The columns of the ledger: the surface and the note take the room, the note and the risk
 /// area leave a narrow table.
 const COLS: [grid::Col<'static>; 5] = [
-    grid::Col::text("Outcome", 136.0),
-    grid::Col::fill("Surface", 200.0),
+    grid::Col::text("Outcome", 120.0),
+    grid::Col::fill("Surface", 140.0),
     grid::Col::text("Risk area", 184.0).drops(2),
     grid::Col::fill("Note", 200.0).drops(1),
     grid::Col::num("Updated", 136.0),
@@ -83,7 +83,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         "Tested surface",
         f.cov_surface.clone(),
     )
-    .placeholder("Tested surface, e.g. /api/v1/orders/{id}")
+    .placeholder("Tested surface")
     .on_change(|app: &mut App, _, v| app.findings.cov_surface = v)
     .build(cx);
     let risk = ui::field(cx, "findings-cov-risk", "Risk area", f.cov_risk.clone())

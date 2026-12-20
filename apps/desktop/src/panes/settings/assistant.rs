@@ -8,12 +8,13 @@ use agent::{
 };
 use domain::AppLogLevel;
 use weft::kit::Tone;
-use weft::{Act, Align, Builtin, Cx, El, col, row};
+use weft::{Act, Align, Builtin, Cx, El, row};
 
+use super::add_form::add_form;
 use crate::App;
 use crate::host::now_ms;
 use settings_ui::page::{self, Group, Row, Stepper, footer, nudge, status_text};
-use ui::{self, Kind, Size, Tokens, space, text};
+use ui::{self, Kind, Size, space, text};
 
 #[derive(Debug, Default)]
 pub(super) struct AssistantSettingsState {
@@ -228,7 +229,6 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let p = &st.prefs;
     let d = AssistantPrefs::default();
     let t = cx.theme();
-    let tk = Tokens::of(t);
 
     let hb_stepper = Stepper {
         base: "assistant-heartbeat",
@@ -354,30 +354,31 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             "settings-row-assistant-mem-note",
             "Append durable note to MEMORY.md",
             "Saved inside the workspace-confined assistant directory with automatic secret redaction.",
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
+            add_form(
+                cx,
+                size,
+                vec![(
                     ui::field(
                         cx,
                         "settings-assistant-mem-input",
                         "Memory note",
                         st.draft_memory_note.clone(),
                     )
-                    .placeholder("Remember to keep proxy port at 8788 for this workspace")
+                    .placeholder(if size == Size::Compact {
+                        "Note to remember"
+                    } else {
+                        "Remember to keep proxy port at 8788 for this workspace"
+                    })
                     .on_change(|s: &mut App, _, v| s.scope.assistant.draft_memory_note = v)
                     .on_submit(|s: &mut App, _| save_memory_note(s))
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "settings-assistant-mem-save", "Append", Kind::Quiet)
-                        .disabled(st.draft_memory_note.trim().is_empty())
-                        .on_press(|s: &mut App, _| save_memory_note(s))
-                        .build(cx),
-                ),
+                    .build(cx),
+                    1.0,
+                )],
+                ui::button(cx, "settings-assistant-mem-save", "Append", Kind::Quiet)
+                    .disabled(st.draft_memory_note.trim().is_empty())
+                    .on_press(|s: &mut App, _| save_memory_note(s))
+                    .build(cx),
+            ),
         ),
     ];
 
@@ -395,11 +396,11 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             "settings-row-assistant-task-add",
             "Schedule diagnostic check",
             "Add a recurring 30-minute self-check task.",
-            col().w_full().gap(space::XS).child(
-                row()
-                    .w_full()
-                    .gap(tk.gap)
-                    .child(
+            add_form(
+                cx,
+                size,
+                vec![
+                    (
                         ui::field(
                             cx,
                             "settings-assistant-task-title",
@@ -408,11 +409,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                         )
                         .placeholder("Log error audit")
                         .on_change(|s: &mut App, _, v| s.scope.assistant.draft_task_title = v)
-                        .build(cx)
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
-                    .child(
+                        .build(cx),
+                        1.0,
+                    ),
+                    (
                         ui::field(
                             cx,
                             "settings-assistant-task-prompt",
@@ -421,19 +421,17 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                         )
                         .placeholder("Check logs for warnings")
                         .on_change(|s: &mut App, _, v| s.scope.assistant.draft_task_prompt = v)
-                        .build(cx)
-                        .grow(1.8)
-                        .min_w(0.0),
-                    )
-                    .child(
-                        ui::button(cx, "settings-assistant-task-create", "Add", Kind::Primary)
-                            .disabled(
-                                st.draft_task_title.trim().is_empty()
-                                    || st.draft_task_prompt.trim().is_empty(),
-                            )
-                            .on_press(|s: &mut App, _| add_scheduled_task(s))
-                            .build(cx),
+                        .build(cx),
+                        1.8,
                     ),
+                ],
+                ui::button(cx, "settings-assistant-task-create", "Add", Kind::Primary)
+                    .disabled(
+                        st.draft_task_title.trim().is_empty()
+                            || st.draft_task_prompt.trim().is_empty(),
+                    )
+                    .on_press(|s: &mut App, _| add_scheduled_task(s))
+                    .build(cx),
             ),
         ),
     ];

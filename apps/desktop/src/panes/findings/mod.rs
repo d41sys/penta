@@ -1056,6 +1056,13 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         )
 }
 
+/// Under this width the list goes over the detail: beside it the evidence's request and
+/// response strips do not fit the column.
+const STACK_BELOW_W: f32 = 720.0;
+
+/// The least width the detail keeps beside a list opened wider than the standard one.
+const MIN_DETAIL_W: f32 = 440.0;
+
 /// Where the splits of a tab keep their share: a list beside its detail, and the detail over its
 /// evidence.
 struct Master<'a> {
@@ -1083,15 +1090,22 @@ impl Master<'_> {
         detail: impl FnOnce(f32) -> El<App>,
         evidence: impl FnOnce(f32) -> Option<evidence::Evidence>,
     ) -> El<App> {
+        let size = if self.width < STACK_BELOW_W {
+            Size::Compact
+        } else {
+            self.size
+        };
         let outer = ui::split(
             format!("{}-split", self.key),
             "Resize the list and the detail",
             self.list.0,
             (self.width, app.below_toolbar(cx, Pane::Findings)),
         )
-        .master(self.size);
+        .master(size);
         let outer = match self.list_px {
-            Some(px) if self.size != Size::Compact => outer.initial_px(px),
+            Some(px) if size != Size::Compact => {
+                outer.initial_px(px.min(self.width - MIN_DETAIL_W))
+            }
             _ => outer,
         }
         .bounds(0.2, 0.8);

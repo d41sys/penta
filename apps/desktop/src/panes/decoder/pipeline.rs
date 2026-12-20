@@ -5,7 +5,7 @@ use proxy::DecoderStep;
 use proxy::decoder::is_printable_text;
 use proxy::decoder_crypto::AesMode;
 use weft::kit::{Banner, Tone};
-use weft::{Align, Builtin, Cx, El, col, row};
+use weft::{Align, Builtin, Cx, El, col, row, wrap_row};
 
 use super::{
     ByteView, Field, MAX_OUTPUT_PREVIEW_BYTES, Open, STEP_SPECS, StepKind, format_hex_spaced,
@@ -197,10 +197,15 @@ fn output_part(app: &App, room: f32, cx: &Cx) -> El<App> {
             .w_full()
             .grow(1.0)
             .pad_xy(Tokens::of(t).inset, space::MD)
-            .child(muted_label(
-                t,
-                "The output appears here as you edit the input or the steps.",
-            ))
+            .child(
+                muted_label(
+                    t,
+                    "The output appears here as you edit the input or the steps.",
+                )
+                .w_full()
+                .max_lines(3)
+                .wrap(true),
+            )
     } else {
         let version = ui::text_version(&text);
         col()
@@ -333,6 +338,39 @@ fn step_block(app: &App, idx: usize, step: &DecoderStep, size: Size, cx: &Cx) ->
     })
     .build(cx);
 
+    let stacked = size != Size::Wide;
+    let size_figure = traced.map(|st| {
+        ui::text::figure(t, format!("{} B", st.output.0.len()))
+            .color(t.colors.text_muted)
+            .shrink(0.0)
+    });
+    let up = ui::icon_button(
+        cx,
+        &format!("decoder-step-up-{idx}"),
+        &format!("Move step {n} up"),
+        Builtin::ArrowUp,
+    )
+    .disabled(idx == 0)
+    .on_press(move |s: &mut App, _| move_step(&mut s.decoder, idx, true))
+    .build(cx);
+    let down = ui::icon_button(
+        cx,
+        &format!("decoder-step-down-{idx}"),
+        &format!("Move step {n} down"),
+        Builtin::ArrowDown,
+    )
+    .disabled(idx >= last)
+    .on_press(move |s: &mut App, _| move_step(&mut s.decoder, idx, false))
+    .build(cx);
+    let remove = ui::icon_button(
+        cx,
+        &format!("decoder-remove-step-{idx}"),
+        &format!("Remove step {n}"),
+        Builtin::Close,
+    )
+    .on_press(move |s: &mut App, _| remove_step(s, idx))
+    .build(cx);
+
     let mut line = row()
         .key(format!("decoder-step-{idx}"))
         .w_full()
@@ -345,53 +383,30 @@ fn step_block(app: &App, idx: usize, step: &DecoderStep, size: Size, cx: &Cx) ->
                 .shrink(0.0),
         )
         .child(col().w(0.0).grow(1.0).min_w(0.0).child(op));
-    if let Some(st) = traced {
-        line = line.child(
-            ui::text::figure(t, format!("{} B", st.output.0.len()))
-                .color(t.colors.text_muted)
-                .shrink(0.0),
-        );
+    let mut actions = None;
+    if stacked {
+        let mut more = wrap_row()
+            .key(format!("decoder-step-actions-{idx}"))
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Center);
+        if let Some(f) = size_figure {
+            more = more.child(f);
+        }
+        actions = Some(more.child(use_btn).child(up).child(down).child(remove));
+    } else {
+        if let Some(f) = size_figure {
+            line = line.child(f);
+        }
+        line = line.child(use_btn).child(up).child(down).child(remove);
     }
-    line = line
-        .child(use_btn)
-        .child(
-            ui::icon_button(
-                cx,
-                &format!("decoder-step-up-{idx}"),
-                &format!("Move step {n} up"),
-                Builtin::ArrowUp,
-            )
-            .disabled(idx == 0)
-            .on_press(move |s: &mut App, _| move_step(&mut s.decoder, idx, true))
-            .build(cx),
-        )
-        .child(
-            ui::icon_button(
-                cx,
-                &format!("decoder-step-down-{idx}"),
-                &format!("Move step {n} down"),
-                Builtin::ArrowDown,
-            )
-            .disabled(idx >= last)
-            .on_press(move |s: &mut App, _| move_step(&mut s.decoder, idx, false))
-            .build(cx),
-        )
-        .child(
-            ui::icon_button(
-                cx,
-                &format!("decoder-remove-step-{idx}"),
-                &format!("Remove step {n}"),
-                Builtin::Close,
-            )
-            .on_press(move |s: &mut App, _| remove_step(s, idx))
-            .build(cx),
-        );
 
     let mut block = col()
         .key(format!("decoder-step-block-{idx}"))
         .w_full()
         .gap(space::XS)
-        .child(line);
+        .child(line)
+        .children(actions);
     if let Some(fields) = step_fields(idx, step, size, cx) {
         block = block.child(fields);
     }

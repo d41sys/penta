@@ -44,7 +44,7 @@ type nuclei
 tick 100
 settle
 expect tools-guide-empty w > 100
-expect tools-run-empty w > 100
+expect-missing tools-run
 == filter-panel
 focus tools-plugin-search:input
 key a cmd

@@ -76,6 +76,9 @@ fn rows_in_window(len: u64, base: u64) -> usize {
 /// the bytes only.
 const TEXT_MIN_W: f32 = 1100.0;
 
+/// From this pane width the bytes' span sits beside Earlier and Later; under it, under them.
+const SPAN_BESIDE_W: f32 = 640.0;
+
 pub(super) fn view(s: &State, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
     let text_col = width >= TEXT_MIN_W;
     let t = cx.theme();
@@ -95,27 +98,29 @@ pub(super) fn view(s: &State, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
         .on_submit(|app: &mut App, _| goto_offset(app))
         .build(cx)
         .w(ui::control_w(t, "Offset, in hex", true).max(220.0));
-    let strip = ui::strip(cx, "reverse-hex-bar").child(ui::strip_head(
-        cx,
-        vec![go],
-        vec![
-            text::caption(
-                t,
-                format!("{}–{} of {}", hex(base), hex(end - 1), bytes_words(len)),
-            )
-            .max_lines(1),
-            ui::button(cx, "reverse-hex-earlier", "Earlier", Kind::Ghost)
-                .icon(Builtin::ChevronUp)
-                .disabled(base == 0)
-                .on_press(|app: &mut App, _| hex_window(app, -1))
-                .build(cx),
-            ui::button(cx, "reverse-hex-later", "Later", Kind::Ghost)
-                .icon(Builtin::ChevronDown)
-                .disabled(end >= len)
-                .on_press(|app: &mut App, _| hex_window(app, 1))
-                .build(cx),
-        ],
-    ));
+    let span = text::caption(
+        t,
+        format!("{}–{} of {}", hex(base), hex(end - 1), bytes_words(len)),
+    )
+    .max_lines(1);
+    let earlier = ui::button(cx, "reverse-hex-earlier", "Earlier", Kind::Ghost)
+        .icon(Builtin::ChevronUp)
+        .disabled(base == 0)
+        .on_press(|app: &mut App, _| hex_window(app, -1))
+        .build(cx);
+    let later = ui::button(cx, "reverse-hex-later", "Later", Kind::Ghost)
+        .icon(Builtin::ChevronDown)
+        .disabled(end >= len)
+        .on_press(|app: &mut App, _| hex_window(app, 1))
+        .build(cx);
+    let strip = ui::strip(cx, "reverse-hex-bar");
+    let strip = if width < SPAN_BESIDE_W {
+        strip
+            .child(ui::strip_head(cx, vec![go], vec![earlier, later]))
+            .child(span)
+    } else {
+        strip.child(ui::strip_head(cx, vec![go], vec![span, earlier, later]))
+    };
     let strip = match &s.hex.goto_error {
         Some(e) => strip.child(text::caption(t, e.clone()).color(t.colors.danger)),
         None => strip,

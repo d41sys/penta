@@ -463,7 +463,7 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         .key("protect-re-left");
 
     let right = match &st.re_report {
-        Some(report) => view_static_re_report(app, cx, size, report, right_w),
+        Some(report) => view_static_re_report(app, cx, Size::of(right_w), report, right_w),
         None => ui::part("protect-re-report")
             .title("Report")
             .body([if st.re_busy {
@@ -914,7 +914,7 @@ pub(super) fn view_static_re_report(
             let count = shown_count(filtered.len(), MAX_RE_STRINGS);
             let chaff_l = "Hide chaff";
             let bar = ui::toolbar("protect-re-str-bar", width)
-                .start(Item::new(
+                .start(Item::fill(
                     ui::field(
                         cx,
                         "protect-re-str-search",
@@ -923,9 +923,8 @@ pub(super) fn view_static_re_report(
                     )
                     .placeholder("Filter strings")
                     .on_change(|s: &mut App, _, v| s.protect.re_string_query = v)
-                    .build(cx)
-                    .w(200.0),
-                    200.0,
+                    .build(cx),
+                    120.0,
                 ))
                 .start(Item::new(
                     ui::checkbox("protect-re-hide-chaff", chaff_l)
@@ -936,10 +935,13 @@ pub(super) fn view_static_re_report(
                         .build(cx),
                     ui::text_w(tk.text.body.size, chaff_l) + tk.icon + 2.0 * tk.block,
                 ))
-                .end(Item::new(
-                    ui::text::label(t, count.clone()),
-                    ui::text_w(tk.text.label.size, &count),
-                ))
+                .end(
+                    Item::new(
+                        ui::text::label(t, count.clone()),
+                        ui::text_w(tk.text.label.size, &count),
+                    )
+                    .fold_info(0, count.clone()),
+                )
                 .build(app, cx);
             let cols = [Col::num("Offset", 96.0), Col::fill("Value", 120.0)];
             let table = grid::Table::new(&ink, &cols).fit(width);
@@ -990,9 +992,20 @@ pub(super) fn view_static_re_report(
                     .unwrap_or_else(|| "// No YARA-X rule generated yet.".to_string()),
             );
             let copy = text.clone();
-            let (regen_l, rule_w) = ("Regenerate", 220.0);
+            let regen_l = "Regenerate";
+            let regenerate = |s: &mut App, _: &mut Act| {
+                if let Some(rep) = &s.protect.re_report {
+                    match build_auto_yara_rule(&s.protect.re_rule_name, rep) {
+                        Ok(rule) => {
+                            s.protect.re_yara_rule = Some(rule);
+                            s.toast(Tone::Success, "Regenerated the YARA-X rule.");
+                        }
+                        Err(err) => s.toast(Tone::Danger, format!("YARA-X error: {err}")),
+                    }
+                }
+            };
             let bar = ui::toolbar("protect-re-yara-bar", width)
-                .start(Item::new(
+                .start(Item::fill(
                     ui::field(
                         cx,
                         "protect-re-rule-name",
@@ -1001,28 +1014,18 @@ pub(super) fn view_static_re_report(
                     )
                     .placeholder("Rule name")
                     .on_change(|s: &mut App, _, v| s.protect.re_rule_name = v)
-                    .build(cx)
-                    .w(rule_w),
-                    rule_w,
+                    .build(cx),
+                    120.0,
                 ))
-                .start(Item::new(
-                    ui::button(cx, "protect-re-regen-yara", regen_l, Kind::Quiet)
-                        .on_press(|s: &mut App, _| {
-                            if let Some(rep) = &s.protect.re_report {
-                                match build_auto_yara_rule(&s.protect.re_rule_name, rep) {
-                                    Ok(rule) => {
-                                        s.protect.re_yara_rule = Some(rule);
-                                        s.toast(Tone::Success, "Regenerated the YARA-X rule.");
-                                    }
-                                    Err(err) => {
-                                        s.toast(Tone::Danger, format!("YARA-X error: {err}"))
-                                    }
-                                }
-                            }
-                        })
-                        .build(cx),
-                    ui::control_w(cx.theme(), regen_l, false),
-                ))
+                .start(
+                    Item::new(
+                        ui::button(cx, "protect-re-regen-yara", regen_l, Kind::Quiet)
+                            .on_press(regenerate)
+                            .build(cx),
+                        ui::control_w(cx.theme(), regen_l, false),
+                    )
+                    .fold(1, MenuOption::new(regen_l).on_press(regenerate)),
+                )
                 .end(Item::new(
                     ui::icon_button(cx, "protect-re-copy-yara", "Copy rule", Builtin::Copy)
                         .on_press(move |s: &mut App, act: &mut Act| {

@@ -12,9 +12,12 @@ use super::{duration, pct, stats, usd};
 use crate::App;
 use crate::panes::comparer::{self, LineMark, SideBySideRow};
 use ui::tool::tone_ink;
-use ui::{self, Item, Size, Tokens, grid};
+use ui::{self, Item, Size, Tokens, grid, space};
 
 const PICK_W: f32 = 260.0;
+/// What a select's trigger spends on its padding and chevron.
+const SELECT_PAD: f32 = 56.0;
+const VIEWS: [&str; 2] = ["Cases", "Statistics"];
 const BODY: &str = "bench-compare-body";
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 
@@ -200,6 +203,21 @@ fn set_flipped_only(app: &mut App, on: bool) {
     st.compare.show(&st.runs);
 }
 
+/// Words that must fit `room` px at text `size`: cut with "…" so a select keeps its one line.
+fn cut_to(size: f32, words: String, room: f32) -> String {
+    if ui::text_w(size, &words) <= room {
+        return words;
+    }
+    let mut kept: Vec<char> = words.chars().collect();
+    while kept.pop().is_some() {
+        let cut: String = kept.iter().collect::<String>() + "…";
+        if ui::text_w(size, &cut) <= room {
+            return cut;
+        }
+    }
+    "…".to_string()
+}
+
 fn run_label(run: &BenchRun) -> String {
     let score = run.score().map_or("no score".to_string(), pct);
     format!("#{} {}, {score}", run.id, run.label())
@@ -207,8 +225,39 @@ fn run_label(run: &BenchRun) -> String {
 
 pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
     let st = &app.bench;
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let size = app.pane_size(cx, crate::panes::Pane::Bench);
+    let views_w = if size == Size::Compact {
+        ui::control_w(t, "Statistics", true)
+    } else {
+        VIEWS
+            .iter()
+            .map(|l| ui::text_w(tk.text.body.size, l) + 2.0 * space::MD + space::XXS)
+            .sum::<f32>()
+            + 2.0 * space::XXS
+    };
+    let flipped_w = ui::control_w(t, "Flipped only", false);
+    let flipped_on = st.compare.flipped_only;
+    let more_w = tk.control_h;
+    let taken = views_w + more_w + 4.0 * tk.gap + 2.0 * tk.inset;
+    let pick_w = ((pane_w
+        - taken
+        - if st.compare.view == CompareView::Cases {
+            flipped_w
+        } else {
+            0.0
+        })
+        / 2.0)
+        .clamp(120.0, PICK_W);
     let cmp = &st.compare;
-    let options: Vec<String> = st.runs.iter().map(run_label).collect();
+
+    let size_l = tk.text.label.size;
+    let options: Vec<String> = st
+        .runs
+        .iter()
+        .map(|r| cut_to(size_l, run_label(r), pick_w - SELECT_PAD))
+        .collect();
     let at = |id: Option<u64>| id.and_then(|i| st.runs.iter().position(|r| r.id == i));
     let a = ui::select("bench-compare-a", "Run A")
         .options(options.clone())
@@ -216,7 +265,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .open(cmp.a_open)
         .on_open(|s: &mut App, open| s.bench.compare.a_open = open)
         .on_choose(|s, i| pick(s, true, i))
-        .max_w(PICK_W)
+        .max_w(pick_w)
         .build(cx);
     let b = ui::select("bench-compare-b", "Run B")
         .options(options)
@@ -224,33 +273,29 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .open(cmp.b_open)
         .on_open(|s: &mut App, open| s.bench.compare.b_open = open)
         .on_choose(|s, i| pick(s, false, i))
-        .max_w(PICK_W)
+        .max_w(pick_w)
         .build(cx);
-    let views = ui::segmented(
-        "bench-compare-view",
-        "Compare view",
-        ["Cases", "Statistics"],
-    )
-    .selected(Some(match cmp.view {
-        CompareView::Cases => 0,
-        CompareView::Statistics => 1,
-    }))
-    .on_select(|s: &mut App, _, i| {
-        s.bench.compare.view = if i == 1 {
-            CompareView::Statistics
-        } else {
-            CompareView::Cases
-        };
-        s.bench.compare.view_open = false;
-    })
-    .fold(
-        app.pane_size(cx, crate::panes::Pane::Bench),
-        cmp.view_open,
-        |s, open| {
-            s.bench.compare.view_open = open;
-        },
-    )
-    .build(cx);
+    let views = ui::segmented("bench-compare-view", "Compare view", VIEWS)
+        .selected(Some(match cmp.view {
+            CompareView::Cases => 0,
+            CompareView::Statistics => 1,
+        }))
+        .on_select(|s: &mut App, _, i| {
+            s.bench.compare.view = if i == 1 {
+                CompareView::Statistics
+            } else {
+                CompareView::Cases
+            };
+            s.bench.compare.view_open = false;
+        })
+        .fold(
+            app.pane_size(cx, crate::panes::Pane::Bench),
+            cmp.view_open,
+            |s, open| {
+                s.bench.compare.view_open = open;
+            },
+        )
+        .build(cx);
     let flipped = ui::chip_toggle(
         cx,
         "bench-compare-flipped",
@@ -260,14 +305,18 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
     .on_change(|s: &mut App, _, on| set_flipped_only(s, on))
     .build(cx);
     let mut bar = ui::toolbar("bench-toolbar", pane_w)
-        .start(Item::new(a, PICK_W))
-        .start(Item::new(b, PICK_W))
-        .end(Item::new(views, 172.0));
+        .start(Item::new(a, pick_w))
+        .start(Item::new(b, pick_w))
+        .end(Item::new(views, views_w));
     if cmp.view == CompareView::Cases {
-        bar = bar.end(Item::new(
-            flipped,
-            ui::control_w(cx.theme(), "Flipped only", false),
-        ));
+        bar = bar.end(
+            Item::new(flipped, flipped_w).fold(
+                1,
+                MenuOption::new("Flipped only")
+                    .checked(cmp.flipped_only)
+                    .on_press(move |s: &mut App, _| set_flipped_only(s, !flipped_on)),
+            ),
+        );
     } else {
         bar = bar.more(
             MenuOption::new("Bootstrap settings…")

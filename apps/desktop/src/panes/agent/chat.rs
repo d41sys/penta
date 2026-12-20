@@ -244,6 +244,7 @@ pub fn error_turn(cx: &Cx, key: &str, words: &str, retry: Option<El<App>>) -> El
     col()
         .key(key)
         .w_full()
+        .min_w(0.0)
         .gap(space::SM)
         .child(if tk.parts == Parts::Lines {
             // Lines: an icon and words in a row, not a box.
@@ -251,6 +252,7 @@ pub fn error_turn(cx: &Cx, key: &str, words: &str, retry: Option<El<App>>) -> El
             row()
                 .key(format!("{key}-banner"))
                 .w_full()
+                .min_w(0.0)
                 .gap(space::SM)
                 .child(
                     icon(Builtin::CircleAlert)
@@ -259,7 +261,12 @@ pub fn error_turn(cx: &Cx, key: &str, words: &str, retry: Option<El<App>>) -> El
                         .el()
                         .shrink(0.0),
                 )
-                .child(text::body(t, words.to_string()).color(t.colors.text_muted))
+                .child(
+                    text::body(t, words.to_string())
+                        .color(t.colors.text_muted)
+                        .w(0.0)
+                        .grow(1.0),
+                )
         } else {
             weft::kit::Banner::callout(format!("{key}-banner"), Tone::Danger, words).build(cx)
         })

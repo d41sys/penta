@@ -391,6 +391,9 @@ fn placeholder(app: &App, mode: ChatMode, backend: Option<&Backend>) -> String {
     .to_string()
 }
 
+/// Under this width the pickers and the Send row take a line each.
+const FOOT_STACK_W: f32 = 720.0;
+
 pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -569,14 +572,25 @@ pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(cx)
     });
 
-    let foot = row()
-        .key("agent-foot")
-        .w_full()
-        .gap(tk.gap)
-        .align(Align::End)
-        .pad_xy(space::SM, space::SM)
-        .child(left)
-        .child(right);
+    let foot = if width < FOOT_STACK_W {
+        col()
+            .key("agent-foot")
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::End)
+            .pad_xy(space::SM, space::SM)
+            .child(left.w_full().grow(0.0))
+            .child(right)
+    } else {
+        row()
+            .key("agent-foot")
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::End)
+            .pad_xy(space::SM, space::SM)
+            .child(left)
+            .child(right)
+    };
 
     let mut parts = Vec::new();
     if let Some(chips) = chips(app, cx) {

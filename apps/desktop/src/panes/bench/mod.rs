@@ -242,7 +242,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     match app.bench.tab {
         BenchTab::Runs => root
             .child(runs::toolbar(app, cx, pane_w))
-            .child(runs::view(app, cx, size))
+            .child(runs::view(app, cx))
             .children(runs::dialog(app, cx)),
         BenchTab::Cases => root
             .child(cases::toolbar(app, cx, pane_w))

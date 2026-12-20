@@ -9,7 +9,7 @@ use std::rc::Rc;
 use domain::FindingRecord;
 use proxy::{CryptoAuditSeverity, GRADING_RULES, Probe, TlsAssessment, TlsFinding};
 use weft::kit::{MenuOption, Tone};
-use weft::{Cursor, Cx, El, col, row};
+use weft::{Cursor, Cx, El, col, row, wrap_row};
 
 use super::inset;
 use super::table::{Grid, grid};
@@ -29,6 +29,9 @@ pub(super) enum Section {
     Findings,
     Grade,
 }
+
+/// What a card's inset and the island's edge take from a table's width.
+const TABLE_MARGIN: f32 = 16.0;
 
 const SECTIONS: [(&str, Section); 5] = [
     ("Overview", Section::Overview),
@@ -55,6 +58,7 @@ pub(super) struct State {
     /// Which of them is on show.
     run: usize,
     run_open: bool,
+    section_open: bool,
     /// What is on show is demo data: not stored, not in the inventory.
     pub(super) demo: bool,
     section: Section,
@@ -558,21 +562,21 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         .child(not_tested)
 }
 
-const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::text("What", 220.0), Col::fill("Why", 200.0)];
+const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::text("What", 120.0), Col::fill("Why", 160.0)];
 
 const SUITE_COLS: [Col<'static>; 4] = [
-    Col::text("Version", 72.0),
-    Col::fill("Suite", 240.0),
+    Col::text("Version", 64.0),
+    Col::fill("Suite", 140.0),
     Col::text("Forward secrecy", 112.0).drops(1),
-    Col::fill("Result", 160.0),
+    Col::fill("Result", 96.0),
 ];
 
-const PROTOCOL_COLS: [Col<'static>; 2] = [Col::text("Version", 96.0), Col::fill("Result", 200.0)];
+const PROTOCOL_COLS: [Col<'static>; 2] = [Col::text("Version", 80.0), Col::fill("Result", 140.0)];
 
 const GROUP_COLS: [Col<'static>; 3] = [
-    Col::text("Version", 72.0),
-    Col::fill("Group", 160.0),
-    Col::fill("Result", 160.0),
+    Col::text("Version", 64.0),
+    Col::fill("Group", 120.0),
+    Col::fill("Result", 112.0),
 ];
 
 fn suites(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
@@ -651,7 +655,7 @@ fn suites(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
 
 const CERT_COLS: [Col<'static>; 6] = [
     Col::text("#", 32.0),
-    Col::fill("Subject", 160.0),
+    Col::fill("Subject", 140.0),
     Col::fill("Issuer", 140.0).drops(2),
     Col::text("Not after", 128.0),
     Col::text("Key", 88.0).drops(1),
@@ -742,7 +746,7 @@ fn certificates(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
 
 const FINDING_COLS: [Col<'static>; 3] = [
     Col::text("Severity", 88.0),
-    Col::fill("Finding", 200.0),
+    Col::fill("Finding", 150.0),
     Col::text("CWE", 80.0).drops(1),
 ];
 
@@ -793,7 +797,7 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     ))
 }
 
-const STEP_COLS: [Col<'static>; 2] = [Col::fill("Rule applied", 200.0), Col::fill("Effect", 160.0)];
+const STEP_COLS: [Col<'static>; 2] = [Col::fill("Rule applied", 150.0), Col::fill("Effect", 110.0)];
 
 fn grade_view(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     let t = cx.theme();
@@ -922,10 +926,14 @@ fn assessment_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     .on_select(|app: &mut App, _, i| {
         if let Some(s) = SECTIONS.get(i) {
             app.blue_crypto.tls.section = s.1;
+            app.blue_crypto.tls.section_open = false;
         }
     })
+    .fold(ui::Size::of(width), tls.section_open, |s, open| {
+        s.blue_crypto.tls.section_open = open
+    })
     .build(cx);
-    let mut top = row().w_full().gap(space::SM).child(seg);
+    let mut top = wrap_row().w_full().gap(space::SM).child(seg);
     let tk = Tokens::of(t);
     if let Some(select) = run_select(app, cx) {
         top = top.child(select);
@@ -1040,7 +1048,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     .master(ui::Size::of(width));
     let lay = split.layout();
     let list = targets_part(app, cx, lay.first.0);
-    let result = assessment_part(app, cx, lay.second.0);
+    let result = assessment_part(app, cx, lay.second.0 - TABLE_MARGIN);
     out.child(
         split
             .build(cx, list, result, |s| &mut s.blue_crypto.tls.split)

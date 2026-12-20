@@ -20,6 +20,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
     )
     .master(size);
     let list_w = split.layout().first.0;
+    let detail_size = Size::of(split.layout().second.0);
     let cols = [
         grid::Col::fill("Suite", 160.0),
         grid::Col::num("Flows", 64.0),
@@ -101,7 +102,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                 form::row(
                     cx,
                     "workflows-suite-id",
-                    size,
+                    detail_size,
                     "Id",
                     "",
                     ui::text::data(t, suite.id.clone()),
@@ -109,7 +110,7 @@ pub(super) fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                 form::row(
                     cx,
                     "workflows-suite-lock",
-                    size,
+                    detail_size,
                     "Passive lock",
                     "Whether its workflows start passive only.",
                     ui::form::value(
@@ -168,8 +169,6 @@ pub(super) fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                                         .grow(1.0)
                                         .tooltip(p.summary.clone()),
                                 )
-                                .child(ui::text::data_muted(t, p.version.clone()).shrink(0.0))
-                                .child(ui::text::label(t, format!("Tier {}", p.tier)).shrink(0.0))
                                 .child(
                                     ui::text::label(t, risk_label(p.risk))
                                         .color(tone_ink(t, risk_tone(p.risk)))
@@ -182,9 +181,12 @@ pub(super) fn view_suites(app: &App, cx: &Cx, size: Size) -> El<App> {
                                 ),
                         )
                         .child(
-                            ui::text::data_muted(t, path.as_str())
-                                .min_w(0.0)
-                                .tooltip(path),
+                            ui::text::data_muted(
+                                t,
+                                format!("{}  Tier {}  {}", p.version, p.tier, path),
+                            )
+                            .min_w(0.0)
+                            .tooltip(path),
                         ),
                 );
             }

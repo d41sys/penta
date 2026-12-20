@@ -5,13 +5,14 @@ use agent::{AgentPlacement, AgentWorkbenchSettings, McpTransport, THOUGHT_LINES_
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, row};
 
+use super::add_form::add_form;
 use super::{agent_page, change, workspace_page};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::agent::limits::{HISTORY_RANGE, RunLimits, TOKENS_RANGE, TURNS_RANGE};
 use crate::shell::appearance::ChatWidth;
 use settings_ui::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
-use ui::{self, Kind, Size, Tokens, space};
+use ui::{self, Kind, Size, space};
 
 #[derive(Debug, Default)]
 pub(super) struct AgentWorkbenchUiState {
@@ -266,7 +267,6 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let wb = &app.scope.agent_wb;
     let c = &wb.settings.chat;
     let n = &wb.settings.notifications;
-    let tk = Tokens::of(cx.theme());
 
     let thought_lines = Stepper {
         base: "agent-thought-lines",
@@ -412,61 +412,58 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         "settings-row-custom-agent-add",
         "Add custom ACP/stdio agent",
         "Register an external CLI agent speaking ACP over stdio (validated without shell metacharacters).",
-        row()
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child(
-                ui::field(
-                    cx,
-                    "settings-custom-agent-name",
-                    "Agent name",
-                    wb.draft_agent_name.clone(),
-                )
-                .placeholder("Custom Security Agent")
-                .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_agent_name = v)
-                .build(cx)
-                .grow(1.0)
-                .min_w(0.0),
-            )
-            .child(
-                ui::field(
-                    cx,
-                    "settings-custom-agent-cmd",
-                    "Executable",
-                    wb.draft_agent_cmd.clone(),
-                )
-                .placeholder("my-agent-acp")
-                .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_agent_cmd = v)
-                .build(cx)
-                .grow(1.2)
-                .min_w(0.0),
-            )
-            .child(
-                ui::button(cx, "settings-custom-agent-add-btn", "Add", Kind::Primary)
-                    .disabled(
-                        wb.draft_agent_name.trim().is_empty()
-                            || wb.draft_agent_cmd.trim().is_empty(),
+        add_form(
+            cx,
+            size,
+            vec![
+                (
+                    ui::field(
+                        cx,
+                        "settings-custom-agent-name",
+                        "Agent name",
+                        wb.draft_agent_name.clone(),
                     )
-                    .on_press(|s: &mut App, _| {
-                        let name = s.scope.agent_wb.draft_agent_name.clone();
-                        let cmd = s.scope.agent_wb.draft_agent_cmd.clone();
-                        match s.scope.agent_wb.settings.add_custom_agent(
-                            &name,
-                            &cmd,
-                            Vec::new(),
-                            true,
-                            false,
-                        ) {
-                            Ok(_) => {
-                                s.scope.agent_wb.draft_agent_name.clear();
-                                s.scope.agent_wb.draft_agent_cmd.clear();
-                            }
-                            Err(err) => s.toast(Tone::Danger, err.to_string()),
-                        }
-                    })
+                    .placeholder("Custom Security Agent")
+                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_agent_name = v)
                     .build(cx),
-            ),
+                    1.0,
+                ),
+                (
+                    ui::field(
+                        cx,
+                        "settings-custom-agent-cmd",
+                        "Executable",
+                        wb.draft_agent_cmd.clone(),
+                    )
+                    .placeholder("my-agent-acp")
+                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_agent_cmd = v)
+                    .build(cx),
+                    1.2,
+                ),
+            ],
+            ui::button(cx, "settings-custom-agent-add-btn", "Add", Kind::Primary)
+                .disabled(
+                    wb.draft_agent_name.trim().is_empty() || wb.draft_agent_cmd.trim().is_empty(),
+                )
+                .on_press(|s: &mut App, _| {
+                    let name = s.scope.agent_wb.draft_agent_name.clone();
+                    let cmd = s.scope.agent_wb.draft_agent_cmd.clone();
+                    match s.scope.agent_wb.settings.add_custom_agent(
+                        &name,
+                        &cmd,
+                        Vec::new(),
+                        true,
+                        false,
+                    ) {
+                        Ok(_) => {
+                            s.scope.agent_wb.draft_agent_name.clear();
+                            s.scope.agent_wb.draft_agent_cmd.clear();
+                        }
+                        Err(err) => s.toast(Tone::Danger, err.to_string()),
+                    }
+                })
+                .build(cx),
+        ),
     )];
     for (idx, agent) in wb.settings.custom_agents.iter().enumerate() {
         custom_rows.push(Row::inline(
@@ -506,8 +503,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     }
 
     let mut mcp_rows = vec![
-        Row::inline(
+        Row::auto(
             cx,
+            size,
             "settings-row-mcp-pinned-link",
             "Pinned MCP servers (Tools › MCP)",
             "Manage live SHA-256 tool-pinned MCP connections and prompt-injection screening.",
@@ -526,62 +524,58 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             "settings-row-mcp-add",
             "Add MCP tool server",
             "Enter an https:// (or localhost http://) URL for Streamable HTTP, or an executable name for stdio. Auth uses env var names only.",
-            row()
-                .w_full()
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    ui::field(
-                        cx,
-                        "settings-mcp-name",
-                        "Server name",
-                        wb.draft_mcp_name.clone(),
-                    )
-                    .placeholder("Server name")
-                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_name = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "settings-mcp-target",
-                        "URL or command",
-                        wb.draft_mcp_target.clone(),
-                    )
-                    .placeholder("URL or command")
-                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_target = v)
-                    .build(cx)
-                    .grow(1.4)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "settings-mcp-env",
-                        "Auth env var",
-                        wb.draft_mcp_env.clone(),
-                    )
-                    .placeholder("Auth env var")
-                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_env = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::button(cx, "settings-mcp-add-btn", "Add", Kind::Primary)
-                        .disabled(
-                            wb.draft_mcp_name.trim().is_empty()
-                                || wb.draft_mcp_target.trim().is_empty(),
+            add_form(
+                cx,
+                size,
+                vec![
+                    (
+                        ui::field(
+                            cx,
+                            "settings-mcp-name",
+                            "Server name",
+                            wb.draft_mcp_name.clone(),
                         )
-                        .on_press(|s: &mut App, _| {
-                            let name = s.scope.agent_wb.draft_mcp_name.clone();
-                            let target = s.scope.agent_wb.draft_mcp_target.trim().to_string();
-                            let env = s.scope.agent_wb.draft_mcp_env.trim().to_string();
-                            let transport = if target.starts_with("http://")
-                                || target.starts_with("https://")
-                            {
+                        .placeholder("Server name")
+                        .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_name = v)
+                        .build(cx),
+                        1.0,
+                    ),
+                    (
+                        ui::field(
+                            cx,
+                            "settings-mcp-target",
+                            "URL or command",
+                            wb.draft_mcp_target.clone(),
+                        )
+                        .placeholder("URL or command")
+                        .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_target = v)
+                        .build(cx),
+                        1.4,
+                    ),
+                    (
+                        ui::field(
+                            cx,
+                            "settings-mcp-env",
+                            "Auth env var",
+                            wb.draft_mcp_env.clone(),
+                        )
+                        .placeholder("Auth env var")
+                        .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_env = v)
+                        .build(cx),
+                        1.0,
+                    ),
+                ],
+                ui::button(cx, "settings-mcp-add-btn", "Add", Kind::Primary)
+                    .disabled(
+                        wb.draft_mcp_name.trim().is_empty()
+                            || wb.draft_mcp_target.trim().is_empty(),
+                    )
+                    .on_press(|s: &mut App, _| {
+                        let name = s.scope.agent_wb.draft_mcp_name.clone();
+                        let target = s.scope.agent_wb.draft_mcp_target.trim().to_string();
+                        let env = s.scope.agent_wb.draft_mcp_env.trim().to_string();
+                        let transport =
+                            if target.starts_with("http://") || target.starts_with("https://") {
                                 McpTransport::StreamableHttp {
                                     url: target,
                                     auth_env_var: (!env.is_empty()).then_some(env),
@@ -592,17 +586,17 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                                     args: Vec::new(),
                                 }
                             };
-                            match s.scope.agent_wb.settings.add_mcp_server(&name, transport) {
-                                Ok(_) => {
-                                    s.scope.agent_wb.draft_mcp_name.clear();
-                                    s.scope.agent_wb.draft_mcp_target.clear();
-                                    s.scope.agent_wb.draft_mcp_env.clear();
-                                }
-                                Err(err) => s.toast(Tone::Danger, err.to_string()),
+                        match s.scope.agent_wb.settings.add_mcp_server(&name, transport) {
+                            Ok(_) => {
+                                s.scope.agent_wb.draft_mcp_name.clear();
+                                s.scope.agent_wb.draft_mcp_target.clear();
+                                s.scope.agent_wb.draft_mcp_env.clear();
                             }
-                        })
-                        .build(cx),
-                ),
+                            Err(err) => s.toast(Tone::Danger, err.to_string()),
+                        }
+                    })
+                    .build(cx),
+            ),
         ),
     ];
     for (idx, srv) in wb.settings.mcp_servers.iter().enumerate() {
@@ -647,7 +641,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     }
 
     vec![
-        Group::new("Models", agent_page::model_rows(app, cx)),
+        Group::new("Models", agent_page::model_rows(app, cx, size)),
         Group::new("Run limits", limit_rows(app, cx, size))
             .notes(["A change applies to the next request, not to one that is running."]),
         Group::new("Chat and presentation", chat),

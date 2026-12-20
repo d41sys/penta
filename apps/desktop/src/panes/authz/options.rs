@@ -75,39 +75,44 @@ fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
         })
         .build(cx);
 
-    let store = ui::controls(
-        cx,
-        [
-            ui::select("authz-vault-store-role", "Vault role")
-                .options(VAULT_ROLES)
-                .selected(Some(s.vault_role_idx))
-                .open(s.open_menu == Some(OpenMenu::VaultRole))
-                .on_open(|app: &mut App, open| {
-                    app.authz.open_menu = open.then_some(OpenMenu::VaultRole);
-                })
-                .on_choose(|app, idx| app.authz.vault_role_idx = idx)
-                .build(cx),
-            ui::field(
-                cx,
-                "authz-vault-header",
-                "Header name",
-                &s.vault_header_name,
-            )
-            .placeholder("Authorization")
-            .on_change(|app: &mut App, _, v: String| app.authz.vault_header_name = v)
+    let [role, header, secret, button] = [
+        ui::select("authz-vault-store-role", "Vault role")
+            .options(VAULT_ROLES)
+            .selected(Some(s.vault_role_idx))
+            .open(s.open_menu == Some(OpenMenu::VaultRole))
+            .on_open(|app: &mut App, open| {
+                app.authz.open_menu = open.then_some(OpenMenu::VaultRole);
+            })
+            .on_choose(|app, idx| app.authz.vault_role_idx = idx)
+            .build(cx),
+        ui::field(
+            cx,
+            "authz-vault-header",
+            "Header name",
+            &s.vault_header_name,
+        )
+        .placeholder("Authorization")
+        .on_change(|app: &mut App, _, v: String| app.authz.vault_header_name = v)
+        .build(cx)
+        .w(140.0),
+        ui::field(cx, "authz-vault-secret", "Secret", &s.vault_secret_value)
+            .placeholder("Bearer <token> or sid=<cookie>")
+            .on_change(|app: &mut App, _, v: String| app.authz.vault_secret_value = v)
             .build(cx)
-            .w(140.0),
-            ui::field(cx, "authz-vault-secret", "Secret", &s.vault_secret_value)
-                .placeholder("Bearer <token> or sid=<cookie>")
-                .on_change(|app: &mut App, _, v: String| app.authz.vault_secret_value = v)
-                .build(cx)
-                .w(200.0),
-            ui::button(cx, "authz-vault-store-btn", "Store", Kind::Quiet)
-                .disabled(s.vault_busy)
-                .on_press(|app: &mut App, _| store_vault_secret(app))
-                .build(cx),
-        ],
-    );
+            .w(200.0),
+        ui::button(cx, "authz-vault-store-btn", "Store", Kind::Quiet)
+            .disabled(s.vault_busy)
+            .on_press(|app: &mut App, _| store_vault_secret(app))
+            .build(cx),
+    ];
+    let store = if size == Size::Compact {
+        col()
+            .gap(Tokens::of(cx.theme()).gap)
+            .child(ui::controls(cx, [role, header]))
+            .child(ui::controls(cx, [secret, button]))
+    } else {
+        ui::controls(cx, [role, header, secret, button])
+    };
 
     ui::form::section(
         cx,
@@ -140,10 +145,9 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             .build(cx)
     };
     let mut rows = vec![
-        ui::form::row(
+        ui::form::inline(
             cx,
             "authz-opt-unauth-row",
-            size,
             "Unauthenticated check",
             "Also replay with the session headers removed.",
             switch(
@@ -153,10 +157,9 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 |f, v| f.test_unauthenticated = v,
             ),
         ),
-        ui::form::row(
+        ui::form::inline(
             cx,
             "authz-opt-live-row",
-            size,
             "Check new requests live",
             "Replay each new in-scope request as it is proxied.",
             switch(
@@ -166,10 +169,9 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 |f, v| f.live = v,
             ),
         ),
-        ui::form::row(
+        ui::form::inline(
             cx,
             "authz-opt-unsafe-row",
-            size,
             "State-changing methods",
             "Replay POST, PUT, PATCH and DELETE too.",
             switch(

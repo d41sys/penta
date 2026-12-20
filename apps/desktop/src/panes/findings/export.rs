@@ -142,11 +142,28 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             }
         })
         .build(cx);
-    let file_w = match size {
+    let fmt_w = ExportFormat::ALL
+        .iter()
+        .map(|f| text_w(tk.text.label.size, f.label()))
+        .fold(0.0, f32::max)
+        + 2.0 * space::MD
+        + tk.icon
+        + space::SM;
+    let file_w: f32 = match size {
         Size::Compact => 184.0,
         Size::Regular => 240.0,
         Size::Wide => 320.0,
     };
+    let file_w = file_w
+        .min(
+            width
+                - 2.0 * tk.inset
+                - fmt_w
+                - button_w(t, "Save to reports")
+                - tk.control_h
+                - 4.0 * tk.gap,
+        )
+        .max(96.0);
     let file_field = ui::field(
         cx,
         "findings-export-filename",
@@ -183,13 +200,6 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .disabled(f.current_export().is_none() || f.export_filename.trim().is_empty())
         .on_press(|app: &mut App, _| save_export_file(app))
         .build(cx);
-    let fmt_w = ExportFormat::ALL
-        .iter()
-        .map(|f| text_w(tk.text.label.size, f.label()))
-        .fold(0.0, f32::max)
-        + 2.0 * space::MD
-        + tk.icon
-        + space::SM;
     let controls_bar = ui::toolbar("findings-export-bar", width)
         .start(Item::new(fmt_select, fmt_w))
         .start(Item::new(file_field, file_w))

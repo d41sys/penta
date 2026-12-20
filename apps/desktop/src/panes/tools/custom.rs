@@ -986,6 +986,8 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     "Rendered",
                     "",
                     role::data(t, dry.rendered_target.as_str())
+                        .max_lines(1)
+                        .min_w(0.0)
                         .tooltip(dry.rendered_target.clone()),
                 ),
             ],

@@ -61,75 +61,91 @@ fn toolbar(app: &App, cx: &Cx, width: f32, shown: Option<usize>) -> El<App> {
         .build(cx);
     let mut bar = ui::toolbar("policy-grc-controls-bar", width)
         .start(Item::new(framework, select_w(t, &names, 220.0).max(150.0)));
-    if let Some(open) = &st.open {
-        let family_labels: Vec<&str> = std::iter::once("All families")
-            .chain(open.cat.families.iter().map(String::as_str))
-            .collect();
-        let family = ui::select("policy-grc-family", "Family")
-            .options(family_labels.iter().copied())
-            .selected(Some(st.family.map_or(0, |f| f + 1)))
-            .open(st.family_open)
-            .on_open(|s: &mut App, o| s.policy_grc.family_open = o)
-            .on_choose(|s: &mut App, i| s.policy_grc.family = i.checked_sub(1))
-            .max_w(200.0)
-            .build(cx);
-        let status_labels: Vec<&str> = std::iter::once("All statuses")
-            .chain(ImplStatus::ALL.map(ImplStatus::label))
-            .collect();
-        let status = ui::select("policy-grc-status-filter", "Status")
-            .options(status_labels.iter().copied())
-            .selected(Some(st.status.map_or(0, |s| {
-                ImplStatus::ALL
-                    .iter()
-                    .position(|x| *x == s)
-                    .map_or(0, |p| p + 1)
-            })))
-            .open(st.status_open)
-            .on_open(|s: &mut App, o| s.policy_grc.status_open = o)
-            .on_choose(|s: &mut App, i| {
-                s.policy_grc.status = i
-                    .checked_sub(1)
-                    .and_then(|p| ImplStatus::ALL.get(p).copied());
-            })
-            .max_w(160.0)
-            .build(cx);
-        let search_w = (width * 0.2).clamp(140.0, 240.0);
-        let search = ui::field(cx, "policy-grc-search", "Search controls", st.query.clone())
-            .placeholder("Search id or title…")
-            .on_change(|s: &mut App, _, v| s.policy_grc.query = v)
-            .build(cx)
-            .w(search_w);
-        bar = bar
-            .start(Item::new(family, select_w(t, &family_labels, 200.0)))
-            .start(Item::new(status, select_w(t, &status_labels, 160.0)))
-            .start(Item::new(search, search_w));
-        if let Some(n) = shown {
-            let words = if n == open.cat.controls.len() {
-                ui::count_label(n, "control", "controls")
-            } else {
-                format!("{n} of {}", open.cat.controls.len())
-            };
-            let w = text_w(tk.text.label.size, &words) + space::XS;
-            bar = bar.end(
-                Item::new(
-                    role::label(t, words.clone())
-                        .key("policy-grc-count")
-                        .tabular_nums(),
-                    w,
-                )
-                .fold_info(1, words),
-            );
+    let import = MenuOption::new("Import catalogue…")
+        .icon(Builtin::Plus)
+        .on_press(|s: &mut App, _| open_import(s));
+    let Some(open) = &st.open else {
+        return bar.more(import).build(app, cx);
+    };
+    let family_labels: Vec<&str> = std::iter::once("All families")
+        .chain(open.cat.families.iter().map(String::as_str))
+        .collect();
+    let family = ui::select("policy-grc-family", "Family")
+        .options(family_labels.iter().copied())
+        .selected(Some(st.family.map_or(0, |f| f + 1)))
+        .open(st.family_open)
+        .on_open(|s: &mut App, o| s.policy_grc.family_open = o)
+        .on_choose(|s: &mut App, i| s.policy_grc.family = i.checked_sub(1))
+        .max_w(200.0)
+        .build(cx);
+    let status_labels: Vec<&str> = std::iter::once("All statuses")
+        .chain(ImplStatus::ALL.map(ImplStatus::label))
+        .collect();
+    let status = ui::select("policy-grc-status-filter", "Status")
+        .options(status_labels.iter().copied())
+        .selected(Some(st.status.map_or(0, |s| {
+            ImplStatus::ALL
+                .iter()
+                .position(|x| *x == s)
+                .map_or(0, |p| p + 1)
+        })))
+        .open(st.status_open)
+        .on_open(|s: &mut App, o| s.policy_grc.status_open = o)
+        .on_choose(|s: &mut App, i| {
+            s.policy_grc.status = i
+                .checked_sub(1)
+                .and_then(|p| ImplStatus::ALL.get(p).copied());
+        })
+        .max_w(160.0)
+        .build(cx);
+    let two_rows = super::two_rows(width);
+    let search_w = (width * 0.2).clamp(140.0, 240.0);
+    let search = ui::field(cx, "policy-grc-search", "Search controls", st.query.clone())
+        .placeholder("Search id or title…")
+        .on_change(|s: &mut App, _, v| s.policy_grc.query = v)
+        .build(cx);
+    let family = Item::new(family, select_w(t, &family_labels, 200.0));
+    let status = Item::new(status, select_w(t, &status_labels, 160.0));
+    let count = shown.map(|n| {
+        let words = if n == open.cat.controls.len() {
+            ui::count_label(n, "control", "controls")
+        } else {
+            format!("{n} of {}", open.cat.controls.len())
+        };
+        let w = text_w(tk.text.label.size, &words) + space::XS;
+        Item::new(
+            role::label(t, words.clone())
+                .key("policy-grc-count")
+                .tabular_nums(),
+            w,
+        )
+        .fold_info(1, words)
+    });
+    let baseline =
+        MenuOption::new("Save as drift baseline").on_press(|s: &mut App, _| save_baseline(s));
+    if two_rows {
+        let mut filters = ui::toolbar("policy-grc-filter-bar", width)
+            .start(family)
+            .start(status);
+        if let Some(count) = count {
+            filters = filters.end(count);
         }
-        bar = bar.more(
-            MenuOption::new("Save as drift baseline").on_press(|s: &mut App, _| save_baseline(s)),
-        );
+        let filters = filters.build(app, cx);
+        let top = bar
+            .start(Item::fill(search, 120.0))
+            .more(baseline)
+            .more(import)
+            .build(app, cx);
+        return col().w_full().child(top).child(filters);
     }
-    bar.more(
-        MenuOption::new("Import catalogue…")
-            .icon(Builtin::Plus)
-            .on_press(|s: &mut App, _| open_import(s)),
-    )
-    .build(app, cx)
+    bar = bar
+        .start(family)
+        .start(status)
+        .start(Item::new(search.w(search_w), search_w));
+    if let Some(count) = count {
+        bar = bar.end(count);
+    }
+    bar.more(baseline).more(import).build(app, cx)
 }
 
 pub(super) fn open_import(app: &mut App) {
@@ -215,7 +231,10 @@ fn master(
         "policy-grc-controls-split",
         "Resize the list and the detail",
         &st.controls_split,
-        (width, app.below_toolbar(cx, PANE)),
+        (
+            width,
+            app.below_toolbar(cx, PANE) - super::extra_bar_h(cx, width),
+        ),
     )
     .master(size);
     let layout = split.layout();
@@ -401,7 +420,10 @@ fn detail(app: &App, cx: &Cx) -> El<App> {
                 t,
                 "Use the form YYYY-MM-DD. The date is not saved until it is valid.",
             )
-            .color(t.colors.danger),
+            .color(t.colors.danger)
+            .w_full()
+            .max_lines(3)
+            .wrap(true),
         );
     }
     content = content.child(form::field(cx, "policy-grc-note-field", "Note", note));
@@ -495,7 +517,9 @@ fn evidence_list(
                 "Nothing linked. Open Evidence to link a finding, a scan, a file or a History exchange.",
             )
             .color(t.colors.text_muted)
-            .w_full(),
+            .w_full()
+            .max_lines(3)
+            .wrap(true),
         );
     }
     for (i, e) in state.evidence.iter().enumerate() {
@@ -514,7 +538,13 @@ fn evidence_list(
             .gap(space::SM)
             .align(Align::Center)
             .child(ui::tag(cx, e.link.kind_label(), Tone::Neutral))
-            .child(role::body(t, name).min_w(0.0).grow(1.0).max_lines(1));
+            .child(
+                role::body(t, name.clone())
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .max_lines(1)
+                    .tooltip(name),
+            );
         if dangling {
             r = r.child(
                 ui::tag(

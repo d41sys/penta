@@ -13,6 +13,7 @@
 //! Every setting shown changes the running app. The sections are one table ([`SPECS`]): a
 //! section is a [`Section`] variant, its entry, and the fn that makes its groups.
 
+mod add_form;
 mod advanced;
 mod agent_page;
 mod agents;
@@ -799,12 +800,8 @@ fn shown_in_counts(counts: &[(Section, usize)], chosen: Section) -> Option<Secti
 
 /// The folded nav: the sections in a select above the section.
 fn section_select(app: &App, cx: &Cx) -> El<App> {
-    let tk = Tokens::of(cx.theme());
     let at = Section::ALL.iter().position(|s| *s == app.scope.section);
-    let longest = Section::ALL
-        .iter()
-        .map(|s| ui::text_w(tk.text.label.size, s.label()))
-        .fold(0.0, f32::max);
+    let width = ui::tool::select_w(cx.theme(), &Section::ALL.map(Section::label), f32::MAX);
     let menu = ui::select("settings-nav-select", "Settings section")
         .options(Section::ALL.map(Section::label))
         .selected(at)
@@ -821,7 +818,7 @@ fn section_select(app: &App, cx: &Cx) -> El<App> {
         .key("settings-nav")
         .role(Role::Navigation)
         .label("Settings sections")
-        .w(longest + space::XXL + space::SM)
+        .w(width)
         .min_w(0.0)
         .child(menu.w_full())
 }

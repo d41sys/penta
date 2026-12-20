@@ -365,7 +365,11 @@ pub fn asset_graph_view(app: &App, cx: &Cx, size: Size, width: f32, view: (f32, 
         "Asset DSL search",
         g.dsl_query.clone(),
     )
-    .placeholder("domain=lab AND status_code>=200")
+    .placeholder(if size == Size::Compact {
+        "domain=lab AND …"
+    } else {
+        "domain=lab AND status_code>=200"
+    })
     .on_change(|app: &mut App, _, v| app.graph.dsl_query = v)
     .on_submit(|app: &mut App, _| run_dsl_filter(app))
     .build(cx)

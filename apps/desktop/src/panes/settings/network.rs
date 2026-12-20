@@ -110,28 +110,25 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
             }
         });
     let running = app.proxy_addr.is_some();
-    let mut fields = ui::controls(
-        cx,
-        [
-            select.build(cx),
-            ui::field(cx, "settings-port", "Proxy port", s.port_input.clone())
-                .placeholder("8788")
-                .on_change(|s: &mut App, _, v| s.scope.port_input = v.trim().to_string())
-                .on_submit(|s: &mut App, _| save_listener(s))
-                .build(cx)
-                .w(space::XXL * 2.0 + space::LG),
-            ui::tag(
-                cx,
-                if running { "running" } else { "stopped" },
-                if running {
-                    Tone::Success
-                } else {
-                    Tone::Neutral
-                },
-            )
-            .key("settings-proxy-state"),
-        ],
-    );
+    let mut fields = controls(cx).children([
+        select.build(cx),
+        ui::field(cx, "settings-port", "Proxy port", s.port_input.clone())
+            .placeholder("8788")
+            .on_change(|s: &mut App, _, v| s.scope.port_input = v.trim().to_string())
+            .on_submit(|s: &mut App, _| save_listener(s))
+            .build(cx)
+            .w(space::XXL * 2.0 + space::LG),
+        ui::tag(
+            cx,
+            if running { "running" } else { "stopped" },
+            if running {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
+        )
+        .key("settings-proxy-state"),
+    ]);
     if bind != LOOPBACK && bind != "::1" {
         fields = fields.child(ui::tag(cx, "network", Tone::Warning));
     }
@@ -144,7 +141,6 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
     if restart {
         fields = fields.child(ui::tag(cx, "restart to apply", Tone::Warning));
     }
-    let controls = controls(cx).child(fields);
     let hint = match &app.proxy_addr {
         Some(addr) => format!("Running on {addr}."),
         None => "Not running. Used the next time the proxy or testing browser starts.".to_string(),
@@ -156,7 +152,7 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         format!(
             "{hint} Keep it on loopback unless another device must send traffic through Penta."
         ),
-        controls,
+        fields,
     )
 }
 
@@ -203,9 +199,8 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
                         .build(cx),
                 ),
         )
-        .child(ui::controls(
-            cx,
-            [
+        .child(
+            controls(cx).children([
                 ui::button(cx, "settings-ca-show", "Show certificate file", Kind::Quiet)
                     .icon(icons::folder_2())
                     .on_press(move |_: &mut App, a| a.reveal_in_file_manager(file.clone()))
@@ -222,8 +217,8 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
                         act.save_panel("settings-export-ca-der", der.clone())
                     })
                     .build(cx),
-            ],
-        ));
+            ]),
+        );
     Row::stacked(
         cx,
         "settings-row-ca",

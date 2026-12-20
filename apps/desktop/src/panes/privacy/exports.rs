@@ -559,6 +559,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         .disabled(!can_save)
         .on_press(|app: &mut App, _| save(app))
         .build(cx);
+    let copied = b.content.clone();
     let copy = {
         let content = b.content.clone();
         ui::icon_button(cx, "privacy-export-copy", "Copy export", Builtin::Copy)
@@ -572,11 +573,27 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let mut bar = ui::toolbar("privacy-export-bar", width)
         .start(Item::new(format, select_w))
         .start(Item::fill(name, 140.0))
-        .end(Item::new(copy, ui::Tokens::of(t).control_h))
-        .end(Item::new(
-            save_button,
-            ui::control_w(t, "Save as report", true),
-        ));
+        .end(
+            Item::new(copy, ui::Tokens::of(t).control_h).fold(
+                1,
+                MenuOption::new("Copy export")
+                    .icon(Builtin::Copy)
+                    .disabled(!can_save)
+                    .on_press(move |app: &mut App, act: &mut Act| {
+                        act.copy(copied.clone());
+                        app.toast(Tone::Success, "Copied the masked export.");
+                    }),
+            ),
+        )
+        .end(
+            Item::new(save_button, ui::control_w(t, "Save as report", true)).fold(
+                2,
+                MenuOption::new("Save as report")
+                    .icon(Builtin::Save)
+                    .disabled(!can_save)
+                    .on_press(|app: &mut App, _| save(app)),
+            ),
+        );
     if pack {
         bar = bar
             .more(
@@ -605,7 +622,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             &st.exports.split,
             (width, app.below_toolbar(cx, Pane::Privacy)),
         )
-        .list_detail(280.0, 320.0)
+        .list_detail(280.0, 440.0)
     });
     let rw = split.as_ref().map_or(width, |s| s.layout().second.0);
     let result = result(cx, rw, &b, pack);

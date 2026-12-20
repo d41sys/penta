@@ -285,6 +285,8 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         ])
         .build(t);
 
+    // The detail's rows stack by the room of its own column, not the pane's.
+    let size = Size::of(layout.second.0);
     let detail = match STARTER_LABS.get(chosen) {
         Some(lab) => {
             let full = running_url
@@ -364,7 +366,10 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                             size,
                             "Class",
                             "",
-                            role::body(t, lab.vuln_class),
+                            role::body(t, lab.vuln_class)
+                                .max_lines(2)
+                                .min_w(0.0)
+                                .tooltip(lab.vuln_class),
                         ),
                         form::row(
                             cx,

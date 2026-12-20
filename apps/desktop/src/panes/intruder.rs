@@ -551,7 +551,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let s = &app.intruder;
     let body = match s.tab {
         Tab::Positions => positions::view(app, cx, size, width),
-        Tab::Payloads => payloads::view(app, cx, size, width),
+        Tab::Payloads => payloads::view(app, cx, width),
         Tab::Settings => payloads::settings_view(app, cx, size, width),
         Tab::Results => results::view(app, cx, width),
     };

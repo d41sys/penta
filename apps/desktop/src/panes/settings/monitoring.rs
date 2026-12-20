@@ -208,8 +208,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             ),
             ui::tag(cx, format!("{} frames", summary.frame_count), Tone::Neutral),
         ),
-        Row::inline(
+        Row::auto(
             cx,
+            size,
             "settings-row-mon-subsystems",
             "Process and subsystem counters",
             format!(
@@ -242,59 +243,61 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ),
     ];
 
-    let trace_controls = row()
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(ui::tag(
+    let trace_controls = if size == Size::Compact {
+        page::controls(cx)
+    } else {
+        row().gap(space::SM).align(Align::Center)
+    }
+    .child(ui::tag(
+        cx,
+        if recording {
+            format!("Recording ({event_count})")
+        } else {
+            format!("{event_count} events")
+        },
+        if recording {
+            Tone::Accent
+        } else {
+            Tone::Neutral
+        },
+    ))
+    .child(
+        ui::button(
             cx,
+            "settings-mon-trace-toggle",
             if recording {
-                format!("Recording ({event_count})")
+                "Stop trace"
             } else {
-                format!("{event_count} events")
+                "Start trace"
             },
             if recording {
-                Tone::Accent
+                Kind::Quiet
             } else {
-                Tone::Neutral
+                Kind::Primary
             },
-        ))
-        .child(
-            ui::button(
-                cx,
-                "settings-mon-trace-toggle",
-                if recording {
-                    "Stop trace"
-                } else {
-                    "Start trace"
-                },
-                if recording {
-                    Kind::Quiet
-                } else {
-                    Kind::Primary
-                },
-            )
-            .on_press(|s: &mut App, _| {
-                if s.shell.perf_monitor.trace.is_recording() {
-                    s.shell.perf_monitor.trace.stop();
-                } else {
-                    s.shell.perf_monitor.trace.start();
-                }
-            })
+        )
+        .on_press(|s: &mut App, _| {
+            if s.shell.perf_monitor.trace.is_recording() {
+                s.shell.perf_monitor.trace.stop();
+            } else {
+                s.shell.perf_monitor.trace.start();
+            }
+        })
+        .build(cx),
+    )
+    .child(
+        ui::button(cx, "settings-mon-trace-export", "Export JSON", Kind::Quiet)
+            .icon(Builtin::Download)
+            .disabled(event_count == 0)
+            .on_press(|s: &mut App, _| export_trace(s))
             .build(cx),
-        )
-        .child(
-            ui::button(cx, "settings-mon-trace-export", "Export JSON", Kind::Quiet)
-                .icon(Builtin::Download)
-                .disabled(event_count == 0)
-                .on_press(|s: &mut App, _| export_trace(s))
-                .build(cx),
-        )
-        .child(
-            ui::button(cx, "settings-mon-clear", "Clear", Kind::Quiet)
-                .disabled(summary.frame_count == 0)
-                .on_press(|s: &mut App, _| s.shell.perf_monitor.clear())
-                .build(cx),
-        );
+    )
+    .child(
+        ui::button(cx, "settings-mon-clear", "Clear", Kind::Quiet)
+            .disabled(summary.frame_count == 0)
+            .on_press(|s: &mut App, _| s.shell.perf_monitor.clear())
+            .build(cx),
+    );
 
     let mut trace_rows = vec![Row::auto(
         cx,

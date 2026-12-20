@@ -503,12 +503,12 @@ fn lang_item(cx: &Cx, lang: Lang) -> Item<App> {
 }
 
 const MATCH_COLS: [Col<'static>; 6] = [
-    Col::fill("Rule", 150.0),
+    Col::fill("Rule", 110.0),
     Col::text("Method", 64.0).drops(3),
     Col::fill("Host", 130.0).drops(2),
-    Col::fill("Path", 200.0),
+    Col::fill("Path", 120.0),
     Col::num("Status", 56.0).drops(1),
-    Col::num("Exchange", 72.0),
+    Col::num("Exchange", 64.0),
 ];
 
 fn match_row(app: &App, cx: &Cx, width: f32, at: usize) -> El<App> {
@@ -641,9 +641,9 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
 
 const CASE_COLS: [Col<'static>; 4] = [
     Col::fill("Rule", 130.0).drops(2),
-    Col::fill("Case", 150.0),
-    Col::text("Should", 112.0),
-    Col::fill("Result", 150.0),
+    Col::fill("Case", 110.0),
+    Col::text("Should", 90.0),
+    Col::fill("Result", 110.0),
 ];
 
 fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -766,7 +766,7 @@ fn cases_view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     "Exchange id",
                     st.new_exchange.clone(),
                 )
-                .placeholder("An id from History, or leave empty and write an event")
+                .placeholder("An id from History, or empty")
                 .on_change(|s: &mut App, _, v| s.blue_crypto.detection.new_exchange = v)
                 .build(cx),
             ),
@@ -835,7 +835,7 @@ fn fields_view(cx: &Cx, width: f32) -> El<App> {
             None,
         ))
         .child(
-            Table::new(&ink, &[Col::fill("Field", 220.0), Col::fill("Holds", 200.0)])
+            Table::new(&ink, &[Col::fill("Field", 130.0), Col::fill("Holds", 170.0)])
                 .fit(width)
                 .block("blue-crypto-det-fields", lines),
         )
@@ -903,10 +903,10 @@ fn scroll(cx: &Cx, body: El<App>) -> El<App> {
 }
 
 const SUBSET_CASE_COLS: [Col<'static>; 5] = [
-    Col::fill("Case", 140.0),
-    Col::text("Expected", 88.0),
-    Col::text("Actual", 88.0),
-    Col::text("Result", 88.0),
+    Col::fill("Case", 96.0),
+    Col::text("Expected", 72.0),
+    Col::text("Actual", 72.0),
+    Col::text("Result", 72.0),
     Col::fill("Indicators", 140.0).drops(1),
 ];
 
@@ -981,23 +981,27 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
                     )
                 })
                 .collect();
+            let tone = if rep.passed {
+                Tone::Success
+            } else {
+                Tone::Danger
+            };
             inner = inner
-                .child(ui::tag(
-                    cx,
-                    format!(
-                        "{}: {} of {} cases, precision {:.0}%, recall {:.0}%",
-                        rep.rule_name,
-                        rep.case_results.iter().filter(|c| c.correct).count(),
-                        rep.case_results.len(),
-                        rep.precision * 100.0,
-                        rep.recall * 100.0
-                    ),
-                    if rep.passed {
-                        Tone::Success
-                    } else {
-                        Tone::Danger
-                    },
-                ))
+                .child(
+                    ui::text::body(
+                        t,
+                        format!(
+                            "{}: {} of {} cases, precision {:.0}%, recall {:.0}%",
+                            rep.rule_name,
+                            rep.case_results.iter().filter(|c| c.correct).count(),
+                            rep.case_results.len(),
+                            rep.precision * 100.0,
+                            rep.recall * 100.0
+                        ),
+                    )
+                    .color(tone_ink(t, tone))
+                    .w_full(),
+                )
                 .child(
                     Table::new(&ink, &SUBSET_CASE_COLS)
                         .fit(width)

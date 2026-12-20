@@ -52,7 +52,7 @@ use crate::panes::Pane;
 use ui::tool::{
     detail, note, option_row, preview, region, result_scroll, select_w, summary, tone_ink,
 };
-use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
 
 pub(super) const TOOL_LABELS: [&str; 4] = [
     "Policy and SSPM",
@@ -281,6 +281,7 @@ pub struct Checks {
     attest_gen: u64,
     render_gen: u64,
     tool: CheckTool,
+    tool_open: bool,
     splits: ui::tool::Splits,
     policy_sel: usize,
     tprm_sel: usize,
@@ -355,6 +356,7 @@ impl Default for Checks {
             attest_gen: 0,
             render_gen: 0,
             tool: CheckTool::PolicySspm,
+            tool_open: false,
             splits: ui::tool::Splits::default(),
             policy_sel: 0,
             tprm_sel: 0,
@@ -453,15 +455,32 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::PolicyGrc);
     let st = &app.policy_grc.checks;
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let full_w = crate::panes::intercept::table::segmented_w(t, &TOOL_LABELS);
+    let folded = Size::of(width) != Size::Wide;
     let picker = ui::segmented("policy-grc-check-tool", "Check", TOOL_LABELS)
         .selected(Some(st.tool.index()))
         .on_select(|s: &mut App, _, i| s.policy_grc.checks.tool = CheckTool::from_index(i))
+        .fold(
+            if folded { Size::Compact } else { Size::Wide },
+            st.tool_open,
+            |s: &mut App, o| s.policy_grc.checks.tool_open = o,
+        )
         .build(cx);
+    let picker_w = if folded {
+        TOOL_LABELS
+            .iter()
+            .map(|l| ui::text_w(tk.text.label.size, l))
+            .fold(0.0, f32::max)
+            + 2.0 * space::MD
+            + tk.icon
+            + 2.0 * space::XS
+    } else {
+        full_w
+    };
     let bar = ui::toolbar("policy-grc-check-bar", width)
-        .start(Item::new(
-            picker,
-            crate::panes::intercept::table::segmented_w(cx.theme(), &TOOL_LABELS),
-        ))
+        .start(Item::new(picker, picker_w))
         .build(app, cx);
     let body = match st.tool {
         CheckTool::PolicySspm => policy::view(app, cx, width),

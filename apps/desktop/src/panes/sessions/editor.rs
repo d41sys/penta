@@ -437,7 +437,10 @@ fn action_block(
                                                 t,
                                                 "Sent in order when the session is lost. Choose a step to edit its request.",
                                             )
-                                            .color(t.colors.text_muted),
+                                            .color(t.colors.text_muted)
+                                            .w_full()
+                                            .max_lines(3)
+                                            .wrap(true),
                                         ),
                                 )
                                 .child(

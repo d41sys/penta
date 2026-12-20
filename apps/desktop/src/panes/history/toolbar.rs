@@ -22,6 +22,9 @@ const SEARCH_SHORT: &str = "Search";
 const PURGE_PLACEHOLDER: &str = "Host to purge (e.g. 127.0.0.1:3000)";
 /// The search field's least width.
 const SEARCH_MIN_W: f32 = 120.0;
+const SEARCH_NARROWEST_W: f32 = 56.0;
+/// The least search width that holds its short placeholder.
+const SEARCH_SHORT_MIN_W: f32 = 112.0;
 /// The Filter panel's width.
 pub(super) const FILTER_W: f32 = 640.0;
 /// The HTTPQL reference's width.
@@ -92,8 +95,10 @@ fn search_field(app: &App, cx: &Cx, log: Log, w: f32, wide: bool) -> El<App> {
             )
             .placeholder(if wide {
                 SEARCH_PLACEHOLDER
-            } else {
+            } else if w >= SEARCH_SHORT_MIN_W {
                 SEARCH_SHORT
+            } else {
+                ""
             })
             .leading_icon(Builtin::Search)
             .clearable(true)
@@ -104,7 +109,7 @@ fn search_field(app: &App, cx: &Cx, log: Log, w: f32, wide: bool) -> El<App> {
 }
 
 /// How many exchanges match, and its width.
-fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32) {
+fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32, String) {
     let t = cx.theme();
     let total = log.of(app).total;
     let words = ui::count_label(
@@ -113,10 +118,10 @@ fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32) {
         "exchanges",
     );
     let w = ui::data_w(Tokens::of(t).text.label.size, &words);
-    let el = ui::text::figure(t, words)
+    let el = ui::text::figure(t, words.clone())
         .key(log.key("count"))
         .color(t.colors.text_muted);
-    (el, w)
+    (el, w, words)
 }
 
 /// The "More" entries: export HAR and the purges. Copy as code and the rest of what acts on
@@ -207,13 +212,17 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let h = log.of(app);
     let width = app.pane_width(cx, log.pane());
     let room = width - 2.0 * tk.inset;
-    let (count, count_w) = count(app, cx, log);
+    let (count, count_w, count_words) = count(app, cx, log);
     // The search takes what the ends leave, up to the width of its long placeholder.
     let live = (log == Log::Logger).then(|| live_item(app, cx, log));
     let live_w = live.as_ref().map_or(0.0, |(_, w)| w + tk.gap);
-    let ends_w = count_w + live_w + 3.0 * (tk.control_h + tk.gap) + tk.gap;
+    let buttons_w = 3.0 * (tk.control_h + tk.gap);
+    let ends_w = count_w + live_w + buttons_w + tk.gap;
     let wanted = control_w(t, SEARCH_PLACEHOLDER, true) + tk.gap;
-    let search_w = (room - ends_w).clamp(SEARCH_MIN_W, wanted.max(SEARCH_MIN_W));
+    // The count and Live fold into More before the search gives up its least width; in an
+    // island too narrow for even that, the search takes what the buttons leave.
+    let least_w = SEARCH_MIN_W.min(room - buttons_w).max(SEARCH_NARROWEST_W);
+    let search_w = (room - ends_w).clamp(least_w, wanted.max(least_w));
     let filter_open = h.panel == Panel::Filter;
     let columns_open = h.panel == Panel::Columns;
     let filter = filter_open.then(|| super::filter_panel::build(app, cx, log));
@@ -223,7 +232,7 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
             search_field(app, cx, log, search_w, search_w >= wanted),
             search_w,
         ))
-        .end(Item::new(count, count_w))
+        .end(Item::new(count, count_w).fold_info(0, count_words))
         .filter(
             cx,
             &log.key("chip-filter"),
@@ -263,8 +272,8 @@ fn group(cx: &Cx) -> El<App> {
 }
 
 /// The HTTPQL field with its reference chip and Clear, its error under it, and the saved
-/// expressions.
-pub(super) fn httpql_block(app: &App, cx: &Cx, log: Log) -> El<App> {
+/// expressions, in a filter panel `panel_w` wide.
+pub(super) fn httpql_block(app: &App, cx: &Cx, log: Log, panel_w: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let h = log.of(app);
@@ -286,7 +295,11 @@ pub(super) fn httpql_block(app: &App, cx: &Cx, log: Log) -> El<App> {
                 "HTTPQL filter",
                 h.httpql_draft.clone(),
             )
-            .placeholder("HTTPQL, Enter applies")
+            .placeholder(if panel_w >= FILTER_W {
+                "HTTPQL, Enter applies"
+            } else {
+                "HTTPQL"
+            })
             .invalid(h.httpql_error.is_some())
             .on_change(move |s: &mut App, _, v| log.of_mut(s).httpql_draft = v)
             .on_submit(move |s: &mut App, _| {

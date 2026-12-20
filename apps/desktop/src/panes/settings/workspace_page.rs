@@ -1056,7 +1056,8 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
         body = body.child(text::label(
             t,
             "No custom approval rules saved. Built-in penta-policy shell and tool rules still apply.",
-        ));
+        )
+        .max_lines(3));
     } else {
         for (i, rule) in s.approval_rules.iter().enumerate() {
             let tone = match rule.action.as_str() {

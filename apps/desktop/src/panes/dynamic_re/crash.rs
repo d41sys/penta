@@ -11,7 +11,7 @@ use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, Item, Kind, Tokens, form, grid, part};
+use ui::{self, FadeScroll, Item, Kind, Tokens, form, grid, part};
 
 /// The most crashes kept; the oldest leaves when a new one comes.
 const MAX_CRASHES: usize = 200;
@@ -456,7 +456,25 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .build(t)
 }
 
+/// What each part of a compact pane gets, in a scroll: the trace, the crashes, the chosen one.
+/// Under this width the trace and the crashes would stack, with no room for the chosen one.
+const SIDE_BY_SIDE_W: f32 = 760.0;
+
+const COMPACT_PART_H: [f32; 3] = [360.0, 240.0, 460.0];
+
 pub(super) fn view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
+    if span.0 < SIDE_BY_SIDE_W {
+        let part =
+            |el: El<App>, h: f32| col().w_full().h(h).shrink(0.0).child(el.w_full().h_full());
+        return col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "dynamic-re-crash-scroll", ui::Surface::Island)
+            .child(part(trace_part(app, cx), COMPACT_PART_H[0]))
+            .child(part(list_part(app, cx, span.0), COMPACT_PART_H[1]))
+            .child(part(detail_part(app, cx, span.0), COMPACT_PART_H[2]));
+    }
     let outer = super::place(app, cx, "dynamic-re-crash-body", span).list_detail(300.0, 400.0);
     let right_w = outer.layout().second.0;
     let right_h = outer.layout().second.1;

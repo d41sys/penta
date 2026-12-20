@@ -340,7 +340,10 @@ fn log_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
         .tooltip("Show this frame in the tables")
 }
 
-fn composer_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
+/// The composer width that keeps the opcode and the encoding on one line.
+const COMPOSER_ONE_LINE: f32 = 420.0;
+
+fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.websockets.repeater;
@@ -418,14 +421,21 @@ fn composer_panel(app: &App, cx: &Cx, size: Size) -> El<App> {
         out = out.child(note(cx, "websockets-rep-hdr-err", err, t.colors.danger));
     }
     out = out
-        .child(
+        .child(if size != Size::Compact && room < COMPOSER_ONE_LINE {
+            col()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Start)
+                .child(opcode_seg)
+                .child(mode_seg)
+        } else {
             row()
                 .w_full()
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(opcode_seg)
-                .child(mode_seg),
-        )
+                .child(mode_seg)
+        })
         .child(form::field(
             cx,
             "websockets-rep-payload-field",
@@ -601,7 +611,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                     .w_full()
                     .grow(0.55)
                     .h(0.0)
-                    .child(composer_panel(app, cx, size)),
+                    .child(composer_panel(app, cx, size, width)),
             )
             .child(ui::divider(t))
             .child(
@@ -616,13 +626,12 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             .w_full()
             .grow(1.0)
             .h(0.0)
-            .child(
-                col()
-                    .w(0.0)
-                    .grow(0.45)
-                    .h_full()
-                    .child(composer_panel(app, cx, size)),
-            )
+            .child(col().w(0.0).grow(0.45).h_full().child(composer_panel(
+                app,
+                cx,
+                size,
+                width * 0.45,
+            )))
             .child(ui::vdivider(t))
             .child(
                 col()

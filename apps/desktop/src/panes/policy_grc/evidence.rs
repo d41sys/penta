@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use domain::grc::posture::{EvidenceLink, EvidenceRef};
-use weft::kit::Tone;
+use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col, el};
 
 use super::host::{Candidate, Source};
@@ -138,22 +138,28 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             ),
         );
     }
-    let source = ui::segmented(
-        "policy-grc-source",
-        "Evidence source",
-        Source::ALL.map(Source::label),
-    )
-    .selected(Source::ALL.iter().position(|s| *s == st.source))
-    .on_select(|s: &mut App, _, i| {
-        if let Some(&src) = Source::ALL.get(i) {
-            model::set_source(s, src);
-        }
-    })
-    .build(cx);
-    let source_w = crate::panes::intercept::table::segmented_w(t, &Source::ALL.map(Source::label));
+    let labels = Source::ALL.map(Source::label);
+    let source = ui::segmented("policy-grc-source", "Evidence source", labels)
+        .selected(Source::ALL.iter().position(|s| *s == st.source))
+        .on_select(|s: &mut App, _, i| {
+            if let Some(&src) = Source::ALL.get(i) {
+                model::set_source(s, src);
+            }
+        })
+        .fold(size, st.source_open, |s: &mut App, o| {
+            s.policy_grc.source_open = o
+        })
+        .build(cx);
+    let source_w = if size == Size::Compact {
+        labels
+            .iter()
+            .map(|l| button_w(t, l, true))
+            .fold(0.0, f32::max)
+    } else {
+        crate::panes::intercept::table::segmented_w(t, &labels)
+    };
     let mut bar = ui::toolbar("policy-grc-evidence-bar", width).start(Item::new(source, source_w));
     if st.source != Source::Files {
-        let search_w = (width * 0.26).clamp(160.0, 300.0);
         let search = ui::field(
             cx,
             "policy-grc-evidence-search",
@@ -162,41 +168,52 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         )
         .placeholder("Search…")
         .on_change(|s: &mut App, _, v| s.policy_grc.cand_query = v)
-        .build(cx)
-        .w(search_w);
-        bar = bar.start(Item::new(search, search_w));
+        .build(cx);
+        bar = bar.start(Item::fill(search, 120.0));
     }
     let can_link = st.selected.is_some();
     let link_off = !can_link || (st.source != Source::Files && st.cand_selected.is_none());
     let open_off = st.source == Source::Files || st.cand_selected.is_none();
-    let actions = ui::button_row("policy-grc-evidence-actions")
-        .button("policy-grc-candidate-open", "Open", Kind::Quiet, move |b| {
-            b.disabled(open_off).on_press(|s: &mut App, act: &mut Act| {
-                if let Some(l) = selected_candidate(s).map(|c| c.link.clone()) {
-                    open_link(s, act, &l);
-                }
-            })
-        })
-        .button(
-            "policy-grc-link",
-            "Link to control",
-            Kind::Primary,
-            move |b| {
-                b.icon(Builtin::Plus)
-                    .disabled(link_off)
-                    .on_press(|s: &mut App, _| {
-                        if s.policy_grc.source == Source::Files {
-                            link_file(s);
-                        } else {
-                            link_selected(s);
-                        }
-                    })
-            },
-        )
+    let open_cand = |s: &mut App, act: &mut Act| {
+        if let Some(l) = selected_candidate(s).map(|c| c.link.clone()) {
+            open_link(s, act, &l);
+        }
+    };
+    let link_cand = |s: &mut App, _: &mut Act| {
+        if s.policy_grc.source == Source::Files {
+            link_file(s);
+        } else {
+            link_selected(s);
+        }
+    };
+    let open = ui::button(cx, "policy-grc-candidate-open", "Open", Kind::Quiet)
+        .disabled(open_off)
+        .on_press(open_cand)
         .build(cx);
-    let actions_w =
-        button_w(t, "Open", false) + button_w(t, "Link to control", true) + Tokens::of(t).gap;
-    let bar = bar.end(Item::new(actions, actions_w)).build(app, cx);
+    let link = ui::button(cx, "policy-grc-link", "Link to control", Kind::Primary)
+        .icon(Builtin::Plus)
+        .disabled(link_off)
+        .on_press(link_cand)
+        .build(cx);
+    let bar = bar
+        .end(
+            Item::new(open, button_w(t, "Open", false)).fold(
+                1,
+                MenuOption::new("Open")
+                    .disabled(open_off)
+                    .on_press(open_cand),
+            ),
+        )
+        .end(
+            Item::new(link, button_w(t, "Link to control", true)).fold(
+                2,
+                MenuOption::new("Link to control")
+                    .icon(Builtin::Plus)
+                    .disabled(link_off)
+                    .on_press(link_cand),
+            ),
+        )
+        .build(app, cx);
 
     let target = match st.selected_control() {
         Some(c) => format!("Linking to {} {}", c.id, c.title),

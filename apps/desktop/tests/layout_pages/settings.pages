@@ -62,6 +62,7 @@ type proxy
 tick 100
 settle
 == search-keys
+focus settings-search:input
 select-all
 type palette
 tick 100

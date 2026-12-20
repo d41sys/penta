@@ -12,7 +12,7 @@ use weft::{Act, Builtin, Cx, El, col};
 use super::model::{self, Format, Preview, Tab};
 use crate::App;
 use crate::host::now_ms;
-use ui::{self, Item, Kind, Size, Tokens, space, text as role, text_w};
+use ui::{self, Item, Kind, Tokens, space, text as role, text_w};
 
 fn button_w(t: &weft::Theme, label: &str, icon: bool) -> f32 {
     let tk = Tokens::of(t);
@@ -253,7 +253,7 @@ pub(super) fn overwrite_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
 }
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.policy_grc;
     if st.open.is_none() {
@@ -289,11 +289,6 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         })
         .build(cx);
     let select_w = ui::tool::select_w(t, &labels, 280.0);
-    let file_w = match size {
-        Size::Compact => 184.0,
-        Size::Regular => 240.0,
-        Size::Wide => 320.0,
-    };
     let file = ui::field(
         cx,
         "policy-grc-export-filename",
@@ -305,41 +300,56 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         s.policy_grc.filename = v;
         s.policy_grc.filename_edited = true;
     })
-    .build(cx)
-    .w(file_w);
+    .build(cx);
     let busy = st.preview_busy;
     let has_preview = st.preview.is_some();
     let save_off = !has_preview || filename(app).trim().is_empty();
     let render_label = if busy { "Rendering…" } else { "Render" };
-    let actions = ui::button_row("policy-grc-export-actions")
-        .button(
-            "policy-grc-export-render",
-            render_label,
-            Kind::Quiet,
-            move |b| b.disabled(busy).on_press(|s: &mut App, _| render(s)),
-        )
-        .button("policy-grc-export-copy", "Copy", Kind::Quiet, move |b| {
-            b.icon(Builtin::Copy).disabled(!has_preview).on_press(copy)
-        })
-        .button(
-            "policy-grc-export-save",
-            "Save to reports",
-            Kind::Primary,
-            move |b| b.disabled(save_off).on_press(|s: &mut App, _| save(s)),
-        )
+    let render_btn = ui::button(cx, "policy-grc-export-render", render_label, Kind::Quiet)
+        .disabled(busy)
+        .on_press(|s: &mut App, _| render(s))
         .build(cx);
-    let actions_w = button_w(t, "Rendering…", false)
-        + button_w(t, "Copy", true)
-        + button_w(t, "Save to reports", false)
-        + 2.0 * Tokens::of(t).gap;
+    let copy_btn = ui::button(cx, "policy-grc-export-copy", "Copy", Kind::Quiet)
+        .icon(Builtin::Copy)
+        .disabled(!has_preview)
+        .on_press(copy)
+        .build(cx);
+    let save_btn = ui::button(
+        cx,
+        "policy-grc-export-save",
+        "Save to reports",
+        Kind::Primary,
+    )
+    .disabled(save_off)
+    .on_press(|s: &mut App, _| save(s))
+    .build(cx);
     let bar = ui::toolbar("policy-grc-export-bar", width)
         .start(Item::new(select, select_w))
-        .start(Item::new(file, file_w))
-        .end(Item::new(actions, actions_w))
-        .more(
-            MenuOption::new("Render")
-                .disabled(busy)
-                .on_press(|s: &mut App, _| render(s)),
+        .start(Item::fill(file, 120.0))
+        .end(
+            Item::new(render_btn, button_w(t, "Rendering…", false)).fold(
+                2,
+                MenuOption::new(render_label)
+                    .disabled(busy)
+                    .on_press(|s: &mut App, _| render(s)),
+            ),
+        )
+        .end(
+            Item::new(copy_btn, button_w(t, "Copy", true)).fold(
+                1,
+                MenuOption::new("Copy")
+                    .icon(Builtin::Copy)
+                    .disabled(!has_preview)
+                    .on_press(copy),
+            ),
+        )
+        .end(
+            Item::new(save_btn, button_w(t, "Save to reports", false)).fold(
+                3,
+                MenuOption::new("Save to reports")
+                    .disabled(save_off)
+                    .on_press(|s: &mut App, _| save(s)),
+            ),
         )
         .build(app, cx);
     let notice = ui::strip(cx, "policy-grc-export-notice").child(

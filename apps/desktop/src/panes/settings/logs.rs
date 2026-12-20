@@ -272,9 +272,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ),
     ];
 
-    let mut action_btns = row()
-        .gap(space::SM)
-        .align(Align::Center)
+    let mut action_btns = page::controls(cx)
         .child(ui::tag(
             cx,
             format!("{errs} err"),

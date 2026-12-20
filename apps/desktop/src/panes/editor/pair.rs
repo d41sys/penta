@@ -581,6 +581,16 @@ fn header(
     let labels = labels(render);
     let strong = |words: &str| ui::text_w(tk.text.body.size, words) * 1.1;
     let segments: f32 = labels.iter().map(|l| strong(l) + 24.0).sum();
+    // The least the strip holds with the views folded and the title cut away: the menu
+    // button (its longest label and chevron), the icon buttons and the gaps. Copy is the
+    // first to go when the strip is narrower.
+    let menu_w = labels.iter().map(|l| strong(l)).fold(0.0, f32::max)
+        + 2.0 * space::MD
+        + tk.icon
+        + space::SM;
+    let icons = 1.0 + f32::from(hide.is_some()) + f32::from(wraps);
+    let least = 2.0 * tk.inset + menu_w + (32.0 + tk.gap) * icons + 3.0 * tk.gap + own;
+    let copy = copy.filter(|_| width >= least);
     let items = 4.0 + f32::from(copy.is_some()) + f32::from(hide.is_some());
     let fixed = |views: f32| {
         2.0 * tk.inset
@@ -601,8 +611,19 @@ fn header(
     if !folded && width - fixed(segments) < code_w {
         folded = true;
     }
-    let room = width - fixed(if folded { 100.0 } else { segments }) - code_w;
-    let shown = fitting(tk.text.label.size, &status, room);
+    let room = width - fixed(if folded { 100.0 } else { segments });
+    // Too narrow for the code even with the views folded: it goes to the tooltip.
+    let (code, room) = if room < code_w {
+        (None, room)
+    } else {
+        (code, room - code_w)
+    };
+    let mut shown = fitting(tk.text.label.size, &status, room);
+    if code.is_none()
+        && let Some(c) = status.code.filter(|&c| c > 0)
+    {
+        shown.1 = format!("HTTP {c}   {}", shown.1);
+    }
     let mut head = vec![status_line(t, &base, code, shown)];
     let mode = state.mode(which);
     let rendered = render && state.render;
@@ -925,6 +946,7 @@ mod tests {
     const RESPONSE: &str = "HTTP/1.1 200 OK\nContent-Type: text/plain\n\nok";
 
     thread_local! {
+        static STATUS: RefCell<bool> = const { RefCell::new(false) };
         static EDITED: RefCell<Option<String>> = const { RefCell::new(None) };
         static EDITING: RefCell<bool> = const { RefCell::new(false) };
         static WIDTH: std::cell::Cell<f32> = const { std::cell::Cell::new(1200.0) };
@@ -943,11 +965,65 @@ mod tests {
         } else {
             Half::text(long, |_| String::new())
         };
-        Pair::new("t", &app.history.pair, |s| &mut s.history.pair)
-            .width(WIDTH.get())
+        let mut response = Half::text(RESPONSE, |_| String::new());
+        let mut pair = Pair::new("t", &app.history.pair, |s| &mut s.history.pair);
+        if STATUS.with(|s| *s.borrow()) {
+            response = response.status(Status {
+                code: Some(200),
+                facts: vec!["2 B".into(), "41 ms".into(), "text/plain".into()],
+                note: None,
+            });
+            pair = pair.hide(|_, _| {});
+        }
+        pair.width(WIDTH.get())
             .request(request)
-            .response(Half::text(RESPONSE, |_| String::new()))
+            .response(response)
             .build(cx)
+    }
+
+    /// At every width, in both looks, the response strip holds its code, views, Copy (while
+    /// there is room for it) and Hide side by side, none over another and none past the
+    /// strip's end.
+    #[test]
+    fn a_strip_never_draws_its_parts_over_one_another() {
+        STATUS.with(|s| *s.borrow_mut() = true);
+        let parts = ["t-response-mode", "t-response-copy", "t-hide"];
+        for (look, w) in ui::Parts::ALL
+            .into_iter()
+            .flat_map(|p| (200..=1200).step_by(10).map(move |w| (p, w)))
+        {
+            let (_temp, mut rt) = window_at(false, w as f32);
+            rt.set_fonts(ui::fonts());
+            let (light, dark) = ui::theme::penta_pair(ui::theme::Look {
+                parts: look,
+                ..ui::theme::Look::default()
+            });
+            rt.set_themes(light, dark);
+            rt.advance(0.1);
+            let w = format!("{look:?} {w}");
+            let strip = rt.rect_of("t-response-strip").unwrap();
+            let facts = rt.rect_of("t-response-facts").unwrap();
+            let mut end = ["t-response-status", "t-response-summary"]
+                .into_iter()
+                .filter_map(|k| rt.rect_of(k))
+                .fold(facts.x + facts.w, |e, r| e.max(r.x + r.w));
+            for part in parts {
+                let Some(r) = rt.rect_of(part) else {
+                    assert_eq!(part, "t-response-copy", "{w}: {part} is there");
+                    continue;
+                };
+                assert!(
+                    r.x >= end - 0.5,
+                    "{w}: {part} {r:?} over what is before it ({end})"
+                );
+                end = r.x + r.w;
+            }
+            assert!(
+                end <= strip.x + strip.w + 0.5,
+                "{w}: past the strip {strip:?}"
+            );
+        }
+        STATUS.with(|s| *s.borrow_mut() = false);
     }
 
     fn window(editing: bool) -> (tempfile::TempDir, Runtime<App>) {

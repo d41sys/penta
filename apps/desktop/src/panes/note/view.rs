@@ -61,12 +61,24 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                 Mode::Source
             }
         })
+        .fold(size, st.mode_open, |s: &mut App, o| s.note.mode_open = o)
         .build(cx);
-    let mode_w: f32 = MODES
-        .iter()
-        .map(|l| ui::text_w(Tokens::of(t).text.label.size, l) + 2.0 * space::MD)
-        .sum::<f32>()
-        + 2.0 * space::XS;
+    let mode_w: f32 = if size == Size::Compact {
+        let tk = Tokens::of(t);
+        MODES
+            .iter()
+            .map(|l| ui::text_w(tk.text.label.size, l))
+            .fold(0.0, f32::max)
+            + 2.0 * space::MD
+            + tk.icon
+            + 2.0 * space::XS
+    } else {
+        MODES
+            .iter()
+            .map(|l| ui::text_w(Tokens::of(t).text.label.size, l) + 2.0 * space::MD)
+            .sum::<f32>()
+            + 2.0 * space::XS
+    };
     let caption = |words: String| {
         let w = ui::text_w(Tokens::of(t).text.caption.size, &words);
         Item::new(
@@ -82,13 +94,16 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     {
         bar = bar.end(caption(format!("On {}", a.words())));
     }
-    bar = bar.end(Item::new(
-        ui::text::caption(t, words)
-            .key("note-status")
-            .color(ui::tool::tone_ink(t, tone))
-            .tabular_nums(),
-        ui::text_w(Tokens::of(t).text.caption.size, "Saving…"),
-    ));
+    bar = bar.end(
+        Item::new(
+            ui::text::caption(t, words)
+                .key("note-status")
+                .color(ui::tool::tone_ink(t, tone))
+                .tabular_nums(),
+            ui::text_w(Tokens::of(t).text.caption.size, "Not saved"),
+        )
+        .fold_info(0, words),
+    );
     if st.meta().is_some() {
         bar =
             bar.more(MenuOption::new("Rename…").icon(Builtin::Pencil).on_press(

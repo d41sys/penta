@@ -8,7 +8,7 @@
 use proxy::replay::RedirectMode;
 use proxy::{ExtractRule, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS};
 use weft::kit::{Banner, MenuOption};
-use weft::{Builtin, Cx, El, col, el, row};
+use weft::{Builtin, Cx, El, col, el, row, wrap_row};
 
 use proxy::payloads::MAX_ITERATOR_POSITIONS;
 use weft::kit::Tone;
@@ -202,7 +202,7 @@ fn bar(app: &App, cx: &Cx, key: &str, width: f32, start: Vec<Item<App>>) -> El<A
     tb.build(app, cx)
 }
 
-pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.intruder;
@@ -218,6 +218,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     .list_detail(220.0, 380.0)
     .initial_px(280.0);
     let list_w = split.layout().first.0;
+    let size = Size::of(split.layout().second.0);
 
     let list = ui::part("intruder-payload-sets")
         .title("Payload sets")
@@ -1081,12 +1082,11 @@ fn rule_row(app: &App, cx: &Cx, i: usize, rule: &EditableRule, count: usize) -> 
         .build(cx)
         .tooltip("Remove rule"),
     ];
-    row()
+    wrap_row()
         .key(format!("intruder-rule-{i}"))
         .w_full()
         .pad_xy(0.0, tk.block)
         .gap(tk.gap)
-        .wrap(true)
         .align(weft::Align::Center)
         .child(
             ui::text::figure(t, format!("{}", i + 1))

@@ -1060,14 +1060,14 @@ pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Sequencer);
-    let size = Size::of(width);
     let split = ui::split(
         "sequencer-split",
         "Resize source and analysis",
         &app.sequencer.split,
         (width, app.below_toolbar(cx, Pane::Sequencer)),
     )
-    .list_detail(360.0, 360.0);
+    .list_detail(360.0, 360.0)
+    .initial(0.45);
     let layout = split.layout();
 
     col()
@@ -1079,7 +1079,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             split
                 .build(
                     cx,
-                    source_part(app, size, cx),
+                    source_part(app, Size::of(layout.first.0), cx),
                     analysis_part(app, layout.second.0, cx),
                     |s| &mut s.sequencer.split,
                 )

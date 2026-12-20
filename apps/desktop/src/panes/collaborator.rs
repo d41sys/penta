@@ -2457,7 +2457,7 @@ fn fact(cx: &Cx, key: &str, name: &str, value: &str) -> El<App> {
 const FACT_W: f32 = 112.0;
 
 /// The shown interaction's comment: edited in place, saved on Return or when Save is pressed.
-fn comment_field(app: &App, cx: &Cx, id: i64) -> El<App> {
+fn comment_field(app: &App, cx: &Cx, id: i64, labelled: bool) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.collaborator;
@@ -2478,15 +2478,15 @@ fn comment_field(app: &App, cx: &Cx, id: i64) -> El<App> {
         .gap(tk.gap)
         .pad_xy(0.0, space::XXS)
         .align(Align::Center)
-        .child(
+        .children(labelled.then(|| {
             role::label(t, "Comment")
                 .color(t.colors.text_muted)
                 .w(FACT_W)
-                .shrink(0.0),
-        )
+                .shrink(0.0)
+        }))
         .child(
             ui::field(cx, "collaborator-comment", "Comment", draft)
-                .placeholder("Add a note")
+                .placeholder(if labelled { "Add a note" } else { "Comment" })
                 .on_change(move |app: &mut App, _, v| {
                     app.collaborator.comment_draft = Some((id, v));
                 })
@@ -2633,12 +2633,19 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
         ));
     }
 
+    if size == Size::Compact
+        && let Some(hit) = selected
+    {
+        let below = (span.1 - Tokens::of(t).control_h - 2.0 * space::SM).max(0.0);
+        return region(interaction_detail(app, cx, hit, size, (span.0, below)));
+    }
+
     let ink = grid::Ink::of(t);
     let cols = [
         grid::Col::text("Time", 88.0),
         grid::Col::text("Type", 72.0),
-        grid::Col::fill("Payload", 160.0),
-        grid::Col::fill("Request", 240.0),
+        grid::Col::fill("Payload", 120.0),
+        grid::Col::fill("Request", 160.0),
         grid::Col::text("From", 190.0).drops(2),
         grid::Col::fill("Comment", 140.0).drops(1),
     ];
@@ -2732,7 +2739,7 @@ fn interaction_detail(
     if let Some(id) = &hit.matched_identifier {
         facts = facts.child(fact(cx, "collaborator-d-id", "Payload", id));
     }
-    facts = facts.child(comment_field(app, cx, hit.record.id));
+    facts = facts.child(comment_field(app, cx, hit.record.id, size != Size::Regular));
     let conv = hit.smtp.as_ref().filter(|_| proto == Proto::Smtp);
     if let Some(conv) = conv {
         let sender = if conv.mail_from.is_empty() {

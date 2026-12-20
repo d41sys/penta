@@ -7,7 +7,7 @@ use weft::{Cx, El, Theme, col, row};
 use super::model::{DURATION_BOUNDS_MS, TrafficStats};
 use crate::App;
 use ui::chart::{self, Group};
-use ui::{self, Size, Tokens, text as role};
+use ui::{self, Size, Tokens, space, text as role};
 
 /// The series of the six charts, each a list of bars in drawing order.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,12 +116,16 @@ pub fn series(t: &Theme, s: &TrafficStats) -> Series {
     }
 }
 
+/// The tile width a response-time column keeps room for its own label ("1k-2.5k") at.
+const LABELLED_COLUMNS_W: f32 = 360.0;
+
 /// The charts in parts, two to a line when the pane is wide enough.
-pub fn view(cx: &Cx, size: Size, s: &TrafficStats) -> El<App> {
+pub fn view(cx: &Cx, size: Size, width: f32, s: &TrafficStats) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let sr = series(t, s);
     let none = "No traffic yet. Browse through the proxy or send a request from Repeater.";
+    let tile_w = (width - 2.0 * space::LG) / if size == Size::Compact { 1.0 } else { 2.0 };
     let card = |key: &str, title: &str, body: El<App>| {
         ui::part(key)
             .title(title)
@@ -148,13 +152,23 @@ pub fn view(cx: &Cx, size: Size, s: &TrafficStats) -> El<App> {
         card(
             "dashboard-chart-duration",
             "Response time (ms)",
-            chart::columns_labelled(
-                cx,
-                "dashboard-chart-duration-plot",
-                &sr.durations,
-                CHART_H,
-                "No response times recorded yet.",
-            ),
+            if tile_w >= LABELLED_COLUMNS_W {
+                chart::columns_labelled(
+                    cx,
+                    "dashboard-chart-duration-plot",
+                    &sr.durations,
+                    CHART_H,
+                    "No response times recorded yet.",
+                )
+            } else {
+                chart::columns(
+                    cx,
+                    "dashboard-chart-duration-plot",
+                    &sr.durations,
+                    CHART_H,
+                    "No response times recorded yet.",
+                )
+            },
         ),
         card(
             "dashboard-chart-status",

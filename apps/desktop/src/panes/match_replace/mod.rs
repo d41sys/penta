@@ -12,8 +12,8 @@ use weft::{Act, Builtin, Cx, El, Role, col};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::panes::intercept::table::{control_w, segmented_w};
-use ui::{self, Item, Kind, Size, Tokens};
+use crate::panes::intercept::table::control_w;
+use ui::{self, Item, Kind, Size, Tokens, space, text_w};
 
 /// Which rules the pane lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,9 +81,13 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let s = &app.match_replace;
     let script = s.mode == Mode::Script;
     let add_w = control_w(t, "Add rule", true);
-    let modes_w = segmented_w(t, &MODES);
+    let modes_w = MODES
+        .iter()
+        .map(|l| text_w(tk.text.body.size, l) + 2.0 * space::MD + space::XXS)
+        .sum::<f32>()
+        + 2.0 * space::XXS;
     let search_w = (width - 2.0 * tk.inset - add_w - modes_w - tk.control_h - 3.0 * tk.gap)
-        .clamp(160.0, 320.0);
+        .clamp(120.0, 320.0);
     let add = ui::button(cx, "match-replace-add", "Add rule", Kind::Primary)
         .icon(Builtin::Plus)
         .disabled(script)
@@ -113,7 +117,22 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     ui::toolbar("match-replace-toolbar", width)
         .start(Item::new(add, add_w))
         .start(Item::new(search, search_w))
-        .end(Item::new(mode, modes_w))
+        .end(
+            Item::new(mode, modes_w).fold(
+                1,
+                MenuOption::new("Rule kind").submenu(
+                    MODES
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| {
+                            MenuOption::new(*name)
+                                .checked(s.mode as usize == i)
+                                .on_press(move |s: &mut App, _| set_mode(s, i))
+                        })
+                        .collect(),
+                ),
+            ),
+        )
         .more(MenuOption::new("Variables…").on_press(|s: &mut App, _| http::open_variables(s)))
         .more(
             MenuOption::new("Add preset")

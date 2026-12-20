@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use weft::kit::{MenuOption, ProgressBar, Tone};
-use weft::{Align, Builtin, Cursor, Cx, El, col, row};
+use weft::{Act, Align, Builtin, Cursor, Cx, El, col, row};
 
 use super::model::{
     CATEGORIES, Confidence, Dir, Group, GroupKey, IgnoreRule, MAX_GROUPS, SavedScan, Window, label,
@@ -31,7 +31,7 @@ use crate::panes::editor::pair::{Half, Pair, Which};
 use crate::panes::editor::view::Mode;
 use crate::panes::history::host::HistoryDetail;
 use ui::grid::{self as cells, Col, Ink, Table};
-use ui::{self, Item, Kind, Tokens};
+use ui::{self, Item, Kind, Size, Tokens};
 
 /// What the tab shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -617,25 +617,56 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
             .on_press(|app: &mut App, _| reveal(app))
             .build(cx)
     };
-    let actions = vec![
-        reveal_button,
-        ui::button(
-            cx,
-            "privacy-ignore-path",
-            "Ignore on this path",
-            Kind::Quiet,
-        )
-        .on_press(|app: &mut App, _| ignore(app, false))
-        .build(cx),
-        ui::button(
-            cx,
-            "privacy-ignore-host",
-            "Ignore on this host",
-            Kind::Quiet,
-        )
-        .on_press(|app: &mut App, _| ignore(app, true))
-        .build(cx),
-    ];
+    let ignore_path = |app: &mut App, _: &mut Act| ignore(app, false);
+    let ignore_host = |app: &mut App, _: &mut Act| ignore(app, true);
+    let ignore_path_btn = ui::button(
+        cx,
+        "privacy-ignore-path",
+        "Ignore on this path",
+        Kind::Quiet,
+    )
+    .on_press(ignore_path)
+    .build(cx);
+    let ignore_host_btn = ui::button(
+        cx,
+        "privacy-ignore-host",
+        "Ignore on this host",
+        Kind::Quiet,
+    )
+    .on_press(ignore_host)
+    .build(cx);
+    let narrow = Size::of(width) != Size::Wide;
+    let (actions, action_bar) = if narrow {
+        let bar = ui::toolbar("privacy-detail-bar", width)
+            .start(Item::new(
+                reveal_button,
+                ui::control_w(t, "Reveal value", true),
+            ))
+            .start(
+                Item::new(
+                    ignore_path_btn,
+                    ui::control_w(t, "Ignore on this path", false),
+                )
+                .fold(
+                    1,
+                    MenuOption::new("Ignore on this path").on_press(ignore_path),
+                ),
+            )
+            .start(
+                Item::new(
+                    ignore_host_btn,
+                    ui::control_w(t, "Ignore on this host", false),
+                )
+                .fold(
+                    2,
+                    MenuOption::new("Ignore on this host").on_press(ignore_host),
+                ),
+            )
+            .build(app, cx);
+        (Vec::new(), Some(bar))
+    } else {
+        (vec![reveal_button, ignore_path_btn, ignore_host_btn], None)
+    };
     let strip = ui::part::title_strip(
         t,
         "privacy-detail-strip",
@@ -665,7 +696,7 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
     Some(
         ui::part("privacy-detail")
             .bar(strip)
-            .body([facts, pair])
+            .body(action_bar.into_iter().chain([facts, pair]))
             .build(t),
     )
 }
@@ -778,24 +809,54 @@ fn matches(app: &App, cx: &Cx) -> El<App> {
     let more_rescan = MenuOption::new("Scan all traffic again")
         .disabled(busy)
         .on_press(|app: &mut App, _| start(app, true));
-    let bar = ui::toolbar("privacy-pii-bar", width)
-        .start(switch(cx, View::Matches))
-        .start(Item::new(scan, ui::control_w(t, "Scan new traffic", false)))
-        .start(Item::fill(host, 120.0))
-        .start(Item::new(window, window_w))
-        .start(Item::new(scope, scope_w))
-        .filter(
-            cx,
-            "privacy-filter",
-            active,
-            |app: &mut App, on| {
-                app.privacy.traffic.panel = if on { Panel::Filter } else { Panel::None }
-            },
-            (tr.panel == Panel::Filter).then(|| filter_panel(app, cx)),
-        )
-        .more(more_rescan)
-        .more(more_clear)
-        .build(app, cx);
+    let on_scope = st.saved.filter.in_scope_only;
+    let scope = Item::new(scope, scope_w).fold(
+        1,
+        MenuOption::new("In scope only")
+            .checked(on_scope)
+            .on_press(move |app: &mut App, _| {
+                app.privacy.saved.filter.in_scope_only = !on_scope;
+                saved_changed(app);
+            }),
+    );
+    let scan = Item::new(scan, ui::control_w(t, "Scan new traffic", false)).fold(
+        3,
+        MenuOption::new(scan_words)
+            .disabled(busy && tr.phase == Phase::Stopping)
+            .on_press(move |app: &mut App, _| if busy { stop(app) } else { start(app, false) }),
+    );
+    let filter_panel = (tr.panel == Panel::Filter).then(|| filter_panel(app, cx));
+    let set_panel = |app: &mut App, on: bool| {
+        app.privacy.traffic.panel = if on { Panel::Filter } else { Panel::None }
+    };
+    let two_rows = Size::of(width) != Size::Wide;
+    let bar = if two_rows {
+        let top = ui::toolbar("privacy-pii-bar", width)
+            .start(switch(cx, View::Matches))
+            .start(scan)
+            .filter(cx, "privacy-filter", active, set_panel, filter_panel)
+            .more(more_rescan)
+            .more(more_clear)
+            .build(app, cx);
+        let find = ui::toolbar("privacy-pii-find-bar", width)
+            .start(Item::fill(host, 120.0))
+            .start(Item::new(window, window_w))
+            .start(scope)
+            .build(app, cx);
+        col().w_full().child(top).child(find)
+    } else {
+        ui::toolbar("privacy-pii-bar", width)
+            .start(switch(cx, View::Matches))
+            .start(scan)
+            .start(Item::fill(host, 120.0))
+            .start(Item::new(window, window_w))
+            .start(scope)
+            .filter(cx, "privacy-filter", active, set_panel, filter_panel)
+            .more(more_rescan)
+            .more(more_clear)
+            .build(app, cx)
+    };
+    let below = app.below_toolbar(cx, Pane::Privacy) - if two_rows { bar_h(t) } else { 0.0 };
 
     let mut out = col().key("privacy-pii").w_full().h_full().child(bar);
     if st.demo {
@@ -819,7 +880,7 @@ fn matches(app: &App, cx: &Cx) -> El<App> {
             "privacy-pii-split",
             "Resize the table and the exchange",
             &tr.split,
-            (width, app.below_toolbar(cx, Pane::Privacy)),
+            (width, below),
         )
         .over(0.45)
         .build(cx, table, detail, |s| &mut s.privacy.traffic.split)
@@ -829,6 +890,11 @@ fn matches(app: &App, cx: &Cx) -> El<App> {
         None => table.w_full().grow(1.0).h(0.0),
     };
     out.child(body)
+}
+
+/// One toolbar row's height.
+fn bar_h(t: &weft::Theme) -> f32 {
+    ui::Tokens::of(t).control_h + 2.0 * ui::space::SM
 }
 
 fn empty(app: &App, cx: &Cx) -> El<App> {

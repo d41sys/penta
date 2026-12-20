@@ -15,7 +15,7 @@ use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use weft::kit::{Banner, CodeEditor, Slider, SliderModel, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, row};
+use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 
 use crate::App;
 use crate::host::{Detail, Host};
@@ -1437,6 +1437,7 @@ const FIELD_W: f32 = 264.0;
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let p = &app.poc;
     let (width, height) = crate::shell::pane_body_size(app, cx, Pane::Poc).unwrap_or((0.0, 0.0));
+    let compact = Size::of(width) == Size::Compact;
     let main = ui::split(
         "poc-split",
         "Resize the options and the page",
@@ -1445,7 +1446,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     )
     .min(CONFIG_MIN_W, 340.0)
     .initial_px(CONFIG_W)
-    .stack(Size::of(width) == Size::Compact);
+    .stack(compact);
+    let main = if main.layout().stacked {
+        main.initial(0.5)
+    } else {
+        main
+    };
     let layout = main.layout();
     let output = ui::split(
         "poc-output-split",
@@ -1457,9 +1463,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let page = output.build(cx, code_part(app, cx), preview_part(app, cx), |app| {
         &mut app.poc.split_output
     });
-    let body = main.build(cx, config_part(app, cx, layout.first.0), page, |app| {
-        &mut app.poc.split_main
-    });
+    let body = main.build(
+        cx,
+        config_part(app, cx, layout.first.0, layout.stacked),
+        page,
+        |app| &mut app.poc.split_main,
+    );
     col().key("poc-pane").w_full().h_full().child(body)
 }
 
@@ -1522,7 +1531,7 @@ fn sized(size: Size, control: El<App>) -> El<App> {
 }
 
 /// The options: the groups of the chosen tab, scrolling, under the part's strip.
-fn config_part(app: &App, cx: &Cx, width: f32) -> El<App> {
+fn config_part(app: &App, cx: &Cx, width: f32, stacked: bool) -> El<App> {
     let tk = Tokens::of(cx.theme());
     // A row keeps its words beside its control from the width a label and a field share.
     let size = if width >= CONFIG_W - 40.0 {
@@ -1542,15 +1551,18 @@ fn config_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             clickjack_groups(app, cx, size),
         ),
     };
+    let scroll = col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, key, ui::Surface::Island)
+        .pad_xy(tk.inset, space::LG)
+        .child(ui::form::sections(&format!("{key}-sections"), groups));
+    // Over the code, a row's rule at the foot of the scroll would sit against the divider.
+    let foot = stacked.then(|| el().w_full().h(space::XL).shrink(0.0));
     ui::part("poc-config")
         .title(title)
-        .body([col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, key, ui::Surface::Island)
-            .pad_xy(tk.inset, space::LG)
-            .child(ui::form::sections(&format!("{key}-sections"), groups))])
+        .body(std::iter::once(scroll).chain(foot))
         .build(cx.theme())
 }
 
@@ -1622,9 +1634,10 @@ fn csrf_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
         .build(cx);
 
     let mut source = vec![
-        ui::form::inline(
+        ui::form::row(
             cx,
             "poc-csrf-from-history",
+            size,
             "From History",
             "Or send a request here from any tool's message menu.",
             history_select(app, cx),
@@ -1834,9 +1847,10 @@ fn clickjack_groups(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
     let cj = &p.clickjack;
 
     let source = vec![
-        ui::form::inline(
+        ui::form::row(
             cx,
             "poc-cj-from-history",
+            size,
             "From History",
             "Its response's framing headers are checked too.",
             history_select(app, cx),

@@ -49,7 +49,9 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
     let tk = Tokens::of(t);
     let h = log.of(app);
     let f = &h.filter;
-    let panel_w = FILTER_W.min(app.pane_width(cx, log.pane()));
+    let panel_w = FILTER_W
+        .min(app.pane_width(cx, log.pane()))
+        .min(cx.size().0 - 2.0 * space::LG);
     let form = Form::of(cx, panel_w);
 
     // Show: five independent options, one to a line.
@@ -370,7 +372,7 @@ pub fn build(app: &App, cx: &Cx, log: Log) -> El<App> {
                         form,
                         &log.key("f-row-httpql"),
                         "HTTPQL",
-                        httpql_block(app, cx, log),
+                        httpql_block(app, cx, log, panel_w),
                     ),
                     line(
                         cx,

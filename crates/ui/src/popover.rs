@@ -238,8 +238,8 @@ impl<S: 'static> PopoverPanel<S> {
             );
             panel = panel.on_dismiss_with(move |s: &mut S, a| close(s, a));
         }
-        // The foot is parted from the body by a rule only while the body runs under it.
-        let scrolls = super::overflows_y(&format!("{key}-body"));
+        // While the body runs under the foot its fade parts them; a rule there would double
+        // the row rules of the body that scroll up to it.
         panel.child(
             col()
                 .w_full()
@@ -247,7 +247,6 @@ impl<S: 'static> PopoverPanel<S> {
                 .min_h(0.0)
                 .child(head)
                 .child(body)
-                .children(scrolls.then(|| super::divider(t)))
                 .child(foot),
         )
     }

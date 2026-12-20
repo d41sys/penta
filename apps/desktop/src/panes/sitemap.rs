@@ -38,6 +38,8 @@ const SOURCE: &str = "Site map";
 const FILTER_PANEL_W: f32 = 300.0;
 /// The tree's request count column.
 const COUNT_W: f32 = 40.0;
+/// The least width the requests and their pair keep beside the tree.
+const REQUESTS_LEAST_W: f32 = 440.0;
 /// The tree's starting width beside the requests, and height above them when narrow.
 const TREE_W: f32 = 320.0;
 const TREE_H: f32 = 200.0;
@@ -2038,9 +2040,9 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let s = &app.sitemap;
     let width = app.pane_width(cx, Pane::SiteMap);
-    let compact = Size::of(width) == Size::Compact;
     // The tree beside the requests; the pair joins under the requests once one is chosen. Over
-    // them when the pane is narrow.
+    // them when the pane leaves the requests too little room beside the tree.
+    let compact = width - TREE_W < REQUESTS_LEAST_W;
     let split = ui::split(
         "sitemap-split",
         "Resize the tree",

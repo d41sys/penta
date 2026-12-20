@@ -13,7 +13,7 @@ use crate::panes::agent::settings::{
     AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, get_settings_view,
     save_settings,
 };
-use ui::{self, Kind, Tokens, space, text};
+use ui::{self, Kind, Size, Tokens, space, text};
 
 use settings_ui::page::{Row, controls};
 
@@ -366,7 +366,7 @@ const LLM_KINDS: [(LlmKind, &str); 3] = [
     (LlmKind::Ollama, "Ollama"),
 ];
 
-fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
+fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -612,8 +612,9 @@ fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<Ap
     }
 
     vec![
-        Row::inline(
+        Row::auto(
             cx,
+            size,
             "settings-row-agent-default-provider",
             "Default provider",
             "The model the autonomous agent and side questions use.",
@@ -713,7 +714,7 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
     )
 }
 
-fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
+fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -924,8 +925,9 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     }
 
     vec![
-        Row::inline(
+        Row::auto(
             cx,
+            size,
             "settings-row-agent-default-acp",
             "Default ACP agent",
             "The coding or pentest tool the Agent pane's bridge starts.",
@@ -943,7 +945,7 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
 }
 
 /// The provider, breaker and ACP rows; a placeholder row while the settings load.
-pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row<App>> {
+pub(super) fn model_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
     let Some(view) = app.scope.agent_page.view.as_ref() else {
         return vec![Row::stacked(
             cx,
@@ -953,8 +955,8 @@ pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row<App>> {
             text::label(cx.theme(), "Reading the agent settings…").key("settings-agent-loading"),
         )];
     };
-    let mut rows = providers_section(app, cx, view);
+    let mut rows = providers_section(app, cx, size, view);
     rows.push(breakers_section(app, cx));
-    rows.extend(acp_section(app, cx, view));
+    rows.extend(acp_section(app, cx, size, view));
     rows
 }
