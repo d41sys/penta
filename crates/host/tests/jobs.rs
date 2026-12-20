@@ -338,20 +338,21 @@ async fn the_money_cap_pauses_the_job_and_a_raised_cap_lets_it_finish() -> TestR
     let dir = workspace(tmp.path())?;
     let (addr, _) = target().await?;
     let factory = Arc::new(Scripted::default());
-    // $100 per million tokens: each 3000-token reply costs $0.30.
+    // $10 per million tokens: each 30000-token reply costs $0.30. The price is low so the
+    // estimated prompt (the tool list is long) does not reach the cap before the first call.
     let script = Script::new(vec![
-        reply("a", vec![http(addr, "c1", "GET", "/a")], 3000),
-        reply("b", vec![http(addr, "c2", "GET", "/b")], 3000),
-        reply("c", vec![http(addr, "c3", "GET", "/c")], 3000),
-        reply("d", vec![], 3000),
+        reply("a", vec![http(addr, "c1", "GET", "/a")], 30_000),
+        reply("b", vec![http(addr, "c2", "GET", "/b")], 30_000),
+        reply("c", vec![http(addr, "c3", "GET", "/c")], 30_000),
+        reply("d", vec![], 30_000),
     ]);
     factory.push(script.clone());
     let mgr = manager(tmp.path(), &factory);
     let mut s = spec(&dir, "spend");
     s.limits.max_usd = Some(0.8);
     s.price = Some(PriceWire {
-        input_per_million: 100.0,
-        output_per_million: 100.0,
+        input_per_million: 10.0,
+        output_per_million: 10.0,
     });
     let job = mgr.submit(s)?;
     let paused = wait_for(&mgr, &job.id, "paused", |j| j.state == "paused").await?;
