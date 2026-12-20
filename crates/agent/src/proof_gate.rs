@@ -22,6 +22,7 @@ use crate::verifier::{
     CallbackProbe, DismissalReason, FindingStage, Oracle, OracleKind, PocProof, PocRequest,
     ProofLevel, ProofReport, VerifyError, run_proof,
 };
+use policy::sandbox::{SandboxBackend, detect_sandbox_backend};
 
 const MAX_ID_CHARS: usize = 128;
 const MAX_TITLE_CHARS: usize = 300;
@@ -789,7 +790,32 @@ pub async fn submit_process_finding(
         Some(proof.oracle.clone()),
     )
     .map_err(|e| VerifyError::InvalidSpec(e.to_string()))?;
-    let fp = fingerprint_for(&draft.cwe, &format!("process:{}", proof.program));
+    // On Linux the sandbox reports a signal as an exit code of 128+n, which a program can also
+    // choose to exit with, so a crash marker has to match as well.
+    let inferred_signal = detect_sandbox_backend(true) == SandboxBackend::LinuxBubblewrap;
+    if inferred_signal
+        && let PocOracle::ProcessExit {
+            stderr_contains,
+            crash_fingerprint,
+            ..
+        } = &proof.oracle
+        && crash_fingerprint.is_none()
+        && !stderr_contains.iter().any(|m| !m.trim().is_empty())
+    {
+        return Err(VerifyError::InvalidSpec(
+            "on this sandbox a signal is read from the exit code (128+n), which a program can exit with on purpose; also give 'stderr_contains' (a crash marker such as the sanitizer's report) or 'crash_fingerprint'"
+                .to_string(),
+        )
+        .into());
+    }
+    let input_sha = {
+        use sha2::{Digest as _, Sha256};
+        hex::encode(Sha256::digest(&proof.input))
+    };
+    let fp = fingerprint_for(
+        &draft.cwe,
+        &format!("process:{}:{}", proof.program, &input_sha[..16]),
+    );
     let pending = Pending::new(ctx, draft, claim, fp)?;
     let script = {
         use base64::Engine as _;
@@ -861,8 +887,13 @@ pub async fn submit_process_finding(
         } => *s,
         _ => 0,
     };
+    let basis = if inferred_signal {
+        " On this sandbox the signal is inferred from the exit code (128+n), so a crash marker in stderr had to match as well."
+    } else {
+        ""
+    };
     let note = format!(
-        "Proved by a process oracle: {} ended with signal {signal} in {n} of {n} sandboxed runs and not on the control input.",
+        "Proved by a process oracle: {} ended with signal {signal} in {n} of {n} sandboxed runs and not on the control input.{basis}",
         proof.program,
         n = report.runs.len()
     );
@@ -1521,7 +1552,7 @@ mod tests {
         a["finding_id"] = json!("F-SSRF-1");
         a["cwe"] = json!("CWE-918");
         a["attack"]["url"] = json!(format!("http://{addr}/fetch?u={{{{OAST_URL}}}}"));
-        a["control"]["url"] = json!(format!("http://{addr}/fetch?u=none"));
+        a["control"]["url"] = json!(format!("http://{addr}/fetch?x={{{{OAST_TOKEN}}}}&u=none"));
         a["oracle"] = json!({ "type": "callback", "wait_secs": 3 });
         let ctx = GateContext {
             oast: Some(&probe),
@@ -1584,8 +1615,12 @@ mod tests {
 
     /// A repository with `bin/target.sh` running `script`, or `None` where no OS sandbox exists.
     fn crash_rig(script: &str) -> Result<Option<CrashRig>, Box<dyn std::error::Error>> {
-        use policy::sandbox::{SandboxBackend, detect_sandbox_backend};
         if detect_sandbox_backend(true) == SandboxBackend::RestrictedSubprocess {
+            eprintln!("SKIPPED: no OS sandbox on this host, so the crash-proof tests cannot run");
+            assert!(
+                std::env::var_os("PENTA_ALLOW_NO_SANDBOX_TESTS").is_some(),
+                "no OS sandbox: the crash-proof tests would pass without asserting anything; set PENTA_ALLOW_NO_SANDBOX_TESTS=1 to skip them"
+            );
             return Ok(None);
         }
         let r = rig("127.0.0.1:1".parse()?)?;
@@ -1668,6 +1703,17 @@ mod tests {
             ("L3", "confirmed")
         );
         assert!(triage[0].verification_note.contains("process oracle"));
+        // A different crash input of the same program is a different finding.
+        let mut other = crash_args(c.r.traffic_id, "bin/target.sh");
+        other["finding_id"] = json!("F-MEM-2");
+        other["input"] = json!("BOOM again");
+        assert!(matches!(
+            submit_crash(&c, &other).await?,
+            ProcessGateOutcome::Verified { .. }
+        ));
+        let triage = c.r.store.list_finding_triages()?;
+        assert_eq!(triage.len(), 2);
+        assert_ne!(triage[0].fingerprint, triage[1].fingerprint);
         let replays = c.r.store.list_poc_replays("F-MEM-1")?;
         let hash = replays[0].evidence_blob_hash.clone().ok_or("manifest")?;
         let manifest: Value = serde_json::from_slice(&c.r.blobs.get(&hash)?)?;

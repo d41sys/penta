@@ -69,6 +69,7 @@ pub use autonomous::{
     frame_untrusted_mcp_output, preview_request, qualified_remote_mcp_tool_name, request_body,
     retest_poc_input_schema, run_autonomous_loop, run_autonomous_loop_with_options,
     run_autonomous_loop_with_vault, tool_effect, tool_reaches_target, verify_poc_input_schema,
+    verify_poc_input_schema_http_only,
 };
 pub use budget::{
     BudgetKind, BudgetLimits, CallGate, Clock, JobBudget, ManualClock, OnLimit, Spent, SystemClock,

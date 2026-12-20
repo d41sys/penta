@@ -451,6 +451,16 @@ impl CallbackCatcher {
         }
     }
 
+    /// Whether `url` points at this run's catcher, which is never a target.
+    #[must_use]
+    pub fn is_catcher_url(&self, url: &str) -> bool {
+        match (&self.external, self.local.get()) {
+            (Some((base, _)), _) => aims_at_catcher(base, url),
+            (None, Some(catcher)) => aims_at_catcher(&catcher.callback_base(), url),
+            (None, None) => false,
+        }
+    }
+
     /// The probe for `store`, starting the loopback catcher when there is no external one.
     pub async fn probe<'a>(
         &self,
@@ -506,6 +516,22 @@ impl CallbackProbe<'_> {
 
     /// `req` with this run's callback placeholders replaced.
     fn request_for(&self, req: &PocRequest, token: &str) -> Result<PocRequest, VerifyError> {
+        let sent = self.substituted(req, token)?;
+        // A proof sent at the catcher itself would record its own token and prove nothing.
+        let at_zone = self.dns_zone.as_deref().is_some_and(|zone| {
+            authority_of(&sent.url)
+                .is_some_and(|(host, _)| host == zone || host.ends_with(&format!(".{zone}")))
+        });
+        if aims_at_catcher(&self.http_base, &sent.url) || at_zone {
+            return Err(VerifyError::InvalidSpec(
+                "the request is aimed at the callback catcher itself, so a callback would prove nothing; send it to the target"
+                    .to_string(),
+            ));
+        }
+        Ok(sent)
+    }
+
+    fn substituted(&self, req: &PocRequest, token: &str) -> Result<PocRequest, VerifyError> {
         Ok(PocRequest {
             method: req.method.clone(),
             url: self.substitute(&req.url, token)?,
@@ -536,6 +562,34 @@ impl CallbackProbe<'_> {
             tokio::time::sleep(CALLBACK_POLL).await;
         }
     }
+}
+
+/// `host` and port of `url`, lower-case, with the scheme's default port.
+fn authority_of(url: &str) -> Option<(String, u16)> {
+    let u = Url::parse(url).ok()?;
+    Some((
+        u.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase(),
+        u.port_or_known_default()?,
+    ))
+}
+
+fn is_loopback_name(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// Whether `url` points at the catcher whose callback base is `http_base`: the same host and
+/// port, or two loopback names with the same port.
+fn aims_at_catcher(http_base: &str, url: &str) -> bool {
+    let (Some((catcher_host, catcher_port)), Some((host, port))) =
+        (authority_of(http_base), authority_of(url))
+    else {
+        return false;
+    };
+    port == catcher_port
+        && (host == catcher_host || (is_loopback_name(&host) && is_loopback_name(&catcher_host)))
 }
 
 fn mentions_callback(req: &PocRequest) -> bool {
@@ -847,6 +901,11 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
     if compiled.callback_wait().is_some() && !mentions_callback(&proof.attack) {
         return Err(VerifyError::InvalidSpec(format!(
             "a callback oracle needs the attack to carry {OAST_URL}, {OAST_HOST} or {OAST_TOKEN}"
+        )));
+    }
+    if compiled.callback_wait().is_some() && !mentions_callback(&proof.control) {
+        return Err(VerifyError::InvalidSpec(format!(
+            "a callback oracle needs the control to carry {OAST_URL}, {OAST_HOST} or {OAST_TOKEN} too, in a spot that does not trigger the callback; otherwise a feature that calls back by design would pass as the bug"
         )));
     }
     Ok(compiled)
@@ -1775,7 +1834,9 @@ mod tests {
         PocProof {
             expected_control_status: None,
             attack: get(format!("http://{addr}/fetch?u={{{{OAST_URL}}}}")),
-            control: get(format!("http://{addr}/fetch?u={control}")),
+            control: get(format!(
+                "http://{addr}/fetch?x={{{{OAST_TOKEN}}}}&u={control}"
+            )),
             oracle: Oracle::Callback { wait_secs: 3 },
         }
     }
@@ -1888,6 +1949,12 @@ mod tests {
             run_proof(&policy, &ssrf_proof(addr, "none"), None, None).await,
             Err(VerifyError::NoCallbackCatcher)
         ));
+
+        // A control with no placeholder cannot tell a payload from a feature that calls back.
+        let mut bare_control = ssrf_proof(addr, "none");
+        bare_control.control = get(format!("http://{addr}/fetch?u=none"));
+        let refused = run_proof(&policy, &bare_control, None, Some(&probe)).await;
+        assert!(matches!(refused, Err(VerifyError::InvalidSpec(m)) if m.contains("control")));
         Ok(())
     }
 
@@ -1907,5 +1974,64 @@ mod tests {
             "http://t.example/x?h=abc123.oast.test&u=http://127.0.0.1:9/cb/abc123&t=abc123"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_proof_aimed_at_the_catcher_itself_is_refused_and_never_reaches_l3() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let catcher = catcher(&store).await?;
+        let probe = CallbackProbe {
+            store: &store,
+            http_base: catcher.callback_base(),
+            dns_zone: Some("oast.test".to_string()),
+        };
+        let at = catcher.listen_addr;
+        // The catcher is in scope (a loopback lab scope allows any port), so only the
+        // verifier stands between the proof and a forged callback.
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+        let forged = PocProof {
+            expected_control_status: None,
+            attack: get(format!("http://{at}/cb/{{{{OAST_TOKEN}}}}")),
+            control: get(format!("http://{at}/cb/x?t={{{{OAST_TOKEN}}}}")),
+            oracle: Oracle::Callback { wait_secs: 2 },
+        };
+        let refused = run_proof(&policy, &forged, None, Some(&probe)).await;
+        assert!(
+            matches!(&refused, Err(VerifyError::InvalidSpec(m)) if m.contains("catcher itself")),
+            "{refused:?}"
+        );
+        // The same through another loopback name.
+        let mut alias = forged.clone();
+        alias.attack = get(format!(
+            "http://localhost:{}/cb/{{{{OAST_TOKEN}}}}",
+            at.port()
+        ));
+        assert!(
+            run_proof(&policy, &alias, None, Some(&probe))
+                .await
+                .is_err()
+        );
+        // And through a hostname in the DNS zone.
+        let mut zone = forged;
+        zone.attack = get("http://t.oast.test/{{OAST_TOKEN}}".to_string());
+        zone.control = get("http://t.oast.test/y?{{OAST_TOKEN}}".to_string());
+        assert!(matches!(
+            run_proof(&policy, &zone, None, Some(&probe)).await,
+            Err(VerifyError::InvalidSpec(m)) if m.contains("catcher itself")
+        ));
+        assert!(
+            store.list_oast_callbacks(10)?.is_empty(),
+            "nothing may have been sent"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_catcher_is_not_a_target_for_the_agents_own_requests() {
+        let slot = CallbackCatcher::external("http://127.0.0.1:9/cb", None);
+        assert!(slot.is_catcher_url("http://127.0.0.1:9/anything"));
+        assert!(slot.is_catcher_url("http://localhost:9/"));
+        assert!(!slot.is_catcher_url("http://127.0.0.1:10/"));
+        assert!(!CallbackCatcher::default().is_catcher_url("http://127.0.0.1:9/"));
     }
 }

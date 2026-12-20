@@ -1303,6 +1303,39 @@ fn build_documents_block(documents: &[ContextDocument], run_nonce: &str) -> Stri
 /// Input schema of the `verify_poc` tool, shared by the agent loop and `penta mcp serve`.
 #[must_use]
 pub fn verify_poc_input_schema() -> Value {
+    verify_poc_schema(true)
+}
+
+/// [`verify_poc_input_schema`] without the `callback` oracle, for a host that runs no catcher.
+#[must_use]
+pub fn verify_poc_input_schema_http_only() -> Value {
+    verify_poc_schema(false)
+}
+
+fn verify_poc_schema(callbacks: bool) -> Value {
+    let oracle_types: &[&str] = if callbacks {
+        &[
+            "status",
+            "body_regex",
+            "header_regex",
+            "time_at_least_ms",
+            "callback",
+            "all",
+        ]
+    } else {
+        &[
+            "status",
+            "body_regex",
+            "header_regex",
+            "time_at_least_ms",
+            "all",
+        ]
+    };
+    let oracle_description = if callbacks {
+        "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | callback {wait_secs} | all {oracles}. For a blind bug use callback: put {{OAST_URL}} (a callback URL), {{OAST_HOST}} (a hostname, when a DNS zone is configured) or {{OAST_TOKEN}} in the attack; the harness gives every request its own token and the oracle holds when a callback for that token arrives within wait_secs (1 to 30, default 10). The control MUST carry a placeholder too, in a spot that does not trigger the callback (the same request with the payload removed), so a feature that calls back by design cannot pass as the bug. The request may not be aimed at the catcher itself."
+    } else {
+        "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | all {oracles}"
+    };
     json!({
         "type": "object",
         "properties": {
@@ -1336,8 +1369,8 @@ pub fn verify_poc_input_schema() -> Value {
             },
             "oracle": {
                 "type": "object",
-                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | callback {wait_secs} | all {oracles}. For a blind bug use callback: put {{OAST_URL}} (a callback URL), {{OAST_HOST}} (a hostname, when a DNS zone is configured) or {{OAST_TOKEN}} in the attack; the harness gives every request its own token and the oracle holds when a callback for that token arrives within wait_secs (1 to 30, default 10). Put the same placeholder in the control only if the payload is what differs.",
-                "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "callback", "all"] } },
+                "description": oracle_description,
+                "properties": { "type": { "enum": oracle_types } },
                 "required": ["type"]
             },
             "evidence": {
@@ -1435,7 +1468,7 @@ pub fn verify_process_poc_input_schema() -> Value {
         "oracle".to_string(),
         json!({
             "type": "object",
-            "description": "How the program must end on the crash input and not on the control (a benign input). `signal` is required (11 for SIGSEGV, 6 for SIGABRT): only a signal the operating system saw counts. Optional: exit_code, stdout_contains [..], stderr_contains [..], crash_fingerprint.",
+            "description": "How the program must end on the crash input and not on the control (a benign input). `signal` is required (11 for SIGSEGV, 6 for SIGABRT): a signal the operating system saw counts, not what the program prints (on Linux the signal is read from an exit code of 128+n, so there also give a stderr_contains marker or crash_fingerprint). Optional: exit_code, stdout_contains [..], stderr_contains [..], crash_fingerprint.",
             "properties": {
                 "signal": { "type": "integer" },
                 "exit_code": { "type": "integer" },
@@ -1541,7 +1574,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "verify_process_poc".to_string(),
-            description: "Submit a native-code finding to the proof gate with a crash input. The harness checks the cited evidence, then runs a program of the repository under review in the OS sandbox (no network, none of the host's files) three times on the input and once on a benign control. The finding is verified at L3 only if the operating system saw the declared signal in all three runs and not on the control; otherwise it is stored as dismissed with the reason. Where no sandbox is available the call is refused. Severity is computed from cvss_metrics.".to_string(),
+            description: "Submit a native-code finding to the proof gate with a crash input. The harness checks the cited evidence, then runs a program of the repository under review in the OS sandbox (no network; the workspace folder and Penta's home folder are hidden from it) three times on the input and once on a benign control. The finding is verified at L3 only if the operating system saw the declared signal in all three runs and not on the control; otherwise it is stored as dismissed with the reason. Where no sandbox is available the call is refused. Severity is computed from cvss_metrics.".to_string(),
             parameters: verify_process_poc_input_schema(),
         },
         ToolSchema {
@@ -2809,6 +2842,13 @@ async fn execute_agent_tool_in_scope(
             let Some(url) = call.arguments["url"].as_str() else {
                 return ("error: missing required 'url'".to_string(), None);
             };
+            if options.callbacks.is_catcher_url(url) {
+                return (
+                    "error: that address is Penta's own callback catcher; it is not a target"
+                        .to_string(),
+                    None,
+                );
+            }
             let parsed_host = reqwest::Url::parse(url)
                 .ok()
                 .and_then(|u| u.host_str().map(ToString::to_string));
@@ -2880,6 +2920,13 @@ async fn execute_agent_tool_in_scope(
             let Some(url) = call.arguments["url"].as_str() else {
                 return ("error: missing 'url'".to_string(), None);
             };
+            if options.callbacks.is_catcher_url(url) {
+                return (
+                    "error: that address is Penta's own callback catcher; it is not a target"
+                        .to_string(),
+                    None,
+                );
+            }
             let base_role_str = call.arguments["baseline_role"].as_str().unwrap_or("user_b");
             let test_role_str = call.arguments["test_role"].as_str().unwrap_or("user_a");
             let base_hdr = parse_role(base_role_str).and_then(|r| vault.header_for_role(r).ok());
@@ -3119,39 +3166,64 @@ async fn execute_agent_tool_in_scope(
                 Err(e) => return (format!("retest_poc error: {e}"), None),
             };
             let mut passed = 0_u64;
-            let mut last = None;
+            // The first run that failed, or the last report when every run passed.
+            let mut shown: Option<crate::verifier::ProofReport> = None;
+            let mut failure_text: Option<String> = None;
             for _ in 0..repeat {
                 match run_proof(policy, &parsed.proof, proxy_url, probe.as_ref()).await {
                     Ok(report) => {
-                        passed += u64::from(report.dismissal.is_none());
-                        last = Some(report);
+                        if report.dismissal.is_none() {
+                            passed += 1;
+                            if failure_text.is_none() {
+                                shown = Some(report);
+                            }
+                        } else if failure_text.is_none() {
+                            failure_text = Some(
+                                report
+                                    .dismissal
+                                    .as_ref()
+                                    .map_or_else(String::new, |r| r.note()),
+                            );
+                            shown = Some(report);
+                        }
                     }
-                    Err(e) => return (format!("retest_poc error: {e}"), None),
+                    Err(e) => {
+                        if failure_text.is_none() {
+                            failure_text = Some(format!("the run could not complete: {e}"));
+                            shown = None;
+                        }
+                    }
                 }
             }
-            let Some(report) = last else {
-                return ("retest_poc error: nothing ran".to_string(), None);
-            };
-            let excerpt = |o: &crate::verifier::Observation| {
-                let body = String::from_utf8_lossy(&o.body);
-                truncate_utf8_bytes(&body, 1_200).to_string()
-            };
+            if repeat == 1
+                && passed == 0
+                && shown.is_none()
+                && let Some(why) = &failure_text
+            {
+                return (format!("retest_poc error: {why}"), None);
+            }
             let counted = if repeat > 1 {
                 format!(" ({passed} of {repeat} runs passed)")
             } else {
                 String::new()
             };
-            let headline = if passed == repeat {
-                format!(
+            let Some(report) = shown else {
+                let why = failure_text.unwrap_or_default();
+                return (
+                    format!("RETEST FAILED{counted}: {why} Nothing was saved."),
+                    None,
+                );
+            };
+            let headline = match &failure_text {
+                None => format!(
                     "RETEST PASSED{counted}: the {} held on the attack and on a fresh replay and failed on the control.",
                     report.oracle.label()
-                )
-            } else {
-                let why = report
-                    .dismissal
-                    .as_ref()
-                    .map_or_else(String::new, |r| r.note());
-                format!("RETEST FAILED{counted}: {why}")
+                ),
+                Some(why) => format!("RETEST FAILED{counted}: {why}"),
+            };
+            let excerpt = |o: &crate::verifier::Observation| {
+                let body = String::from_utf8_lossy(&o.body);
+                truncate_utf8_bytes(&body, 1_200).to_string()
             };
             let mut text = format!(
                 "{headline} Nothing was saved.\nattack: HTTP {}",
@@ -6250,7 +6322,7 @@ mod tests {
         let options = AutonomousRunOptions::default();
         let args = json!({
             "attack": { "method": "GET", "url": format!("http://{addr}/fetch?u={{{{OAST_URL}}}}") },
-            "control": { "method": "GET", "url": format!("http://{addr}/fetch?u=none") },
+            "control": { "method": "GET", "url": format!("http://{addr}/fetch?x={{{{OAST_TOKEN}}}}&u=none") },
             "oracle": { "type": "callback", "wait_secs": 3 },
         });
         let out = rig.run("retest_poc", args, &options).await;
@@ -6258,6 +6330,33 @@ mod tests {
         assert!(out.contains("out-of-band callback oracle"), "{out}");
         assert!(out.contains("callback received: GET /cb/"), "{out}");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_request_refuses_the_catcher_as_a_target() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let rig = ToolRig::new("127.0.0.1:9".parse()?)?;
+        let options = AutonomousRunOptions {
+            callbacks: Arc::new(CallbackCatcher::external("http://127.0.0.1:9/cb", None)),
+            ..AutonomousRunOptions::default()
+        };
+        let out = rig
+            .run(
+                "http_request",
+                json!({ "url": "http://127.0.0.1:9/cb/x" }),
+                &options,
+            )
+            .await;
+        assert!(out.contains("callback catcher"), "{out}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_http_only_schema_does_not_offer_the_callback_oracle() {
+        let with = verify_poc_input_schema().to_string();
+        let without = verify_poc_input_schema_http_only().to_string();
+        assert!(with.contains("callback"));
+        assert!(!without.contains("callback"));
     }
 
     #[test]
