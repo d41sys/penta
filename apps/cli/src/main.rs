@@ -3093,7 +3093,13 @@ pub fn render_markdown_report(workspace_name: &str, findings: &[FindingRecord]) 
     out
 }
 
+/// The command future holds every command's locals, so it lives on the heap instead of in each
+/// caller's frame.
 async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
+    Box::pin(run_command(cli)).await
+}
+
+async fn run_command(cli: Cli) -> Result<ExitCode, String> {
     let result: Result<(), String> = match cli.command {
         Commands::Version => {
             println!("penta {}", env!("CARGO_PKG_VERSION"));
@@ -4521,7 +4527,7 @@ fn main() -> ExitCode {
             };
             rt.block_on(Box::pin(async {
                 let cli = Cli::parse();
-                match Box::pin(execute_with_exit(cli)).await {
+                match execute_with_exit(cli).await {
                     Ok(code) => code,
                     Err(msg) => {
                         eprintln!("error: {msg}");
