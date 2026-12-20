@@ -1427,16 +1427,12 @@ async fn a_late_answer_runs_nothing_a_program_or_a_command_chose() -> TestResult
         t.run("echo trigger").await?;
         // The gate answers after the hook gave up: its refusal, and the hook's own report.
         t.until("both refusals", |t| refusals(t).len() >= 2).await?;
-        // Bash runs the late answer as a line; wait until the gate has been asked about it.
+        // Bash runs the late answer as a line, unless it arrived before the hook drained input
+        // for its next prompt, which throws it away. Either way a prompt follows, and a line
+        // typed before that prompt would be thrown away too.
         if shell == BASH32 {
             let seen = t.prompts();
-            t.until("the late line", |_| {
-                gate.asked().iter().any(|l| l.starts_with(": PENTA-GATE-"))
-            })
-            .await?;
-            // The hook drains input before each prompt: a line typed before the prompt that
-            // follows the late one is thrown away.
-            t.until("the prompt after the late line", |t| t.prompts() > seen)
+            t.until("the prompt after the late answer", |t| t.prompts() > seen)
                 .await?;
         }
         t.run("echo AFTER").await?;
@@ -1448,18 +1444,20 @@ async fn a_late_answer_runs_nothing_a_program_or_a_command_chose() -> TestResult
         }
         assert!(t.screen.contains("AFTER"), "{shell}");
         if shell == BASH32 {
-            // What bash ran: one `:` line, made only of inert characters.
+            // What bash ran: at most one `:` line, made only of inert characters.
             let late: Vec<String> = gate
                 .asked()
                 .into_iter()
                 .filter(|l| l.starts_with(": PENTA-GATE-"))
                 .collect();
-            assert_eq!(late.len(), 1, "{shell}: {:?}", gate.asked());
-            for bad in [
-                ';', '&', '|', '`', '$', '\'', '"', '\\', '!', '#', '~', '<', '>', '(', ')', '{',
-                '}',
-            ] {
-                assert!(!late[0].contains(bad), "{shell}: {bad} in {}", late[0]);
+            assert!(late.len() <= 1, "{shell}: {:?}", gate.asked());
+            for line in &late {
+                for bad in [
+                    ';', '&', '|', '`', '$', '\'', '"', '\\', '!', '#', '~', '<', '>', '(', ')',
+                    '{', '}',
+                ] {
+                    assert!(!line.contains(bad), "{shell}: {bad} in {line}");
+                }
             }
         }
     }
