@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 /// Deepest block nesting read.
 const MAX_DEPTH: usize = 32;
+/// Strings inside templates inside strings; deeper input is cut off, not followed.
+const MAX_TEMPLATE_NEST: usize = 32;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Attr {
@@ -70,6 +72,8 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     line: u32,
+    /// How many `"…${…"…}` levels the cursor is inside.
+    nest: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -144,6 +148,17 @@ impl<'a> Parser<'a> {
 
     /// Skip a `"…"` string, including `${…}` templates that hold strings of their own.
     fn skip_string(&mut self) {
+        if self.nest >= MAX_TEMPLATE_NEST {
+            // Hostile nesting: stop reading rather than recurse into it.
+            self.i = self.s.len();
+            return;
+        }
+        self.nest += 1;
+        self.skip_string_body();
+        self.nest -= 1;
+    }
+
+    fn skip_string_body(&mut self) {
         self.bump();
         while let Some(b) = self.peek() {
             match b {
@@ -349,6 +364,7 @@ pub(crate) fn parse(text: &str) -> Vec<Block> {
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
+        nest: 0,
         line: 1,
     };
     let mut file = Block::default();
@@ -406,6 +422,22 @@ EOT
         assert!(sg.attr("policy").is_some());
     }
 
+    #[test]
+    fn deeply_nested_templates_are_cut_off_instead_of_overflowing_the_stack() {
+        // Three bytes per level: a file under the size limit with hundreds of thousands.
+        let hostile = format!(
+            "resource \"a\" \"b\" {{\n  x = {}\n}}\n",
+            "\"${".repeat(300_000)
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || parse(&hostile).len())
+            .unwrap();
+        assert!(
+            handle.join().is_ok(),
+            "the parser must not overflow a small stack"
+        );
+    }
     #[test]
     fn broken_input_returns_what_was_read() {
         let blocks = parse("resource \"a\" \"b\" {\n  x = 1\n");

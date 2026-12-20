@@ -25,6 +25,10 @@ use super::version::{VersionScheme, compare_versions};
 pub const MAX_ADVISORIES: usize = 1_000_000;
 /// Largest advisory file read, in bytes.
 pub const MAX_ADVISORY_BYTES: u64 = 4 * 1024 * 1024;
+/// Most bytes of advisory text one database may add up to, whatever the archives declare.
+pub const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Most entries read from one archive.
+const MAX_ZIP_ENTRIES: usize = 2_000_000;
 /// Most nested folders and archives walked.
 const MAX_DEPTH: usize = 8;
 /// A database older than this many days is reported as stale.
@@ -36,6 +40,8 @@ pub enum OsvDbError {
     Read { path: String, reason: String },
     #[error("the advisory database holds more than {MAX_ADVISORIES} advisories")]
     TooMany,
+    #[error("the advisory database is larger than {MAX_TOTAL_BYTES} bytes once read")]
+    TooLarge,
 }
 
 fn read_err(path: &Path, reason: impl std::fmt::Display) -> OsvDbError {
@@ -347,6 +353,10 @@ fn in_range(scheme: VersionScheme, version: &str, range: &Range) -> Option<Optio
 pub struct OsvDb {
     index: HashMap<(PackageEcosystem, String), Vec<Arc<Advisory>>>,
     advisories: usize,
+    /// Files and archive entries that could not be read (not UTF-8, damaged).
+    skipped: usize,
+    /// Bytes of advisory text read so far.
+    bytes: u64,
     /// Newest modification time of what was read.
     modified: Option<SystemTime>,
 }
@@ -425,7 +435,11 @@ impl OsvDb {
                 if meta.len() > MAX_ADVISORY_BYTES {
                     return Ok(());
                 }
-                let raw = std::fs::read_to_string(path).map_err(|e| read_err(path, e))?;
+                // One damaged file does not make the rest of the dump unusable.
+                let Ok(raw) = std::fs::read_to_string(path) else {
+                    self.skipped += 1;
+                    return Ok(());
+                };
                 self.add_raw(&raw)?;
             }
             Some("zip") => {
@@ -444,8 +458,11 @@ impl OsvDb {
         path: &Path,
     ) -> Result<(), OsvDbError> {
         let mut archive = zip::ZipArchive::new(reader).map_err(|e| read_err(path, e))?;
-        for i in 0..archive.len() {
-            let entry = archive.by_index(i).map_err(|e| read_err(path, e))?;
+        for i in 0..archive.len().min(MAX_ZIP_ENTRIES) {
+            let Ok(entry) = archive.by_index(i) else {
+                self.skipped += 1;
+                continue;
+            };
             if !entry.is_file() || !entry.name().to_ascii_lowercase().ends_with(".json") {
                 continue;
             }
@@ -454,16 +471,24 @@ impl OsvDb {
             }
             let mut raw = String::new();
             // The declared size can lie; the reader enforces the cap itself.
-            entry
+            if entry
                 .take(MAX_ADVISORY_BYTES)
                 .read_to_string(&mut raw)
-                .map_err(|e| read_err(path, e))?;
+                .is_err()
+            {
+                self.skipped += 1;
+                continue;
+            }
             self.add_raw(&raw)?;
         }
         Ok(())
     }
 
     fn add_raw(&mut self, raw: &str) -> Result<(), OsvDbError> {
+        self.bytes = self.bytes.saturating_add(raw.len() as u64);
+        if self.bytes > MAX_TOTAL_BYTES {
+            return Err(OsvDbError::TooLarge);
+        }
         // A file that is not an advisory (a manifest, an index) is not an error.
         let Ok(Some(advisory)) = parse_advisory(raw) else {
             return Ok(());
@@ -473,6 +498,12 @@ impl OsvDb {
         }
         self.insert(advisory);
         Ok(())
+    }
+
+    /// Files and archive entries that could not be read and were left out.
+    #[must_use]
+    pub const fn skipped(&self) -> usize {
+        self.skipped
     }
 
     /// How many advisories were read.
@@ -735,6 +766,30 @@ mod tests {
                 .len(),
             1
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_or_archive_entry_is_skipped_and_counted_not_fatal() {
+        let dir = std::env::temp_dir().join(format!("penta-osv-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("GHSA-1.json"), LODASH).unwrap();
+        std::fs::write(dir.join("GHSA-bad.json"), [0xff_u8, 0xfe, 0x9f]).unwrap();
+        {
+            use std::io::Write;
+            let mut w = zip::ZipWriter::new(std::fs::File::create(dir.join("more.zip")).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("bad.json", opts).unwrap();
+            w.write_all(&[0xff, 0xfe, 0x9f]).unwrap();
+            w.start_file("GHSA-2.json", opts).unwrap();
+            w.write_all(LODASH.replace("GHSA-p6mc", "GHSA-yyyy").as_bytes())
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let db = OsvDb::load(&dir).unwrap();
+        assert_eq!(db.len(), 2);
+        assert_eq!(db.skipped(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

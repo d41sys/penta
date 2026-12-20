@@ -102,6 +102,25 @@ fn finding_by_class(
         .ok_or_else(|| format!("no finding of class {class}"))?)
 }
 
+fn secret_meta_keys(store: &WorkspaceStore) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let node = store
+        .load_asset_graph()?
+        .export_snapshot()
+        .nodes
+        .into_iter()
+        .find(|n| n.kind == AssetKind::ExposedSecret)
+        .ok_or("no secret asset")?;
+    let mut keys: Vec<String> = node
+        .metadata
+        .as_object()
+        .ok_or("no metadata")?
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
 #[test]
 fn trivy_secret_keeps_rule_file_line_and_a_masked_match_only() -> TestResult {
     let store = store_with_trivy()?;
@@ -109,7 +128,24 @@ fn trivy_secret_keeps_rule_file_line_and_a_masked_match_only() -> TestResult {
     assert_eq!(f.severity, "critical");
     assert!(f.summary.contains("app/.env"), "{}", f.summary);
     assert!(f.summary.contains("lines 3-3"), "{}", f.summary);
-    assert!(f.summary.contains("AWS_****"), "{}", f.summary);
+    assert!(
+        f.summary.contains("The value is not stored."),
+        "{}",
+        f.summary
+    );
+    // Nothing derived from the value is kept: no prefix, no hash.
+    assert!(!f.summary.contains("AWS_"), "{}", f.summary);
+    assert_eq!(
+        secret_meta_keys(&store)?,
+        [
+            "category",
+            "end_line",
+            "file",
+            "rule_id",
+            "source",
+            "start_line"
+        ]
+    );
 
     let secret_asset = store
         .load_asset_graph()?
@@ -197,7 +233,7 @@ fn trivy_packages_become_inventory_with_purl_licenses_and_edges() -> TestResult 
     let a = snapshot
         .nodes
         .iter()
-        .find(|n| n.id == "pkg:package-lock.json:a@1.0.0")
+        .find(|n| n.id == "pkg:package-lock.json:pkg:npm/a@1.0.0")
         .ok_or("no package a")?;
     assert_eq!(a.metadata["purl"], "pkg:npm/a@1.0.0");
     assert_eq!(a.metadata["licenses"], json!(["MIT"]));
@@ -205,7 +241,7 @@ fn trivy_packages_become_inventory_with_purl_licenses_and_edges() -> TestResult 
     let b = snapshot
         .nodes
         .iter()
-        .find(|n| n.id == "pkg:package-lock.json:b@2.0.0")
+        .find(|n| n.id == "pkg:package-lock.json:pkg:npm/b@2.0.0")
         .ok_or("no package b")?;
     assert_eq!(b.metadata["fixed_version"], "2.0.1");
     assert_eq!(b.metadata["purl"], "pkg:npm/b@2.0.0");
@@ -217,6 +253,50 @@ fn trivy_packages_become_inventory_with_purl_licenses_and_edges() -> TestResult 
         "{:?}",
         snapshot.edges
     );
+    Ok(())
+}
+
+#[test]
+fn an_rpm_package_is_one_asset_whether_the_row_splits_the_version_or_not() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    let report = |with_purl: bool| {
+        let purl = json!({ "PURL": "pkg:rpm/redhat/openssl@3.0.7-4.el9?arch=x86_64&epoch=1" });
+        let mut pkg = json!({ "ID": "openssl@3.0.7-4.el9", "Name": "openssl", "Version": "3.0.7",
+            "Release": "4.el9", "Epoch": 1, "Licenses": ["Apache-2.0"] });
+        let mut vuln = json!({ "VulnerabilityID": "CVE-2024-7777", "PkgName": "openssl",
+            "InstalledVersion": "1:3.0.7-4.el9", "FixedVersion": "1:3.0.8-1.el9", "Severity": "HIGH" });
+        if with_purl {
+            pkg["Identifier"] = purl.clone();
+            vuln["PkgIdentifier"] = purl;
+        }
+        json!({ "SchemaVersion": 2, "ArtifactName": "img", "Results": [{
+            "Target": "img (rocky 9)", "Class": "os-pkgs", "Type": "rocky",
+            "Packages": [pkg], "Vulnerabilities": [vuln] }] })
+        .to_string()
+    };
+    ingest_scan_output(ScanFormat::TrivyJson, &report(true), &store)?;
+    let packages =
+        |store: &WorkspaceStore| -> Result<Vec<domain::AssetNode>, Box<dyn std::error::Error>> {
+            Ok(store
+                .load_asset_graph()?
+                .export_snapshot()
+                .nodes
+                .into_iter()
+                .filter(|n| {
+                    n.kind == AssetKind::PackageDependency && n.metadata.get("package").is_some()
+                })
+                .collect())
+        };
+    let nodes = packages(&store)?;
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+    assert_eq!(nodes[0].metadata["licenses"], json!(["Apache-2.0"]));
+    assert_eq!(nodes[0].metadata["fixed_version"], "1:3.0.8-1.el9");
+
+    // Without a purl the inventory row rebuilds the whole version from release and epoch.
+    let plain = WorkspaceStore::open_in_memory()?;
+    ingest_scan_output(ScanFormat::TrivyJson, &report(false), &plain)?;
+    let nodes = packages(&plain)?;
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
     Ok(())
 }
 
@@ -370,6 +450,42 @@ async fn sca_scan_matches_lockfile_packages_against_the_offline_dump() -> TestRe
 }
 
 #[tokio::test]
+async fn sca_scan_reports_a_lockfile_it_could_not_read_instead_of_dropping_it() -> TestResult {
+    let (_tmp, workspace, repo) = project("sca-unread")?;
+    fs::write(repo.join("package-lock.json"), [0xff_u8, 0xfe, 0x00, 0x9f])?;
+    let env = Env::new()?;
+    let host = NativeTools::new();
+    let out = host
+        .call(
+            "sca_scan",
+            &json!({}),
+            &env.cx(Some(&workspace), Some(&repo)),
+        )
+        .await?;
+    assert!(
+        out.text.contains("skipped: package-lock.json"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("1 lockfile(s)"), "{}", out.text);
+
+    // Only an unreadable lockfile: an error that says why, not "no lockfile".
+    fs::remove_file(repo.join("Cargo.lock"))?;
+    let err = host
+        .call(
+            "sca_scan",
+            &json!({}),
+            &env.cx(Some(&workspace), Some(&repo)),
+        )
+        .await;
+    assert!(
+        matches!(&err, Err(ToolError::Failed(m)) if m.contains("could be read") && m.contains("package-lock.json")),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn sca_scan_says_when_there_is_no_database_and_will_not_read_outside_the_workspace()
 -> TestResult {
     let (tmp, workspace, repo) = project("sca-db")?;
@@ -392,6 +508,13 @@ async fn sca_scan_says_when_there_is_no_database_and_will_not_read_outside_the_w
         matches!(escaped, Err(ToolError::InvalidArguments(_))),
         "{escaped:?}"
     );
+    for root in [".", ""] {
+        let whole = host.call("sca_scan", &json!({ "osv_db": root }), &cx).await;
+        assert!(
+            matches!(&whole, Err(ToolError::InvalidArguments(m)) if m.contains("workspace folder itself")),
+            "{root:?}: {whole:?}"
+        );
+    }
     assert!(env.store.list_findings()?.is_empty());
     Ok(())
 }
@@ -452,6 +575,37 @@ async fn iac_scan_saves_findings_with_line_ranges() -> TestResult {
         "{}",
         saved.summary
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn iac_scan_keeps_a_record_of_what_an_ignore_comment_hid() -> TestResult {
+    let tmp = Tmp::new("iac-ignore")?;
+    fs::write(
+        tmp.0.join("Dockerfile"),
+        "# penta:ignore-file=*\nFROM ubuntu:latest\n",
+    )?;
+    let env = Env::new()?;
+    let host = NativeTools::new();
+    let out = host
+        .call("iac_scan", &json!({}), &env.cx(None, Some(&tmp.0)))
+        .await?;
+    assert!(out.text.contains("0 finding(s)"), "{}", out.text);
+    assert!(
+        out.text.contains("broad ignore: Dockerfile:1"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("silenced: IAC-DOCKER-001 Dockerfile:2-2 (ignore on line 1)"),
+        "{}",
+        out.text
+    );
+    let broad = finding_by_class(&env.store, "iac-broad-ignore")?;
+    assert_eq!(broad.severity, "medium");
+    let hidden = finding_by_class(&env.store, "iac-ignored")?;
+    assert_eq!(hidden.severity, "info");
     Ok(())
 }
 
@@ -562,9 +716,9 @@ fn openvex_says_affected_only_for_proven_and_not_affected_only_for_refuted() -> 
         .find(|s| s["vulnerability"]["name"] == "CVE-2024-0003")
         .ok_or("no refuted statement")?;
     assert_eq!(not_affected["status"], "not_affected");
-    assert_eq!(
-        not_affected["justification"],
-        "vulnerable_code_not_in_execute_path"
+    assert!(
+        not_affected.get("justification").is_none(),
+        "a failed reproduction proves no justification: {not_affected}"
     );
     assert!(
         not_affected["impact_statement"]

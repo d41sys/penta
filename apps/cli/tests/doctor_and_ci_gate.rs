@@ -866,10 +866,23 @@ fn gate_counts_only_the_chosen_severities_and_only_findings_with_a_fix()
     );
     assert_eq!(json["excluded_by_filter"], 1);
 
-    // Only low findings count: nothing reaches `--fail-on high`.
-    let (code, json) = gate(&["--fail-on", "high", "--severity", "low"])?;
-    assert_eq!(code, Some(0));
-    assert_eq!(json["excluded_by_filter"], 2);
+    // Only low findings listed: nothing could reach `--fail-on high`, so the gate refuses
+    // instead of passing for the wrong reason.
+    let out = run_penta(&[
+        "gate",
+        "--workspace",
+        &ws,
+        "--fail-on",
+        "high",
+        "--severity",
+        "low",
+    ])?;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could never fail"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // A list of severities, with the fix filter, still gates on the one that remains.
     let (code, json) = gate(&[
@@ -899,6 +912,23 @@ fn gate_counts_only_the_chosen_severities_and_only_findings_with_a_fix()
         "--fixable-only",
     ])?;
     assert_eq!(exported.status.code(), Some(0), "{}", stderr_str(&exported));
+    let refused = run_penta(&[
+        "export",
+        "--workspace",
+        &ws,
+        "--format",
+        "json",
+        "--fail-on",
+        "critical",
+        "--severity",
+        "low",
+    ])?;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr_str(&refused).contains("could never fail"),
+        "{}",
+        stderr_str(&refused)
+    );
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }

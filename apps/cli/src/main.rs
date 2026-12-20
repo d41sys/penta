@@ -138,7 +138,8 @@ enum Commands {
         /// With `--fail-on`, count only these severities (comma-separated, e.g. `critical,high`).
         #[arg(long, value_enum, value_delimiter = ',')]
         severity: Vec<SeverityThreshold>,
-        /// With `--fail-on`, count only findings that name a fixed version.
+        /// With `--fail-on`, count only findings that name a fixed version; findings without a fix
+        /// marker (misconfigurations, code findings) are left out.
         #[arg(long, default_value_t = false)]
         fixable_only: bool,
     },
@@ -402,7 +403,7 @@ enum Commands {
         #[arg(long, value_enum, value_delimiter = ',')]
         severity: Vec<SeverityThreshold>,
         /// Count only findings that name a fixed version (package findings from lockfile, SBOM and
-        /// image scans).
+        /// image scans); findings without a fix marker, such as misconfigurations, are left out.
         #[arg(long, default_value_t = false)]
         fixable_only: bool,
         /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
@@ -3190,6 +3191,13 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             severity,
             fixable_only,
         } => {
+            let filter = GateFilter {
+                severities: severity,
+                fixable_only,
+            };
+            if let Some(threshold) = fail_on {
+                filter.check_against(threshold)?;
+            }
             validate_workspace_and_sqlite(&workspace).map_err(|e| e.to_string())?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -3217,10 +3225,6 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
             if let Some(threshold) = fail_on {
                 let findings = gate_findings_from_store(&store).map_err(|e| e.to_string())?;
-                let filter = GateFilter {
-                    severities: severity,
-                    fixable_only,
-                };
                 let gate =
                     evaluate_severity_gate(&findings, threshold, false, GateLane::Any, &filter);
                 if gate.breached {
@@ -3995,16 +3999,18 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 return Err("--fail-on <SEVERITY> is required with --workspace".to_string());
             };
 
+            let filter = GateFilter {
+                severities: severity,
+                fixable_only,
+            };
+            filter.check_against(fail_on)?;
             let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
             let report = evaluate_severity_gate(
                 &findings,
                 fail_on,
                 include_resolved,
                 lane.unwrap_or_default(),
-                &GateFilter {
-                    severities: severity,
-                    fixable_only,
-                },
+                &filter,
             );
             if as_json {
                 let text =

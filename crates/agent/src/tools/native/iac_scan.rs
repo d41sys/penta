@@ -12,6 +12,7 @@ use crate::ingest::now_ms;
 
 const MAX_FILES_PER_CALL: usize = 20_000;
 const FINDINGS_LISTED: usize = 40;
+const MAX_SUPPRESSED_SAVED: usize = 200;
 
 pub(super) struct IacScan;
 
@@ -85,6 +86,50 @@ impl NativeEngine for IacScan {
                 );
                 stored += usize::from(saved.is_some());
             }
+            // What an ignore comment hid stays on record: one info finding per silenced
+            // finding, and a finding for every ignore that covers more than one setting.
+            for f in report.suppressed.iter().take(MAX_SUPPRESSED_SAVED) {
+                let line = f.ignored_by.unwrap_or(0);
+                let place = format!("{}:{}-{}#ignored", f.file, f.start_line, f.end_line);
+                save_candidate(
+                    cx,
+                    Candidate {
+                        vuln_class: "iac-ignored",
+                        asset: "source",
+                        place: &place,
+                        title: format!("{} silenced by an ignore comment in {}", f.rule_id, f.file),
+                        severity: "info",
+                        summary: format!(
+                            "{} ({}) at {}:{}-{} is silenced by the `penta:ignore` comment on line {line}.",
+                            f.title, f.rule_id, f.file, f.start_line, f.end_line
+                        ),
+                        traffic_id: None,
+                    },
+                );
+            }
+            let broad: Vec<_> = report.ignores.iter().filter(|n| n.is_broad()).collect();
+            for n in &broad {
+                let place = format!("{}:{}#broad-ignore", n.file, n.line);
+                save_candidate(
+                    cx,
+                    Candidate {
+                        vuln_class: "iac-broad-ignore",
+                        asset: "source",
+                        place: &place,
+                        title: format!("Broad ignore comment in {}", n.file),
+                        severity: "medium",
+                        summary: format!(
+                            "`penta:ignore{}={}` on line {} of {} hides {} finding(s) and any added later. Check who added it and why.",
+                            if n.whole_file { "-file" } else { "" },
+                            n.ids.join(","),
+                            n.line,
+                            n.file,
+                            n.silenced
+                        ),
+                        traffic_id: None,
+                    },
+                );
+            }
             let mut text = format!(
                 "iac_scan: {} file(s) checked, {} finding(s) ({stored} saved), {} silenced by ignore comments.",
                 report.scanned,
@@ -96,6 +141,26 @@ impl NativeEngine for IacScan {
             }
             if report.truncated {
                 text.push_str(" The finding limit was reached; fix these and run again.");
+            }
+            for n in &broad {
+                text.push_str(&format!(
+                    "\nbroad ignore: {}:{} ({}{}) hides {} finding(s)",
+                    n.file,
+                    n.line,
+                    if n.whole_file { "whole file, " } else { "" },
+                    n.ids.join(","),
+                    n.silenced
+                ));
+            }
+            for f in report.suppressed.iter().take(FINDINGS_LISTED) {
+                text.push_str(&format!(
+                    "\nsilenced: {} {}:{}-{} (ignore on line {})",
+                    f.rule_id,
+                    f.file,
+                    f.start_line,
+                    f.end_line,
+                    f.ignored_by.unwrap_or(0)
+                ));
             }
             for (file, why) in report.skipped.iter().take(5) {
                 text.push_str(&format!("\nskipped {file}: {why}"));

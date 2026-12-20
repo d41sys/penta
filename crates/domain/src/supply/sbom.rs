@@ -168,14 +168,73 @@ const COMMON_SPDX_IDS: [&str; 18] = [
     "Python-2.0",
 ];
 
-fn cdx_license(l: &str) -> Value {
-    if COMMON_SPDX_IDS.contains(&l) {
-        json!({ "license": { "id": l } })
-    } else if l.contains(" AND ") || l.contains(" OR ") || l.contains(" WITH ") {
-        json!({ "expression": l })
-    } else {
-        json!({ "license": { "name": l } })
+fn is_compound(l: &str) -> bool {
+    l.contains(" AND ") || l.contains(" OR ") || l.contains(" WITH ")
+}
+
+/// A bare SPDX identifier: one token of letters, digits, dots, plus and hyphens.
+fn is_spdx_id(l: &str) -> bool {
+    COMMON_SPDX_IDS.contains(&l)
+        || (!l.is_empty()
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-')))
+}
+
+/// CycloneDX allows either one `expression` entry or any number of `license` entries, never
+/// both, so a lone compound licence is an expression and every other shape is a list.
+fn cdx_licenses(licenses: &[String]) -> Vec<Value> {
+    if let [only] = licenses
+        && is_compound(only)
+    {
+        return vec![json!({ "expression": only })];
     }
+    licenses
+        .iter()
+        .map(|l| {
+            if is_spdx_id(l) && !is_compound(l) {
+                json!({ "license": { "id": l } })
+            } else {
+                json!({ "license": { "name": l } })
+            }
+        })
+        .collect()
+}
+
+fn license_ref(name: &str) -> String {
+    let tail: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("LicenseRef-{tail}")
+}
+
+/// The `licenseDeclared` of a package: ids as they are, compound expressions in parentheses,
+/// free-text names as `LicenseRef-` entries (recorded in `extracted`).
+fn spdx_declared(licenses: &[String], extracted: &mut BTreeMap<String, String>) -> String {
+    if licenses.is_empty() {
+        return NOASSERTION.to_string();
+    }
+    let parts: Vec<String> = licenses
+        .iter()
+        .map(|l| {
+            if is_compound(l) {
+                format!("({l})")
+            } else if is_spdx_id(l) {
+                l.clone()
+            } else {
+                let id = license_ref(l);
+                extracted.insert(id.clone(), l.clone());
+                id
+            }
+        })
+        .collect();
+    parts.join(" AND ")
 }
 
 /// A CycloneDX 1.5 document. `created_unix` stamps it; the serial number is derived from the
@@ -198,7 +257,7 @@ pub fn to_cyclonedx(sbom: &Sbom, tool_version: &str, created_unix: i64) -> Value
                 v["purl"] = json!(purl);
             }
             if !c.licenses.is_empty() {
-                v["licenses"] = Value::Array(c.licenses.iter().map(|l| cdx_license(l)).collect());
+                v["licenses"] = Value::Array(cdx_licenses(&c.licenses));
             }
             if let Some((alg, content)) = &c.hash {
                 v["hashes"] = json!([{ "alg": alg, "content": content }]);
@@ -260,13 +319,13 @@ pub fn to_spdx(sbom: &Sbom, tool_version: &str, created_unix: i64) -> Value {
         "name": sbom.name,
         "downloadLocation": NOASSERTION,
         "filesAnalyzed": false,
+        "licenseConcluded": NOASSERTION,
+        "licenseDeclared": NOASSERTION,
+        "copyrightText": NOASSERTION,
     })];
+    let mut extracted: BTreeMap<String, String> = BTreeMap::new();
     for (i, c) in sbom.components.iter().enumerate() {
-        let declared = if c.licenses.is_empty() {
-            NOASSERTION.to_string()
-        } else {
-            c.licenses.join(" AND ")
-        };
+        let declared = spdx_declared(&c.licenses, &mut extracted);
         let mut p = json!({
             "SPDXID": spdx_id(i),
             "name": c.name,
@@ -321,7 +380,7 @@ pub fn to_spdx(sbom: &Sbom, tool_version: &str, created_unix: i64) -> Value {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    json!({
+    let mut doc = json!({
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
@@ -333,7 +392,16 @@ pub fn to_spdx(sbom: &Sbom, tool_version: &str, created_unix: i64) -> Value {
         },
         "packages": packages,
         "relationships": relationships,
-    })
+    });
+    if !extracted.is_empty() {
+        doc["hasExtractedLicensingInfos"] = Value::Array(
+            extracted
+                .into_iter()
+                .map(|(id, name)| json!({ "licenseId": id, "extractedText": name, "name": name }))
+                .collect(),
+        );
+    }
+    doc
 }
 
 /// The packages and dependency edges of an SPDX 2.3 JSON document.
@@ -374,6 +442,21 @@ pub fn parse_spdx(raw: &str) -> Result<Sbom, String> {
         )
         .collect();
     let mut components = Vec::new();
+    let extracted: Vec<(String, String)> = v
+        .get("hasExtractedLicensingInfos")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            Some((
+                e.get("licenseId")?.as_str()?.to_string(),
+                e.get("name")
+                    .or_else(|| e.get("extractedText"))?
+                    .as_str()?
+                    .to_string(),
+            ))
+        })
+        .collect();
     let mut by_spdx: BTreeMap<String, String> = BTreeMap::new();
     for p in packages.iter().take(MAX_SBOM_COMPONENTS) {
         let (Some(id), Some(pname)) = (
@@ -410,7 +493,14 @@ pub fn parse_spdx(raw: &str) -> Result<Sbom, String> {
             .iter()
             .filter_map(|k| p.get(*k).and_then(Value::as_str))
             .find(|l| *l != NOASSERTION && *l != "NONE")
-            .map(|l| vec![l.to_string()])
+            .map(|l| {
+                // `LicenseRef-` ids stand for the free-text names the document lists.
+                let mut text = l.to_string();
+                for (id, name) in &extracted {
+                    text = text.replace(id.as_str(), name);
+                }
+                vec![text]
+            })
             .unwrap_or_default();
         let hash = p
             .get("checksums")
@@ -559,6 +649,56 @@ mod tests {
             ["BSD-3-Clause AND Custom Terms"]
         );
         assert_eq!(back.dependencies, sample().dependencies);
+    }
+
+    #[test]
+    fn licences_are_written_in_the_shape_each_format_allows() {
+        let mut sbom = sample();
+        sbom.components[0].licenses = vec!["MIT OR Apache-2.0".to_string()];
+        sbom.components[1].licenses = vec![
+            "BSD-3-Clause".to_string(),
+            "Custom Terms".to_string(),
+            "GPL-2.0-only WITH Classpath-exception-2.0".to_string(),
+        ];
+        let cdx = to_cyclonedx(&sbom, "1.0.0", 1_700_000_000);
+        // A lone compound licence is an expression, alone.
+        assert_eq!(
+            cdx["components"][0]["licenses"],
+            json!([{ "expression": "MIT OR Apache-2.0" }])
+        );
+        // Several licences are all `license` entries; none is an expression.
+        let many = cdx["components"][1]["licenses"].as_array().unwrap();
+        assert_eq!(many.len(), 3);
+        assert!(
+            many.iter()
+                .all(|l| l.get("license").is_some() && l.get("expression").is_none())
+        );
+        assert_eq!(many[1]["license"]["name"], "Custom Terms");
+
+        let spdx = to_spdx(&sbom, "1.0.0", 1_700_000_000);
+        assert_eq!(
+            spdx["packages"][1]["licenseDeclared"],
+            "(MIT OR Apache-2.0)"
+        );
+        assert_eq!(
+            spdx["packages"][2]["licenseDeclared"],
+            "BSD-3-Clause AND LicenseRef-Custom-Terms AND (GPL-2.0-only WITH Classpath-exception-2.0)"
+        );
+        assert_eq!(
+            spdx["hasExtractedLicensingInfos"][0]["licenseId"],
+            "LicenseRef-Custom-Terms"
+        );
+        // The root package carries the fields SPDX 2.3 requires of every package.
+        for key in ["licenseConcluded", "licenseDeclared", "copyrightText"] {
+            assert_eq!(spdx["packages"][0][key], "NOASSERTION", "{key}");
+        }
+        // And the free-text name survives a round trip.
+        let back = parse_spdx(&spdx.to_string()).unwrap();
+        assert!(
+            back.components[1].licenses[0].contains("Custom Terms"),
+            "{:?}",
+            back.components[1].licenses
+        );
     }
 
     #[test]

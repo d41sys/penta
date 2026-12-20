@@ -37,17 +37,76 @@ fn compact(value: &str) -> String {
 }
 
 static WILDCARD_ACTION: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"\\?"?(action|actions)\\?"?[:=]\[?\\?"\*\\?""#).ok());
-static WILDCARD_RESOURCE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"\\?"?(resource|resources)\\?"?[:=]\[?\\?"\*\\?""#).ok());
+    LazyLock::new(|| Regex::new(r#"(?:^|[^a-z])\\?"?(action|actions)\\?"?[:=]\[?\\?"\*\\?""#).ok());
+static WILDCARD_RESOURCE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[^a-z])\\?"?(resource|resources)\\?"?[:=]\[?\\?"\*\\?""#).ok()
+});
 static AWS_KEY: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"AKIA[0-9A-Z]{16}").ok());
 
-fn wildcard_policy(value: &str) -> bool {
-    let c = compact(value);
+/// The objects of a policy's `Statement` list, each as text. A policy without one is one
+/// statement as a whole.
+fn statements(policy: &str) -> Vec<&str> {
+    let lower = policy.to_ascii_lowercase();
+    let Some(at) = lower.find("statement") else {
+        return vec![policy];
+    };
+    let rest = &policy[at..];
+    let mut out = Vec::new();
+    let (mut depth, mut start, mut in_string, mut escaped) = (0_i32, None, false, false);
+    let mut list_depth: Option<i32> = None;
+    for (i, c) in rest.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '[' => {
+                depth += 1;
+                list_depth.get_or_insert(depth);
+            }
+            '{' => {
+                depth += 1;
+                // An element of the list (or the one object after `Statement =`).
+                if start.is_none() && depth == list_depth.map_or(1, |l| l + 1) {
+                    start = Some(i);
+                }
+            }
+            '}' | ']' => {
+                if c == '}'
+                    && let Some(s0) = start
+                    && depth == list_depth.map_or(1, |l| l + 1)
+                {
+                    out.push(&rest[s0..=i]);
+                    start = None;
+                }
+                depth -= 1;
+                if depth < list_depth.unwrap_or(0) {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() { vec![policy] } else { out }
+}
+
+/// A statement that allows every action on every resource.
+fn wildcard_statement(statement: &str) -> bool {
+    let c = compact(statement);
     WILDCARD_ACTION.as_ref().is_some_and(|r| r.is_match(&c))
         && WILDCARD_RESOURCE.as_ref().is_some_and(|r| r.is_match(&c))
         && !c.contains("effect:\"deny\"")
         && !c.contains("\"effect\":\"deny\"")
+}
+
+fn wildcard_policy(value: &str) -> bool {
+    statements(value).into_iter().any(wildcard_statement)
 }
 
 pub(super) fn check(sink: &mut Sink<'_>, text: &str) {
@@ -231,21 +290,26 @@ fn resource(sink: &mut Sink<'_>, b: &Block) {
         "aws_instance" | "aws_launch_template" | "aws_launch_configuration"
     ) {
         match b.children("metadata_options").next() {
-            Some(m) => {
-                if let Some(a) = m
-                    .attr("http_tokens")
-                    .filter(|_| m.string("http_tokens").as_deref() == Some("optional"))
-                {
-                    sink.push(
-                        "IAC-TF-007",
-                        &label,
-                        (a.line, a.end_line),
-                        scope,
-                        "`http_tokens = \"optional\"` accepts IMDSv1 requests.",
-                        None,
-                    );
-                }
-            }
+            Some(m) => match m.attr("http_tokens") {
+                Some(a) if m.string("http_tokens").as_deref() == Some("optional") => sink.push(
+                    "IAC-TF-007",
+                    &label,
+                    (a.line, a.end_line),
+                    scope,
+                    "`http_tokens = \"optional\"` accepts IMDSv1 requests.",
+                    None,
+                ),
+                // `http_tokens` defaults to `optional`; with the endpoint off nothing answers.
+                None if m.string("http_endpoint").as_deref() != Some("disabled") => sink.push(
+                    "IAC-TF-007",
+                    &label,
+                    (m.start_line, m.end_line),
+                    scope,
+                    "`metadata_options` does not set `http_tokens`, which defaults to `optional`.",
+                    None,
+                ),
+                _ => {}
+            },
             None => sink.push(
                 "IAC-TF-007",
                 &label,
@@ -276,10 +340,13 @@ fn resource(sink: &mut Sink<'_>, b: &Block) {
     }
 
     if kind == "aws_kms_key" {
-        let symmetric = b
-            .string("customer_master_key_spec")
-            .is_none_or(|s| s == "SYMMETRIC_DEFAULT")
-            && b.string("key_usage").is_none_or(|u| u == "ENCRYPT_DECRYPT");
+        // Provider 5 spells the spec `key_spec`; imported key material is not rotated by KMS.
+        let spec = b
+            .string("key_spec")
+            .or_else(|| b.string("customer_master_key_spec"));
+        let symmetric = spec.is_none_or(|s| s == "SYMMETRIC_DEFAULT")
+            && b.string("key_usage").is_none_or(|u| u == "ENCRYPT_DECRYPT")
+            && b.string("origin").is_none_or(|o| o == "AWS_KMS");
         match b.attr("enable_key_rotation") {
             Some(a) if b.boolean("enable_key_rotation") == Some(false) && symmetric => sink.push(
                 "IAC-TF-009",

@@ -2,8 +2,8 @@
 //! package inventory (`--list-all-pkgs`), with CVSS vectors, package URLs, references and the
 //! VEX status trivy attaches.
 //!
-//! A secret's value is never stored: the finding keeps the rule, the file, the lines, a masked
-//! preview and a fingerprint of what trivy reported, and the code context trivy prints around the
+//! A secret's value is never stored: the finding keeps the rule, the file, the lines, the lines
+//! and nothing derived from the value (no prefix, no hash, no length), and the code context trivy prints around the
 //! match is dropped.
 
 use std::collections::{HashMap, HashSet};
@@ -13,7 +13,6 @@ use domain::{
     AssetKind, AssetNode, CoverageEntryRecord, FindingRecord, FindingTriageRecord, WorkspaceStore,
 };
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::autonomous::CoverageOutcome;
 use crate::fingerprint::compute_finding_fingerprint;
@@ -45,24 +44,6 @@ fn line(v: &Value, key: &str) -> Option<u64> {
 /// `pkg:npm/lodash@4.17.15?arch=x` -> `pkg:npm/lodash@4.17.15`.
 fn bare_purl(purl: &str) -> String {
     sanitize_untrusted_text(purl.split(['?', '#']).next().unwrap_or(purl))
-}
-
-/// A secret's preview: its first four characters, then one `*` per remaining character (at
-/// most 24), so the preview never holds more of the secret than a prefix. Trivy masks the
-/// match itself; this holds if a version of it does not.
-fn mask_secret(raw: &str) -> String {
-    let n = raw.chars().count();
-    let head: String = raw.chars().take(4).collect();
-    format!(
-        "{}{}",
-        sanitize_untrusted_text(&head),
-        "*".repeat(n.saturating_sub(4).min(24))
-    )
-}
-
-fn fingerprint_of(raw: &str) -> String {
-    let h = hex::encode(Sha256::digest(raw.as_bytes()));
-    h.get(..12).unwrap_or(&h).to_string()
 }
 
 /// The best CVSS entry of a vulnerability: `(source, version, score, vector)`. NVD first, then
@@ -379,8 +360,14 @@ fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-fn package_asset_id(target: &str, name: &str, version: &str) -> String {
-    format!("pkg:{target}:{name}@{version}")
+/// The asset of a package on a target. The package URL names it when trivy gave one: an rpm
+/// or deb row of the inventory and a vulnerability row spell the version differently (split
+/// into version, release and epoch, or whole), but carry the same URL.
+fn package_asset_id(target: &str, name: &str, version: &str, purl: Option<&str>) -> String {
+    match purl {
+        Some(purl) => format!("pkg:{target}:{purl}"),
+        None => format!("pkg:{target}:{name}@{version}"),
+    }
 }
 
 /// The `--list-all-pkgs` inventory of a result: one package asset each, with its package URL,
@@ -404,22 +391,30 @@ fn ingest_packages(
         let Some(name) = text(pkg, "Name").map(sanitize_untrusted_text) else {
             continue;
         };
-        let version = text(pkg, "Version")
+        let mut version = text(pkg, "Version")
             .map(sanitize_untrusted_text)
             .unwrap_or_else(|| "unknown".to_string());
+        // rpm and deb rows split the version; a vulnerability row has it whole.
+        if let Some(release) = text(pkg, "Release") {
+            version = format!("{version}-{}", sanitize_untrusted_text(release));
+        }
+        if let Some(epoch) = pkg.get("Epoch").and_then(Value::as_u64).filter(|e| *e > 0) {
+            version = format!("{epoch}:{version}");
+        }
         ing.packages += 1;
-        let id = package_asset_id(target, &name, &version);
+        let purl = pkg
+            .get("Identifier")
+            .and_then(|i| text(i, "PURL"))
+            .or_else(|| text(pkg, "PURL"))
+            .map(bare_purl);
+        let id = package_asset_id(target, &name, &version, purl.as_deref());
         let mut m = Map::new();
         m.insert("target".into(), json!(target));
         m.insert("package".into(), json!(name));
         m.insert("installed_version".into(), json!(version));
         m.insert("source".into(), json!("trivy"));
-        if let Some(purl) = pkg
-            .get("Identifier")
-            .and_then(|i| text(i, "PURL"))
-            .or_else(|| text(pkg, "PURL"))
-        {
-            m.insert("purl".into(), json!(bare_purl(purl)));
+        if let Some(purl) = &purl {
+            m.insert("purl".into(), json!(purl));
         }
         let licenses: Vec<String> = array(pkg, "Licenses")
             .iter()
@@ -533,7 +528,11 @@ fn ingest_vulnerability(
         ));
     }
 
-    let pkg_id = package_asset_id(target, pkg_name, installed);
+    let purl = vuln
+        .get("PkgIdentifier")
+        .and_then(|i| text(i, "PURL"))
+        .map(bare_purl);
+    let pkg_id = package_asset_id(target, pkg_name, installed, purl.as_deref());
     let mut meta = package_meta.remove(&pkg_id).unwrap_or_default();
     meta.insert("target".into(), json!(target));
     meta.insert("package".into(), json!(pkg_name));
@@ -541,10 +540,6 @@ fn ingest_vulnerability(
     meta.insert("fixed_version".into(), json!(fixed));
     meta.insert("patched_by_backport".into(), json!(patched));
     meta.insert("source".into(), json!("trivy"));
-    let purl = vuln
-        .get("PkgIdentifier")
-        .and_then(|i| text(i, "PURL"))
-        .map(bare_purl);
     if let Some(p) = &purl {
         meta.insert("purl".into(), json!(p));
     }
@@ -651,9 +646,6 @@ fn ingest_secret(ing: &mut Ingest<'_>, secret: &Value, target: &str, target_asse
     let severity = normalize_severity(secret["Severity"].as_str().unwrap_or("high"));
     let start = line(secret, "StartLine").unwrap_or(0);
     let end = line(secret, "EndLine").unwrap_or(start);
-    let matched = secret["Match"].as_str().unwrap_or("");
-    let masked = mask_secret(matched);
-    let fingerprint = fingerprint_of(matched);
 
     let secret_id = format!(
         "secret:{}",
@@ -669,8 +661,6 @@ fn ingest_secret(ing: &mut Ingest<'_>, secret: &Value, target: &str, target_asse
             "file": target,
             "start_line": start,
             "end_line": end,
-            "masked": masked,
-            "fingerprint": fingerprint,
             "source": "trivy",
         }),
     });
@@ -686,7 +676,7 @@ fn ingest_secret(ing: &mut Ingest<'_>, secret: &Value, target: &str, target_asse
         status: "candidate",
         title,
         summary: format!(
-            "Trivy secret rule `{rule}`{} matched in `{target}` at lines {start}-{end}. Preview `{masked}` (fingerprint {fingerprint}); the value is not stored.",
+            "Trivy secret rule `{rule}`{} matched in `{target}` at lines {start}-{end}. The value is not stored.",
             if category.is_empty() { String::new() } else { format!(" ({category})") },
         ),
         asset: secret_id,

@@ -408,13 +408,19 @@ impl TomlPackage {
         // Python lockfiles: `virtual`, `editable` and `path` sources are the project itself.
         p.local = match &self.source {
             None => eco == PackageEcosystem::Cargo,
-            Some(s) => {
-                s.contains("virtual")
-                    || s.contains("editable")
-                    || s.contains("directory")
-                    || s.starts_with("path+")
-                    || (eco == PackageEcosystem::Cargo && s.starts_with("git+"))
-            }
+            // The source kind is the key of uv's inline table (`{ virtual = "." }`), never a word
+            // inside a registry URL; a git dependency is a real package and is matched.
+            Some(s) => match s.trim_start().strip_prefix('{') {
+                Some(table) => {
+                    let kind = table
+                        .trim_start()
+                        .split(|c: char| c == '=' || c.is_whitespace())
+                        .next()
+                        .unwrap_or("");
+                    matches!(kind, "virtual" | "editable" | "directory" | "path")
+                }
+                None => s.starts_with("path+"),
+            },
         };
         if eco == PackageEcosystem::Cargo
             && let Some(sum) = self.checksum
@@ -576,17 +582,29 @@ fn parse_pnpm_lock(file: &str, text: &str) -> Result<Vec<Package>, LockfileError
     let Some(packages) = root.get("packages").and_then(|p| p.as_mapping()) else {
         return Ok(out);
     };
+    // Before lockfile version 6 a key is `/name/version_peers`; after, `name@version(peers)`.
+    let v5 = match root.get("lockfileVersion") {
+        Some(serde_yaml_ng::Value::String(v)) => v.starts_with('5'),
+        Some(serde_yaml_ng::Value::Number(n)) => n.as_f64().is_some_and(|v| v < 6.0),
+        _ => false,
+    };
     for (key, entry) in packages {
         let Some(key) = key.as_str() else { continue };
         let key = key.strip_prefix('/').unwrap_or(key);
-        // `name@1.2.3(peer@4)` (v6, v9), or `name/1.2.3_peer` (v5).
-        let key = key.split('(').next().unwrap_or(key);
-        let (name, version) = match key.rfind('@').filter(|&i| i > 0) {
-            Some(i) => (&key[..i], &key[i + 1..]),
-            None => match key.rsplit_once('/') {
-                Some((n, v)) => (n, v.split('_').next().unwrap_or(v)),
+        let (name, version) = if v5 {
+            // `name/1.2.3` or `name/1.2.3_peer@4.5.6`: the peers follow the first `_`.
+            let key = key.split('_').next().unwrap_or(key);
+            match key.rsplit_once('/') {
+                Some(pair) => pair,
                 None => continue,
-            },
+            }
+        } else {
+            // `name@1.2.3` or `name@1.2.3(peer@4)`.
+            let key = key.split('(').next().unwrap_or(key);
+            match key.rfind('@').filter(|&i| i > 0) {
+                Some(i) => (&key[..i], &key[i + 1..]),
+                None => continue,
+            }
         };
         let mut p = package(PackageEcosystem::Npm, name, version, file);
         p.dev = entry.get("dev").and_then(serde_yaml_ng::Value::as_bool) == Some(true);
@@ -890,13 +908,56 @@ checksum = "ca8a50ef2360fbd1eeb0ecd46795a87a19024eb4b53c5dc916ca1fd95fe62438"
     }
 
     #[test]
-    fn pnpm_lock_reads_old_and_new_keys() {
-        let text = "lockfileVersion: '9.0'\npackages:\n  lodash@4.17.15:\n    resolution: {integrity: sha512-AAAA}\n  '@scope/x@1.0.0(peer@2.0.0)':\n    dev: true\n  /left-pad/1.3.0:\n    resolution: {}\n";
+    fn pnpm_lock_reads_scoped_keys_and_drops_peer_suffixes() {
+        let text = "lockfileVersion: '9.0'\npackages:\n  lodash@4.17.15:\n    resolution: {integrity: sha512-AAAA}\n  '@scope/x@1.0.0(peer@2.0.0)':\n    dev: true\n";
         let p = parse_lockfile("pnpm-lock.yaml", text).unwrap();
+        assert_eq!(names(&p), ["lodash@4.17.15", "@scope/x@1.0.0"]);
+    }
+
+    #[test]
+    fn a_registry_url_with_a_telling_word_is_still_a_registry_and_git_deps_are_matched() {
+        let uv = "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { virtual = \".\" }\n\n[[package]]\nname = \"requests\"\nversion = \"2.0.0\"\nsource = { registry = \"https://artifactory.example/api/pypi/pypi-virtual/simple\" }\n\n[[package]]\nname = \"mylib\"\nversion = \"1.0.0\"\nsource = { editable = \"libs/mylib\" }\n\n[[package]]\nname = \"vendored\"\nversion = \"1.0.0\"\nsource = { directory = \"vendor/x\" }\n";
+        let p = parse_lockfile("uv.lock", uv).unwrap();
+        let local: Vec<(&str, bool)> = p.iter().map(|x| (x.name.as_str(), x.local)).collect();
         assert_eq!(
-            names(&p),
-            ["lodash@4.17.15", "@scope/x@1.0.0", "left-pad@1.3.0"]
+            local,
+            [
+                ("app", true),
+                ("requests", false),
+                ("mylib", true),
+                ("vendored", true)
+            ]
         );
+
+        let cargo = "version = 3\n\n[[package]]\nname = \"member\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"forked\"\nversion = \"1.2.3\"\nsource = \"git+https://github.com/x/forked?rev=abc#abc\"\n";
+        let p = parse_lockfile("Cargo.lock", cargo).unwrap();
+        assert!(p[0].local, "a workspace member has no source");
+        assert!(!p[1].local, "a git dependency is a package to match");
+    }
+
+    #[test]
+    fn pnpm_v5_keys_drop_the_peer_suffix_and_keep_scoped_names() {
+        let v5 = "lockfileVersion: 5.4\npackages:\n  /react-dom/17.0.2_react@17.0.2:\n    resolution: {integrity: sha512-AAAA}\n  /@babel/core/7.20.0_@babel+types@7.0.0:\n    dev: true\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-BBBB}\n";
+        let p = parse_lockfile("pnpm-lock.yaml", v5).unwrap();
+        let got: Vec<(&str, &str)> = p
+            .iter()
+            .map(|x| (x.name.as_str(), x.version.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("react-dom", "17.0.2"),
+                ("@babel/core", "7.20.0"),
+                ("lodash", "4.17.21")
+            ]
+        );
+        let v9 = "lockfileVersion: '9.0'\npackages:\n  react-dom@17.0.2(react@17.0.2):\n    resolution: {integrity: sha512-AAAA}\n  '@babel/core@7.20.0':\n    resolution: {integrity: sha512-BBBB}\n";
+        let p = parse_lockfile("pnpm-lock.yaml", v9).unwrap();
+        let got: Vec<(&str, &str)> = p
+            .iter()
+            .map(|x| (x.name.as_str(), x.version.as_str()))
+            .collect();
+        assert_eq!(got, [("react-dom", "17.0.2"), ("@babel/core", "7.20.0")]);
     }
 
     #[test]

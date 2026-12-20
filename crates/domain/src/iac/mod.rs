@@ -497,6 +497,8 @@ pub struct IacFinding {
     pub snippet: String,
     /// First line of the resource, document or build stage: where a block-wide ignore sits.
     pub scope_line: u32,
+    /// Line of the `penta:ignore` comment that silenced it; `None` for a finding that stands.
+    pub ignored_by: Option<u32>,
 }
 
 impl IacFinding {
@@ -533,11 +535,34 @@ pub struct IacOptions<'a> {
     pub today: &'a str,
 }
 
+/// One `penta:ignore` comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoreNote {
+    pub file: String,
+    pub line: u32,
+    /// The rule ids it names (`*` is every rule).
+    pub ids: Vec<String>,
+    /// It covers the whole file.
+    pub whole_file: bool,
+    pub silenced: usize,
+}
+
+impl IgnoreNote {
+    /// An ignore of every rule, or of a whole file: it hides more than one setting, so a
+    /// change that adds one deserves a look of its own.
+    #[must_use]
+    pub fn is_broad(&self) -> bool {
+        self.whole_file || self.ids.iter().any(|id| id == "*")
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IacReport {
     pub findings: Vec<IacFinding>,
     /// Findings an ignore comment silenced.
     pub suppressed: Vec<IacFinding>,
+    /// Every `penta:ignore` comment read, with how many findings it silenced.
+    pub ignores: Vec<IgnoreNote>,
     pub scanned: usize,
     pub skipped: Vec<(String, String)>,
     pub truncated: bool,
@@ -607,14 +632,15 @@ fn collect_ignores(kind: IacKind, text: &str) -> Vec<Ignore> {
 
 enum Silenced {
     No,
-    Yes,
+    /// Silenced by the ignore at this index.
+    Yes(usize),
     /// An ignore names the finding but its date has passed.
     Expired(String),
 }
 
 fn silenced(f: &IacFinding, ignores: &[Ignore], today: &str) -> Silenced {
     let mut expired = None;
-    for ig in ignores {
+    for (idx, ig) in ignores.iter().enumerate() {
         if !ig.ids.iter().any(|id| id == "*" || *id == f.rule_id) {
             continue;
         }
@@ -626,7 +652,7 @@ fn silenced(f: &IacFinding, ignores: &[Ignore], today: &str) -> Silenced {
         }
         match &ig.expires {
             Some(exp) if exp.as_str() < today => expired = Some(exp.clone()),
-            _ => return Silenced::Yes,
+            _ => return Silenced::Yes(idx),
         }
     }
     expired.map_or(Silenced::No, Silenced::Expired)
@@ -684,16 +710,41 @@ impl<'a> Sink<'a> {
             resource: resource.to_string(),
             snippet,
             scope_line: scope_line.max(1),
+            ignored_by: None,
         });
     }
 }
 
-/// Whether a name looks like it holds a credential.
+/// Whether a name looks like it holds a credential: it ends in a word that names one
+/// (`DB_PASSWORD`, `githubToken`, `AWS_SECRET_ACCESS_KEY`). A word inside a longer one
+/// (`TOKENIZERS_PARALLELISM`, `PASSENGER_ENV`) or a pointer to a secret (`SECRET_NAME`,
+/// `PASSWORD_FILE`) is not.
 pub(crate) fn is_secret_name(name: &str) -> bool {
-    static RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?i)(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)").ok()
-    });
-    RE.as_ref().is_some_and(|re| re.is_match(name))
+    let mut spaced = String::with_capacity(name.len() + 4);
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            spaced.push('_');
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        spaced.push(c.to_ascii_lowercase());
+    }
+    let words: Vec<&str> = spaced
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some((&last, before)) = words.split_last() else {
+        return false;
+    };
+    match last {
+        "password" | "passwd" | "pass" | "passphrase" | "secret" | "secrets" | "token"
+        | "tokens" | "credential" | "credentials" | "apikey" | "accesskey" | "privatekey" => true,
+        "key" => matches!(
+            before.last().copied(),
+            Some("api" | "access" | "private" | "secret" | "auth" | "signing" | "encryption")
+        ),
+        _ => false,
+    }
 }
 
 /// Check one file's text. `file` is its path (it picks the rule set); nothing is read from disk.
@@ -722,9 +773,14 @@ pub fn scan_text(file: &str, text: &str, options: IacOptions<'_>) -> IacReport {
     findings.dedup_by(|a, b| {
         a.rule_id == b.rule_id && a.start_line == b.start_line && a.resource == b.resource
     });
+    let mut silenced_by = vec![0_usize; ignores.len()];
     for mut f in findings {
         match silenced(&f, &ignores, options.today) {
-            Silenced::Yes => report.suppressed.push(f),
+            Silenced::Yes(idx) => {
+                silenced_by[idx] += 1;
+                f.ignored_by = ignores.get(idx).map(|ig| ig.line);
+                report.suppressed.push(f);
+            }
             Silenced::Expired(date) => {
                 f.message = format!("{} (the ignore for it expired on {date})", f.message);
                 report.findings.push(f);
@@ -732,6 +788,17 @@ pub fn scan_text(file: &str, text: &str, options: IacOptions<'_>) -> IacReport {
             Silenced::No => report.findings.push(f),
         }
     }
+    report.ignores = ignores
+        .iter()
+        .zip(silenced_by)
+        .map(|(ig, silenced)| IgnoreNote {
+            file: file.to_string(),
+            line: ig.line,
+            ids: ig.ids.clone(),
+            whole_file: ig.whole_file,
+            silenced,
+        })
+        .collect();
     report
 }
 
@@ -780,6 +847,7 @@ pub fn scan_files(
                     report.findings.push(f);
                 }
                 report.suppressed.extend(one.suppressed);
+                report.ignores.extend(one.ignores);
             }
             Err(CodeReviewError::FileTooLarge { limit, .. }) => report
                 .skipped
@@ -793,10 +861,10 @@ pub fn scan_files(
     report
 }
 
-/// The findings of `scan_text` that sit on the lines `first..=last`, for the diff hotspot
-/// ranking: the engine's reading replaces a guess at each changed line.
+/// `scan_text` with no expiry, for hotspot ranking: an ignore always counts there, and the
+/// report says which ones were used.
 #[must_use]
-pub fn hotspot_findings(file: &str, text: &str) -> Vec<IacFinding> {
+pub fn hotspot_scan(file: &str, text: &str) -> IacReport {
     scan_text(
         file,
         text,
@@ -804,7 +872,6 @@ pub fn hotspot_findings(file: &str, text: &str) -> Vec<IacFinding> {
             today: "0000-00-00",
         },
     )
-    .findings
 }
 
 #[cfg(test)]

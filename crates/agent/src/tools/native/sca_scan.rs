@@ -43,6 +43,12 @@ fn database_path(workspace: &Path, given: Option<&str>) -> Result<PathBuf, ToolE
         if !real.starts_with(&root) {
             return Err(invalid("'osv_db' leaves the workspace folder"));
         }
+        // The workspace root holds the store and the captures; it is never an advisory dump.
+        if real == root {
+            return Err(invalid(
+                "'osv_db' names the workspace folder itself; name the dump inside it",
+            ));
+        }
         return Ok(real);
     }
     Err(ToolError::Failed(
@@ -105,6 +111,7 @@ impl NativeEngine for ScaScan {
                     .map(|p| format!("{}/", p.trim_matches('/')))
                     .filter(|p| p != "/");
                 let mut files = Vec::new();
+                let mut unread: Vec<String> = Vec::new();
                 for path in repo.list_files(MAX_FILES).map_err(failed)? {
                     if cx.is_cancelled() {
                         break;
@@ -113,17 +120,22 @@ impl NativeEngine for ScaScan {
                     {
                         continue;
                     }
-                    if let Ok(text) = repo.read_file_to_string_with_limit(&path, MAX_LOCKFILE_BYTES)
-                    {
-                        files.push((path, text));
+                    match repo.read_file_to_string_with_limit(&path, MAX_LOCKFILE_BYTES) {
+                        Ok(text) => files.push((path, text)),
+                        Err(e) => unread.push(format!("{path}: {e}")),
                     }
                 }
                 if files.is_empty() {
-                    return Err(ToolError::Failed(
-                        "no lockfile found in the source folder".into(),
-                    ));
+                    return Err(ToolError::Failed(if unread.is_empty() {
+                        "no lockfile found in the source folder".to_string()
+                    } else {
+                        format!("no lockfile could be read: {}", unread.join("; "))
+                    }));
                 }
-                scan_lockfiles(cx.store, &files, &db, ts).map_err(ToolError::Failed)?
+                let mut report =
+                    scan_lockfiles(cx.store, &files, &db, ts).map_err(ToolError::Failed)?;
+                report.skipped.extend(unread);
+                report
             };
 
             let mut text = format!(
@@ -140,6 +152,12 @@ impl NativeEngine for ScaScan {
                     None => String::new(),
                 },
             );
+            if report.database_files_skipped > 0 {
+                text.push_str(&format!(
+                    " {} database file(s) could not be read and were left out.",
+                    report.database_files_skipped
+                ));
+            }
             if report.database_stale {
                 text.push_str(
                     " WARNING: the database is more than 30 days old; advisories published since are missing. Replace the dump.",

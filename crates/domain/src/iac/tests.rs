@@ -415,3 +415,124 @@ fn files_are_found_by_name() {
     assert_eq!(kind_of_path("k8s/a.yml"), Some(IacKind::Kubernetes));
     assert_eq!(kind_of_path("main.rs"), None);
 }
+
+#[test]
+fn the_report_says_which_ignore_silenced_what_and_marks_broad_ones() {
+    let docker = "# penta:ignore-file=*\n# penta:ignore=IAC-DOCKER-001\nFROM ubuntu:latest\nUSER app\nHEALTHCHECK CMD true\n";
+    let r = scan_text("Dockerfile", docker, TODAY);
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.suppressed.len(), 1);
+    // The first matching ignore in the file is the file-wide one.
+    assert_eq!(r.suppressed[0].ignored_by, Some(1));
+    assert_eq!(r.ignores.len(), 2);
+    assert!(r.ignores[0].is_broad() && r.ignores[0].whole_file && r.ignores[0].silenced == 1);
+    assert!(!r.ignores[1].is_broad() && r.ignores[1].silenced == 0);
+}
+
+#[test]
+fn only_names_that_end_in_a_credential_word_are_secrets() {
+    for secret in [
+        "DB_PASSWORD",
+        "password",
+        "githubToken",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "API_KEY",
+        "apiKey",
+        "SSH_PRIVATE_KEY",
+        "MYSQL_ROOT_PASSWORD",
+        "client-secret",
+    ] {
+        assert!(is_secret_name(secret), "{secret}");
+    }
+    for plain in [
+        "TOKENIZERS_PARALLELISM",
+        "PASSENGER_ENV",
+        "BYPASS_CACHE",
+        "SECRET_NAME",
+        "PASSWORD_FILE",
+        "PUBLIC_KEY",
+        "KEY",
+        "TOKEN_URL",
+        "NODE_ENV",
+    ] {
+        assert!(!is_secret_name(plain), "{plain}");
+    }
+    let r = scan_text(
+        "Dockerfile",
+        "FROM a:1\nENV TOKENIZERS_PARALLELISM=false\nUSER app\nHEALTHCHECK CMD true\n",
+        TODAY,
+    );
+    assert!(
+        r.findings.iter().all(|f| f.rule_id != "IAC-DOCKER-007"),
+        "{:?}",
+        r.findings
+    );
+}
+
+#[test]
+fn terraform_policy_and_key_rules_follow_the_statement_and_the_key_spec() {
+    let tf = r#"resource "aws_iam_policy" "split" {
+  policy = jsonencode({
+    Statement = [
+      { Effect = "Allow", Action = "*", Resource = "arn:aws:s3:::one" },
+      { Effect = "Allow", Action = "s3:GetObject", Resource = "*" },
+    ]
+  })
+}
+resource "aws_iam_policy" "admin_and_deny" {
+  policy = jsonencode({
+    Statement = [
+      { Effect = "Deny", Action = "iam:*", Resource = "*" },
+      { Effect = "Allow", Action = "*", Resource = "*" },
+    ]
+  })
+}
+resource "aws_iam_policy" "not_action" {
+  policy = jsonencode({
+    Statement = [{ Effect = "Allow", NotAction = "*", Resource = "*" }]
+  })
+}
+resource "aws_iam_policy" "json" {
+  policy = <<EOT
+{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}
+EOT
+}
+resource "aws_kms_key" "rsa" {
+  key_spec = "RSA_2048"
+}
+resource "aws_kms_key" "external" {
+  origin = "EXTERNAL"
+}
+resource "aws_kms_key" "plain" {
+  description = "x"
+}
+resource "aws_instance" "vm" {
+  ami = "ami-1"
+  metadata_options {
+    http_endpoint = "enabled"
+  }
+}
+resource "aws_instance" "off" {
+  ami = "ami-1"
+  metadata_options {
+    http_endpoint = "disabled"
+  }
+}
+"#;
+    let r = scan_text("p.tf", tf, TODAY);
+    let flagged = |rule: &str| -> Vec<&str> {
+        r.findings
+            .iter()
+            .filter(|f| f.rule_id == rule)
+            .map(|f| f.resource.as_str())
+            .collect()
+    };
+    // Only the policy with a single `* on *` Allow statement; a Deny elsewhere does not hide it.
+    assert_eq!(
+        flagged("IAC-TF-006"),
+        ["aws_iam_policy.admin_and_deny", "aws_iam_policy.json"]
+    );
+    assert_eq!(flagged("IAC-TF-009"), ["aws_kms_key.plain"]);
+    assert_eq!(flagged("IAC-TF-007"), ["aws_instance.vm"]);
+}

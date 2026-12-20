@@ -32,6 +32,8 @@ pub struct ScaReport {
     pub advisories_in_database: usize,
     /// Age of the database in days, from the newest file in it.
     pub database_age_days: Option<u64>,
+    /// Files of the database that could not be read and were left out.
+    pub database_files_skipped: usize,
     /// The database is older than [`STALE_AFTER_DAYS`]: new advisories are missing from it.
     pub database_stale: bool,
     pub findings_over_cap: usize,
@@ -243,6 +245,7 @@ fn match_packages(
         vulnerable_packages: vulnerable,
         advisories_in_database: db.len(),
         database_age_days: age,
+        database_files_skipped: db.skipped(),
         database_stale: age.is_some_and(|d| d > STALE_AFTER_DAYS),
         findings_over_cap,
         ingest,

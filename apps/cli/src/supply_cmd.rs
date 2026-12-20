@@ -97,19 +97,26 @@ pub fn sca_scan(workspace: &Path, project: &Path, osv_db: Option<&Path>) -> Resu
     let db = OsvDb::load(&db_path).map_err(|e| e.to_string())?;
     let repo = ConfinedRepo::open(project).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
     for path in repo.list_files(MAX_FILES).map_err(|e| e.to_string())? {
         if !is_lockfile(&path) {
             continue;
         }
-        if let Ok(text) = repo.read_file_to_string_with_limit(&path, MAX_LOCKFILE_BYTES) {
-            files.push((path, text));
+        match repo.read_file_to_string_with_limit(&path, MAX_LOCKFILE_BYTES) {
+            Ok(text) => files.push((path, text)),
+            Err(e) => unread.push(format!("{path}: {e}")),
         }
     }
     if files.is_empty() {
-        return Err(format!("no lockfile found under {}", project.display()));
+        return Err(if unread.is_empty() {
+            format!("no lockfile found under {}", project.display())
+        } else {
+            format!("no lockfile could be read: {}", unread.join("; "))
+        });
     }
     let ts = now_secs().saturating_mul(1000);
-    let report = scan_lockfiles(&store, &files, &db, ts)?;
+    let mut report = scan_lockfiles(&store, &files, &db, ts)?;
+    report.skipped.extend(unread);
     println!(
         "{} package(s) from {} lockfile(s); {} vulnerable; {} finding(s) added, {} already known.",
         report.packages,

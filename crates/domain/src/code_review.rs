@@ -35,6 +35,9 @@ const MAX_INSPECTED_LINE_BYTES: usize = 4_096;
 /// Maximum byte length stored for a hotspot evidence snippet.
 const MAX_SNIPPET_BYTES: usize = 200;
 
+/// Rationale of the line-keyword IaC hotspot.
+const IAC_LINE_RATIONALE: &str = "Permissive network, container privilege, or IAM wildcard policy";
+
 /// What git says about a folder's files ([`ConfinedRepo::git_status`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitMarks {
@@ -867,7 +870,43 @@ fn iac_hotspots(
     hotspots: &mut Vec<SecurityHotspot>,
     categories: &mut BTreeSet<HotspotCategory>,
 ) {
-    for f in crate::iac::hotspot_findings(file_path, text) {
+    let report = crate::iac::hotspot_scan(file_path, text);
+    // Ignore comments that hide more than one setting are a hotspot of their own: a change that
+    // adds one removes findings without a trace.
+    for note in report.ignores.iter().filter(|n| n.is_broad()) {
+        let line = first + note.line - 1;
+        if only.is_some_and(|set| !set.contains(&line)) || hotspots.len() >= MAX_HOTSPOTS_PER_FILE {
+            continue;
+        }
+        categories.insert(HotspotCategory::IaC);
+        hotspots.push(SecurityHotspot {
+            file_path: file_path.to_string(),
+            line,
+            category: HotspotCategory::IaC,
+            score: 75,
+            rationale: format!(
+                "Ignore comment silences {} infrastructure rule(s) ({} finding(s) hidden)",
+                if note.whole_file {
+                    "file-wide"
+                } else {
+                    "every"
+                },
+                note.silenced
+            ),
+            snippet: truncate_utf8(&note.ids.join(","), MAX_SNIPPET_BYTES).to_string(),
+        });
+    }
+    let engine_lines: BTreeSet<u32> = report
+        .findings
+        .iter()
+        .map(|f| first + f.start_line - 1)
+        .collect();
+    hotspots.retain(|h| {
+        !(h.category == HotspotCategory::IaC
+            && h.rationale == IAC_LINE_RATIONALE
+            && engine_lines.contains(&h.line))
+    });
+    for f in report.findings {
         if hotspots.len() >= MAX_HOTSPOTS_PER_FILE {
             break;
         }
@@ -1360,29 +1399,28 @@ fn detect_line_hotspots(
         );
     }
 
-    // 8. IaC & container privilege misconfigurations in files the IaC engine does not read
-    // (shell scripts, CI configuration); Dockerfiles, Kubernetes manifests and Terraform are
-    // checked by `crate::iac` and ranked through `iac_hotspots`.
-    if crate::iac::kind_of_path(path_lower).is_none()
-        && contains_any(
-            &lower,
-            &[
-                "0.0.0.0/0",
-                "privileged: true",
-                "hostnetwork: true",
-                "allowprivilegeescalation: true",
-                "chmod 777",
-                "public-read",
-                "\"action\": \"*\"",
-                "\"resource\": \"*\"",
-            ],
-        )
-    {
+    // 8. IaC & container privilege misconfigurations. A line the IaC engine also reports is
+    // dropped later in `iac_hotspots`, so the engine's reading wins where it read the file
+    // and this check still catches what it could not (a partial diff hunk, compose files,
+    // workflows, scripts).
+    if contains_any(
+        &lower,
+        &[
+            "0.0.0.0/0",
+            "privileged: true",
+            "hostnetwork: true",
+            "allowprivilegeescalation: true",
+            "chmod 777",
+            "public-read",
+            "\"action\": \"*\"",
+            "\"resource\": \"*\"",
+        ],
+    ) {
         sink.push(
             line_num,
             HotspotCategory::IaC,
             82,
-            "Permissive network, container privilege, or IAM wildcard policy",
+            IAC_LINE_RATIONALE,
             trimmed,
         );
     }

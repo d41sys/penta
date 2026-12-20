@@ -375,6 +375,23 @@ pub struct GateFilter {
 }
 
 impl GateFilter {
+    /// A severity list that holds nothing at or above the threshold can never fail the gate:
+    /// that is a typo, not a request, so it is refused instead of passing silently.
+    ///
+    /// # Errors
+    /// The message names the list and the threshold.
+    pub fn check_against(&self, threshold: SeverityThreshold) -> Result<(), String> {
+        if !self.severities.is_empty() && self.severities.iter().all(|s| *s < threshold) {
+            let listed: Vec<&str> = self.severities.iter().map(|s| s.as_str()).collect();
+            return Err(format!(
+                "--severity {} has nothing at or above --fail-on {}, so the gate could never fail",
+                listed.join(","),
+                threshold.as_str()
+            ));
+        }
+        Ok(())
+    }
+
     fn admits(&self, finding: &FindingRecord) -> bool {
         if !self.severities.is_empty() {
             match SeverityThreshold::parse_str(&finding.severity) {
@@ -2219,15 +2236,21 @@ mod tests {
         assert_eq!(both.breaching_finding_ids, ["crit-fix"]);
         assert_eq!(both.to_json()["excluded_by_filter"], 4);
 
-        // A severity list that does not reach the threshold cannot breach.
-        let lows_only = run(
-            GateFilter {
-                severities: vec![SeverityThreshold::Medium],
-                fixable_only: false,
-            },
-            SeverityThreshold::High,
+        // A severity list that does not reach the threshold could never fail: refused.
+        let lows_only = GateFilter {
+            severities: vec![SeverityThreshold::Medium, SeverityThreshold::Low],
+            fixable_only: false,
+        };
+        let refused = lows_only.check_against(SeverityThreshold::High);
+        assert!(
+            refused.is_err_and(|m| m.contains("--severity medium,low") && m.contains("--fail-on high")),
         );
-        assert!(!lows_only.breached);
+        assert!(lows_only.check_against(SeverityThreshold::Medium).is_ok());
+        assert!(
+            GateFilter::default()
+                .check_against(SeverityThreshold::Critical)
+                .is_ok()
+        );
     }
 
     #[test]

@@ -136,7 +136,8 @@ pub fn statements_from_store(store: &WorkspaceStore) -> Result<Vec<VexStatement>
             || review.is_some_and(|(v, _)| *v == crate::store::RefuteVerdict::Refute)
         {
             st.status = VexStatus::NotAffected;
-            st.justification = Some("vulnerable_code_not_in_execute_path".to_string());
+            // A failed reproduction does not show the code is out of the execute path, so no
+            // justification is claimed; the impact statement says what was observed.
             st.impact_statement = Some(
                 review
                     .map(|(_, reason)| reason.chars().take(500).collect::<String>())

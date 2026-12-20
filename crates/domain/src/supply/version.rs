@@ -318,11 +318,17 @@ fn maven_items(raw: &str) -> Result<Vec<MavenItem>, VersionParseError> {
             items[i] = MavenItem::Text(long.to_string());
         }
     }
-    while matches!(items.last(), Some(MavenItem::Int(0))) {
-        items.pop();
-    }
     while matches!(items.last(), Some(MavenItem::Text(t)) if maven_rank(t).0 == 5) {
         items.pop();
+    }
+    // Zeros end a version (`1.0` is `1`) and end the part before a qualifier
+    // (`1.0.0-beta1` is `1-beta1`), as in Maven's `ComparableVersion`.
+    for i in (0..items.len()).rev() {
+        if matches!(items[i], MavenItem::Int(0))
+            && !matches!(items.get(i + 1), Some(MavenItem::Int(_)))
+        {
+            items.remove(i);
+        }
     }
     if items.is_empty() {
         items.push(MavenItem::Int(0));
@@ -373,6 +379,10 @@ fn gem_segments(raw: &str) -> Result<Vec<MavenItem>, VersionParseError> {
                 });
                 cur.clear();
             }
+            // `1.0-1` is `1.0.pre.1` to RubyGems.
+            if ch == '-' {
+                out.push(MavenItem::Text("pre".to_string()));
+            }
             continue;
         }
         if !ch.is_ascii_alphanumeric() {
@@ -390,6 +400,19 @@ fn gem_segments(raw: &str) -> Result<Vec<MavenItem>, VersionParseError> {
         digits = d;
         cur.push(ch);
     }
+    // Canonical form: zeros end the release part and the pre-release part alike.
+    let split = out
+        .iter()
+        .position(|i| matches!(i, MavenItem::Text(_)))
+        .unwrap_or(out.len());
+    let mut pre = out.split_off(split);
+    while matches!(out.last(), Some(MavenItem::Int(0))) {
+        out.pop();
+    }
+    while matches!(pre.last(), Some(MavenItem::Int(0))) {
+        pre.pop();
+    }
+    out.extend(pre);
     Ok(out)
 }
 
@@ -674,6 +697,10 @@ mod tests {
         assert_eq!(cmp(VersionScheme::Maven, "1.0-ga", "1.0"), Equal);
         assert_eq!(cmp(VersionScheme::Maven, "1.0.0-RELEASE", "1"), Equal);
         assert_eq!(cmp(VersionScheme::Maven, "2.9.10.1", "2.9.10"), Greater);
+        // Zeros before a qualifier do not count.
+        assert_eq!(cmp(VersionScheme::Maven, "1.0.0-beta1", "1.0-beta1"), Equal);
+        assert_eq!(cmp(VersionScheme::Maven, "1.0.0-beta1", "1-beta1"), Equal);
+        assert_eq!(cmp(VersionScheme::Maven, "1.0.0-beta1", "1.0.1"), Less);
     }
 
     #[test]
@@ -683,6 +710,13 @@ mod tests {
             &["1.0.a", "1.0.rc1", "1.0", "1.0.1", "1.10"],
         );
         assert_eq!(cmp(VersionScheme::RubyGems, "1.0", "1.0.0"), Equal);
+        assert_eq!(cmp(VersionScheme::RubyGems, "1.0.pre", "1.0.0.pre"), Equal);
+        assert_eq!(
+            cmp(VersionScheme::RubyGems, "1.0.0-pre1", "1.0.0.pre.pre1"),
+            Equal
+        );
+        assert_eq!(cmp(VersionScheme::RubyGems, "1.0-1", "1.0.pre.1"), Equal);
+        assert_eq!(cmp(VersionScheme::RubyGems, "1.0-1", "1.0"), Less);
     }
 
     #[test]
