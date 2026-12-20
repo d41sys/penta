@@ -759,6 +759,11 @@ const BLOB_REFERENCES: [(&str, &str); 7] = [
     ("organizer_items", "response_blob_hash"),
 ];
 
+/// The `workspace_kv` key prefix under which the agent's spilled tool output and screenshots
+/// name their blob (`agent_output:<hash>`), so a storage clean-up leaves them for the handles
+/// the agent gave out.
+const AGENT_OUTPUT_KV_PREFIX: &str = "agent_output:";
+
 /// The query listing every hash `table.column` names.
 fn blob_reference_query((table, column): (&str, &str)) -> String {
     format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL")
@@ -2577,6 +2582,16 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Record that the agent handed out a handle to the blob `hash` (a spilled tool result or a
+    /// screenshot), so storage clean-up keeps it.
+    pub fn keep_agent_output(&self, hash: &str, updated_at_ms: i64) -> Result<(), StoreError> {
+        self.set_kv(
+            &format!("{AGENT_OUTPUT_KV_PREFIX}{hash}"),
+            "agent output",
+            updated_at_ms,
+        )
+    }
+
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
         let conn = self
             .conn
@@ -4312,6 +4327,14 @@ pub(crate) fn referenced_blob_hashes_in(conn: &Connection) -> Result<HashSet<Str
             set.insert(row?);
         }
     }
+    let mut stmt =
+        conn.prepare("SELECT key FROM workspace_kv WHERE key LIKE 'agent\\_output:%' ESCAPE '\\'")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        if let Some(hash) = row?.strip_prefix(AGENT_OUTPUT_KV_PREFIX) {
+            set.insert(hash.to_string());
+        }
+    }
     Ok(set)
 }
 
@@ -4378,6 +4401,11 @@ fn orphaned_blobs(tx: &rusqlite::Transaction<'_>) -> Result<Vec<String>, StoreEr
             [],
         )?;
     }
+    tx.execute(
+        "DELETE FROM temp.held_blobs
+         WHERE EXISTS (SELECT 1 FROM workspace_kv WHERE key = ?1 || held_blobs.h)",
+        [AGENT_OUTPUT_KV_PREFIX],
+    )?;
     let orphaned = {
         let mut stmt = tx.prepare("SELECT h FROM temp.held_blobs ORDER BY h")?;
         stmt.query_map([], |row| row.get(0))?

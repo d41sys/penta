@@ -583,6 +583,28 @@ impl BrowserPage {
             .await;
     }
 
+    /// Close every other tab of the browser (a popup or a `target=_blank` link opens one);
+    /// returns how many it closed.
+    pub async fn close_other_tabs(&self) -> Result<usize, BrowserError> {
+        let targets = self
+            .browser
+            .cdp
+            .call(None, "Target.getTargets", json!({}))
+            .await?;
+        let mut closed = 0;
+        for info in targets["targetInfos"].as_array().into_iter().flatten() {
+            let id = info["targetId"].as_str().unwrap_or_default();
+            if info["type"] == "page" && !id.is_empty() && id != self.target_id {
+                self.browser
+                    .cdp
+                    .call(None, "Target.closeTarget", json!({ "targetId": id }))
+                    .await?;
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    }
+
     /// Close the tab; dropping the page closes the browser.
     pub async fn close(self) {
         let _ = self

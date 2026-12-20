@@ -1,12 +1,12 @@
 //! Long tool results. A result over [`SPILL_ABOVE_BYTES`] is kept whole in the workspace blob
 //! store and the model gets its head, its tail and a handle; `read_output` pages the rest.
 
-use domain::BlobStore;
+use domain::{BlobStore, WorkspaceStore};
 use plugins::{ToolCx, ToolDescriptor, ToolEffect, ToolFuture, ToolOrigin, ToolOutput};
 use policy::{ActionRisk, EffectClass};
 use serde_json::{Value, json};
 
-use super::{NativeEngine, clip, failed, int_arg, invalid, str_arg};
+use super::{NativeEngine, clip, failed, int_arg, invalid, now_ms, str_arg};
 
 /// A result longer than this is spilled.
 pub(crate) const SPILL_ABOVE_BYTES: usize = 16 * 1024;
@@ -42,13 +42,18 @@ fn ceil_boundary(text: &str, mut at: usize) -> usize {
 /// the model sees instead: the head, the tail and the handle `read_output` takes. `None` when
 /// the text fits, or the store refused it (the caller then keeps the text as it is).
 #[must_use]
-pub(crate) fn spill_oversized(blobs: &BlobStore, text: &str) -> Option<String> {
+pub(crate) fn spill_oversized(
+    store: &WorkspaceStore,
+    blobs: &BlobStore,
+    text: &str,
+) -> Option<String> {
     if text.len() <= SPILL_ABOVE_BYTES {
         return None;
     }
     let kept = &text[..floor_boundary(text, MAX_SPILLED_BYTES)];
     let pin = domain::blobs::pin();
     let hash = blobs.put(kept.as_bytes(), &pin).ok()?;
+    store.keep_agent_output(&hash, now_ms()).ok()?;
     drop(pin);
     let head_end = floor_boundary(kept, HEAD_BYTES);
     let tail_start = ceil_boundary(kept, kept.len().saturating_sub(TAIL_BYTES));
@@ -123,8 +128,15 @@ impl NativeEngine for ReadOutput {
             let bytes = blobs
                 .get(hash)
                 .map_err(|e| failed(format!("no spilled output under that handle: {e}")))?;
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Ok(ToolOutput::text(format!(
+                    "image output: a PNG screenshot of {} bytes. It is a picture, not text, so there is nothing to \
+                     page; read the page with browser_session actions `text` or `eval` instead.",
+                    bytes.len()
+                )));
+            }
             let Ok(text) = std::str::from_utf8(&bytes) else {
-                // Not text (a screenshot): a page of hex.
+                // Not text and not a picture: a page of hex.
                 let start = offset.min(bytes.len());
                 let end = start
                     .saturating_add(limit.min(MAX_BINARY_PAGE_BYTES))
@@ -197,7 +209,14 @@ mod tests {
     #[test]
     fn short_text_is_not_spilled() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, blobs) = store()?;
-        assert!(spill_oversized(&blobs, &"x".repeat(SPILL_ABOVE_BYTES)).is_none());
+        assert!(
+            spill_oversized(
+                &WorkspaceStore::open_in_memory()?,
+                &blobs,
+                &"x".repeat(SPILL_ABOVE_BYTES)
+            )
+            .is_none()
+        );
         Ok(())
     }
 
@@ -208,7 +227,8 @@ mod tests {
         let text: String = (0..40_000)
             .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap_or(0)))
             .collect();
-        let shown = spill_oversized(&blobs, &text).ok_or("not spilled")?;
+        let ws = WorkspaceStore::open_in_memory()?;
+        let shown = spill_oversized(&ws, &blobs, &text).ok_or("not spilled")?;
         assert!(shown.len() < 12 * 1024, "{}", shown.len());
         assert!(shown.starts_with(&text[..100]));
         assert!(shown.contains(&text[text.len() - 100..]));
@@ -219,6 +239,8 @@ mod tests {
             .ok_or("no handle")?;
         let hash = hash_of_handle(handle).ok_or("bad handle")?;
         assert_eq!(blobs.get(hash)?, text.as_bytes());
+        // The store names it, so a storage clean-up keeps what the handle points at.
+        assert!(ws.referenced_blob_hashes()?.contains(hash));
         Ok(())
     }
 

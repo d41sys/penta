@@ -22,6 +22,80 @@ const HITS_LISTED: usize = 20;
 
 pub(super) struct BrowserXssCheck;
 
+/// A browser's way to the proxy: a route of its own, tagged with the job, on which the proxy
+/// refuses what is out of scope (the shared listener may let it pass). Dropping it closes the
+/// route.
+pub(super) struct BrowserRoute {
+    pub proxy_url: String,
+    _guards: Vec<Box<dyn Send + Sync>>,
+}
+
+/// Stops a forwarding task when dropped.
+struct StopOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A loopback port the browser can use that forwards to the job's socket (Linux routes are
+/// a Unix socket, which a browser cannot name).
+#[cfg(unix)]
+async fn loopback_for(socket: std::path::PathBuf) -> Result<(String, StopOnDrop), ToolError> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(failed)?;
+    let addr = listener.local_addr().map_err(failed)?;
+    let task = tokio::spawn(async move {
+        let _ = policy::egress_relay::serve(listener, socket).await;
+    });
+    Ok((format!("http://{addr}"), StopOnDrop(task)))
+}
+
+#[cfg(not(unix))]
+async fn loopback_for(_socket: std::path::PathBuf) -> Result<(String, StopOnDrop), ToolError> {
+    Err(failed("this host cannot give a browser a confined route"))
+}
+
+/// Make the browser's route for job `job_id`. A browser never uses the shared listener: it
+/// follows redirects and loads subresources the agent never named, and only a route of its
+/// own makes the proxy refuse those that leave the scope. Without one the browser does not
+/// start.
+pub(super) async fn browser_route(
+    cx: &ToolCx<'_>,
+    job_id: &str,
+) -> Result<BrowserRoute, ToolError> {
+    let egress = cx.job_egress.as_ref().ok_or_else(|| {
+        failed(
+            "this host gives agent tools no per-job proxy route, and the browser follows links and loads resources the scope check cannot see ahead of time, so it is not started",
+        )
+    })?;
+    let route = egress.route(job_id).await.ok_or_else(|| {
+        failed(
+            "the Penta proxy could not make a route for the browser (is it running?), so it is not started",
+        )
+    })?;
+    let mut guards = vec![route.guard];
+    let socket = route
+        .confinement
+        .as_ref()
+        .and_then(|c| c.host_socket.clone());
+    let proxy_url = if let Some(socket) = socket {
+        let (url, stop) = loopback_for(socket).await?;
+        guards.push(Box::new(stop));
+        url
+    } else if route.proxy_url.is_empty() {
+        return Err(failed("the proxy route has no address for the browser"));
+    } else {
+        route.proxy_url
+    };
+    Ok(BrowserRoute {
+        proxy_url,
+        _guards: guards,
+    })
+}
+
 /// The browser's proxy flags: everything, loopback targets included, goes through the proxy.
 /// The one certificate authority the browser trusts beyond its own store is the proxy's, named by
 /// the hash of its public key; certificate errors are never ignored in general.
@@ -79,12 +153,7 @@ impl NativeEngine for BrowserXssCheck {
             for seed in &seeds {
                 require_in_scope(cx, seed, ActionRisk::Active)?;
             }
-            let proxy = cx.proxy_url.ok_or_else(|| {
-                ToolError::Failed(
-                    "the Penta proxy is not running; the browser check sends all its traffic through it so every request is recorded and scope-checked, so start the proxy first"
-                        .into(),
-                )
-            })?;
+            let route = browser_route(cx, &format!("browser-xss-{}", now_ms())).await?;
             let executable = find_chromium().ok_or_else(|| {
                 ToolError::Failed(
                     "no Chrome, Chromium, Edge or Brave browser is installed on this machine"
@@ -106,7 +175,7 @@ impl NativeEngine for BrowserXssCheck {
             let browser = Browser::launch(
                 &executable,
                 &profile,
-                &browser_flags(proxy, cx.proxy_ca_spki),
+                &browser_flags(&route.proxy_url, cx.proxy_ca_spki),
             )
             .await
             .map_err(failed)?

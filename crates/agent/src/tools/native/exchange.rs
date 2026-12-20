@@ -7,7 +7,7 @@ use plugins::{
     TargetKind, TargetParam, ToolCx, ToolDescriptor, ToolEffect, ToolError, ToolFuture, ToolOrigin,
     ToolOutput,
 };
-use policy::{ActionRisk, EffectClass};
+use policy::{ActionRisk, EffectAction, EffectClass, ToolAction, evaluate_effect};
 use proxy::{ReplayOptions, ToolSource, replay_with_options};
 use serde_json::{Value, json};
 
@@ -250,6 +250,7 @@ impl NativeEngine for ExchangeReplay {
         Box::pin(async move {
             let id = id_arg(args)?;
             let mut req = request_of_traffic(cx, id)?;
+            let stored_origin = origin_of(&req.url);
             if let Some(method) = opt_str_arg(args, "method")? {
                 let method = method.trim().to_ascii_uppercase();
                 if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -269,7 +270,42 @@ impl NativeEngine for ExchangeReplay {
             if let Some(body) = opt_str_arg(args, "body")? {
                 req.body = body.as_bytes().to_vec();
             }
+            // Stored credentials belong to the server they came from.
+            let mut dropped = Vec::new();
+            if origin_of(&req.url) != stored_origin {
+                for name in ["cookie", "authorization", "proxy-authorization"] {
+                    if req.headers.remove(name) > 0 {
+                        dropped.push(name);
+                    }
+                }
+            }
             require_in_scope(cx, &req.url, ActionRisk::from_http_method(&req.method))?;
+
+            // What goes out is judged like an `http_request` of the same line: a stored
+            // DELETE, a method override or a destructive path is blocked or asked about here,
+            // whatever the tool's own class.
+            let sent_headers: Vec<(String, String)> = req
+                .headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect();
+            let verdict = evaluate_effect(
+                &ToolAction::Http {
+                    method: &req.method,
+                    url: &req.url,
+                    headers: &sent_headers,
+                    body: (!req.body.is_empty()).then_some(req.body.as_slice()),
+                },
+                cx.effects,
+                cx.policy,
+            );
+            match verdict.action {
+                EffectAction::Block => return Err(ToolError::PolicyDenied(verdict.reason)),
+                EffectAction::Ask if !cx.approved => {
+                    return Err(ToolError::ApprovalRequired(verdict.reason));
+                }
+                EffectAction::Ask | EffectAction::Allow => {}
+            }
 
             let host = reqwest::Url::parse(&req.url)
                 .ok()
@@ -307,18 +343,36 @@ impl NativeEngine for ExchangeReplay {
                 .is_ok();
             let snippet: String = resp.body_utf8.chars().take(2048).collect();
             Ok(ToolOutput::text(clip(format!(
-                "traffic_id={} (repeats {id}{}) status={} duration_ms={}\n{snippet}",
+                "traffic_id={} (repeats {id}{}{}) status={} duration_ms={}\n{snippet}",
                 resp.traffic_id,
                 if annotated {
                     ""
                 } else {
                     ", annotation not saved"
                 },
+                if dropped.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", the address is on another host so the stored {} header was not sent",
+                        dropped.join(" and ")
+                    )
+                },
                 resp.status_code,
                 resp.duration_ms,
             ))))
         })
     }
+}
+
+/// Scheme, host and port of an address: what a credential is tied to.
+fn origin_of(url: &str) -> Option<(String, String, Option<u16>)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    Some((
+        parsed.scheme().to_string(),
+        parsed.host_str()?.to_ascii_lowercase(),
+        parsed.port_or_known_default(),
+    ))
 }
 
 #[cfg(test)]

@@ -8,11 +8,12 @@
 //! ends it.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use plugins::{
-    TargetKind, TargetParam, ToolCx, ToolDescriptor, ToolEffect, ToolError, ToolFuture, ToolOrigin,
-    ToolOutput,
+    JobEgress, TargetKind, TargetParam, ToolCx, ToolDescriptor, ToolEffect, ToolError, ToolFuture,
+    ToolOrigin, ToolOutput,
 };
 use policy::{ActionRisk, EffectClass};
 use proxy::browser::{Browser, BrowserError, BrowserPage, find_chromium};
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use url::Url;
 
-use super::browser_xss::browser_flags;
+use super::browser_xss::{BrowserRoute, browser_flags, browser_route};
 use super::{NativeEngine, clip, failed, invalid, now_ms, opt_str_arg, require_in_scope, str_arg};
 
 const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,10 +37,21 @@ impl Drop for ProfileDir {
     }
 }
 
-/// The open tab. `page` is declared first so the browser ends before its profile is removed.
+/// The open tab. `page` is declared first so the browser ends before its route and its
+/// profile go. `egress` and `ca_spki` say what it was started with: a run that brings other
+/// ones gets a new browser.
 struct Open {
     page: BrowserPage,
+    _route: BrowserRoute,
     _profile: ProfileDir,
+    egress: Arc<dyn JobEgress>,
+    ca_spki: Option<String>,
+}
+
+impl Open {
+    fn is_for(&self, egress: Option<&Arc<dyn JobEgress>>, ca_spki: Option<&str>) -> bool {
+        egress.is_some_and(|e| Arc::ptr_eq(e, &self.egress)) && self.ca_spki.as_deref() == ca_spki
+    }
 }
 
 #[derive(Default)]
@@ -81,8 +93,11 @@ fn page_may_stay(cx: &ToolCx<'_>, url: &str) -> Result<(), ToolError> {
     }
 }
 
-/// After a step that can move the page: if it is somewhere it may not be, leave it.
+/// If the page is somewhere it may not be, leave it; and shut any other tab (a popup or a
+/// `target=_blank` link opens one). Run before a step acts on the page and after one that can
+/// move it.
 async fn keep_in_scope(page: &mut BrowserPage, cx: &ToolCx<'_>) -> Result<String, ToolError> {
+    page.close_other_tabs().await.map_err(protocol)?;
     let url = page.url().await.map_err(protocol)?;
     match page_may_stay(cx, &url) {
         Ok(()) => Ok(url),
@@ -102,11 +117,10 @@ async fn keep_in_scope(page: &mut BrowserPage, cx: &ToolCx<'_>) -> Result<String
 }
 
 async fn launch(cx: &ToolCx<'_>) -> Result<Open, ToolError> {
-    let proxy = cx.proxy_url.ok_or_else(|| {
-        failed(
-            "the Penta proxy is not running; the browser sends all its traffic through it so every request is recorded and scope-checked, so start the proxy first",
-        )
+    let egress = cx.job_egress.clone().ok_or_else(|| {
+        failed("this host gives agent tools no per-job proxy route, so the browser is not started")
     })?;
+    let route = browser_route(cx, &format!("browser-session-{}", now_ms())).await?;
     let executable = find_chromium().ok_or_else(|| {
         failed("no Chrome, Chromium, Edge or Brave browser is installed on this machine")
     })?;
@@ -118,7 +132,7 @@ async fn launch(cx: &ToolCx<'_>) -> Result<Open, ToolError> {
     let browser = Browser::launch(
         &executable,
         &profile.0,
-        &browser_flags(proxy, cx.proxy_ca_spki),
+        &browser_flags(&route.proxy_url, cx.proxy_ca_spki),
     )
     .await
     .map_err(protocol)?
@@ -126,7 +140,10 @@ async fn launch(cx: &ToolCx<'_>) -> Result<Open, ToolError> {
     let page = BrowserPage::open(browser).await.map_err(protocol)?;
     Ok(Open {
         page,
+        _route: route,
         _profile: profile,
+        egress,
+        ca_spki: cx.proxy_ca_spki.map(str::to_string),
     })
 }
 
@@ -145,8 +162,8 @@ impl NativeEngine for BrowserSession {
                           starts the browser), `click` (`selector`, a CSS selector), `fill` (`selector` and `value`), `eval` \
                           (`expression`, run in the page, returns its value: use it to read a token or a DOM value), `text` (the \
                           visible text), `screenshot` (a PNG stored in the workspace; returns its handle) and `close`. The page \
-                          keeps its cookies and state between calls. All traffic goes through the Penta proxy and shows in \
-                          History; a step that leaves the scope sends the page back to blank. Needs the proxy running and \
+                          keeps its cookies and state between calls. All traffic goes through a route of its own to the Penta proxy, which refuses what is out of scope, and shows in \
+                          History; a step that finds the page out of scope sends it back to blank, and extra tabs are closed. Needs the proxy running and \
                           Chrome, Chromium, Edge or Brave installed."
                 .to_string(),
             input_schema: json!({
@@ -188,6 +205,14 @@ impl NativeEngine for BrowserSession {
                     None => ToolOutput::text("no browser was open"),
                 });
             }
+            if slot
+                .as_ref()
+                .is_some_and(|open| !open.is_for(cx.job_egress.as_ref(), cx.proxy_ca_spki))
+                && let Some(stale) = slot.take()
+            {
+                // Another run or another proxy: its cookies and its route are not this one's.
+                stale.page.close().await;
+            }
             if action == "navigate" {
                 let url = str_arg(args, "url")?;
                 if !Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
@@ -202,6 +227,9 @@ impl NativeEngine for BrowserSession {
                 .as_mut()
                 .ok_or_else(|| failed("no page is open; start with action 'navigate' and a url"))?;
             let page = &mut open.page;
+            if action != "navigate" {
+                keep_in_scope(page, cx).await?;
+            }
             let text = match action {
                 "navigate" => {
                     page.navigate(str_arg(args, "url")?, NAVIGATE_TIMEOUT)
@@ -228,6 +256,7 @@ impl NativeEngine for BrowserSession {
                     if !page.fill(selector, value).await.map_err(protocol)? {
                         return Err(failed(format!("nothing matches the selector '{selector}'")));
                     }
+                    keep_in_scope(page, cx).await?;
                     format!("filled '{selector}'")
                 }
                 "eval" => {
@@ -249,10 +278,14 @@ impl NativeEngine for BrowserSession {
                     let png = page.screenshot().await.map_err(protocol)?;
                     let pin = domain::blobs::pin();
                     let hash = blobs.put(&png, &pin).map_err(failed)?;
+                    cx.store
+                        .keep_agent_output(&hash, now_ms())
+                        .map_err(failed)?;
                     drop(pin);
                     let size = png_size(&png).map_or(String::new(), |(w, h)| format!(", {w}x{h}"));
                     format!(
-                        "screenshot stored: PNG, {} bytes{size}, handle out-{hash}",
+                        "screenshot stored as an image: PNG, {} bytes{size}, handle out-{hash}. It is a picture, not text: \
+                         read_output cannot show its contents, so use `text` or `eval` to read the page.",
                         png.len()
                     )
                 }

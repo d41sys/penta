@@ -48,16 +48,22 @@ async fn network_for(
     let Some(proxy) = cx.proxy_url else {
         return (Network::Off("the Penta proxy is not running"), None);
     };
-    if let Some(egress) = &cx.job_egress
-        && let Some(route) = egress.route(job_id).await
-    {
-        return (
-            Network::ProxyOnly {
-                proxy_url: route.proxy_url,
-                confinement: route.confinement,
-            },
-            Some(route.guard),
-        );
+    if let Some(egress) = &cx.job_egress {
+        // A host that routes jobs but cannot make this one's route leaves the command offline;
+        // the shared listener may let an out-of-scope request through.
+        return match egress.route(job_id).await {
+            Some(route) => (
+                Network::ProxyOnly {
+                    proxy_url: route.proxy_url,
+                    confinement: route.confinement,
+                },
+                Some(route.guard),
+            ),
+            None => (
+                Network::Off("the proxy could not make a route for this command"),
+                None,
+            ),
+        };
     }
     match backend {
         SandboxBackend::MacOsSeatbelt if loopback_proxy_port(proxy).is_some() => (

@@ -2642,7 +2642,7 @@ pub async fn run_autonomous_loop_with_options(
             // The model keeps the head and tail of a very long result and pages the rest with
             // `read_output`; the scan above already saw all of it.
             if let Some(blobs) = ctx.blobs
-                && let Some(spilled) = crate::tools::spill_oversized(blobs, &result_text)
+                && let Some(spilled) = crate::tools::spill_oversized(ctx.store, blobs, &result_text)
             {
                 result_text = spilled;
             }

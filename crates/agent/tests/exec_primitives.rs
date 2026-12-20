@@ -18,7 +18,10 @@ use domain::{
     BlobStore, EventBus, HeaderList, TrafficRecord, TrafficScheme, TrafficState, TrafficTool,
     WorkspaceStore,
 };
-use plugins::{CompositeHost, ToolCx, ToolDescriptor, ToolError, ToolFuture, ToolHost, ToolOutput};
+use plugins::{
+    CompositeHost, JobEgress, JobRoute, ToolCx, ToolDescriptor, ToolError, ToolFuture, ToolHost,
+    ToolOutput,
+};
 use policy::{EffectRules, EgressPacer, NoiseProfile, ScopePolicy};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -59,6 +62,52 @@ struct Fixture {
     pacer: EgressPacer,
     effects: EffectRules,
     proxy_url: Option<String>,
+    ca_spki: Option<String>,
+    egress: Option<Arc<dyn JobEgress>>,
+}
+
+/// Routes a job through the running proxy on a port or socket of its own, as the desktop does.
+struct ProxyEgress(proxy::RunningProxy, PathBuf);
+
+impl JobEgress for ProxyEgress {
+    fn route<'a>(
+        &'a self,
+        job_id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Option<JobRoute>> + Send + 'a>> {
+        Box::pin(async move {
+            let helper = std::env::current_exe().ok()?;
+            let egress = self
+                .0
+                .confine_job(
+                    policy::EgressTag {
+                        job_id: job_id.to_string(),
+                        tool_call_id: None,
+                    },
+                    &[],
+                    &self.1,
+                    &helper,
+                )
+                .await
+                .ok()?;
+            Some(JobRoute {
+                proxy_url: egress.proxy_url,
+                confinement: egress.confinement,
+                guard: Box::new(egress.socket),
+            })
+        })
+    }
+}
+
+/// A host that routes jobs but cannot make a route.
+struct NoRoute;
+
+impl JobEgress for NoRoute {
+    fn route<'a>(
+        &'a self,
+        _job_id: &'a str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Option<JobRoute>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
 }
 
 impl Fixture {
@@ -72,6 +121,8 @@ impl Fixture {
             pacer: EgressPacer::from_profile(NoiseProfile::Off),
             effects: EffectRules::default(),
             proxy_url: None,
+            ca_spki: None,
+            egress: None,
         })
     }
 
@@ -85,11 +136,11 @@ impl Fixture {
             workspace: Some(self.dir.path()),
             repo_root: None,
             proxy_url: self.proxy_url.as_deref(),
-            proxy_ca_spki: None,
+            proxy_ca_spki: self.ca_spki.as_deref(),
             effects: &self.effects,
             approved,
             cancel: None,
-            job_egress: None,
+            job_egress: self.egress.clone(),
         }
     }
 
@@ -424,6 +475,105 @@ async fn exchange_replay_refuses_a_stored_url_that_is_out_of_scope() -> TestResu
         .await?;
     assert!(moved.text.contains("status=200"), "{}", moved.text);
     assert_eq!(seen.lock().map_err(|e| e.to_string())?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exchange_replay_applies_the_engagement_s_destructive_block() -> TestResult {
+    let fx = Fixture::new("replaydelete")?;
+    let (port, seen) = recording_target().await?;
+    let policy = loopback_scope();
+    let cx = fx.cx(&policy, true);
+    let stored_delete = fx.seed(
+        "DELETE",
+        &format!("127.0.0.1:{port}"),
+        "/api/users/7",
+        (&headers(&[]), b""),
+        (200, &headers(&[]), b""),
+    )?;
+    let stored_get = fx.seed(
+        "GET",
+        &format!("127.0.0.1:{port}"),
+        "/api/users/7",
+        (&headers(&[]), b""),
+        (200, &headers(&[]), b""),
+    )?;
+    let tools = NativeTools::new();
+    // A stored DELETE, an edit to DELETE and a method override are all destructive.
+    for args in [
+        json!({ "id": stored_delete }),
+        json!({ "id": stored_get, "method": "DELETE" }),
+        json!({ "id": stored_get, "method": "POST", "set_headers": { "X-HTTP-Method-Override": "DELETE" } }),
+    ] {
+        let r = tools.call("exchange_replay", &args, &cx).await;
+        assert!(
+            matches!(r, Err(ToolError::PolicyDenied(_))),
+            "{args}: {r:?}"
+        );
+    }
+    assert!(seen.lock().map_err(|e| e.to_string())?.is_empty());
+    // A plain GET is not destructive: it is sent.
+    let ok = tools
+        .call("exchange_replay", &json!({ "id": stored_get }), &cx)
+        .await?;
+    assert!(ok.text.contains("status=200"), "{}", ok.text);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exchange_replay_to_another_host_leaves_the_stored_credentials_behind() -> TestResult {
+    let fx = Fixture::new("replaycreds")?;
+    let (port, seen) = recording_target().await?;
+    let policy = ScopePolicy::new(
+        vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        Vec::new(),
+        true,
+    );
+    let cx = fx.cx(&policy, true);
+    let id = fx.seed(
+        "GET",
+        &format!("127.0.0.1:{port}"),
+        "/me",
+        (
+            &headers(&[
+                ("cookie", "sid=abc"),
+                ("authorization", "Bearer t"),
+                ("x-keep", "1"),
+            ]),
+            b"",
+        ),
+        (200, &headers(&[]), b""),
+    )?;
+    let tools = NativeTools::new();
+    let same = tools
+        .call("exchange_replay", &json!({ "id": id }), &cx)
+        .await?;
+    assert!(!same.text.contains("another host"), "{}", same.text);
+    let moved = tools
+        .call(
+            "exchange_replay",
+            &json!({ "id": id, "url": format!("http://localhost:{port}/me") }),
+            &cx,
+        )
+        .await?;
+    assert!(moved.text.contains("another host"), "{}", moved.text);
+    let requests = seen.lock().map_err(|e| e.to_string())?.clone();
+    let (first, second) = (
+        requests
+            .first()
+            .ok_or("no first request")?
+            .to_ascii_lowercase(),
+        requests
+            .get(1)
+            .ok_or("no second request")?
+            .to_ascii_lowercase(),
+    );
+    assert!(first.contains("cookie: sid=abc") && first.contains("authorization: bearer t"));
+    assert!(
+        !second.contains("cookie:") && !second.contains("authorization:"),
+        "{second}"
+    );
+    assert!(second.contains("x-keep: 1"), "{second}");
     Ok(())
 }
 
@@ -793,6 +943,31 @@ async fn shell_is_confined_to_its_scratch_folder_and_the_network() -> TestResult
 }
 
 #[tokio::test]
+async fn shell_stays_offline_when_the_host_routes_jobs_but_cannot_route_this_one() -> TestResult {
+    if !sandboxed() {
+        return Ok(());
+    }
+    let decoy = std::net::TcpListener::bind("127.0.0.1:0")?;
+    decoy.set_nonblocking(true)?;
+    let port = decoy.local_addr()?.port();
+    let mut fx = Fixture::new("shellnoroute")?;
+    // The shared listener is on a loopback address the sandbox could name; a missing route
+    // must not fall back to it.
+    fx.proxy_url = Some(format!("http://127.0.0.1:{port}"));
+    fx.egress = Some(Arc::new(NoRoute));
+    let out = shell(
+        &fx,
+        &format!("(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo open || echo closed"),
+        true,
+    )
+    .await?;
+    assert!(out.text.contains("closed"), "{}", out.text);
+    assert!(out.text.contains("route"), "{}", out.text);
+    assert!(decoy.accept().is_err(), "the command reached the listener");
+    Ok(())
+}
+
+#[tokio::test]
 async fn shell_kills_a_slow_command_and_cuts_long_output() -> TestResult {
     if !sandboxed() {
         return Ok(());
@@ -1034,7 +1209,7 @@ async fn browser_session_refuses_before_starting_anything() -> TestResult {
         )
         .await;
     assert!(matches!(r, Err(ToolError::PolicyDenied(_))), "{r:?}");
-    // In scope but no proxy is running.
+    // In scope but the host has no per-job route: the browser is not started.
     let r = host
         .call(
             "browser_session",
@@ -1043,7 +1218,7 @@ async fn browser_session_refuses_before_starting_anything() -> TestResult {
         )
         .await;
     assert!(
-        matches!(&r, Err(ToolError::Failed(m)) if m.contains("proxy")),
+        matches!(&r, Err(ToolError::Failed(m)) if m.contains("route")),
         "{r:?}"
     );
     // A step with no page open.
@@ -1072,17 +1247,30 @@ const LOGIN_PAGE: &str = "<!doctype html><title>Login</title>\
 <button id=go type=submit>Go</button></form>\
 <a id=away href=\"http://localhost:{PORT}/login\">away</a>";
 
+type LoginApp = (u16, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>);
+
 /// A small app: a login form with a CSRF field; the post is kept.
-async fn login_app() -> Result<(u16, Arc<Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
+async fn login_app() -> Result<LoginApp, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let posts = Arc::new(Mutex::new(Vec::new()));
+    let hosts = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&posts);
+    let host_sink = Arc::clone(&hosts);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let sink = Arc::clone(&sink);
+            let host_sink = Arc::clone(&host_sink);
             tokio::spawn(async move {
                 let raw = read_request(&mut stream).await;
+                if let Some(host) = raw.lines().find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("host:")
+                        .map(|h| h.trim().to_string())
+                }) && let Ok(mut all) = host_sink.lock()
+                {
+                    all.push(host);
+                }
                 let body = if raw.starts_with("POST /login") {
                     let posted = raw.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
                     let who = posted
@@ -1105,7 +1293,7 @@ async fn login_app() -> Result<(u16, Arc<Mutex<Vec<String>>>), Box<dyn std::erro
             });
         }
     });
-    Ok((port, posts))
+    Ok((port, posts, hosts))
 }
 
 #[tokio::test]
@@ -1114,7 +1302,8 @@ async fn a_scripted_login_reads_the_csrf_token_and_both_requests_reach_history()
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     }
-    let (port, posts) = login_app().await?;
+    let (port, posts, hosts) = login_app().await?;
+    let (other_port, other_hits) = recording_target().await?;
     let mut fx = Fixture::new("browserlogin")?;
     let policy = loopback_scope();
     let proxy = proxy::start_proxy(
@@ -1130,6 +1319,8 @@ async fn a_scripted_login_reads_the_csrf_token_and_both_requests_reach_history()
     )
     .await?;
     fx.proxy_url = Some(format!("http://{}", proxy.addr));
+    fx.ca_spki = Some(proxy.ca_spki_sha256.clone());
+    fx.egress = Some(Arc::new(ProxyEgress(proxy, std::env::temp_dir())));
     let host = NativeTools::new();
     let step = |args: Value| {
         let host = &host;
@@ -1169,7 +1360,19 @@ async fn a_scripted_login_reads_the_csrf_token_and_both_requests_reach_history()
     let page = host
         .call("read_output", &json!({ "handle": handle }), &cx)
         .await?;
-    assert!(page.text.contains("89504e470d0a1a0a"), "{}", page.text);
+    assert!(
+        page.text.contains("image output") && !page.text.contains("89504e47"),
+        "{}",
+        page.text
+    );
+    assert!(
+        shot.text.contains("image") && shot.text.contains("not text"),
+        "{}",
+        shot.text
+    );
+    // The handle survives a storage clean-up: the store names the blob.
+    let hash = handle.strip_prefix("out-").ok_or("handle")?;
+    assert!(fx.store.referenced_blob_hashes()?.contains(hash));
 
     // Both requests of the login are in History.
     let traffic = fx.store.list_traffic(50)?;
@@ -1187,24 +1390,42 @@ async fn a_scripted_login_reads_the_csrf_token_and_both_requests_reach_history()
         "{posted:?}"
     );
 
-    // A link that leaves the scope is followed by the browser and then undone.
+    // The proxy refuses what leaves the scope, whatever the page asks for: a link, and a
+    // script's fetch to a local server that is not in scope (reached by another name).
     step(json!({ "action": "navigate", "url": format!("http://127.0.0.1:{port}/login") })).await?;
-    let away = step(json!({ "action": "click", "selector": "#away" })).await;
-    assert!(
-        matches!(
-            away,
-            Err(ToolError::PolicyDenied(_)) | Err(ToolError::ApprovalRequired(_))
-        ),
-        "{away:?}"
+    let probe = format!(
+        "fetch('http://localhost:{other_port}/secret', {{mode: 'no-cors'}}).then(() => 'sent', () => 'refused')"
     );
-    let blank = step(json!({ "action": "eval", "expression": "location.href" })).await?;
+    step(json!({ "action": "eval", "expression": probe })).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
-        blank.text.starts_with("about:blank") || blank.text.starts_with("chrome-error"),
-        "{}",
-        blank.text
+        other_hits.lock().map_err(|e| e.to_string())?.is_empty(),
+        "the out-of-scope server was reached by a script"
+    );
+    // The same server under the in-scope name is reached, so the check above is not vacuous.
+    let allowed = format!(
+        "fetch('http://127.0.0.1:{other_port}/ok', {{mode: 'no-cors'}}).then(() => 'sent', () => 'refused')"
+    );
+    step(json!({ "action": "eval", "expression": allowed })).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(other_hits.lock().map_err(|e| e.to_string())?.len(), 1);
+    let _ = step(json!({ "action": "click", "selector": "#away" })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !hosts
+            .lock()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|h| h.starts_with("localhost")),
+        "the app was reached under the out-of-scope name"
+    );
+    let at = step(json!({ "action": "eval", "expression": "location.href" })).await?;
+    assert!(
+        !at.text.contains("localhost"),
+        "the page followed an out-of-scope link: {}",
+        at.text
     );
 
     step(json!({ "action": "close" })).await?;
-    proxy.shutdown();
     Ok(())
 }
