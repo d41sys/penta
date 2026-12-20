@@ -1930,6 +1930,7 @@ dependencies = [
  "tree-sitter-typescript",
  "yaxpeax-arch",
  "yaxpeax-arm",
+ "zip",
 ]
 
 [[package]]

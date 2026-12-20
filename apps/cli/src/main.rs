@@ -12,6 +12,7 @@ pub mod openapi_cmd;
 pub mod poc_cmd;
 pub mod proof_verifier;
 pub mod review_cmd;
+pub mod supply_cmd;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -31,8 +32,9 @@ use agent::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
-    DoctorOptions, GateLane, SeverityThreshold, evaluate_severity_gate, gate_findings_from_store,
-    load_findings_for_gate, run_doctor_diagnostics, validate_workspace_and_sqlite,
+    DoctorOptions, GateFilter, GateLane, SeverityThreshold, evaluate_severity_gate,
+    gate_findings_from_store, load_findings_for_gate, run_doctor_diagnostics,
+    validate_workspace_and_sqlite,
 };
 use domain::crash_triage::{MAX_CRASH_TRACE_BYTES, parse_crash_trace, promote_crash_to_finding};
 use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
@@ -137,6 +139,13 @@ enum Commands {
         /// Optional CI severity gate: exit with code 2 when any open finding meets or exceeds this severity.
         #[arg(long = "fail-on", value_enum)]
         fail_on: Option<SeverityThreshold>,
+        /// With `--fail-on`, count only these severities (comma-separated, e.g. `critical,high`).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        severity: Vec<SeverityThreshold>,
+        /// With `--fail-on`, count only findings that name a fixed version; findings without a fix
+        /// marker (misconfigurations, code findings) are left out.
+        #[arg(long, default_value_t = false)]
+        fixable_only: bool,
     },
     /// Record and validate a deterministic finding retest transition (`reproduced`, `fixed`, `inconclusive`).
     Retest {
@@ -410,6 +419,13 @@ enum Commands {
         /// Fail with exit code 2 when any evaluated workspace finding meets or exceeds this severity.
         #[arg(long = "fail-on", value_enum)]
         fail_on: Option<SeverityThreshold>,
+        /// Count only these severities (comma-separated, e.g. `critical,high`).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        severity: Vec<SeverityThreshold>,
+        /// Count only findings that name a fixed version (package findings from lockfile, SBOM and
+        /// image scans); findings without a fix marker, such as misconfigurations, are left out.
+        #[arg(long, default_value_t = false)]
+        fixable_only: bool,
         /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
         #[arg(long, default_value_t = false)]
         include_resolved: bool,
@@ -496,6 +512,21 @@ enum Commands {
         /// Emit the unified `{ok, data | error { code, hint }}` JSON envelope.
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Software bill of materials documents built from the packages a workspace holds.
+    Sbom {
+        #[command(subcommand)]
+        action: SbomCommands,
+    },
+    /// OpenVEX documents built from what Penta proved or refuted.
+    Vex {
+        #[command(subcommand)]
+        action: VexCommands,
+    },
+    /// Software composition analysis from lockfiles against an offline advisory database.
+    Sca {
+        #[command(subcommand)]
+        action: ScaCommands,
     },
     /// Print CLI version.
     Version,
@@ -679,6 +710,55 @@ enum PluginCommands {
         /// Optional output file path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SbomCommands {
+    /// Write the workspace's packages as CycloneDX 1.5 or SPDX 2.3 JSON, with package URLs,
+    /// licenses, hashes and the dependency graph.
+    Export {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long, value_enum, default_value = "cyclonedx")]
+        format: supply_cmd::SbomFormat,
+        /// Output file (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VexCommands {
+    /// Write OpenVEX statements: `affected` for findings that passed the proof gate,
+    /// `not_affected` for findings a recorded refutation disproved, `under_investigation` for
+    /// the rest.
+    Export {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Author named in the document.
+        #[arg(long, default_value = "Penta")]
+        author: String,
+        /// Output file (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScaCommands {
+    /// Read the lockfiles under a project folder and match every pinned package against an
+    /// offline OSV dump; packages and advisories are stored in the workspace.
+    Scan {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Project folder to read lockfiles from.
+        #[arg(long)]
+        path: PathBuf,
+        /// OSV dump: a folder or .zip of advisory .json files (default: `osv-db` in the
+        /// workspace folder).
+        #[arg(long)]
+        osv_db: Option<PathBuf>,
     },
 }
 
@@ -3151,7 +3231,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             out,
             no_redact,
             fail_on,
+            severity,
+            fixable_only,
         } => {
+            let filter = GateFilter {
+                severities: severity,
+                fixable_only,
+            };
+            if let Some(threshold) = fail_on {
+                filter.check_against(threshold)?;
+            }
             validate_workspace_and_sqlite(&workspace).map_err(|e| e.to_string())?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -3179,7 +3268,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
             if let Some(threshold) = fail_on {
                 let findings = gate_findings_from_store(&store).map_err(|e| e.to_string())?;
-                let gate = evaluate_severity_gate(&findings, threshold, false, GateLane::Any);
+                let gate =
+                    evaluate_severity_gate(&findings, threshold, false, GateLane::Any, &filter);
                 if gate.breached {
                     return Ok(ExitCode::from(2));
                 }
@@ -3926,6 +4016,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Commands::Gate {
             workspace,
             fail_on,
+            severity,
+            fixable_only,
             include_resolved,
             lane,
             eval_report,
@@ -3952,12 +4044,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 || min_samples.is_some()
                 || max_inconclusive_rate.is_some()
                 || baseline_report.is_some();
-            let has_severity_flags =
-                workspace.is_some() || fail_on.is_some() || include_resolved || lane.is_some();
+            let has_severity_flags = workspace.is_some()
+                || fail_on.is_some()
+                || include_resolved
+                || lane.is_some()
+                || !severity.is_empty()
+                || fixable_only;
 
             if has_eval_flags && has_severity_flags {
                 return Err(
-                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
+                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane/--severity/--fixable-only) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
                         .to_string(),
                 );
             }
@@ -3995,12 +4091,18 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 return Err("--fail-on <SEVERITY> is required with --workspace".to_string());
             };
 
+            let filter = GateFilter {
+                severities: severity,
+                fixable_only,
+            };
+            filter.check_against(fail_on)?;
             let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
             let report = evaluate_severity_gate(
                 &findings,
                 fail_on,
                 include_resolved,
                 lane.unwrap_or_default(),
+                &filter,
             );
             if as_json {
                 let text =
@@ -4021,6 +4123,27 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             min_len,
             json,
         } => describe_cmd::run_re_query(&binary, &kind, offset, limit, min_len, json),
+        Commands::Sbom { action } => match action {
+            SbomCommands::Export {
+                workspace,
+                format,
+                out,
+            } => supply_cmd::sbom_export(&workspace, format, out.as_deref()),
+        },
+        Commands::Vex { action } => match action {
+            VexCommands::Export {
+                workspace,
+                author,
+                out,
+            } => supply_cmd::vex_export(&workspace, &author, out.as_deref()),
+        },
+        Commands::Sca { action } => match action {
+            ScaCommands::Scan {
+                workspace,
+                path,
+                osv_db,
+            } => supply_cmd::sca_scan(&workspace, &path, osv_db.as_deref()),
+        },
         Commands::ExportOpenapi {
             workspace,
             out,

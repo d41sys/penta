@@ -21,12 +21,14 @@ use url::Url;
 use crate::autonomous::CoverageOutcome;
 use crate::fingerprint::compute_finding_fingerprint;
 use crate::ingest_inventory::{
-    backport_patched, ingest_cyclonedx_json, ingest_host_list, ingest_js_bundle, ingest_osv_json,
+    ingest_cyclonedx_json, ingest_host_list, ingest_js_bundle, ingest_openvex_json,
+    ingest_osv_json, ingest_spdx_json,
 };
 use crate::ingest_posture::{
     ingest_bloodhound_json, ingest_checkov_json, ingest_k8s_rbac_yaml, ingest_kube_bench_json,
     ingest_prowler_ocsf,
 };
+use crate::ingest_trivy::ingest_trivy_json;
 
 /// Hard upper bound on raw scanner payload size accepted for deterministic ingestion (32 MiB).
 pub const MAX_INGEST_BYTES: usize = 32 * 1024 * 1024;
@@ -116,6 +118,11 @@ pub enum ScanFormat {
     OsvJson,
     #[serde(alias = "cyclonedx", alias = "sbom")]
     CycloneDxJson,
+    #[serde(alias = "spdx")]
+    SpdxJson,
+    /// An OpenVEX document: its statements update the findings they name.
+    #[serde(alias = "openvex", alias = "vex")]
+    OpenVexJson,
     /// A JavaScript file or an HTML page with inline scripts.
     #[serde(alias = "js")]
     JsBundle,
@@ -148,6 +155,8 @@ impl ScanFormat {
             "checkov" | "checkov_json" | "checkov-json" => Some(Self::CheckovJson),
             "osv" | "osv_json" | "osv-json" | "osv-scanner" | "osv_scanner" => Some(Self::OsvJson),
             "cyclonedx" | "cyclonedx_json" | "cyclonedx-json" | "sbom" => Some(Self::CycloneDxJson),
+            "spdx" | "spdx_json" | "spdx-json" => Some(Self::SpdxJson),
+            "openvex" | "openvex_json" | "openvex-json" | "vex" => Some(Self::OpenVexJson),
             "js" | "js_bundle" | "js-bundle" => Some(Self::JsBundle),
             "k8s_rbac" | "k8s-rbac" | "k8s_rbac_yaml" | "k8s-rbac-yaml" => Some(Self::K8sRbacYaml),
             "bloodhound" | "bloodhound_json" | "bloodhound-json" => Some(Self::BloodhoundJson),
@@ -173,6 +182,8 @@ impl ScanFormat {
             Self::CheckovJson => "checkov_json",
             Self::OsvJson => "osv_json",
             Self::CycloneDxJson => "cyclonedx_json",
+            Self::SpdxJson => "spdx_json",
+            Self::OpenVexJson => "openvex_json",
             Self::JsBundle => "js_bundle",
             Self::K8sRbacYaml => "k8s_rbac_yaml",
             Self::BloodhoundJson => "bloodhound_json",
@@ -220,6 +231,8 @@ pub fn ingest_scan_output(
         ScanFormat::CheckovJson => ingest_checkov_json(raw_content, store, ts),
         ScanFormat::OsvJson => ingest_osv_json(raw_content, store, ts),
         ScanFormat::CycloneDxJson => ingest_cyclonedx_json(raw_content, store, ts),
+        ScanFormat::SpdxJson => ingest_spdx_json(raw_content, store, ts),
+        ScanFormat::OpenVexJson => ingest_openvex_json(raw_content, store, ts),
         ScanFormat::JsBundle => ingest_js_bundle(raw_content, store, ts),
         ScanFormat::K8sRbacYaml => ingest_k8s_rbac_yaml(raw_content, store, ts),
         ScanFormat::BloodhoundJson => ingest_bloodhound_json(raw_content, store, ts),
@@ -1290,306 +1303,6 @@ fn ingest_floss_json(
     })
 }
 
-fn ingest_trivy_json(
-    raw: &str,
-    store: &WorkspaceStore,
-    ts: i64,
-) -> Result<ScanIngestionReport, String> {
-    let val: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid Trivy JSON: {e}"))?;
-    let Some(root) = val.as_object() else {
-        return Err("Invalid Trivy JSON: expected top-level object".to_string());
-    };
-    if !root.contains_key("Results") && !root.contains_key("SchemaVersion") {
-        return Err("Invalid Trivy JSON: missing `Results` array".to_string());
-    }
-
-    let artifact_name = val["ArtifactName"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("trivy-artifact");
-
-    let mut assets_added = 0usize;
-    let mut findings_added = 0usize;
-    let mut findings_deduplicated = 0usize;
-    let mut coverage_added = 0usize;
-    let mut processed = 0usize;
-    let mut seen_assets: HashSet<String> = HashSet::new();
-
-    if let Some(results) = val.get("Results").and_then(Value::as_array) {
-        for result in results {
-            if processed >= MAX_INGEST_RECORDS {
-                break;
-            }
-            let target = result["Target"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(artifact_name);
-            let result_class = result["Class"].as_str().unwrap_or("");
-            let result_type = result["Type"].as_str().unwrap_or("");
-
-            let target_kind = match result_class {
-                "config" | "secret" => AssetKind::Repository,
-                "os-pkgs" | "lang-pkgs" => AssetKind::PackageDependency,
-                _ => AssetKind::BinaryArtifact,
-            };
-            let target_asset_id = format!("trivy-target:{target}");
-            if store
-                .upsert_asset(
-                    &AssetNode {
-                        id: target_asset_id.clone(),
-                        kind: target_kind,
-                        label: target.to_string(),
-                        metadata: json!({
-                            "target": target,
-                            "artifact": artifact_name,
-                            "class": result_class,
-                            "type": result_type,
-                            "source": "trivy"
-                        }),
-                    },
-                    ts,
-                )
-                .is_ok()
-                && seen_assets.insert(target_asset_id.clone())
-            {
-                assets_added += 1;
-            }
-
-            let mut target_issue_count = 0usize;
-
-            if let Some(vulns) = result.get("Vulnerabilities").and_then(Value::as_array) {
-                for vuln in vulns {
-                    if processed >= MAX_INGEST_RECORDS {
-                        break;
-                    }
-                    processed += 1;
-
-                    let vuln_id = vuln["VulnerabilityID"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("TRIVY-VULN");
-                    let pkg_name = vuln["PkgName"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("unknown-package");
-                    let installed = vuln["InstalledVersion"].as_str().unwrap_or("unknown");
-                    let fixed = vuln["FixedVersion"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("none");
-                    let mut severity =
-                        normalize_severity(vuln["Severity"].as_str().unwrap_or("info"));
-                    // A distro that backported the fix reports the package as vulnerable
-                    // under its upstream version; keep the row, at info, with the reason.
-                    let patched = result_class == "os-pkgs"
-                        && fixed != "none"
-                        && backport_patched(result_type, installed, fixed) == Some(true);
-                    if patched {
-                        severity = "info";
-                    }
-
-                    let pkg_asset_id = format!("pkg:{target}:{pkg_name}@{installed}");
-                    if store
-                        .upsert_asset(
-                            &AssetNode {
-                                id: pkg_asset_id.clone(),
-                                kind: AssetKind::PackageDependency,
-                                label: format!("{pkg_name}@{installed}"),
-                                metadata: json!({
-                                    "target": target,
-                                    "package": pkg_name,
-                                    "installed_version": installed,
-                                    "fixed_version": fixed,
-                                    "patched_by_backport": patched,
-                                    "source": "trivy"
-                                }),
-                            },
-                            ts,
-                        )
-                        .is_ok()
-                    {
-                        let _ = store.add_asset_edge(&target_asset_id, &pkg_asset_id, "depends_on");
-                        if seen_assets.insert(pkg_asset_id.clone()) {
-                            assets_added += 1;
-                        }
-                    }
-
-                    target_issue_count += 1;
-                    let fp = compute_finding_fingerprint(
-                        vuln_id,
-                        target,
-                        &format!("/trivy/vuln/{pkg_name}/v-{installed}"),
-                    );
-                    if store
-                        .find_finding_by_fingerprint(&fp)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
-                        findings_deduplicated += 1;
-                        continue;
-                    }
-
-                    let title = vuln["Title"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map_or_else(
-                            || format!("{vuln_id} in {pkg_name}@{installed}"),
-                            |t| format!("{vuln_id} ({pkg_name}): {}", sanitize_untrusted_text(t)),
-                        );
-                    let fid = format!("trivy-{}", fp.get(..16).unwrap_or(&fp));
-                    let rec = FindingRecord {
-                        id: fid.clone(),
-                        title,
-                        severity: severity.to_string(),
-                        vuln_class: vuln_id.to_string(),
-                        status: "candidate".to_string(),
-                        asset_id: Some(pkg_asset_id),
-                        traffic_id: None,
-                        summary: format!(
-                            "Trivy vulnerability `{vuln_id}` in `{pkg_name}` (installed={installed}, fixed={fixed}) on target `{target}`.{}",
-                            if patched {
-                                " The installed version is at or beyond the distro fix: patched-by-backport."
-                            } else {
-                                ""
-                            }
-                        ),
-                        poc_script: None,
-                        created_at_ms: ts,
-                    };
-                    if store.upsert_finding(&rec).is_ok() {
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note: "Ingested deterministically from Trivy JSON."
-                                .to_string(),
-                            updated_at_ms: ts,
-                        });
-                        findings_added += 1;
-                    }
-                }
-            }
-
-            if let Some(misconfigs) = result.get("Misconfigurations").and_then(Value::as_array) {
-                for mis in misconfigs {
-                    if processed >= MAX_INGEST_RECORDS {
-                        break;
-                    }
-                    if mis["Status"].as_str().is_some_and(|s| {
-                        s.eq_ignore_ascii_case("PASS") || s.eq_ignore_ascii_case("OK")
-                    }) {
-                        continue;
-                    }
-                    processed += 1;
-
-                    let avd_id = mis["AVDID"]
-                        .as_str()
-                        .or_else(|| mis["ID"].as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("TRIVY-MISCONFIG");
-                    let severity = normalize_severity(mis["Severity"].as_str().unwrap_or("info"));
-                    let resolution = mis["Resolution"].as_str().unwrap_or("");
-
-                    target_issue_count += 1;
-                    let fp = compute_finding_fingerprint(
-                        avd_id,
-                        target,
-                        &format!("/trivy/misconfig/{avd_id}"),
-                    );
-                    if store
-                        .find_finding_by_fingerprint(&fp)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
-                        findings_deduplicated += 1;
-                        continue;
-                    }
-
-                    let title = mis["Title"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map_or_else(
-                            || format!("{avd_id} in {target}"),
-                            |t| format!("{avd_id}: {}", sanitize_untrusted_text(t)),
-                        );
-                    let resolution_suffix = if resolution.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!(" Resolution: {}", sanitize_untrusted_text(resolution))
-                    };
-                    let fid = format!("trivy-{}", fp.get(..16).unwrap_or(&fp));
-                    let rec = FindingRecord {
-                        id: fid.clone(),
-                        title,
-                        severity: severity.to_string(),
-                        vuln_class: avd_id.to_string(),
-                        status: "candidate".to_string(),
-                        asset_id: Some(target_asset_id.clone()),
-                        traffic_id: None,
-                        summary: format!(
-                            "Trivy misconfiguration `{avd_id}` on target `{target}`.{resolution_suffix}"
-                        ),
-                        poc_script: None,
-                        created_at_ms: ts,
-                    };
-                    if store.upsert_finding(&rec).is_ok() {
-                        let _ = store.upsert_finding_triage(&FindingTriageRecord {
-                            finding_id: fid,
-                            fingerprint: fp,
-                            poe_level: domain::PoeLevel::L1.as_str().to_string(),
-                            triage_status: "pending".to_string(),
-                            verification_note: "Ingested deterministically from Trivy JSON."
-                                .to_string(),
-                            updated_at_ms: ts,
-                        });
-                        findings_added += 1;
-                    }
-                }
-            }
-
-            let outcome = if target_issue_count > 0 {
-                CoverageOutcome::Reported
-            } else {
-                CoverageOutcome::NoIssueFound
-            };
-            let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
-                id: format!("cov-trivy-{}", short_digest(target)),
-                surface: target.to_string(),
-                risk_area: "Dependency & Misconfiguration Scanning".to_string(),
-                outcome: outcome.as_str().to_string(),
-                evidence: format!("trivy reported {target_issue_count} issue(s) on {target}"),
-                reason: String::new(),
-                updated_at_ms: ts,
-            });
-            coverage_added += 1;
-        }
-    }
-
-    if coverage_added == 0 {
-        let _ = store.upsert_coverage_entry(&CoverageEntryRecord {
-            id: format!("cov-trivy-{}", short_digest(artifact_name)),
-            surface: artifact_name.to_string(),
-            risk_area: "Dependency & Misconfiguration Scanning".to_string(),
-            outcome: CoverageOutcome::NoIssueFound.as_str().to_string(),
-            evidence: format!("trivy scan reported 0 results for {artifact_name}"),
-            reason: String::new(),
-            updated_at_ms: ts,
-        });
-        coverage_added += 1;
-    }
-
-    Ok(ScanIngestionReport {
-        format: ScanFormat::TrivyJson.as_str().to_string(),
-        assets_added,
-        findings_added,
-        findings_deduplicated,
-        coverage_added,
-    })
-}
-
 #[derive(Debug, Default)]
 struct SarifRuleMetadata {
     default_level: Option<String>,
@@ -2080,7 +1793,7 @@ pub(crate) fn sanitize_untrusted_text(raw: &str) -> String {
     out.trim().to_string()
 }
 
-fn short_digest(input: &str) -> String {
+pub(crate) fn short_digest(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     let encoded = hex::encode(hasher.finalize());
