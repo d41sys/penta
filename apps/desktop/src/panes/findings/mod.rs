@@ -27,6 +27,7 @@ mod queue;
 mod sla;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -163,6 +164,10 @@ pub struct State {
     bind_poe_level: String,
     bind_note: String,
     retest_busy: bool,
+    /// A root cause is being traced.
+    trace_busy: bool,
+    /// The root causes traced this session, by finding id.
+    traces: HashMap<String, trace::RootCauseTrace>,
     /// A reviewer is checking the chosen finding.
     challenge_busy: bool,
     // The row menus
@@ -248,6 +253,8 @@ impl Default for State {
             bind_poe_level: "L2".to_string(),
             bind_note: String::new(),
             retest_busy: false,
+            trace_busy: false,
+            traces: HashMap::new(),
             challenge_busy: false,
             issue_menu: ContextMenuModel::new(),
             issue_menu_row: None,
@@ -905,6 +912,33 @@ fn retest(app: &mut App, finding_id: String) {
             Err(e) => app.toast(Tone::Danger, format!("Retest failed: {e}")),
         }
     });
+}
+
+fn trace_selected(app: &mut App) {
+    let Some(id) = app.findings.selected_id.clone() else {
+        return;
+    };
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    if app.findings.trace_busy {
+        return;
+    }
+    app.findings.trace_busy = true;
+    let root = crate::panes::code_review::repo_root(app);
+    let key = id.clone();
+    app.spawn(
+        host.findings_trace_root_cause(id, root),
+        move |app, _, result| {
+            app.findings.trace_busy = false;
+            match result {
+                Ok(t) => {
+                    app.findings.traces.insert(key, t);
+                }
+                Err(e) => app.toast(Tone::Danger, format!("Trace failed: {e}")),
+            }
+        },
+    );
 }
 
 fn challenge_selected(app: &mut App) {

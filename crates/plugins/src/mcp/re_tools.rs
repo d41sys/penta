@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use domain::re::{
     Binary, Control, MAX_RE_BINARY_BYTES, MAX_RE_PATTERN_BYTES, MAX_RE_PROJECT_BYTES,
     MAX_RE_RANGE_BYTES, MAX_RE_SEARCH_HITS, MAX_RE_SEARCH_TEXT, Project, ReError, SearchKind,
-    content_hash, project_path,
+    Status, Target, absence_note, content_hash, project_path,
 };
-use domain::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery};
+use domain::static_re::{MAX_RE_PAGE_LIMIT, PagedReQuery, PagedReResult};
 use policy::{FsConfinementError, WorkspaceRoot};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -249,6 +249,30 @@ fn respond(payload: &impl Serialize) -> ToolResult {
     Ok(json!({ "content": [{ "type": "text", "text": text }] }))
 }
 
+/// `payload` with the answer's `status` and `partial_reasons` added, and, when `empty`, the
+/// note that an empty answer is not proof of absence.
+fn respond_with_status(payload: &impl Serialize, status: &Status, empty: bool) -> ToolResult {
+    let mut v = serde_json::to_value(payload).map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string()))?;
+    if let Value::Object(m) = &mut v {
+        m.insert("status".to_string(), json!(status.status));
+        m.insert("partial_reasons".to_string(), json!(status.partial_reasons));
+        if empty {
+            m.insert("note".to_string(), json!(absence_note(status)));
+        }
+    }
+    respond(&v)
+}
+
+/// A paged answer from `bin`, with the binary's completeness and `extra` reasons.
+fn respond_paged<T: Serialize>(
+    bin: &Binary,
+    page: &PagedReResult<T>,
+    extra: impl IntoIterator<Item = String>,
+) -> ToolResult {
+    let status = bin.status().with(extra);
+    respond_with_status(page, &status, page.items.is_empty())
+}
+
 struct Args<'a> {
     tool: &'a str,
     map: &'a Map<String, Value>,
@@ -435,11 +459,31 @@ pub(super) fn tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "re_decompile",
-            "description": format!("Structured pseudo-C of the function holding an address, paged by line. Loops and if/else are recovered where the graph allows; anything else is a labelled goto. Calls show the callee's name and string literals are inlined, but there are no types, variables or call arguments, and instructions without a translation appear as __asm(\"...\"). {paged_note}"),
+            "description": format!("Structured pseudo-C of the function holding an address, paged by line. Loops and if/else are recovered where the graph allows; anything else is a labelled goto. Calls show the callee's name and string literals are inlined, but there are no types, variables or call arguments, and instructions without a translation appear as __asm(\"...\"). Each line carries addr, size, bytes and file_offset of the lowest instruction it comes from (none for braces and labels; source_is says when the line merges several instructions). The answer has status complete or partial with partial_reasons (indirect jumps, untranslated instructions, cut functions), the names' named_by (user, import, symbol_table, heuristic), and which keys are inferred and which are observed. {paged_note}"),
             "inputSchema": schema(&["handle", "address"], props(vec![
                 ("handle", handle_prop()),
                 ("address", address_prop("Function start or an address inside the function.")),
             ]), true)
+        }),
+        json!({
+            "name": "re_value_origin",
+            "description": "Where the value of a register comes from just before the instruction at an address, searched backwards through the function (x86-64 and AArch64). Sources are constant (with the string literal or symbol it points at), parameter, call_result (with the callee), load and unknown (with the reason); each cites the instruction that makes it (address, bytes, file offset, text) and lists the copies and arithmetic between. Frame-slot spills (`[rbp-8]`, `[sp, #8]`) are followed. With follow_callers (default true) each parameter lists what its direct callers pass there. Not SSA, no alias analysis: status is partial when a path was cut or guessed.",
+            "inputSchema": schema(&["handle", "address"], props(vec![
+                ("handle", handle_prop()),
+                ("address", address_prop("The instruction the question is asked before (an instruction start inside a function).")),
+                ("register", json!({ "type": "string", "maxLength": 16, "description": "Register name, such as rdi, edi, x0 or w0. Give this or arg." })),
+                ("arg", json!({ "type": "integer", "minimum": 0, "maximum": 7, "description": "Argument number from 0 in the platform's calling convention (System V and AAPCS64; Windows x64 for PE). Give this or register." })),
+                ("follow_callers", json!({ "type": "boolean", "default": true, "description": "For a parameter, also list what each direct caller passes (one level)." })),
+            ]), false)
+        }),
+        json!({
+            "name": "re_caller_args",
+            "description": "What each direct caller of a function passes in one argument: for every call (and tail jump) site, the call instruction and the possible sources of that argument register, as re_value_origin reports them (x86-64 and AArch64). Callers through pointers, from outside the binary or through the entry point are not listed; the answer says so with status partial.",
+            "inputSchema": schema(&["handle", "function", "arg_index"], props(vec![
+                ("handle", handle_prop()),
+                ("function", address_prop("The function's start, or an address inside it.")),
+                ("arg_index", json!({ "type": "integer", "minimum": 0, "maximum": 7, "description": "Argument number from 0." })),
+            ]), false)
         }),
         json!({
             "name": "re_xrefs",
@@ -512,6 +556,8 @@ pub(super) fn call(
         "re_functions",
         "re_disassemble",
         "re_decompile",
+        "re_value_origin",
+        "re_caller_args",
         "re_xrefs",
         "re_strings",
         "re_imports",
@@ -534,6 +580,8 @@ pub(super) fn call(
         "re_functions" => re_functions(s, args),
         "re_disassemble" => re_disassemble(s, args),
         "re_decompile" => re_decompile(s, args),
+        "re_value_origin" => re_value_origin(s, args),
+        "re_caller_args" => re_caller_args(s, args),
         "re_xrefs" => re_xrefs(s, args),
         "re_strings" => re_strings(s, args),
         "re_imports" => re_imports(s, args),
@@ -607,11 +655,11 @@ fn re_functions(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     )?;
     let l = s.get(a.handle()?)?;
     let filter = a.str_opt("filter", MAX_RE_SEARCH_TEXT)?;
-    respond(
-        &l.bin
-            .functions(&l.project, filter, a.page()?)
-            .map_err(map_re)?,
-    )
+    let page = l
+        .bin
+        .functions(&l.project, filter, a.page()?)
+        .map_err(map_re)?;
+    respond_paged(&l.bin, &page, [])
 }
 
 fn re_disassemble(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
@@ -652,7 +700,7 @@ fn re_disassemble(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
             .bin
             .disassemble_range(&l.project, addr, len as u64, page)
             .map_err(map_re)?;
-        return respond(&lines);
+        return respond_paged(&l.bin, &lines, []);
     }
     let lines = l
         .bin
@@ -660,9 +708,14 @@ fn re_disassemble(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
         .map_err(map_re)?;
     if blocks {
         let graph = l.bin.graph(&l.project, addr).map_err(map_re)?;
-        return respond(&json!({ "listing": lines, "graph": graph }));
+        let status = l.bin.status();
+        return respond_with_status(
+            &json!({ "listing": lines, "graph": graph }),
+            &status,
+            lines.items.is_empty(),
+        );
     }
-    respond(&lines)
+    respond_paged(&l.bin, &lines, [])
 }
 
 fn re_decompile(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
@@ -673,12 +726,55 @@ fn re_decompile(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     )?;
     let l = s.get(a.handle()?)?;
     let addr = a.address("address")?;
-    let function = l.bin.function_of(addr);
-    let page = l
+    let evidence = l
         .bin
-        .decompile(&l.project, addr, a.page()?)
+        .decompile_evidence(&l.project, addr, a.page()?)
         .map_err(map_re)?;
-    respond(&json!({ "function": function, "lines": page }))
+    respond(&evidence)
+}
+
+fn re_value_origin(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
+    let a = Args::new(
+        "re_value_origin",
+        args,
+        &["handle", "address", "register", "arg", "follow_callers"],
+    )?;
+    let l = s.get(a.handle()?)?;
+    let addr = a.address("address")?;
+    let target = match (a.str_opt("register", 16)?, a.usize_opt("arg")?) {
+        (Some(r), None) => Target::Register(r.to_string()),
+        (None, Some(n)) => Target::Arg(n),
+        _ => {
+            return Err(invalid(
+                "re_value_origin needs exactly one of 'register' and 'arg'",
+            ));
+        }
+    };
+    let follow = match a.map.get("follow_callers") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(invalid(
+                "'follow_callers' for re_value_origin must be true or false",
+            ));
+        }
+    };
+    let out = l
+        .bin
+        .value_origin(&l.project, addr, &target, follow)
+        .map_err(map_re)?;
+    respond(&out)
+}
+
+fn re_caller_args(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
+    let a = Args::new("re_caller_args", args, &["handle", "function", "arg_index"])?;
+    let l = s.get(a.handle()?)?;
+    let func = a.address("function")?;
+    let index = a
+        .usize_opt("arg_index")?
+        .ok_or_else(|| invalid("re_caller_args needs the integer parameter 'arg_index'"))?;
+    let out = l.bin.caller_args(&l.project, func, index).map_err(map_re)?;
+    respond(&out)
 }
 
 fn re_xrefs(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
@@ -700,26 +796,36 @@ fn re_xrefs(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
         }
     }
     .map_err(map_re)?;
-    respond(&res)
+    respond_paged(
+        &l.bin,
+        &res,
+        [
+            "only references encoded in instructions are found: calls through registers, jump tables and computed addresses are not"
+                .to_string(),
+        ],
+    )
 }
 
 fn re_strings(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new("re_strings", args, &["handle", "filter", "offset", "limit"])?;
     let l = s.get(a.handle()?)?;
     let filter = a.str_opt("filter", MAX_RE_SEARCH_TEXT)?;
-    respond(&l.bin.strings(filter, a.page()?).map_err(map_re)?)
+    let page = l.bin.strings(filter, a.page()?).map_err(map_re)?;
+    respond_paged(&l.bin, &page, [])
 }
 
 fn re_imports(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new("re_imports", args, &["handle", "offset", "limit"])?;
     let l = s.get(a.handle()?)?;
-    respond(&l.bin.imports(a.page()?).map_err(map_re)?)
+    let page = l.bin.imports(a.page()?).map_err(map_re)?;
+    respond_paged(&l.bin, &page, [])
 }
 
 fn re_exports(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new("re_exports", args, &["handle", "offset", "limit"])?;
     let l = s.get(a.handle()?)?;
-    respond(&l.bin.exports(a.page()?).map_err(map_re)?)
+    let page = l.bin.exports(a.page()?).map_err(map_re)?;
+    respond_paged(&l.bin, &page, [])
 }
 
 fn re_search(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
@@ -740,11 +846,14 @@ fn re_search(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
         }
     };
     let pattern = a.str_req("pattern", MAX_RE_SEARCH_TEXT)?;
-    respond(
-        &l.bin
-            .search(&l.project, kind, pattern, a.page()?)
-            .map_err(map_re)?,
-    )
+    let page = l
+        .bin
+        .search(&l.project, kind, pattern, a.page()?)
+        .map_err(map_re)?;
+    let capped = (page.total >= MAX_RE_SEARCH_HITS).then(|| {
+        format!("the search stopped at {MAX_RE_SEARCH_HITS} hits; later matches are not listed")
+    });
+    respond_paged(&l.bin, &page, capped)
 }
 
 fn re_edit(s: &mut ReSession, args: Option<&Value>, rename: bool) -> ToolResult {
@@ -956,6 +1065,8 @@ mod tests {
             "re_functions",
             "re_disassemble",
             "re_decompile",
+            "re_value_origin",
+            "re_caller_args",
             "re_xrefs",
             "re_strings",
             "re_imports",
@@ -1053,7 +1164,7 @@ mod tests {
             .as_array()
             .ok_or("dec")?
             .iter()
-            .filter_map(Value::as_str)
+            .filter_map(|l| l["text"].as_str())
             .collect();
         let text = text.join("\n");
         assert!(text.contains("rdi = \"tool fixture\";"), "{text}");
@@ -1159,6 +1270,106 @@ mod tests {
         assert!(h.call("re_load", json!({ "path": "notes.txt" })).is_err());
         assert!(h.session.loaded.is_empty());
         let _ = std::fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_re_answers_carry_evidence_status_and_the_absence_note() -> TestResult {
+        let mut h = Harness::new("evidence")?;
+        let handle = h.load()?;
+        let dec = h.call(
+            "re_decompile",
+            json!({ "handle": handle, "address": "401000" }),
+        )?;
+        assert_eq!(dec["status"], "complete");
+        assert_eq!(dec["function"]["named_by"], "symbol_table");
+        let call = dec["lines"]["items"]
+            .as_array()
+            .ok_or("lines")?
+            .iter()
+            .find(|l| {
+                l["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("FUN_401010();"))
+            })
+            .ok_or("call line")?;
+        assert_eq!(call["addr"], MAIN + 11);
+        assert_eq!(
+            call["bytes"].as_str().map(|b| b.split(' ').count()),
+            Some(5)
+        );
+        assert!(call["file_offset"].is_u64());
+        assert!(dec["inferred"].as_array().is_some_and(|a| !a.is_empty()));
+
+        let dis = h.call(
+            "re_disassemble",
+            json!({ "handle": handle, "address": MAIN }),
+        )?;
+        assert_eq!(dis["items"][0]["size"], 1);
+        assert_eq!(dis["items"][0]["file_offset"], 0x1000);
+        assert_eq!(dis["status"], "complete");
+        assert!(dis.get("note").is_none());
+
+        // Nothing refers to the middle of main: an empty answer that says what it does not prove.
+        let none = h.call(
+            "re_xrefs",
+            json!({ "handle": handle, "address": MAIN + 1, "direction": "to" }),
+        )?;
+        assert_eq!(none["total"], 0);
+        assert_eq!(none["status"], "partial");
+        assert!(
+            none["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("not proof of absence")),
+            "{none}"
+        );
+        let strs = h.call("re_strings", json!({ "handle": handle, "filter": "zzzz" }))?;
+        assert!(strs["note"].as_str().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_re_value_origin_and_caller_args_cite_instructions() -> TestResult {
+        let mut h = Harness::new("flow")?;
+        let handle = h.load()?;
+        let origin = h.call(
+            "re_value_origin",
+            json!({ "handle": handle, "address": MAIN + 11, "arg": 0 }),
+        )?;
+        let src = &origin["sources"][0];
+        assert_eq!(src["kind"], "constant");
+        assert_eq!(src["literal"], "\"tool fixture\"");
+        assert_eq!(src["produced_by"]["addr"], MAIN + 4);
+        assert!(
+            src["produced_by"]["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("lea rdi"))
+        );
+        assert_eq!(origin["status"], "complete");
+
+        let callers = h.call(
+            "re_caller_args",
+            json!({ "handle": handle, "function": HELPER, "arg_index": 0 }),
+        )?;
+        assert_eq!(callers["call_sites"][0]["call_site"]["addr"], MAIN + 11);
+        assert_eq!(callers["call_sites"][0]["sources"][0]["kind"], "constant");
+        assert_eq!(callers["call_sites"][0]["caller_name"], "main");
+
+        for bad in [
+            json!({ "handle": handle, "address": MAIN + 11 }),
+            json!({ "handle": handle, "address": MAIN + 11, "arg": 0, "register": "rdi" }),
+            json!({ "handle": handle, "address": MAIN + 11, "register": "bogus" }),
+            json!({ "handle": handle, "address": MAIN + 12, "arg": 0 }),
+        ] {
+            assert!(h.call("re_value_origin", bad.clone()).is_err(), "{bad}");
+        }
+        assert!(
+            h.call(
+                "re_caller_args",
+                json!({ "handle": handle, "function": HELPER })
+            )
+            .is_err()
+        );
         Ok(())
     }
 

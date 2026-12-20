@@ -33,6 +33,7 @@ x509-parser.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+domain = { path = "../domain", features = ["samples"] }
 rcgen.workspace = true
 
 [lints]

@@ -445,44 +445,72 @@ pub fn check_claims(rc: &RootCause, ctx: &CheckCtx<'_>) -> Vec<(String, ClaimChe
         .collect()
 }
 
-/// A function of a binary: where its code lies in the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BinaryFunction {
-    pub name: String,
-    pub file_offset: usize,
-    pub byte_len: usize,
+/// The module offset a frame's location ends in (`/path/prog+0x1269`), when it has one.
+fn module_offset(location: &str) -> Option<u64> {
+    let (_, hex) = location.rsplit_once("+0x")?;
+    let digits: String = hex.chars().take_while(char::is_ascii_hexdigit).collect();
+    u64::from_str_radix(&digits, 16).ok()
 }
 
-/// The functions `binary` names in its symbol table, with where their code lies in the file.
-/// An error when the file is not a loadable executable.
-pub fn binary_functions(binary: &[u8]) -> Result<Vec<BinaryFunction>, String> {
-    use crate::re::{Binary, Control, SymbolKind};
-    let bin = Binary::analyze(binary.to_vec(), &Control::default()).map_err(|e| e.to_string())?;
-    Ok(bin
-        .symbol_table()
-        .iter()
-        .filter(|s| s.kind == SymbolKind::Function && s.size > 0)
-        .filter_map(|s| {
-            Some(BinaryFunction {
-                name: s.name.clone(),
-                file_offset: usize::try_from(bin.file_offset_of(s.addr)?).ok()?,
-                byte_len: usize::try_from(s.size).ok()?,
-            })
+/// The instruction a crash frame stands at, and how its address was found.
+struct Site {
+    insn: crate::re::InsnCite,
+    note: &'static str,
+}
+
+/// The instruction frame `frame` stands at: for the top frame the one at its program counter,
+/// for the others the call that the return address follows. The address is tried as printed,
+/// then as a module offset from the image base, then, inside the frame's own function, by its
+/// page offset when that picks exactly one instruction.
+fn locate(
+    bin: &crate::re::Binary,
+    project: &crate::re::Project,
+    frame: &crate::crash_triage::CrashFrame,
+    symbol: Option<&crate::re::Symbol>,
+    faulting: bool,
+) -> Option<Site> {
+    let find = |addr: u64| {
+        if faulting {
+            bin.instruction_at(project, addr)
+        } else {
+            bin.instruction_before(project, addr)
+        }
+    };
+    let in_frame_function = |start: u64| symbol.is_none_or(|s| s.addr == start);
+    let direct = frame.pc.map(|pc| (pc, ""));
+    let by_module = module_offset(&frame.location).map(|off| {
+        (
+            bin.image_base().wrapping_add(off),
+            " (the address is the module offset added to the image base)",
+        )
+    });
+    for (addr, note) in [direct, by_module].into_iter().flatten() {
+        if let Some((insn, start)) = find(addr)
+            && in_frame_function(start)
+        {
+            return Some(Site { insn, note });
+        }
+    }
+    let (pc, s) = (frame.pc?, symbol?);
+    bin.instruction_by_page_offset(project, s.addr, pc, !faulting)
+        .map(|insn| Site {
+            insn,
+            note: " (the address is matched inside the function by its page offset; the load address is not known)",
         })
-        .collect())
 }
 
 /// A root cause for a crash in a native binary: one claim per frame, grounded in the crash
-/// report and, where the function's bytes are known, in a byte range of the binary. The bug
-/// class is inferred from the sanitizer's report and the top frame, and marked so.
-pub fn trace_binary(
-    poc_id: &str,
-    crash: &CrashTriageReport,
-    binary: &[u8],
-    functions: &[BinaryFunction],
-) -> RootCause {
+/// report. The top frame's program counter is placed in `bin` and the instruction there is
+/// cited by its bytes; each caller frame cites the call instruction its return address follows;
+/// where the function is a symbol its whole byte range is cited as well. A frame whose address
+/// cannot be placed is a not-analysed hop, never a guessed citation. The bug class is inferred
+/// from the sanitizer's report and the faulting instruction, and marked so.
+pub fn trace_binary(poc_id: &str, crash: &CrashTriageReport, bin: &crate::re::Binary) -> RootCause {
+    let project = crate::re::Project::new(bin.blake3());
+    let file = bin.file_bytes(0, usize::try_from(bin.file_len()).unwrap_or(usize::MAX));
     let mut b = Builder::new(poc_id);
     let mut top: Option<String> = None;
+    let mut top_insn: Option<(String, String)> = None;
     for frame in &crash.frames {
         let cite = Citation::Crash {
             fingerprint: crash.fingerprint.clone(),
@@ -496,55 +524,88 @@ pub fn trace_binary(
             cite,
             &[&frame.function],
         );
-        let span = functions.iter().find(|f| f.name == frame.function);
-        let (kind, code) = match span.and_then(|f| {
-            Citation::bytes(binary, f.file_offset, f.byte_len)
+        let faulting = top.is_none();
+        let symbol = bin.function_symbol(&frame.function);
+        let range = symbol.and_then(|s| {
+            let off = usize::try_from(bin.file_offset_of(s.addr)?).ok()?;
+            let len = usize::try_from(s.size).ok()?;
+            Citation::bytes(file, off, len)
                 .ok()
-                .map(|c| (f, c))
-        }) {
-            Some((f, c)) => {
-                let code = b.read(
-                    &format!(
-                        "`{}` occupies {} bytes at file offset {:#x}",
-                        f.name, f.byte_len, f.file_offset
-                    ),
-                    c,
-                    &[],
-                );
-                (
-                    if top.is_none() {
-                        HopKind::Sink
-                    } else {
-                        HopKind::Function
-                    },
-                    Some(code),
-                )
-            }
-            None => (HopKind::NotAnalysed, None),
-        };
+                .map(|c| (s, off, len, c))
+        });
+        let site = locate(bin, &project, frame, symbol, faulting);
+        let insn = site.as_ref().and_then(|s| {
+            let off = usize::try_from(s.insn.file_offset?).ok()?;
+            let c = Citation::bytes(file, off, usize::from(s.insn.size)).ok()?;
+            Some((s, c))
+        });
+        let analysed = range.is_some() || insn.is_some();
         b.hop(
-            if top.is_none() && kind == HopKind::NotAnalysed {
+            if !analysed {
                 HopKind::NotAnalysed
+            } else if faulting {
+                HopKind::Sink
             } else {
-                kind
+                HopKind::Function
             },
             &id,
         );
-        if let Some(c) = code {
-            b.hop(HopKind::Function, &c);
+        if let Some((s, c)) = insn {
+            let text = if faulting {
+                format!(
+                    "The top frame stands at {:#x}: `{}` (bytes {}){}",
+                    s.insn.addr, s.insn.text, s.insn.bytes, s.note
+                )
+            } else {
+                format!(
+                    "Frame #{} calls the frame above it at {:#x}: `{}` (bytes {}){}",
+                    frame.index, s.insn.addr, s.insn.text, s.insn.bytes, s.note
+                )
+            };
+            let claim = b.read(&text, c, &[]);
+            if faulting {
+                top_insn = Some((
+                    claim.clone(),
+                    format!("{:#x}: {}", s.insn.addr, s.insn.text),
+                ));
+            }
+            b.hop(
+                if faulting {
+                    HopKind::Sink
+                } else {
+                    HopKind::Function
+                },
+                &claim,
+            );
+        }
+        if let Some((s, off, len, c)) = range {
+            let code = b.read(
+                &format!("`{}` occupies {len} bytes at file offset {off:#x}", s.name),
+                c,
+                &[],
+            );
+            b.hop(HopKind::Function, &code);
         }
         if top.is_none() {
             top = Some(id);
         }
     }
     if let Some(t) = top {
+        let mut premises = vec![t.as_str()];
+        let place = match &top_insn {
+            Some((claim, at)) => {
+                premises.push(claim.as_str());
+                format!("at {at}")
+            }
+            None => "in the top frame".to_string(),
+        };
         let class = b.infer(
             &format!(
-                "The bug is a {} ({}), triggered in the top frame",
+                "The bug is a {} ({}), triggered {place}",
                 crash.bug_class, crash.cwe
             ),
-            &[&t],
-            "sanitizer report class applied to its top frame",
+            &premises,
+            "sanitizer report class applied to the faulting instruction",
         );
         b.rc.cwe = Some(crash.cwe.clone());
         b.rc.sink = crash.frames.first().map(|f| SinkRef {
@@ -711,40 +772,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn a_memory_bug_is_traced_from_the_crash_report_to_cited_bytes() {
-        let trace = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc 0x1\nWRITE of size 8 at 0x6020\n    #0 0x1 in copy_name /src/parse.c:41:5\n    #1 0x2 in parse_record /src/parse.c:88:9\n    #2 0x3 in main /src/main.c:12:3\n";
-        let crash = parse_crash_trace(trace).unwrap_or_else(|e| panic!("{e}"));
-        let binary: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-        let fns = [
-            BinaryFunction {
-                name: "copy_name".into(),
-                file_offset: 0x100,
-                byte_len: 64,
-            },
-            BinaryFunction {
-                name: "parse_record".into(),
-                file_offset: 0x200,
-                byte_len: 128,
-            },
+    use crate::re::samples::{ELF_TEXT, elf64};
+    use crate::re::{Binary, Control};
+
+    /// `copy_name` writes through `rdi` at `+4`; `parse_record` calls it; `main` calls that.
+    struct Crashing {
+        elf: Vec<u8>,
+        fault_pc: u64,
+        copy_call_ret: u64,
+        parse_call_ret: u64,
+    }
+
+    fn crashing() -> Crashing {
+        let copy = ELF_TEXT;
+        let parse = ELF_TEXT + 0x20;
+        let main = ELF_TEXT + 0x40;
+        let mut code = vec![0xcc; 0x60];
+        // copy_name: push rbp; mov rbp, rsp; mov [rdi], rsi; pop rbp; ret
+        code[..11].copy_from_slice(&[
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x37, 0x5d, 0xc3, 0x90, 0x90,
+        ]);
+        // parse_record: push rbp; mov rbp, rsp; call copy_name; pop rbp; ret
+        let call_at = parse + 4;
+        let mut p = vec![0x55, 0x48, 0x89, 0xe5, 0xe8];
+        p.extend(crate::re::samples::rel32(call_at + 5, copy));
+        p.extend([0x5d, 0xc3]);
+        code[0x20..0x20 + p.len()].copy_from_slice(&p);
+        // main: push rbp; mov rbp, rsp; call parse_record; pop rbp; ret
+        let main_call = main + 4;
+        let mut m = vec![0x55, 0x48, 0x89, 0xe5, 0xe8];
+        m.extend(crate::re::samples::rel32(main_call + 5, parse));
+        m.extend([0x5d, 0xc3]);
+        code[0x40..0x40 + m.len()].copy_from_slice(&m);
+        let symbols = [
+            ("copy_name", copy, 2u8),
+            ("parse_record", parse, 2),
+            ("main", main, 2),
         ];
-        let rc = trace_binary("poc-2", &crash, &binary, &fns);
-        assert!(
-            rc.hops.iter().any(|h| h.kind == HopKind::NotAnalysed),
-            "main has no bytes: {:?}",
-            rc.hops
-        );
-        assert!(rc.hops.iter().any(|h| h.kind == HopKind::Sink));
-        let res = check_claims(&rc, &ctx(None, Some(&binary), Some(&crash)));
+        Crashing {
+            elf: elf64(0x3e, main, &code, b"pad\0", &symbols),
+            fault_pc: copy + 4,
+            copy_call_ret: call_at + 5,
+            parse_call_ret: main_call + 5,
+        }
+    }
+
+    fn trace_text(c: &Crashing) -> String {
+        format!(
+            "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020 at pc {:#x}\nWRITE of size 8 at 0x6020\n    #0 {:#x} in copy_name /src/parse.c:41:5\n    #1 {:#x} in parse_record /src/parse.c:88:9\n    #2 {:#x} in main /src/main.c:12:3\n    #3 0xdeadbeef in ghost /src/ghost.c:1:1\n",
+            c.fault_pc, c.fault_pc, c.copy_call_ret, c.parse_call_ret
+        )
+    }
+
+    #[test]
+    fn a_memory_bug_is_traced_to_the_faulting_instruction_and_the_calls_above_it() {
+        let c = crashing();
+        let crash = parse_crash_trace(&trace_text(&c)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(crash.frames[0].pc, Some(c.fault_pc));
+        let bin =
+            Binary::analyze(c.elf.clone(), &Control::default()).unwrap_or_else(|e| panic!("{e}"));
+        let rc = trace_binary("poc-2", &crash, &bin);
+        let res = check_claims(&rc, &ctx(None, Some(&c.elf), Some(&crash)));
         assert!(res.iter().all(|(_, r)| r.ok()), "{res:?}");
-        assert!(
-            rc.claims
-                .iter()
-                .any(|c| matches!(c.basis, Basis::Inferred { .. }))
+
+        let byte_claims: Vec<(&Claim, &crate::static_re::ByteGroundProof)> = rc
+            .claims
+            .iter()
+            .filter_map(|c| match &c.basis {
+                Basis::Read {
+                    cite: Citation::Bytes(p),
+                } => Some((c, p)),
+                _ => None,
+            })
+            .collect();
+        // The faulting instruction is `mov [rdi], rsi`: three bytes at its own file offset,
+        // not the sixteen of the function.
+        let fault = byte_claims
+            .iter()
+            .find(|(c, _)| c.text.starts_with("The top frame stands at"))
+            .unwrap_or_else(|| panic!("{byte_claims:?}"));
+        assert_eq!(fault.1.byte_len, 3);
+        assert_eq!(
+            Some(fault.1.file_offset as u64),
+            bin.file_offset_of(c.fault_pc)
         );
-        // Another binary: the byte claims fail and so does the inference built on frame 0.
-        let other = vec![0u8; 4096];
+        assert!(fault.0.text.contains("48 89 37"), "{}", fault.0.text);
+        assert!(fault.0.text.contains("mov"), "{}", fault.0.text);
+        // The caller frames cite the call instructions (five bytes each).
+        let calls: Vec<_> = byte_claims
+            .iter()
+            .filter(|(c, _)| c.text.contains("calls the frame above"))
+            .collect();
+        assert_eq!(calls.len(), 2, "{byte_claims:?}");
+        assert!(calls.iter().all(|(_, p)| p.byte_len == 5));
+        assert_eq!(
+            calls[0].1.file_offset as u64,
+            bin.file_offset_of(c.copy_call_ret - 5).unwrap_or(0)
+        );
+        // The class claim stands on the frame and on the instruction.
+        let class = rc
+            .claims
+            .iter()
+            .find(|c| matches!(c.basis, Basis::Inferred { .. }))
+            .unwrap_or_else(|| panic!("no inference"));
+        match &class.basis {
+            Basis::Inferred { from, .. } => assert_eq!(from.len(), 2),
+            Basis::Read { .. } => {}
+        }
+        assert!(
+            class.text.contains(&format!("{:#x}", c.fault_pc)),
+            "{}",
+            class.text
+        );
+        // `ghost` is nowhere in the binary: not analysed, and nothing is cited for it.
+        let ghost = rc
+            .hops
+            .iter()
+            .find(|h| {
+                rc.claims
+                    .iter()
+                    .any(|c| c.id == h.claim && c.text.contains("ghost"))
+            })
+            .unwrap_or_else(|| panic!("ghost hop"));
+        assert_eq!(ghost.kind, HopKind::NotAnalysed);
+        // Another binary: the byte claims fail and so does the inference built on them.
+        let other = vec![0u8; c.elf.len()];
         let res = check_claims(&rc, &ctx(None, Some(&other), Some(&crash)));
         assert!(res.iter().any(|(_, r)| !r.ok()));
+    }
+
+    #[test]
+    fn a_runtime_address_from_a_shifted_load_is_matched_inside_its_function_or_not_at_all() {
+        let c = crashing();
+        let slide = 0x5555_0000_0000_u64;
+        let text = trace_text(&c)
+            .replace(
+                &format!("{:#x}", c.fault_pc),
+                &format!("{:#x}", c.fault_pc + slide),
+            )
+            .replace(
+                &format!("{:#x}", c.copy_call_ret),
+                &format!("{:#x}", c.copy_call_ret + slide),
+            );
+        let crash = parse_crash_trace(&text).unwrap_or_else(|e| panic!("{e}"));
+        let bin =
+            Binary::analyze(c.elf.clone(), &Control::default()).unwrap_or_else(|e| panic!("{e}"));
+        let rc = trace_binary("poc-3", &crash, &bin);
+        let fault = rc
+            .claims
+            .iter()
+            .find(|c| c.text.starts_with("The top frame stands at"))
+            .unwrap_or_else(|| panic!("{:?}", rc.claims));
+        assert!(fault.text.contains("page offset"), "{}", fault.text);
+        assert!(fault.text.contains("48 89 37"), "{}", fault.text);
+        let res = check_claims(&rc, &ctx(None, Some(&c.elf), Some(&crash)));
+        assert!(res.iter().all(|(_, r)| r.ok()), "{res:?}");
     }
 }
