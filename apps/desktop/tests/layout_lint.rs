@@ -573,6 +573,8 @@ struct Node {
     toggle: bool,
     overlay: bool,
     leaving: bool,
+    /// It is held (`draggable`) and drawn where the pointer has it, over what is there.
+    held: bool,
     /// The scroll's (max_x, max_y), for a scroll view.
     scroll: Option<(f32, f32)>,
     b: Rect,
@@ -596,6 +598,7 @@ impl Node {
             toggle: v.get("checked").is_some_and(|c| !c.is_null()),
             overlay: v.get("overlay").and_then(Value::as_bool) == Some(true),
             leaving: v.get("leaving").and_then(Value::as_bool) == Some(true),
+            held: v.get("held").and_then(Value::as_bool) == Some(true),
             scroll: v.get("scroll").map(|sc| (f(sc, "max_x"), f(sc, "max_y"))),
             b: Rect {
                 x: f(b, "x"),
@@ -2710,7 +2713,8 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
 /// What shows: each text, picture and control, cut to the scroll views and the island it is in.
 fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &'a Node, String)>) {
     // A tab's hover copy of its words sits exactly over the words it replaces.
-    if n.overlay || n.leaving || n.b.empty() || n.key.starts_with("tab-ink:") {
+    // A held element follows the pointer over whatever it passes; it covers things by design.
+    if n.overlay || n.leaving || n.held || n.b.empty() || n.key.starts_with("tab-ink:") {
         return;
     }
     let owner = n

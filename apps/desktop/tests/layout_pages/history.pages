@@ -37,14 +37,14 @@ press history-grid:r47
 tick 100
 settle
 == row-menu
-secondary-press-at 600 339
+secondary-press-at 60 339
 tick 100
 settle
 == scope-added
 press history-menu:menu:2
 tick 200
 settle
-secondary-press-at 600 339
+secondary-press-at 60 339
 tick 100
 settle
 == row-menu-send-to
@@ -276,8 +276,9 @@ settle
 move 200 300
 tick 200
 settle
+expect shell-island-history-grip w = 32
 == drop-target
-down 692 61
+down 377 42
 move 1000 300
 move 500 300
 tick 200
@@ -289,7 +290,7 @@ tick 200
 settle
 expect shell-island-history x < 100
 == dropped-right
-down 692 61
+down 377 42
 move 1000 300
 move 1400 480
 up 1400 480

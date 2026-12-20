@@ -51,6 +51,8 @@ pub struct Chrome {
     pub(super) menu_pane: Option<crate::panes::Block>,
     /// Where a tab held over the strip would land (`tab_drag`).
     pub(super) tab_slot: Option<super::tab_drag::Slot>,
+    /// The island the pointer is on, which shows its grip.
+    pub(super) grip_pane: Option<crate::panes::Block>,
     pub(super) scope: palette::Scope,
     pub(super) status: super::footer::Status,
 }

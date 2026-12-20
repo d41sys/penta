@@ -33,8 +33,8 @@ repository = "https://github.com/d41sys/penta"
 
 [workspace.dependencies]
 # The GPU UI engine the desktop app and its UI crates are drawn with; one pin for all of them.
-weft = { git = "https://github.com/d41sys/weft.git", rev = "d0884b45a3a101e5790b87b1d8d0cc212fe7c843", features = ["kit", "md"] }
-weft-text = { git = "https://github.com/d41sys/weft.git", rev = "d0884b45a3a101e5790b87b1d8d0cc212fe7c843" }
+weft = { git = "https://github.com/d41sys/weft.git", rev = "03a0b810979c8a4f819449942eb38cad48b7f8b6", features = ["kit", "md"] }
+weft-text = { git = "https://github.com/d41sys/weft.git", rev = "03a0b810979c8a4f819449942eb38cad48b7f8b6" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: receipts hash f64 bits, so a report read back from JSON must parse to the same bits.

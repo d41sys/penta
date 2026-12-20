@@ -19,9 +19,13 @@ const FLUSH_GUTTER: f32 = 1.0;
 const FLUSH_GRAB: f32 = space::XS;
 /// The close button's glyph, smaller than the top bar's icons; its hit area is chrome high.
 const CLOSE_GLYPH: f32 = 12.0;
-/// The grip's pill (`.tn-grip`), hanging from the middle of the island's top edge.
-const GRIP_W: f32 = 36.0;
-const GRIP_H: f32 = 14.0;
+/// The grip's pill (`.tn-grip`) on the middle of the island's top edge, which runs through
+/// its upper part; the header keeps what it takes of the island clear.
+const GRIP_W: f32 = 32.0;
+const GRIP_H: f32 = 10.0;
+const GRIP_ABOVE: f32 = 4.0;
+/// An island narrower than this leaves its header's icon and section rule out.
+const HEADER_TIGHT_W: f32 = 180.0;
 /// What a pane's grip carries: this and the pane's id.
 const PANE_PAYLOAD: &str = "pane:";
 /// The share of an island's width or height each edge drop target takes.
@@ -641,8 +645,9 @@ fn subtab_strip(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<El<App>> {
     ))
 }
 
-/// The six-dot handle a pane is dragged by: a pill on the middle of the island's top edge,
-/// shown while the pointer is on the island (`.tn-grip`).
+/// The six-dot handle a pane is dragged by: a pill on the middle of the island's top edge
+/// (`.tn-grip`). It is drawn over the header, so it is only there while the pointer is on
+/// the island or the pane is held.
 fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
     let pane = pane.into();
     let t = cx.theme();
@@ -652,7 +657,7 @@ fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
         .label(format!("Move {}", pane.title()))
         .tooltip("Drag to move")
         .absolute()
-        .top(0.0)
+        .top(-GRIP_ABOVE)
         .left(((island_w - GRIP_W) / 2.0).max(0.0))
         .w(GRIP_W)
         .h(GRIP_H)
@@ -664,7 +669,6 @@ fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
         .cursor(Cursor::Grab)
         .child(Grip::horizontal().build(cx))
         .draggable(format!("{PANE_PAYLOAD}{}", pane.id()))
-        .show_on_hover()
 }
 
 /// Where a held pane lands on `target`: one drop target per zone, and the place it would take
@@ -820,16 +824,33 @@ fn island(
         .pad_end(tk.inset - (tk.chrome_h - CLOSE_GLYPH) / 2.0)
         .gap(tk.gap)
         .align(Align::Center);
+    let closes = many && header == Header::Full;
+    let actions = panes::header_actions(app, cx, pane);
+    // A narrow island cuts its name first (it keeps it whole in a tooltip), then leaves out its
+    // icon, the rule before its sections and, with sections, its name; then its header actions.
+    // The sections scroll, and the close button stays.
+    let kept = |icon: bool| {
+        2.0 * tk.inset
+            + if icon { tk.icon + tk.gap } else { 0.0 }
+            + if closes { tk.chrome_h + tk.gap } else { 0.0 }
+    };
+    let wanted = actions.len() as f32 * (tk.chrome_h + tk.gap);
+    let tight = header == Header::Full && size.0 < HEADER_TIGHT_W;
+    let with_actions = kept(header == Header::Full && !tight) + wanted <= size.0;
+    let strip = subtab_strip(app, cx, pane);
     if header == Header::Full {
-        bar = bar
-            .child(
+        if !tight {
+            bar = bar.child(
                 icon(head_icon)
                     .size(tk.icon)
                     .color(t.colors.accent)
                     .el()
                     .shrink(0.0),
-            )
-            .child(
+            );
+        }
+        // Tight, an island with sections names itself by the section it shows.
+        if !(tight && strip.is_some()) {
+            bar = bar.child(
                 text::body_strong(t, head_title)
                     .key(format!("shell-island-{id}-name"))
                     .max_lines(1)
@@ -837,9 +858,10 @@ fn island(
                     .min_w(0.0)
                     .shrink(1.0),
             );
+        }
     }
-    if let Some(strip) = subtab_strip(app, cx, pane) {
-        if header == Header::Full {
+    if let Some(strip) = strip {
+        if header == Header::Full && !tight {
             bar = bar.child(
                 el().w(1.0)
                     .h(space::LG)
@@ -851,12 +873,10 @@ fn island(
         bar = bar.child(strip.shrink(1.0).min_w(0.0));
     }
     bar = bar.child(el().grow(1.0).min_w(0.0));
-    bar = bar.children(
-        panes::header_actions(app, cx, pane)
-            .into_iter()
-            .map(|a| a.shrink(0.0)),
-    );
-    if many && header == Header::Full {
+    if with_actions {
+        bar = bar.children(actions.into_iter().map(|a| a.shrink(0.0)));
+    }
+    if closes {
         bar = bar.child(
             ui::pill_close_button(
                 cx,
@@ -869,6 +889,22 @@ fn island(
             .on_press_with(move |s: &mut App, a| s.close_pane(a, pane)),
         );
     }
+    let bar = if many {
+        // What the grip takes of the island's top stays clear of the header's controls.
+        let clear = GRIP_H - GRIP_ABOVE;
+        el().w_full()
+            .h(tk.bar_h)
+            .shrink(0.0)
+            .pad_edges(weft::Edges {
+                top: clear,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .child(bar.h(tk.bar_h - clear))
+    } else {
+        bar
+    };
     let mut body = col()
         .key(format!("shell-island-{id}-body"))
         .w_full()
@@ -896,7 +932,6 @@ fn island(
         .children((header != Header::None).then_some(bar))
         .children((header != Header::None).then(|| ui::divider(t)))
         .child(body)
-        .children(many.then(|| grip(cx, pane, size.0)))
         // A press anywhere in the island focuses its pane. It listens to the drag every press
         // starts, not to the press: a press handler would take the press from text selection
         // in every pane.
@@ -972,15 +1007,34 @@ fn island(
         tile = tile.border(1.0, edge);
     }
     let tile = tile.selected(edged);
-    if app.shell.chrome.menu_pane != Some(pane) {
+    let tile = if app.shell.chrome.menu_pane == Some(pane) {
+        ContextMenu::new("shell-pane-menu", tile)
+            .items(pane_menu(app, cx, pane))
+            .bind(&app.shell.chrome.pane_menu, |s: &mut App| {
+                &mut s.shell.chrome.pane_menu
+            })
+            .build(cx)
+    } else {
+        tile
+    };
+    if !many {
         return tile;
     }
-    ContextMenu::new("shell-pane-menu", tile)
-        .items(pane_menu(app, cx, pane))
-        .bind(&app.shell.chrome.pane_menu, |s: &mut App| {
-            &mut s.shell.chrome.pane_menu
+    let shown = app.shell.chrome.grip_pane == Some(pane)
+        || matches!(held(cx), Some(Held::Pane(h)) if h == pane);
+    // The grip is outside the island's clip, so the edge can run through it.
+    el().w_full()
+        .h_full()
+        .on_hover(move |s: &mut App, on| {
+            let chrome = &mut s.shell.chrome;
+            if on {
+                chrome.grip_pane = Some(pane);
+            } else if chrome.grip_pane == Some(pane) {
+                chrome.grip_pane = None;
+            }
         })
-        .build(cx)
+        .child(tile)
+        .children(shown.then(|| grip(cx, pane, size.0)))
 }
 
 /// What a pane's context menu offers: where the pane goes (beside a new terminal, over the
@@ -1436,12 +1490,16 @@ mod tests {
         (temp, rt)
     }
 
-    /// A pane 300 px wide keeps its name, cut, and its handle and close button, all inside it.
+    /// A pane 300 px wide keeps its name, cut, and its handle and close button, all inside it;
+    /// the handle shows while the pointer is on the island only.
     #[test]
     fn a_narrow_pane_keeps_a_cut_name_and_its_handle() {
         let (_t, mut rt) = narrow_window(600.0);
         for pane in ["history", "repeater"] {
             let island = rt.rect_of(&format!("shell-island-{pane}")).unwrap();
+            assert!(rt.rect_of(&format!("shell-island-{pane}-grip")).is_none());
+            rt.pointer_move(island.x + island.w / 2.0, island.y + island.h / 2.0);
+            rt.advance(0.1);
             assert!(island.w <= 300.0, "{island:?}");
             let name = rt.rect_of(&format!("shell-island-{pane}-name")).unwrap();
             assert!(name.w > 0.0, "{pane}: a name remains");
