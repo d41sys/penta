@@ -29,6 +29,7 @@ impl PocVerifier for ProofGateVerifier {
                 blobs: submission.blobs,
                 repo_root: submission.repo_root,
                 proxy_url: submission.proxy_url,
+                oast: None,
                 now_ms: now_ms(),
             };
             submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence)

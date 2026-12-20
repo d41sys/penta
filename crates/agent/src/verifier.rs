@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use domain::WorkspaceStore;
 use policy::{
     ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy, validate_upstream_proxy_url,
 };
@@ -30,6 +31,7 @@ const MAX_TIME_ORACLE_MS: u64 = 8_000;
 const MAX_REGEX_BYTES: usize = 1 << 20;
 const MAX_ORACLE_DEPTH: usize = 4;
 const MAX_ORACLE_TERMS: usize = 16;
+const MAX_CALLBACK_WAIT_SECS: u64 = 30;
 
 #[derive(Debug, Error)]
 pub enum VerifyError {
@@ -39,6 +41,10 @@ pub enum VerifyError {
     InvalidSpec(String),
     #[error("invalid upstream proxy URL: {0}")]
     ProxyInvalid(String),
+    #[error("a callback oracle needs a running callback catcher, and this run has none")]
+    NoCallbackCatcher,
+    #[error("could not read the callback catcher's records: {0}")]
+    Callback(String),
     #[error("PoC response body exceeded {limit_bytes} byte limit")]
     ResponseTooLarge { limit_bytes: usize },
     #[error("HTTP error during PoC replay: {0}")]
@@ -131,7 +137,7 @@ impl PocRequest {
 }
 
 /// What must hold on the attack and must not hold on the control. Declared before anything is
-/// sent. An out-of-band oracle is not supported yet and is refused when parsed.
+/// sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Oracle {
@@ -150,10 +156,54 @@ pub enum Oracle {
     TimeAtLeastMs {
         ms: u64,
     },
+    /// A callback for this run's token reached the catcher within `wait_secs` of the request.
+    /// Every request of the proof gets a fresh token; see [`CallbackProbe`]. The attack must
+    /// carry a callback placeholder.
+    Callback {
+        #[serde(default = "default_callback_wait_secs")]
+        wait_secs: u64,
+    },
     /// Every term holds.
     All {
         oracles: Vec<Oracle>,
     },
+}
+
+const fn default_callback_wait_secs() -> u64 {
+    10
+}
+
+/// What kind of observation proved a finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OracleKind {
+    /// A property of the HTTP response.
+    Http,
+    /// An out-of-band callback received for the attack and not for the control.
+    Callback,
+    /// How a sandboxed process ended.
+    Process,
+}
+
+impl OracleKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Callback => "callback",
+            Self::Process => "process",
+        }
+    }
+
+    /// Wording for a person.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP response oracle",
+            Self::Callback => "out-of-band callback oracle",
+            Self::Process => "process oracle",
+        }
+    }
 }
 
 enum CompiledOracle {
@@ -161,6 +211,7 @@ enum CompiledOracle {
     Body(Regex),
     Header(String, Regex),
     Time(Duration),
+    Callback(Duration),
     All(Vec<CompiledOracle>),
 }
 
@@ -206,6 +257,14 @@ impl Oracle {
                 }
                 Ok(CompiledOracle::Time(Duration::from_millis(*ms)))
             }
+            Self::Callback { wait_secs } => {
+                if !(1..=MAX_CALLBACK_WAIT_SECS).contains(wait_secs) {
+                    return Err(VerifyError::InvalidSpec(format!(
+                        "oracle callback wait must be 1..={MAX_CALLBACK_WAIT_SECS} seconds"
+                    )));
+                }
+                Ok(CompiledOracle::Callback(Duration::from_secs(*wait_secs)))
+            }
             Self::All { oracles } => {
                 if oracles.is_empty() || oracles.len() > MAX_ORACLE_TERMS {
                     return Err(VerifyError::InvalidSpec(format!(
@@ -235,6 +294,27 @@ impl Oracle {
     pub fn validate(&self) -> Result<(), VerifyError> {
         self.compile(0).map(drop)
     }
+
+    /// The oracle waits for an out-of-band callback, so it can be judged only where a catcher
+    /// is running.
+    #[must_use]
+    pub fn needs_callback(&self) -> bool {
+        match self {
+            Self::Callback { .. } => true,
+            Self::All { oracles } => oracles.iter().any(Self::needs_callback),
+            _ => false,
+        }
+    }
+
+    /// The kind of observation this oracle rests on.
+    #[must_use]
+    pub fn kind(&self) -> OracleKind {
+        if self.needs_callback() {
+            OracleKind::Callback
+        } else {
+            OracleKind::Http
+        }
+    }
 }
 
 impl CompiledOracle {
@@ -256,6 +336,15 @@ impl CompiledOracle {
         self.any(&|o| matches!(o, Self::Time(_)))
     }
 
+    /// How long to wait for a callback after a request: the longest wait of any callback term.
+    fn callback_wait(&self) -> Option<Duration> {
+        match self {
+            Self::Callback(wait) => Some(*wait),
+            Self::All(all) => all.iter().filter_map(Self::callback_wait).max(),
+            _ => None,
+        }
+    }
+
     fn holds(&self, obs: &Observation) -> bool {
         match self {
             Self::Status(s) => obs.status == *s,
@@ -265,6 +354,7 @@ impl CompiledOracle {
                 .iter()
                 .any(|(k, v)| k.eq_ignore_ascii_case(name) && re.is_match(v)),
             Self::Time(min) => obs.elapsed >= *min,
+            Self::Callback(_) => !obs.callbacks.is_empty(),
             Self::All(all) => all.iter().all(|o| o.holds(obs)),
         }
     }
@@ -292,7 +382,173 @@ pub struct Observation {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub elapsed: Duration,
+    /// The callbacks that reached the catcher for this request's token, when the proof waits
+    /// for one.
+    pub callbacks: Vec<CallbackHit>,
 }
+
+/// One callback the catcher recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallbackHit {
+    /// The token the callback carried, unique to the request that was sent.
+    pub token: String,
+    /// `dns` for a lookup, empty for an HTTP request.
+    pub label: String,
+    pub method: String,
+    pub path: String,
+    pub remote_addr: String,
+    pub timestamp_ms: i64,
+}
+
+impl From<domain::OastCallbackRecord> for CallbackHit {
+    fn from(r: domain::OastCallbackRecord) -> Self {
+        Self {
+            token: r.token,
+            label: r.label,
+            method: r.method,
+            path: r.path,
+            remote_addr: r.remote_addr,
+            timestamp_ms: r.timestamp_ms,
+        }
+    }
+}
+
+impl CallbackHit {
+    /// One line for a person.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!("{} {} from {}", self.method, self.path, self.remote_addr)
+    }
+}
+
+/// A callback catcher the proof reads from: the workspace store the catcher writes into, the
+/// URL base callbacks go to and, when a DNS catcher is running, its zone.
+#[derive(Debug, Clone)]
+pub struct CallbackProbe<'a> {
+    pub store: &'a WorkspaceStore,
+    /// `http://host:port/cb`; the token is appended as a path segment.
+    pub http_base: String,
+    pub dns_zone: Option<String>,
+}
+
+/// The catcher a run's callback proofs use: one the operator runs (its callback base and DNS
+/// zone), or else a loopback catcher the run starts on first use and stops when the run ends.
+/// A loopback catcher is reached only by a target on this machine.
+#[derive(Debug, Default)]
+pub struct CallbackCatcher {
+    external: Option<(String, Option<String>)>,
+    local: tokio::sync::OnceCell<proxy::RunningOastCatcher>,
+}
+
+impl CallbackCatcher {
+    /// Use a catcher that is already running and writes into the run's workspace store.
+    /// `http_base` is `http://host:port/cb`.
+    #[must_use]
+    pub fn external(http_base: impl Into<String>, dns_zone: Option<String>) -> Self {
+        Self {
+            external: Some((http_base.into(), dns_zone)),
+            local: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The probe for `store`, starting the loopback catcher when there is no external one.
+    pub async fn probe<'a>(
+        &self,
+        store: &'a WorkspaceStore,
+        bus: &domain::EventBus,
+    ) -> Result<CallbackProbe<'a>, VerifyError> {
+        if let Some((http_base, dns_zone)) = &self.external {
+            return Ok(CallbackProbe {
+                store,
+                http_base: http_base.clone(),
+                dns_zone: dns_zone.clone(),
+            });
+        }
+        let catcher = self
+            .local
+            .get_or_try_init(|| {
+                proxy::start_oast_catcher(
+                    "127.0.0.1:0",
+                    false,
+                    store.clone(),
+                    bus.clone(),
+                    None,
+                    None,
+                )
+            })
+            .await
+            .map_err(VerifyError::Callback)?;
+        Ok(CallbackProbe {
+            store,
+            http_base: catcher.callback_base(),
+            dns_zone: None,
+        })
+    }
+}
+
+const OAST_URL: &str = "{{OAST_URL}}";
+const OAST_HOST: &str = "{{OAST_HOST}}";
+const OAST_TOKEN: &str = "{{OAST_TOKEN}}";
+
+impl CallbackProbe<'_> {
+    fn substitute(&self, text: &str, token: &str) -> Result<String, VerifyError> {
+        let mut out = text.replace(OAST_URL, &format!("{}/{token}", self.http_base));
+        if out.contains(OAST_HOST) {
+            let zone = self.dns_zone.as_deref().ok_or_else(|| {
+                VerifyError::InvalidSpec(format!(
+                    "{OAST_HOST} needs a DNS callback zone, and none is configured; use {OAST_URL}"
+                ))
+            })?;
+            out = out.replace(OAST_HOST, &format!("{token}.{zone}"));
+        }
+        Ok(out.replace(OAST_TOKEN, token))
+    }
+
+    /// `req` with this run's callback placeholders replaced.
+    fn request_for(&self, req: &PocRequest, token: &str) -> Result<PocRequest, VerifyError> {
+        Ok(PocRequest {
+            method: req.method.clone(),
+            url: self.substitute(&req.url, token)?,
+            headers: req
+                .headers
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), self.substitute(v, token)?)))
+                .collect::<Result<_, VerifyError>>()?,
+            body: req
+                .body
+                .as_deref()
+                .map(|b| self.substitute(b, token))
+                .transpose()?,
+        })
+    }
+
+    /// The callbacks for `token`, waiting up to `wait` for the first.
+    async fn hits(&self, token: &str, wait: Duration) -> Result<Vec<CallbackHit>, VerifyError> {
+        let started = Instant::now();
+        loop {
+            let hits = self
+                .store
+                .list_oast_callbacks_for_token(token, MAX_CALLBACK_HITS)
+                .map_err(|e| VerifyError::Callback(e.to_string()))?;
+            if !hits.is_empty() || started.elapsed() >= wait {
+                return Ok(hits.into_iter().map(CallbackHit::from).collect());
+            }
+            tokio::time::sleep(CALLBACK_POLL).await;
+        }
+    }
+}
+
+fn mentions_callback(req: &PocRequest) -> bool {
+    let has = |t: &str| {
+        [OAST_URL, OAST_HOST, OAST_TOKEN]
+            .iter()
+            .any(|p| t.contains(p))
+    };
+    has(&req.url) || req.headers.values().any(|v| has(v)) || req.body.as_deref().is_some_and(has)
+}
+
+const MAX_CALLBACK_HITS: usize = 20;
+const CALLBACK_POLL: Duration = Duration::from_millis(100);
 
 impl Observation {
     /// JSON for storage as a blob: status, headers, elapsed and the body in base64.
@@ -303,6 +559,7 @@ impl Observation {
             "headers": self.headers,
             "elapsed_ms": u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
             "body_base64": base64::engine::general_purpose::STANDARD.encode(&self.body),
+            "callbacks": self.callbacks,
         })
         .to_string()
         .into_bytes()
@@ -335,6 +592,8 @@ pub enum DismissalReason {
     FixNotEffective,
     /// A fix check: the attack now makes the server fail, which is not a fix.
     AttackErrored(u16),
+    /// A crash proof that did not reproduce cleanly; the text says how it fell short.
+    ProcessNotProven(String),
 }
 
 impl DismissalReason {
@@ -373,6 +632,7 @@ impl DismissalReason {
             Self::AttackErrored(status) => {
                 format!("The attack returned HTTP {status} after the fix, which is not a fix.")
             }
+            Self::ProcessNotProven(why) => why.clone(),
         }
     }
 }
@@ -389,6 +649,8 @@ pub struct ProofReport {
     pub dismissal: Option<DismissalReason>,
     /// Redacted `curl` for the attack request.
     pub curl_command: String,
+    /// What kind of observation the oracle rests on.
+    pub oracle: OracleKind,
 }
 
 /// Send one request through the scope policy (dial-time DNS pinning, or a validated upstream
@@ -552,6 +814,7 @@ pub async fn send_limited(
         headers,
         body,
         elapsed: started.elapsed(),
+        callbacks: Vec::new(),
     })
 }
 
@@ -580,7 +843,13 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
             "the control request must go to the same host and port as the attack".to_string(),
         ));
     }
-    proof.oracle.compile(0)
+    let compiled = proof.oracle.compile(0)?;
+    if compiled.callback_wait().is_some() && !mentions_callback(&proof.attack) {
+        return Err(VerifyError::InvalidSpec(format!(
+            "a callback oracle needs the attack to carry {OAST_URL}, {OAST_HOST} or {OAST_TOKEN}"
+        )));
+    }
+    Ok(compiled)
 }
 
 const TIMING_SAMPLES: usize = 3;
@@ -592,6 +861,7 @@ async fn sample(
     req: &PocRequest,
     proxy_url: Option<&str>,
     oracle: &CompiledOracle,
+    probe: Option<&CallbackProbe<'_>>,
 ) -> Result<Observation, VerifyError> {
     let n = if oracle.is_timing() {
         TIMING_SAMPLES
@@ -600,7 +870,17 @@ async fn sample(
     };
     let mut all = Vec::with_capacity(n);
     for _ in 0..n {
-        all.push(send_once(policy, req, proxy_url).await?);
+        let Some(wait) = oracle.callback_wait() else {
+            all.push(send_once(policy, req, proxy_url).await?);
+            continue;
+        };
+        // A fresh token per request: a hit for one run is never counted for another.
+        let probe = probe.ok_or(VerifyError::NoCallbackCatcher)?;
+        let token = proxy::generate_oast_identifier();
+        let sent = probe.request_for(req, &token)?;
+        let mut obs = send_once(policy, &sent, proxy_url).await?;
+        obs.callbacks = probe.hits(&token, wait).await?;
+        all.push(obs);
     }
     all.sort_by_key(|o| o.elapsed);
     Ok(all.swap_remove(n / 2))
@@ -657,6 +937,7 @@ fn dismissed(
         level,
         dismissal: Some(reason),
         curl_command: proof.attack.to_curl_command(),
+        oracle: proof.oracle.kind(),
     }
 }
 
@@ -670,9 +951,10 @@ pub async fn run_proof(
     policy: &ScopePolicy,
     proof: &PocProof,
     proxy_url: Option<&str>,
+    probe: Option<&CallbackProbe<'_>>,
 ) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
-    let attack = sample(policy, &proof.attack, proxy_url, &oracle).await?;
+    let attack = sample(policy, &proof.attack, proxy_url, &oracle, probe).await?;
     if !oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -694,7 +976,7 @@ pub async fn run_proof(
             proof,
         ));
     }
-    let control = sample(policy, &proof.control, proxy_url, &oracle).await?;
+    let control = sample(policy, &proof.control, proxy_url, &oracle, probe).await?;
     if !control_is_valid(attack.status, control.status, proof.expected_control_status) {
         let status = control.status;
         return Ok(dismissed(
@@ -716,7 +998,7 @@ pub async fn run_proof(
             proof,
         ));
     }
-    let replay = sample(policy, &uncached(&proof.attack), proxy_url, &oracle).await?;
+    let replay = sample(policy, &uncached(&proof.attack), proxy_url, &oracle, probe).await?;
     if served_from_cache(&replay) {
         return Ok(dismissed(
             attack,
@@ -744,6 +1026,7 @@ pub async fn run_proof(
         level: ProofLevel::L3Replayed,
         dismissal: None,
         curl_command: proof.attack.to_curl_command(),
+        oracle: proof.oracle.kind(),
     })
 }
 
@@ -755,9 +1038,10 @@ pub async fn verify_fix(
     policy: &ScopePolicy,
     proof: &PocProof,
     proxy_url: Option<&str>,
+    probe: Option<&CallbackProbe<'_>>,
 ) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
-    let attack = sample(policy, &proof.attack, proxy_url, &oracle).await?;
+    let attack = sample(policy, &proof.attack, proxy_url, &oracle, probe).await?;
     if oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -790,7 +1074,7 @@ pub async fn verify_fix(
             proof,
         ));
     }
-    let control = sample(policy, &proof.control, proxy_url, &oracle).await?;
+    let control = sample(policy, &proof.control, proxy_url, &oracle, probe).await?;
     let control_ok = match proof.expected_control_status {
         Some(expected) => control.status == expected,
         None => (200..300).contains(&control.status),
@@ -823,6 +1107,7 @@ pub async fn verify_fix(
         level: ProofLevel::L4FixVerified,
         dismissal: None,
         curl_command: proof.attack.to_curl_command(),
+        oracle: proof.oracle.kind(),
     })
 }
 
@@ -950,7 +1235,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    run_proof(&policy, &proof(bad.clone()), None).await,
+                    run_proof(&policy, &proof(bad.clone()), None, None).await,
                     Err(VerifyError::InvalidSpec(_))
                 ),
                 "{bad:?} must be refused"
@@ -965,7 +1250,7 @@ mod tests {
             oracle: body_has("ok"),
         };
         assert!(matches!(
-            run_proof(&policy, &same, None).await,
+            run_proof(&policy, &same, None, None).await,
             Err(VerifyError::InvalidSpec(_))
         ));
 
@@ -974,7 +1259,7 @@ mod tests {
             let mut bad = proof(body_has("ok"));
             bad.attack.method = method.to_string();
             assert!(matches!(
-                run_proof(&policy, &bad, None).await,
+                run_proof(&policy, &bad, None, None).await,
                 Err(VerifyError::InvalidSpec(_))
             ));
         }
@@ -983,7 +1268,8 @@ mod tests {
             run_proof(
                 &policy,
                 &proof(body_has("ok")),
-                Some("http://127.0.0.1:8080/badpath")
+                Some("http://127.0.0.1:8080/badpath"),
+                None
             )
             .await,
             Err(VerifyError::ProxyInvalid(_))
@@ -997,7 +1283,7 @@ mod tests {
             oracle: body_has("ami-id"),
         };
         assert!(matches!(
-            run_proof(&policy, &metadata, None).await,
+            run_proof(&policy, &metadata, None, None).await,
             Err(VerifyError::PolicyDenied(_))
         ));
 
@@ -1007,7 +1293,7 @@ mod tests {
         post.attack.method = "post".to_string();
         post.attack.body = Some("x=1".to_string());
         assert!(matches!(
-            run_proof(&locked, &post, None).await,
+            run_proof(&locked, &post, None, None).await,
             Err(VerifyError::PolicyDenied(_))
         ));
     }
@@ -1059,7 +1345,7 @@ mod tests {
             control: get(format!("http://{addr}/p?q=benign")),
             oracle: body_has("PENTA-MARK"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::OracleHeldOnControl));
         assert_eq!(report.level, ProofLevel::L1Claim);
         assert!(report.control.is_some() && report.replay.is_none());
@@ -1085,7 +1371,7 @@ mod tests {
             control: get(format!("http://{addr}/search?q=harmless")),
             oracle: body_has(r"<svg/onload=alert\(1\)>"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, None);
         assert_eq!(report.level, ProofLevel::L3Replayed);
         let control = report.control.as_ref().ok_or("control")?;
@@ -1111,7 +1397,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ReplayDiverged));
         Ok(())
     }
@@ -1132,7 +1418,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ControlInvalid(500)));
         Ok(())
     }
@@ -1147,7 +1433,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(
             report.dismissal,
             Some(DismissalReason::OracleFailedOnAttack)
@@ -1173,7 +1459,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         Ok(())
     }
@@ -1195,7 +1481,7 @@ mod tests {
                 ],
             },
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::OracleHeldOnControl));
         Ok(())
     }
@@ -1226,14 +1512,20 @@ mod tests {
             oracle: body_has("HIT"),
         };
 
-        let ok = verify_fix(&local_policy(patched), &proof_for(patched), None).await?;
+        let ok = verify_fix(&local_policy(patched), &proof_for(patched), None, None).await?;
         assert_eq!((ok.level, ok.dismissal), (ProofLevel::L4FixVerified, None));
 
-        let still = verify_fix(&local_policy(vulnerable), &proof_for(vulnerable), None).await?;
+        let still = verify_fix(
+            &local_policy(vulnerable),
+            &proof_for(vulnerable),
+            None,
+            None,
+        )
+        .await?;
         assert_eq!(still.level, ProofLevel::L3Replayed);
         assert_eq!(still.dismissal, Some(DismissalReason::FixNotEffective));
 
-        let crash = verify_fix(&local_policy(crashing), &proof_for(crashing), None).await?;
+        let crash = verify_fix(&local_policy(crashing), &proof_for(crashing), None, None).await?;
         assert_eq!(crash.dismissal, Some(DismissalReason::AttackErrored(500)));
         Ok(())
     }
@@ -1265,7 +1557,7 @@ mod tests {
     async fn a_refused_control_is_a_baseline_only_when_the_proof_declares_it() -> TestResult {
         for refused in [400, 401, 403, 404, 429] {
             let addr = marker_server(refused, 200).await?;
-            let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+            let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
             assert_eq!(
                 report.dismissal,
                 Some(DismissalReason::ControlInvalid(refused)),
@@ -1275,11 +1567,11 @@ mod tests {
         let addr = marker_server(401, 200).await?;
         let mut proof = marker_proof(addr);
         proof.expected_control_status = Some(401);
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         // A declared status must be the one that came back.
         proof.expected_control_status = Some(403);
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ControlInvalid(401)));
         Ok(())
     }
@@ -1290,7 +1582,7 @@ mod tests {
         let mut proof = marker_proof(addr);
         proof.control = get("http://127.0.0.1:1/?v=control".to_string());
         assert!(matches!(
-            run_proof(&local_policy(addr), &proof, None).await,
+            run_proof(&local_policy(addr), &proof, None, None).await,
             Err(VerifyError::InvalidSpec(m)) if m.contains("same host")
         ));
         Ok(())
@@ -1299,7 +1591,7 @@ mod tests {
     #[tokio::test]
     async fn an_error_page_that_echoes_the_marker_is_not_an_attack_success() -> TestResult {
         let addr = marker_server(200, 404).await?;
-        let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+        let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
         assert_eq!(
             report.dismissal,
             Some(DismissalReason::AttackNotSuccessful(404))
@@ -1309,7 +1601,7 @@ mod tests {
         proof.oracle = Oracle::All {
             oracles: vec![Oracle::Status { status: 404 }, body_has("PENTA-MARK")],
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, None);
         Ok(())
     }
@@ -1338,7 +1630,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         assert_eq!(
             control_hits.load(Ordering::SeqCst),
@@ -1370,7 +1662,7 @@ mod tests {
                 (200, headers, body.to_string(), zero())
             })
             .await?;
-            let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+            let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
             assert_eq!(
                 report.dismissal,
                 Some(DismissalReason::ReplayCached),
@@ -1408,7 +1700,7 @@ mod tests {
             // The oracle no longer matches the wall's body.
             let mut proof = marker_proof(addr);
             proof.oracle = body_has("NO-SUCH-TEXT");
-            let report_nomatch = verify_fix(&local_policy(addr), &proof, None).await?;
+            let report_nomatch = verify_fix(&local_policy(addr), &proof, None, None).await?;
             assert_eq!(
                 report_nomatch.dismissal,
                 Some(DismissalReason::AttackBlocked(wall)),
@@ -1420,7 +1712,7 @@ mod tests {
             let addr = marker_server(control, 200).await?;
             let mut proof = marker_proof(addr);
             proof.oracle = body_has("NO-SUCH-TEXT");
-            let report = verify_fix(&local_policy(addr), &proof, None).await?;
+            let report = verify_fix(&local_policy(addr), &proof, None, None).await?;
             assert_eq!(
                 report.dismissal,
                 Some(DismissalReason::ControlInvalid(control)),
@@ -1460,6 +1752,160 @@ mod tests {
         assert!(!seen.contains("transfer-encoding"), "{seen}");
         assert!(!seen.contains("upgrade"), "{seen}");
         assert!(seen.contains("x-keep: yes"), "{seen}");
+        Ok(())
+    }
+
+    // ----- callback oracle ------------------------------------------------------------------
+
+    async fn catcher(
+        store: &WorkspaceStore,
+    ) -> Result<proxy::RunningOastCatcher, Box<dyn std::error::Error>> {
+        Ok(proxy::start_oast_catcher(
+            "127.0.0.1:0",
+            false,
+            store.clone(),
+            domain::EventBus::new(),
+            None,
+            None,
+        )
+        .await?)
+    }
+
+    fn ssrf_proof(addr: std::net::SocketAddr, control: &str) -> PocProof {
+        PocProof {
+            expected_control_status: None,
+            attack: get(format!("http://{addr}/fetch?u={{{{OAST_URL}}}}")),
+            control: get(format!("http://{addr}/fetch?u={control}")),
+            oracle: Oracle::Callback { wait_secs: 3 },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_callback_for_the_attack_and_not_the_control_proves_a_blind_bug() -> TestResult {
+        let addr = crate::test_support::serve_blind_fetch(true).await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let catcher = catcher(&store).await?;
+        let probe = CallbackProbe {
+            store: &store,
+            http_base: catcher.callback_base(),
+            dns_zone: None,
+        };
+        let report = run_proof(
+            &local_policy(addr),
+            &ssrf_proof(addr, "none"),
+            None,
+            Some(&probe),
+        )
+        .await?;
+        assert_eq!(report.dismissal, None);
+        assert_eq!(report.level, ProofLevel::L3Replayed);
+        assert_eq!(report.oracle, OracleKind::Callback);
+        let replay = report.replay.as_ref().ok_or("no replay")?;
+        assert_eq!(report.attack.callbacks.len(), 1);
+        assert_eq!(replay.callbacks.len(), 1);
+        assert!(
+            report
+                .control
+                .as_ref()
+                .is_some_and(|c| c.callbacks.is_empty())
+        );
+        // Each run had its own token.
+        assert_ne!(report.attack.callbacks[0].token, replay.callbacks[0].token);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_callback_for_the_attack_is_a_failed_oracle() -> TestResult {
+        let addr = crate::test_support::serve_blind_fetch(false).await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let catcher = catcher(&store).await?;
+        let probe = CallbackProbe {
+            store: &store,
+            http_base: catcher.callback_base(),
+            dns_zone: None,
+        };
+        let mut proof = ssrf_proof(addr, "none");
+        proof.oracle = Oracle::Callback { wait_secs: 1 };
+        let report = run_proof(&local_policy(addr), &proof, None, Some(&probe)).await?;
+        assert_eq!(
+            report.dismissal,
+            Some(DismissalReason::OracleFailedOnAttack)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_callback_for_the_control_too_means_the_payload_proves_nothing() -> TestResult {
+        let addr = crate::test_support::serve_blind_fetch(true).await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let catcher = catcher(&store).await?;
+        let probe = CallbackProbe {
+            store: &store,
+            http_base: catcher.callback_base(),
+            dns_zone: None,
+        };
+        // The control carries a callback URL as well, so the server calls back for it.
+        let mut proof = ssrf_proof(addr, "none");
+        proof.control = get(format!("http://{addr}/fetch/?u={{{{OAST_URL}}}}"));
+        let report = run_proof(&local_policy(addr), &proof, None, Some(&probe)).await?;
+        assert_eq!(report.dismissal, Some(DismissalReason::OracleHeldOnControl));
+        assert!(report.control.is_some_and(|c| !c.callbacks.is_empty()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_callback_proof_that_cannot_work_is_refused_before_anything_is_sent() -> TestResult {
+        let addr = crate::test_support::serve_blind_fetch(true).await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let catcher = catcher(&store).await?;
+        let probe = CallbackProbe {
+            store: &store,
+            http_base: catcher.callback_base(),
+            dns_zone: None,
+        };
+        let policy = local_policy(addr);
+
+        let mut no_placeholder = ssrf_proof(addr, "none");
+        no_placeholder.attack = get(format!("http://{addr}/fetch?u=http://example.invalid/"));
+        let refused = run_proof(&policy, &no_placeholder, None, Some(&probe)).await;
+        assert!(matches!(refused, Err(VerifyError::InvalidSpec(m)) if m.contains("OAST_URL")));
+
+        for wait_secs in [0, 31] {
+            let mut bad_wait = ssrf_proof(addr, "none");
+            bad_wait.oracle = Oracle::Callback { wait_secs };
+            assert!(matches!(
+                run_proof(&policy, &bad_wait, None, Some(&probe)).await,
+                Err(VerifyError::InvalidSpec(_))
+            ));
+        }
+
+        let mut host = ssrf_proof(addr, "none");
+        host.attack = get(format!("http://{addr}/fetch?u=http://{{{{OAST_HOST}}}}/"));
+        let refused = run_proof(&policy, &host, None, Some(&probe)).await;
+        assert!(matches!(refused, Err(VerifyError::InvalidSpec(m)) if m.contains("DNS")));
+
+        assert!(matches!(
+            run_proof(&policy, &ssrf_proof(addr, "none"), None, None).await,
+            Err(VerifyError::NoCallbackCatcher)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dns_zone_gives_each_run_its_own_hostname() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let probe = CallbackProbe {
+            store: &store,
+            http_base: "http://127.0.0.1:9/cb".to_string(),
+            dns_zone: Some("oast.test".to_string()),
+        };
+        let req =
+            get("http://t.example/x?h={{OAST_HOST}}&u={{OAST_URL}}&t={{OAST_TOKEN}}".to_string());
+        let sent = probe.request_for(&req, "abc123")?;
+        assert_eq!(
+            sent.url,
+            "http://t.example/x?h=abc123.oast.test&u=http://127.0.0.1:9/cb/abc123&t=abc123"
+        );
         Ok(())
     }
 }

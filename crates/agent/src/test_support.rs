@@ -60,3 +60,25 @@ where
     });
     Ok(addr)
 }
+
+/// A server with a blind SSRF bug: after answering `/fetch?u=<url>` it requests `<url>` and
+/// shows nothing of it. With `vulnerable` false it ignores the parameter.
+pub async fn serve_blind_fetch(
+    vulnerable: bool,
+) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
+    serve(move |target, _| {
+        if vulnerable
+            && let Some((_, url)) = target.split_once("?u=")
+            && url.starts_with("http")
+        {
+            let url = url.to_string();
+            tokio::spawn(async move {
+                if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
+                    let _ = client.get(url).send().await;
+                }
+            });
+        }
+        (200, "queued".to_string(), Duration::ZERO)
+    })
+    .await
+}
