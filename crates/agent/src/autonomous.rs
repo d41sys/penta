@@ -1932,6 +1932,14 @@ pub async fn run_autonomous_loop_with_options(
     };
 
     let limits = backend.limits();
+    if limits.context_tokens < crate::routing::MIN_AGENT_CONTEXT_TOKENS {
+        emit(AgentRunEvent::Notice {
+            message: format!(
+                "The model's context window ({} tokens, from the built-in table) is small for an agent run; set the real one in Settings > Agents if it is larger.",
+                limits.context_tokens
+            ),
+        });
+    }
     let keep_tail = (config.max_history_messages / 3).clamp(6, 16);
     let count_cap = history_cap(config, backend.supports_summary());
     let secrets = ctx.vault.secret_values();

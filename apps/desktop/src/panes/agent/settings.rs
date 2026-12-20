@@ -91,7 +91,7 @@ const fn sandbox_on() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AgentSettings {
     pub providers: Vec<LlmProvider>,
@@ -108,27 +108,11 @@ pub(crate) struct AgentSettings {
     /// The provider for quick, cheap work (the `/btw` explainer); empty uses the run's own
     /// model.
     pub smol_provider: String,
-    /// A model that declines a step hands it to the next provider. On by default.
+    /// A model that declines a step hands it, with the whole conversation, to the next provider.
+    /// Off unless the operator turns it on.
     pub refusal_failover: bool,
     /// Autonomous runs start a coordinator that delegates to specialists. Off by default.
     pub use_specialists: bool,
-}
-
-impl Default for AgentSettings {
-    fn default() -> Self {
-        Self {
-            providers: Vec::new(),
-            default_provider: String::new(),
-            acp_agents: Vec::new(),
-            default_acp_agent: String::new(),
-            offline_intel: false,
-            reviewer_provider: String::new(),
-            reasoning_provider: String::new(),
-            smol_provider: String::new(),
-            refusal_failover: true,
-            use_specialists: false,
-        }
-    }
 }
 
 impl AgentSettings {
@@ -440,7 +424,7 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         reviewer_provider: String::new(),
         reasoning_provider: String::new(),
         smol_provider: String::new(),
-        refusal_failover: true,
+        refusal_failover: false,
         use_specialists: false,
     }
 }
@@ -691,10 +675,15 @@ pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<Ll
     std::iter::once(primary).chain(fallbacks).collect()
 }
 
+/// Refusal failover is on only when the settings were read and say so.
+fn failover_from(loaded: Result<AgentSettings, String>) -> bool {
+    loaded.is_ok_and(|s| s.refusal_failover)
+}
+
 /// The failover pool of `entries` for `role`: a model that cannot serve the role is skipped,
 /// and a refusal moves on to the next one unless Settings turned that off.
 pub(crate) fn llm_pool(host: &Host, entries: Vec<LlmPoolEntry>, role: ModelRole) -> LlmPool {
-    let refusal_failover = load_settings(host).map_or(true, |s| s.refusal_failover);
+    let refusal_failover = failover_from(load_settings(host));
     LlmPool::new(entries, host.llm_breakers.clone())
         .with_role(role)
         .with_refusal_failover(refusal_failover)
@@ -788,26 +777,34 @@ mod tests {
             reviewer_provider: String::new(),
             reasoning_provider: String::new(),
             smol_provider: String::new(),
-            refusal_failover: true,
+            refusal_failover: false,
             use_specialists: false,
         }
     }
 
     #[test]
-    fn model_capabilities_round_trip_and_older_files_keep_failover_on() {
+    fn model_capabilities_round_trip_and_older_files_keep_failover_off() {
         let old: AgentSettings = serde_json::from_str(
             r#"{"providers":[{"id":"p1","name":"Main","kind":"openai","base_url":"https://a.test/v1","model":"m"}],"default_provider":"p1"}"#,
         )
         .expect("a file from before capabilities");
         assert!(
-            old.refusal_failover,
-            "refusal failover is on unless turned off"
+            !old.refusal_failover,
+            "refusal failover is off unless turned on"
         );
+        assert!(
+            !failover_from(Err("unreadable".into())),
+            "a read error means off"
+        );
+        assert!(failover_from(Ok(AgentSettings {
+            refusal_failover: true,
+            ..AgentSettings::default()
+        })));
         assert_eq!(old.providers[0].capabilities, ModelCapabilities::default());
         assert!(old.smol_provider.is_empty());
 
         let mut settings = sample_settings();
-        settings.refusal_failover = false;
+        settings.refusal_failover = true;
         settings.smol_provider = "p1".into();
         settings.providers[0].capabilities = ModelCapabilities {
             tool_calling: Some(false),

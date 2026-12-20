@@ -256,10 +256,12 @@ pub struct RunSuiteArgs {
     pub timeout_s: u64,
     #[arg(long, default_value_t = 1)]
     pub repetitions: usize,
-    #[arg(long = "input-usd-per-million", default_value_t = 0.0)]
-    pub input_usd: f64,
-    #[arg(long = "output-usd-per-million", default_value_t = 0.0)]
-    pub output_usd: f64,
+    /// Price of input tokens; without a price the model is priced like its family, and a hosted
+    /// model given 0 is shown as unpriced.
+    #[arg(long = "input-usd-per-million")]
+    pub input_usd: Option<f64>,
+    #[arg(long = "output-usd-per-million")]
+    pub output_usd: Option<f64>,
     /// Further environment variables passed to the container CLI (`PATH`, `HOME`, `DOCKER_HOST`, `DOCKER_CONFIG` and `DOCKER_CONTEXT` already are).
     #[arg(long = "docker-env", value_delimiter = ',')]
     pub docker_env: Vec<String>,
@@ -283,6 +285,9 @@ pub struct ModelSpec {
     pub input_usd_per_million: Option<f64>,
     #[serde(default)]
     pub output_usd_per_million: Option<f64>,
+    /// Context window and reply cap, when the built-in table has the wrong ones.
+    #[serde(default)]
+    pub limits: Option<agent::ModelLimits>,
     /// What the model can do, as in Settings; the run does not need it beyond naming the
     /// profile, but a file written from Settings carries it.
     #[serde(default)]
@@ -307,10 +312,18 @@ pub fn model_specs(args: &RunSuiteArgs) -> Result<Vec<ModelSpec>, String> {
                 api_key_env: None,
                 input_usd_per_million: None,
                 output_usd_per_million: None,
+                limits: None,
                 capabilities: agent::ModelCapabilities::default(),
             })
             .collect(),
     };
+    let specs: Vec<ModelSpec> = specs
+        .into_iter()
+        .map(|mut spec| {
+            spec.model = spec.model.trim().to_string();
+            spec
+        })
+        .collect();
     if specs.is_empty() {
         return Err("Name at least one model.".to_string());
     }
@@ -319,9 +332,15 @@ pub fn model_specs(args: &RunSuiteArgs) -> Result<Vec<ModelSpec>, String> {
         if spec.model.is_empty() {
             return Err("A model name is empty.".to_string());
         }
-        if !seen.insert(spec.model.clone()) {
+        // The same name on another endpoint or API is another model.
+        let key = (
+            format!("{:?}", spec.provider.unwrap_or(args.provider)),
+            spec.model_url.clone().or_else(|| args.model_url.clone()),
+            spec.model.clone(),
+        );
+        if !seen.insert(key) {
             return Err(format!(
-                "Model '{}' is listed twice; its two runs could not be told apart.",
+                "Model '{}' is listed twice with the same provider and endpoint.",
                 spec.model
             ));
         }
@@ -359,12 +378,22 @@ async fn run_with_model(
             provider: provider.kind(),
             base_url: model_url,
             model: spec.model.clone(),
-            limits_override: None,
+            limits_override: spec.limits,
             capabilities: spec.capabilities,
         },
         key,
     )
     .map_err(|e| e.to_string())?;
+    // A price given for the model wins, then the flags; with neither the model is priced like
+    // its family. A price of 0 given on purpose stays 0 and shows as unpriced.
+    let family = agent::price_for(
+        if matches!(provider, Provider::Ollama) {
+            "ollama"
+        } else {
+            "hosted"
+        },
+        &spec.model,
+    );
     let config = RunConfig {
         provider: format!("{provider:?}"),
         model: spec.model.clone(),
@@ -373,8 +402,14 @@ async fn run_with_model(
         max_tokens: 5_000_000,
         timeout_s: args.timeout_s,
         repetitions: args.repetitions,
-        input_usd_per_million: spec.input_usd_per_million.unwrap_or(args.input_usd),
-        output_usd_per_million: spec.output_usd_per_million.unwrap_or(args.output_usd),
+        input_usd_per_million: spec
+            .input_usd_per_million
+            .or(args.input_usd)
+            .unwrap_or(family.input_per_million),
+        output_usd_per_million: spec
+            .output_usd_per_million
+            .or(args.output_usd)
+            .unwrap_or(family.output_per_million),
         run_budget_usd: 0.0,
         run_budget_tokens: 0,
     };
@@ -435,8 +470,15 @@ async fn run_with_model(
     })
 }
 
-pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
-    let specs = model_specs(&args)?;
+/// Runs the suite once per model and keeps each run. A model that cannot run is listed in the
+/// comparison and the others go on.
+///
+/// # Errors
+/// The suite cannot be read, or no model could run.
+pub async fn compare_models(
+    args: &RunSuiteArgs,
+) -> Result<(ModelComparison, Vec<BenchRun>), String> {
+    let specs = model_specs(args)?;
     let imported =
         import_benchmark(&args.manifest, ImportFormat::Auto).map_err(|e| e.to_string())?;
     let manifest = Arc::new(imported.manifest);
@@ -456,27 +498,52 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
         }
     }
     let mut runs = Vec::with_capacity(specs.len());
+    let mut failed = Vec::new();
     for (index, spec) in specs.iter().enumerate() {
-        let mut run = run_with_model(&args, &manifest, &ids, spec, index).await?;
-        let stopped = run.stopped;
-        if specs.len() == 1 && !args.json {
-            print_run(&run);
+        let outcome = async {
+            let mut run = run_with_model(args, &manifest, &ids, spec, index).await?;
+            let id = keep_run(&args.workspace, run.clone())?;
+            run.id = id;
+            eprintln!("[{}] kept as bench run {id}.", spec.model);
+            Ok::<_, String>(run)
         }
-        let id = keep_run(&args.workspace, run.clone())?;
-        run.id = id;
-        eprintln!("[{}] kept as bench run {id}.", spec.model);
-        runs.push(run);
-        if stopped {
-            break;
+        .await;
+        match outcome {
+            Ok(run) => runs.push(run),
+            Err(error) => {
+                eprintln!("[{}] did not run: {error}", spec.model);
+                failed.push(workflow::ModelFailure {
+                    model: spec.model.clone(),
+                    error,
+                });
+            }
         }
     }
-    let comparison = ModelComparison::from_runs(&runs);
+    if runs.is_empty() {
+        let why = failed
+            .iter()
+            .map(|f| format!("{}: {}", f.model, f.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("No model could run. {why}"));
+    }
+    let mut comparison = ModelComparison::from_runs(&runs);
+    comparison.failed = failed;
+    Ok((comparison, runs))
+}
+
+pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
+    let (comparison, runs) = compare_models(&args).await?;
     if args.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&comparison).map_err(|e| e.to_string())?
         );
-    } else if specs.len() > 1 {
+    } else if comparison.rows.len() == 1 && comparison.failed.is_empty() {
+        if let Some(run) = runs.first() {
+            print_run(run);
+        }
+    } else {
         print!("{}", comparison.render_table());
     }
     Ok(())

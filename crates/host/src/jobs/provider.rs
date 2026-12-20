@@ -126,6 +126,15 @@ pub fn provider_entries(config_dir: &Path, id: Option<&str>) -> Result<Vec<LlmPo
         .collect())
 }
 
+/// Whether a refused step goes to the next provider: only when Settings turned it on.
+///
+/// # Errors
+/// The settings are unreadable.
+pub fn refusal_failover(config_dir: &Path) -> Result<bool, String> {
+    let settings: Settings = read_json(&config_dir.join(SETTINGS_FILE))?.unwrap_or_default();
+    Ok(settings.refusal_failover.unwrap_or(false))
+}
+
 /// The model pool of a job.
 ///
 /// # Errors
@@ -135,10 +144,9 @@ pub fn provider_pool(
     id: Option<&str>,
     breakers: agent::BreakerRegistry,
 ) -> Result<LlmPool, String> {
-    let settings: Settings = read_json(&config_dir.join(SETTINGS_FILE))?.unwrap_or_default();
     Ok(LlmPool::new(provider_entries(config_dir, id)?, breakers)
         .with_role(ModelRole::Default)
-        .with_refusal_failover(settings.refusal_failover.unwrap_or(true)))
+        .with_refusal_failover(refusal_failover(config_dir)?))
 }
 
 #[cfg(test)]
@@ -157,7 +165,7 @@ mod tests {
                 {"id":"b","name":"B","kind":"anthropic","base_url":"https://b.test","model":"m2","fallback":true,
                  "capabilities":{"offensive_suitable":true,"tool_calling":false},
                  "limits":{"context_tokens":64000,"max_output_tokens":4096}}],
-               "default_provider":"a","refusal_failover":false}"#,
+               "default_provider":"a"}"#,
         )
         .unwrap();
         std::fs::write(
@@ -174,6 +182,18 @@ mod tests {
         assert_eq!(entries[1].limits().context_tokens, 64_000);
         assert!(!entries[0].capabilities.offensive_suitable);
         assert!(provider_entries(&dir, Some("zzz")).is_err());
+        assert!(!refusal_failover(&dir).unwrap());
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"providers":[],"refusal_failover":true}"#,
+        )
+        .unwrap();
+        assert!(refusal_failover(&dir).unwrap());
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"providers":[]}"#).unwrap();
+        assert!(
+            !refusal_failover(&dir).unwrap(),
+            "a file without the key is off"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

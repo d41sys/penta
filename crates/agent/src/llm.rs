@@ -171,11 +171,14 @@ impl ModelLimits {
             (1_000_000, 32_768)
         } else if m.contains("gpt-5") {
             (400_000, 32_768)
-        } else if m.contains("gpt-4o") {
+        } else if m.contains("gpt-4.5") || m.contains("gpt-4o") {
             (128_000, 16_384)
         } else if m.contains("gpt-4-32k") {
             (32_768, 4096)
-        } else if m.contains("gpt-4-turbo") || m.contains("gpt-4-1106") || m.contains("gpt-4-0125")
+        } else if m.contains("gpt-4-turbo")
+            || m.contains("gpt-4-vision")
+            || m.contains("gpt-4-1106")
+            || m.contains("gpt-4-0125")
         {
             (128_000, 4096)
         } else if m.starts_with("gpt-4") {
@@ -256,27 +259,41 @@ pub struct ModelCapabilities {
 }
 
 impl ModelCapabilities {
-    /// Whether `model` takes tools. Unknown models are assumed to; a wrong guess is set here.
+    /// Whether `model` takes tools. Nothing in a model's name says so reliably, so an unset
+    /// value is `true`; a model that cannot call tools is marked in Settings.
     #[must_use]
     pub fn tool_calling(&self, _provider: LlmProviderKind, _model: &str) -> bool {
         self.tool_calling.unwrap_or(true)
     }
 
-    /// Whether `model` reads images, by name unless set.
+    /// Whether `model` reads images, by name (without a `vendor/` prefix) unless set.
     #[must_use]
     pub fn vision(&self, model: &str) -> bool {
         self.vision.unwrap_or_else(|| {
-            let m = model.to_ascii_lowercase();
+            let lower = model.to_ascii_lowercase();
+            let m = lower.rsplit('/').next().unwrap_or(&lower);
+            let reasoning_with_images = m.starts_with("o4")
+                || (m.starts_with("o3") && !m.starts_with("o3-mini"))
+                || (m.starts_with("o1")
+                    && !m.starts_with("o1-mini")
+                    && !m.starts_with("o1-preview"));
             let hosted =
                 (m.contains("claude") && !m.contains("claude-2") && !m.contains("instant"))
                     || m.contains("gpt-4o")
                     || m.contains("gpt-4.1")
+                    || m.contains("gpt-4.5")
                     || m.contains("gpt-4-turbo")
                     || m.contains("gpt-5")
-                    || ["o3", "o4"].iter().any(|p| m.starts_with(p))
-                    || m.contains("gemini");
+                    || m.contains("gemini")
+                    || m.contains("llama-4")
+                    || m.contains("llama4")
+                    || m.contains("gemma-3")
+                    || m.contains("gemma3")
+                    || m.contains("mistral-small3.1")
+                    || m.contains("mistral-small-3.1");
             hosted
-                || ["vision", "llava", "-vl", "pixtral", "minicpm-v", "gemma3"]
+                || reasoning_with_images
+                || ["vision", "llava", "-vl", "pixtral", "minicpm-v"]
                     .iter()
                     .any(|tag| m.contains(tag))
         })

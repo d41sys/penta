@@ -41,7 +41,8 @@ impl ModelRole {
     }
 }
 
-/// Smallest context window, in tokens, a model needs to hold an agent loop: the system prompt,
+/// Smallest context window, in tokens, a model needs to hold an agent loop (enforced on a
+/// window the operator stated, advisory on one from the built-in table): the system prompt,
 /// tool schemas and a few turns of tool output.
 pub const MIN_AGENT_CONTEXT_TOKENS: u64 = 32_000;
 /// Smallest window for the fast role (summaries and explanations).
@@ -77,18 +78,21 @@ impl ModelProfile {
             reason,
         };
         let window = self.limits().context_tokens;
+        // A window read from the built-in table is a guess and only advisory; the floor holds
+        // for a window the operator typed in.
+        let stated = self.limits_override.is_some();
         if role.runs_agent_loop() {
             if !self.tool_calling() {
                 return Err(fail(
                     "it does not support tool calling, which the agent loop needs".to_string(),
                 ));
             }
-            if window < MIN_AGENT_CONTEXT_TOKENS {
+            if stated && window < MIN_AGENT_CONTEXT_TOKENS {
                 return Err(fail(format!(
                     "its context window of {window} tokens is below the {MIN_AGENT_CONTEXT_TOKENS} the agent loop needs"
                 )));
             }
-        } else if window < MIN_SMOL_CONTEXT_TOKENS {
+        } else if stated && window < MIN_SMOL_CONTEXT_TOKENS {
             return Err(fail(format!(
                 "its context window of {window} tokens is below {MIN_SMOL_CONTEXT_TOKENS}"
             )));

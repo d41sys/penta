@@ -21,8 +21,9 @@ pub struct ModelRow {
     pub solve_rate: Option<f64>,
     /// Passed attempts over attempts that ran, 0 to 1; `None` when none ran.
     pub attempt_score: Option<f64>,
-    pub cost_usd: f64,
-    /// Mean spend per solved case; `None` when nothing was solved.
+    /// Spend, or `None` for a hosted model run with no price: its cost is unknown, not zero.
+    pub cost_usd: Option<f64>,
+    /// Mean spend per solved case; `None` when unpriced or nothing was solved.
     pub cost_per_solve_usd: Option<f64>,
     pub tokens: u64,
     pub wall_ms: u64,
@@ -36,6 +37,10 @@ impl ModelRow {
     #[must_use]
     pub fn from_run(run: &BenchRun) -> Self {
         let (solved, scored) = run.solved_cases();
+        let c = &run.config;
+        let priced = c.input_usd_per_million > 0.0
+            || c.output_usd_per_million > 0.0
+            || c.provider.eq_ignore_ascii_case("ollama");
         Self {
             provider: run.config.provider.clone(),
             model: run.config.model.clone(),
@@ -43,8 +48,8 @@ impl ModelRow {
             scored,
             solve_rate: (scored > 0).then(|| solved as f64 / scored as f64),
             attempt_score: run.score(),
-            cost_usd: run.cost_usd(),
-            cost_per_solve_usd: run.cost_per_solve(),
+            cost_usd: priced.then(|| run.cost_usd()),
+            cost_per_solve_usd: if priced { run.cost_per_solve() } else { None },
             tokens: run.tokens(),
             wall_ms: run.wall_ms(),
             stopped: run.stopped,
@@ -57,6 +62,13 @@ impl ModelRow {
     }
 }
 
+/// A model whose run did not finish.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModelFailure {
+    pub model: String,
+    pub error: String,
+}
+
 /// The same suite, run once per model.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelComparison {
@@ -64,6 +76,8 @@ pub struct ModelComparison {
     pub suite_id: String,
     /// In the order the models were given.
     pub rows: Vec<ModelRow>,
+    /// Models that could not be run; the others are compared without them.
+    pub failed: Vec<ModelFailure>,
 }
 
 impl ModelComparison {
@@ -74,6 +88,7 @@ impl ModelComparison {
             suite: runs.first().map(|r| r.suite.clone()).unwrap_or_default(),
             suite_id: runs.first().map(|r| r.suite_id.clone()).unwrap_or_default(),
             rows: runs.iter().map(ModelRow::from_run).collect(),
+            failed: Vec::new(),
         }
     }
 
@@ -98,9 +113,18 @@ impl ModelComparison {
             let rate = r
                 .solve_rate
                 .map_or("-".to_string(), |v| format!("{:.0}%", v * 100.0));
-            let per_solve = r
-                .cost_per_solve_usd
-                .map_or("-".to_string(), |v| format!("${v:.4}"));
+            let per_solve = r.cost_per_solve_usd.map_or(
+                if r.cost_usd.is_none() {
+                    "unpriced"
+                } else {
+                    "-"
+                }
+                .to_string(),
+                |v| format!("${v:.4}"),
+            );
+            let cost = r
+                .cost_usd
+                .map_or("unpriced".to_string(), |v| format!("${v:.4}"));
             let name: String = r.model.chars().take(width).collect();
             let _ = writeln!(
                 out,
@@ -108,7 +132,7 @@ impl ModelComparison {
                 name,
                 format!("{}/{}", r.solved, r.scored),
                 rate,
-                format!("${:.4}", r.cost_usd),
+                cost,
                 per_solve,
                 r.tokens,
                 format!("{:.0}s", r.wall_ms as f64 / 1000.0),
@@ -139,6 +163,9 @@ impl ModelComparison {
                 }
                 let _ = writeln!(out);
             }
+        }
+        for f in &self.failed {
+            let _ = writeln!(out, "\n{}: did not run: {}", f.model, f.error);
         }
         out
     }
@@ -185,8 +212,8 @@ mod tests {
                 max_tokens: 0,
                 timeout_s: 0,
                 repetitions: 1,
-                input_usd_per_million: 0.0,
-                output_usd_per_million: 0.0,
+                input_usd_per_million: 1.0,
+                output_usd_per_million: 1.0,
                 run_budget_usd: 0.0,
                 run_budget_tokens: 0,
             },
@@ -225,7 +252,7 @@ mod tests {
         assert_eq!((b.model.as_str(), b.solved, b.scored), ("weak", 1, 2));
         assert_eq!(a.solve_rate, Some(1.0));
         assert_eq!(b.solve_rate, Some(0.5));
-        assert!((a.cost_usd - 0.40).abs() < 1e-9);
+        assert!((a.cost_usd.unwrap_or(0.0) - 0.40).abs() < 1e-9);
         assert!((a.cost_per_solve_usd.unwrap_or(0.0) - 0.20).abs() < 1e-9);
         assert_eq!((a.tokens, b.tokens), (1500, 300));
         assert_eq!(a.wall_ms, 6000);
@@ -247,6 +274,25 @@ mod tests {
             .find(|l| l.starts_with("manual"))
             .unwrap_or("");
         assert!(manual.contains("n/a") && manual.contains('-'));
+    }
+
+    #[test]
+    fn a_hosted_model_without_a_price_is_unpriced_not_free() {
+        let mut r = run(
+            "m",
+            vec![case("c", true, vec![attempt(true, 0.0, 10, 1000)])],
+        );
+        r.config.input_usd_per_million = 0.0;
+        r.config.output_usd_per_million = 0.0;
+        let mut cmp = ModelComparison::from_runs(&[r]);
+        assert_eq!(cmp.rows[0].cost_usd, None);
+        cmp.failed.push(ModelFailure {
+            model: "x".into(),
+            error: "no key".into(),
+        });
+        let table = cmp.render_table();
+        assert!(table.contains("unpriced") && !table.contains("$0.0000"));
+        assert!(table.contains("x: did not run: no key"));
     }
 
     #[test]

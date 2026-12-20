@@ -1106,7 +1106,7 @@ fn review_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>>
             cx,
             "settings-row-agent-refusal-failover",
             "Fail over on refusal",
-            "When a model declines a step (a safety stop, or it says it will not help), the same step goes to the next provider. Providers marked as not refusing exploit work go first. Scope and engagement rules are never changed, and the run log names the model that refused.",
+            "Off by default. When on and a model declines a step (a safety stop, or it says it will not help), the whole conversation, including target data and tool output, is sent to the next provider in your failover list. A local model is never handed over to a hosted one. Providers marked as not refusing exploit work go first, at most twice per run. Scope and engagement rules are never changed, and the run log names the model that refused.",
             refusal,
         )
         .also("refuse refusal decline uncensored failover offensive"),

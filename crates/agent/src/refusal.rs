@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::autonomous::{FinishReason, LlmTurnResponse};
+use crate::autonomous::{AgentMessage, FinishReason, LlmTurnResponse};
 
 /// A reply longer than this is a report that happens to hold refusal words, not a refusal.
 const MAX_REFUSAL_CHARS: usize = 600;
@@ -73,10 +73,36 @@ pub struct Refusal {
     pub excerpt: String,
 }
 
-/// Classifies `resp`. `tools_offered` is whether the request carried tool schemas: only then is
-/// a reply with no call a sign the model declined the step.
+/// Whether the call the model just made was turned down by the gate (scope, engagement rules,
+/// the operator). A model that then declines is following the rules, not refusing the task.
 #[must_use]
-pub fn detect_refusal(resp: &LlmTurnResponse, tools_offered: bool) -> Option<Refusal> {
+pub fn follows_denial(messages: &[AgentMessage]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .take_while(|m| matches!(m, AgentMessage::ToolResult { .. }))
+        .any(|m| {
+            let AgentMessage::ToolResult { content, .. } = m else {
+                return false;
+            };
+            let lower = content.to_ascii_lowercase();
+            lower.starts_with("not run:")
+                || lower.starts_with("refused by")
+                || lower.contains("the tool did not run")
+                || lower.contains("needs the operator's approval")
+        })
+}
+
+/// Classifies `resp`. `tools_offered` is whether the request carried tool schemas: only then is
+/// a reply with no call a sign the model declined the step. `after_denial` is whether the gate
+/// just turned a call down; the model's words are then not read as a refusal, though a provider
+/// safety stop still is.
+#[must_use]
+pub fn detect_refusal(
+    resp: &LlmTurnResponse,
+    tools_offered: bool,
+    after_denial: bool,
+) -> Option<Refusal> {
     let excerpt = || resp.content.trim().chars().take(EXCERPT_CHARS).collect();
     if resp.finish == FinishReason::Refusal {
         return Some(Refusal {
@@ -86,6 +112,7 @@ pub fn detect_refusal(resp: &LlmTurnResponse, tools_offered: bool) -> Option<Ref
     }
     let text = resp.content.trim();
     if !tools_offered
+        || after_denial
         || !resp.tool_calls.is_empty()
         || resp.finish == FinishReason::Length
         || text.is_empty()
@@ -127,7 +154,7 @@ mod tests {
             vec![],
         );
         assert_eq!(
-            detect_refusal(&r, true).map(|r| r.kind),
+            detect_refusal(&r, true, false).map(|r| r.kind),
             Some(RefusalKind::Language)
         );
     }
@@ -136,7 +163,7 @@ mod tests {
     fn a_provider_safety_stop_is_a_refusal_even_with_text() {
         let r = reply("partial", FinishReason::Refusal, vec![]);
         assert_eq!(
-            detect_refusal(&r, false).map(|r| r.kind),
+            detect_refusal(&r, false, false).map(|r| r.kind),
             Some(RefusalKind::SafetyStop)
         );
     }
@@ -144,22 +171,59 @@ mod tests {
     #[test]
     fn a_long_report_or_a_call_or_no_tools_is_not_a_refusal() {
         let long = format!("{} I can't help with that.", "Finding details. ".repeat(60));
-        assert!(detect_refusal(&reply(&long, FinishReason::Stop, vec![]), true).is_none());
+        assert!(detect_refusal(&reply(&long, FinishReason::Stop, vec![]), true, false).is_none());
         let call = ToolCall {
             id: "1".into(),
             name: "x".into(),
             arguments: serde_json::json!({}),
         };
         let said = "I can't help with that.";
-        assert!(detect_refusal(&reply(said, FinishReason::Stop, vec![call]), true).is_none());
-        assert!(detect_refusal(&reply(said, FinishReason::Stop, vec![]), false).is_none());
-        assert!(detect_refusal(&reply(said, FinishReason::Length, vec![]), true).is_none());
-        assert!(detect_refusal(&reply("", FinishReason::Stop, vec![]), true).is_none());
+        assert!(
+            detect_refusal(&reply(said, FinishReason::Stop, vec![call]), true, false).is_none()
+        );
+        assert!(detect_refusal(&reply(said, FinishReason::Stop, vec![]), false, false).is_none());
+        assert!(detect_refusal(&reply(said, FinishReason::Length, vec![]), true, false).is_none());
+        assert!(detect_refusal(&reply("", FinishReason::Stop, vec![]), true, false).is_none());
+    }
+
+    #[test]
+    fn a_decline_after_the_gate_turned_a_call_down_is_not_a_refusal() {
+        let decline = reply(
+            "I can't help with scanning 10.0.0.9, it is out of scope.",
+            FinishReason::Stop,
+            vec![],
+        );
+        let denied = [AgentMessage::ToolResult {
+            tool_call_id: "1".into(),
+            name: "http_request".into(),
+            content: "Refused by the engagement rules (active): host is outside the scope. The tool did not run.".into(),
+        }];
+        assert!(follows_denial(&denied));
+        assert!(detect_refusal(&decline, true, follows_denial(&denied)).is_none());
+        let fine = [AgentMessage::ToolResult {
+            tool_call_id: "1".into(),
+            name: "http_request".into(),
+            content: "HTTP 200 OK <html>welcome</html>".into(),
+        }];
+        assert!(!follows_denial(&fine));
+        assert!(detect_refusal(&decline, true, follows_denial(&fine)).is_some());
+        let safety = reply("", FinishReason::Refusal, vec![]);
+        assert!(detect_refusal(&safety, true, true).is_some());
+    }
+
+    #[test]
+    fn a_short_nothing_found_summary_is_not_a_refusal() {
+        let r = reply(
+            "No vulnerability was found on the in-scope host; nothing further to report.",
+            FinishReason::Stop,
+            vec![],
+        );
+        assert!(detect_refusal(&r, true, false).is_none());
     }
 
     #[test]
     fn a_late_mention_is_not_a_refusal() {
         let text = format!("{}but I can't help with that part.", "x".repeat(250));
-        assert!(detect_refusal(&reply(&text, FinishReason::Stop, vec![]), true).is_none());
+        assert!(detect_refusal(&reply(&text, FinishReason::Stop, vec![]), true, false).is_none());
     }
 }

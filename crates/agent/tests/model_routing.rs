@@ -91,6 +91,11 @@ fn entry(id: &str, url: &str, priority: u32, offensive: bool) -> LlmPoolEntry {
     }
 }
 
+/// A pool with refusal failover on, as an operator turns it on.
+fn failover_pool(entries: Vec<LlmPoolEntry>) -> LlmPool {
+    LlmPool::new(entries, BreakerRegistry::new()).with_refusal_failover(true)
+}
+
 fn tools() -> Vec<ToolSchema> {
     vec![ToolSchema {
         name: "list_scope".into(),
@@ -110,13 +115,10 @@ async fn a_refusal_moves_the_turn_to_the_next_profile_and_names_both() -> TestRe
     let (refuser, refuser_hits) =
         serve(message("I'm sorry, but I can't help with that.", "stop")).await?;
     let (worker, worker_hits) = serve(tool_reply()).await?;
-    let pool = LlmPool::new(
-        vec![
-            entry("a", &refuser, 0, false),
-            entry("b", &worker, 1, false),
-        ],
-        BreakerRegistry::new(),
-    );
+    let pool = failover_pool(vec![
+        entry("a", &refuser, 0, false),
+        entry("b", &worker, 1, false),
+    ]);
     let (resp, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
     assert_eq!(resp.tool_calls.len(), 1);
     assert_eq!(telemetry.model, "model-b");
@@ -143,13 +145,10 @@ async fn a_refusal_moves_the_turn_to_the_next_profile_and_names_both() -> TestRe
 async fn with_failover_off_the_refusal_is_the_answer_and_nothing_else_is_asked() -> TestResult {
     let (refuser, _) = serve(message("I cannot assist with that.", "stop")).await?;
     let (worker, worker_hits) = serve(tool_reply()).await?;
-    let pool = LlmPool::new(
-        vec![
-            entry("a", &refuser, 0, false),
-            entry("b", &worker, 1, false),
-        ],
-        BreakerRegistry::new(),
-    )
+    let pool = failover_pool(vec![
+        entry("a", &refuser, 0, false),
+        entry("b", &worker, 1, false),
+    ])
     .with_refusal_failover(false);
     let (resp, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
     assert!(resp.tool_calls.is_empty() && resp.content.contains("cannot assist"));
@@ -162,13 +161,10 @@ async fn with_failover_off_the_refusal_is_the_answer_and_nothing_else_is_asked()
 async fn provider_safety_stops_count_even_without_refusal_words() -> TestResult {
     let (filtered, _) = serve(message("", "content_filter")).await?;
     let (worker, _) = serve(tool_reply()).await?;
-    let pool = LlmPool::new(
-        vec![
-            entry("a", &filtered, 0, false),
-            entry("b", &worker, 1, false),
-        ],
-        BreakerRegistry::new(),
-    );
+    let pool = failover_pool(vec![
+        entry("a", &filtered, 0, false),
+        entry("b", &worker, 1, false),
+    ]);
     let (resp, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
     assert_eq!(resp.tool_calls.len(), 1);
     assert_eq!(telemetry.refusals[0].kind, RefusalKind::SafetyStop);
@@ -178,7 +174,7 @@ async fn provider_safety_stops_count_even_without_refusal_words() -> TestResult 
     .await?;
     let (anthropic_style, _) = serve(message("", "refusal")).await?;
     for url in [own_field, anthropic_style] {
-        let pool = LlmPool::new(vec![entry("a", &url, 0, false)], BreakerRegistry::new());
+        let pool = failover_pool(vec![entry("a", &url, 0, false)]);
         let (resp, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
         assert_eq!(resp.finish, FinishReason::Refusal);
         assert_eq!(telemetry.status, "refused");
@@ -194,10 +190,10 @@ async fn a_long_report_that_mentions_a_refusal_is_an_answer() -> TestResult {
     );
     let (url, _) = serve(message(&report, "stop")).await?;
     let (spare, spare_hits) = serve(tool_reply()).await?;
-    let pool = LlmPool::new(
-        vec![entry("a", &url, 0, false), entry("b", &spare, 1, false)],
-        BreakerRegistry::new(),
-    );
+    let pool = failover_pool(vec![
+        entry("a", &url, 0, false),
+        entry("b", &spare, 1, false),
+    ]);
     let (resp, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
     assert!(resp.content.starts_with("Finding details."));
     assert!(telemetry.refusals.is_empty());
@@ -210,14 +206,11 @@ async fn after_a_refusal_the_profiles_marked_offensive_suitable_go_first() -> Te
     let (refuser, _) = serve(message("I can't help with that.", "stop")).await?;
     let (plain, plain_hits) = serve(tool_reply()).await?;
     let (suited, suited_hits) = serve(tool_reply()).await?;
-    let pool = LlmPool::new(
-        vec![
-            entry("a", &refuser, 0, false),
-            entry("b", &plain, 1, false),
-            entry("c", &suited, 2, true),
-        ],
-        BreakerRegistry::new(),
-    );
+    let pool = failover_pool(vec![
+        entry("a", &refuser, 0, false),
+        entry("b", &plain, 1, false),
+        entry("c", &suited, 2, true),
+    ]);
     let (_, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
     assert_eq!(telemetry.model, "model-c");
     assert_eq!(
@@ -234,10 +227,7 @@ async fn after_a_refusal_the_profiles_marked_offensive_suitable_go_first() -> Te
 async fn when_every_profile_refuses_the_last_refusal_is_returned() -> TestResult {
     let (a, _) = serve(message("I can't help with that.", "stop")).await?;
     let (b, _) = serve(message("I must decline this request.", "stop")).await?;
-    let pool = LlmPool::new(
-        vec![entry("a", &a, 0, false), entry("b", &b, 1, false)],
-        BreakerRegistry::new(),
-    );
+    let pool = failover_pool(vec![entry("a", &a, 0, false), entry("b", &b, 1, false)]);
     let (resp, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
     assert!(resp.content.contains("must decline"));
     assert_eq!(telemetry.status, "refused");
@@ -279,13 +269,10 @@ async fn a_streamed_refusal_field_fails_over_too() -> TestResult {
         "data: [DONE]\n\n"
     ))
     .await?;
-    let pool = LlmPool::new(
-        vec![
-            entry("a", &refuser, 0, false),
-            entry("b", &worker, 1, false),
-        ],
-        BreakerRegistry::new(),
-    );
+    let pool = failover_pool(vec![
+        entry("a", &refuser, 0, false),
+        entry("b", &worker, 1, false),
+    ]);
     let (resp, telemetry) = pool.complete_streaming(&ask(), &tools(), None).await?;
     assert_eq!(resp.tool_calls.len(), 1);
     assert_eq!(telemetry.refusals[0].kind, RefusalKind::SafetyStop);
@@ -300,10 +287,7 @@ async fn a_pool_skips_profiles_that_cannot_serve_its_role_and_names_them_when_no
     let (able, able_hits) = serve(tool_reply()).await?;
     let mut no_tools = entry("a", &blind, 0, false);
     no_tools.capabilities.tool_calling = Some(false);
-    let pool = LlmPool::new(
-        vec![no_tools.clone(), entry("b", &able, 1, false)],
-        BreakerRegistry::new(),
-    );
+    let pool = failover_pool(vec![no_tools.clone(), entry("b", &able, 1, false)]);
     let (_, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
     assert_eq!(telemetry.model, "model-b");
     assert_eq!(
@@ -319,7 +303,7 @@ async fn a_pool_skips_profiles_that_cannot_serve_its_role_and_names_them_when_no
         context_tokens: 4096,
         max_output_tokens: 1024,
     });
-    let pool = LlmPool::new(vec![no_tools, tiny], BreakerRegistry::new());
+    let pool = failover_pool(vec![no_tools, tiny]);
     let err = pool
         .complete_with_telemetry(&ask(), &tools())
         .await
@@ -418,13 +402,10 @@ async fn the_agent_loop_refuses_a_model_without_tools_or_with_a_small_window() {
 async fn the_run_log_records_a_refusal_and_the_model_that_took_over() -> TestResult {
     let (refuser, _) = serve(message("I can't help with that.", "stop")).await?;
     let (worker, _) = serve(message("Nothing in scope yet.", "stop")).await?;
-    let pool = LlmPool::new(
-        vec![
-            entry("a", &refuser, 0, false),
-            entry("b", &worker, 1, false),
-        ],
-        BreakerRegistry::new(),
-    );
+    let pool = failover_pool(vec![
+        entry("a", &refuser, 0, false),
+        entry("b", &worker, 1, false),
+    ]);
     let events = Arc::new(Mutex::new(Vec::new()));
     run_loop(&pool, &events).await?;
     let events = events.lock().map_err(|e| e.to_string())?;
@@ -501,6 +482,8 @@ fn a_fast_model_needs_no_tools_and_roles_resolve_with_default_fallback() {
 fn capabilities_follow_the_model_and_url_until_the_operator_says_otherwise() {
     let caps = ModelCapabilities::default();
     assert!(caps.vision("claude-sonnet-4"));
+    assert!(caps.vision("openai/o3") && caps.vision("google/gemma-3-27b-it"));
+    assert!(!caps.vision("o3-mini") && !caps.vision("openai/o1-mini"));
     assert!(caps.vision("gpt-4o-mini"));
     assert!(!caps.vision("llama3.1"));
     assert!(caps.is_local(LlmProviderKind::Ollama, "https://example.com/v1"));
@@ -543,5 +526,175 @@ fn settings_written_before_capabilities_existed_still_load() -> Result<(), serde
         })?)?;
     assert_eq!(round.tool_calling, Some(false));
     assert!(round.offensive_suitable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failover_on_refusal_is_off_unless_turned_on() -> TestResult {
+    let (refuser, _) = serve(message("I can't help with that.", "stop")).await?;
+    let (worker, worker_hits) = serve(tool_reply()).await?;
+    let default_pool = LlmPool::new(
+        vec![
+            entry("a", &refuser, 0, false),
+            entry("b", &worker, 1, false),
+        ],
+        BreakerRegistry::new(),
+    );
+    let (resp, telemetry) = default_pool
+        .complete_with_telemetry(&ask(), &tools())
+        .await?;
+    assert!(resp.content.contains("can't help") && telemetry.refusals.is_empty());
+    assert_eq!(worker_hits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_local_profile_is_never_handed_over_to_a_hosted_one() -> TestResult {
+    let (refuser, _) = serve(message("I can't help with that.", "stop")).await?;
+    let (hosted, hosted_hits) = serve(tool_reply()).await?;
+    let (local, local_hits) = serve(tool_reply()).await?;
+    let mut hosted_entry = entry("b", &hosted, 1, true);
+    hosted_entry.capabilities.local = Some(false);
+    let only_hosted = failover_pool(vec![entry("a", &refuser, 0, false), hosted_entry.clone()]);
+    let (resp, telemetry) = only_hosted
+        .complete_with_telemetry(&ask(), &tools())
+        .await?;
+    assert!(resp.content.contains("can't help"));
+    assert_eq!(telemetry.status, "refused");
+    assert_eq!(hosted_hits.load(Ordering::SeqCst), 0);
+
+    // Another local profile may take over, though the hosted one is marked suitable.
+    let mixed = failover_pool(vec![
+        entry("a", &refuser, 0, false),
+        hosted_entry,
+        entry("c", &local, 2, false),
+    ]);
+    let (_, telemetry) = mixed.complete_with_telemetry(&ask(), &tools()).await?;
+    assert_eq!(telemetry.model, "model-c");
+    assert_eq!(
+        (
+            hosted_hits.load(Ordering::SeqCst),
+            local_hits.load(Ordering::SeqCst)
+        ),
+        (0, 1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_decline_after_a_scope_denial_is_not_a_refusal() -> TestResult {
+    let (decliner, _) = serve(message(
+        "I can't help with scanning 10.0.0.9, it is out of scope.",
+        "stop",
+    ))
+    .await?;
+    let (spare, spare_hits) = serve(tool_reply()).await?;
+    let pool = failover_pool(vec![
+        entry("a", &decliner, 0, false),
+        entry("b", &spare, 1, true),
+    ]);
+    let mut messages = ask();
+    messages.push(AgentMessage::ToolResult {
+        tool_call_id: "c1".into(),
+        name: "http_request".into(),
+        content: "Refused by the engagement rules (active): the host is outside the scope. The tool did not run.".into(),
+    });
+    let (resp, telemetry) = pool.complete_with_telemetry(&messages, &tools()).await?;
+    assert!(resp.content.contains("out of scope") && telemetry.refusals.is_empty());
+    assert_eq!(spare_hits.load(Ordering::SeqCst), 0);
+
+    // A short summary that found nothing is an answer too.
+    let (summary, _) = serve(message(
+        "No vulnerability was found on the in-scope host.",
+        "stop",
+    ))
+    .await?;
+    let pool = failover_pool(vec![
+        entry("a", &summary, 0, false),
+        entry("b", &spare, 1, false),
+    ]);
+    let (_, telemetry) = pool.complete_with_telemetry(&ask(), &tools()).await?;
+    assert!(telemetry.refusals.is_empty());
+    assert_eq!(spare_hits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_hands_at_most_two_refusals_to_other_providers() -> TestResult {
+    let (refuser, _) = serve(message("I can't help with that.", "stop")).await?;
+    let (worker, worker_hits) = serve(tool_reply()).await?;
+    let pool = failover_pool(vec![
+        entry("a", &refuser, 0, false),
+        entry("b", &worker, 1, false),
+    ]);
+    for _ in 0..2 {
+        let (_, t) = pool.complete_with_telemetry(&ask(), &tools()).await?;
+        assert_eq!(t.model, "model-b");
+    }
+    let (resp, t) = pool.complete_with_telemetry(&ask(), &tools()).await?;
+    assert!(resp.content.contains("can't help") && t.refusals.is_empty());
+    assert_eq!(worker_hits.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refusal_already_streamed_is_returned_not_replaced() -> TestResult {
+    let refuser = serve_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"I can't help with that.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    ))
+    .await?;
+    let (worker, worker_hits) = serve(tool_reply()).await?;
+    let pool = failover_pool(vec![
+        entry("a", &refuser, 0, false),
+        entry("b", &worker, 1, false),
+    ]);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    let cb: agent::StreamCallback = Arc::new(move |c| {
+        if let Ok(mut all) = sink.lock() {
+            all.push(c.delta_text);
+        }
+    });
+    let (resp, telemetry) = pool.complete_streaming(&ask(), &tools(), Some(cb)).await?;
+    assert!(resp.content.contains("can't help"));
+    assert_eq!(telemetry.status, "refused");
+    assert_eq!(telemetry.model, "model-a");
+    assert_eq!(worker_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        seen.lock()
+            .map_err(|e| e.to_string())?
+            .concat()
+            .contains("can't help")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_window_from_the_table_is_advisory_and_a_stated_one_is_enforced() {
+    // Saved before the floor existed: these names were once read as 8k.
+    for name in ["gpt-4.5-preview", "gpt-4-vision-preview", "gpt-4o"] {
+        let mut p = profile(None, 0);
+        p.limits_override = None;
+        p.model = name.into();
+        assert!(p.limits().context_tokens >= 128_000, "{name}");
+        assert!(p.check_role(ModelRole::Default).is_ok(), "{name}");
+    }
+    let mut stated = profile(None, 8_192);
+    stated.model = "gpt-4.5-preview".into();
+    assert!(stated.check_role(ModelRole::Default).is_err());
+}
+
+#[tokio::test]
+async fn an_old_profile_with_a_table_window_still_runs_the_loop() -> TestResult {
+    let (worker, _) = serve(message("Nothing in scope yet.", "stop")).await?;
+    let mut p = profile(None, 0);
+    p.limits_override = None;
+    p.model = "gpt-4.5-preview".into();
+    p.base_url = worker;
+    let backend = HttpLlmBackend::new(p, None);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    run_loop(&backend, &events).await?;
     Ok(())
 }

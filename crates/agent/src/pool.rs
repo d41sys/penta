@@ -20,7 +20,7 @@ use crate::llm::{
     LlmError, LlmProviderKind, ModelCapabilities, ModelLimits, ModelProfile, ReasoningEffort,
     build_llm_http_client, context_overflow_in,
 };
-use crate::refusal::{RefusalKind, detect_refusal};
+use crate::refusal::{RefusalKind, detect_refusal, follows_denial};
 use crate::routing::ModelRole;
 
 const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
@@ -1013,6 +1013,8 @@ pub struct LlmPool {
     reasoning_effort: Option<ReasoningEffort>,
     role: ModelRole,
     refusal_failover: bool,
+    /// Turns of this pool's run handed to another provider after a refusal.
+    failovers: Arc<std::sync::atomic::AtomicUsize>,
     effort_dropped: Arc<std::sync::atomic::AtomicBool>,
     client: Result<reqwest::Client, String>,
     last_telemetry: Arc<Mutex<Option<PoolTurnTelemetry>>>,
@@ -1028,7 +1030,8 @@ impl LlmPool {
             breakers,
             reasoning_effort: None,
             role: ModelRole::Default,
-            refusal_failover: true,
+            refusal_failover: false,
+            failovers: Arc::default(),
             effort_dropped: Arc::default(),
             client,
             last_telemetry: Arc::new(Mutex::new(None)),
@@ -1057,7 +1060,8 @@ impl LlmPool {
         self
     }
 
-    /// Whether a refused turn moves on to the next profile. On by default.
+    /// Whether a refused turn moves on to the next profile, which sends it the whole
+    /// conversation. Off by default.
     #[must_use]
     pub fn with_refusal_failover(mut self, on: bool) -> Self {
         self.refusal_failover = on;
@@ -1177,38 +1181,57 @@ impl LlmPool {
         }
     }
 
-    /// Takes the reply of `entry` if it is an answer. A refusal is noted in `turn`, and the
-    /// profiles marked suitable for offensive work move to the front of what is left to try.
+    /// Sorts the reply of `entry` into an answer, a refusal to hand to the next profile, or a
+    /// refusal that stays the answer. A refusal is only handed on when failover is on, the run
+    /// has failovers left, nothing of the reply has gone to the caller (`replayable`), and the
+    /// next profile is no less local than this one. Offensive-suitable profiles go first.
     fn screen(
         &self,
         entry: &LlmPoolEntry,
         provider_name: &str,
         resp: LlmTurnResponse,
-        tools_offered: bool,
+        ask: &Ask<'_>,
         turn: &mut TurnState,
         pending: &mut VecDeque<LlmPoolEntry>,
-    ) -> Option<LlmTurnResponse> {
-        let Some(refusal) = self
-            .refusal_failover
-            .then(|| detect_refusal(&resp, tools_offered))
-            .flatten()
+    ) -> Screened {
+        if !self.refusal_failover {
+            return Screened::Answer(resp);
+        }
+        let Some(refusal) =
+            detect_refusal(&resp, !ask.tools.is_empty(), follows_denial(ask.messages))
         else {
-            return Some(resp);
+            return Screened::Answer(resp);
         };
+        let first_of_turn = turn.refusals.is_empty();
+        let used = self.failovers.load(std::sync::atomic::Ordering::Relaxed);
+        if first_of_turn && used >= MAX_REFUSAL_FAILOVERS_PER_RUN {
+            return Screened::Answer(resp);
+        }
         turn.refusals.push(RefusalRecord {
             provider: provider_name.to_string(),
             model: entry.model.clone(),
             kind: refusal.kind,
             excerpt: refusal.excerpt,
         });
+        if !ask.replayable {
+            return Screened::Refused(resp);
+        }
+        if first_of_turn {
+            self.failovers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if turn.first_failed.is_none() {
             turn.first_failed = Some(provider_name.to_string());
+        }
+        if entry.profile().is_local() {
+            // A conversation kept on this machine is not replayed to a hosted provider.
+            pending.retain(|e| e.profile().is_local());
         }
         pending
             .make_contiguous()
             .sort_by_key(|e| !e.capabilities.offensive_suitable);
         turn.refused = Some((resp, provider_name.to_string(), entry.model.clone()));
-        None
+        Screened::Retry
     }
 
     /// The turn after every profile was tried and none answered: the last refusal is the
@@ -1249,18 +1272,25 @@ impl LlmPool {
 
             match backend.complete(messages, tools).await {
                 Ok(resp) => {
-                    let Some(resp) = self.screen(
+                    let ask = Ask {
+                        messages,
+                        tools,
+                        replayable: true,
+                    };
+                    let (resp, status) = match self.screen(
                         &entry,
                         &provider_name,
                         resp,
-                        !tools.is_empty(),
+                        &ask,
                         &mut turn,
                         &mut pending,
-                    ) else {
-                        continue;
+                    ) {
+                        Screened::Answer(resp) => (resp, "ok"),
+                        Screened::Refused(resp) => (resp, "refused"),
+                        Screened::Retry => continue,
                     };
                     self.breakers.record_success(&entry.id);
-                    let telemetry = turn.telemetry(&provider_name, &entry.model, "ok");
+                    let telemetry = turn.telemetry(&provider_name, &entry.model, status);
                     self.record_telemetry(telemetry.clone());
                     return Ok((resp, telemetry));
                 }
@@ -1323,18 +1353,25 @@ impl LlmPool {
             .await
             {
                 Ok(resp) => {
-                    let Some(resp) = self.screen(
+                    let ask = Ask {
+                        messages,
+                        tools,
+                        replayable: !(on_chunk.is_some() && !resp.content.is_empty()),
+                    };
+                    let (resp, status) = match self.screen(
                         &entry,
                         &provider_name,
                         resp,
-                        !tools.is_empty(),
+                        &ask,
                         &mut turn,
                         &mut pending,
-                    ) else {
-                        continue;
+                    ) {
+                        Screened::Answer(resp) => (resp, "ok"),
+                        Screened::Refused(resp) => (resp, "refused"),
+                        Screened::Retry => continue,
                     };
                     self.breakers.record_success(&entry.id);
-                    let telemetry = turn.telemetry(&provider_name, &entry.model, "ok");
+                    let telemetry = turn.telemetry(&provider_name, &entry.model, status);
                     self.record_telemetry(telemetry.clone());
                     return Ok((resp, telemetry));
                 }
@@ -1371,6 +1408,25 @@ impl LlmPool {
         self.conclude(turn)
     }
 }
+
+/// What a reply is judged against.
+struct Ask<'a> {
+    messages: &'a [AgentMessage],
+    tools: &'a [ToolSchema],
+    /// Nothing of the reply has reached the caller, so another profile may answer instead.
+    replayable: bool,
+}
+
+enum Screened {
+    Answer(LlmTurnResponse),
+    /// A refusal that is the answer: it was streamed already, so no other model replaces it.
+    Refused(LlmTurnResponse),
+    Retry,
+}
+
+/// The most turns of one run that a refusal may hand to another provider. A model that
+/// declines again and again is not asked to be overridden again and again.
+pub const MAX_REFUSAL_FAILOVERS_PER_RUN: usize = 2;
 
 /// What one pool turn has gone through so far.
 struct TurnState {
