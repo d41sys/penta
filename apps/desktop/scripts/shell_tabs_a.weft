@@ -20,13 +20,16 @@ expect shell-tab-2 x > 330
 expect shell-tab-3 x > 430
 
 # Any room of the header no control takes moves the window, and a double click there zooms it:
-# its edges, beside the separator, before the tools and between them. A button does not.
+# its edges, beside the separator, before the tools and between them. A button, a tab and its
+# close button do not.
 expect-titlebar 2 20 yes
 expect-titlebar 180 4 yes
 expect-titlebar 1312 20 yes
 expect-titlebar 1348 36 yes
 expect-titlebar 1507 20 yes
 expect-titlebar 140 20 no
+expect-titlebar 285 20 no
+expect-titlebar 320 20 no
 expect-mode zoomed off
 titlebar-double-click 1507 20
 expect-mode zoomed on
