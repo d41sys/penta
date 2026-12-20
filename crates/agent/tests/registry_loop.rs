@@ -197,6 +197,12 @@ async fn a_session_lists_the_native_tools_and_one_tool_per_plugin_action() -> Te
         "secret_scan",
         "tls_grade",
         "cve_lookup",
+        "exchange_view",
+        "exchange_replay",
+        "read_output",
+        "shell_exec",
+        "browser_session",
+        "web_search",
         "fake__scan",
         "plugin_job_status",
         "http_request",
@@ -223,6 +229,8 @@ async fn ask_and_plan_keep_only_registry_tools_that_read() -> TestResult {
             "cve_lookup",
             "oast_poll",
             "plugin_job_status",
+            "exchange_view",
+            "read_output",
         ] {
             assert!(
                 names.iter().any(|n| n == read),
@@ -236,6 +244,10 @@ async fn ask_and_plan_keep_only_registry_tools_that_read() -> TestResult {
             "fake__scan",
             "code_review",
             "plugin_job_cancel",
+            "exchange_replay",
+            "shell_exec",
+            "browser_session",
+            "web_search",
         ] {
             assert!(
                 !names.iter().any(|n| n == acting),

@@ -165,6 +165,40 @@ pub trait JobEgress: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Option<JobRoute>> + Send + 'a>>;
 }
 
+/// A proxy listener that refuses out-of-scope requests itself (one started without
+/// pass-through, like `penta proxy`), used as every job's route: for a host that has no
+/// per-job ports. Whoever builds it vouches that the listener enforces the scope for all
+/// its connections; the desktop's listener passes out-of-scope browsing through and must not
+/// be given here.
+#[derive(Debug, Clone)]
+pub struct ScopeEnforcingListener {
+    proxy_url: String,
+}
+
+impl ScopeEnforcingListener {
+    #[must_use]
+    pub fn new(proxy_url: impl Into<String>) -> Self {
+        Self {
+            proxy_url: proxy_url.into(),
+        }
+    }
+}
+
+impl JobEgress for ScopeEnforcingListener {
+    fn route<'a>(
+        &'a self,
+        _job_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<JobRoute>> + Send + 'a>> {
+        Box::pin(async move {
+            Some(JobRoute {
+                proxy_url: self.proxy_url.clone(),
+                confinement: None,
+                guard: Box::new(()),
+            })
+        })
+    }
+}
+
 /// Everything one call may use. It mirrors the engines' own attack context and adds the
 /// pieces a plugin run needs.
 pub struct ToolCx<'a> {

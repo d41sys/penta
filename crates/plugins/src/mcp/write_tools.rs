@@ -31,6 +31,7 @@ use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_op
 use proxy::suite::ToolSource;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::sync::watch;
 
 use super::{scrub_mcp_export_value, scrub_sensitive_text};
@@ -41,7 +42,7 @@ use crate::runner::{
     run_tier2_job,
 };
 use crate::toolreg::{
-    ToolCx, ToolDescriptor, ToolError, ToolHost, ToolOutput, argument_lines, preflight,
+    JobEgress, ToolCx, ToolDescriptor, ToolError, ToolHost, ToolOutput, argument_lines, preflight,
     rule_subject,
 };
 
@@ -118,6 +119,9 @@ pub struct McpWriteContext<'a> {
     pub proxy_url: Option<String>,
     /// SPKI hash of the proxy's CA, for tools that start a browser behind it.
     pub proxy_ca_spki: Option<String>,
+    /// How the tools that start a browser or a shell reach the proxy, when it is a listener
+    /// that refuses out-of-scope requests itself. Without it they refuse to start.
+    pub job_egress: Option<Arc<dyn JobEgress>>,
     pub verifier: Option<&'a dyn PocVerifier>,
     /// The workspace's engagement record, read on every call like the scope. The tools that act
     /// on a target refuse to run without one in force, and its effect rules decide which
@@ -503,7 +507,7 @@ async fn call_registry_tool(ctx: &McpWriteContext<'_>, name: &str, args: &Value)
             effects: &effects,
             approved,
             cancel: None,
-            job_egress: None,
+            job_egress: ctx.job_egress.clone(),
         };
         host.call(name, args, &tool_cx)
             .await

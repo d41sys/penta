@@ -774,7 +774,9 @@ enum McpCommands {
         #[arg(long)]
         workspace: PathBuf,
         /// Recording proxy for plugins that send their traffic through it (default: the
-        /// `PENTA_PROXY_URL` environment variable).
+        /// `PENTA_PROXY_URL` environment variable). The browser and shell tools use it as
+        /// their only route, so it must be a proxy that refuses out-of-scope requests, like
+        /// `penta proxy`, not one that passes them through.
         #[arg(long)]
         proxy_url: Option<String>,
         /// Source folder served by `source_list`, `source_read` and `source_grep`.
@@ -4444,6 +4446,14 @@ async fn serve_mcp_stdio(
     // The scope is read again on every call, so a change made in the desktop app applies at once.
     let scope_layout = layout.clone();
     let engagement_layout = layout.clone();
+    let proxy_url = proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok());
+    // The CLI's own `penta proxy` refuses every out-of-scope request on its one listener, so
+    // it serves as the route of the tools that start a browser or a shell. A proxy that passes
+    // out-of-scope browsing through (the desktop's) must not be named here.
+    let job_egress: Option<std::sync::Arc<dyn plugins::JobEgress>> = proxy_url.clone().map(|url| {
+        std::sync::Arc::new(plugins::ScopeEnforcingListener::new(url))
+            as std::sync::Arc<dyn plugins::JobEgress>
+    });
     let ctx = McpWriteContext {
         scope: Box::new(move || {
             load_manifest(&scope_layout)
@@ -4454,8 +4464,9 @@ async fn serve_mcp_stdio(
         blobs: blobs.as_ref(),
         repo,
         workspace: layout.root.clone(),
-        proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
+        proxy_url,
         proxy_ca_spki: std::env::var("PENTA_PROXY_CA_SPKI").ok(),
+        job_egress,
         verifier: Some(&verifier),
         engagement: Box::new(move || {
             load_manifest(&engagement_layout)
@@ -4877,6 +4888,7 @@ mod tests {
             workspace: PathBuf::new(),
             proxy_url: None,
             proxy_ca_spki: None,
+            job_egress: None,
             verifier: None,
             engagement: Box::new(|| Ok(None)),
             docker: None,

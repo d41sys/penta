@@ -79,9 +79,9 @@ pub use runner::{
     run_tier2_job, sandbox_read_rules, validate_oci_image_ref, workspace_readable,
 };
 pub use toolreg::{
-    CompositeHost, JobEgress, JobRoute, MAX_TOOL_NAME_LEN, TargetKind, TargetParam, ToolCx,
-    ToolDescriptor, ToolEffect, ToolError, ToolFuture, ToolHost, ToolOrigin, ToolOutput,
-    ToolRegError, action_effect_class, action_schema, argument_lines, plugin_text,
+    CompositeHost, JobEgress, JobRoute, MAX_TOOL_NAME_LEN, ScopeEnforcingListener, TargetKind,
+    TargetParam, ToolCx, ToolDescriptor, ToolEffect, ToolError, ToolFuture, ToolHost, ToolOrigin,
+    ToolOutput, ToolRegError, action_effect_class, action_schema, argument_lines, plugin_text,
     plugin_tool_descriptors, preflight, rule_subject, tool_name,
 };
 

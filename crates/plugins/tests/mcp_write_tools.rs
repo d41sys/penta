@@ -111,6 +111,7 @@ impl Harness {
             workspace: self.workspace.clone(),
             proxy_url: None,
             proxy_ca_spki: None,
+            job_egress: None,
             verifier,
             engagement: Box::new(|| Ok(Some(active_engagement()))),
             docker: None,

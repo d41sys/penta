@@ -759,6 +759,14 @@ const BLOB_REFERENCES: [(&str, &str); 7] = [
     ("organizer_items", "response_blob_hash"),
 ];
 
+/// The `workspace_kv` key prefix under which the agent's spilled tool output and screenshots
+/// name their blob (`agent_output:<hash>`), so a storage clean-up leaves them for the handles
+/// the agent gave out.
+const AGENT_OUTPUT_KV_PREFIX: &str = "agent_output:";
+/// How long a handle to spilled agent output is kept, and the most handles kept (the newest).
+const AGENT_OUTPUT_KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const AGENT_OUTPUT_KEEP_ROWS: i64 = 2000;
+
 /// The query listing every hash `table.column` names.
 fn blob_reference_query((table, column): (&str, &str)) -> String {
     format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL")
@@ -2577,6 +2585,47 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Forget the agent's output handles older than a week and all but the newest 2000, and
+    /// queue their blobs for removal (they go with the next removal pass unless a row still
+    /// names them). Runs with every deletion, storage clean-up and opening the workspace.
+    pub fn prune_agent_outputs(&self, now_ms: i64) -> Result<usize, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction()?;
+        let doomed =
+            "key LIKE 'agent\\_output:%' ESCAPE '\\' AND (updated_at_ms < ?1 OR key NOT IN (
+             SELECT key FROM workspace_kv WHERE key LIKE 'agent\\_output:%' ESCAPE '\\'
+             ORDER BY updated_at_ms DESC, key LIMIT ?2))";
+        let params = params![
+            now_ms.saturating_sub(AGENT_OUTPUT_KEEP_MS),
+            AGENT_OUTPUT_KEEP_ROWS
+        ];
+        tx.execute(
+            &format!(
+                "INSERT INTO blob_removal_retries (hash, due_ms)
+                 SELECT substr(key, {}), 0 FROM workspace_kv WHERE {doomed}
+                 ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
+                AGENT_OUTPUT_KV_PREFIX.len() + 1
+            ),
+            params,
+        )?;
+        let dropped = tx.execute(&format!("DELETE FROM workspace_kv WHERE {doomed}"), params)?;
+        tx.commit()?;
+        Ok(dropped)
+    }
+
+    /// Record that the agent handed out a handle to the blob `hash` (a spilled tool result or a
+    /// screenshot), so storage clean-up keeps it.
+    pub fn keep_agent_output(&self, hash: &str, updated_at_ms: i64) -> Result<(), StoreError> {
+        self.set_kv(
+            &format!("{AGENT_OUTPUT_KV_PREFIX}{hash}"),
+            "agent output",
+            updated_at_ms,
+        )
+    }
+
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
         let conn = self
             .conn
@@ -4136,6 +4185,7 @@ impl WorkspaceStore {
         &self,
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
+        self.prune_agent_outputs(unix_ms())?;
         let gate = crate::blobs::removal_gate();
         let orphaned = {
             let mut conn = self
@@ -4312,6 +4362,14 @@ pub(crate) fn referenced_blob_hashes_in(conn: &Connection) -> Result<HashSet<Str
             set.insert(row?);
         }
     }
+    let mut stmt =
+        conn.prepare("SELECT key FROM workspace_kv WHERE key LIKE 'agent\\_output:%' ESCAPE '\\'")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        if let Some(hash) = row?.strip_prefix(AGENT_OUTPUT_KV_PREFIX) {
+            set.insert(hash.to_string());
+        }
+    }
     Ok(set)
 }
 
@@ -4378,6 +4436,11 @@ fn orphaned_blobs(tx: &rusqlite::Transaction<'_>) -> Result<Vec<String>, StoreEr
             [],
         )?;
     }
+    tx.execute(
+        "DELETE FROM temp.held_blobs
+         WHERE EXISTS (SELECT 1 FROM workspace_kv WHERE key = ?1 || held_blobs.h)",
+        [AGENT_OUTPUT_KV_PREFIX],
+    )?;
     let orphaned = {
         let mut stmt = tx.prepare("SELECT h FROM temp.held_blobs ORDER BY h")?;
         stmt.query_map([], |row| row.get(0))?
