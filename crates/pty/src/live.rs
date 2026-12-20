@@ -1429,10 +1429,15 @@ async fn a_late_answer_runs_nothing_a_program_or_a_command_chose() -> TestResult
         t.until("both refusals", |t| refusals(t).len() >= 2).await?;
         // Bash runs the late answer as a line; wait until the gate has been asked about it.
         if shell == BASH32 {
+            let seen = t.prompts();
             t.until("the late line", |_| {
                 gate.asked().iter().any(|l| l.starts_with(": PENTA-GATE-"))
             })
             .await?;
+            // The hook drains input before each prompt: a line typed before the prompt that
+            // follows the late one is thrown away.
+            t.until("the prompt after the late line", |t| t.prompts() > seen)
+                .await?;
         }
         t.run("echo AFTER").await?;
         for n in 1..=5 {
