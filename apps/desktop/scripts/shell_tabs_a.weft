@@ -27,13 +27,15 @@ expect shell-tab-3 x < 240
 expect shell-tab-1 x > 390
 expect shell-tab-2 x > 490
 
-# A drag Escape cancels moves nothing, and the tab is not pressed.
+# A drag Escape cancels moves nothing, and the tab is not pressed. While tab 2 is held over
+# tab 3, tabs 3 and 1 slide aside to leave its gap.
 down 550 20
 move 450 22
 move 300 20
 tick 50
 settle
-expect shell-tab-3:line w = 2
+expect shell-tab-3 x > 340
+expect shell-tab-1 x > 500
 key Escape
 up 300 20
 tick 100
@@ -41,7 +43,6 @@ settle
 expect shell-tab-3 x < 240
 expect shell-tab-1 x > 390
 expect shell-tab-2 x > 490
-expect-missing shell-tab-3:line
 
 # Tab 3 into a new group: its chip, a line under the group, one tab in it.
 secondary-press-at 270 20

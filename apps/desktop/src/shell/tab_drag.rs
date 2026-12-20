@@ -228,6 +228,7 @@ pub(super) fn land(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::backend::workspace_catalog::create_workspace_dir;
