@@ -1324,7 +1324,8 @@ async fn a_specialist_started_by_a_tainted_coordinator_starts_tainted() -> TestR
             cfg.approver = Some(Arc::new(move |_id, _specialist| {
                 let noted = Arc::clone(&noted);
                 Arc::new(move |approval: agent::ToolApproval| {
-                    if approval.taint.is_some() {
+                    // A tainted coordinator's own delegate is held too; count the POST only.
+                    if approval.taint.is_some() && approval.call.name == "http_request" {
                         noted.fetch_add(1, Ordering::SeqCst);
                     }
                     let turn_down = approval.call.name == "http_request";
