@@ -22,6 +22,10 @@ pub enum AgentSettingsError {
         "MCP endpoint URL `{0}` is invalid (must be https:// or loopback http:// without embedded credentials)"
     )]
     InvalidMcpUrl(String),
+    #[error(
+        "web search URL `{0}` is invalid (must be https:// or loopback http:// without embedded credentials)"
+    )]
+    InvalidSearchUrl(String),
     #[error("auth_env_var `{0}` must be an uppercase environment variable name, never a raw token")]
     InvalidAuthEnvVar(String),
     #[error("limit reached: {0}")]
@@ -148,6 +152,9 @@ pub struct AgentWorkbenchSettings {
     pub notifications: AgentNotificationPrefs,
     pub custom_agents: Vec<CustomAgentSpec>,
     pub mcp_servers: Vec<McpServerSpec>,
+    /// The self-hosted search endpoint of the agent's `web_search` tool; `None` leaves the tool
+    /// off.
+    pub web_search_url: Option<String>,
 }
 
 fn validate_exec_command(raw: &str) -> Result<String, AgentSettingsError> {
@@ -223,6 +230,19 @@ impl AgentWorkbenchSettings {
         store
             .set_kv(AGENT_WORKBENCH_SETTINGS_KV, &raw, now_ms)
             .map_err(|e| AgentSettingsError::Storage(e.to_string()))
+    }
+
+    /// Set (or, with a blank value, clear) the endpoint `web_search` queries.
+    pub fn set_web_search_url(&mut self, raw: &str) -> Result<(), AgentSettingsError> {
+        self.web_search_url = if raw.trim().is_empty() {
+            None
+        } else {
+            Some(
+                validate_mcp_http_url(raw)
+                    .map_err(|_| AgentSettingsError::InvalidSearchUrl(raw.to_string()))?,
+            )
+        };
+        Ok(())
     }
 
     pub fn add_custom_agent(

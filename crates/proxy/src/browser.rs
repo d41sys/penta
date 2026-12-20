@@ -353,6 +353,250 @@ impl Browser {
     }
 }
 
+/// Stops the page's own dialogs from holding a call: `alert` returns at once, `confirm` agrees,
+/// `prompt` answers with nothing.
+const NO_DIALOGS_JS: &str =
+    "window.alert = () => {}; window.confirm = () => true; window.prompt = () => '';";
+
+/// One browser tab driven a step at a time: navigate, click, fill a field, run a script, read
+/// the page text, take a screenshot. It owns the [`Browser`], so the browser closes with it.
+/// Scope is the caller's to check (before a navigation, and against [`BrowserPage::url`] after
+/// any step that can move the page); the traffic goes through whatever proxy the browser was
+/// launched with.
+pub struct BrowserPage {
+    browser: Browser,
+    target_id: String,
+    session: String,
+    loaded: bool,
+    last_network: Instant,
+}
+
+impl std::fmt::Debug for BrowserPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserPage").finish_non_exhaustive()
+    }
+}
+
+impl BrowserPage {
+    /// Open a blank tab in `browser`.
+    pub async fn open(browser: Browser) -> Result<Self, BrowserError> {
+        let cdp = &browser.cdp;
+        let target = cdp
+            .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+            .await?;
+        let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
+        let attached = cdp
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("no session id".into()))?
+            .to_string();
+        for method in ["Page.enable", "Network.enable", "Runtime.enable"] {
+            cdp.call(Some(&session), method, json!({})).await?;
+        }
+        if browser.via_penta_proxy {
+            cdp.call(
+                Some(&session),
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": { crate::CRAWLER_TOOL_HEADER: crate::CRAWLER_TOKEN.as_str() } }),
+            )
+            .await?;
+        }
+        cdp.call(
+            Some(&session),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": NO_DIALOGS_JS }),
+        )
+        .await?;
+        Ok(Self {
+            browser,
+            target_id,
+            session,
+            loaded: false,
+            last_network: Instant::now(),
+        })
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, BrowserError> {
+        self.browser
+            .cdp
+            .call(Some(&self.session), method, params)
+            .await
+    }
+
+    /// Handle one event of this tab; `false` when none arrived before `until`.
+    async fn pump_one(&mut self, until: Instant) -> bool {
+        let Some(event) = self.browser.cdp.next_event(until).await else {
+            return false;
+        };
+        if event.session_id.as_deref() != Some(self.session.as_str()) {
+            return true;
+        }
+        match event.method.as_str() {
+            "Page.loadEventFired" | "Page.navigatedWithinDocument" => self.loaded = true,
+            "Network.requestWillBeSent" | "Network.loadingFinished" | "Network.loadingFailed" => {
+                self.last_network = Instant::now();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Drop the events that arrived since the last step.
+    async fn drain(&mut self) {
+        while self.pump_one(Instant::now()).await {}
+    }
+
+    /// Wait until the network has been quiet for a moment (at most a few seconds).
+    async fn settle(&mut self) {
+        let hard_stop = Instant::now() + MAX_SETTLE;
+        self.last_network = Instant::now();
+        loop {
+            let quiet_at = self.last_network + NETWORK_IDLE;
+            let now = Instant::now();
+            if now >= quiet_at || now >= hard_stop {
+                break;
+            }
+            let until = quiet_at.min(hard_stop);
+            while Instant::now() < until && self.pump_one(until).await {}
+        }
+    }
+
+    /// Load `url` and wait for the page to finish loading and the network to go quiet.
+    pub async fn navigate(&mut self, url: &str, timeout: Duration) -> Result<(), BrowserError> {
+        self.drain().await;
+        self.loaded = false;
+        let nav = self.call("Page.navigate", json!({ "url": url })).await?;
+        if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
+            return Err(BrowserError::Protocol(format!("navigation failed: {err}")));
+        }
+        let deadline = Instant::now() + timeout;
+        while !self.loaded {
+            if Instant::now() >= deadline {
+                return Err(BrowserError::Protocol("page load timed out".into()));
+            }
+            self.pump_one(deadline).await;
+        }
+        self.settle().await;
+        Ok(())
+    }
+
+    /// Run `expression` in the page and return its value (a promise is awaited), then wait for
+    /// the network the script started to go quiet. A script that throws is an error carrying
+    /// the page's message.
+    pub async fn eval(&mut self, expression: &str) -> Result<Value, BrowserError> {
+        let value = self.peek(expression).await?;
+        self.settle().await;
+        Ok(value)
+    }
+
+    /// [`Self::eval`] without the wait, for reads that start nothing.
+    async fn peek(&mut self, expression: &str) -> Result<Value, BrowserError> {
+        self.drain().await;
+        let out = self
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+            )
+            .await?;
+        if let Some(details) = out.get("exceptionDetails") {
+            let message = details["exception"]["description"]
+                .as_str()
+                .or_else(|| details["text"].as_str())
+                .unwrap_or("the script threw");
+            return Err(BrowserError::Protocol(format!("script error: {message}")));
+        }
+        Ok(out["result"]["value"].clone())
+    }
+
+    /// The address the page is at now.
+    pub async fn url(&mut self) -> Result<String, BrowserError> {
+        let value = self.peek("location.href").await?;
+        Ok(value.as_str().unwrap_or("about:blank").to_string())
+    }
+
+    /// The visible text of the page.
+    pub async fn text(&mut self) -> Result<String, BrowserError> {
+        let value = self
+            .peek("document.body ? document.body.innerText : ''")
+            .await?;
+        Ok(value.as_str().unwrap_or_default().to_string())
+    }
+
+    /// Click the first element `selector` matches; `false` when none matches.
+    pub async fn click(&mut self, selector: &str) -> Result<bool, BrowserError> {
+        let selector = Value::String(selector.to_string());
+        let found = self
+            .eval(&format!(
+                "(() => {{ const el = document.querySelector({selector}); if (!el) return false; \
+                 el.scrollIntoView({{ block: 'center' }}); el.click(); return true; }})()"
+            ))
+            .await?;
+        Ok(found.as_bool().unwrap_or(false))
+    }
+
+    /// Set the value of the first field `selector` matches, as typing would (the page's
+    /// `input` and `change` handlers run); `false` when none matches.
+    pub async fn fill(&mut self, selector: &str, value: &str) -> Result<bool, BrowserError> {
+        let selector = Value::String(selector.to_string());
+        let value = Value::String(value.to_string());
+        let found = self
+            .eval(&format!(
+                "(() => {{ const el = document.querySelector({selector}); if (!el) return false; \
+                 el.focus(); \
+                 const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype \
+                   : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype \
+                   : HTMLInputElement.prototype; \
+                 const d = Object.getOwnPropertyDescriptor(proto, 'value'); \
+                 if (d && d.set) d.set.call(el, {value}); else el.value = {value}; \
+                 el.dispatchEvent(new Event('input', {{ bubbles: true }})); \
+                 el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
+            ))
+            .await?;
+        Ok(found.as_bool().unwrap_or(false))
+    }
+
+    /// A PNG of the visible page.
+    pub async fn screenshot(&mut self) -> Result<Vec<u8>, BrowserError> {
+        self.drain().await;
+        let out = self
+            .call("Page.captureScreenshot", json!({ "format": "png" }))
+            .await?;
+        let data = out["data"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("no screenshot data".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| BrowserError::Protocol(format!("screenshot data: {e}")))
+    }
+
+    /// Leave the current page for a blank one (after it went somewhere the caller refuses).
+    pub async fn blank(&mut self) {
+        self.loaded = false;
+        let _ = self
+            .call("Page.navigate", json!({ "url": "about:blank" }))
+            .await;
+    }
+
+    /// Close the tab; dropping the page closes the browser.
+    pub async fn close(self) {
+        let _ = self
+            .browser
+            .cdp
+            .call(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": self.target_id }),
+            )
+            .await;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BrowserCrawlConfig {

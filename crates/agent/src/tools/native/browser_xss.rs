@@ -25,7 +25,7 @@ pub(super) struct BrowserXssCheck;
 /// The browser's proxy flags: everything, loopback targets included, goes through the proxy.
 /// The one certificate authority the browser trusts beyond its own store is the proxy's, named by
 /// the hash of its public key; certificate errors are never ignored in general.
-fn browser_flags(proxy_url: &str, ca_spki: Option<&str>) -> Vec<String> {
+pub(super) fn browser_flags(proxy_url: &str, ca_spki: Option<&str>) -> Vec<String> {
     let mut flags = vec![
         format!("--proxy-server={proxy_url}"),
         "--proxy-bypass-list=<-loopback>".to_string(),
