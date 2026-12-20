@@ -564,8 +564,9 @@ generic #shell @0,0,900,600
                generic @728.21,2070.75,84.79,0
                 text @742.21,2070.75,34.79,16 t="Reads"
                 text @742.21,2086.75,34.79,16 t="Allow"
-                text @742.21,2102.75,34.79,16 t="Ask"
-                text @742.21,2118.75,34.79,16 t="Block"
+                text @742.21,2102.75,34.79,16 t="Warn"
+                text @742.21,2118.75,34.79,16 t="Ask"
+                text @742.21,2134.75,34.79,16 t="Block"
             generic @309,2084.75,504,1
             generic #settings-row-eng-effect-mutate @309,2085.75,504,60
              generic @309,2097.75,388.28,36
@@ -581,8 +582,9 @@ generic #shell @0,0,900,600
                generic @713.28,2131.75,99.72,0
                 text @727.28,2131.75,49.72,16 t="Changes"
                 text @727.28,2147.75,49.72,16 t="Allow"
-                text @727.28,2163.75,49.72,16 t="Ask"
-                text @727.28,2179.75,49.72,16 t="Block"
+                text @727.28,2163.75,49.72,16 t="Warn"
+                text @727.28,2179.75,49.72,16 t="Ask"
+                text @727.28,2195.75,49.72,16 t="Block"
             generic @309,2145.75,504,1
             generic #settings-row-eng-effect-noisy @309,2146.75,504,60
              generic @309,2158.75,363.73,36
@@ -598,8 +600,9 @@ generic #shell @0,0,900,600
                generic @688.73,2192.75,124.27,0
                 text @702.73,2192.75,74.27,16 t="Noisy probes"
                 text @702.73,2208.75,74.27,16 t="Allow"
-                text @702.73,2224.75,74.27,16 t="Ask"
-                text @702.73,2240.75,74.27,16 t="Block"
+                text @702.73,2224.75,74.27,16 t="Warn"
+                text @702.73,2240.75,74.27,16 t="Ask"
+                text @702.73,2256.75,74.27,16 t="Block"
             generic @309,2206.75,504,1
             generic #settings-row-eng-effect-destructive @309,2207.75,504,60
              generic @309,2219.75,372.99,36
@@ -615,8 +618,9 @@ generic #shell @0,0,900,600
                generic @697.99,2253.75,115.01,0
                 text @711.99,2253.75,65.01,16 t="Destructive"
                 text @711.99,2269.75,65.01,16 t="Allow"
-                text @711.99,2285.75,65.01,16 t="Ask"
-                text @711.99,2301.75,65.01,16 t="Block"
+                text @711.99,2285.75,65.01,16 t="Warn"
+                text @711.99,2301.75,65.01,16 t="Ask"
+                text @711.99,2317.75,65.01,16 t="Block"
             generic @309,2267.75,504,1
             generic #settings-row-eng-effect-irreversible @309,2268.75,504,60
              generic @309,2280.75,374.88,36
@@ -632,8 +636,9 @@ generic #shell @0,0,900,600
                generic @699.88,2314.75,113.12,0
                 text @713.88,2314.75,63.12,16 t="Irreversible"
                 text @713.88,2330.75,63.12,16 t="Allow"
-                text @713.88,2346.75,63.12,16 t="Ask"
-                text @713.88,2362.75,63.12,16 t="Block"
+                text @713.88,2346.75,63.12,16 t="Warn"
+                text @713.88,2362.75,63.12,16 t="Ask"
+                text @713.88,2378.75,63.12,16 t="Block"
          generic #settings-scope-5-notes @293,2336.75,536,32
           text @309,2336.75,504,32 t="Each kind of action is allowed, asked about, or blocked. Destructive and irreversible actions are blocked unless you change them here."
         generic #settings-scope-6 @293,2392.75,536,133
