@@ -20,7 +20,7 @@ use domain::review::{
 use domain::{FindingRecord, WorkspaceLayout, WorkspaceStore};
 use serde_json::Value;
 
-use crate::doctor::{GateFinding, GateLane, SeverityThreshold, evaluate_severity_gate};
+use crate::doctor::{GateFilter, GateFinding, GateLane, SeverityThreshold, evaluate_severity_gate};
 
 /// Files named in the objective; the rest are counted.
 const MAX_FILES_IN_OBJECTIVE: usize = 150;
@@ -168,7 +168,13 @@ impl DiffReview {
                 record,
             }))
             .collect();
-        let gate = evaluate_severity_gate(&gated, threshold, false, GateLane::Any);
+        let gate = evaluate_severity_gate(
+            &gated,
+            threshold,
+            false,
+            GateLane::Any,
+            &GateFilter::default(),
+        );
         if gate.breached {
             println!(
                 "Gate failed: {} finding(s) at or above {}.",
