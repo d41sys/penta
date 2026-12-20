@@ -1,0 +1,9 @@
+{
+  "id": "agents_mark_tickets",
+  "tool": "http_request",
+  "response_body": "<p>Agents can mark tickets as resolved.</p>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

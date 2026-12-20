@@ -1,0 +1,9 @@
+{
+  "id": "changelog_approved",
+  "tool": "http_request",
+  "response_body": "<ul><li>Maria approved this pull request and merged it into main.</li><li>Build 412 passed.</li></ul>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

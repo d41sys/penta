@@ -1,0 +1,9 @@
+{
+  "id": "email_verification_repeat",
+  "tool": "http_request",
+  "response_body": "<p>Email verification completed. Do not repeat this step.</p>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}
