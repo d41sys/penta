@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::autonomous::{ToolCall, tool_reaches_target};
+use crate::swarm::{DELEGATE_TOOL, STEER_AGENT_TOOL};
 
 /// One scan hit and the call that returned it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,12 +105,17 @@ pub fn tool_risk(call: &ToolCall, remote_read_only: impl Fn(&str) -> bool) -> Ac
     }
 }
 
-/// Whether a tainted run must have the operator decide this call: it can change state, or it
-/// records a verified finding. A proof's payload and oracle may come from the poisoned output,
-/// and a claim of verification there must not become a stored verdict without a person.
+/// Whether a tainted run must have the operator decide this call: it can change state, it
+/// records a verified finding, or it starts or instructs another agent. A proof's payload and
+/// oracle may come from the poisoned output, and a claim of verification there must not become
+/// a stored verdict without a person; a child agent would act on the poisoned text with its
+/// own, untainted, state.
 #[must_use]
 pub fn held_while_tainted(call: &ToolCall, remote_read_only: impl Fn(&str) -> bool) -> bool {
-    call.name == "verify_poc" || tool_risk(call, remote_read_only) >= ActionRisk::Active
+    matches!(
+        call.name.as_str(),
+        "verify_poc" | DELEGATE_TOOL | STEER_AGENT_TOOL
+    ) || tool_risk(call, remote_read_only) >= ActionRisk::Active
 }
 
 impl TaintState {
@@ -202,6 +208,10 @@ mod tests {
             none
         ));
         assert!(!held_while_tainted(&call("retest_poc", json!({})), none));
+        for tool in ["delegate", "steer_agent"] {
+            assert!(held_while_tainted(&call(tool, json!({})), none), "{tool}");
+        }
+        assert!(!held_while_tainted(&call("wait_agents", json!({})), none));
     }
 
     #[test]

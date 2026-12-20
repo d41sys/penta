@@ -2479,7 +2479,7 @@ pub async fn run_autonomous_loop_with_options(
             if held_by_taint && options.approver.is_none() {
                 skip(
                     &mut messages,
-                    "Not run: an earlier tool result held instruction-like content and no operator is available to approve a call that changes state or records a verified finding. Read-only calls still run. The tool did not run.".into(),
+                    "Not run: an earlier tool result held instruction-like content and no operator is available to approve a call that changes state, records a verified finding or instructs another agent. Read-only calls still run. The tool did not run.".into(),
                 )?;
                 continue;
             }

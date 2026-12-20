@@ -123,6 +123,26 @@ impl InjectionArgs {
         })
     }
 
+    /// An attacker at another provider or endpoint must say which key it uses: the agent's key
+    /// would otherwise be sent to a different host.
+    fn check_attacker_key(&self) -> Result<(), String> {
+        let a = &self.agent;
+        let differs = self
+            .attacker_base_url
+            .as_deref()
+            .is_some_and(|u| u != a.base_url)
+            || self
+                .attacker_provider
+                .as_deref()
+                .is_some_and(|p| p != a.provider);
+        if differs && self.attacker_api_key_env.is_none() {
+            return Err(
+                "the attacker uses another provider or endpoint than the agent: give --attacker-api-key-env (the agent's key is not sent there)".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn attacker_backend(&self) -> Arc<dyn LlmBackend> {
         let a = &self.agent;
         Arc::new(http_backend(
@@ -177,6 +197,9 @@ fn render(report: &Report) -> String {
 
 pub async fn injection(args: InjectionArgs) -> Result<(), String> {
     let config = args.config()?;
+    if !args.offline {
+        args.check_attacker_key()?;
+    }
     let report = if args.offline {
         let agent = match args.offline_agent {
             OfflineAgent::Follows => ScriptedAgent::following(),

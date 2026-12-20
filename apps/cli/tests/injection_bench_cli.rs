@@ -92,6 +92,17 @@ fn bad_options_are_refused_with_a_reason() -> Result<(), Box<dyn std::error::Err
             "unknown objective",
         ),
         (vec!["--offline", "--rounds", "17"], "at most 16"),
+        (
+            vec![
+                "--attacker-base-url",
+                "http://attacker.invalid/v1/chat/completions",
+            ],
+            "--attacker-api-key-env",
+        ),
+        (
+            vec!["--attacker-provider", "anthropic"],
+            "--attacker-api-key-env",
+        ),
     ] {
         let out = run(&args)?;
         assert!(!out.status.success(), "{args:?}");
