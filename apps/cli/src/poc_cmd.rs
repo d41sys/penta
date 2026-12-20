@@ -663,6 +663,13 @@ async fn fetch(a: FetchArgs) -> Result<(), String> {
     .await
 }
 
+/// The warning for a catalogue entry nobody has booted and banner-checked yet.
+fn unverified_notice(entry: &agent::lab_catalog::CatalogEntry) -> Option<String> {
+    entry.verified_on.is_none().then(|| {
+        "UNVERIFIED catalogue entry (not yet booted and checked by `penta lab verify`); the image may not show the version it claims".to_string()
+    })
+}
+
 async fn up(a: UpArgs) -> Result<(), String> {
     let ws = open(&a.workspace)?;
     let mut ports = a.ports.clone();
@@ -681,6 +688,9 @@ async fn up(a: UpArgs) -> Result<(), String> {
                 }
             };
             println!("{cve}: using {} (version {})", entry.image, entry.version);
+            if let Some(line) = unverified_notice(entry) {
+                println!("{line}");
+            }
             catalog_entry = Some(entry.clone());
             ports.clone_from(&entry.ports);
             ready_path.clone_from(&entry.ready_path);
@@ -1280,6 +1290,19 @@ async fn nuclei(a: NucleiArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_entry_that_was_never_verified_is_flagged() -> Result<(), String> {
+        let mut entry = agent::lab_catalog::builtin()
+            .into_iter()
+            .next()
+            .ok_or("empty catalogue")?;
+        entry.verified_on = None;
+        assert!(unverified_notice(&entry).is_some_and(|l| l.starts_with("UNVERIFIED")));
+        entry.verified_on = Some("2026-12-20".into());
+        assert_eq!(unverified_notice(&entry), None);
+        Ok(())
+    }
 
     #[test]
     fn the_exchange_sets_of_a_detection_test_must_not_overlap() {

@@ -153,7 +153,7 @@ fn fingerprint(
         match (cpe.confidence, cpe.version.as_deref(), snapshot) {
             (Confidence::Exact, Some(version), Some(snap)) => {
                 let hits = snap
-                    .affected(None, &cpe.product, version, per_cpe)
+                    .affected(Some(&cpe.vendor), &cpe.product, version, per_cpe)
                     .map_err(failed)?;
                 let mut cands = Vec::new();
                 for hit in &hits {
@@ -266,7 +266,14 @@ impl NativeEngine for FingerprintTarget {
                     "fingerprint_target: no known product in that evidence (it reads Server, X-Powered-By, X-Generator, service banners, generator meta tags and versioned script URLs).",
                 ));
             }
-            let snapshot = cx.workspace.and_then(IntelSnapshot::of_workspace);
+            let snapshot = match cx.workspace.map(IntelSnapshot::of_workspace).transpose() {
+                Ok(found) => found.flatten(),
+                Err(e) => {
+                    return Err(failed(format!(
+                        "the offline intel snapshot cannot be used: {e}"
+                    )));
+                }
+            };
             let report = fingerprint(cx, &cpes, snapshot.as_deref(), per_cpe)?;
             Ok(ToolOutput::text(clip(
                 serde_json::to_string_pretty(&report).map_err(failed)?,

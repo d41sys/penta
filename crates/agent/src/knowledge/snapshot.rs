@@ -141,6 +141,15 @@ pub struct Manifest {
     pub data: FileHash,
     pub sources: Vec<SourceHash>,
     pub counts: Counts,
+    /// Set when the NVD feed was cut short: a lookup that finds nothing proves nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvd_truncated: Option<NvdTruncation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvdTruncation {
+    pub pages_read: usize,
+    pub pages_total: usize,
 }
 
 fn sha256_file(path: &Path) -> Result<(String, u64), SnapshotError> {
@@ -171,6 +180,7 @@ CREATE TABLE cve(id TEXT PRIMARY KEY, published TEXT, description TEXT,
 CREATE TABLE cpe_range(cve TEXT NOT NULL, vendor TEXT NOT NULL, product TEXT NOT NULL,
   exact TEXT, introduced TEXT, after TEXT, fixed TEXT, last_affected TEXT);
 CREATE INDEX cpe_range_product ON cpe_range(product);
+CREATE INDEX cpe_range_cve ON cpe_range(cve);
 CREATE TABLE kev(cve TEXT PRIMARY KEY, date_added TEXT, required_action TEXT,
   ransomware INTEGER, catalog_version TEXT) WITHOUT ROWID;
 CREATE TABLE epss(cve TEXT PRIMARY KEY, score REAL, percentile REAL, date TEXT) WITHOUT ROWID;
@@ -184,6 +194,7 @@ struct Builder {
     conn: Connection,
     stage: PathBuf,
     sources: Vec<SourceHash>,
+    nvd_truncated: Option<NvdTruncation>,
 }
 
 impl Builder {
@@ -199,6 +210,7 @@ impl Builder {
             conn,
             stage: stage.to_path_buf(),
             sources: Vec::new(),
+            nvd_truncated: None,
         })
     }
 
@@ -299,6 +311,7 @@ impl Builder {
             conn,
             stage,
             sources,
+            nvd_truncated,
         } = self;
         conn.close().map_err(|(_, e)| SnapshotError::from(e))?;
         let data_path = stage.join(DATA_FILE);
@@ -313,6 +326,7 @@ impl Builder {
             },
             sources,
             counts,
+            nvd_truncated,
         };
         let text = serde_json::to_string_pretty(&manifest)
             .map_err(|e| SnapshotError::Io(e.to_string()))?;
@@ -453,18 +467,37 @@ struct CpeRange {
     last_affected: Option<String>,
 }
 
+/// Vendors NVD has spelled more than one way for the same product.
+const VENDOR_ALIASES: &[&[&str]] = &[
+    &["f5", "nginx"],
+    &["eclipse", "mortbay"],
+    &["redis", "redislabs"],
+    &["openbsd", "openssh"],
+    &["vsftpd_project", "beasts"],
+    &["getbootstrap", "twitter"],
+    &["momentjs", "moment"],
+];
+
+fn same_vendor(wanted: &str, row: &str) -> bool {
+    wanted == row
+        || VENDOR_ALIASES
+            .iter()
+            .any(|group| group.contains(&wanted) && group.contains(&row))
+}
+
 /// One NVD `cpeMatch`: `cpe:2.3:<part>:<vendor>:<product>:<version>:<update>:...` plus the
 /// optional version bounds.
 fn cpe_range(m: &Value) -> Option<CpeRange> {
     let criteria = m["criteria"].as_str()?;
     let mut f = criteria.split(':');
     let (vendor, product, version, update) = (f.nth(3)?, f.next()?, f.next()?, f.next()?);
-    if vendor.is_empty() || product.is_empty() {
+    // `-` is "not applicable" in a CPE name, not "any version": nothing to match against.
+    if vendor.is_empty() || product.is_empty() || version == "-" {
         return None;
     }
     let pick = |k: &str| m[k].as_str().map(str::to_string);
-    let wildcard = |v: &str| v == "*" || v == "-";
-    let exact = (!wildcard(version)).then(|| {
+    let wildcard = |v: &str| v == "*" || v == "-"; // an update of `-` is no update
+    let exact = (version != "*").then(|| {
         if wildcard(update) {
             version.replace("\\", "")
         } else if update.starts_with(|c: char| c.is_ascii_digit() || c == 'p') {
@@ -719,9 +752,14 @@ pub async fn sync(
     })?["totalResults"]
         .as_u64()
         .unwrap_or(0) as usize;
-    let pages = total
-        .div_ceil(NVD_PAGE)
-        .min(options.max_nvd_pages.unwrap_or(usize::MAX));
+    let pages_total = total.div_ceil(NVD_PAGE);
+    let pages = pages_total.min(options.max_nvd_pages.unwrap_or(usize::MAX));
+    if pages < pages_total {
+        b.nvd_truncated = Some(NvdTruncation {
+            pages_read: pages,
+            pages_total,
+        });
+    }
     b.add(&fetch(FeedKind::Nvd, first_url, first))?;
     for page in 1..pages {
         let url = format!(
@@ -1008,10 +1046,14 @@ impl IntelSnapshot {
         Ok(snap)
     }
 
-    /// The snapshot of a workspace, when one has been built.
-    #[must_use]
-    pub fn of_workspace(workspace: &Path) -> Option<Arc<Self>> {
-        Self::cached(&workspace.join(WORKSPACE_SUBDIR)).ok()
+    /// The snapshot of a workspace: `None` when none has been built, an error when there is one
+    /// that fails verification (that is not the same as having none).
+    pub fn of_workspace(workspace: &Path) -> Result<Option<Arc<Self>>, SnapshotError> {
+        match Self::cached(&workspace.join(WORKSPACE_SUBDIR)) {
+            Ok(snap) => Ok(Some(snap)),
+            Err(SnapshotError::Missing(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -1021,8 +1063,18 @@ impl IntelSnapshot {
     /// One line saying which snapshot answered.
     #[must_use]
     pub fn identity(&self) -> String {
+        let partial = self
+            .manifest
+            .nvd_truncated
+            .as_ref()
+            .map_or_else(String::new, |t| {
+                format!(
+                    "; PARTIAL: only {} of {} NVD pages, so a CVE missing here may still exist",
+                    t.pages_read, t.pages_total
+                )
+            });
         format!(
-            "offline snapshot {} (manifest {}), {} CVEs",
+            "offline snapshot {} (manifest {}), {} CVEs{partial}",
             self.manifest.created_ms,
             &self.manifest_sha256[..12],
             self.manifest.counts.cves
@@ -1164,7 +1216,10 @@ impl IntelSnapshot {
             })?;
             for row in rows {
                 let (cve, row_vendor, range) = row?;
-                if vendor.as_ref().is_some_and(|v| *v != row_vendor) {
+                if vendor
+                    .as_ref()
+                    .is_some_and(|v| !same_vendor(v, &row_vendor))
+                {
                     continue;
                 }
                 if let Some(how) = range.matches(version) {
@@ -1522,6 +1577,192 @@ pub(crate) mod tests {
             "the old snapshot stays"
         );
         std::fs::remove_dir_all(dir.parent().ok_or("no parent")?)?;
+        Ok(())
+    }
+
+    type Matches<'a> = &'a [(&'a str, serde_json::Value)];
+
+    fn nvd_of(entries: &[(&str, &str, Matches<'_>)], total: usize) -> RawFeed {
+        let vulns: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(id, desc, matches)| {
+                let ms: Vec<serde_json::Value> = matches
+                    .iter()
+                    .map(|(criteria, bounds)| {
+                        let mut m = serde_json::json!({"vulnerable": true, "criteria": criteria});
+                        if let (Some(m), Some(b)) = (m.as_object_mut(), bounds.as_object()) {
+                            m.extend(b.clone());
+                        }
+                        m
+                    })
+                    .collect();
+                serde_json::json!({"cve": {"id": id, "published": "2021-01-01T00:00:00.000",
+                    "descriptions": [{"lang": "en", "value": desc}],
+                    "configurations": [{"nodes": [{"operator": "OR", "cpeMatch": ms}]}]}})
+            })
+            .collect();
+        RawFeed {
+            kind: FeedKind::Nvd,
+            origin: "file:nvd".into(),
+            body: serde_json::json!({"totalResults": total, "vulnerabilities": vulns}).to_string(),
+        }
+    }
+
+    #[test]
+    fn a_cve_is_found_by_index_and_ranges_follow_vendor_aliases_and_never_a_dash() -> TestResult {
+        let none = serde_json::json!({});
+        let upto = serde_json::json!({"versionEndIncluding": "9.0"});
+        let feed = nvd_of(
+            &[
+                (
+                    "CVE-2030-0001",
+                    "ibm",
+                    &[("cpe:2.3:a:ibm:http_server:*:*:*:*:*:*:*:*", upto.clone())],
+                ),
+                (
+                    "CVE-2030-0002",
+                    "apache",
+                    &[(
+                        "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*",
+                        none.clone(),
+                    )],
+                ),
+                (
+                    "CVE-2030-0003",
+                    "old jetty",
+                    &[(
+                        "cpe:2.3:a:mortbay:jetty:*:*:*:*:*:*:*:*",
+                        serde_json::json!({"versionEndIncluding": "9.5"}),
+                    )],
+                ),
+                (
+                    "CVE-2030-0004",
+                    "na version",
+                    &[("cpe:2.3:a:apache:http_server:-:*:*:*:*:*:*:*", none)],
+                ),
+            ],
+            4,
+        );
+        let dir = temp("vendor").join("snapshot");
+        std::fs::create_dir_all(dir.parent().ok_or("no parent")?)?;
+        build_from_feeds(&dir, &[feed], &[], 1)?;
+
+        let db = rusqlite::Connection::open_with_flags(
+            dir.join(DATA_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let plan: String = db.query_row(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM cpe_range WHERE cve = 'CVE-2030-0001'",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            plan.contains("cpe_range_cve"),
+            "per-CVE lookups scan the table: {plan}"
+        );
+
+        let snap = IntelSnapshot::open(&dir)?;
+        let ids = |v: Vec<Affected>| -> Vec<String> {
+            let mut ids: Vec<String> = v.into_iter().map(|a| a.cve).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            ids(snap.affected(Some("apache"), "http_server", "2.4.49", 10)?),
+            ["CVE-2030-0002"],
+            "another vendor's http_server is not Apache's"
+        );
+        assert_eq!(
+            ids(snap.affected(None, "http_server", "2.4.49", 10)?),
+            ["CVE-2030-0001", "CVE-2030-0002"],
+            "`-` (not applicable) is not 'any version'"
+        );
+        assert_eq!(
+            ids(snap.affected(Some("eclipse"), "jetty", "9.4.37", 10)?),
+            ["CVE-2030-0003"],
+            "the renamed vendor is an alias"
+        );
+        assert!(
+            snap.affected(Some("ibm"), "jetty", "9.4.37", 10)?
+                .is_empty()
+        );
+        std::fs::remove_dir_all(dir.parent().ok_or("no parent")?)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_truncated_nvd_sync_says_so_in_the_manifest_and_the_identity() -> TestResult {
+        use crate::knowledge::intel::testing::client;
+        let body = Box::leak(
+            nvd_of(&[("CVE-2030-0001", "x", &[])], 4001)
+                .body
+                .into_boxed_str(),
+        );
+        let routes = || {
+            vec![
+                ("nvd.nist.gov", 200, &*body),
+                ("known_exploited_vulnerabilities", 200, KEV),
+                ("files_exploits.csv", 200, EDB),
+                ("nuclei-templates/main/cves.json", 200, NUCLEI),
+                ("modules_metadata_base.json", 200, MSF),
+                ("api.first.org", 200, EPSS),
+            ]
+        };
+        let dir = temp("trunc").join("snapshot");
+        std::fs::create_dir_all(dir.parent().ok_or("no parent")?)?;
+        let (c, _) = client(routes());
+        let m = sync(
+            &c,
+            &dir,
+            SyncOptions {
+                max_nvd_pages: Some(1),
+            },
+            &[],
+            1,
+        )
+        .await?;
+        assert_eq!(
+            m.nvd_truncated,
+            Some(NvdTruncation {
+                pages_read: 1,
+                pages_total: 3
+            })
+        );
+        let snap = IntelSnapshot::open(&dir)?;
+        assert!(
+            snap.identity().contains("PARTIAL: only 1 of 3 NVD pages"),
+            "{}",
+            snap.identity()
+        );
+        let (c, _) = client(routes());
+        let full = sync(&c, &dir, SyncOptions::default(), &[], 2).await?;
+        assert_eq!(full.nvd_truncated, None);
+        assert!(!IntelSnapshot::open(&dir)?.identity().contains("PARTIAL"));
+        std::fs::remove_dir_all(dir.parent().ok_or("no parent")?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_that_fails_verification_is_an_error_not_a_missing_snapshot() -> TestResult {
+        let ws = temp("ws");
+        std::fs::create_dir_all(&ws)?;
+        assert!(
+            IntelSnapshot::of_workspace(&ws)?.is_none(),
+            "nothing built yet"
+        );
+        let dir = ws.join(WORKSPACE_SUBDIR);
+        std::fs::create_dir_all(dir.parent().ok_or("no parent")?)?;
+        build_from_feeds(&dir, &feeds(), &[], 1)?;
+        assert!(IntelSnapshot::of_workspace(&ws)?.is_some());
+        let mut data = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(DATA_FILE))?;
+        std::io::Write::write_all(&mut data, b"x")?;
+        let err = IntelSnapshot::of_workspace(&ws)
+            .err()
+            .ok_or("tampered data was accepted")?;
+        assert!(matches!(err, SnapshotError::Tampered(_)), "{err}");
+        std::fs::remove_dir_all(ws)?;
         Ok(())
     }
 

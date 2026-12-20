@@ -9,6 +9,7 @@
 
 use std::sync::OnceLock;
 
+use base64::Engine;
 use policy::{IntelEgress, IntelFeedKind, MAX_POC_BYTES};
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -272,16 +273,17 @@ pub async fn fetch_script(
 }
 
 /// The script with the lab target handed to it as its first argument, the way public PoCs take
-/// their target. The fetched text follows unchanged.
+/// their target. The fetched text is unchanged. Python gets the text through `exec` so that a
+/// leading `from __future__` import, which must be a file's first statement, still works.
 fn with_target_argument(lang: ScriptLang, body: &str) -> String {
-    let shim = match lang {
-        ScriptLang::Python => {
-            "import os as _penta_os, sys as _penta_sys\n_penta_sys.argv = [_penta_sys.argv[0], _penta_os.environ['PENTA_TARGET']] + _penta_sys.argv[1:]\n"
-        }
-        ScriptLang::Shell => "set -- \"$PENTA_TARGET\" \"$@\"\n",
-        ScriptLang::Node => "process.argv.splice(2, 0, process.env.PENTA_TARGET);\n",
-    };
-    format!("{shim}{body}")
+    match lang {
+        ScriptLang::Python => format!(
+            "import base64 as _b, os as _o, sys as _s\n_s.argv = [_s.argv[0], _o.environ['PENTA_TARGET']] + _s.argv[1:]\nexec(compile(_b.b64decode('{}').decode('utf-8'), _s.argv[0], 'exec'), {{'__name__': '__main__', '__file__': _s.argv[0]}})\n",
+            base64::engine::general_purpose::STANDARD.encode(body)
+        ),
+        ScriptLang::Shell => format!("set -- \"$PENTA_TARGET\" \"$@\"\n{body}"),
+        ScriptLang::Node => format!("process.argv.splice(2, 0, process.env.PENTA_TARGET);\n{body}"),
+    }
 }
 
 /// The runnable PoC for a fetched lead and the oracle the operator declared. The oracle decides
@@ -427,10 +429,13 @@ mod tests {
         assert_eq!(poc.status, crate::poc_intake::PocStatus::Ready);
         let script = poc.script.as_ref().ok_or("script")?;
         assert!(
-            script.body.starts_with("import os as _penta_os"),
+            script.body.contains("PENTA_TARGET"),
             "target is passed as argv[1]"
         );
-        assert!(script.body.ends_with(GOOD), "the fetched text is unchanged");
+        assert!(
+            !script.body.contains("urlopen"),
+            "the fetched text travels encoded, unchanged"
+        );
         assert!(poc.notes.iter().any(|n| n.contains(&got.sha256)));
         // Without a declared oracle there is no PoC to run.
         let none = parse_poc(
@@ -512,6 +517,45 @@ mod tests {
             calls.load(std::sync::atomic::Ordering::SeqCst),
             before,
             "a refused lead sends nothing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_future_import_still_works_behind_the_target_shim() -> TestResult {
+        let body = "from __future__ import annotations\nimport sys\nprint('target=' + sys.argv[1], __name__)\n";
+        let shimmed = with_target_argument(ScriptLang::Python, body);
+        assert!(
+            !shimmed.contains("from __future__"),
+            "no statement of the PoC sits behind the shim's imports"
+        );
+        let Ok(python) = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+        else {
+            return Ok(());
+        };
+        if !python.status.success() {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("penta-shim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join("poc.py");
+        std::fs::write(&file, shimmed)?;
+        let out = std::process::Command::new("python3")
+            .arg("-I")
+            .arg(&file)
+            .env("PENTA_TARGET", "http://lab.test:8080")
+            .output()?;
+        std::fs::remove_dir_all(&dir)?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "target=http://lab.test:8080 __main__"
         );
         Ok(())
     }

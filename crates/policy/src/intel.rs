@@ -120,6 +120,19 @@ pub const INTEL_FEEDS: &[IntelFeed] = &[
 pub const MAX_POC_BYTES: usize = 256 * 1024;
 
 pub const INTEL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Total time for a bulk read: a snapshot index file, or an NVD page of 2000 records.
+pub const BULK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The total timeout for a request to `url` served by `feed`.
+fn timeout_for(feed: &IntelFeed, url: &Url) -> Duration {
+    let paged_nvd = feed.kind == IntelFeedKind::CveRecord
+        && url.query_pairs().any(|(k, _)| k == "resultsPerPage");
+    if feed.kind == IntelFeedKind::SnapshotIndex || paged_nvd {
+        BULK_TIMEOUT
+    } else {
+        INTEL_TIMEOUT
+    }
+}
 /// Redirect hops followed per request; each hop is checked against the allowlist again.
 pub const MAX_INTEL_REDIRECTS: usize = 3;
 
@@ -229,13 +242,14 @@ impl IntelEgress {
     pub async fn admit(&self, raw: &str) -> Result<IntelRequest, IntelEgressError> {
         let (url, feed) = Self::authorize(raw)?;
         self.pacer.acquire_checked(feed.host).await?;
+        let timeout = timeout_for(&feed, &url);
         if let Some(proxy) = &self.upstream_proxy {
             return Ok(IntelRequest {
                 url,
                 feed,
                 addrs: Vec::new(),
                 proxy: Some(proxy.clone()),
-                timeout: INTEL_TIMEOUT,
+                timeout,
             });
         }
         let addrs = self
@@ -247,7 +261,7 @@ impl IntelEgress {
             feed,
             addrs,
             proxy: None,
-            timeout: INTEL_TIMEOUT,
+            timeout,
         })
     }
 
@@ -274,6 +288,35 @@ fn path_has_prefix(path: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_reads_get_a_longer_total_timeout_than_a_single_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let timeout = |raw: &str| -> Result<Duration, Box<dyn std::error::Error>> {
+            let (url, feed) = IntelEgress::authorize(raw)?;
+            Ok(timeout_for(&feed, &url))
+        };
+        let nvd = "https://services.nvd.nist.gov/rest/json/cves/2.0";
+        assert_eq!(
+            timeout(&format!("{nvd}?cveId=CVE-2021-44228"))?,
+            INTEL_TIMEOUT
+        );
+        assert_eq!(
+            timeout(&format!("{nvd}?resultsPerPage=2000&startIndex=0"))?,
+            BULK_TIMEOUT
+        );
+        assert_eq!(
+            timeout(
+                "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/modules_metadata_base.json"
+            )?,
+            BULK_TIMEOUT
+        );
+        assert_eq!(
+            timeout("https://raw.githubusercontent.com/o/r/main/poc.py")?,
+            INTEL_TIMEOUT
+        );
+        Ok(())
+    }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

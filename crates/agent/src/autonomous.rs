@@ -1674,7 +1674,7 @@ fn prepare_request(
     {
         tools.extend(remote_mcp.tool_schemas());
     }
-    if (options.intel.is_some() || offline_snapshot(options).is_some())
+    if (options.intel.is_some() || offline_snapshot(options).map_or(true, |s| s.is_some()))
         && options.mode != RunMode::Mentor
     {
         tools.push(exploit_search_schema());
@@ -2706,12 +2706,25 @@ async fn execute_agent_tool(
     }
 }
 
+fn is_cve_query(args: &Value) -> bool {
+    args["query"]
+        .as_str()
+        .is_some_and(|q| crate::knowledge::validate_cve_id(q).is_ok())
+}
+
 /// The workspace's offline intel snapshot, for a run with no online intel client.
-fn offline_snapshot(options: &AutonomousRunOptions) -> Option<Arc<IntelSnapshot>> {
+///
+/// A snapshot that exists but fails verification is an error the lookup tools report, not "none".
+fn offline_snapshot(
+    options: &AutonomousRunOptions,
+) -> Result<Option<Arc<IntelSnapshot>>, crate::knowledge::snapshot::SnapshotError> {
+    let Some(dir) = options.workspace_dir.as_deref() else {
+        return Ok(None);
+    };
     if options.intel.is_some() {
-        return None;
+        return Ok(None);
     }
-    IntelSnapshot::of_workspace(options.workspace_dir.as_deref()?)
+    IntelSnapshot::of_workspace(dir)
 }
 
 async fn execute_agent_tool_in_scope(
@@ -2727,6 +2740,12 @@ async fn execute_agent_tool_in_scope(
     let repo_root = options.repo_root.as_deref();
     let intel = options.intel.as_deref();
     let snapshot = offline_snapshot(options);
+    let snapshot_fault = |tool: &str| {
+        snapshot
+            .as_ref()
+            .err()
+            .map(|e| format!("{tool} error: {e}"))
+    };
     let policy = ctx.policy;
     let store = ctx.store;
     let blobs = ctx.blobs;
@@ -3113,11 +3132,23 @@ async fn execute_agent_tool_in_scope(
             None,
         ),
         "knowledge_lookup" => (
-            knowledge_lookup_tool(&call.arguments, intel, snapshot.as_deref(), run_nonce).await,
+            match snapshot_fault("knowledge_lookup") {
+                Some(fault) if intel.is_none() && is_cve_query(&call.arguments) => fault,
+                _ => {
+                    let snap = snapshot.as_ref().ok().and_then(Option::as_deref);
+                    knowledge_lookup_tool(&call.arguments, intel, snap, run_nonce).await
+                }
+            },
             None,
         ),
         "exploit_search" => (
-            exploit_search_tool(&call.arguments, intel, snapshot.as_deref(), run_nonce).await,
+            match snapshot_fault("exploit_search") {
+                Some(fault) if intel.is_none() => fault,
+                _ => {
+                    let snap = snapshot.as_ref().ok().and_then(Option::as_deref);
+                    exploit_search_tool(&call.arguments, intel, snap, run_nonce).await
+                }
+            },
             None,
         ),
         "upsert_hypothesis" => {

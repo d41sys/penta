@@ -586,3 +586,38 @@ async fn fingerprint_target_without_a_snapshot_or_a_version_selects_no_cve() -> 
     assert!(fx.store.list_hypotheses()?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn fingerprint_target_reports_a_snapshot_that_fails_verification_instead_of_calling_it_missing()
+-> TestResult {
+    use agent::knowledge::snapshot::{build_from_feeds, read_feed_dir};
+    let ws = scratch("tamper")?;
+    let feeds = read_feed_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/snapshot"),
+    )?;
+    let dir = ws.join("intel/snapshot");
+    build_from_feeds(&dir, &feeds, &[], 1)?;
+    let mut data = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("intel.sqlite"))?;
+    std::io::Write::write_all(&mut data, b"x")?;
+
+    let fx = Fixture::new()?;
+    let policy = lab_scope();
+    let mut cx = fx.cx(&policy, false);
+    cx.workspace = Some(ws.as_path());
+    let outcome = NativeTools::new()
+        .call(
+            "fingerprint_target",
+            &json!({ "headers": { "Server": "Apache/2.4.49" } }),
+            &cx,
+        )
+        .await;
+    assert!(
+        matches!(&outcome, Err(ToolError::Failed(m)) if m.contains("cannot be used") && m.contains("not intact")),
+        "{outcome:?}"
+    );
+    assert!(fx.store.list_hypotheses()?.is_empty());
+    std::fs::remove_dir_all(ws)?;
+    Ok(())
+}
