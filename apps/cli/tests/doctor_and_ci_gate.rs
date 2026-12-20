@@ -815,3 +815,185 @@ fn export_fail_on_refuses_symlinked_sqlite_with_exit_code_1()
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+fn seed_finding_with_summary(
+    store: &WorkspaceStore,
+    id: &str,
+    severity: &str,
+    summary: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    store.upsert_finding(&FindingRecord {
+        id: id.to_string(),
+        title: format!("Synthetic {severity} finding {id}"),
+        severity: severity.to_string(),
+        vuln_class: "CVE-2024-0001".to_string(),
+        status: "candidate".to_string(),
+        asset_id: None,
+        traffic_id: None,
+        summary: summary.to_string(),
+        poc_script: None,
+        created_at_ms: 1_700_000_000_000,
+    })?;
+    Ok(())
+}
+
+#[test]
+fn gate_counts_only_the_chosen_severities_and_only_findings_with_a_fix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = unique_temp_dir("gate-filters");
+    let ws_dir = root.join("ws");
+    let layout = init_test_workspace(&ws_dir, false)?;
+    let ws = path_str(&ws_dir);
+    let store = WorkspaceStore::open(&layout.db_file)?;
+    seed_finding_with_summary(&store, "F-CRIT-NOFIX", "critical", "pkg a. [fix: none]")?;
+    seed_finding_with_summary(&store, "F-HIGH-FIX", "high", "pkg b. [fix: 1.4.0]")?;
+    seed_finding_with_summary(&store, "F-LOW-FIX", "low", "pkg c. [fix: 2.0.0]")?;
+    drop(store);
+
+    let gate = |extra: &[&str]| -> Result<(Option<i32>, Value), Box<dyn std::error::Error>> {
+        let mut args = vec!["gate", "--workspace", &ws, "--json"];
+        args.extend_from_slice(extra);
+        let out = run_penta(&args)?;
+        Ok((out.status.code(), serde_json::from_str(&stdout_str(&out))?))
+    };
+
+    // Only fixable findings count: the critical without a fix is left out, the high breaches.
+    let (code, json) = gate(&["--fail-on", "high", "--fixable-only"])?;
+    assert_eq!(code, Some(2));
+    assert_eq!(
+        json["breaching_finding_ids"],
+        serde_json::json!(["F-HIGH-FIX"])
+    );
+    assert_eq!(json["excluded_by_filter"], 1);
+
+    // Only low findings count: nothing reaches `--fail-on high`.
+    let (code, json) = gate(&["--fail-on", "high", "--severity", "low"])?;
+    assert_eq!(code, Some(0));
+    assert_eq!(json["excluded_by_filter"], 2);
+
+    // A list of severities, with the fix filter, still gates on the one that remains.
+    let (code, json) = gate(&[
+        "--fail-on",
+        "low",
+        "--severity",
+        "critical,low",
+        "--fixable-only",
+    ])?;
+    assert_eq!(code, Some(2));
+    assert_eq!(
+        json["breaching_finding_ids"],
+        serde_json::json!(["F-LOW-FIX"])
+    );
+
+    // `export --fail-on` takes the same filters.
+    let exported = run_penta(&[
+        "export",
+        "--workspace",
+        &ws,
+        "--format",
+        "json",
+        "--out",
+        &path_str(&root.join("f.json")),
+        "--fail-on",
+        "critical",
+        "--fixable-only",
+    ])?;
+    assert_eq!(exported.status.code(), Some(0), "{}", stderr_str(&exported));
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn sca_scan_sbom_export_and_vex_export_work_from_the_command_line()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = unique_temp_dir("supply-cli");
+    let ws_dir = root.join("ws");
+    init_test_workspace(&ws_dir, false)?;
+    let ws = path_str(&ws_dir);
+    let project = root.join("project");
+    fs::create_dir_all(&project)?;
+    fs::write(
+        project.join("package-lock.json"),
+        r#"{"name":"demo","lockfileVersion":3,"packages":{
+            "":{"name":"demo","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}},
+            "node_modules/left-pad":{"version":"1.0.0","integrity":"sha512-AAAA"}}}"#,
+    )?;
+    let db = root.join("osv");
+    fs::create_dir_all(&db)?;
+    fs::write(
+        db.join("GHSA-xxxx-yyyy-zzzz.json"),
+        r#"{"id":"GHSA-xxxx-yyyy-zzzz","aliases":["CVE-2024-4242"],"summary":"left-pad bug",
+            "affected":[{"package":{"ecosystem":"npm","name":"left-pad"},
+              "ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.3.0"}]}]}]}"#,
+    )?;
+
+    let scan = run_penta(&[
+        "sca",
+        "scan",
+        "--workspace",
+        &ws,
+        "--path",
+        &path_str(&project),
+        "--osv-db",
+        &path_str(&db),
+    ])?;
+    assert!(scan.status.success(), "{}", stderr_str(&scan));
+    assert!(
+        stdout_str(&scan).contains("1 vulnerable"),
+        "{}",
+        stdout_str(&scan)
+    );
+
+    // The new finding is fixable, so the fixable gate breaches.
+    let gate = run_penta(&[
+        "gate",
+        "--workspace",
+        &ws,
+        "--fail-on",
+        "info",
+        "--fixable-only",
+    ])?;
+    assert_eq!(gate.status.code(), Some(2), "{}", stdout_str(&gate));
+
+    let sbom = run_penta(&[
+        "sbom",
+        "export",
+        "--workspace",
+        &ws,
+        "--format",
+        "spdx-json",
+    ])?;
+    assert!(sbom.status.success(), "{}", stderr_str(&sbom));
+    let doc: Value = serde_json::from_str(&stdout_str(&sbom))?;
+    assert_eq!(doc["spdxVersion"], "SPDX-2.3");
+    assert!(
+        stdout_str(&sbom).contains("pkg:npm/left-pad@1.0.0"),
+        "{}",
+        stdout_str(&sbom)
+    );
+
+    let vex = run_penta(&["vex", "export", "--workspace", &ws])?;
+    assert!(vex.status.success(), "{}", stderr_str(&vex));
+    let vex_doc: Value = serde_json::from_str(&stdout_str(&vex))?;
+    assert_eq!(
+        vex_doc["statements"][0]["vulnerability"]["name"],
+        "CVE-2024-4242"
+    );
+    // Found by a scanner and not proven: no claim either way.
+    assert_eq!(vex_doc["statements"][0]["status"], "under_investigation");
+
+    // An empty database path is an error, not a clean scan.
+    let missing = run_penta(&[
+        "sca",
+        "scan",
+        "--workspace",
+        &ws,
+        "--path",
+        &path_str(&project),
+        "--osv-db",
+        &path_str(&root.join("nope")),
+    ])?;
+    assert!(!missing.status.success());
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

@@ -364,6 +364,42 @@ pub fn gate_findings_from_store(store: &WorkspaceStore) -> Result<Vec<GateFindin
         .collect())
 }
 
+/// What else narrows the findings a gate counts, beyond the lane and resolved status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateFilter {
+    /// Count only these severities; empty counts every severity.
+    pub severities: Vec<SeverityThreshold>,
+    /// Count only findings a fix exists for: a package finding that names a fixed version.
+    /// A finding that does not say (a misconfiguration, a code finding) has no fix to apply.
+    pub fixable_only: bool,
+}
+
+impl GateFilter {
+    fn admits(&self, finding: &FindingRecord) -> bool {
+        if !self.severities.is_empty() {
+            match SeverityThreshold::parse_str(&finding.severity) {
+                Ok(sev) if self.severities.contains(&sev) => {}
+                _ => return false,
+            }
+        }
+        !self.fixable_only || finding_is_fixable(&finding.summary)
+    }
+}
+
+/// Whether the summary of a finding names a version that fixes it: the `[fix: X]` marker the
+/// package scanners write, or the `fixed=X` of a trivy summary that predates the marker.
+#[must_use]
+pub fn finding_is_fixable(summary: &str) -> bool {
+    if let Some(fix) = domain::supply::fix_version(summary) {
+        return fix.is_some();
+    }
+    summary
+        .split("fixed=")
+        .nth(1)
+        .and_then(|rest| rest.split([',', ')', ' ']).next())
+        .is_some_and(|v| !v.is_empty() && v != "none")
+}
+
 /// Per-severity finding counts computed by [`evaluate_severity_gate`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeverityCounts {
@@ -399,6 +435,7 @@ pub struct SeverityGateReport {
     pub evaluated_findings: usize,
     pub excluded_resolved: usize,
     pub excluded_by_lane: usize,
+    pub excluded_by_filter: usize,
     pub counts: SeverityCounts,
     pub breached: bool,
     pub breaching_count: usize,
@@ -418,6 +455,7 @@ impl SeverityGateReport {
             "evaluated_findings": self.evaluated_findings,
             "excluded_resolved": self.excluded_resolved,
             "excluded_by_lane": self.excluded_by_lane,
+            "excluded_by_filter": self.excluded_by_filter,
             "counts": self.counts.to_json(),
             "breached": self.breached,
             "breaching_count": self.breaching_count,
@@ -432,7 +470,7 @@ impl SeverityGateReport {
         let verdict = if self.breached { "BREACHED" } else { "PASS" };
         let max_sev = self.max_open_severity.as_deref().unwrap_or("none");
         format!(
-            "Severity gate {verdict} (threshold={}, include_resolved={}, lane={}, evaluated={}/{}, excluded_resolved={}, excluded_by_lane={}, breaching={}, max_open_severity={}, exit_code={})\n  counts: critical={} high={} medium={} low={} info={} unknown={}",
+            "Severity gate {verdict} (threshold={}, include_resolved={}, lane={}, evaluated={}/{}, excluded_resolved={}, excluded_by_lane={}, excluded_by_filter={}, breaching={}, max_open_severity={}, exit_code={})\n  counts: critical={} high={} medium={} low={} info={} unknown={}",
             self.threshold.as_str(),
             self.include_resolved,
             self.lane.as_str(),
@@ -440,6 +478,7 @@ impl SeverityGateReport {
             self.total_findings,
             self.excluded_resolved,
             self.excluded_by_lane,
+            self.excluded_by_filter,
             self.breaching_count,
             max_sev,
             self.exit_code,
@@ -461,7 +500,7 @@ pub fn is_resolved_status(status: &str) -> bool {
 
 /// Evaluate workspace findings against a CI severity gate threshold.
 ///
-/// Findings outside `lane` are left out first. Resolved findings (`fixed`, `false_positive`,
+/// Findings outside `lane` are left out first, then those `filter` does not admit. Resolved findings (`fixed`, `false_positive`,
 /// `accepted_risk`, `closed`, `resolved`, `duplicate`, `ignored`) are excluded unless
 /// `include_resolved` is `true`. Returns `exit_code == 0` when clean and `exit_code == 2` when
 /// breached.
@@ -471,11 +510,13 @@ pub fn evaluate_severity_gate(
     threshold: SeverityThreshold,
     include_resolved: bool,
     lane: GateLane,
+    filter: &GateFilter,
 ) -> SeverityGateReport {
     let mut counts = SeverityCounts::default();
     let mut evaluated_findings = 0usize;
     let mut excluded_resolved = 0usize;
     let mut excluded_by_lane = 0usize;
+    let mut excluded_by_filter = 0usize;
     let mut breaching_finding_ids = Vec::new();
     let mut max_sev: Option<SeverityThreshold> = None;
 
@@ -485,6 +526,10 @@ pub fn evaluate_severity_gate(
             continue;
         }
         let finding = &gate_finding.record;
+        if !filter.admits(finding) {
+            excluded_by_filter += 1;
+            continue;
+        }
         if !include_resolved && is_resolved_status(&finding.status) {
             excluded_resolved += 1;
             continue;
@@ -526,6 +571,7 @@ pub fn evaluate_severity_gate(
         evaluated_findings,
         excluded_resolved,
         excluded_by_lane,
+        excluded_by_filter,
         counts,
         breached,
         breaching_count,
@@ -2038,8 +2084,13 @@ mod tests {
         })
         .collect();
 
-        let clean =
-            evaluate_severity_gate(&findings, SeverityThreshold::High, false, GateLane::Any);
+        let clean = evaluate_severity_gate(
+            &findings,
+            SeverityThreshold::High,
+            false,
+            GateLane::Any,
+            &GateFilter::default(),
+        );
         assert!(!clean.breached);
         assert_eq!(clean.breaching_count, 0);
         assert_eq!(clean.exit_code, 0);
@@ -2047,8 +2098,13 @@ mod tests {
         assert_eq!(clean.excluded_resolved, 4);
         assert_eq!(clean.max_open_severity.as_deref(), Some("medium"));
 
-        let breached =
-            evaluate_severity_gate(&findings, SeverityThreshold::High, true, GateLane::Any);
+        let breached = evaluate_severity_gate(
+            &findings,
+            SeverityThreshold::High,
+            true,
+            GateLane::Any,
+            &GateFilter::default(),
+        );
         assert!(breached.breached);
         assert_eq!(breached.breaching_count, 4);
         assert_eq!(breached.exit_code, 2);
@@ -2069,7 +2125,13 @@ mod tests {
             gf("F-low", "low", "verified", FindingLane::Exploited),
             gf("F-fixed", "critical", "fixed", FindingLane::Exploited),
         ];
-        let any = evaluate_severity_gate(&findings, SeverityThreshold::High, false, GateLane::Any);
+        let any = evaluate_severity_gate(
+            &findings,
+            SeverityThreshold::High,
+            false,
+            GateLane::Any,
+            &GateFilter::default(),
+        );
         assert!(
             any.breached,
             "today's behaviour: the critical candidate breaches"
@@ -2081,6 +2143,7 @@ mod tests {
             SeverityThreshold::High,
             false,
             GateLane::Exploited,
+            &GateFilter::default(),
         );
         assert!(!exploited.breached);
         assert_eq!(exploited.excluded_by_lane, 2);
@@ -2093,8 +2156,78 @@ mod tests {
             SeverityThreshold::Low,
             false,
             GateLane::Exploited,
+            &GateFilter::default(),
         );
         assert_eq!(low.breaching_finding_ids, ["F-low"]);
+    }
+
+    #[test]
+    fn severity_gate_filters_by_severity_list_and_by_whether_a_fix_exists() {
+        let with_summary = |id: &str, sev: &str, summary: &str| GateFinding {
+            record: FindingRecord {
+                summary: summary.to_string(),
+                ..make_finding(id, sev, "candidate")
+            },
+            lane: FindingLane::Candidate,
+        };
+        let findings = vec![
+            with_summary("crit-fix", "critical", "pkg a. [fix: 2.0.1]"),
+            with_summary("crit-nofix", "critical", "pkg b. [fix: none]"),
+            with_summary("high-fix", "high", "pkg c. [fix: 1.4.0]"),
+            with_summary(
+                "med-legacy",
+                "medium",
+                "installed=1.0, fixed=1.1) on target",
+            ),
+            with_summary("med-code", "medium", "a code finding"),
+        ];
+        let run = |filter: GateFilter, threshold| {
+            evaluate_severity_gate(&findings, threshold, false, GateLane::Any, &filter)
+        };
+
+        let fixable = run(
+            GateFilter {
+                severities: Vec::new(),
+                fixable_only: true,
+            },
+            SeverityThreshold::Info,
+        );
+        assert_eq!(
+            fixable.breaching_finding_ids,
+            ["crit-fix", "high-fix", "med-legacy"]
+        );
+        assert_eq!(fixable.excluded_by_filter, 2);
+
+        let criticals = run(
+            GateFilter {
+                severities: vec![SeverityThreshold::Critical],
+                fixable_only: false,
+            },
+            SeverityThreshold::Info,
+        );
+        assert_eq!(criticals.breaching_finding_ids, ["crit-fix", "crit-nofix"]);
+        assert_eq!(criticals.excluded_by_filter, 3);
+
+        // Both together: a fixable critical only.
+        let both = run(
+            GateFilter {
+                severities: vec![SeverityThreshold::Critical],
+                fixable_only: true,
+            },
+            SeverityThreshold::High,
+        );
+        assert_eq!(both.breaching_finding_ids, ["crit-fix"]);
+        assert_eq!(both.to_json()["excluded_by_filter"], 4);
+
+        // A severity list that does not reach the threshold cannot breach.
+        let lows_only = run(
+            GateFilter {
+                severities: vec![SeverityThreshold::Medium],
+                fixable_only: false,
+            },
+            SeverityThreshold::High,
+        );
+        assert!(!lows_only.breached);
     }
 
     #[test]

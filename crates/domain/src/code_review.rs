@@ -826,7 +826,71 @@ pub fn rank_file_diff_hotspots(file: &FileDiff) -> HotspotScore {
         }
     }
 
+    if !is_doc_only && !file.is_binary && crate::iac::kind_of_path(&path_lower).is_some() {
+        for hunk in &file.hunks {
+            // The new side of the hunk, in order: what the engine reads.
+            let mut text = String::new();
+            let mut added: BTreeSet<u32> = BTreeSet::new();
+            for line in &hunk.lines {
+                if matches!(line.kind, DiffLineKind::Added | DiffLineKind::Context) {
+                    if line.kind == DiffLineKind::Added
+                        && let Some(n) = line.new_line
+                    {
+                        added.insert(n);
+                    }
+                    text.push_str(&line.content);
+                    text.push('\n');
+                }
+            }
+            let first = hunk.new_start.max(1);
+            iac_hotspots(
+                &file.path,
+                &text,
+                first,
+                Some(&added),
+                &mut hotspots,
+                &mut categories,
+            );
+        }
+    }
+
     finalize_hotspot_score(&file.path, hotspots, categories)
+}
+
+/// Hotspots from the IaC engine's findings on `text`, whose first line is `first` in the file.
+/// With `only`, a finding counts only when it starts on one of those lines.
+fn iac_hotspots(
+    file_path: &str,
+    text: &str,
+    first: u32,
+    only: Option<&BTreeSet<u32>>,
+    hotspots: &mut Vec<SecurityHotspot>,
+    categories: &mut BTreeSet<HotspotCategory>,
+) {
+    for f in crate::iac::hotspot_findings(file_path, text) {
+        if hotspots.len() >= MAX_HOTSPOTS_PER_FILE {
+            break;
+        }
+        let line = first + f.start_line - 1;
+        if only.is_some_and(|set| !set.contains(&line)) {
+            continue;
+        }
+        let score = match f.severity {
+            crate::iac::IacSeverity::Critical => 95,
+            crate::iac::IacSeverity::High => 85,
+            crate::iac::IacSeverity::Medium => 70,
+            crate::iac::IacSeverity::Low => 55,
+        };
+        categories.insert(HotspotCategory::IaC);
+        hotspots.push(SecurityHotspot {
+            file_path: file_path.to_string(),
+            line,
+            category: HotspotCategory::IaC,
+            score,
+            rationale: format!("{}: {}", f.rule_id, f.title),
+            snippet: truncate_utf8(&f.snippet, MAX_SNIPPET_BYTES).to_string(),
+        });
+    }
 }
 
 /// Deterministically scan a whole source file's UTF-8 content for security hotspots.
@@ -864,6 +928,9 @@ pub fn scan_text_hotspots(file_path: &str, content: &str) -> HotspotScore {
                 &mut hotspots,
                 &mut categories,
             );
+        }
+        if crate::iac::kind_of_path(&path_lower).is_some() {
+            iac_hotspots(file_path, content, 1, None, &mut hotspots, &mut categories);
         }
     }
 
@@ -1293,20 +1360,24 @@ fn detect_line_hotspots(
         );
     }
 
-    // 8. IaC & container privilege misconfigurations
-    if contains_any(
-        &lower,
-        &[
-            "0.0.0.0/0",
-            "privileged: true",
-            "hostnetwork: true",
-            "allowprivilegeescalation: true",
-            "chmod 777",
-            "public-read",
-            "\"action\": \"*\"",
-            "\"resource\": \"*\"",
-        ],
-    ) {
+    // 8. IaC & container privilege misconfigurations in files the IaC engine does not read
+    // (shell scripts, CI configuration); Dockerfiles, Kubernetes manifests and Terraform are
+    // checked by `crate::iac` and ranked through `iac_hotspots`.
+    if crate::iac::kind_of_path(path_lower).is_none()
+        && contains_any(
+            &lower,
+            &[
+                "0.0.0.0/0",
+                "privileged: true",
+                "hostnetwork: true",
+                "allowprivilegeescalation: true",
+                "chmod 777",
+                "public-read",
+                "\"action\": \"*\"",
+                "\"resource\": \"*\"",
+            ],
+        )
+    {
         sink.push(
             line_num,
             HotspotCategory::IaC,

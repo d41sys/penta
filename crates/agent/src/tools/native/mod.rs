@@ -7,9 +7,11 @@ mod browser_xss;
 mod code_review;
 mod cve_lookup;
 mod desync;
+mod iac_scan;
 mod intruder;
 mod oast;
 mod race;
+mod sca_scan;
 mod secret_scan;
 mod tls_grade;
 
@@ -74,6 +76,8 @@ impl NativeTools {
                 Box::new(secret_scan::SecretScan),
                 Box::new(tls_grade::TlsGrade),
                 Box::new(cve_lookup::CveLookup),
+                Box::new(iac_scan::IacScan),
+                Box::new(sca_scan::ScaScan),
             ],
         }
     }
