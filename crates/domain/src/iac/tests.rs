@@ -252,7 +252,7 @@ resource "aws_s3_bucket" "logs" {
 resource "aws_db_instance" "db" {
   engine              = "mysql"
   publicly_accessible = true
-  password            = "s3cr3tpassw0rd"
+  password            = "literal-in-config"
 }
 
 resource "aws_iam_policy" "admin" {

@@ -1,0 +1,5 @@
+version: 2
+secret:
+  ignored_paths:
+    # Lab compose files carry the public default credentials of deliberately vulnerable images.
+    - crates/agent/data/lab/**
