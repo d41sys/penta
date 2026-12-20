@@ -3490,6 +3490,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         "agent runs need an active engagement; create one with `engagement create`"
                             .to_string()
                     })?;
+                    let tools: std::sync::Arc<dyn plugins::ToolHost> = std::sync::Arc::new(
+                        workflow::tools::workspace_tools(&layout.root)
+                            .map_err(|e| e.to_string())?,
+                    );
                     let (answer, nodes) = review_cmd::run_swarm(review_cmd::SwarmRun {
                         root_id: cfg.session_id.clone(),
                         objective: &objective,
@@ -3503,6 +3507,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         policy,
                         store,
                         blobs,
+                        tools,
                     })
                     .await?;
                     review_cmd::print_agent_tree(&nodes);

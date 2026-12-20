@@ -168,6 +168,7 @@ fn spec(workspace: &Path, limits: LimitsWire, price: Option<PriceWire>) -> JobSp
         parent_id: None,
         max_turns: Some(20),
         watch_id: None,
+        swarm: false,
     }
 }
 

@@ -148,6 +148,7 @@ fn job_tool(name: &str, description: &str, class: EffectClass) -> ToolDescriptor
             writes_workspace: false,
         },
         origin: ToolOrigin::Native,
+        tags: plugins::tags(["core"]),
         targets: Vec::new(),
     }
 }

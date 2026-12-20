@@ -878,6 +878,9 @@ async fn run_specialists(
     cfg.repo_root.clone_from(&options.repo_root);
     cfg.remote_mcp.clone_from(&options.remote_mcp);
     cfg.intel.clone_from(&options.intel);
+    cfg.tools.clone_from(&options.tools);
+    cfg.job_egress.clone_from(&options.job_egress);
+    cfg.proxy_ca_spki.clone_from(&options.proxy_ca_spki);
     cfg.approval_rule.clone_from(&options.approval_rule);
     cfg.refute.clone_from(&options.refute);
     cfg.approver = Some({

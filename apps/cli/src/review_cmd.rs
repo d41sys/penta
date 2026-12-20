@@ -189,7 +189,6 @@ pub async fn run_review(
 }
 
 /// What `penta agent --swarm` needs besides the finder's model.
-#[derive(Debug)]
 pub struct SwarmRun<'a> {
     pub root_id: String,
     pub objective: &'a str,
@@ -203,6 +202,17 @@ pub struct SwarmRun<'a> {
     pub policy: ScopePolicy,
     pub store: WorkspaceStore,
     pub blobs: BlobStore,
+    /// The native engines and plugin actions the specialists may use.
+    pub tools: Arc<dyn plugins::ToolHost>,
+}
+
+impl std::fmt::Debug for SwarmRun<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwarmRun")
+            .field("root_id", &self.root_id)
+            .field("objective", &self.objective)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Run a coordinator with specialists; returns its final answer and the agent tree.
@@ -220,6 +230,7 @@ pub async fn run_swarm(run: SwarmRun<'_>) -> Result<(String, Vec<AgentNode>), St
         policy,
         store,
         blobs,
+        tools,
     } = run;
     let routing = ModelRoleRouting {
         default_model: model.model.clone(),
@@ -246,6 +257,7 @@ pub async fn run_swarm(run: SwarmRun<'_>) -> Result<(String, Vec<AgentNode>), St
     cfg.repo_root = repo;
     cfg.repo_scope = repo_scope;
     cfg.refute = refute;
+    cfg.tools = Some(tools);
     let env = SwarmEnv {
         policy: Arc::new(policy),
         store: Arc::new(store),

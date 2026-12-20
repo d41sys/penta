@@ -517,9 +517,14 @@ async fn a_token_limit_pauses_with_the_conversation_checkpointed_and_a_raise_con
     // The run ended cleanly with its calls answered, and the checkpoint holds them.
     assert_eq!(summary.turns_executed, 2);
     let saved = StoreLedger::resume_state(&rig.store, "j1")?.ok_or("no checkpoint")?;
+    // (Budget notices the model was sent may follow the last answer.)
     assert!(matches!(
-        saved.messages.last(),
-        Some(AgentMessage::ToolResult { .. })
+        saved
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !matches!(m, AgentMessage::User { .. })),
+        Some(AgentMessage::ToolResult { tool_call_id, .. }) if tool_call_id == "c2"
     ));
 
     // Raising the limit lets a resumed run ask the model again instead of starting over.

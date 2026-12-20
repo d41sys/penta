@@ -97,6 +97,8 @@ pub struct StoreLedger {
     store: WorkspaceStore,
     job_id: String,
     spend: Option<SpendReader>,
+    /// The job the spend is written to, when it is not this ledger's own id.
+    spend_job: Option<String>,
     /// The run's taint as last reported, saved with every snapshot.
     taint: std::sync::Mutex<String>,
 }
@@ -119,6 +121,7 @@ impl StoreLedger {
             store,
             job_id: job_id.into(),
             spend: None,
+            spend_job: None,
             taint: std::sync::Mutex::new("[]".to_string()),
         }
     }
@@ -128,6 +131,15 @@ impl StoreLedger {
     #[must_use]
     pub fn with_spend(mut self, spend: SpendReader) -> Self {
         self.spend = Some(spend);
+        self
+    }
+
+    /// Like [`with_spend`](Self::with_spend) for an agent of a job: its snapshots store the
+    /// job's spend on the row of `job_id`.
+    #[must_use]
+    pub fn with_spend_for(mut self, job_id: impl Into<String>, spend: SpendReader) -> Self {
+        self.spend = Some(spend);
+        self.spend_job = Some(job_id.into());
         self
     }
 
@@ -146,6 +158,7 @@ impl StoreLedger {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
             ),
+            spent_job_id: self.spend_job.clone(),
             spent: self.spend.as_ref().map(|read| {
                 let spent = read();
                 (
@@ -226,6 +239,34 @@ impl StoreLedger {
                 .map_err(|e| fail("taint", &e))?
                 .unwrap_or_default(),
         }))
+    }
+}
+
+impl StoreLedger {
+    /// The hits that tainted the run `job_id` when it was last saved; `None` when it saved
+    /// nothing. Reads the taint alone, not the conversation.
+    ///
+    /// # Errors
+    /// The store cannot be read or the saved taint cannot be parsed.
+    pub fn saved_taint(
+        store: &WorkspaceStore,
+        job_id: &str,
+    ) -> Result<Option<Vec<TaintHit>>, AgentLoopError> {
+        let fail = |what: &str, e: &dyn std::fmt::Display| {
+            AgentLoopError::Store(format!("cannot read the saved {what}: {e}"))
+        };
+        let Some(cp) = store
+            .load_job_checkpoint(job_id)
+            .map_err(|e| fail("checkpoint", &e))?
+        else {
+            return Ok(None);
+        };
+        cp.taint_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| fail("taint", &e))
+            .map(|t| Some(t.unwrap_or_default()))
     }
 }
 

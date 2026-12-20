@@ -1,9 +1,9 @@
 //! The built-in specialists of a coordinator run.
 //!
 //! Each profile fixes what a specialist may do: its tools, playbooks, model role and limits.
-//! A call to a tool outside the list is refused by the loop. The binary, cloud and AI-security
-//! specialists have no tools of their own yet; they work from the knowledge base, the ledgers
-//! and any remote MCP tool the operator connected, under their playbooks.
+//! A call to a tool outside the list is refused by the loop. The built-in tools a specialist
+//! may use are named; the native engines and plugin actions it may use are chosen by tag, so a
+//! plugin installed later reaches the specialists of its domain without a change here.
 
 use crate::routing::ModelRole;
 use crate::swarm::{
@@ -21,17 +21,17 @@ pub const AI_SEC: &str = "ai_sec";
 
 const COORDINATOR_PROMPT: &str = "You are the coordinator of an authorized security engagement. You do not test the target yourself. Split the engagement into focused tasks, start a specialist for each with `delegate` (give it the objective, the inputs it needs and what is already covered), then `wait_agents` for their reports. Read each report, check the findings with `list_findings`, start follow-up tasks for open items, and finish with `finish_goal`: a merged report of what is confirmed, what was disputed or could not be confirmed, and what remains. Specialists share the workspace and the budget; do not start two on the same thing.";
 
-const WEB_PROMPT: &str = "You are the web specialist: you test web applications over HTTP for injection, access control, session and configuration weaknesses within the scope you were given. Verify every candidate with `verify_poc`; use `retest_poc` to try a proof without saving it.";
+const WEB_PROMPT: &str = "You are the web specialist: you test web applications over HTTP for injection, access control, session and configuration weaknesses within the scope you were given. Verify every candidate with `verify_poc`; use `retest_poc` to try a proof without saving it. Use the scanners, Intruder, race, out-of-band and TLS tools offered to you when they fit, and `cve_lookup` or `exploit_search` for what a fingerprint implies.";
 
 const API_AUTH_PROMPT: &str = "You are the API and authentication specialist: you test API endpoints, object and function level authorization, tokens and sessions. Compare roles with `diff_auth_roles`, and verify every candidate with `verify_poc`.";
 
 const CODE_PROMPT: &str = "You are the code review specialist: you read the repository you were given with `list_repo_files` and `read_repo_file`, find sinks reachable from untrusted input, and cite exact lines. A finding needs an HTTP proof through `verify_poc` whose evidence includes the code reference; if the target is not reachable, record the candidate as a hypothesis and report it as open. A native crash in a program of the repository is proven with `verify_process_poc` and a crash input instead.";
 
-const BINARY_PROMPT: &str = "You are the binary specialist: you triage binaries and firmware for memory-safety, hard-coded secrets and unsafe update paths, using the knowledge base, the ledgers and any connected analysis tool. You cannot send traffic; report what you could not confirm as open items.";
+const BINARY_PROMPT: &str = "You are the binary specialist: you triage binaries and firmware for memory-safety, hard-coded secrets and unsafe update paths, using the analysis tools offered to you, the knowledge base and the ledgers. Report what you could not confirm as open items.";
 
-const CLOUD_INFRA_PROMPT: &str = "You are the cloud and infrastructure specialist: you review cloud configuration, network exposure, identity and secrets handling, using the knowledge base, the ledgers and any connected tool. You cannot send traffic; report what you could not confirm as open items.";
+const CLOUD_INFRA_PROMPT: &str = "You are the cloud and infrastructure specialist: you review cloud configuration, network exposure, identity and secrets handling, using the tools offered to you, the knowledge base and the ledgers. Report what you could not confirm as open items.";
 
-const AI_SEC_PROMPT: &str = "You are the AI-security specialist: you review LLM-backed features for prompt injection, data exfiltration through tools, over-broad agent permissions and unsafe output handling, using the knowledge base, the ledgers and any connected tool. You cannot send traffic; report what you could not confirm as open items.";
+const AI_SEC_PROMPT: &str = "You are the AI-security specialist: you review LLM-backed features for prompt injection, data exfiltration through tools, over-broad agent permissions and unsafe output handling, using the tools offered to you, the knowledge base and the ledgers. Report what you could not confirm as open items.";
 
 /// A tool list: `extra` tools, then the ledger tools every specialist has.
 macro_rules! tools {
@@ -42,6 +42,7 @@ macro_rules! tools {
             "list_assets",
             "list_findings",
             "knowledge_lookup",
+            "exploit_search",
             "upsert_hypothesis",
             "record_coverage",
             "finish_goal",
@@ -68,6 +69,7 @@ pub fn builtin_profiles() -> Vec<SpecialistProfile> {
                 "record_coverage",
                 "finish_goal",
             ],
+            tool_tags: &[],
             skill_ids: &[],
             model_role: ModelRole::Reasoning,
             max_turns: 24,
@@ -78,6 +80,7 @@ pub fn builtin_profiles() -> Vec<SpecialistProfile> {
         SpecialistProfile {
             id: WEB,
             tools: tools!["http_request", "verify_poc", "retest_poc"],
+            tool_tags: &["web", "api", "intel"],
             skill_ids: &["api-surface-review", "ssrf-redirect-guard"],
             model_role: ModelRole::Default,
             max_turns: 20,
@@ -93,6 +96,7 @@ pub fn builtin_profiles() -> Vec<SpecialistProfile> {
                 "verify_poc",
                 "retest_poc"
             ],
+            tool_tags: &["api", "web", "intel"],
             skill_ids: &["authorization-role-diff", "jwt-session-hardening"],
             model_role: ModelRole::Default,
             max_turns: 20,
@@ -109,6 +113,7 @@ pub fn builtin_profiles() -> Vec<SpecialistProfile> {
                 "retest_poc",
                 "verify_process_poc"
             ],
+            tool_tags: &["code", "intel"],
             skill_ids: &["source-code-sink-review"],
             model_role: ModelRole::Reasoning,
             max_turns: 24,
@@ -119,6 +124,7 @@ pub fn builtin_profiles() -> Vec<SpecialistProfile> {
         SpecialistProfile {
             id: BINARY,
             tools: tools!["mcp__*"],
+            tool_tags: &["binary", "intel"],
             skill_ids: &["binary-triage-checklist"],
             model_role: ModelRole::Reasoning,
             max_turns: 16,
@@ -129,6 +135,7 @@ pub fn builtin_profiles() -> Vec<SpecialistProfile> {
         SpecialistProfile {
             id: CLOUD_INFRA,
             tools: tools!["mcp__*"],
+            tool_tags: &["cloud", "intel"],
             skill_ids: &["cloud-config-review"],
             model_role: ModelRole::Default,
             max_turns: 16,
@@ -139,6 +146,7 @@ pub fn builtin_profiles() -> Vec<SpecialistProfile> {
         SpecialistProfile {
             id: AI_SEC,
             tools: tools!["mcp__*"],
+            tool_tags: &["ai", "intel"],
             skill_ids: &["ai-feature-abuse-review"],
             model_role: ModelRole::Reasoning,
             max_turns: 16,

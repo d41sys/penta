@@ -95,6 +95,7 @@ impl JobForm {
             parent_id: None,
             max_turns: None,
             watch_id: None,
+            swarm: false,
         })
     }
 }

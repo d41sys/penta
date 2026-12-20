@@ -15,6 +15,7 @@ use protocol::{HostEvent, JobSpecWire};
 use serde_json::{Value, json};
 
 use super::approver::{JobApprover, parse_mode};
+use super::swarm_job;
 use super::{
     Intent, JobManager, LiveFrame, RunningJob, lock, now_ms, parse_limits, parse_spec,
     spent_to_wire,
@@ -24,7 +25,7 @@ use crate::runtime::{WorkspaceRuntime, scope_hash, unapplied_routing};
 /// Turns a job may take when its spec does not say.
 const DEFAULT_MAX_TURNS: usize = 200;
 /// Share of a job's limits a worker keeps for itself; the rest is left for its parent's report.
-const WORKER_SHARE: f64 = 0.9;
+pub(super) const WORKER_SHARE: f64 = 0.9;
 /// Largest event payload kept in the log.
 const MAX_EVENT_PAYLOAD_BYTES: usize = 256 * 1024;
 const EVENT_PREVIEW_BYTES: usize = 8 * 1024;
@@ -161,6 +162,16 @@ impl JobManager {
         );
         self.publish_job(rt, job);
 
+        if spec.swarm && spec.mode != "act" {
+            self.settle(
+                rt,
+                id,
+                JobState::Failed,
+                None,
+                Some("a swarm job runs in act mode"),
+            );
+            return;
+        }
         let scope = rt.scope();
         let engagement = rt.engagement();
         if scope_hash(&scope, engagement.as_deref()) != job.scope_hash {
@@ -215,13 +226,11 @@ impl JobManager {
 
         let tx = self.channel(id);
         let waiting = Arc::new(AtomicBool::new(false));
-        let on_event = {
+        let flip: swarm_job::WaitingFlip = {
             let manager = Arc::clone(self);
             let rt = Arc::clone(rt);
-            let waiting = Arc::clone(&waiting);
             let job_id = id.to_string();
-            Arc::new(move |event: AgentRunEvent| {
-                let now_waiting = matches!(event, AgentRunEvent::WaitingApproval { .. });
+            Arc::new(move |now_waiting: bool| {
                 if now_waiting {
                     waiting.store(true, Ordering::SeqCst);
                     let _ = rt.store.set_job_state(
@@ -235,15 +244,33 @@ impl JobManager {
                     let _ =
                         rt.store
                             .set_job_state(&job_id, JobState::Running, None, None, now_ms());
-                    if let Ok(Some(row)) = rt.store.get_job(&job_id) {
-                        manager.publish_job(&rt, &row);
-                    }
+                } else {
+                    return;
                 }
-                let payload = clip_payload(serde_json::to_value(&event).unwrap_or(Value::Null));
-                manager.log_event(&rt, &job_id, event_kind(&event), &payload);
-                if now_waiting && let Ok(Some(row)) = rt.store.get_job(&job_id) {
+                if let Ok(Some(row)) = rt.store.get_job(&job_id) {
                     manager.publish_job(&rt, &row);
                 }
+            })
+        };
+        let log: swarm_job::AgentLog = {
+            let manager = Arc::clone(self);
+            let rt = Arc::clone(rt);
+            let job_id = id.to_string();
+            Arc::new(
+                move |event: &AgentRunEvent, agent: Option<agent::AgentId>| {
+                    let mut payload = serde_json::to_value(event).unwrap_or(Value::Null);
+                    if let (Some(agent), Some(map)) = (agent, payload.as_object_mut()) {
+                        map.insert("agent".into(), json!(agent.to_string()));
+                    }
+                    manager.log_event(&rt, &job_id, event_kind(event), &clip_payload(payload));
+                },
+            )
+        };
+        let on_event = {
+            let (flip, log) = (Arc::clone(&flip), Arc::clone(&log));
+            Arc::new(move |event: AgentRunEvent| {
+                flip(matches!(event, AgentRunEvent::WaitingApproval { .. }));
+                log(&event, None);
             })
         };
         // The same native engines and plugin actions a CLI agent run offers.
@@ -330,14 +357,31 @@ impl JobManager {
             vault_broker: None,
             proxy_url: None,
         };
-        let result = agent::run_autonomous_loop_with_options(
-            backend.as_ref(),
-            &config,
-            &spec.objective,
-            &ctx,
-            &options,
-        )
-        .await;
+        let result = if spec.swarm {
+            swarm_job::run(swarm_job::SwarmJob {
+                manager: self,
+                rt,
+                job_id: id,
+                spec,
+                run,
+                backend: Arc::clone(&backend),
+                config: &config,
+                options: &options,
+                scope: scope.clone(),
+                log,
+                waiting: flip,
+            })
+            .await
+        } else {
+            agent::run_autonomous_loop_with_options(
+                backend.as_ref(),
+                &config,
+                &spec.objective,
+                &ctx,
+                &options,
+            )
+            .await
+        };
         heartbeat.abort();
         run.budget.stop_clock();
         let spent = run.budget.spent();

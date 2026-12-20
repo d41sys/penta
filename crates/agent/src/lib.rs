@@ -70,8 +70,8 @@ pub use autonomous::{
     FINISH_GOAL_TOOL, FinishReason, HttpLlmBackend, LlmBackend, LlmTurnResponse,
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
-    RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
-    ToolApproval, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
+    RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, SEARCH_TOOLS_TOOL, StopReason,
+    TokenUsage, ToolApproval, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
     compute_remote_mcp_tool_pin_sha256, effect_ask_reason, estimate_request_tokens,
     frame_untrusted_mcp_output, preview_request, qualified_remote_mcp_tool_name, request_body,
     retest_poc_input_schema, run_autonomous_loop, run_autonomous_loop_with_options,
@@ -79,8 +79,8 @@ pub use autonomous::{
     verify_poc_input_schema_http_only,
 };
 pub use budget::{
-    BudgetKind, BudgetLimits, CallGate, Clock, JobBudget, ManualClock, OnLimit, Spent, SystemClock,
-    Verdict,
+    BUDGET_WARNING_LEVELS, BudgetKind, BudgetLimits, CallGate, Clock, JobBudget, ManualClock,
+    OnLimit, Spent, SystemClock, Verdict, budget_warning,
 };
 pub use compaction::CompactionReport;
 pub use cti_refresh::{

@@ -234,6 +234,9 @@ pub struct JobCheckpoint {
     /// What the job has spent as of this snapshot, stored with it in the same transaction so a
     /// kill cannot lose spend the conversation already contains. `None` leaves it as it was.
     pub spent: Option<(String, i64)>,
+    /// The job whose row `spent` is written to, when it is not `job_id` (an agent of a swarm
+    /// job checkpoints under its own id but spends from the job's).
+    pub spent_job_id: Option<String>,
     /// The hits that tainted the run, as JSON; `None` for a checkpoint from before they were saved.
     pub taint_json: Option<String>,
 }
@@ -726,6 +729,7 @@ impl WorkspaceStore {
                         written_ms: r.get(5)?,
                         taint_json: r.get(6)?,
                         spent: None,
+                        spent_job_id: None,
                     })
                 },
             )
@@ -954,7 +958,14 @@ fn write_checkpoint(
     if let Some((spent_json, active_ms)) = &checkpoint.spent {
         tx.execute(
             "UPDATE agent_jobs SET spent_json = ?2, active_ms = ?3 WHERE id = ?1",
-            params![checkpoint.job_id, spent_json, active_ms],
+            params![
+                checkpoint
+                    .spent_job_id
+                    .as_deref()
+                    .unwrap_or(&checkpoint.job_id),
+                spent_json,
+                active_ms
+            ],
         )?;
     }
     Ok(())
@@ -1078,6 +1089,7 @@ mod tests {
             written_ms: 7,
             taint_json: None,
             spent: None,
+            spent_job_id: None,
         };
         store.begin_job_call(&call, &cp("[1]")).unwrap();
         assert_eq!(store.job_calls("a").unwrap()[0].status, CallStatus::Started);

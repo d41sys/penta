@@ -343,6 +343,7 @@ mod tests {
                 "0033_finding_review_and_agent_tree",
                 "0034_job_taint",
                 "0035_poc",
+                "0040_agent_node_resume",
             ]
         );
 

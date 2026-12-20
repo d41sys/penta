@@ -84,7 +84,57 @@ pub struct ToolDescriptor {
     pub input_schema: Value,
     pub effect: ToolEffect,
     pub origin: ToolOrigin,
+    /// What the tool is for, in the words a specialist profile names: a domain (`web`, `api`,
+    /// `code`, `binary`, `cloud`, `ai`), `intel` for lookups every domain uses, or `core` for the
+    /// tools that manage the others' jobs. A plugin action carries its suite's domains and its
+    /// declared capabilities.
+    pub tags: Vec<String>,
     pub targets: Vec<TargetParam>,
+}
+
+/// Tags from literals.
+#[must_use]
+pub fn tags<const N: usize>(list: [&str; N]) -> Vec<String> {
+    list.iter().map(|t| (*t).to_string()).collect()
+}
+
+/// The domains a plugin suite works in, plus the ones its capability names point at.
+fn plugin_tags(manifest: &PluginManifest) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |tag: &str| {
+        if !out.iter().any(|t| t == tag) {
+            out.push(tag.to_string());
+        }
+    };
+    match manifest.suite.as_deref() {
+        Some("app-web") => {
+            add("web");
+            add("api");
+        }
+        Some("appsec-supply-chain") => add("code"),
+        Some("client-binary") => add("binary"),
+        Some("infra-ad-cloud") => add("cloud"),
+        Some("frontier-specialists") => add("ai"),
+        Some(other) => add(other),
+        None => {}
+    }
+    for capability in &manifest.capabilities {
+        let c = capability.to_ascii_lowercase();
+        if c.starts_with("llm") || c.starts_with("mcp") || c.starts_with("agent-") {
+            add("ai");
+        }
+        if c.starts_with("iac") || c.contains("cloud") || c.starts_with("container") {
+            add("cloud");
+        }
+        if c.starts_with("sast") || c.starts_with("sca") || c.contains("secret") {
+            add("code");
+        }
+        if c.starts_with("binary") || c.starts_with("firmware") || c.starts_with("embedded") {
+            add("binary");
+        }
+        add(&c);
+    }
+    out
 }
 
 #[derive(Debug, Error)]
@@ -250,6 +300,60 @@ pub trait ToolHost: Send + Sync {
 
     /// Run `name` with `args`. The host runs [`preflight`] before the tool starts.
     fn call<'a>(&'a self, name: &'a str, args: &'a Value, cx: &'a ToolCx<'a>) -> ToolFuture<'a>;
+}
+
+/// The tools of one host that suit a role: those that share a tag with `tags` or are named in
+/// `names` (a trailing `*` matches a prefix), plus the `core` tools when anything is wanted at
+/// all. A tool the filter hides cannot be called through it either.
+pub struct FilteredHost {
+    inner: Arc<dyn ToolHost>,
+    tags: Vec<String>,
+    names: Vec<String>,
+}
+
+impl std::fmt::Debug for FilteredHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilteredHost")
+            .field("tags", &self.tags)
+            .field("names", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FilteredHost {
+    #[must_use]
+    pub fn new(inner: Arc<dyn ToolHost>, tags: Vec<String>, names: Vec<String>) -> Self {
+        Self { inner, tags, names }
+    }
+
+    fn admits(&self, d: &ToolDescriptor) -> bool {
+        let wanted = !self.tags.is_empty() || !self.names.is_empty();
+        let named = self.names.iter().any(|n| match n.strip_suffix('*') {
+            Some(prefix) => d.name.starts_with(prefix),
+            None => *n == d.name,
+        });
+        named
+            || d.tags
+                .iter()
+                .any(|t| self.tags.contains(t) || (wanted && t == "core"))
+    }
+}
+
+impl ToolHost for FilteredHost {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let mut all = self.inner.descriptors();
+        all.retain(|d| self.admits(d));
+        all
+    }
+
+    fn call<'a>(&'a self, name: &'a str, args: &'a Value, cx: &'a ToolCx<'a>) -> ToolFuture<'a> {
+        Box::pin(async move {
+            if !self.descriptors().iter().any(|d| d.name == name) {
+                return Err(ToolError::Unknown(name.to_string()));
+            }
+            self.inner.call(name, args, cx).await
+        })
+    }
 }
 
 /// Several hosts presented as one; a name is served by the first host that lists it.
@@ -443,6 +547,7 @@ fn plugin_descriptor(manifest: &PluginManifest, action: &PluginAction) -> ToolDe
             plugin: manifest.id.clone(),
             action: action.name.clone(),
         },
+        tags: plugin_tags(manifest),
         targets,
     }
 }
@@ -572,6 +677,66 @@ pub fn argument_lines(args: &Value) -> Vec<String> {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_is_tagged_by_its_suite_and_its_capabilities() {
+        let mut m = manifest(SAMPLE);
+        m.suite = Some("app-web".into());
+        m.capabilities = vec!["SAST".into(), "llm-redteam".into()];
+        let tags = plugin_tags(&m);
+        for want in ["web", "api", "code", "ai", "sast"] {
+            assert!(
+                tags.iter().any(|t| t == want),
+                "{want} missing from {tags:?}"
+            );
+        }
+        assert!(!tags.iter().any(|t| t == "binary" || t == "cloud"));
+    }
+
+    struct Fixed(Vec<ToolDescriptor>);
+
+    impl ToolHost for Fixed {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            self.0.clone()
+        }
+
+        fn call<'a>(
+            &'a self,
+            name: &'a str,
+            _args: &'a Value,
+            _cx: &'a ToolCx<'a>,
+        ) -> ToolFuture<'a> {
+            Box::pin(async move { Ok(ToolOutput::text(format!("ran {name}"))) })
+        }
+    }
+
+    fn descriptor(name: &str, tag_list: &[&str]) -> ToolDescriptor {
+        let mut d = plugin_tool_descriptors(&[manifest(SAMPLE)])
+            .expect("descriptors")
+            .remove(0);
+        d.name = name.to_string();
+        d.tags = tag_list.iter().map(|t| (*t).to_string()).collect();
+        d
+    }
+
+    #[test]
+    fn a_filtered_host_shows_and_serves_only_what_suits_the_role() {
+        let inner: Arc<dyn ToolHost> = Arc::new(Fixed(vec![
+            descriptor("web_a", &["web"]),
+            descriptor("code_a", &["code"]),
+            descriptor("job_status", &["core"]),
+            descriptor("fuzz_x", &[]),
+        ]));
+        let web = FilteredHost::new(Arc::clone(&inner), tags(["web"]), vec!["fuzz_*".into()]);
+        let mut names: Vec<String> = web.descriptors().into_iter().map(|d| d.name).collect();
+        names.sort();
+        assert_eq!(names, ["fuzz_x", "job_status", "web_a"]);
+        let none = FilteredHost::new(inner, Vec::new(), Vec::new());
+        assert!(
+            none.descriptors().is_empty(),
+            "a role with no tags gets no core tools"
+        );
+    }
 
     fn manifest(yaml: &str) -> PluginManifest {
         serde_yaml_ng::from_str(yaml).expect("manifest parses")

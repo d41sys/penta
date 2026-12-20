@@ -41,6 +41,7 @@ impl NativeEngine for RaceBurst {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web", "api"]),
             targets: vec![TargetParam {
                 name: "url".to_string(),
                 kind: TargetKind::Url,

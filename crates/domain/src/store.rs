@@ -727,6 +727,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
     (jobs::MIGRATION_0034_NAME, jobs::MIGRATION_0034_SQL),
     (poc::MIGRATION_0035_NAME, poc::MIGRATION_0035_SQL),
+    (
+        refutation::MIGRATION_0040_NAME,
+        refutation::MIGRATION_0040_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

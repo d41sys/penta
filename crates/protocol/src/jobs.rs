@@ -67,6 +67,11 @@ pub struct JobSpecWire {
     /// Set by the daemon on a job a watch submitted; ignored from a client.
     #[serde(default)]
     pub watch_id: Option<String>,
+    /// Run a coordinator that splits the work among specialists instead of one loop (`act`
+    /// mode only). The whole tree shares the job's budget and approval inbox, and a resume
+    /// continues it where it stopped.
+    #[serde(default)]
+    pub swarm: bool,
 }
 
 fn default_mode() -> String {

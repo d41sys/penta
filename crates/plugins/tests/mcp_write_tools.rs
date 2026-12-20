@@ -1070,6 +1070,7 @@ impl plugins::ToolHost for StubTools {
                 writes_workspace: false,
             },
             origin: plugins::ToolOrigin::Native,
+            tags: Vec::new(),
             targets,
         };
         vec![

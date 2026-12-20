@@ -62,6 +62,7 @@ fn descriptor() -> ToolDescriptor {
             writes_workspace: false,
         },
         origin: ToolOrigin::Native,
+        tags: plugins::tags(["detection"]),
         targets: Vec::new(),
     }
 }

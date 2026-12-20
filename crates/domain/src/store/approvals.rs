@@ -232,7 +232,8 @@ impl WorkspaceStore {
             .optional()?)
     }
 
-    /// Requests newest first; `state` `None` lists every state; `job_id` `None` every job.
+    /// Requests newest first; `state` `None` lists every state; `job_id` `None` every job. A
+    /// swarm job's requests are filed under `{job_id}/{agent}` and belong to it.
     pub fn list_approvals(
         &self,
         state: Option<ApprovalState>,
@@ -245,7 +246,8 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLUMNS} FROM agent_approvals
-             WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR job_id = ?2)
+             WHERE (?1 IS NULL OR state = ?1)
+               AND (?2 IS NULL OR job_id = ?2 OR substr(job_id, 1, length(?2) + 1) = ?2 || '/')
              ORDER BY created_ms DESC, id DESC LIMIT ?3"
         ))?;
         let rows = stmt.query_map(
@@ -334,7 +336,8 @@ impl WorkspaceStore {
         Ok(rows)
     }
 
-    /// Cancel every pending request of `job_id`; returns the rows.
+    /// Cancel every pending request of `job_id` and of the agents of a swarm job (their jobs
+    /// are named `{job_id}/{agent}`); returns the rows.
     pub fn cancel_job_approvals(
         &self,
         job_id: &str,
@@ -348,7 +351,9 @@ impl WorkspaceStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rows = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT {COLUMNS} FROM agent_approvals WHERE job_id = ?1 AND state = 'pending'"
+                "SELECT {COLUMNS} FROM agent_approvals
+                 WHERE (job_id = ?1 OR substr(job_id, 1, length(?1) + 1) = ?1 || '/')
+                   AND state = 'pending'"
             ))?;
             let rows = stmt.query_map(params![job_id], approval_from_row)?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -356,7 +361,8 @@ impl WorkspaceStore {
         tx.execute(
             "UPDATE agent_approvals SET state = 'cancelled', decided_ms = ?2, decided_by = 'job',
                     message = ?3, delivered = 1
-             WHERE job_id = ?1 AND state = 'pending'",
+             WHERE (job_id = ?1 OR substr(job_id, 1, length(?1) + 1) = ?1 || '/')
+               AND state = 'pending'",
             params![job_id, now_ms, reason],
         )?;
         tx.commit()?;
@@ -404,7 +410,9 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_approvals WHERE job_id = ?1 AND state = 'pending'",
+            "SELECT COUNT(*) FROM agent_approvals
+             WHERE (job_id = ?1 OR substr(job_id, 1, length(?1) + 1) = ?1 || '/')
+               AND state = 'pending'",
             params![job_id],
             |r| r.get(0),
         )?;
@@ -465,6 +473,28 @@ mod tests {
             delivered: false,
             notified_ms: None,
         }
+    }
+
+    #[test]
+    fn a_swarm_jobs_approvals_count_and_list_under_the_job() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        for (id, job) in [
+            ("a", "j"),
+            ("b", "j/a1"),
+            ("c", "j/a2"),
+            ("d", "j2/a1"),
+            ("e", "jx"),
+        ] {
+            let mut r = row(id, id, None);
+            r.job_id = job.into();
+            store.insert_approval(&r).unwrap();
+        }
+        assert_eq!(store.count_pending_approvals("j").unwrap(), 3);
+        let listed = store.list_approvals(None, Some("j"), 10).unwrap();
+        let mut ids: Vec<_> = listed.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(store.count_pending_approvals("j/a1").unwrap(), 1);
     }
 
     #[test]
