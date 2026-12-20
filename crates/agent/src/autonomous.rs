@@ -66,7 +66,7 @@ use crate::swarm::{
     AgentId, COORDINATOR_TOOLS, Delegator, Inbox, SharedBudget, coordinator_tool,
     coordinator_tool_schemas,
 };
-use crate::taint::{TaintState, TaintSummary, held_while_tainted};
+use crate::taint::{TaintState, TaintSummary, held_while_tainted, tool_risk};
 use crate::tool_args;
 use crate::vault::{AuthRole, CredentialVault};
 use crate::verifier::{CallbackCatcher, is_sensitive_header, run_proof};
