@@ -2,6 +2,7 @@
 
 pub mod bench_cmd;
 pub mod describe_cmd;
+pub mod diff_cmd;
 pub mod doctor;
 pub mod injection_bench_cmd;
 pub mod jobs_cmd;
@@ -239,6 +240,22 @@ enum Commands {
         /// Send intel lookups through this proxy (http, https, socks5 or socks5h URL with port).
         #[arg(long)]
         intel_proxy: Option<String>,
+        /// CI diff mode: review only what changed since this git ref (needs `--repo`). The run
+        /// sees only the changed files and reports only findings on added lines.
+        #[arg(long, requires = "repo", conflicts_with = "replay_session")]
+        diff_base: Option<String>,
+        /// The end of the change set for `--diff-base`.
+        #[arg(long, default_value = "HEAD", requires = "diff_base")]
+        diff_head: String,
+        /// Write the SARIF 2.1.0 report of a `--diff-base` run to this file.
+        #[arg(long, requires = "diff_base")]
+        sarif_out: Option<PathBuf>,
+        /// Exit 2 when a `--diff-base` run has a finding at or above this severity.
+        #[arg(long = "fail-on", value_enum, requires = "diff_base")]
+        fail_on: Option<SeverityThreshold>,
+        /// With `--diff-base`: run only the built-in rules on the change set, without a model.
+        #[arg(long, requires = "diff_base", conflicts_with = "swarm")]
+        no_model: bool,
     },
     /// Have an independent reviewer, with a fresh context, try to refute a stored finding and
     /// record its verdict (confirm, refute or unsure).
@@ -3297,9 +3314,28 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             replay_session,
             offline_intel,
             intel_proxy,
+            diff_base,
+            diff_head,
+            sarif_out,
+            fail_on,
+            no_model,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let started_ms = unix_ms_now();
+            let diff_review = match (&diff_base, &repo) {
+                (Some(base), Some(repo_dir)) => {
+                    Some(diff_cmd::DiffReview::load(repo_dir, base, &diff_head)?)
+                }
+                _ => None,
+            };
+            if let Some(review) = diff_review.as_ref().filter(|_| no_model) {
+                let code = review.finish(&layout, started_ms, sarif_out.as_deref(), fail_on)?;
+                return Ok(code.unwrap_or(ExitCode::SUCCESS));
+            }
+            let objective = diff_review
+                .as_ref()
+                .map_or(objective.clone(), |r| r.scoped_objective(&objective));
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
@@ -3346,6 +3382,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         reasoning_model,
                         budget_tokens,
                         repo,
+                        repo_scope: diff_review.as_ref().map(diff_cmd::DiffReview::repo_scope),
                         refute,
                         engagement,
                         policy,
@@ -3355,6 +3392,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     .await?;
                     review_cmd::print_agent_tree(&nodes);
                     println!("{answer}");
+                    if let Some(review) = &diff_review {
+                        let code =
+                            review.finish(&layout, started_ms, sarif_out.as_deref(), fail_on)?;
+                        return Ok(code.unwrap_or(ExitCode::SUCCESS));
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
                 let backend = review_cmd::http_backend(
@@ -3382,6 +3424,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     ..AutonomousRunOptions::default()
                 }
                 .with_tools(std::sync::Arc::new(tools));
+                if let Some(review) = &diff_review {
+                    options = options.with_repo_scope(review.repo_scope());
+                }
                 if !offline_intel {
                     options = options
                         .with_intel(std::sync::Arc::new(intel_client(intel_proxy.as_deref())?));
@@ -3397,6 +3442,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 summary.verified_findings.len()
             );
             println!("{}", summary.final_answer);
+            if let Some(review) = &diff_review {
+                let code = review.finish(&layout, started_ms, sarif_out.as_deref(), fail_on)?;
+                return Ok(code.unwrap_or(ExitCode::SUCCESS));
+            }
             Ok(())
         }
         Commands::Review {

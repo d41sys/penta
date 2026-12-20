@@ -532,7 +532,7 @@ fn gate_effect(
         policy,
     );
     match verdict.action {
-        EffectAction::Allow => Ok(()),
+        EffectAction::Allow | EffectAction::Warn => Ok(()),
         EffectAction::Ask if approved => Ok(()),
         EffectAction::Ask => Err(RunnerError::ApprovalRequired(verdict.reason)),
         EffectAction::Block => Err(RunnerError::PolicyDenied(verdict.reason)),

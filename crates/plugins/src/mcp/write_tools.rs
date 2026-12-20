@@ -472,7 +472,11 @@ fn authorize_registry(
             "refused: {reason}; no approval rule allows it and no operator is attached to this server"
         ));
     }
-    audit("allow")?;
+    audit(if effect.action == EffectAction::Warn {
+        "warn"
+    } else {
+        "allow"
+    })?;
     Ok((policy, ask && allowed))
 }
 
@@ -615,7 +619,7 @@ fn engagement_verdict(
         policy,
     );
     match verdict.action {
-        EffectAction::Allow => Ok(false),
+        EffectAction::Allow | EffectAction::Warn => Ok(false),
         EffectAction::Ask => Ok(true),
         EffectAction::Block => Err(verdict.reason),
     }

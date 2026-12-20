@@ -646,3 +646,70 @@ async fn a_specialist_compacts_its_own_history() -> TestResult {
     assert!(coordinator.requests().iter().all(|(m, _)| m.len() <= 8));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_specialist_follows_the_playbooks_that_fit_its_task_not_only_its_fixed_ones() -> TestResult
+{
+    let fx = Fixture::new()?;
+    let coordinator = Arc::new(Script::new(
+        "deep-model",
+        vec![
+            turn(
+                "",
+                vec![delegate(
+                    "d1",
+                    "web",
+                    "Test the GraphQL endpoint: introspection, query depth and per-resolver authorization",
+                )],
+            ),
+            turn("", vec![call("w", "wait_agents", json!({}))]),
+            turn("", vec![finish("reported")]),
+        ],
+    ));
+    let web = Arc::new(Script::new(
+        "web-model",
+        vec![turn("", vec![finish("web done")])],
+    ));
+    let mut queues: HashMap<String, VecDeque<Arc<Script>>> = HashMap::new();
+    queues.insert(
+        "deep-model".into(),
+        VecDeque::from([Arc::clone(&coordinator)]),
+    );
+    queues.insert("web-model".into(), VecDeque::from([Arc::clone(&web)]));
+    let queues = Arc::new(Mutex::new(queues));
+    let routing = agent::ModelRoleRouting {
+        default_model: "web-model".into(),
+        smol_model: None,
+        reasoning_model: Some("deep-model".into()),
+    };
+    let backends = route_backends(routing, move |name| {
+        let mut q = queues.lock().map_err(|e| e.to_string())?;
+        let script = q
+            .get_mut(name)
+            .and_then(VecDeque::pop_front)
+            .ok_or_else(|| format!("no script for {name}"))?;
+        Ok(Arc::new(Hooked::new(script)) as Arc<dyn LlmBackend>)
+    });
+    let rt = fx.runtime(
+        "127.0.0.1:9",
+        Arc::new(SharedBudget::new(1_000_000)),
+        backends,
+        builtin_profiles(),
+        false,
+    );
+    rt.run_root(COORDINATOR, "Assess the API").await?;
+    let first = serde_json::to_string(&web.requests()[0].0)?;
+    assert!(
+        first.contains("GraphQL API Security Review"),
+        "matched playbook missing"
+    );
+    assert!(
+        first.contains("API Surface & Endpoint Review"),
+        "fixed playbook kept"
+    );
+    assert!(
+        !first.contains("Smart Contract Audit"),
+        "unrelated playbook left out"
+    );
+    Ok(())
+}

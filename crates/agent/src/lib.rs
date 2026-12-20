@@ -151,9 +151,9 @@ pub use skill_packages::{
     remove_skill_package, set_skill_package_enabled,
 };
 pub use skills::{
-    InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,
-    list_playbook_skills, list_skill_files, read_skill_companion, remove_skill_folder,
-    save_playbook_skill,
+    InstalledSkillFolder, MIN_PLAYBOOK_MATCH, PlaybookSkill, install_skill_folder,
+    is_builtin_skill_id, list_playbook_skills, list_skill_files, rank_playbooks,
+    read_skill_companion, remove_skill_folder, save_playbook_skill,
 };
 pub use specialists::{builtin_profiles, delegable};
 pub use swarm::{

@@ -196,6 +196,7 @@ pub struct SwarmRun<'a> {
     pub reasoning_model: Option<String>,
     pub budget_tokens: u64,
     pub repo: Option<PathBuf>,
+    pub repo_scope: Option<Arc<std::collections::BTreeSet<String>>>,
     pub refute: Option<Arc<RefuteOptions>>,
     pub engagement: Engagement,
     pub policy: ScopePolicy,
@@ -212,6 +213,7 @@ pub async fn run_swarm(run: SwarmRun<'_>) -> Result<(String, Vec<AgentNode>), St
         reasoning_model,
         budget_tokens,
         repo,
+        repo_scope,
         refute,
         engagement,
         policy,
@@ -241,6 +243,7 @@ pub async fn run_swarm(run: SwarmRun<'_>) -> Result<(String, Vec<AgentNode>), St
         backends,
     );
     cfg.repo_root = repo;
+    cfg.repo_scope = repo_scope;
     cfg.refute = refute;
     let env = SwarmEnv {
         policy: Arc::new(policy),

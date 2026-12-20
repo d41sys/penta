@@ -1,0 +1,59 @@
+# Penta diff review for pull requests.
+#
+# Copy this file to `.github/workflows/penta-pr-review.yml` in the repository you want to check.
+# It reviews only what the pull request changes, uploads the findings as SARIF to the Security
+# tab, and fails the job when a finding is at or above the chosen severity.
+#
+# The built-in code rules run without a model, so the job needs no model key. To add the model
+# review as well, remove `--no-model` and give the job a model endpoint and key (see the comment
+# at the bottom).
+name: Penta PR review
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  penta:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The review needs the base commit as well as the head.
+          fetch-depth: 0
+
+      # Build or download the `penta` binary for your runner and put it on PATH. This example
+      # builds it from a pinned release tag of the Penta repository.
+      - name: Install penta
+        run: cargo install --locked --git https://github.com/d41sys/penta --tag v0.1.0-alpha.1 cli
+
+      - name: Create a workspace for the run
+        run: penta init "$RUNNER_TEMP/penta-ws" --scope 127.0.0.1 --passive-only
+
+      - name: Review the pull request's changes
+        run: |
+          base="$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
+          penta agent \
+            --workspace "$RUNNER_TEMP/penta-ws" \
+            --repo "$GITHUB_WORKSPACE" \
+            --objective "Review this pull request for security issues" \
+            --diff-base "$base" \
+            --no-model \
+            --sarif-out penta.sarif \
+            --fail-on high
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: penta.sarif
+
+# Model review, in addition to the rules: drop `--no-model` and add
+#   --provider openai --base-url "$PENTA_MODEL_URL" --model "$PENTA_MODEL" --api-key-env PENTA_API_KEY
+# to the `penta agent` command, with PENTA_API_KEY from `secrets`. A model run needs an
+# engagement record in the workspace (`penta engagement create`), because it can send traffic.
+# The run sees only the changed files; `--fail-on` counts both the rule findings on added lines
+# and the findings the model run stored.
