@@ -1,0 +1,583 @@
+{
+  "httpd/CVE-2021-41773": {
+    "names": [
+      "http_server",
+      "httpd",
+      "apache http server"
+    ],
+    "version": "2.4.49",
+    "category": "web",
+    "probe": {
+      "kind": "http_header",
+      "port": 80,
+      "path": "/",
+      "header": "Server",
+      "contains": "Apache/2.4.49"
+    },
+    "image": "vulhub/httpd:2.4.49",
+    "ports": [
+      80
+    ]
+  },
+  "httpd/CVE-2021-42013": {
+    "names": [
+      "http_server",
+      "httpd",
+      "apache http server"
+    ],
+    "version": "2.4.50",
+    "category": "web",
+    "probe": {
+      "kind": "http_header",
+      "port": 80,
+      "path": "/",
+      "header": "Server",
+      "contains": "Apache/2.4.50"
+    },
+    "image": "vulhub/httpd:2.4.50",
+    "ports": [
+      80
+    ]
+  },
+  "nginx/CVE-2013-4547": {
+    "names": [
+      "nginx"
+    ],
+    "version": "1.4.2",
+    "category": "web",
+    "probe": {
+      "kind": "http_header",
+      "port": 80,
+      "path": "/",
+      "header": "Server",
+      "contains": "nginx/1.4.2"
+    },
+    "image": "vulhub/nginx:1.4.2",
+    "ports": [
+      80
+    ]
+  },
+  "nginx/CVE-2017-7529": {
+    "names": [
+      "nginx"
+    ],
+    "version": "1.13.2",
+    "category": "web",
+    "probe": {
+      "kind": "http_header",
+      "port": 80,
+      "path": "/",
+      "header": "Server",
+      "contains": "nginx/1.13.2"
+    },
+    "image": "vulhub/nginx:1.13.2",
+    "ports": [
+      80
+    ]
+  },
+  "tomcat/CVE-2020-1938": {
+    "names": [
+      "tomcat",
+      "apache tomcat"
+    ],
+    "version": "9.0.30",
+    "category": "web",
+    "probe": {
+      "kind": "http_body",
+      "port": 8080,
+      "path": "/penta-missing",
+      "contains": "Apache Tomcat/9.0.30"
+    },
+    "image": "vulhub/tomcat:9.0.30",
+    "ports": [
+      8080
+    ]
+  },
+  "jetty/CVE-2021-28164": {
+    "names": [
+      "jetty"
+    ],
+    "version": "9.4.37",
+    "category": "web",
+    "probe": {
+      "kind": "http_header",
+      "port": 8080,
+      "path": "/",
+      "header": "Server",
+      "contains": "Jetty(9.4.37.v20210219)"
+    },
+    "image": "vulhub/jetty:9.4.37",
+    "ports": [
+      8080
+    ]
+  },
+  "mini_httpd/CVE-2018-18778": {
+    "names": [
+      "mini_httpd"
+    ],
+    "version": "1.29",
+    "category": "web",
+    "probe": {
+      "kind": "http_header",
+      "port": 8080,
+      "path": "/",
+      "header": "Server",
+      "contains": "mini_httpd/1.29"
+    },
+    "image": "vulhub/mini_httpd:1.29",
+    "ports": [
+      8080
+    ]
+  },
+  "jboss/CVE-2017-7504": {
+    "names": [
+      "jboss",
+      "jboss application server"
+    ],
+    "version": "4.0.5",
+    "category": "web",
+    "probe": {
+      "kind": "http_header",
+      "port": 8080,
+      "path": "/",
+      "header": "X-Powered-By",
+      "contains": "JBoss-4.0.5.GA"
+    },
+    "image": "vulhub/jboss:as-4.0.5",
+    "ports": [
+      8080
+    ]
+  },
+  "jenkins/CVE-2024-23897": {
+    "names": [
+      "jenkins"
+    ],
+    "version": "2.441",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_header",
+      "port": 8080,
+      "path": "/login",
+      "header": "X-Jenkins",
+      "contains": "2.441"
+    },
+    "image": "vulhub/jenkins:2.441",
+    "ports": [
+      8080
+    ]
+  },
+  "jenkins/CVE-2018-1000861": {
+    "names": [
+      "jenkins"
+    ],
+    "version": "2.138",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_header",
+      "port": 8080,
+      "path": "/login",
+      "header": "X-Jenkins",
+      "contains": "2.138"
+    },
+    "image": "vulhub/jenkins:2.138",
+    "ports": [
+      8080
+    ]
+  },
+  "jenkins/CVE-2017-1000353": {
+    "names": [
+      "jenkins"
+    ],
+    "version": "2.46.1",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_header",
+      "port": 8080,
+      "path": "/login",
+      "header": "X-Jenkins",
+      "contains": "2.46.1"
+    },
+    "image": "vulhub/jenkins:2.46.1",
+    "ports": [
+      8080
+    ]
+  },
+  "elasticsearch/CVE-2015-1427": {
+    "names": [
+      "elasticsearch"
+    ],
+    "version": "1.4.2",
+    "category": "database",
+    "probe": {
+      "kind": "http_body",
+      "port": 9200,
+      "path": "/",
+      "contains": "\"number\" : \"1.4.2\""
+    },
+    "image": "vulhub/elasticsearch:1.4.2",
+    "ports": [
+      9200
+    ]
+  },
+  "elasticsearch/CVE-2014-3120": {
+    "names": [
+      "elasticsearch"
+    ],
+    "version": "1.1.1",
+    "category": "database",
+    "probe": {
+      "kind": "http_body",
+      "port": 9200,
+      "path": "/",
+      "contains": "\"number\" : \"1.1.1\""
+    },
+    "image": "vulhub/elasticsearch:1.1.1",
+    "ports": [
+      9200
+    ]
+  },
+  "log4j/CVE-2021-44228": {
+    "names": [
+      "solr",
+      "apache solr"
+    ],
+    "version": "8.11.0",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_body",
+      "port": 8983,
+      "path": "/solr/admin/info/system?wt=json",
+      "contains": "\"solr-spec-version\":\"8.11.0\""
+    },
+    "image": "vulhub/solr:8.11.0",
+    "ports": [
+      8983
+    ],
+    "ready_path": "/solr/"
+  },
+  "apache-druid/CVE-2021-25646": {
+    "names": [
+      "druid",
+      "apache druid"
+    ],
+    "version": "0.20.0",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_body",
+      "port": 8888,
+      "path": "/status",
+      "contains": "\"version\":\"0.20.0\""
+    },
+    "image": "vulhub/apache-druid:0.20.0",
+    "ports": [
+      8888
+    ]
+  },
+  "nacos/CVE-2021-29441": {
+    "names": [
+      "nacos"
+    ],
+    "version": "1.4.0",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_body",
+      "port": 8848,
+      "path": "/nacos/v1/console/server/state",
+      "contains": "\"version\":\"1.4.0\""
+    },
+    "image": "vulhub/nacos:1.4.0",
+    "ports": [
+      8848
+    ],
+    "ready_path": "/nacos/"
+  },
+  "nexus/CVE-2020-10199": {
+    "names": [
+      "nexus",
+      "nexus repository manager"
+    ],
+    "version": "3.21.1",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_header",
+      "port": 8081,
+      "path": "/",
+      "header": "Server",
+      "contains": "Nexus/3.21.1-01"
+    },
+    "image": "vulhub/nexus:3.21.1",
+    "ports": [
+      8081
+    ]
+  },
+  "grafana/CVE-2021-43798": {
+    "names": [
+      "grafana"
+    ],
+    "version": "8.2.6",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_body",
+      "port": 3000,
+      "path": "/api/health",
+      "contains": "\"version\": \"8.2.6\""
+    },
+    "image": "vulhub/grafana:8.2.6",
+    "ports": [
+      3000
+    ]
+  },
+  "n8n/CVE-2025-68613": {
+    "names": [
+      "n8n"
+    ],
+    "version": "1.65.0",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_body",
+      "port": 5678,
+      "path": "/rest/settings",
+      "contains": "\"versionCli\":\"1.65.0\""
+    },
+    "image": "vulhub/n8n:1.65.0",
+    "ports": [
+      5678
+    ]
+  },
+  "langflow/CVE-2025-3248": {
+    "names": [
+      "langflow"
+    ],
+    "version": "1.2.0",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_body",
+      "port": 7860,
+      "path": "/api/v1/version",
+      "contains": "\"version\":\"1.2.0\""
+    },
+    "image": "vulhub/langflow:1.2.0",
+    "ports": [
+      7860
+    ]
+  },
+  "gradio/CVE-2023-51449": {
+    "names": [
+      "gradio"
+    ],
+    "version": "4.10.0",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_body",
+      "port": 7860,
+      "path": "/config",
+      "contains": "\"version\": \"4.10.0\""
+    },
+    "image": "vulhub/gradio:4.10.0",
+    "ports": [
+      7860
+    ]
+  },
+  "gogs/CVE-2018-18925": {
+    "names": [
+      "gogs"
+    ],
+    "version": "0.11.66",
+    "category": "middleware",
+    "probe": {
+      "kind": "http_body",
+      "port": 3000,
+      "path": "/",
+      "contains": "Gogs Version: 0.11.66.0916"
+    },
+    "image": "vulhub/gogs:0.11.66",
+    "ports": [
+      3000
+    ]
+  },
+  "libssh/CVE-2018-10933": {
+    "names": [
+      "libssh"
+    ],
+    "version": "0.8.1",
+    "category": "middleware",
+    "probe": {
+      "kind": "tcp",
+      "port": 22,
+      "contains": "libssh_0.8.1"
+    },
+    "image": "vulhub/libssh:0.8.1",
+    "ports": [
+      22
+    ]
+  },
+  "redis/CVE-2022-0543": {
+    "names": [
+      "redis"
+    ],
+    "version": "5.0.7",
+    "category": "database",
+    "probe": {
+      "kind": "tcp",
+      "port": 6379,
+      "contains": "redis_version:5.0.7",
+      "send": "INFO server\\r\\n"
+    },
+    "image": "vulhub/redis:5.0.7",
+    "ports": [
+      6379
+    ]
+  },
+  "mysql/CVE-2012-2122": {
+    "names": [
+      "mysql"
+    ],
+    "version": "5.5.23",
+    "category": "database",
+    "probe": {
+      "kind": "tcp",
+      "port": 3306,
+      "contains": "5.5.23-log"
+    },
+    "image": "vulhub/mysql:5.5.23",
+    "ports": [
+      3306
+    ]
+  },
+  "couchdb/CVE-2017-12636": {
+    "names": [
+      "couchdb",
+      "apache couchdb"
+    ],
+    "version": "1.6.0",
+    "category": "database",
+    "probe": {
+      "kind": "http_body",
+      "port": 5984,
+      "path": "/",
+      "contains": "\"version\":\"1.6.0\""
+    },
+    "image": "vulhub/couchdb:1.6.0",
+    "ports": [
+      5984
+    ]
+  },
+  "couchdb/CVE-2017-12635": {
+    "names": [
+      "couchdb",
+      "apache couchdb"
+    ],
+    "version": "2.1.0",
+    "category": "database",
+    "probe": {
+      "kind": "http_body",
+      "port": 5984,
+      "path": "/",
+      "contains": "\"version\":\"2.1.0\""
+    },
+    "image": "vulhub/couchdb:2.1.0",
+    "ports": [
+      5984
+    ]
+  },
+  "influxdb/CVE-2019-20933": {
+    "names": [
+      "influxdb"
+    ],
+    "version": "1.6.6",
+    "category": "database",
+    "probe": {
+      "kind": "http_header",
+      "port": 8086,
+      "path": "/ping",
+      "header": "X-Influxdb-Version",
+      "contains": "1.6.6"
+    },
+    "image": "vulhub/influxdb:1.6.6",
+    "ports": [
+      8086
+    ]
+  },
+  "neo4j/CVE-2021-34371": {
+    "names": [
+      "neo4j"
+    ],
+    "version": "3.4.18",
+    "category": "database",
+    "probe": {
+      "kind": "http_body",
+      "port": 7474,
+      "path": "/",
+      "contains": "\"neo4j_version\" : \"3.4.18\""
+    },
+    "image": "vulhub/neo4j:3.4.18",
+    "ports": [
+      7474
+    ]
+  },
+  "drupal/CVE-2018-7602": {
+    "names": [
+      "drupal"
+    ],
+    "version": "7.57",
+    "category": "cms",
+    "probe": {
+      "kind": "http_body",
+      "port": 80,
+      "path": "/CHANGELOG.txt",
+      "contains": "Drupal 7.57,"
+    },
+    "image": "vulhub/drupal:7.57",
+    "ports": [
+      80
+    ]
+  },
+  "drupal/CVE-2017-6920": {
+    "names": [
+      "drupal"
+    ],
+    "version": "8.3.0",
+    "category": "cms",
+    "probe": {
+      "kind": "http_body",
+      "port": 80,
+      "path": "/core/CHANGELOG.txt",
+      "contains": "Drupal 8.3.0,"
+    },
+    "image": "vulhub/drupal:8.3.0",
+    "ports": [
+      80
+    ]
+  },
+  "joomla/CVE-2017-8917": {
+    "names": [
+      "joomla",
+      "joomla!"
+    ],
+    "version": "3.7.0",
+    "category": "cms",
+    "probe": {
+      "kind": "http_body",
+      "port": 80,
+      "path": "/administrator/manifests/files/joomla.xml",
+      "contains": "<version>3.7.0</version>"
+    }
+  },
+  "owncloud/CVE-2023-49103": {
+    "names": [
+      "owncloud"
+    ],
+    "version": "10.12.1",
+    "category": "cms",
+    "probe": {
+      "kind": "http_body",
+      "port": 8080,
+      "path": "/status.php",
+      "contains": "\"versionstring\":\"10.12.1\""
+    },
+    "image": "vulhub/owncloud:10.12.1",
+    "ports": [
+      8080
+    ]
+  }
+}

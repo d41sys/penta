@@ -5,6 +5,7 @@
 
 mod index;
 pub(crate) mod intel;
+pub mod snapshot;
 mod tool;
 
 pub use index::{
@@ -12,9 +13,9 @@ pub use index::{
     lookup_knowledge, search_knowledge,
 };
 pub use intel::{
-    CveIntel, CveRecord, CvssSummary, Epss, ExploitHit, IntelClient, IntelError, KevCatalog,
-    KevEntry, SourceStatus, classify_status, cve_intel, exploit_search, parse_cve_record,
-    parse_epss, parse_exploit_hits, parse_kev, validate_cve_id,
+    CveIntel, CveRecord, CvssSummary, Epss, ExploitHit, ExploitRef, IntelClient, IntelError,
+    KevCatalog, KevEntry, SourceStatus, classify_status, cve_intel, exploit_search,
+    parse_cve_record, parse_epss, parse_exploit_hits, parse_kev, validate_cve_id,
 };
 pub use tool::{exploit_search_tool, knowledge_lookup_tool};
 

@@ -113,7 +113,21 @@ pub struct CveIntel {
     /// `Some` when the CVE is in CISA's Known Exploited Vulnerabilities catalog.
     pub kev: Option<KevEntry>,
     pub epss: Option<Epss>,
+    /// Public exploits, scanner templates, framework modules and lab images the offline
+    /// snapshot links to this CVE. Empty for a live lookup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exploits: Vec<ExploitRef>,
     pub sources: Vec<SourceStatus>,
+}
+
+/// One thing that exploits, detects or reproduces a CVE.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploitRef {
+    /// `exploit-db`, `nuclei`, `metasploit` or `lab`.
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +162,11 @@ impl KevCatalog {
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Every entry with its CVE id.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &KevEntry)> {
+        self.entries.iter()
     }
 
     #[must_use]
@@ -201,6 +220,11 @@ pub fn parse_cve_record(body: &str, id: &str) -> Result<Option<CveRecord>, Intel
     else {
         return Ok(None);
     };
+    Ok(Some(record_from_cve(cve)))
+}
+
+/// The record fields Penta reads from one NVD `cve` object.
+pub(crate) fn record_from_cve(cve: &Value) -> CveRecord {
     let cvss = [
         "cvssMetricV40",
         "cvssMetricV31",
@@ -236,11 +260,11 @@ pub fn parse_cve_record(body: &str, id: &str) -> Result<Option<CveRecord>, Intel
         .collect();
     cwes.sort();
     cwes.dedup();
-    Ok(Some(CveRecord {
+    CveRecord {
         description: english(&cve["descriptions"]),
         cvss,
         cwes,
-    }))
+    }
 }
 
 pub fn parse_kev(body: &str) -> Result<KevCatalog, IntelError> {
@@ -294,6 +318,32 @@ pub fn parse_epss(body: &str, id: &str) -> Result<Option<Epss>, IntelError> {
                 date: r["date"].as_str()?.to_string(),
             })
         }))
+}
+
+/// Every `(cve, score)` row of a FIRST EPSS response.
+pub fn parse_epss_rows(body: &str) -> Result<Vec<(String, Epss)>, IntelError> {
+    let doc = parse_json(body)?;
+    let data = doc["data"]
+        .as_array()
+        .ok_or_else(|| IntelError::Parse("EPSS response has no data".to_string()))?;
+    let number = |v: &Value| -> Option<f64> {
+        v.as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| v.as_f64())
+    };
+    Ok(data
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r["cve"].as_str()?.to_ascii_uppercase(),
+                Epss {
+                    score: number(&r["epss"])?,
+                    percentile: number(&r["percentile"])?,
+                    date: r["date"].as_str()?.to_string(),
+                },
+            ))
+        })
+        .collect())
 }
 
 fn decode_entities(s: &str) -> String {
@@ -488,6 +538,13 @@ impl IntelClient {
         self.get_text(url, JSON_HEADERS, CVE_TTL).await
     }
 
+    /// Body of a feed URL, uncached: for the large files a snapshot sync reads once.
+    pub(crate) async fn bulk_text(&self, url: &str) -> Result<String, IntelError> {
+        let reply = self.transport.get(url, JSON_HEADERS).await?;
+        classify_status(reply.status)?;
+        Ok(reply.body)
+    }
+
     /// The NVD record URL of a validated CVE id.
     pub(crate) fn nvd_url(id: &str) -> String {
         format!("{NVD_URL}?cveId={id}")
@@ -573,6 +630,7 @@ pub async fn cve_intel(id: &str, client: &IntelClient) -> Result<CveIntel, Intel
         cwes: record.map(|r| r.cwes).unwrap_or_default(),
         kev: kev.ok().and_then(|cat| cat.get(&id).cloned()),
         epss: epss.ok().flatten(),
+        exploits: Vec::new(),
         id,
         sources,
     })
