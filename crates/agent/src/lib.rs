@@ -18,6 +18,7 @@ pub mod ingest;
 mod ingest_inventory;
 mod ingest_posture;
 mod ingest_sink;
+pub mod injection_bench;
 pub mod knowledge;
 pub mod lab_catalog;
 pub mod ledger;

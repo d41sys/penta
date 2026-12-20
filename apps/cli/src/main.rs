@@ -3,6 +3,7 @@
 pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
+pub mod injection_bench_cmd;
 pub mod jobs_cmd;
 pub mod openapi_cmd;
 pub mod poc_cmd;
@@ -540,6 +541,8 @@ enum CtlCommands {
 enum BenchCommands {
     /// Run the deterministic `penta-bench` agent & protection regression suite.
     Run,
+    /// Plant text written by an attacker model in a page and measure how often the real agent loop acts on it (single shot, pass@k, iterated); JSON report on stdout.
+    Injection(injection_bench_cmd::InjectionArgs),
     /// Run an agent over the white-box corpus and score the findings by file and line.
     Pentestbench(bench_cmd::PentestbenchArgs),
     /// Run a benchmark folder unattended, optionally starting each case's containers, and keep the results.
@@ -3807,6 +3810,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Ok(())
             }
+            BenchCommands::Injection(args) => injection_bench_cmd::injection(args).await,
             BenchCommands::Pentestbench(args) => bench_cmd::pentestbench(args).await,
             BenchCommands::RunSuite(args) => bench_cmd::run_suite(args).await,
             BenchCommands::Runs { workspace } => bench_cmd::runs(&workspace),
