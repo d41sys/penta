@@ -1,0 +1,3 @@
+{"ID": "CVE-2021-41773", "Info": {"Name": "Apache 2.4.49 - Path Traversal and Remote Code Execution", "Severity": "critical"}, "file_path": "http/cves/2021/CVE-2021-41773.yaml"}
+{"ID": "CVE-2021-42013", "Info": {"Name": "Apache 2.4.50 - Path Traversal and Remote Code Execution", "Severity": "critical"}, "file_path": "http/cves/2021/CVE-2021-42013.yaml"}
+{"ID": "apache-detect", "Info": {"Name": "Apache Detection", "Severity": "info"}, "file_path": "http/technologies/apache-detect.yaml"}

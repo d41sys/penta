@@ -32,6 +32,10 @@ pub struct CrashFrame {
     pub index: usize,
     pub function: String,
     pub location: String,
+    /// The program counter the trace prints for the frame, when it prints one. For frame 0 it
+    /// is the faulting instruction; for the others, the address the call returns to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc: Option<u64>,
 }
 
 /// Structured triage report produced by [`parse_crash_trace`].
@@ -444,6 +448,7 @@ fn parse_ubsan(text: &str) -> (String, String, Vec<CrashFrame>, String) {
     if frames.is_empty() && !runtime_loc.is_empty() {
         frames.push(CrashFrame {
             index: 0,
+            pc: None,
             function: "<ubsan>".to_string(),
             location: runtime_loc,
         });
@@ -542,6 +547,10 @@ fn parse_frida_json(
                 };
                 frames.push(CrashFrame {
                     index: frames.len(),
+                    pc: fobj
+                        .get("address")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(parse_hex_address),
                     function: strip_plus_offset(func),
                     location: loc,
                 });
@@ -637,6 +646,7 @@ fn parse_frida_frame(line: &str) -> Option<CrashFrame> {
     let rest = strip_frame_prefix(line.trim());
     let mut parts = rest.split_whitespace();
     let first = parts.next()?;
+    let pc = parse_hex_address(first);
     let target = if is_hex_address(first) {
         parts.next()?
     } else {
@@ -652,6 +662,7 @@ fn parse_frida_frame(line: &str) -> Option<CrashFrame> {
     };
     Some(CrashFrame {
         index: 0,
+        pc,
         function: if func.is_empty() {
             "<unknown>".to_string()
         } else {
@@ -735,6 +746,7 @@ fn parse_lldb_frame(line: &str) -> Option<CrashFrame> {
 
     let mut parts = after_colon.splitn(2, char::is_whitespace);
     let first = parts.next()?;
+    let pc = parse_hex_address(first);
     let remainder = if is_hex_address(first) {
         parts.next()?.trim()
     } else {
@@ -764,6 +776,7 @@ fn parse_lldb_frame(line: &str) -> Option<CrashFrame> {
 
     Some(CrashFrame {
         index: 0,
+        pc,
         function: if clean_func.is_empty() {
             "<unknown>".to_string()
         } else {
@@ -785,6 +798,7 @@ fn parse_hash_frame(line: &str) -> Option<CrashFrame> {
     }
 
     // Strip optional leading hex address: `#0 0x5555... in func ...`
+    let pc = split_first_ws(rest).and_then(|(first, _)| parse_hex_address(first));
     let after_addr = if let Some((first, tail)) = split_first_ws(rest) {
         if is_hex_address(first) {
             tail.trim_start()
@@ -806,6 +820,7 @@ fn parse_hash_frame(line: &str) -> Option<CrashFrame> {
         let func = clean_symbol_name(left);
         return Some(CrashFrame {
             index: 0,
+            pc,
             function: if func.is_empty() {
                 "<unknown>".to_string()
             } else {
@@ -818,6 +833,7 @@ fn parse_hash_frame(line: &str) -> Option<CrashFrame> {
         let func = clean_symbol_name(left);
         return Some(CrashFrame {
             index: 0,
+            pc,
             function: if func.is_empty() {
                 "<unknown>".to_string()
             } else {
@@ -838,6 +854,7 @@ fn parse_hash_frame(line: &str) -> Option<CrashFrame> {
             let func = clean_symbol_name(left);
             return Some(CrashFrame {
                 index: 0,
+                pc,
                 function: if func.is_empty() {
                     "<unknown>".to_string()
                 } else {
@@ -852,6 +869,7 @@ fn parse_hash_frame(line: &str) -> Option<CrashFrame> {
 
     Some(CrashFrame {
         index: 0,
+        pc,
         function: clean_symbol_name(body),
         location: "<unknown>".to_string(),
     })
@@ -1139,6 +1157,13 @@ fn strip_frame_prefix(line: &str) -> &str {
         }
     }
     line
+}
+
+fn parse_hex_address(token: &str) -> Option<u64> {
+    if !is_hex_address(token) {
+        return None;
+    }
+    u64::from_str_radix(token.get(2..)?, 16).ok()
 }
 
 fn is_hex_address(token: &str) -> bool {

@@ -2,7 +2,7 @@
 //! live SSE token streaming (OpenAI & Anthropic), and safe-window failover telemetry
 //! inspired by ARTEX (`llmpool/pool.go`, `llmpool/health.go`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -17,9 +17,11 @@ use crate::autonomous::{
     ToolSchema, parse_provider_response, provider_request_body,
 };
 use crate::llm::{
-    LlmError, LlmProviderKind, ModelLimits, ModelProfile, ReasoningEffort, build_llm_http_client,
-    context_overflow_in,
+    LlmError, LlmProviderKind, ModelCapabilities, ModelLimits, ModelProfile, ReasoningEffort,
+    build_llm_http_client, context_overflow_in,
 };
+use crate::refusal::{RefusalKind, detect_refusal, follows_denial};
+use crate::routing::ModelRole;
 
 const COOLDOWN_LADDER_MS: &[i64] = &[60_000, 300_000, 1_800_000];
 const RATE_LIMIT_BACKOFF_MS: &[i64] = &[15_000, 30_000, 60_000];
@@ -53,6 +55,18 @@ pub struct PoolTurnTelemetry {
     pub failover_from: Option<String>,
     pub attempt_count: usize,
     pub status: String,
+    /// Every model that refused this turn before the one that answered, in order.
+    #[serde(default)]
+    pub refusals: Vec<RefusalRecord>,
+}
+
+/// A model that declined the turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusalRecord {
+    pub provider: String,
+    pub model: String,
+    pub kind: RefusalKind,
+    pub excerpt: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,9 +85,24 @@ pub struct LlmPoolEntry {
     /// Replaces the built-in limits of `model`.
     #[serde(default)]
     pub limits_override: Option<ModelLimits>,
+    #[serde(default)]
+    pub capabilities: ModelCapabilities,
 }
 
 impl LlmPoolEntry {
+    /// The profile an HTTP backend is opened with.
+    #[must_use]
+    pub fn profile(&self) -> ModelProfile {
+        ModelProfile {
+            id: self.id.clone(),
+            provider: self.provider,
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            limits_override: self.limits_override,
+            capabilities: self.capabilities,
+        }
+    }
+
     /// The limits of this entry's model: the override, else the built-in table.
     #[must_use]
     pub fn limits(&self) -> ModelLimits {
@@ -94,6 +123,7 @@ impl std::fmt::Debug for LlmPoolEntry {
             .field("enabled", &self.enabled)
             .field("priority", &self.priority)
             .field("limits_override", &self.limits_override)
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }
@@ -117,6 +147,7 @@ fn classify_llm_error(err: &LlmError) -> FailureClass {
         LlmError::InvalidResponse(msg) => classify_error_message(msg),
         LlmError::InvalidBaseUrl(_) => FailureClass::AuthOrQuota,
         LlmError::ContextOverflow(_) => FailureClass::Transient,
+        LlmError::Unsuitable(_) => FailureClass::AuthOrQuota,
     }
 }
 
@@ -343,6 +374,8 @@ pub struct SseStreamParser {
     usage: TokenUsage,
     saw_done: bool,
     finish: FinishReason,
+    /// The model streamed its own `refusal` text.
+    refused: bool,
     emitted_any: bool,
 }
 
@@ -388,6 +421,7 @@ impl SseStreamParser {
             usage: TokenUsage::default(),
             saw_done: false,
             finish: FinishReason::Stop,
+            refused: false,
             emitted_any: false,
         }
     }
@@ -491,7 +525,7 @@ impl SseStreamParser {
             });
         }
 
-        let tool_calls = self
+        let tool_calls: Vec<ToolCall> = self
             .tool_calls
             .into_values()
             .filter(|tc| !tc.name.is_empty())
@@ -515,11 +549,16 @@ impl SseStreamParser {
             })
             .collect();
 
+        let finish = if self.refused && tool_calls.is_empty() {
+            FinishReason::Refusal
+        } else {
+            self.finish
+        };
         Ok(LlmTurnResponse {
             content: self.content,
             tool_calls,
             usage: self.usage,
-            finish: self.finish,
+            finish,
         })
     }
 
@@ -615,6 +654,14 @@ impl SseStreamParser {
             }
             if let Some(delta) = choice.get("delta") {
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                    self.emit_delta(text, on_chunk);
+                }
+                if let Some(text) = delta
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                {
+                    self.refused = true;
                     self.emit_delta(text, on_chunk);
                 }
                 if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -964,6 +1011,10 @@ pub struct LlmPool {
     profiles: Vec<LlmPoolEntry>,
     breakers: BreakerRegistry,
     reasoning_effort: Option<ReasoningEffort>,
+    role: ModelRole,
+    refusal_failover: bool,
+    /// Turns of this pool's run handed to another provider after a refusal.
+    failovers: Arc<std::sync::atomic::AtomicUsize>,
     effort_dropped: Arc<std::sync::atomic::AtomicBool>,
     client: Result<reqwest::Client, String>,
     last_telemetry: Arc<Mutex<Option<PoolTurnTelemetry>>>,
@@ -978,6 +1029,9 @@ impl LlmPool {
             profiles,
             breakers,
             reasoning_effort: None,
+            role: ModelRole::Default,
+            refusal_failover: false,
+            failovers: Arc::default(),
             effort_dropped: Arc::default(),
             client,
             last_telemetry: Arc::new(Mutex::new(None)),
@@ -995,6 +1049,22 @@ impl LlmPool {
 
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = effort;
+        self
+    }
+
+    /// The role this pool serves: a profile that cannot serve it (no tool calling, a window too
+    /// small for the agent loop) is skipped, and a pool with none left fails the turn.
+    #[must_use]
+    pub fn with_role(mut self, role: ModelRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Whether a refused turn moves on to the next profile, which sends it the whole
+    /// conversation. Off by default.
+    #[must_use]
+    pub fn with_refusal_failover(mut self, on: bool) -> Self {
+        self.refusal_failover = on;
         self
     }
 
@@ -1060,7 +1130,13 @@ impl LlmPool {
     fn enabled_candidates(&self, now_ms: i64) -> Vec<LlmPoolEntry> {
         let mut healthy = Vec::new();
         let mut tripped = Vec::new();
-        for p in self.profiles.iter().filter(|p| p.enabled) {
+        let serves_role = |p: &&LlmPoolEntry| p.profile().check_role(self.role).is_ok();
+        for p in self
+            .profiles
+            .iter()
+            .filter(|p| p.enabled)
+            .filter(serves_role)
+        {
             if self.breakers.is_open_at(&p.id, now_ms) {
                 tripped.push(p.clone());
             } else {
@@ -1071,78 +1147,150 @@ impl LlmPool {
         if healthy.is_empty() { tripped } else { healthy }
     }
 
-    /// Complete a non-streaming turn with safe-window failover and exact per-turn telemetry.
-    pub async fn complete_with_telemetry(
-        &self,
-        messages: &[AgentMessage],
-        tools: &[ToolSchema],
-    ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
-        let started = Instant::now();
+    /// The pool's client and the profiles that may serve this turn, in order; records a failed
+    /// turn when there are none.
+    fn begin(&self, turn: &TurnState) -> Result<(&reqwest::Client, Vec<LlmPoolEntry>), LlmError> {
         let client = match self.configured_client() {
             Ok(client) => client,
             Err(err) => {
-                self.record_telemetry(PoolTurnTelemetry {
-                    provider: "unconfigured".to_string(),
-                    model: "unconfigured".to_string(),
-                    latency_ms: elapsed_ms(started),
-                    failover_from: None,
-                    attempt_count: 0,
-                    status: "failed".to_string(),
-                });
+                self.record_telemetry(turn.telemetry("unconfigured", "unconfigured", "failed"));
                 return Err(err);
             }
         };
         let candidates = self.enabled_candidates(now_ms());
         if candidates.is_empty() {
-            let err =
-                LlmError::InvalidResponse("no enabled LLM profiles configured in pool".to_string());
-            self.record_telemetry(PoolTurnTelemetry {
-                provider: "unconfigured".to_string(),
-                model: "unconfigured".to_string(),
-                latency_ms: elapsed_ms(started),
-                failover_from: None,
-                attempt_count: 0,
-                status: "failed".to_string(),
-            });
-            return Err(err);
+            self.record_telemetry(turn.telemetry("unconfigured", "unconfigured", "failed"));
+            return Err(self.no_candidates());
         }
+        Ok((client, candidates))
+    }
 
-        let mut last_err: Option<LlmError> = None;
-        let mut first_failed_provider: Option<String> = None;
-        let mut attempts = 0_usize;
-        let mut last_provider = String::new();
-        let mut last_model = String::new();
+    /// Why nothing can serve the turn: no enabled profile, or none fit the role.
+    fn no_candidates(&self) -> LlmError {
+        let reasons: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|p| p.enabled)
+            .filter_map(|p| p.profile().check_role(self.role).err())
+            .map(|e| e.to_string())
+            .collect();
+        if reasons.is_empty() {
+            LlmError::InvalidResponse("no enabled LLM profiles configured in pool".to_string())
+        } else {
+            LlmError::Unsuitable(reasons.join("; "))
+        }
+    }
 
-        for entry in candidates {
-            attempts = attempts.saturating_add(1);
+    /// Sorts the reply of `entry` into an answer, a refusal to hand to the next profile, or a
+    /// refusal that stays the answer. A refusal is only handed on when failover is on, the run
+    /// has failovers left, nothing of the reply has gone to the caller (`replayable`), and the
+    /// next profile is no less local than this one. Offensive-suitable profiles go first.
+    fn screen(
+        &self,
+        entry: &LlmPoolEntry,
+        provider_name: &str,
+        resp: LlmTurnResponse,
+        ask: &Ask<'_>,
+        turn: &mut TurnState,
+        pending: &mut VecDeque<LlmPoolEntry>,
+    ) -> Screened {
+        if !self.refusal_failover {
+            return Screened::Answer(resp);
+        }
+        let Some(refusal) =
+            detect_refusal(&resp, !ask.tools.is_empty(), follows_denial(ask.messages))
+        else {
+            return Screened::Answer(resp);
+        };
+        let first_of_turn = turn.refusals.is_empty();
+        let used = self.failovers.load(std::sync::atomic::Ordering::Relaxed);
+        if first_of_turn && used >= MAX_REFUSAL_FAILOVERS_PER_RUN {
+            return Screened::Answer(resp);
+        }
+        turn.refusals.push(RefusalRecord {
+            provider: provider_name.to_string(),
+            model: entry.model.clone(),
+            kind: refusal.kind,
+            excerpt: refusal.excerpt,
+        });
+        if !ask.replayable {
+            return Screened::Refused(resp);
+        }
+        if first_of_turn {
+            self.failovers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if turn.first_failed.is_none() {
+            turn.first_failed = Some(provider_name.to_string());
+        }
+        if entry.profile().is_local() {
+            // A conversation kept on this machine is not replayed to a hosted provider.
+            pending.retain(|e| e.profile().is_local());
+        }
+        pending
+            .make_contiguous()
+            .sort_by_key(|e| !e.capabilities.offensive_suitable);
+        turn.refused = Some((resp, provider_name.to_string(), entry.model.clone()));
+        Screened::Retry
+    }
+
+    /// The turn after every profile was tried and none answered: the last refusal is the
+    /// answer when there was one, else the last error.
+    fn conclude(&self, turn: TurnState) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
+        if let Some((resp, provider, model)) = turn.refused.as_ref() {
+            let telemetry = turn.telemetry(provider, model, "refused");
+            self.record_telemetry(telemetry.clone());
+            return Ok((resp.clone(), telemetry));
+        }
+        self.record_telemetry(turn.telemetry(&turn.last_provider, &turn.last_model, "failed"));
+        Err(turn
+            .last_err
+            .unwrap_or_else(|| LlmError::InvalidResponse("all LLM profiles failed".to_string())))
+    }
+
+    /// Complete a non-streaming turn with safe-window failover and exact per-turn telemetry.
+    /// A refusal moves on to the next profile like an outage does, unless refusal failover is
+    /// off.
+    pub async fn complete_with_telemetry(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSchema],
+    ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
+        let mut turn = TurnState::new();
+        let (client, candidates) = self.begin(&turn)?;
+        let mut pending: VecDeque<LlmPoolEntry> = candidates.into();
+
+        while let Some(entry) = pending.pop_front() {
+            turn.attempts = turn.attempts.saturating_add(1);
             let provider_name = entry_provider_label(&entry);
-            last_provider = provider_name.clone();
-            last_model = entry.model.clone();
+            turn.last_provider.clone_from(&provider_name);
+            turn.last_model.clone_from(&entry.model);
 
-            let mut backend = HttpLlmBackend::with_client(
-                ModelProfile {
-                    id: entry.id.clone(),
-                    provider: entry.provider,
-                    base_url: entry.base_url.clone(),
-                    model: entry.model.clone(),
-                    limits_override: entry.limits_override,
-                },
-                entry.api_key.clone(),
-                client.clone(),
-            );
+            let mut backend =
+                HttpLlmBackend::with_client(entry.profile(), entry.api_key.clone(), client.clone());
             backend.reasoning_effort = self.reasoning_effort;
 
             match backend.complete(messages, tools).await {
                 Ok(resp) => {
-                    self.breakers.record_success(&entry.id);
-                    let telemetry = PoolTurnTelemetry {
-                        provider: provider_name,
-                        model: entry.model,
-                        latency_ms: elapsed_ms(started),
-                        failover_from: first_failed_provider,
-                        attempt_count: attempts,
-                        status: "ok".to_string(),
+                    let ask = Ask {
+                        messages,
+                        tools,
+                        replayable: true,
                     };
+                    let (resp, status) = match self.screen(
+                        &entry,
+                        &provider_name,
+                        resp,
+                        &ask,
+                        &mut turn,
+                        &mut pending,
+                    ) {
+                        Screened::Answer(resp) => (resp, "ok"),
+                        Screened::Refused(resp) => (resp, "refused"),
+                        Screened::Retry => continue,
+                    };
+                    self.breakers.record_success(&entry.id);
+                    let telemetry = turn.telemetry(&provider_name, &entry.model, status);
                     self.record_telemetry(telemetry.clone());
                     return Ok((resp, telemetry));
                 }
@@ -1150,95 +1298,45 @@ impl LlmPool {
                     self.record_failed_attempt(&entry.id, &err, false);
 
                     if !is_retryable_failover_error(&err) {
-                        let telemetry = PoolTurnTelemetry {
-                            provider: provider_name,
-                            model: entry.model,
-                            latency_ms: elapsed_ms(started),
-                            failover_from: first_failed_provider,
-                            attempt_count: attempts,
-                            status: "failed".to_string(),
-                        };
-                        self.record_telemetry(telemetry);
+                        self.record_telemetry(turn.telemetry(
+                            &provider_name,
+                            &entry.model,
+                            "failed",
+                        ));
                         return Err(err);
                     }
 
-                    if first_failed_provider.is_none() {
-                        first_failed_provider = Some(provider_name);
+                    if turn.first_failed.is_none() {
+                        turn.first_failed = Some(provider_name);
                     }
-                    last_err = Some(err);
+                    turn.last_err = Some(err);
                 }
             }
         }
-
-        self.record_telemetry(PoolTurnTelemetry {
-            provider: last_provider,
-            model: last_model,
-            latency_ms: elapsed_ms(started),
-            failover_from: first_failed_provider,
-            attempt_count: attempts,
-            status: "failed".to_string(),
-        });
-        Err(last_err
-            .unwrap_or_else(|| LlmError::InvalidResponse("all LLM profiles failed".to_string())))
+        self.conclude(turn)
     }
 
     /// Complete a streaming turn with live SSE token deltas, safe-window failover
     /// (never failing over after the first token chunk is emitted), and exact telemetry.
+    /// A refusal is only known once the reply is in, so its text has already gone to
+    /// `on_chunk`; the chunks of the next profile follow under its own name.
     pub async fn complete_streaming(
         &self,
         messages: &[AgentMessage],
         tools: &[ToolSchema],
         on_chunk: Option<StreamCallback>,
     ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
-        let started = Instant::now();
-        let client = match self.configured_client() {
-            Ok(client) => client,
-            Err(err) => {
-                self.record_telemetry(PoolTurnTelemetry {
-                    provider: "unconfigured".to_string(),
-                    model: "unconfigured".to_string(),
-                    latency_ms: elapsed_ms(started),
-                    failover_from: None,
-                    attempt_count: 0,
-                    status: "failed".to_string(),
-                });
-                return Err(err);
-            }
-        };
-        let candidates = self.enabled_candidates(now_ms());
-        if candidates.is_empty() {
-            let err =
-                LlmError::InvalidResponse("no enabled LLM profiles configured in pool".to_string());
-            self.record_telemetry(PoolTurnTelemetry {
-                provider: "unconfigured".to_string(),
-                model: "unconfigured".to_string(),
-                latency_ms: elapsed_ms(started),
-                failover_from: None,
-                attempt_count: 0,
-                status: "failed".to_string(),
-            });
-            return Err(err);
-        }
+        let mut turn = TurnState::new();
+        let (client, candidates) = self.begin(&turn)?;
+        let mut pending: VecDeque<LlmPoolEntry> = candidates.into();
 
-        let mut last_err: Option<LlmError> = None;
-        let mut first_failed_provider: Option<String> = None;
-        let mut attempts = 0_usize;
-        let mut last_provider = String::new();
-        let mut last_model = String::new();
-
-        for entry in candidates {
-            attempts = attempts.saturating_add(1);
+        while let Some(entry) = pending.pop_front() {
+            turn.attempts = turn.attempts.saturating_add(1);
             let provider_name = entry_provider_label(&entry);
-            last_provider = provider_name.clone();
-            last_model = entry.model.clone();
+            turn.last_provider.clone_from(&provider_name);
+            turn.last_model.clone_from(&entry.model);
 
-            let profile = ModelProfile {
-                id: entry.id.clone(),
-                provider: entry.provider,
-                base_url: entry.base_url.clone(),
-                model: entry.model.clone(),
-                limits_override: entry.limits_override,
-            };
+            let profile = entry.profile();
 
             match stream_http_completion(
                 client,
@@ -1255,15 +1353,25 @@ impl LlmPool {
             .await
             {
                 Ok(resp) => {
-                    self.breakers.record_success(&entry.id);
-                    let telemetry = PoolTurnTelemetry {
-                        provider: provider_name,
-                        model: entry.model,
-                        latency_ms: elapsed_ms(started),
-                        failover_from: first_failed_provider,
-                        attempt_count: attempts,
-                        status: "ok".to_string(),
+                    let ask = Ask {
+                        messages,
+                        tools,
+                        replayable: !(on_chunk.is_some() && !resp.content.is_empty()),
                     };
+                    let (resp, status) = match self.screen(
+                        &entry,
+                        &provider_name,
+                        resp,
+                        &ask,
+                        &mut turn,
+                        &mut pending,
+                    ) {
+                        Screened::Answer(resp) => (resp, "ok"),
+                        Screened::Refused(resp) => (resp, "refused"),
+                        Screened::Retry => continue,
+                    };
+                    self.breakers.record_success(&entry.id);
+                    let telemetry = turn.telemetry(&provider_name, &entry.model, status);
                     self.record_telemetry(telemetry.clone());
                     return Ok((resp, telemetry));
                 }
@@ -1273,47 +1381,90 @@ impl LlmPool {
                     if emitted_any {
                         // Safe window closed: at least one token chunk was already emitted.
                         // Never silently replay on another provider.
-                        self.record_telemetry(PoolTurnTelemetry {
-                            provider: provider_name,
-                            model: entry.model,
-                            latency_ms: elapsed_ms(started),
-                            failover_from: first_failed_provider,
-                            attempt_count: attempts,
-                            status: "aborted_mid_stream".to_string(),
-                        });
+                        self.record_telemetry(turn.telemetry(
+                            &provider_name,
+                            &entry.model,
+                            "aborted_mid_stream",
+                        ));
                         return Err(error);
                     }
 
                     if !is_retryable_failover_error(&error) {
-                        self.record_telemetry(PoolTurnTelemetry {
-                            provider: provider_name,
-                            model: entry.model,
-                            latency_ms: elapsed_ms(started),
-                            failover_from: first_failed_provider,
-                            attempt_count: attempts,
-                            status: "failed".to_string(),
-                        });
+                        self.record_telemetry(turn.telemetry(
+                            &provider_name,
+                            &entry.model,
+                            "failed",
+                        ));
                         return Err(error);
                     }
 
-                    if first_failed_provider.is_none() {
-                        first_failed_provider = Some(provider_name);
+                    if turn.first_failed.is_none() {
+                        turn.first_failed = Some(provider_name);
                     }
-                    last_err = Some(error);
+                    turn.last_err = Some(error);
                 }
             }
         }
+        self.conclude(turn)
+    }
+}
 
-        self.record_telemetry(PoolTurnTelemetry {
-            provider: last_provider,
-            model: last_model,
-            latency_ms: elapsed_ms(started),
-            failover_from: first_failed_provider,
-            attempt_count: attempts,
-            status: "failed".to_string(),
-        });
-        Err(last_err
-            .unwrap_or_else(|| LlmError::InvalidResponse("all LLM profiles failed".to_string())))
+/// What a reply is judged against.
+struct Ask<'a> {
+    messages: &'a [AgentMessage],
+    tools: &'a [ToolSchema],
+    /// Nothing of the reply has reached the caller, so another profile may answer instead.
+    replayable: bool,
+}
+
+enum Screened {
+    Answer(LlmTurnResponse),
+    /// A refusal that is the answer: it was streamed already, so no other model replaces it.
+    Refused(LlmTurnResponse),
+    Retry,
+}
+
+/// The most turns of one run that a refusal may hand to another provider. A model that
+/// declines again and again is not asked to be overridden again and again.
+pub const MAX_REFUSAL_FAILOVERS_PER_RUN: usize = 2;
+
+/// What one pool turn has gone through so far.
+struct TurnState {
+    started: Instant,
+    attempts: usize,
+    first_failed: Option<String>,
+    last_provider: String,
+    last_model: String,
+    last_err: Option<LlmError>,
+    refusals: Vec<RefusalRecord>,
+    /// The latest refused reply with the provider and model that wrote it.
+    refused: Option<(LlmTurnResponse, String, String)>,
+}
+
+impl TurnState {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            attempts: 0,
+            first_failed: None,
+            last_provider: String::new(),
+            last_model: String::new(),
+            last_err: None,
+            refusals: Vec::new(),
+            refused: None,
+        }
+    }
+
+    fn telemetry(&self, provider: &str, model: &str, status: &str) -> PoolTurnTelemetry {
+        PoolTurnTelemetry {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            latency_ms: elapsed_ms(self.started),
+            failover_from: self.first_failed.clone(),
+            attempt_count: self.attempts,
+            status: status.to_string(),
+            refusals: self.refusals.clone(),
+        }
     }
 }
 
@@ -1365,14 +1516,36 @@ impl LlmBackend for LlmPool {
         self.last_telemetry()
     }
 
-    /// The smallest window among the enabled profiles: any of them may serve the next turn.
+    /// The smallest window among the enabled profiles that serve the pool's role: any of them
+    /// may serve the next turn.
     fn limits(&self) -> ModelLimits {
-        self.profiles
-            .iter()
-            .filter(|p| p.enabled)
-            .map(LlmPoolEntry::limits)
-            .min_by_key(|l| l.context_tokens)
+        let smallest = |serving_only: bool| {
+            self.profiles
+                .iter()
+                .filter(|p| {
+                    p.enabled && (!serving_only || p.profile().check_role(self.role).is_ok())
+                })
+                .map(LlmPoolEntry::limits)
+                .min_by_key(|l| l.context_tokens)
+        };
+        smallest(true)
+            .or_else(|| smallest(false))
             .unwrap_or(ModelLimits::DEFAULT)
+    }
+
+    /// Serves `role` when any enabled profile can; the others are skipped per turn.
+    fn check_role(&self, role: ModelRole) -> Result<(), String> {
+        let mut reasons = Vec::new();
+        for p in self.profiles.iter().filter(|p| p.enabled) {
+            match p.profile().check_role(role) {
+                Ok(()) => return Ok(()),
+                Err(e) => reasons.push(e.to_string()),
+            }
+        }
+        if reasons.is_empty() {
+            reasons.push("no enabled LLM profiles configured in pool".to_string());
+        }
+        Err(reasons.join("; "))
     }
 }
 
@@ -1420,7 +1593,9 @@ fn is_request_scoped_client_error(err: &LlmError) -> bool {
             .status()
             .is_some_and(|s| matches!(s.as_u16(), 400 | 404 | 413 | 422)),
         LlmError::ContextOverflow(_) => true,
-        LlmError::InvalidBaseUrl(_) | LlmError::InvalidResponse(_) => false,
+        LlmError::InvalidBaseUrl(_) | LlmError::InvalidResponse(_) | LlmError::Unsuitable(_) => {
+            false
+        }
     }
 }
 
@@ -1436,7 +1611,8 @@ fn is_retryable_failover_error(err: &LlmError) -> bool {
         // The same request overflows on every profile of the pool; the loop shrinks it.
         LlmError::InvalidBaseUrl(_)
         | LlmError::InvalidResponse(_)
-        | LlmError::ContextOverflow(_) => false,
+        | LlmError::ContextOverflow(_)
+        | LlmError::Unsuitable(_) => false,
     }
 }
 
@@ -1601,6 +1777,7 @@ mod tests {
                     enabled: true,
                     priority: 1,
                     limits_override: None,
+                    capabilities: crate::llm::ModelCapabilities::default(),
                 },
                 LlmPoolEntry {
                     id: "backup".to_string(),
@@ -1612,6 +1789,7 @@ mod tests {
                     enabled: true,
                     priority: 2,
                     limits_override: None,
+                    capabilities: crate::llm::ModelCapabilities::default(),
                 },
             ],
             breakers.clone(),
@@ -1650,6 +1828,7 @@ mod tests {
             enabled: true,
             priority: 1,
             limits_override: None,
+            capabilities: crate::llm::ModelCapabilities::default(),
         };
         let dbg = format!("{entry:?}");
         assert!(!dbg.contains("sk-ant-secret-9999"));
@@ -1711,6 +1890,7 @@ mod tests {
                     enabled: true,
                     priority: 1,
                     limits_override: None,
+                    capabilities: crate::llm::ModelCapabilities::default(),
                 },
                 LlmPoolEntry {
                     id: "healthy-backup".to_string(),
@@ -1722,6 +1902,7 @@ mod tests {
                     enabled: true,
                     priority: 2,
                     limits_override: None,
+                    capabilities: crate::llm::ModelCapabilities::default(),
                 },
             ],
             breakers.clone(),
@@ -1788,6 +1969,7 @@ mod tests {
                 enabled: true,
                 priority: 1,
                 limits_override: None,
+                capabilities: crate::llm::ModelCapabilities::default(),
             }],
             BreakerRegistry::new(),
         );

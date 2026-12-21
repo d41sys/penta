@@ -38,6 +38,7 @@ impl NativeEngine for DesyncProbe {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web"]),
             targets: vec![TargetParam {
                 name: "urls".to_string(),
                 kind: TargetKind::Url,

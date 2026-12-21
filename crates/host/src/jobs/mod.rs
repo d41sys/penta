@@ -9,6 +9,7 @@ mod queue;
 mod runner;
 pub mod schedule;
 pub mod service;
+mod swarm_job;
 mod watch;
 
 use std::collections::{BTreeMap, HashMap};

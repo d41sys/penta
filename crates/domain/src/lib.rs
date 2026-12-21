@@ -22,6 +22,7 @@ pub mod har;
 pub mod headers;
 pub mod hosts;
 pub mod http_pcap;
+pub mod iac;
 pub mod identity_graph;
 pub mod js_deobf;
 pub mod monitor;
@@ -36,6 +37,7 @@ pub mod review;
 pub mod session;
 pub mod static_re;
 pub mod store;
+pub mod supply;
 pub mod triage;
 pub mod wasm_re;
 pub mod workspace;
@@ -341,6 +343,7 @@ mod tests {
                 "0033_finding_review_and_agent_tree",
                 "0034_job_taint",
                 "0035_poc",
+                "0040_agent_node_resume",
             ]
         );
 

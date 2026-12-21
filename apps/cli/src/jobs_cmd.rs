@@ -52,6 +52,9 @@ pub struct JobArgs {
     pub approval_mode: Option<String>,
     #[arg(long)]
     pub max_turns: Option<u32>,
+    /// Run a coordinator with specialist agents instead of one agent (`act` mode).
+    #[arg(long)]
+    pub swarm: bool,
 }
 
 #[derive(Debug, Args)]
@@ -207,6 +210,7 @@ fn spec(args: JobArgs) -> Result<JobSpecWire, String> {
         parent_id: None,
         max_turns: args.max_turns,
         watch_id: None,
+        swarm: args.swarm,
     })
 }
 

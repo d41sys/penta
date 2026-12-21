@@ -425,3 +425,199 @@ async fn a_replayed_binary_body_keeps_its_bytes_and_a_missing_blob_is_reported()
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+fn scratch(name: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("penta-fp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn products(out: &plugins::ToolOutput) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let v: Value = serde_json::from_str(&out.text)?;
+    assert_eq!(v["findings_created"], 0);
+    Ok(v["products"].as_array().cloned().unwrap_or_default())
+}
+
+#[tokio::test]
+async fn fingerprint_target_turns_banners_into_hypotheses_and_never_into_findings() -> TestResult {
+    use agent::knowledge::snapshot::{build_from_feeds, read_feed_dir};
+    let ws = scratch("hyp")?;
+    let feeds = read_feed_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/snapshot"),
+    )?;
+    build_from_feeds(&ws.join("intel/snapshot"), &feeds, &[], 1_700_000_000_000)?;
+
+    let fx = Fixture::new()?;
+    let policy = lab_scope();
+    let mut cx = fx.cx(&policy, false);
+    cx.workspace = Some(ws.as_path());
+    let host = NativeTools::new();
+    let args = json!({
+        "url": "https://shop.example/",
+        "headers": { "Server": "Apache/2.4.49 (Unix)", "X-Powered-By": "PHP/8.1.2" },
+        "evidence": [{ "source": "banner", "value": "SSH-2.0-OpenSSH_8.2p1 Ubuntu-4ubuntu0.5", "endpoint": "shop.example:22" }]
+    });
+
+    let out = host.call("fingerprint_target", &args, &cx).await?;
+    let rows = products(&out)?;
+    assert_eq!(rows.len(), 3, "{}", out.text);
+    let apache = rows
+        .iter()
+        .find(|r| r["product"] == "http_server")
+        .ok_or("apache")?;
+    assert_eq!(
+        apache["cpe"],
+        "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"
+    );
+    let cves: Vec<&str> = apache["candidates"]
+        .as_array()
+        .ok_or("candidates")?
+        .iter()
+        .filter_map(|c| c["cve"].as_str())
+        .collect();
+    assert_eq!(
+        cves.first(),
+        Some(&"CVE-2021-41773"),
+        "KEV with a public exploit ranks first: {cves:?}"
+    );
+    assert!(cves.contains(&"CVE-2021-42013"));
+    assert!(
+        !cves.contains(&"CVE-2017-9798"),
+        "fixed in 2.4.28: {cves:?}"
+    );
+    let ssh = rows
+        .iter()
+        .find(|r| r["product"] == "openssh")
+        .ok_or("ssh")?;
+    assert_eq!(ssh["distro_build"], "Ubuntu");
+    assert_eq!(
+        ssh["candidates"].as_array().ok_or("ssh candidates")?.len(),
+        2
+    );
+    assert_eq!(ssh["endpoint"], "shop.example:22");
+
+    let hyps = fx.store.list_hypotheses()?;
+    let first = hyps
+        .iter()
+        .find(|h| h.id == "cve-cve-2021-41773-http_server")
+        .ok_or("hypothesis")?;
+    assert_eq!(first.status, "open");
+    assert!(
+        first.hypothesis.contains("Unconfirmed")
+            && first.hypothesis.contains("https://shop.example/")
+    );
+    assert_eq!(
+        hyps.len(),
+        4,
+        "two apache and two openssh candidates: {hyps:?}"
+    );
+    assert!(
+        fx.store.list_findings()?.is_empty(),
+        "a version match is not a finding"
+    );
+
+    // A second call keeps the ledger as it is, and a closed hypothesis stays closed.
+    let mut closed = first.clone();
+    closed.status = "refuted".into();
+    closed.close_reason = "patched build".into();
+    fx.store.upsert_hypothesis(&closed)?;
+    let again = host.call("fingerprint_target", &args, &cx).await?;
+    let v: Value = serde_json::from_str(&again.text)?;
+    assert_eq!(v["hypotheses"]["created"], 0);
+    assert_eq!(fx.store.list_hypotheses()?.len(), 4);
+    assert!(again.text.contains("hypothesis already refuted"));
+    std::fs::remove_dir_all(ws)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fingerprint_target_without_a_snapshot_or_a_version_selects_no_cve() -> TestResult {
+    let fx = Fixture::new()?;
+    let policy = lab_scope();
+    let cx = fx.cx(&policy, false);
+    let host = NativeTools::new();
+
+    let no_snapshot = host
+        .call(
+            "fingerprint_target",
+            &json!({ "headers": { "Server": "Apache/2.4.49" } }),
+            &cx,
+        )
+        .await?;
+    let rows = products(&no_snapshot)?;
+    assert_eq!(
+        rows[0]["cpe"],
+        "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"
+    );
+    assert!(
+        rows[0]["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("penta intel sync"))
+    );
+
+    let bare = host
+        .call(
+            "fingerprint_target",
+            &json!({ "headers": { "Server": "nginx" } }),
+            &cx,
+        )
+        .await?;
+    let rows = products(&bare)?;
+    assert_eq!(rows[0]["confidence"], "product_only");
+    assert!(
+        rows[0]["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("no usable version"))
+    );
+
+    let unknown = host
+        .call(
+            "fingerprint_target",
+            &json!({ "headers": { "Server": "mystery" } }),
+            &cx,
+        )
+        .await?;
+    assert!(unknown.text.contains("no known product"));
+    assert!(matches!(
+        host.call("fingerprint_target", &json!({}), &cx).await,
+        Err(ToolError::InvalidArguments(_))
+    ));
+    assert!(fx.store.list_hypotheses()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fingerprint_target_reports_a_snapshot_that_fails_verification_instead_of_calling_it_missing()
+-> TestResult {
+    use agent::knowledge::snapshot::{build_from_feeds, read_feed_dir};
+    let ws = scratch("tamper")?;
+    let feeds = read_feed_dir(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/snapshot"),
+    )?;
+    let dir = ws.join("intel/snapshot");
+    build_from_feeds(&dir, &feeds, &[], 1)?;
+    let mut data = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("intel.sqlite"))?;
+    std::io::Write::write_all(&mut data, b"x")?;
+
+    let fx = Fixture::new()?;
+    let policy = lab_scope();
+    let mut cx = fx.cx(&policy, false);
+    cx.workspace = Some(ws.as_path());
+    let outcome = NativeTools::new()
+        .call(
+            "fingerprint_target",
+            &json!({ "headers": { "Server": "Apache/2.4.49" } }),
+            &cx,
+        )
+        .await;
+    assert!(
+        matches!(&outcome, Err(ToolError::Failed(m)) if m.contains("cannot be used") && m.contains("not intact")),
+        "{outcome:?}"
+    );
+    assert!(fx.store.list_hypotheses()?.is_empty());
+    std::fs::remove_dir_all(ws)?;
+    Ok(())
+}

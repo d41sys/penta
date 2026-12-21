@@ -355,7 +355,7 @@ pub(crate) fn ingest_osv_json(
                     asset_id: Some(pkg_id.clone()),
                     location: vec![pkg_id.clone(), source.to_string()],
                     summary: format!(
-                        "OSV advisory `{id}`{} affects `{name}` {version} ({ecosystem}) in `{source}`; fixed in {}.{}",
+                        "OSV advisory `{id}`{} affects `{name}` {version} ({ecosystem}) in `{source}`; fixed in {}.{} {}",
                         if aliases.is_empty() {
                             String::new()
                         } else {
@@ -363,6 +363,7 @@ pub(crate) fn ingest_osv_json(
                         },
                         fixed.as_deref().unwrap_or("no known version"),
                         if patched { " Installed version is at or beyond the distro fix: patched-by-backport." } else { "" },
+                        domain::supply::fix_marker(fixed.as_deref()),
                     ),
                 })?;
             }
@@ -426,6 +427,8 @@ pub(crate) fn ingest_cyclonedx_json(
                 "component_type": sanitize_untrusted_text(text(component, "type").unwrap_or("library")),
                 "sbom_spec_version": sanitize_untrusted_text(spec_version),
                 "source": "cyclonedx",
+                "licenses": cyclonedx_licenses(component),
+                "hash": cyclonedx_hash(component),
             }),
         })?;
         count += 1;
@@ -459,6 +462,116 @@ pub(crate) fn ingest_cyclonedx_json(
     );
     tally.coverage("cyclonedx", &surface, "Software Inventory", 0, count)?;
     tally.finish("cyclonedx")
+}
+
+fn cyclonedx_licenses(component: &Value) -> Vec<String> {
+    component
+        .get("licenses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            text(l, "expression").or_else(|| {
+                l.get("license")
+                    .and_then(|x| text(x, "id").or_else(|| text(x, "name")))
+            })
+        })
+        .map(sanitize_untrusted_text)
+        .collect()
+}
+
+/// The first hash of a component, as `{alg, content}`.
+fn cyclonedx_hash(component: &Value) -> Value {
+    component
+        .get("hashes")
+        .and_then(Value::as_array)
+        .and_then(|h| h.first())
+        .and_then(|h| Some(json!({ "alg": text(h, "alg")?, "content": text(h, "content")? })))
+        .unwrap_or(Value::Null)
+}
+
+// ---- SPDX -----------------------------------------------------------------------------------
+
+pub(crate) fn ingest_spdx_json(
+    raw: &str,
+    store: &WorkspaceStore,
+    ts: i64,
+) -> Result<ScanIngestionReport, String> {
+    let sbom = domain::supply::sbom::parse_spdx(raw)?;
+    let mut tally = Tally::new(store, ts, ScanFormat::SpdxJson.as_str());
+    let mut by_ref: BTreeMap<&str, String> = BTreeMap::new();
+    let mut count = 0usize;
+    for c in &sbom.components {
+        if !tally.take_record() {
+            break;
+        }
+        let name = sanitize_untrusted_text(&c.name);
+        let version = sanitize_untrusted_text(&c.version);
+        let purl = c
+            .purl
+            .as_deref()
+            .map(|p| sanitize_untrusted_text(p.split('?').next().unwrap_or(p)));
+        let id = purl
+            .clone()
+            .unwrap_or_else(|| format!("pkg:sbom/{name}@{version}"));
+        by_ref.insert(c.reference.as_str(), id.clone());
+        let label = if version.is_empty() {
+            name.clone()
+        } else {
+            format!("{name}@{version}")
+        };
+        tally.asset(&AssetNode {
+            id,
+            kind: AssetKind::PackageDependency,
+            label,
+            metadata: json!({
+                "name": name,
+                "version": version,
+                "purl": purl,
+                "licenses": c.licenses.iter().map(|l| sanitize_untrusted_text(l)).collect::<Vec<_>>(),
+                "hash": c.hash.as_ref().map(|(alg, content)| json!({ "alg": alg, "content": content })),
+                "source": "spdx",
+            }),
+        })?;
+        count += 1;
+    }
+    for (from, to) in &sbom.dependencies {
+        let (Some(from), Some(to)) = (by_ref.get(from.as_str()), by_ref.get(to.as_str())) else {
+            continue;
+        };
+        if !tally.take_record() {
+            break;
+        }
+        tally.edge(from, to, "depends_on")?;
+    }
+    let surface = format!("sbom:{}", sanitize_untrusted_text(&sbom.name));
+    tally.coverage("spdx", &surface, "Software Inventory", 0, count)?;
+    tally.finish("spdx")
+}
+
+// ---- OpenVEX --------------------------------------------------------------------------------
+
+pub(crate) fn ingest_openvex_json(
+    raw: &str,
+    store: &WorkspaceStore,
+    ts: i64,
+) -> Result<ScanIngestionReport, String> {
+    let statements = domain::supply::vex::parse_openvex(raw)?;
+    let applied = domain::supply::vex::apply_statements(store, &statements)
+        .map_err(|e| format!("OpenVEX: {e}"))?;
+    let mut tally = Tally::new(store, ts, ScanFormat::OpenVexJson.as_str());
+    tally.coverage(
+        "openvex",
+        "vex",
+        "Vulnerability Exploitability",
+        applied.unmatched,
+        applied.statements.saturating_sub(applied.unmatched),
+    )?;
+    let mut report = tally.finish("openvex")?;
+    // The statements change findings that exist already; nothing is added, so the number of
+    // findings a document touched is reported in the deduplicated count.
+    report.findings_deduplicated = applied.findings_updated;
+    Ok(report)
 }
 
 // ---- JavaScript bundles ---------------------------------------------------------------------

@@ -7,6 +7,7 @@ pub mod approval;
 pub mod autonomous;
 pub mod budget;
 pub mod compaction;
+pub mod cpe_map;
 pub mod cti_refresh;
 pub mod cve_advisory;
 pub mod evidence;
@@ -18,20 +19,26 @@ pub mod ingest;
 mod ingest_inventory;
 mod ingest_posture;
 mod ingest_sink;
+mod ingest_trivy;
+pub mod injection_bench;
 pub mod knowledge;
 pub mod lab_catalog;
+pub mod lab_import;
 pub mod ledger;
 pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
 pub mod minimize;
+pub mod poc_fetch;
 pub mod poc_intake;
 pub mod pool;
 pub mod pricing;
 pub mod proof_gate;
+pub mod refusal;
 pub mod refute;
 pub mod repro;
 pub mod routing;
+pub mod sca;
 pub mod self_debug;
 pub mod side_question;
 pub mod skill_packages;
@@ -63,16 +70,17 @@ pub use autonomous::{
     FINISH_GOAL_TOOL, FinishReason, HttpLlmBackend, LlmBackend, LlmTurnResponse,
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
-    RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
-    ToolApproval, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
+    RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, SEARCH_TOOLS_TOOL, StopReason,
+    TokenUsage, ToolApproval, ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
     compute_remote_mcp_tool_pin_sha256, effect_ask_reason, estimate_request_tokens,
     frame_untrusted_mcp_output, preview_request, qualified_remote_mcp_tool_name, request_body,
     retest_poc_input_schema, run_autonomous_loop, run_autonomous_loop_with_options,
     run_autonomous_loop_with_vault, tool_effect, tool_reaches_target, verify_poc_input_schema,
+    verify_poc_input_schema_http_only,
 };
 pub use budget::{
-    BudgetKind, BudgetLimits, CallGate, Clock, JobBudget, ManualClock, OnLimit, Spent, SystemClock,
-    Verdict,
+    BUDGET_WARNING_LEVELS, BudgetKind, BudgetLimits, CallGate, Clock, JobBudget, ManualClock,
+    OnLimit, Spent, SystemClock, Verdict, budget_warning,
 };
 pub use compaction::CompactionReport;
 pub use cti_refresh::{
@@ -111,27 +119,29 @@ pub use lesson_gate::{
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
 pub use llm::{
-    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ModelRouter,
-    ReasoningEffort, TaskTier,
+    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelCapabilities, ModelLimits, ModelProfile,
+    ModelRouter, ReasoningEffort,
 };
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use pool::{
     AgentStreamChunk, BreakerRegistry, BreakerStatus, LlmPool, LlmPoolEntry, MAX_SSE_CHUNKS,
-    MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
+    MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, RefusalRecord, SseStreamParser,
+    StreamCallback,
 };
 pub use pricing::{Price, price_for};
 pub use proof_gate::{
     DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedProof, ParsedSubmission,
     parse_retest, parse_submission, submit_finding,
 };
+pub use refusal::{Refusal, RefusalKind, detect_refusal};
 pub use refute::{
     EvidenceItem, PocSpec, REFUTE_POLICY_KV, RefutationPacket, RefuteError, RefuteOptions,
     RefutePolicy, RefuterConfig, ReviewError, SUBMIT_VERDICT_TOOL, SubmittedVerdict, build_packet,
     record_failed_review, refute_finding, review_stored_finding,
 };
 pub use routing::{
-    BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
-    ProposalState, SessionBranch, SessionBranchTree,
+    BranchError, BranchTurn, MIN_AGENT_CONTEXT_TOKENS, ModelRole, ModelRoleRouting,
+    PlaybookRefinementProposal, ProposalState, RoleError, SessionBranch, SessionBranchTree,
 };
 pub use self_debug::{
     ASSISTANT_MEMORY_DIR, AppDiagnosticSnapshot, AssistantMemoryStore, AssistantPrefs,
@@ -149,9 +159,9 @@ pub use skill_packages::{
     remove_skill_package, set_skill_package_enabled,
 };
 pub use skills::{
-    InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,
-    list_playbook_skills, list_skill_files, read_skill_companion, remove_skill_folder,
-    save_playbook_skill,
+    InstalledSkillFolder, MIN_PLAYBOOK_MATCH, PlaybookSkill, install_skill_folder,
+    is_builtin_skill_id, list_playbook_skills, list_skill_files, rank_playbooks,
+    read_skill_companion, remove_skill_folder, save_playbook_skill,
 };
 pub use specialists::{builtin_profiles, delegable};
 pub use swarm::{
@@ -407,6 +417,7 @@ mod tests {
                 base_url: format!("http://{llm_addr}/v1/chat/completions"),
                 model: "gpt-test".to_string(),
                 limits_override: None,
+                capabilities: crate::llm::ModelCapabilities::default(),
             },
             Some("sk-test".to_string()),
         );

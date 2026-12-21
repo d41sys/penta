@@ -807,6 +807,9 @@ async fn run_attempt(
                 }
                 AgentRunEvent::Tainted { .. } | AgentRunEvent::Compacted(_) => {}
                 AgentRunEvent::Notice { message } => t.line("Notice", &message, 400),
+                AgentRunEvent::ModelRefused { model, excerpt, .. } => {
+                    t.line("Refused", &format!("{model}: {excerpt}"), 400);
+                }
                 AgentRunEvent::ToolDeferred { .. }
                 | AgentRunEvent::ApprovalResolved { .. }
                 | AgentRunEvent::WaitingApproval { .. } => {}

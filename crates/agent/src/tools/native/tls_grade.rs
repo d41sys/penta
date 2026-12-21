@@ -36,6 +36,7 @@ impl NativeEngine for TlsGrade {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web", "cloud"]),
             targets: vec![TargetParam {
                 name: "host".to_string(),
                 kind: TargetKind::Host,

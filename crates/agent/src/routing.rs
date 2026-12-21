@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::llm::ModelProfile;
+
 /// Semantic workload role used to route agent subtasks to the right LLM tier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,12 +24,80 @@ pub enum ModelRole {
 impl ModelRole {
     pub const ALL: [ModelRole; 3] = [ModelRole::Smol, ModelRole::Default, ModelRole::Reasoning];
 
+    pub const fn id(self) -> &'static str {
+        match self {
+            ModelRole::Smol => "smol",
+            ModelRole::Default => "default",
+            ModelRole::Reasoning => "reasoning",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             ModelRole::Smol => "Smol (fast)",
             ModelRole::Default => "Default",
             ModelRole::Reasoning => "Reasoning",
         }
+    }
+}
+
+/// Smallest context window, in tokens, a model needs to hold an agent loop (enforced on a
+/// window the operator stated, advisory on one from the built-in table): the system prompt,
+/// tool schemas and a few turns of tool output.
+pub const MIN_AGENT_CONTEXT_TOKENS: u64 = 32_000;
+/// Smallest window for the fast role (summaries and explanations).
+pub const MIN_SMOL_CONTEXT_TOKENS: u64 = 4_000;
+
+/// A model that cannot serve a role, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("model '{model}' cannot serve the {role} role: {reason}")]
+pub struct RoleError {
+    pub model: String,
+    pub role: &'static str,
+    pub reason: String,
+}
+
+impl ModelRole {
+    /// Whether the role runs the tool-calling agent loop.
+    #[must_use]
+    pub const fn runs_agent_loop(self) -> bool {
+        !matches!(self, ModelRole::Smol)
+    }
+}
+
+impl ModelProfile {
+    /// Checks the model against what `role` needs: tool calling and a window that holds an
+    /// agent loop for the loop roles, a small floor for the fast role.
+    ///
+    /// # Errors
+    /// The first missing capability.
+    pub fn check_role(&self, role: ModelRole) -> Result<(), RoleError> {
+        let fail = |reason: String| RoleError {
+            model: self.model.clone(),
+            role: role.id(),
+            reason,
+        };
+        let window = self.limits().context_tokens;
+        // A window read from the built-in table is a guess and only advisory; the floor holds
+        // for a window the operator typed in.
+        let stated = self.limits_override.is_some();
+        if role.runs_agent_loop() {
+            if !self.tool_calling() {
+                return Err(fail(
+                    "it does not support tool calling, which the agent loop needs".to_string(),
+                ));
+            }
+            if stated && window < MIN_AGENT_CONTEXT_TOKENS {
+                return Err(fail(format!(
+                    "its context window of {window} tokens is below the {MIN_AGENT_CONTEXT_TOKENS} the agent loop needs"
+                )));
+            }
+        } else if stated && window < MIN_SMOL_CONTEXT_TOKENS {
+            return Err(fail(format!(
+                "its context window of {window} tokens is below {MIN_SMOL_CONTEXT_TOKENS}"
+            )));
+        }
+        Ok(())
     }
 }
 

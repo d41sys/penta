@@ -26,6 +26,7 @@ re = { path = "../../crates/re" }
 remote = { path = "../../crates/remote" }
 settings = { path = "../../crates/settings" }
 workflow = { path = "../../crates/workflow" }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true

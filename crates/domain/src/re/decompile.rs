@@ -72,8 +72,41 @@ struct LoopCtx<'c> {
     body: &'c BTreeSet<usize>,
 }
 
+/// The instruction a pseudo-C line comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineSource {
+    /// The lowest instruction address the line is built from.
+    pub addr: u64,
+    /// The line is built from more than this instruction (a condition made of a compare and
+    /// the jump that tests it).
+    pub merged: bool,
+}
+
+/// Why a decompilation is not the whole function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    IndirectJump,
+    IndirectCall,
+    Untranslated,
+    OutsideCode,
+}
+
+/// A decompiled function: the lines, where each came from, and what is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decompiled {
+    pub lines: Vec<String>,
+    /// For each line the instruction it comes from; `None` for braces, labels and the signature.
+    pub sources: Vec<Option<LineSource>>,
+    /// What the pseudo-C leaves out or could not resolve, in words. Empty when nothing is.
+    pub partial_reasons: Vec<String>,
+}
+
 struct Out {
     lines: Vec<String>,
+    srcs: Vec<Option<LineSource>>,
+    /// The instruction the next [`Out::push`] is attributed to.
+    src: Option<LineSource>,
+    gaps: Vec<(Gap, u64)>,
     /// `(line index, block)` of each label placeholder.
     label_lines: Vec<(usize, usize)>,
     gotos: BTreeSet<usize>,
@@ -82,11 +115,59 @@ struct Out {
 
 impl Out {
     fn push(&mut self, depth: usize, s: String) {
+        let src = self.src;
+        self.push_with(depth, s, src);
+    }
+
+    /// A line of structure (a brace, `else`, a jump to a label) that is no instruction's text.
+    fn push_bare(&mut self, depth: usize, s: String) {
+        self.push_with(depth, s, None);
+    }
+
+    fn push_with(&mut self, depth: usize, s: String, src: Option<LineSource>) {
         if self.lines.len() >= MAX_DECOMPILE_LINES {
             self.full = true;
             return;
         }
         self.lines.push(format!("{}{s}", "    ".repeat(depth + 1)));
+        self.srcs.push(src);
+    }
+
+    fn gap(&mut self, kind: Gap, addr: u64) {
+        self.gaps.push((kind, addr));
+    }
+
+    fn reasons(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (kind, what) in [
+            (
+                Gap::IndirectJump,
+                "indirect jump(s) with unknown targets: code reached only through them is not shown",
+            ),
+            (
+                Gap::IndirectCall,
+                "indirect call(s): the callee is not resolved",
+            ),
+            (
+                Gap::Untranslated,
+                "instruction(s) without a translation, printed as __asm",
+            ),
+            (
+                Gap::OutsideCode,
+                "conditional jump(s) to a target outside the analysed code",
+            ),
+        ] {
+            let sites: Vec<u64> = self
+                .gaps
+                .iter()
+                .filter(|(k, _)| *k == kind)
+                .map(|(_, a)| *a)
+                .collect();
+            if let Some(first) = sites.iter().min() {
+                out.push(format!("{} {what} (first at {first:#x})", sites.len()));
+            }
+        }
+        out
     }
 }
 
@@ -106,6 +187,17 @@ pub fn decompile(
     fname: &str,
     r: &dyn Resolve,
 ) -> Result<Vec<String>, ReError> {
+    decompile_traced(arch, f, fname, r).map(|d| d.lines)
+}
+
+/// [`decompile`] with, for each line, the instruction it comes from, and what the output
+/// leaves out.
+pub fn decompile_traced(
+    arch: Arch,
+    f: &Function,
+    fname: &str,
+    r: &dyn Resolve,
+) -> Result<Decompiled, ReError> {
     if f.blocks.len() > MAX_DECOMPILE_BLOCKS {
         return Err(too_large(&format!(
             "{} blocks, more than {MAX_DECOMPILE_BLOCKS}",
@@ -127,6 +219,9 @@ pub fn decompile(
         emitted: vec![false; f.blocks.len()],
         out: Out {
             lines: Vec::new(),
+            srcs: Vec::new(),
+            src: None,
+            gaps: Vec::new(),
             label_lines: Vec::new(),
             gotos: BTreeSet::new(),
             full: false,
@@ -146,32 +241,51 @@ pub fn decompile(
         }
     }
     let mut lines = Vec::with_capacity(st.out.lines.len() + 4);
+    let mut sources: Vec<Option<LineSource>> = Vec::with_capacity(st.out.lines.len() + 4);
     lines.push(format!("void {fname}(void)"));
     lines.push("{".to_string());
+    sources.extend([None, None]);
     let labels: BTreeMap<usize, usize> = st.out.label_lines.iter().copied().collect();
+    let mut partial_reasons = st.out.reasons();
+    let full = st.out.full;
+    let srcs = std::mem::take(&mut st.out.srcs);
     for (i, line) in st.out.lines.into_iter().enumerate() {
         if let Some(&b) = labels.get(&i) {
             if !st.out.gotos.contains(&b) {
                 continue;
             }
             lines.push(format!("L_{:x}:", cfg.starts[b]));
+            sources.push(None);
             continue;
         }
         lines.push(line);
+        sources.push(srcs.get(i).copied().flatten());
     }
-    if st.out.full {
+    if full {
         lines.push(format!(
             "    /* output stops at {MAX_DECOMPILE_LINES} lines */"
         ));
+        sources.push(None);
+        partial_reasons.push(format!("output stops at {MAX_DECOMPILE_LINES} lines"));
     }
     if f.truncated {
         lines.push(
             "    /* the function was cut at the instruction limit; code after that is not shown */"
                 .to_string(),
         );
+        sources.push(None);
+        partial_reasons.push(
+            "the function was cut at the instruction limit; code after that is not shown"
+                .to_string(),
+        );
     }
     lines.push("}".to_string());
-    Ok(lines)
+    sources.push(None);
+    Ok(Decompiled {
+        lines,
+        sources,
+        partial_reasons,
+    })
 }
 
 fn build_cfg(f: &Function, work: &mut Work) -> Result<Cfg, ReError> {
@@ -360,7 +474,7 @@ impl State<'_> {
     fn goto(&mut self, depth: usize, b: usize) {
         self.out.gotos.insert(b);
         self.out
-            .push(depth, format!("goto L_{:x};", self.cfg.starts[b]));
+            .push_bare(depth, format!("goto L_{:x};", self.cfg.starts[b]));
     }
 
     /// Emit blocks from `b` until reaching `stops.last()`, a block already emitted, or the end.
@@ -374,11 +488,11 @@ impl State<'_> {
             }
             if let Some(l) = lp {
                 if cur == l.header && self.emitted[cur] {
-                    self.out.push(depth, "continue;".to_string());
+                    self.out.push_bare(depth, "continue;".to_string());
                     return;
                 }
                 if Some(cur) == l.exit {
-                    self.out.push(depth, "break;".to_string());
+                    self.out.push_bare(depth, "break;".to_string());
                     return;
                 }
                 if !l.body.contains(&cur) {
@@ -410,10 +524,10 @@ impl State<'_> {
                     body,
                 };
                 self.headers_open.insert(cur);
-                self.out.push(depth, "while (true) {".to_string());
+                self.out.push_bare(depth, "while (true) {".to_string());
                 let next = self.block(cur, stops, Some(&ctx), depth + 1);
                 self.seq(next, stops, Some(&ctx), depth + 1);
-                self.out.push(depth, "}".to_string());
+                self.out.push_bare(depth, "}".to_string());
                 self.headers_open.remove(&cur);
                 b = exit.filter(|&e| !self.emitted[e]);
                 if let Some(e) = exit
@@ -440,6 +554,7 @@ impl State<'_> {
         let label_at = self.out.lines.len();
         self.out.label_lines.push((label_at, cur));
         self.out.lines.push(String::new());
+        self.out.srcs.push(None);
         let blk = &f.blocks[cur];
         // The instructions are sorted by address.
         let first = f.insns.partition_point(|d| d.addr < blk.start);
@@ -477,9 +592,31 @@ impl State<'_> {
             }
             let (m, o) = &texts[i];
             if let Some(s) = statement(self.arch, m, o, d, self.r) {
+                if s.starts_with("__asm(") {
+                    self.out.gap(Gap::Untranslated, d.addr);
+                }
+                if d.flow == Flow::IndirectCall {
+                    self.out.gap(Gap::IndirectCall, d.addr);
+                }
+                self.out.src = Some(LineSource {
+                    addr: d.addr,
+                    merged: false,
+                });
                 self.out.push(depth, s);
             }
         }
+        // What follows is the block's last instruction, with the compare that feeds a
+        // conditional jump folded into its condition.
+        self.out.src = Some(match cond_src {
+            Some(i) if is_compare(self.arch, &texts[i].0) => LineSource {
+                addr: insns[i].addr,
+                merged: true,
+            },
+            _ => LineSource {
+                addr: last.addr,
+                merged: false,
+            },
+        });
         let succs = self.cfg.succs[cur].clone();
         // The blocks are sorted by start address.
         let next = |s: &Self, a: u64| -> Option<usize> { s.cfg.starts.binary_search(&a).ok() };
@@ -497,6 +634,9 @@ impl State<'_> {
                 None
             }
             Flow::IndirectJump => {
+                if self.thunk_name().is_none() {
+                    self.out.gap(Gap::IndirectJump, last.addr);
+                }
                 if let Some(name) = self.thunk_name() {
                     self.out
                         .push(depth, format!("{name}(); /* tail call through import */"));
@@ -534,15 +674,15 @@ impl State<'_> {
                         if Some(t) == merge {
                             self.out.push(depth, format!("if (!({cond})) {{"));
                             self.seq(Some(fl), &inner, lp, depth + 1);
-                            self.out.push(depth, "}".to_string());
+                            self.out.push_bare(depth, "}".to_string());
                         } else {
                             self.out.push(depth, format!("if ({cond}) {{"));
                             self.seq(Some(t), &inner, lp, depth + 1);
                             if Some(fl) != merge {
-                                self.out.push(depth, "} else {".to_string());
+                                self.out.push_bare(depth, "} else {".to_string());
                                 self.seq(Some(fl), &inner, lp, depth + 1);
                             }
-                            self.out.push(depth, "}".to_string());
+                            self.out.push_bare(depth, "}".to_string());
                         }
                         merge
                     }
@@ -553,8 +693,9 @@ impl State<'_> {
                             self.out
                                 .push(depth + 1, format!("{name}(); /* tail call */"));
                             self.out.push(depth + 1, "return;".to_string());
-                            self.out.push(depth, "}".to_string());
+                            self.out.push_bare(depth, "}".to_string());
                         } else {
+                            self.out.gap(Gap::OutsideCode, last.addr);
                             self.out.push(
                                 depth,
                                 format!("if ({cond}) goto *({lo}); /* target outside code */"),
@@ -565,7 +706,7 @@ impl State<'_> {
                     (Some(t), None) => {
                         self.out.push(depth, format!("if ({cond}) {{"));
                         self.seq(Some(t), stops, lp, depth + 1);
-                        self.out.push(depth, "}".to_string());
+                        self.out.push_bare(depth, "}".to_string());
                         None
                     }
                     (None, None) => None,

@@ -261,6 +261,7 @@ async fn send_http(
             .collect(),
         body: resp.body.clone(),
         elapsed: std::time::Duration::from_millis(resp.duration_ms),
+        callbacks: Vec::new(),
     };
     let fired = oracle
         .evaluate(&obs)
@@ -349,7 +350,7 @@ enum Ran {
 async fn run_process(
     env: &ReproEnv<'_>,
     poc: &PocArtifact,
-    target: &RunningTarget,
+    base: &str,
     mode: RunMode,
     oracle: &PocOracle,
 ) -> Result<Ran, ReproError> {
@@ -361,7 +362,6 @@ async fn run_process(
     }
     let dir = env.work_dir.join(format!("{}-{}", poc.id, mode.as_str()));
     std::fs::create_dir_all(&dir).map_err(|e| ReproError::Invalid(e.to_string()))?;
-    let base = target.base_url(None).unwrap_or_default();
     // This run's proxy identity, registered until the function returns.
     let mut identity: Option<proxy::poc_identity::PocIdentity> = None;
     let (program, args, allow_network, proxy_only, extra_env): Launch = match poc.kind {
@@ -396,7 +396,7 @@ async fn run_process(
                 true,
                 true,
                 vec![
-                    ("PENTA_TARGET", base.clone()),
+                    ("PENTA_TARGET", base.to_string()),
                     ("PENTA_MODE", mode.as_str().to_string()),
                     ("HTTP_PROXY", proxy_with_identity.clone()),
                     ("http_proxy", proxy_with_identity.clone()),
@@ -467,7 +467,7 @@ async fn run_process(
     // process cannot write: for a crash input, the signal the operating system saw; for a
     // script, an exchange its own proxy identity recorded whose response satisfies the
     // `confirm` oracle.
-    let exchanges = exchanges_since(env.store, before, &base);
+    let exchanges = exchanges_since(env.store, before, base);
     drop(identity);
     let os_signal = poc.kind == PocKind::Crash
         && matches!(
@@ -577,6 +577,7 @@ fn recorded_observation(blobs: &BlobStore, rec: &TrafficRecord) -> Observation {
             .collect(),
         body,
         elapsed: std::time::Duration::ZERO,
+        callbacks: Vec::new(),
     }
 }
 
@@ -626,6 +627,84 @@ fn classify(
         },
         _ => ReproStatus::NotReproduced { runs: n },
     }
+}
+
+enum ProcessRuns {
+    Done {
+        attacks: Vec<RunLog>,
+        control: RunLog,
+    },
+    Blocked {
+        reason: String,
+        attacks: Vec<RunLog>,
+    },
+}
+
+/// `runs` attack runs and one control run of a process PoC.
+async fn process_runs(
+    env: &ReproEnv<'_>,
+    poc: &PocArtifact,
+    base: &str,
+    oracle: &PocOracle,
+    runs: u8,
+) -> Result<ProcessRuns, ReproError> {
+    let mut attacks = Vec::new();
+    for _ in 0..runs {
+        match run_process(env, poc, base, RunMode::Attack, oracle).await? {
+            Ran::Done(log) => attacks.push(log),
+            Ran::Blocked(reason) => return Ok(ProcessRuns::Blocked { reason, attacks }),
+        }
+    }
+    match run_process(env, poc, base, RunMode::Control, oracle).await? {
+        Ran::Done(control) => Ok(ProcessRuns::Done { attacks, control }),
+        Ran::Blocked(reason) => Ok(ProcessRuns::Blocked { reason, attacks }),
+    }
+}
+
+/// What a crash-input PoC run on its own, with no lab target, showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessReport {
+    pub status: ReproStatus,
+    pub runs: Vec<RunLog>,
+    pub control: Option<RunLog>,
+    pub poc_sha256: String,
+}
+
+/// Run a crash-input PoC against `env.target_binary` in the OS sandbox: `env.runs` attack runs
+/// and one control run, judged like [`reproduce`] (every run must fire, the control must not,
+/// and a run that only says it worked is not accepted). No lab target is involved; the program
+/// gets no network.
+pub async fn reproduce_process(
+    env: &ReproEnv<'_>,
+    poc: &PocArtifact,
+) -> Result<ProcessReport, ReproError> {
+    if poc.kind != PocKind::Crash {
+        return Err(ReproError::NotRunnable(
+            "only a crash input runs without a lab target",
+        ));
+    }
+    let oracle = poc.oracle.as_ref().ok_or(ReproError::NoOracle)?;
+    if !matches!(oracle, PocOracle::ProcessExit { .. }) {
+        return Err(ReproError::Invalid(
+            "a crash input needs a process oracle".into(),
+        ));
+    }
+    let runs = env.runs.clamp(1, 10);
+    let report = |status, runs, control| ProcessReport {
+        status,
+        runs,
+        control,
+        poc_sha256: poc.source_sha256.clone(),
+    };
+    Ok(match process_runs(env, poc, "", oracle, runs).await? {
+        ProcessRuns::Blocked { reason, attacks } => {
+            report(ReproStatus::ConditionBlocked { reason }, attacks, None)
+        }
+        ProcessRuns::Done { attacks, control } => {
+            let status = classify(&attacks, Some(&control), None, false);
+            report(status, attacks, Some(control))
+        }
+    })
 }
 
 /// Run `poc` against `target` and report what happened.
@@ -714,15 +793,16 @@ pub async fn reproduce(
             }
         }
         PocOracle::ProcessExit { .. } => {
-            for _ in 0..runs {
-                match run_process(env, poc, target, RunMode::Attack, oracle).await? {
-                    Ran::Done(log) => attacks.push(log),
-                    Ran::Blocked(why) => return Ok(blocked(why, attacks)),
+            let base = target.base_url(None).unwrap_or_default();
+            match process_runs(env, poc, &base, oracle, runs).await? {
+                ProcessRuns::Done {
+                    attacks: a,
+                    control: c,
+                } => {
+                    attacks = a;
+                    control = Some(c);
                 }
-            }
-            match run_process(env, poc, target, RunMode::Control, oracle).await? {
-                Ran::Done(log) => control = Some(log),
-                Ran::Blocked(why) => return Ok(blocked(why, attacks)),
+                ProcessRuns::Blocked { reason, attacks } => return Ok(blocked(reason, attacks)),
             }
         }
     }

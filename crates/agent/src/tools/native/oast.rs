@@ -49,6 +49,7 @@ impl NativeEngine for CreatePayload {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web", "api", "cloud", "ai"]),
             targets: Vec::new(),
         }
     }
@@ -107,6 +108,7 @@ impl NativeEngine for PollHits {
                 writes_workspace: false,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web", "api", "cloud", "ai"]),
             targets: Vec::new(),
         }
     }

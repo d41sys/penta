@@ -12,9 +12,9 @@ mod target;
 mod ws;
 
 pub use target::{
-    EnvFingerprint, HttpReady, ImageFingerprint, PublishedPort, Readiness, RunningTarget,
-    TargetError, TargetOptions, TargetSpec, ValidatedCompose, build_image, docker_available, reset,
-    stand_up, tear_down, validate_compose,
+    EnvFingerprint, HttpReady, ImageFingerprint, LAB_SECRET_PLACEHOLDER, PublishedPort, Readiness,
+    RunningTarget, TargetError, TargetOptions, TargetSpec, ValidatedCompose, build_image,
+    docker_available, reset, stand_up, tear_down, validate_compose,
 };
 
 use std::collections::HashMap;

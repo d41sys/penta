@@ -266,6 +266,136 @@ pub fn trace_web(
     Ok(rc)
 }
 
+/// What [`explain_poc`] was asked.
+#[derive(Debug, Clone, Copy)]
+pub struct ExplainRequest<'a> {
+    pub poc_id: &'a str,
+    /// The recorded exchange a web PoC starts from; defaults to the first one the PoC's own
+    /// reproduction recorded.
+    pub traffic_id: Option<i64>,
+    /// The program a crash PoC crashed.
+    pub binary: Option<&'a [u8]>,
+    pub finding_id: Option<&'a str>,
+    /// Prefer this built-in rule when several flows are found.
+    pub rule: Option<&'a str>,
+    /// 1 (summary), 2 (path) or 3 (every hop with its excerpt).
+    pub depth: u8,
+}
+
+/// A stored, checked root cause and its walkthrough.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explained {
+    pub root_cause: RootCause,
+    /// The id the root cause was stored under.
+    pub stored_id: i64,
+    pub walkthrough: domain::review::walkthrough::Walkthrough,
+}
+
+#[derive(Debug, Error)]
+pub enum ExplainError {
+    #[error("no PoC {0}; list them with `penta poc import`")]
+    NoPoc(String),
+    #[error("a crash PoC is explained from the program that crashes: give the binary")]
+    NeedsBinary,
+    #[error("the PoC holds no crash report to explain: {0}")]
+    NoCrashReport(String),
+    #[error("the binary cannot be analysed: {0}")]
+    Binary(String),
+    #[error(
+        "PoC {0} has no recorded exchange (reproduce it with `penta poc run`); name one with a traffic id"
+    )]
+    NoExchange(String),
+    #[error("no exchange #{0}")]
+    NoSuchExchange(i64),
+    #[error(transparent)]
+    Trace(#[from] TraceError),
+    #[error("{0}")]
+    Store(String),
+}
+
+fn store_err(e: impl std::fmt::Display) -> ExplainError {
+    ExplainError::Store(e.to_string())
+}
+
+/// Build, store and check the root cause of a stored PoC: a web PoC from a recorded exchange
+/// and the source folder, a crash PoC from its crash report and the binary that crashed. Every
+/// claim is re-checked against the evidence before the walkthrough is rendered; claims whose
+/// citation does not hold are counted in the walkthrough and left out of it. Reads files and
+/// the store only; it never contacts a target.
+pub fn explain_poc(
+    store: &domain::WorkspaceStore,
+    repo: &ConfinedRepo,
+    req: &ExplainRequest<'_>,
+    now_ms: i64,
+    cancel: &AtomicBool,
+) -> Result<Explained, ExplainError> {
+    use agent::poc_intake::{PocArtifact, PocKind};
+    use domain::review::rootcause::{CheckCtx, check_claims, trace_binary};
+
+    let row = store
+        .get_poc_artifact(req.poc_id)
+        .map_err(store_err)?
+        .ok_or_else(|| ExplainError::NoPoc(req.poc_id.to_string()))?;
+    let poc: PocArtifact = serde_json::from_str(&row.artifact_json).map_err(store_err)?;
+    let (mut rc, crash) = if poc.kind == PocKind::Crash {
+        let bytes = req.binary.ok_or(ExplainError::NeedsBinary)?;
+        let input = poc
+            .input()
+            .ok_or_else(|| ExplainError::NoCrashReport("it carries none".to_string()))?;
+        let crash = domain::crash_triage::parse_crash_trace(&String::from_utf8_lossy(&input))
+            .map_err(|e| ExplainError::NoCrashReport(e.to_string()))?;
+        let bin = domain::re::Binary::analyze(bytes.to_vec(), &domain::re::Control::default())
+            .map_err(|e| ExplainError::Binary(e.to_string()))?;
+        (trace_binary(&poc.id, &crash, &bin), Some(crash))
+    } else {
+        let id = match req.traffic_id {
+            Some(id) => id,
+            None => poc_traffic(store, &poc.id)?
+                .first()
+                .copied()
+                .ok_or_else(|| ExplainError::NoExchange(poc.id.clone()))?,
+        };
+        let traffic = store
+            .get_traffic_by_id(id)
+            .map_err(store_err)?
+            .ok_or(ExplainError::NoSuchExchange(id))?;
+        (trace_web(repo, &poc.id, &traffic, req.rule, cancel)?, None)
+    };
+    let stored_id = save_root_cause(store, &mut rc, req.finding_id, now_ms).map_err(store_err)?;
+    let text_of = |id: i64| {
+        store
+            .get_traffic_by_id(id)
+            .ok()
+            .flatten()
+            .map(|t| exchange_text(&t))
+    };
+    let checks = check_claims(
+        &rc,
+        &CheckCtx {
+            repo: Some(repo),
+            binary: req.binary,
+            crash: crash.as_ref(),
+            traffic_text: &text_of,
+        },
+    );
+    let walkthrough = domain::review::walkthrough::render(&rc, &checks, req.depth);
+    Ok(Explained {
+        root_cause: rc,
+        stored_id,
+        walkthrough,
+    })
+}
+
+/// The exchanges the PoC's own runs recorded, newest report first.
+fn poc_traffic(store: &domain::WorkspaceStore, poc_id: &str) -> Result<Vec<i64>, ExplainError> {
+    let reports = store.list_poc_reports(poc_id, "repro").map_err(store_err)?;
+    Ok(reports
+        .iter()
+        .filter_map(|r| serde_json::from_str::<agent::repro::ReproReport>(&r.report_json).ok())
+        .flat_map(|r| r.traffic_ids)
+        .collect())
+}
+
 /// Store `rc` (with its knowledge-base links) and, for a finding, bind the exchange the
 /// root cause starts from as that finding's evidence.
 pub fn save_root_cause(

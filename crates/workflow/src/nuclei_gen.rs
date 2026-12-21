@@ -85,7 +85,7 @@ pub struct NucleiTemplate {
 
 fn has_content_matcher(o: &Oracle) -> bool {
     match o {
-        Oracle::Status { .. } => false,
+        Oracle::Status { .. } | Oracle::Callback { .. } => false,
         Oracle::BodyRegex { .. } | Oracle::HeaderRegex { .. } | Oracle::TimeAtLeastMs { .. } => {
             true
         }
@@ -120,6 +120,11 @@ fn dsl(o: &Oracle, n: u8) -> Result<String, NucleiError> {
             )
         }
         Oracle::TimeAtLeastMs { ms } => format!("duration_{n} >= {}", *ms as f64 / 1000.0),
+        Oracle::Callback { .. } => {
+            return Err(NucleiError::Request(
+                "a callback oracle needs Penta's own catcher and has no template form".into(),
+            ));
+        }
         Oracle::All { oracles } => {
             let parts: Result<Vec<_>, _> = oracles.iter().map(|o| dsl(o, n)).collect();
             format!("({})", parts?.join(" && "))

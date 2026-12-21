@@ -678,6 +678,7 @@ fn reply_cap_is_at_least_8192_and_a_profile_can_raise_it() {
         base_url: "http://127.0.0.1:1/v1/chat/completions".into(),
         model: "some-unlisted-model".into(),
         limits_override,
+        capabilities: agent::ModelCapabilities::default(),
     };
     let default = HttpLlmBackend::new(profile(None), None);
     assert!(default.max_tokens >= 8192);
@@ -745,6 +746,7 @@ fn pool_entry(id: &str, addr: SocketAddr, priority: u32) -> LlmPoolEntry {
         enabled: true,
         priority,
         limits_override: None,
+        capabilities: agent::ModelCapabilities::default(),
     }
 }
 
@@ -795,6 +797,7 @@ async fn a_rate_limit_that_mentions_tokens_is_not_an_overflow() -> TestResult {
             base_url: format!("http://{addr}/v1/chat/completions"),
             model: "gpt-test".into(),
             limits_override: None,
+            capabilities: agent::ModelCapabilities::default(),
         },
         None,
     );
@@ -974,6 +977,7 @@ fn an_override_below_the_default_floor_is_sent_as_given() {
             base_url: "http://127.0.0.1:1/v1/chat/completions".into(),
             model: "gpt-4o".into(),
             limits_override: Some(limits),
+            capabilities: agent::ModelCapabilities::default(),
         },
         None,
     );
@@ -999,6 +1003,7 @@ fn an_override_below_the_default_floor_is_sent_as_given() {
         enabled: true,
         priority: 0,
         limits_override: Some(limits),
+        capabilities: agent::ModelCapabilities::default(),
     };
     assert_eq!(entry.limits(), limits);
     assert_eq!(
