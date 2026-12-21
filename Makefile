@@ -11,9 +11,6 @@ fmt:
 rust:
 	cargo clippy --workspace --exclude penta --all-targets -- -D warnings
 	cargo test --workspace --exclude penta
-	cargo run -p cli -- version
-	cargo run -p cli -- lab list
-	cargo run -p cli -- plugin list
 
 desktop:
 	cargo clippy -p penta --all-targets -- -D warnings

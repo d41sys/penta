@@ -14,12 +14,11 @@ use weft::{Align, Builtin, Cx, col, row};
 use crate::App;
 use crate::backend::approval_gate;
 use crate::backend::rest_api::RestApiStatus;
-use crate::host::{VaultRoleSummary, now_ms};
+use crate::host::{VaultRoleSummary, load_noise_profile, now_ms};
 use ui::{self, Kind, Size, Tokens, space, text};
 
 use super::prefs::{
-    load_assessment_identity, load_noise_profile, parse_origins, save_assessment_identity,
-    save_noise_profile,
+    load_assessment_identity, parse_origins, save_assessment_identity, save_noise_profile,
 };
 use settings_ui::page::{Row, controls};
 

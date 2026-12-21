@@ -21,7 +21,7 @@ use domain::{
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
 use lab::RunningLab;
-use policy::{EgressPacer, ScopePolicy, ScopeRule};
+use policy::{EgressPacer, NoiseProfile, ScopePolicy, ScopeRule};
 use proxy::oast_dns::RunningDnsCatcher;
 use proxy::oast_smtp::RunningSmtpCatcher;
 use proxy::replay::{
@@ -140,6 +140,20 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// Where Settings keeps the workspace's noise profile.
+pub(crate) const NOISE_PROFILE_KV: &str = "noise_profile";
+
+/// The noise profile saved for the workspace; Balanced when none is.
+pub(crate) fn load_noise_profile(store: &WorkspaceStore) -> NoiseProfile {
+    store
+        .get_kv(NOISE_PROFILE_KV)
+        .ok()
+        .flatten()
+        .map_or(NoiseProfile::Balanced, |raw| {
+            NoiseProfile::from_str_lossy(&raw)
+        })
+}
+
 impl Host {
     /// Open (creating its data if needed) the workspace of `folder`, as `DesktopWorkspace::open`.
     pub fn open(folder: &Path) -> Result<Host, String> {
@@ -172,6 +186,7 @@ impl Host {
         }
         let llm_breakers = BreakerRegistry::default();
         llm_breakers.load_from_store(&store);
+        let noise = load_noise_profile(&store);
         Ok(Host {
             runtime,
             name,
@@ -181,9 +196,7 @@ impl Host {
             blobs,
             bus: EventBus::new(),
             scope: Arc::new(Mutex::new(scope)),
-            pacer: Arc::new(Mutex::new(EgressPacer::from_profile(
-                policy::NoiseProfile::default(),
-            ))),
+            pacer: Arc::new(Mutex::new(EgressPacer::from_profile(noise))),
             vault: Arc::new(Mutex::new(CredentialVault::generate_ephemeral())),
             vault_roles: Arc::new(Mutex::new(Vec::new())),
             mentor: Arc::new(Mutex::new(MentorLens::new())),
