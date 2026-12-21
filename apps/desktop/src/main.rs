@@ -4,6 +4,7 @@
 mod backend;
 mod host;
 mod http_text;
+mod i18n;
 mod panes;
 #[cfg(test)]
 mod perf;
@@ -755,6 +756,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
 }
 
 fn view(app: &App, cx: &Cx) -> El<App> {
+    i18n::sync(cx);
     let t = cx.theme();
     let top = shell::top_bar(app, cx);
     let stage = shell::stage(app, cx);
@@ -1002,7 +1004,11 @@ fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
 /// Setup: themes, pacing, window, shortcuts, the UI proxy, the bus bridge and the first tab.
 fn setup(rt: &mut Runtime<App>, headless: bool) {
     rt.set_fonts(ui::fonts());
+    if let Ok(catalogs) = i18n::catalogs() {
+        rt.set_catalogs(catalogs.clone());
+    }
     let appearance = rt.state().shell.appearance;
+    rt.set_locale_override(appearance.language.locales());
     let (light, dark) = appearance.themes();
     rt.set_themes(light, dark);
     rt.set_scheme(appearance.theme.choice());

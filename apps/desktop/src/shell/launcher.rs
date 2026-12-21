@@ -56,11 +56,11 @@ impl Category {
 
     pub fn label(self) -> &'static str {
         match self {
-            Category::Traffic => "Traffic",
-            Category::Testing => "Testing",
-            Category::Review => "Review",
-            Category::Analysis => "Analysis",
-            Category::Workbench => "Workbench",
+            Category::Traffic => "shell.launcher.category_traffic",
+            Category::Testing => "shell.launcher.category_testing",
+            Category::Review => "shell.launcher.category_review",
+            Category::Analysis => "shell.launcher.category_analysis",
+            Category::Workbench => "shell.launcher.category_workbench",
         }
     }
 
@@ -138,6 +138,14 @@ impl Tool {
         }
     }
 
+    /// The key of the name `title` says in English.
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Tool::Group(g) => g.title_key(),
+            Tool::Pane(p) => p.title_key(),
+        }
+    }
+
     pub fn icon(self) -> weft::Icon {
         match self {
             Tool::Group(g) => g.icon(),
@@ -184,7 +192,7 @@ impl Tool {
     /// Whether `needle` (lowercase, not empty) names it.
     pub fn matches(self, needle: &str) -> bool {
         self.title().to_lowercase().contains(needle)
-            || self.category().label().to_lowercase().contains(needle)
+            || self.category().id().contains(needle)
             || self
                 .keywords()
                 .iter()
@@ -231,7 +239,7 @@ struct Action {
 
 impl Action {
     fn matches(&self, needle: &str) -> bool {
-        self.title.to_lowercase().contains(needle) || self.words.iter().any(|w| w.contains(needle))
+        self.id.replace('-', " ").contains(needle) || self.words.iter().any(|w| w.contains(needle))
     }
 }
 
@@ -239,13 +247,13 @@ impl Action {
 const ACTIONS: [Action; 2] = [
     Action {
         id: "new-note",
-        title: "New note",
+        title: "shell.launcher.new_note",
         words: &["note", "notes", "write", "markdown"],
         run: crate::panes::note::new_note,
     },
     Action {
         id: "workspace-note",
-        title: "Workspace note",
+        title: "shell.launcher.workspace_note",
         words: &["note", "notes", "scratch"],
         run: crate::panes::note::open_workspace_note,
     },
@@ -285,7 +293,7 @@ fn cell_w(cx: &Cx) -> f32 {
     let longest = catalog()
         .into_iter()
         .flat_map(|(_, tools)| tools)
-        .map(|tool| ui::text_w(tk.text.body.size, tool.title()))
+        .map(|tool| ui::text_w(tk.text.body.size, cx.text(tool.title_key())))
         .fold(0.0_f32, f32::max);
     let open = 2.0 * space::SM + tk.icon + space::SM + longest.ceil();
     (open + 2.0 * tk.chrome_h + space::XXS).max(CELL_MIN_W)
@@ -308,7 +316,7 @@ pub(super) fn add(app: &App, cx: &Cx, trigger: El<App>) -> El<App> {
     ui::dropdown(
         cx,
         "shell-add",
-        "Open tab or split",
+        cx.text("shell.launcher.open_tab_or_split"),
         trigger,
         app.shell.add_menu.is_open(),
     )
@@ -334,7 +342,11 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
         .map(|(c, tools)| {
             let tools = tools
                 .into_iter()
-                .filter(|tool| filter.is_empty() || tool.matches(&filter))
+                .filter(|tool| {
+                    filter.is_empty()
+                        || tool.matches(&filter)
+                        || cx.text(tool.title_key()).to_lowercase().contains(&filter)
+                })
                 .collect::<Vec<_>>();
             (c, tools, actions(c, &filter))
         })
@@ -347,10 +359,10 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
     let search = ui::field(
         cx,
         "shell-add-filter",
-        "Filter tools",
+        cx.text("shell.launcher.filter_tools"),
         app.shell.chrome.add_filter.clone(),
     )
-    .placeholder("Filter tools")
+    .placeholder(cx.text("shell.launcher.filter_tools"))
     .on_change(|s: &mut App, _, v| s.shell.chrome.add_filter = v)
     .on_submit(move |s: &mut App, a| {
         if let Some(pane) = first {
@@ -387,7 +399,10 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
                 .grow(1.0)
                 .justify(Justify::Center)
                 .pad_xy(0.0, space::XL)
-                .child(text::body(t, "No tool matches").color(t.colors.text_muted)),
+                .child(
+                    text::body(t, cx.text("shell.launcher.no_tool_matches"))
+                        .color(t.colors.text_muted),
+                ),
         );
     }
     for column in deal(parts, n).into_iter().filter(|c| !c.is_empty()) {
@@ -403,7 +418,7 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
         .child(search)
         .child(scroller)
         .child(
-            text::caption(t, "Hover a tool to split it beside the focused pane.")
+            text::caption(t, cx.text("shell.launcher.hover_tool_to_split_it"))
                 .color(t.colors.text_muted)
                 .pad_xy(0.0, tk.gap),
         )
@@ -428,7 +443,7 @@ fn category(
                 .h(HEAD_H)
                 .align(Align::End)
                 .pad_xy(space::SM, space::XS)
-                .child(text::caption(t, category.label())),
+                .child(text::caption(t, cx.text(category.label()))),
         )
         .children(
             tools
@@ -459,7 +474,7 @@ fn action_cell(cx: &Cx, action: &'static Action) -> El<App> {
             row()
                 .key(format!("shell-add:open-{}", action.id))
                 .role(Role::MenuItem)
-                .label(action.title)
+                .label(cx.text(action.title))
                 .focusable()
                 .focus_ring(t.colors.focus_ring)
                 .grow(1.0)
@@ -479,7 +494,7 @@ fn action_cell(cx: &Cx, action: &'static Action) -> El<App> {
                         .el(),
                 )
                 .child(
-                    text::body(t, action.title)
+                    text::body(t, cx.text(action.title))
                         .key(format!("shell-add:name-{}", action.id))
                         .color(t.colors.text_strong)
                         .max_lines(1)
@@ -498,7 +513,10 @@ fn cell(app: &App, cx: &Cx, tool: Tool) -> El<App> {
     let main = row()
         .key(format!("shell-add:open-{id}"))
         .role(Role::MenuItem)
-        .label(format!("Open {} in a new tab", tool.title()))
+        .label(cx.format(
+            "shell.launcher.open_in_new_tab",
+            &[("title", &cx.text(tool.title_key()))],
+        ))
         .focusable()
         .focus_ring(t.colors.focus_ring)
         .grow(1.0)
@@ -518,18 +536,24 @@ fn cell(app: &App, cx: &Cx, tool: Tool) -> El<App> {
                 .el(),
         )
         .child(
-            text::body(t, tool.title())
+            text::body(t, cx.text(tool.title_key()))
                 .key(format!("shell-add:name-{id}"))
                 .color(t.colors.text_strong)
                 .max_lines(1)
                 .grow(1.0)
                 .min_w(0.0)
-                .tooltip(tool.title()),
+                .tooltip(cx.text(tool.title_key())),
         );
     let split = |axis: Axis, glyph: weft::Icon| {
         ui::chrome_button(
             &format!("shell-add:{}-{id}", axis.label()),
-            &format!("Split {} {}", tool.title(), axis.label()),
+            &cx.format(
+                "shell.launcher.split",
+                &[
+                    ("title", &cx.text(tool.title_key())),
+                    ("label", &cx.text(super::side_key(axis.label()))),
+                ],
+            ),
             glyph,
         )
         .on_press(move |s: &mut App, a| {

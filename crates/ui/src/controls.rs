@@ -217,7 +217,7 @@ pub fn key_hint<'a, S: 'static>(cx: &Cx, keys: impl IntoIterator<Item = &'a str>
     Kbd::new(keys).variant(KbdVariant::Subtle).build(cx)
 }
 
-type Choose<S> = Rc<dyn Fn(&mut S, usize)>;
+type Choose<S> = Rc<dyn Fn(&mut S, &mut Act, usize)>;
 type Open<S> = Rc<dyn Fn(&mut S, bool)>;
 type Pick<S> = Rc<dyn Fn(&mut S, &mut Act, usize)>;
 
@@ -279,6 +279,12 @@ impl<S: 'static> Select<S> {
 
     /// The choice; the list closes by itself.
     pub fn on_choose(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self {
+        self.on_choose = Some(Rc::new(move |s: &mut S, _: &mut Act, i| f(s, i)));
+        self
+    }
+
+    /// The choice, for a handler that needs the window (to change its theme or language).
+    pub fn on_choose_with(mut self, f: impl Fn(&mut S, &mut Act, usize) + 'static) -> Self {
         self.on_choose = Some(Rc::new(f));
         self
     }
@@ -387,12 +393,12 @@ fn options_list<S: 'static>(
                     }
                     a.view_unchanged();
                 })
-                .on_press(move |s: &mut S, _| {
+                .on_press(move |s: &mut S, a| {
                     if let Some(f) = &close {
                         f(s, false);
                     }
                     if let Some(f) = &choose {
-                        f(s, i);
+                        f(s, a, i);
                     }
                 })
                 .build(cx),

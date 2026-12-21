@@ -58,7 +58,10 @@ pub(super) fn load(app: &mut App) {
                 app.scope.logs.prefs = prefs.clone();
                 app.scope.logs.saved = Some(prefs);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Log settings: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.logs.log_settings", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -102,9 +105,15 @@ fn save(app: &mut App) {
             match res {
                 Ok(prefs) => {
                     app.scope.logs.saved = Some(prefs);
-                    app.toast(Tone::Success, "Application log settings saved.");
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.logs.application_log_settings_saved"),
+                    );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Log settings not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("settings.logs.log_settings_not_saved", &[("e", &e)]),
+                ),
             }
         },
     );
@@ -114,7 +123,7 @@ fn export_diagnostics(app: &mut App) {
     let Some(host) = app.host.clone() else {
         app.toast(
             Tone::Warning,
-            "Open a workspace to export a diagnostics bundle.",
+            app.text("settings.logs.open_workspace_to_export_diagnostics"),
         );
         return;
     };
@@ -150,10 +159,16 @@ fn export_diagnostics(app: &mut App) {
                 app.scope.logs.last_export_path = Some(rel.clone());
                 app.toast(
                     Tone::Success,
-                    format!("Exported redacted diagnostics to {rel}."),
+                    app.format(
+                        "settings.logs.exported_redacted_diagnostics_to",
+                        &[("rel", &rel)],
+                    ),
                 );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Diagnostics export failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.logs.diagnostics_export_failed", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -168,7 +183,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 
     let cap_stepper = Stepper {
         base: "log-capacity",
-        shown: format!("{} rows", p.ring_capacity),
+        shown: cx.format("settings.logs.rows", &[("ring_capacity", &p.ring_capacity)]),
         can_down: p.ring_capacity > LOG_CAPACITY_RANGE.0,
         can_up: p.ring_capacity < LOG_CAPACITY_RANGE.1,
         is_default: p.ring_capacity == d.ring_capacity,
@@ -198,7 +213,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ui::field(
             cx,
             "settings-log-directive",
-            "Runtime filter directive",
+            cx.text("settings.logs.runtime_filter_directive"),
             p.filter_directive.clone(),
         )
         .placeholder("info,proxy=debug,agent=trace")
@@ -221,8 +236,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         Row::stacked(
             cx,
             "settings-row-log-directive",
-            "Filter directive",
-            "Global default level plus optional comma-separated target overrides (applied without restarting).",
+            cx.text("settings.logs.filter_directive"),
+            cx.text("settings.logs.global_default_level_plus_optional"),
             directive_box,
         ),
         page::choice(
@@ -231,8 +246,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "log-level",
-                label: "Visible log level",
-                help: "Highest verbosity level shown in the live stream below.",
+                label: cx.text("settings.logs.visible_log_level"),
+                help: cx.text("settings.logs.highest_verbosity_level_shown_in"),
             },
             &AppLogLevel::ALL.map(|l| (l, l.label())),
             p.max_level,
@@ -242,31 +257,31 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-log-capacity",
-            "Ring buffer capacity",
-            "Maximum structured log entries kept in memory (oldest entries evict first).",
+            cx.text("settings.logs.ring_buffer_capacity"),
+            cx.text("settings.logs.maximum_structured_log_entries_kept"),
             cap_stepper,
         ),
         page::switch(
             cx,
             "log-timestamps",
-            "Show timestamps",
-            "Display millisecond timestamps beside each entry in the log stream.",
+            cx.text("settings.logs.show_timestamps"),
+            cx.text("settings.logs.display_millisecond_timestamps_besid"),
             p.show_timestamps,
             |s: &mut App, _, on| s.scope.logs.prefs.show_timestamps = on,
         ),
         page::switch(
             cx,
             "log-preserve",
-            "Preserve log across reloads",
-            "Keep captured entries when switching or reloading workspace views.",
+            cx.text("settings.logs.preserve_log_across_reloads"),
+            cx.text("settings.logs.keep_captured_entries_when_switching"),
             p.preserve_log,
             |s: &mut App, _, on| s.scope.logs.prefs.preserve_log = on,
         ),
         page::switch(
             cx,
             "log-write-file",
-            "Write rotating log files",
-            "Persist secret-redacted JSONL logs to disk (16 MiB per file, 2 rotated archives kept).",
+            cx.text("settings.logs.write_rotating_log_files"),
+            cx.text("settings.logs.persist_secret_redacted_jsonl_logs"),
             p.write_to_file,
             |s: &mut App, _, on| s.scope.logs.prefs.write_to_file = on,
         ),
@@ -275,7 +290,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let mut action_btns = page::controls(cx)
         .child(ui::tag(
             cx,
-            format!("{errs} err"),
+            cx.format("settings.logs.err", &[("errs", &errs)]),
             if errs > 0 {
                 Tone::Danger
             } else {
@@ -284,7 +299,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ))
         .child(ui::tag(
             cx,
-            format!("{warns} warn"),
+            cx.format("settings.logs.warn", &[("warns", &warns)]),
             if warns > 0 {
                 Tone::Warning
             } else {
@@ -292,28 +307,43 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             },
         ))
         .child(
-            ui::button(cx, "settings-log-test", "Log test", Kind::Quiet)
-                .on_press(|s: &mut App, _| {
-                    s.shell.app_logs.push(
-                        now_ms(),
-                        AppLogLevel::Info,
-                        "penta_desktop::settings",
-                        "Manual diagnostic log check recorded.",
-                        BTreeMap::new(),
-                    );
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-log-test",
+                cx.text("settings.logs.log_test"),
+                Kind::Quiet,
+            )
+            .on_press(|s: &mut App, _| {
+                s.shell.app_logs.push(
+                    now_ms(),
+                    AppLogLevel::Info,
+                    "penta_desktop::settings",
+                    s.text("settings.logs.manual_diagnostic_log_check_recorded"),
+                    BTreeMap::new(),
+                );
+            })
+            .build(cx),
         )
         .child(
-            ui::button(cx, "settings-log-clear", "Clear", Kind::Quiet)
-                .disabled(total == 0)
-                .on_press(|s: &mut App, _| s.shell.app_logs.clear())
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-log-clear",
+                cx.text("settings.logs.clear"),
+                Kind::Quiet,
+            )
+            .disabled(total == 0)
+            .on_press(|s: &mut App, _| s.shell.app_logs.clear())
+            .build(cx),
         )
         .child(
-            ui::button(cx, "settings-log-export", "Export bundle", Kind::Primary)
-                .on_press(|s: &mut App, _| export_diagnostics(s))
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-log-export",
+                cx.text("settings.logs.export_bundle"),
+                Kind::Primary,
+            )
+            .on_press(|s: &mut App, _| export_diagnostics(s))
+            .build(cx),
         );
     if let Some(host) = &app.host {
         let logs_dir = host.folder.join("diagnostics");
@@ -321,7 +351,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             ui::icon_button(
                 cx,
                 "settings-log-reveal",
-                "Show diagnostics folder",
+                cx.text("settings.logs.show_diagnostics_folder"),
                 Builtin::Folder,
             )
             .on_press(move |_: &mut App, a: &mut Act| a.reveal_in_file_manager(logs_dir.clone()))
@@ -333,24 +363,25 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         Row::stacked(
             cx,
             "settings-row-log-actions",
-            "Diagnostics and buffer",
-            format!(
-                "{total} entry(ies) buffered; secrets are always scrubbed before retention or export."
+            cx.text("settings.logs.diagnostics_and_buffer"),
+            cx.format(
+                "settings.logs.entry_ies_buffered_secrets_are",
+                &[("total", &total)],
             ),
             action_btns,
         ),
         Row::stacked(
             cx,
             "settings-row-log-search",
-            "Filter stream",
-            "Match target or message text across buffered application logs.",
+            cx.text("settings.logs.filter_stream"),
+            cx.text("settings.logs.match_target_or_message_text"),
             ui::field(
                 cx,
                 "settings-log-search",
-                "Filter logs",
+                cx.text("settings.logs.filter_logs"),
                 st.search_query.clone(),
             )
-            .placeholder("Filter by subsystem or message")
+            .placeholder(cx.text("settings.logs.filter_by_subsystem_or_message"))
             .on_change(|s: &mut App, _, v| s.scope.logs.search_query = v)
             .build(cx)
             .w_full(),
@@ -385,15 +416,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         viewer_rows.push(Row::inline(
             cx,
             "settings-row-log-empty",
-            "No matching log entries",
-            "Use Log test above or trigger workspace activity to populate the ring buffer.",
-            ui::tag(cx, "Idle", Tone::Neutral),
+            cx.text("settings.logs.no_matching_log_entries"),
+            cx.text("settings.logs.use_log_test_above_or"),
+            ui::tag(cx, cx.text("settings.logs.idle"), Tone::Neutral),
         ));
     }
 
     vec![
-        Group::new("Capture and rotation", capture_rows),
-        Group::new("Live application log", viewer_rows),
+        Group::new(cx.text("settings.logs.capture_and_rotation"), capture_rows),
+        Group::new(cx.text("settings.logs.live_application_log"), viewer_rows),
     ]
 }
 
@@ -405,14 +436,24 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
         status_text(
             cx,
             "settings-logs-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+            if dirty {
+                cx.text("settings.logs.unsaved_changes")
+            } else {
+                cx.text("settings.logs.saved")
+            }
+            .to_string(),
         ),
         vec![
-            ui::button(cx, "settings-logs-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .loading(st.saving)
-                .on_press(|s: &mut App, _| save(s))
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-logs-save",
+                cx.text("settings.logs.save"),
+                Kind::Primary,
+            )
+            .disabled(!dirty)
+            .loading(st.saving)
+            .on_press(|s: &mut App, _| save(s))
+            .build(cx),
         ],
     ))
 }

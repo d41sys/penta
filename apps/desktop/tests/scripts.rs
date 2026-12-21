@@ -80,6 +80,7 @@ scripts!(
     find,
     decoder,
     settings,
+    language,
     target,
     organizer,
     workflows,

@@ -36,6 +36,12 @@ live *args:
 spec:
     cargo xtask layers
     python3 scripts/check_spec.py
+    python3 scripts/i18n.py stale --check
+
+# Translations that lack a key or lag their English (`python3 scripts/i18n.py ack` once reviewed)
+i18n:
+    python3 scripts/i18n.py missing
+    python3 scripts/i18n.py stale
 
 # Pictures of every pane's pages, or one pane's (`just shots history`), in target/shots
 shots pane="":

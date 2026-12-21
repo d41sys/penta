@@ -47,7 +47,10 @@ pub(super) fn save(app: &mut App) {
     app.scope.layout.prefs = prefs.clone();
     app.shell.layout_prefs = prefs.clone();
     app.scope.layout.saved = Some(prefs);
-    app.toast(Tone::Success, "Layout settings saved.");
+    app.toast(
+        Tone::Success,
+        app.text("settings.layout.layout_settings_saved"),
+    );
 }
 
 fn persist_presets(app: &mut App) {
@@ -64,7 +67,7 @@ fn save_current_preset(app: &mut App) {
             persist_presets(app);
             app.toast(
                 Tone::Success,
-                format!("Saved layout preset \u{201c}{name}\u{201d}."),
+                app.format("settings.layout.saved_layout_preset", &[("name", &name)]),
             );
         }
         Err(err) => app.toast(Tone::Danger, err),
@@ -78,7 +81,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 
     let pad_h = Stepper {
         base: "layout-pad-h",
-        shown: format!("{} px", p.pane_padding_h),
+        shown: cx.format(
+            "settings.layout.px",
+            &[("pane_padding_h", &p.pane_padding_h)],
+        ),
         can_down: p.pane_padding_h > PANE_PADDING_RANGE.0,
         can_up: p.pane_padding_h < PANE_PADDING_RANGE.1,
         is_default: p.pane_padding_h == d.pane_padding_h,
@@ -108,7 +114,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 
     let pad_v = Stepper {
         base: "layout-pad-v",
-        shown: format!("{} px", p.pane_padding_v),
+        shown: cx.format(
+            "settings.layout.px_2",
+            &[("pane_padding_v", &p.pane_padding_v)],
+        ),
         can_down: p.pane_padding_v > PANE_PADDING_RANGE.0,
         can_up: p.pane_padding_v < PANE_PADDING_RANGE.1,
         is_default: p.pane_padding_v == d.pane_padding_v,
@@ -169,7 +178,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 
     let side_w = Stepper {
         base: "layout-side-tab-w",
-        shown: format!("{} px", p.side_tab_width),
+        shown: cx.format(
+            "settings.layout.px_3",
+            &[("side_tab_width", &p.side_tab_width)],
+        ),
         can_down: p.side_tab_width > SIDE_TAB_WIDTH_RANGE.0,
         can_up: p.side_tab_width < SIDE_TAB_WIDTH_RANGE.1,
         is_default: p.side_tab_width == d.side_tab_width,
@@ -204,8 +216,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "layout-placement",
-                label: "New pane placement",
-                help: "Where a pane opened beside the focused one lands.",
+                label: cx.text("settings.layout.new_pane_placement"),
+                help: cx.text("settings.layout.where_pane_opened_beside_focused"),
             },
             &NewPanePlacement::ALL.map(|m| (m, m.label())),
             p.new_pane_placement,
@@ -214,27 +226,30 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "layout-auto-balance",
-            "Balance splits automatically",
-            "Re-equalize sibling split ratios whenever a pane is added or closed.",
+            cx.text("settings.layout.balance_splits_automatically"),
+            cx.text("settings.layout.re_equalize_sibling_split_ratios"),
             p.balance_splits_automatically,
             |s: &mut App, _, on| s.scope.layout.prefs.balance_splits_automatically = on,
         ),
         Row::inline(
             cx,
             "settings-row-layout-balance-now",
-            "Balance active splits",
-            "Reset every split divider in the active tab to equal proportions.",
+            cx.text("settings.layout.balance_active_splits"),
+            cx.text("settings.layout.reset_every_split_divider_in"),
             ui::button(
                 cx,
                 "settings-layout-balance-now",
-                "Balance now",
+                cx.text("settings.layout.balance_now"),
                 Kind::Quiet,
             )
             .on_press(|s: &mut App, _| {
                 if s.shell.equalize_active_splits() {
-                    s.toast(Tone::Success, "Splits balanced.");
+                    s.toast(Tone::Success, s.text("settings.layout.splits_balanced"));
                 } else {
-                    s.toast(Tone::Neutral, "Active tab splits are already balanced.");
+                    s.toast(
+                        Tone::Neutral,
+                        s.text("settings.layout.active_tab_splits_are_already"),
+                    );
                 }
             })
             .build(cx),
@@ -243,24 +258,24 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-layout-pad-h",
-            "Horizontal pane padding",
-            "Inner horizontal margin between a pane's border and its content.",
+            cx.text("settings.layout.horizontal_pane_padding"),
+            cx.text("settings.layout.inner_horizontal_margin_between_pane"),
             pad_h,
         ),
         Row::auto(
             cx,
             size,
             "settings-row-layout-pad-v",
-            "Vertical pane padding",
-            "Inner vertical margin between a pane's border and its content.",
+            cx.text("settings.layout.vertical_pane_padding"),
+            cx.text("settings.layout.inner_vertical_margin_between_panes"),
             pad_v,
         ),
         Row::auto(
             cx,
             size,
             "settings-row-layout-dim-strength",
-            "Unfocused dim strength",
-            "How strongly inactive panes fade when Dim unfocused panes is enabled.",
+            cx.text("settings.layout.unfocused_dim_strength"),
+            cx.text("settings.layout.how_strongly_inactive_panes_fade"),
             dim_strength,
         ),
     ];
@@ -270,47 +285,47 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-layout-side-tab-w",
-            "Side tab bar width",
-            "Width of the vertical tab strip when Tabs are placed on the Side.",
+            cx.text("settings.layout.side_tab_bar_width"),
+            cx.text("settings.layout.width_of_vertical_tab_strip"),
             side_w,
         ),
         page::switch(
             cx,
             "layout-hide-side-tabs",
-            "Auto-hide side tab bar",
-            "Collapse the side tab bar until hovered or toggled via shortcut.",
+            cx.text("settings.layout.auto_hide_side_tab_bar"),
+            cx.text("settings.layout.collapse_side_tab_bar_until"),
             p.hide_side_tabs,
             |s: &mut App, _, on| s.scope.layout.prefs.hide_side_tabs = on,
         ),
         page::switch(
             cx,
             "layout-scroll-side-tabs",
-            "Scroll side tabs to switch",
-            "Mouse wheel or trackpad scrolling over the side tab bar cycles active tabs.",
+            cx.text("settings.layout.scroll_side_tabs_to_switch"),
+            cx.text("settings.layout.mouse_wheel_or_trackpad_scrolling"),
             p.scroll_over_side_tabs,
             |s: &mut App, _, on| s.scope.layout.prefs.scroll_over_side_tabs = on,
         ),
         page::switch(
             cx,
             "layout-number-tabs",
-            "Number tabs across sessions",
-            "Continue sequential tab numbering across all workspace sessions.",
+            cx.text("settings.layout.number_tabs_across_sessions"),
+            cx.text("settings.layout.continue_sequential_tab_numbering_ac"),
             p.number_side_tabs_across_sessions,
             |s: &mut App, _, on| s.scope.layout.prefs.number_side_tabs_across_sessions = on,
         ),
         page::switch(
             cx,
             "layout-compact-folders",
-            "Compact single-child folders",
-            "Join a lone subfolder with its parent path in the Files sidebar.",
+            cx.text("settings.layout.compact_single_child_folders"),
+            cx.text("settings.layout.join_lone_subfolder_with_its"),
             p.compact_folders,
             |s: &mut App, _, on| s.scope.layout.prefs.compact_folders = on,
         ),
         page::switch(
             cx,
             "layout-reveal-file",
-            "Reveal active file in sidebar",
-            "Keep the Files sidebar scrolled to whichever file is focused.",
+            cx.text("settings.layout.reveal_active_file_in_sidebar"),
+            cx.text("settings.layout.keep_files_sidebar_scrolled_to"),
             p.reveal_active_file,
             |s: &mut App, _, on| s.scope.layout.prefs.reveal_active_file = on,
         ),
@@ -322,8 +337,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         size,
         Named {
             base: "layout-status-style",
-            label: "Status bar style",
-            help: "How widgets along the bottom status bar are separated.",
+            label: cx.text("settings.layout.status_bar_style"),
+            help: cx.text("settings.layout.how_widgets_along_bottom_status"),
         },
         &StatusBarStyle::ALL.map(|st| (st, st.label())),
         p.status_bar_style,
@@ -339,7 +354,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::icon_button(
                     cx,
                     &format!("settings-seg-up-{kind_id}"),
-                    "Move up",
+                    cx.text("settings.layout.move_up"),
                     Builtin::ChevronUp,
                 )
                 .disabled(idx == 0)
@@ -352,7 +367,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::icon_button(
                     cx,
                     &format!("settings-seg-down-{kind_id}"),
-                    "Move down",
+                    cx.text("settings.layout.move_down"),
                     Builtin::ChevronDown,
                 )
                 .disabled(idx + 1 >= seg_len)
@@ -376,27 +391,35 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             &format!("settings-row-seg-{kind_id}"),
             seg.kind.label(),
-            format!("Position {} in status bar.", idx + 1),
+            cx.format(
+                "settings.layout.position_in_status_bar",
+                &[("idx", &(idx + 1))],
+            ),
             controls,
         ));
     }
     status_rows.push(Row::inline(
         cx,
         "settings-row-seg-reset",
-        "Reset status segments",
-        "Restore default status bar segment order and visibility.",
-        ui::button(cx, "settings-seg-reset", "Reset order", Kind::Quiet)
-            .on_press(|s: &mut App, _| {
-                s.scope.layout.prefs.status_segments = default_status_segments();
-            })
-            .build(cx),
+        cx.text("settings.layout.reset_status_segments"),
+        cx.text("settings.layout.restore_default_status_bar_segment"),
+        ui::button(
+            cx,
+            "settings-seg-reset",
+            cx.text("settings.layout.reset_order"),
+            Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| {
+            s.scope.layout.prefs.status_segments = default_status_segments();
+        })
+        .build(cx),
     ));
 
     let mut preset_rows = vec![Row::stacked(
         cx,
         "settings-row-layout-preset-new",
-        "Save layout preset",
-        "Capture the current open tabs, splits, and parked panes as a reusable preset.",
+        cx.text("settings.layout.save_layout_preset"),
+        cx.text("settings.layout.capture_current_open_tabs_splits"),
         row()
             .w_full()
             .gap(tk.gap)
@@ -405,10 +428,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::field(
                     cx,
                     "settings-layout-preset-name",
-                    "Preset name",
+                    cx.text("settings.layout.preset_name"),
                     app.scope.layout.preset_name_draft.clone(),
                 )
-                .placeholder("Web Audit Split")
+                .placeholder(cx.text("settings.layout.web_audit_split"))
                 .on_change(|s: &mut App, _, v| s.scope.layout.preset_name_draft = v)
                 .on_submit(|s: &mut App, _| save_current_preset(s))
                 .build(cx)
@@ -419,7 +442,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::button(
                     cx,
                     "settings-layout-preset-save",
-                    "Save preset",
+                    cx.text("settings.layout.save_preset"),
                     Kind::Primary,
                 )
                 .disabled(app.scope.layout.preset_name_draft.trim().is_empty())
@@ -437,9 +460,12 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             &format!("settings-row-layout-preset-{idx}"),
             &preset.name,
-            format!(
-                "{tab_count} tab(s), {} parked pane(s).",
-                preset.parked_panes.len()
+            cx.format(
+                "settings.layout.tab_s_parked_pane_s_2",
+                &[
+                    ("tab_count", &tab_count),
+                    ("len", &(preset.parked_panes.len())),
+                ],
             ),
             row()
                 .gap(space::SM)
@@ -448,7 +474,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     ui::button(
                         cx,
                         &format!("settings-layout-preset-restore-{idx}"),
-                        "Restore",
+                        cx.text("settings.layout.restore"),
                         Kind::Quiet,
                     )
                     .on_press(move |s: &mut App, act: &mut Act| {
@@ -464,7 +490,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                             s.opened_active(act);
                             s.toast(
                                 Tone::Success,
-                                format!("Restored layout \u{201c}{}\u{201d}.", snap.name),
+                                s.format(
+                                    "settings.layout.restored_layout",
+                                    &[("name", &snap.name)],
+                                ),
                             );
                         }
                     })
@@ -474,7 +503,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     ui::icon_button(
                         cx,
                         &format!("settings-layout-preset-del-{idx}"),
-                        "Delete preset",
+                        cx.text("settings.layout.delete_preset"),
                         Builtin::Close,
                     )
                     .on_press(move |s: &mut App, _| {
@@ -491,17 +520,25 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         preset_rows.push(Row::inline(
             cx,
             "settings-row-layout-undo",
-            "Undo last rearrangement",
-            "Restore the layout snapshot captured before the previous automatic rearrangement.",
-            ui::button(cx, "settings-layout-undo", "Undo", Kind::Quiet)
-                .on_press(|s: &mut App, act: &mut Act| {
-                    if let Some(snap) = s.shell.layout_runtime.undo_snapshot.take() {
-                        s.shell.restore_layout_snapshot(&snap);
-                        s.opened_active(act);
-                        s.toast(Tone::Success, "Previous layout restored.");
-                    }
-                })
-                .build(cx),
+            cx.text("settings.layout.undo_last_rearrangement"),
+            cx.text("settings.layout.restore_layout_snapshot_captured_bef"),
+            ui::button(
+                cx,
+                "settings-layout-undo",
+                cx.text("settings.layout.undo"),
+                Kind::Quiet,
+            )
+            .on_press(|s: &mut App, act: &mut Act| {
+                if let Some(snap) = s.shell.layout_runtime.undo_snapshot.take() {
+                    s.shell.restore_layout_snapshot(&snap);
+                    s.opened_active(act);
+                    s.toast(
+                        Tone::Success,
+                        s.text("settings.layout.previous_layout_restored"),
+                    );
+                }
+            })
+            .build(cx),
         ));
     }
 
@@ -510,22 +547,33 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             &format!("settings-row-parked-{idx}"),
             pane.title(),
-            "Parked pane (state kept running off-screen).",
-            ui::button(cx, &format!("settings-unpark-{idx}"), "Unpark", Kind::Quiet)
-                .on_press(move |s: &mut App, act: &mut Act| {
-                    if s.shell.unpark_pane(pane) {
-                        s.opened_active(act);
-                    }
-                })
-                .build(cx),
+            cx.text("settings.layout.parked_pane_state_kept_running"),
+            ui::button(
+                cx,
+                &format!("settings-unpark-{idx}"),
+                cx.text("settings.layout.unpark"),
+                Kind::Quiet,
+            )
+            .on_press(move |s: &mut App, act: &mut Act| {
+                if s.shell.unpark_pane(pane) {
+                    s.opened_active(act);
+                }
+            })
+            .build(cx),
         ));
     }
 
     vec![
-        Group::new("Panes and splits", panes_group),
-        Group::new("Tabs and sidebar", tabs_sidebar_group),
-        Group::new("Status bar segments", status_rows),
-        Group::new("Presets and parked panes", preset_rows),
+        Group::new(cx.text("settings.layout.panes_and_splits"), panes_group),
+        Group::new(
+            cx.text("settings.layout.tabs_and_sidebar"),
+            tabs_sidebar_group,
+        ),
+        Group::new(cx.text("settings.layout.status_bar_segments"), status_rows),
+        Group::new(
+            cx.text("settings.layout.presets_and_parked_panes"),
+            preset_rows,
+        ),
     ]
 }
 
@@ -536,8 +584,13 @@ pub(super) fn dirty(app: &App) -> bool {
 
 /// Puts the draft back at the defaults; Save keeps them.
 pub(super) fn reset_button(app: &App, cx: &Cx) -> El<App> {
-    ui::button(cx, "settings-layout-reset", "Reset layout", Kind::Quiet)
-        .disabled(app.scope.layout.prefs == LayoutPrefs::default())
-        .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
-        .build(cx)
+    ui::button(
+        cx,
+        "settings-layout-reset",
+        cx.text("settings.layout.reset_layout"),
+        Kind::Quiet,
+    )
+    .disabled(app.scope.layout.prefs == LayoutPrefs::default())
+    .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
+    .build(cx)
 }

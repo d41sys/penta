@@ -1,0 +1,60 @@
+# The language: the system's list picks Vietnamese, and the Language setting changes the
+# window's words at once, without a restart.
+size 1280 800
+a11y on
+locale vi
+settle
+key , cmd
+tick 100
+settle
+
+# Under a Vietnamese system the panel speaks Vietnamese; the names of tools stay English.
+expect settings-title text = Chung
+expect-a11y settings-language name = Hệ thống
+press settings-nav-appearance
+tick 100
+settle
+expect settings-title text = Giao diện
+press settings-nav-sessions
+tick 100
+settle
+expect settings-title text = Phiên
+press settings-nav-proxy
+tick 100
+settle
+expect settings-title text = Proxy và TLS
+press settings-nav-general
+tick 100
+settle
+expect settings-title text = Chung
+
+# The list names each language in itself; choosing English takes the choice over the system's.
+press settings-language
+tick 100
+settle
+expect-a11y settings-language:list:0 name = Hệ thống
+expect-a11y settings-language:list:1 name = English
+expect-a11y settings-language:list:2 name = Tiếng Việt
+press settings-language:list:1
+tick 100
+settle
+expect settings-title text = General
+expect-a11y settings-language name = English
+press settings-nav-sessions
+tick 100
+settle
+expect settings-title text = Sessions
+press settings-nav-general
+tick 100
+settle
+
+# And Tiếng Việt takes it back.
+press settings-language
+tick 100
+settle
+expect-a11y settings-language:list:0 name = System
+press settings-language:list:2
+tick 100
+settle
+expect settings-title text = Chung
+expect-a11y settings-language name = Tiếng Việt

@@ -10,7 +10,7 @@ use weft::kit::Tone;
 use weft::motion::{Motion, Transition};
 use weft::{
     Act, Align, Builtin, Cross, Cx, El, Icon, KeyEvent, Placement, Rect, Role, Shortcuts, Side,
-    col, el, icon, overlay, row, text_field,
+    Strings, col, el, icon, overlay, row, text_field,
 };
 
 use super::launcher::{self, Category, Tool};
@@ -56,12 +56,12 @@ impl Scope {
 
     fn label(self) -> &'static str {
         match self {
-            Scope::All => "All",
-            Scope::Panes => "Panes",
-            Scope::Commands => "Commands",
-            Scope::Proxy => "Proxy",
-            Scope::Workspaces => "Workspaces",
-            Scope::Settings => "Settings",
+            Scope::All => "shell.palette.scope_all",
+            Scope::Panes => "shell.palette.scope_panes",
+            Scope::Commands => "shell.palette.scope_commands",
+            Scope::Proxy => "shell.palette.scope_proxy",
+            Scope::Workspaces => "shell.palette.scope_workspaces",
+            Scope::Settings => "shell.palette.scope_settings",
         }
     }
 
@@ -145,6 +145,8 @@ struct Entry {
     /// The heading a tool stands under in the Panes list.
     category: Option<Category>,
     keywords: Vec<&'static str>,
+    /// The English name of a pane or tool, which finds it as its title does in any language.
+    english: &'static str,
     workspace: Option<Work>,
     run: Run,
 }
@@ -166,9 +168,15 @@ impl Entry {
             scope,
             category: None,
             keywords: Vec::new(),
+            english: "",
             workspace: None,
             run,
         }
+    }
+
+    fn english(mut self, name: &'static str) -> Entry {
+        self.english = name;
+        self
     }
 
     fn category(mut self, category: Category) -> Entry {
@@ -200,11 +208,12 @@ impl Entry {
     /// A title match outranks a keyword match, so typing a pane's name picks that pane.
     fn rank(&self, needle: &str) -> Option<u8> {
         let title = self.title.to_lowercase();
-        if needle.is_empty() || title == needle {
+        let english = self.english.to_lowercase();
+        if needle.is_empty() || title == needle || english == needle {
             Some(0)
-        } else if title.starts_with(needle) {
+        } else if title.starts_with(needle) || english.starts_with(needle) {
             Some(1)
-        } else if title.contains(needle) {
+        } else if title.contains(needle) || english.contains(needle) {
             Some(2)
         } else if self.keywords.iter().any(|k| k.contains(needle)) {
             Some(3)
@@ -249,12 +258,13 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 Entry::new(
                     Scope::Panes,
                     tool.id(),
-                    tool.title(),
+                    cx.text(tool.title_key()),
                     tool.icon(),
                     Run::Tool(tool),
                 )
                 .category(category)
                 .keys(keys)
+                .english(tool.title())
                 .keywords(tool.keywords()),
             );
         }
@@ -262,9 +272,16 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
     // The File and Note panes have no cell in the + menu; the palette opens them.
     for p in [Pane::File, Pane::Note] {
         out.push(
-            Entry::new(Scope::Panes, p.id(), p.title(), p.icon(), Run::Pane(p))
-                .category(super::launcher::Category::Workbench)
-                .keywords(pane_keywords(p)),
+            Entry::new(
+                Scope::Panes,
+                p.id(),
+                cx.text(p.title_key()),
+                p.icon(),
+                Run::Pane(p),
+            )
+            .category(super::launcher::Category::Workbench)
+            .english(p.title())
+            .keywords(pane_keywords(p)),
         );
     }
     // A search also reaches a merged tool's sub-tabs, which the list itself folds away.
@@ -272,10 +289,17 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         for p in Pane::ALL {
             if let Some(g) = p.group() {
                 out.push(
-                    Entry::new(Scope::Panes, p.id(), p.title(), p.icon(), Run::Pane(p))
-                        .keys(keys_of(&format!("shell-pane-{}", p.id())))
-                        .keywords(pane_keywords(p))
-                        .meta(g.title()),
+                    Entry::new(
+                        Scope::Panes,
+                        p.id(),
+                        cx.text(p.title_key()),
+                        p.icon(),
+                        Run::Pane(p),
+                    )
+                    .keys(keys_of(&format!("shell-pane-{}", p.id())))
+                    .english(p.title())
+                    .keywords(pane_keywords(p))
+                    .meta(cx.text(g.title_key())),
                 );
             }
         }
@@ -286,19 +310,19 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Entry::new(
                 Scope::Panes,
                 "logger",
-                "Logger",
+                cx.text("shell.palette.logger"),
                 Pane::Dashboard.icon(),
                 Run::Logger,
             )
             .keywords(["logs", "stream", "all tools"])
-            .meta(Pane::Dashboard.title()),
+            .meta(cx.text(Pane::Dashboard.title_key())),
         );
     }
     out.push(
         Entry::new(
             Scope::Commands,
             "find",
-            "Find and replace",
+            cx.text("shell.palette.find_and_replace"),
             icons::magnifier(),
             Run::Find,
         )
@@ -308,7 +332,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "close-pane",
-            "Close pane",
+            cx.text("shell.palette.close_pane"),
             icons::close(),
             Run::ClosePane,
         )
@@ -319,9 +343,9 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Scope::Commands,
             "zoom-pane",
             if app.shell.zoomed.is_some() {
-                "Unzoom pane"
+                cx.text("shell.palette.unzoom_pane")
             } else {
-                "Zoom pane"
+                cx.text("shell.palette.zoom_pane")
             },
             Builtin::Layout.icon(),
             Run::ZoomPane,
@@ -333,7 +357,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "reopen-closed-tab",
-            "Reopen closed tab",
+            cx.text("shell.palette.reopen_closed_tab"),
             Builtin::Layers.icon(),
             Run::ReopenClosedTab,
         )
@@ -341,8 +365,16 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         .keywords(["reopen", "restore", "undo", "tab"]),
     );
     for (id, label, forward) in [
-        ("move-tab-left", "Move tab left", false),
-        ("move-tab-right", "Move tab right", true),
+        (
+            "move-tab-left",
+            cx.text("shell.palette.move_tab_left"),
+            false,
+        ),
+        (
+            "move-tab-right",
+            cx.text("shell.palette.move_tab_right"),
+            true,
+        ),
     ] {
         out.push(
             Entry::new(
@@ -359,7 +391,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "park-pane",
-            "Park focused pane",
+            cx.text("shell.palette.park_focused_pane"),
             Builtin::Layers.icon(),
             Run::ParkPane,
         )
@@ -370,7 +402,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "float-pane",
-            "Float focused pane over every tab",
+            cx.text("shell.palette.float_focused_pane_over_every"),
             Builtin::Layers.icon(),
             Run::FloatPane,
         )
@@ -382,7 +414,10 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Entry::new(
                 Scope::Commands,
                 format!("dock-pane-{}", edge.id()),
-                format!("Dock focused pane on the {}", edge.id()),
+                cx.format(
+                    "shell.palette.dock_focused_pane_on",
+                    &[("id", &cx.text(super::side_key(edge.id())))],
+                ),
                 Builtin::Layout.icon(),
                 Run::DockPane(edge),
             )
@@ -393,15 +428,17 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 Entry::new(
                     Scope::Commands,
                     format!("undock-{}", edge.id()),
-                    format!(
-                        "Move {} from the {} dock to a tab",
-                        crate::panes::label(dock.pane),
-                        edge.id()
+                    cx.format(
+                        "shell.palette.move_from_dock_to_tab",
+                        &[
+                            ("pane", &crate::panes::label(cx.strings(), dock.pane)),
+                            ("edge", &cx.text(super::side_key(edge.id()))),
+                        ],
                     ),
                     dock.pane.icon(),
                     Run::Undock(edge),
                 )
-                .meta("Docked")
+                .meta(cx.text("shell.palette.docked"))
                 .keywords(["undock", "dock", "restore", "tab"]),
             );
         }
@@ -411,22 +448,28 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Entry::new(
                 Scope::Commands,
                 "dock-floating",
-                format!("Dock {} back in a tab", crate::panes::label(floating)),
+                cx.format(
+                    "shell.palette.dock_back_in_tab",
+                    &[("crate", &(crate::panes::label(cx.strings(), floating)))],
+                ),
                 floating.icon(),
                 Run::DockFloating,
             )
-            .meta("Floating")
+            .meta(cx.text("shell.palette.floating"))
             .keywords(["dock", "float", "pip", "restore"]),
         );
         out.push(
             Entry::new(
                 Scope::Commands,
                 "move-floating",
-                format!("Move {} to the next corner", crate::panes::label(floating)),
+                cx.format(
+                    "shell.palette.move_to_next_corner",
+                    &[("crate", &(crate::panes::label(cx.strings(), floating)))],
+                ),
                 floating.icon(),
                 Run::MoveFloating,
             )
-            .meta("Floating")
+            .meta(cx.text("shell.palette.floating"))
             .keywords(["corner", "float", "pip", "move"]),
         );
     }
@@ -435,11 +478,14 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Entry::new(
                 Scope::Commands,
                 format!("unpark-{}", parked.id()),
-                format!("Unpark {}", crate::panes::label(parked)),
+                cx.format(
+                    "shell.palette.unpark",
+                    &[("crate", &(crate::panes::label(cx.strings(), parked)))],
+                ),
                 parked.icon(),
                 Run::UnparkPane(parked),
             )
-            .meta("Parked")
+            .meta(cx.text("shell.palette.parked"))
             .keywords(["unpark", "restore", "parked"]),
         );
     }
@@ -447,18 +493,26 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "equalize-splits",
-            "Equalize splits",
+            cx.text("shell.palette.equalize_splits"),
             Builtin::Layout.icon(),
             Run::EqualizeSplits,
         )
         .keywords(["balance", "equal", "splits", "ratio"]),
     );
     for (id, label, ratio) in [
-        ("size-split-third", "Size focused split to 1/3", 1.0 / 3.0),
-        ("size-split-half", "Size focused split to 1/2", 0.5),
+        (
+            "size-split-third",
+            cx.text("shell.palette.size_focused_split_to_1"),
+            1.0 / 3.0,
+        ),
+        (
+            "size-split-half",
+            cx.text("shell.palette.size_focused_split_to_1_2"),
+            0.5,
+        ),
         (
             "size-split-two-thirds",
-            "Size focused split to 2/3",
+            cx.text("shell.palette.size_focused_split_to_2"),
             2.0 / 3.0,
         ),
     ] {
@@ -478,7 +532,10 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Entry::new(
                 Scope::Commands,
                 format!("move-{}", dir.label()),
-                format!("Move pane {}", dir.label()),
+                cx.format(
+                    "shell.palette.move_pane",
+                    &[("label", &cx.text(super::side_key(dir.label())))],
+                ),
                 Builtin::Move.icon(),
                 Run::Move(dir),
             )
@@ -486,15 +543,15 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         );
     }
     let theme = if cx.is_dark() {
-        "Switch to light theme"
+        cx.text("shell.palette.switch_to_light_theme")
     } else {
-        "Switch to dark theme"
+        cx.text("shell.palette.switch_to_dark_theme")
     };
     out.push(
         Entry::new(
             Scope::Commands,
             "files-toggle",
-            "Show or hide files",
+            cx.text("shell.palette.show_or_hide_files"),
             Builtin::Folder.icon(),
             Run::Files,
         )
@@ -505,7 +562,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "note-new",
-            "New note",
+            cx.text("shell.palette.new_note"),
             Builtin::PenLine.icon(),
             Run::NewNote,
         )
@@ -515,7 +572,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "note-request",
-            "Note for selected request",
+            cx.text("shell.palette.note_for_selected_request"),
             Builtin::PenLine.icon(),
             Run::RequestNote,
         )
@@ -525,7 +582,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "note-finding",
-            "Note for selected finding",
+            cx.text("shell.palette.note_for_selected_finding"),
             Builtin::PenLine.icon(),
             Run::FindingNote,
         )
@@ -535,7 +592,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Commands,
             "note-workspace",
-            "Workspace note",
+            cx.text("shell.palette.workspace_note"),
             Builtin::PenLine.icon(),
             Run::WorkspaceNote,
         )
@@ -560,7 +617,13 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 out.push(Entry::new(
                     Scope::Commands,
                     format!("split-{}-{}", axis.label(), p.id()),
-                    format!("Split {} {}", p.title(), axis.label()),
+                    cx.format(
+                        "shell.palette.split",
+                        &[
+                            ("title", &cx.text(p.title_key())),
+                            ("label", &cx.text(super::side_key(axis.label()))),
+                        ],
+                    ),
                     glyph,
                     Run::Split(axis, p),
                 ));
@@ -571,7 +634,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Some(addr) => Entry::new(
             Scope::Proxy,
             "proxy-toggle",
-            "Stop proxy",
+            cx.text("shell.palette.stop_proxy"),
             icons::radio(),
             Run::Proxy,
         )
@@ -579,7 +642,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         None => Entry::new(
             Scope::Proxy,
             "proxy-toggle",
-            "Start proxy",
+            cx.text("shell.palette.start_proxy"),
             icons::radio(),
             Run::Proxy,
         ),
@@ -589,7 +652,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Proxy,
             "open-browser",
-            "Open browser",
+            cx.text("shell.palette.open_browser"),
             icons::global(),
             Run::Browser,
         )
@@ -599,19 +662,19 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Proxy,
             "copy-ca",
-            "Copy CA certificate",
+            cx.text("shell.palette.copy_ca_certificate"),
             icons::copy(),
             Run::CopyCa,
         )
-        .keywords(["pem", "certificate", "trust"]),
+        .keywords(["pem", "certificate", "trust", "copy ca"]),
     );
     out.push(
         Entry::new(
             Scope::Proxy,
             "reveal-ca",
-            format!(
-                "CA certificate ({})",
-                os::current_os_capabilities().file_manager_label
+            cx.format(
+                "shell.palette.ca_certificate",
+                &[("manager", &os::current_os_capabilities().file_manager_label)],
             ),
             icons::folder_2(),
             Run::RevealCa,
@@ -672,14 +735,14 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
     out.push(Entry::new(
         Scope::Workspaces,
         "open-folder",
-        "Open folder…",
+        cx.text("shell.palette.open_folder"),
         icons::folder_2(),
         Run::OpenFolder,
     ));
     out.push(Entry::new(
         Scope::Workspaces,
         "new-workspace",
-        "New workspace…",
+        cx.text("shell.palette.new_workspace"),
         icons::add(),
         Run::NewWorkspace,
     ));
@@ -687,7 +750,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         Entry::new(
             Scope::Settings,
             "settings",
-            "Settings",
+            cx.text("shell.palette.settings"),
             icons::settings(),
             Run::Settings,
         )
@@ -699,11 +762,11 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Entry::new(
                 Scope::Settings,
                 format!("settings-{}", s.id()),
-                s.label(),
+                cx.text(s.label()),
                 s.icon(),
                 Run::Section(s),
             )
-            .meta("Settings"),
+            .meta(cx.text("shell.palette.settings")),
         );
     }
     out
@@ -782,13 +845,19 @@ impl App {
                 Some(id) => {
                     crate::panes::note::open_for(self, act, crate::panes::note::Attach::Request(id))
                 }
-                None => self.toast(weft::kit::Tone::Warning, "Select a request first"),
+                None => self.toast(
+                    weft::kit::Tone::Warning,
+                    self.text("shell.palette.select_request_first"),
+                ),
             },
             Run::FindingNote => match self.findings.selected_finding().map(str::to_string) {
                 Some(id) => {
                     crate::panes::note::open_for(self, act, crate::panes::note::Attach::Finding(id))
                 }
-                None => self.toast(weft::kit::Tone::Warning, "Select a finding first"),
+                None => self.toast(
+                    weft::kit::Tone::Warning,
+                    self.text("shell.palette.select_finding_first"),
+                ),
             },
             Run::NewNote => crate::panes::note::new_note(self, act),
             Run::WorkspaceNote => crate::panes::note::open_workspace_note(self, act),
@@ -833,7 +902,7 @@ impl App {
                 "shell-workspace-pick",
                 weft::OpenOptions::default()
                     .directories(true)
-                    .title("Open workspace folder"),
+                    .title(self.text("shell.palette.open_workspace_folder")),
             ),
             Run::NewWorkspace => self.open_workspace_gate(),
             Run::Settings => settings::open(self, act),
@@ -942,7 +1011,7 @@ fn scope_chip(cx: &Cx, scope: Scope, on: bool) -> El<App> {
     let mut chip = row()
         .key(format!("shell-palette-scope-{}", scope.id()))
         .role(Role::Tab)
-        .label(scope.label())
+        .label(cx.text(scope.label()))
         .selected(on)
         .h(tk.tag_h + space::XS)
         .pad_xy(space::MD, 0.0)
@@ -950,7 +1019,7 @@ fn scope_chip(cx: &Cx, scope: Scope, on: bool) -> El<App> {
         .align(Align::Center)
         .hover_fill(ui::color::hover(t))
         .on_press(move |s: &mut App| s.palette_scope(scope))
-        .child(text::label(t, scope.label()).color(if on {
+        .child(text::label(t, cx.text(scope.label())).color(if on {
             t.colors.accent
         } else {
             t.colors.text_muted
@@ -994,7 +1063,7 @@ fn heading(cx: &Cx, scope: Scope) -> El<App> {
             bottom: space::XS,
             left: space::SM,
         })
-        .child(text::caption(cx.theme(), scope.label()))
+        .child(text::caption(cx.theme(), cx.text(scope.label())))
 }
 
 /// A category's heading in the Panes list: quieter than a scope's.
@@ -1010,16 +1079,15 @@ fn category_heading(cx: &Cx, category: Category) -> El<App> {
             bottom: space::XS,
             left: space::SM,
         })
-        .child(text::caption(cx.theme(), category.label()).color(cx.theme().colors.text_muted))
+        .child(
+            text::caption(cx.theme(), cx.text(category.label()))
+                .color(cx.theme().colors.text_muted),
+        )
 }
 
 /// The words of a workspace's tab count.
-fn tab_count(n: usize) -> String {
-    if n == 1 {
-        "1 tab".to_string()
-    } else {
-        format!("{n} tabs")
-    }
+fn tab_count(words: &Strings, n: usize) -> String {
+    words.plural("shell.palette.tab_count", n as f64, &[])
 }
 
 /// The tail of a workspace row: its tab count, the mark of the open one, and Rename and
@@ -1029,19 +1097,19 @@ fn workspace_tail(cx: &Cx, e: &Entry, work: &Work) -> Vec<El<App>> {
     let mut out = Vec::new();
     if let Some(n) = work.tabs {
         out.push(
-            text::caption(t, tab_count(n))
+            text::caption(t, tab_count(cx.strings(), n))
                 .key(format!("shell-palette-tabs-{}", e.id))
                 .shrink(0.0),
         );
     }
     if work.current {
-        out.push(ui::tag(cx, "Current", Tone::Accent));
+        out.push(ui::tag(cx, cx.text("shell.palette.current"), Tone::Accent));
     }
     let (path, title) = (work.path.clone(), e.title.clone());
     out.push(
         ui::chrome_button(
             &format!("shell-palette-rename-{}", e.id),
-            &format!("Rename {}", e.title),
+            &cx.format("shell.palette.rename", &[("title", &e.title)]),
             Builtin::Pencil.icon(),
         )
         .on_press(move |s: &mut App, a| {
@@ -1056,7 +1124,10 @@ fn workspace_tail(cx: &Cx, e: &Entry, work: &Work) -> Vec<El<App>> {
         out.push(
             ui::chrome_button(
                 &format!("shell-palette-remove-{}", e.id),
-                &format!("Remove {} from the list; its folder stays", e.title),
+                &cx.format(
+                    "shell.palette.remove_from_list_its_folder",
+                    &[("title", &e.title)],
+                ),
                 icons::close(),
             )
             .on_press(move |s: &mut App, _| s.forget_recent_workspace(&path))
@@ -1074,7 +1145,7 @@ fn rename_field(cx: &Cx, work: &Work, draft: &str) -> El<App> {
     let tk = Tokens::of(t);
     let path = work.path.clone();
     text_field("shell-palette-rename")
-        .label("Workspace name")
+        .label(cx.text("shell.palette.workspace_name"))
         .value(draft)
         .grow(1.0)
         .min_w(0.0)
@@ -1238,8 +1309,8 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let empty = query.is_empty();
     let search = text_field("shell-palette:search")
         .role(Role::ComboBox)
-        .label("Search commands")
-        .placeholder("Run a command or go to a pane…")
+        .label(cx.text("shell.palette.search_commands"))
+        .placeholder(cx.text("shell.palette.run_command_or_go_to"))
         .value(query.as_str())
         .expanded(true)
         .controls("shell-palette-list")
@@ -1299,7 +1370,7 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let mut chips_row = row()
         .key("shell-palette-scopes")
         .role(Role::TabList)
-        .label("Categories")
+        .label(cx.text("shell.palette.categories"))
         .w_full()
         .pad_xy(space::SM, space::SM)
         .gap(space::XXS)
@@ -1311,7 +1382,7 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let mut list = col()
         .key("shell-palette-list")
         .role(Role::ListBox)
-        .label("Commands")
+        .label(cx.text("shell.palette.commands"))
         .w_full()
         .max_h(LIST_MAX_H.min(h * 0.58))
         .pad_edges(weft::Edges {
@@ -1326,8 +1397,8 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
             ui::empty_state(
                 cx,
                 "shell-palette-empty",
-                "Nothing matches",
-                Some("Try other words, or another category."),
+                cx.text("shell.palette.nothing_matches"),
+                Some(cx.text("shell.palette.try_other_words_or_another")),
                 None,
             )
             .pad_xy(space::MD, space::XL),
@@ -1402,7 +1473,7 @@ pub fn palette(app: &App, cx: &Cx) -> Vec<El<App>> {
     let panel = overlay()
         .key("shell-palette")
         .role(Role::Dialog)
-        .label("Command palette")
+        .label(cx.text("shell.palette.command_palette"))
         .modal()
         .anchor_rect(Rect::new(0.0, h * PANEL_TOP, w, 0.0))
         .placement(

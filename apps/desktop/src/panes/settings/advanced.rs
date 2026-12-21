@@ -63,7 +63,10 @@ pub(super) fn reset_preferences(app: &mut App, act: &mut Act) {
         .filter(|id| *id != settings::layout::PRESETS_GROUP)
         .collect();
     if let Err(e) = app.settings.reset(&groups) {
-        app.toast(Tone::Danger, format!("Preferences not reset: {e}"));
+        app.toast(
+            Tone::Danger,
+            app.format("settings.advanced.preferences_not_reset", &[("e", &e)]),
+        );
         return;
     }
     app.take_settings(act, true);
@@ -77,8 +80,14 @@ pub(super) fn reset_preferences(app: &mut App, act: &mut Act) {
                 .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
-            Ok(()) => app.toast(Tone::Success, "Preferences are back at their defaults."),
-            Err(e) => app.toast(Tone::Danger, format!("Preferences not reset: {e}")),
+            Ok(()) => app.toast(
+                Tone::Success,
+                app.text("settings.advanced.preferences_are_back_at_their"),
+            ),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.advanced.preferences_not_reset", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -90,44 +99,52 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             app,
             cx,
             "workspace-folder",
-            "Workspace folder",
-            "The open workspace: its database, evidence and exports.",
+            cx.text("settings.advanced.workspace_folder"),
+            cx.text("settings.advanced.open_workspace_its_database_evidence"),
             host.folder.clone(),
         ));
         folders.push(folder_row(
             app,
             cx,
             "data-folder",
-            "Penta data folder",
-            "Agent settings and the hooks Penta installs for your shell.",
+            cx.text("settings.advanced.penta_data_folder"),
+            cx.text("settings.advanced.agent_settings_and_hooks_penta"),
             crate::panes::agent::settings::config_dir(host),
         ));
     }
     let mut groups = vec![
         Group::new(
-            "Local REST API",
+            cx.text("settings.advanced.local_rest_api"),
             vec![workspace_page::rest_api_row(app, cx)],
         ),
-        Group::new("Storage", vec![workspace_page::storage_row(app, cx)]),
+        Group::new(
+            cx.text("settings.advanced.storage"),
+            vec![workspace_page::storage_row(app, cx)],
+        ),
     ];
     if !folders.is_empty() {
-        groups.push(Group::new("Folders", folders));
+        groups.push(Group::new(cx.text("settings.advanced.folders"), folders));
     }
     groups.push(
         Group::new(
-            "Reset",
+            cx.text("settings.advanced.reset"),
             vec![Row::auto(
                 cx,
                 size,
                 "settings-row-reset-all",
-                "Reset preferences",
-                "Appearance, start-up, the terminal and the agent's run limits go back to their defaults.",
-                ui::button(cx, "settings-reset-all", "Reset preferences", Kind::Quiet)
-                    .on_press(reset_preferences)
-                    .build(cx),
+                cx.text("settings.advanced.reset_preferences"),
+                cx.text("settings.advanced.appearance_start_up_terminal_and"),
+                ui::button(
+                    cx,
+                    "settings-reset-all",
+                    cx.text("settings.advanced.reset_preferences"),
+                    Kind::Quiet,
+                )
+                .on_press(reset_preferences)
+                .build(cx),
             )],
         )
-        .notes(["The proxy, scope, providers, credentials and rules are kept."]),
+        .notes([cx.text("settings.advanced.proxy_scope_providers_credentials_an")]),
     );
     groups
 }

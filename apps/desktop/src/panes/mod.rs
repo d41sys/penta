@@ -132,6 +132,14 @@ impl Group {
         }
     }
 
+    /// The key of the name `title` says in English, for `Cx::text`.
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Group::Proxy => "pane.group_proxy",
+            Group::Target => "pane.group_target",
+        }
+    }
+
     pub fn icon(self) -> Icon {
         match self {
             Group::Proxy => icons::radio(),
@@ -281,6 +289,49 @@ impl Pane {
         }
     }
 
+    /// The key of the name `title` says in English, for `Cx::text`.
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Pane::History => "pane.history",
+            Pane::Intercept => "pane.intercept",
+            Pane::Repeater => "pane.repeater",
+            Pane::SiteMap => "pane.site_map",
+            Pane::WebSockets => "pane.web_sockets",
+            Pane::MatchReplace => "pane.match_replace",
+            Pane::Intruder => "pane.intruder",
+            Pane::Decoder => "pane.decoder",
+            Pane::Comparer => "pane.comparer",
+            Pane::Sequencer => "pane.sequencer",
+            Pane::Organizer => "pane.organizer",
+            Pane::Sessions => "pane.sessions",
+            Pane::Authz => "pane.authz",
+            Pane::Collaborator => "pane.collaborator",
+            Pane::Poc => "pane.poc",
+            Pane::Scans => "pane.scans",
+            Pane::Dashboard => "pane.dashboard",
+            Pane::Findings => "pane.findings",
+            Pane::Graph => "pane.graph",
+            Pane::Workflows => "pane.workflows",
+            Pane::Protect => "pane.protect",
+            Pane::Agent => "pane.agent",
+            Pane::Tools => "pane.tools",
+            Pane::Extensions => "pane.extensions",
+            Pane::Notes => "pane.notes",
+            Pane::Terminal => "pane.terminal",
+            Pane::CodeReview => "pane.code_review",
+            Pane::Bench => "pane.bench",
+            Pane::DynamicRe => "pane.dynamic_re",
+            Pane::BlueCrypto => "pane.blue_crypto",
+            Pane::Privacy => "pane.privacy",
+            Pane::PolicyGrc => "pane.policy_grc",
+            Pane::Scope => "pane.scope",
+            Pane::Issues => "pane.issues",
+            Pane::Reverse => "pane.reverse",
+            Pane::File => "pane.file",
+            Pane::Note => "pane.note",
+        }
+    }
+
     /// Icon shown in island headers and menus.
     pub fn icon(self) -> Icon {
         match self {
@@ -372,10 +423,11 @@ fn sections<'a>(
 
 /// What a pane is called where another of its kind may be open beside it: `Terminal`, then
 /// `Terminal 2`.
-pub fn label(block: Block) -> std::borrow::Cow<'static, str> {
+pub fn label(words: &weft::Strings, block: Block) -> String {
+    let title = words.get(block.kind.title_key());
     match block.instance {
-        0 => block.title().into(),
-        n => format!("{} {}", block.title(), n + 1).into(),
+        0 => title.to_string(),
+        n => format!("{title} {}", n + 1),
     }
 }
 
@@ -689,5 +741,24 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         protocols::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("grc-") {
         policy_grc::on_file_choice(app, act, choice);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Each pane's English name in the catalog is the one `title` gives, which scripts, the
+    /// saved workspace and the search words go by.
+    #[test]
+    fn pane_names_in_the_catalog_are_their_titles() {
+        let words = crate::i18n::catalogs().unwrap().strings_for::<&str>(&[]);
+        for pane in Pane::ALL {
+            assert_eq!(words.get(pane.title_key()), pane.title(), "{pane:?}");
+        }
+        for group in [Group::Proxy, Group::Target] {
+            assert_eq!(words.get(group.title_key()), group.title(), "{group:?}");
+        }
     }
 }

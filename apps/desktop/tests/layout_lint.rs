@@ -74,6 +74,8 @@
 //!    Run at 1280x800 and 1512x949, light, Lines.
 //!
 //! § 6's rule 7 (copy: middle dots, eyebrows) is waived: the owner keeps React's words.
+//!
+//! `LAYOUT_LINT_LOCALE=<tag>` runs the pages under that system language (`vi`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -279,8 +281,11 @@ fn run(
         std::fs::create_dir_all(s).unwrap();
     }
     let (widest_w, widest_h) = SIZES[SIZES.len() - 1];
+    // `LAYOUT_LINT_LOCALE=vi` lints the pages in that language.
+    let locale =
+        std::env::var("LAYOUT_LINT_LOCALE").map_or(String::new(), |l| format!("locale {l}\n"));
     let mut script =
-        format!("size {widest_w} {widest_h}\na11y on\nsettle\n{setup}tick 100\nsettle\n");
+        format!("size {widest_w} {widest_h}\na11y on\n{locale}settle\n{setup}tick 100\nsettle\n");
     let mut wanted = Vec::new();
     for (page, steps) in pages {
         script.push_str(&format!(

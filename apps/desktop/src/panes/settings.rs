@@ -58,24 +58,24 @@ pub fn agent_notification_prefs(app: &App) -> agent::AgentNotificationPrefs {
 }
 
 /// The open workspace's active session name, for the status bar.
-pub fn active_session_label(app: &App) -> &str {
+pub fn active_session_label(app: &App) -> String {
     app.scope
         .sessions
         .manager
         .sessions
         .iter()
         .find(|s| s.id == app.scope.sessions.manager.active_session_id)
-        .map_or("Default session", |s| s.name.as_str())
+        .map_or_else(|| app.text("settings.default_session"), |s| s.name.clone())
 }
 
 /// The active remote host label (or `"Local"` when working locally), for the status bar.
-pub fn active_host_label(app: &App) -> &str {
+pub fn active_host_label(app: &App) -> String {
     app.scope
         .hosts
         .registry
         .hosts
         .first()
-        .map_or("Local", |h| h.name.as_str())
+        .map_or_else(|| app.text("settings.local"), |h| h.name.clone())
 }
 
 /// The panel's size, and the room it leaves round the window's edge.
@@ -129,7 +129,7 @@ struct Spec {
 const SPECS: [Spec; 13] = [
     Spec {
         id: "general",
-        label: "General",
+        label: "settings.section.general",
         words: "startup launch reopen restore previous tabs",
         icon: icons::settings,
         load: general::load,
@@ -138,7 +138,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "appearance",
-        label: "Appearance",
+        label: "settings.section.appearance",
         words: "look style font size zoom",
         icon: icons::palette,
         load: appearance::load,
@@ -147,7 +147,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "sessions",
-        label: "Sessions",
+        label: "settings.section.sessions",
         words: "cookies login account browser profile",
         icon: || weft::Builtin::Layers.icon(),
         load: sessions::load,
@@ -156,7 +156,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "hosts",
-        label: "Hosts",
+        label: "settings.section.hosts",
         words: "ssh remote server machine connect",
         icon: || weft::Builtin::Monitor.icon(),
         load: hosts::load,
@@ -165,7 +165,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "proxy",
-        label: "Proxy and TLS",
+        label: "settings.section.proxy",
         words: "interception certificate https tls mitm listener port socks",
         icon: icons::global,
         load: network::load,
@@ -174,7 +174,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "scope",
-        label: "Target scope",
+        label: "settings.section.scope",
         words: "target allow list include exclude domain",
         icon: icons::target,
         load: target::load,
@@ -183,7 +183,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "agents",
-        label: "Agents",
+        label: "settings.section.agents",
         words: "ai llm model claude codex automation",
         icon: || weft::Builtin::Bot.icon(),
         load: agents::load,
@@ -192,7 +192,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "assistant",
-        label: "Assistant",
+        label: "settings.section.assistant",
         words: "ai llm chat guard rails",
         icon: || weft::Builtin::Shield.icon(),
         load: assistant::load,
@@ -201,7 +201,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "terminal",
-        label: "Terminal",
+        label: "settings.section.terminal",
         words: "shell console prompt zsh bash",
         icon: || weft::Builtin::SquareTerminal.icon(),
         load: workbench::load_terminal_section,
@@ -210,7 +210,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "keyboard",
-        label: "Keyboard",
+        label: "settings.section.keyboard",
         words: "shortcut shortcuts hotkey hotkeys keybinding keybindings keymap chord",
         icon: || weft::Builtin::CommandKey.icon(),
         load: keyboard::load,
@@ -219,7 +219,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "logs",
-        label: "Logs",
+        label: "settings.section.logs",
         words: "debug diagnostics trace output file",
         icon: || weft::Builtin::Info.icon(),
         load: logs::load,
@@ -228,7 +228,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "monitoring",
-        label: "Monitoring",
+        label: "settings.section.monitoring",
         words: "metrics performance cpu memory health stats",
         icon: || weft::Builtin::ChartLine.icon(),
         load: monitoring::load,
@@ -237,7 +237,7 @@ const SPECS: [Spec; 13] = [
     },
     Spec {
         id: "advanced",
-        label: "Advanced",
+        label: "settings.section.advanced",
         words: "experimental developer flags",
         icon: || weft::Builtin::Blocks.icon(),
         load: advanced::load,
@@ -252,7 +252,7 @@ impl Section {
     fn edited(self, file: &UserSettings) -> bool {
         use settings::{keymap, layout, rendering, terminal};
         // The appearance group's rows that General and Terminal show.
-        const START_UP: &str = "restore_tabs";
+        const START_UP: &[&str] = &["restore_tabs", "language"];
         const TERMINAL_TEXT: &str = "terminal_text";
         let appearance = |mine: &dyn Fn(&str) -> bool| {
             file.changed(settings::APPEARANCE)
@@ -261,9 +261,9 @@ impl Section {
         };
         let any = |groups: &[&str]| groups.iter().any(|group| file.changed(group).is_some());
         match self {
-            Section::General => appearance(&|key| key == START_UP),
+            Section::General => appearance(&|key| START_UP.contains(&key)),
             Section::Appearance => {
-                appearance(&|key| key != START_UP && key != TERMINAL_TEXT)
+                appearance(&|key| !START_UP.contains(&key) && key != TERMINAL_TEXT)
                     || any(&[layout::GROUP, layout::PRESETS_GROUP, rendering::GROUP])
             }
             Section::Terminal => {
@@ -308,6 +308,7 @@ impl Section {
         self.spec().id
     }
 
+    /// The key of the section's name.
     pub fn label(self) -> &'static str {
         self.spec().label
     }
@@ -366,6 +367,7 @@ pub struct State {
     browsers: Option<BrowserView>,
     browser_open: bool,
     profile_open: bool,
+    language_open: bool,
     workbench: workbench::WorkbenchState,
     layout: layout::LayoutSettingsState,
     rendering: rendering::RenderingSettingsState,
@@ -421,8 +423,8 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let pad = t.spacing.s5;
     let head = t.text.lg.size * 1.5 + t.spacing.s4;
     let (w, h) = (panel_w - 2.0 * pad, (panel_h - 2.0 * pad - head).max(0.0));
-    Dialog::new("settings-panel", "Settings")
-        .close_label("Close settings")
+    Dialog::new("settings-panel", cx.text("settings.settings"))
+        .close_label(cx.text("settings.close_settings"))
         .size(panel_w)
         .initial_focus("settings-search:input")
         .on_dismiss(|s: &mut App, _| close(s))
@@ -545,7 +547,7 @@ fn file_button(app: &App, cx: &Cx) -> Option<El<App>> {
     Some(
         ui::chrome_button(
             "settings-file",
-            "Show settings.json, your settings as a file",
+            cx.text("settings.show_settings_json_your_settings"),
             Builtin::File.icon(),
         )
         .on_press(move |s: &mut App, a: &mut Act| {
@@ -574,9 +576,7 @@ fn file_problem(app: &App, cx: &Cx) -> Option<El<App>> {
             .child(
                 text::body(
                     t,
-                    format!(
-                        "{why}. The last settings that read stay in use, and nothing is saved until the file is fixed."
-                    ),
+                    cx.format("settings.last_settings_that_read_stay", &[("why", &why)]),
                 )
                 .color(t.colors.danger)
                 .max_lines(3),
@@ -601,9 +601,12 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
     let lead = if folded {
         section_select(app, cx)
     } else {
-        text::heading(t, section.map_or("Settings", Section::label))
-            .key("settings-title")
-            .min_w(0.0)
+        text::heading(
+            t,
+            section.map_or(cx.text("settings.settings"), |s| cx.text(s.label())),
+        )
+        .key("settings-title")
+        .min_w(0.0)
     };
     let head = row()
         .key("settings-head")
@@ -640,8 +643,8 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         None => ui::empty_state(
             cx,
             "settings-search-empty",
-            "No settings match",
-            Some("Try another name, or clear the search."),
+            cx.text("settings.no_settings_match"),
+            Some(cx.text("settings.try_another_name_or_clear")),
             None,
         ),
     };
@@ -779,18 +782,23 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
     } else {
         Some(s.section)
     };
-    let search = ui::field(cx, "settings-search", "Search settings", s.query.clone())
-        .placeholder("Search settings")
-        .on_change(|s: &mut App, _, v| {
-            s.scope.query = v;
-            load(s);
-        })
-        .build(cx)
-        .w_full();
+    let search = ui::field(
+        cx,
+        "settings-search",
+        cx.text("settings.search_settings"),
+        s.query.clone(),
+    )
+    .placeholder(cx.text("settings.search_settings"))
+    .on_change(|s: &mut App, _, v| {
+        s.scope.query = v;
+        load(s);
+    })
+    .build(cx)
+    .w_full();
     let mut list = col()
         .key("settings-nav")
         .role(Role::Navigation)
-        .label("Settings sections")
+        .label(cx.text("settings.settings_sections"))
         .w(NAV_W)
         .h_full()
         .shrink(0.0)
@@ -808,8 +816,8 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
                 cx,
                 format!("settings-nav-{}", section.id()),
                 section.icon(),
-                section.label(),
-                edited.then_some("Edited"),
+                cx.text(section.label()),
+                edited.then_some(cx.text("settings.edited")),
                 current == Some(section),
                 section,
             ));
@@ -821,7 +829,10 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
             el().w_full().pad_xy(space::SM, 0.0).child(
                 text::label(
                     t,
-                    format!("No settings match \u{201c}{}\u{201d}.", s.query.trim()),
+                    cx.format(
+                        "settings.no_settings_match_2",
+                        &[("trim", &(s.query.trim()))],
+                    ),
                 )
                 .key("settings-search-none")
                 .max_lines(3),
@@ -833,7 +844,7 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
             cx,
             format!("settings-nav-{}", section.id()),
             section.icon(),
-            section.label(),
+            cx.text(section.label()),
             Some(&n.to_string()),
             current == Some(*section),
             *section,
@@ -854,9 +865,10 @@ fn shown_in_counts(counts: &[(Section, usize)], chosen: Section) -> Option<Secti
 /// The folded nav: the sections in a select above the section.
 fn section_select(app: &App, cx: &Cx) -> El<App> {
     let at = Section::ALL.iter().position(|s| *s == app.scope.section);
-    let width = ui::tool::select_w(cx.theme(), &Section::ALL.map(Section::label), f32::MAX);
-    let menu = ui::select("settings-nav-select", "Settings section")
-        .options(Section::ALL.map(Section::label))
+    let names = Section::ALL.map(|s| cx.text(s.label()));
+    let width = ui::tool::select_w(cx.theme(), &names, f32::MAX);
+    let menu = ui::select("settings-nav-select", cx.text("settings.settings_section"))
+        .options(names)
         .selected(at)
         .open(app.scope.nav_open)
         .on_open(|s: &mut App, open| s.scope.nav_open = open)
@@ -870,7 +882,7 @@ fn section_select(app: &App, cx: &Cx) -> El<App> {
     col()
         .key("settings-nav")
         .role(Role::Navigation)
-        .label("Settings sections")
+        .label(cx.text("settings.settings_sections"))
         .w(width)
         .min_w(0.0)
         .child(menu.w_full())

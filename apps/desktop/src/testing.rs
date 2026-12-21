@@ -21,6 +21,9 @@ pub fn window(
     let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
     let mut rt = Runtime::new(App::new(&dir, true), view, size, 1.0, false);
     rt.set_fonts(ui::fonts());
+    if let Ok(catalogs) = crate::i18n::catalogs() {
+        rt.set_catalogs(catalogs.clone());
+    }
     let mut a = Appearance::default();
     a.look.parts = parts;
     let (light, darker) = a.themes();
