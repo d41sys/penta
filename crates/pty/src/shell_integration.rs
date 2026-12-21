@@ -231,6 +231,41 @@ fn skips_zsh_rcs(arg: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Installs that overlap, each through its own handle on the lock as another process has,
+    /// all succeed and leave every script in place.
+    #[test]
+    fn installs_at_the_same_time_take_turns() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = std::env::temp_dir().join(format!("penta-pty-turns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let root = scratch.join("app");
+        let results: Vec<Result<PathBuf, PtyError>> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..3)
+                            .map(|_| install_shell_integration(&root))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(|mut dirs| dirs.remove(0))
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|r| {
+                    r.join()
+                        .unwrap_or_else(|_| Err(PtyError::Integration("panic".into())))
+                })
+                .collect()
+        });
+        for r in results {
+            r?;
+        }
+        for (rel, content) in FILES {
+            assert_eq!(std::fs::read_to_string(root.join(DIR).join(rel))?, *content);
+        }
+        std::fs::remove_dir_all(&scratch)?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_install_leaves_only_the_scripts_private_and_refuses_links()

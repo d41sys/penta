@@ -48,7 +48,6 @@ const FORBIDDEN_IN_UI: &[&str] = &[
     "remote", "plugins", "agent", "workflow", "lab", "host", "cli", "daemon", "penta",
 ];
 
-
 /// Each `tests/*.rs` is a binary of its own, linked against the whole crate and its dependencies.
 /// A crate keeps all its integration tests in one binary, `tests/it/main.rs`, with one module per
 /// file. The desktop app's tests are exempt: they drive the app binary and link little.
