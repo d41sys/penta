@@ -13,6 +13,8 @@ use crate::PtyError;
 
 /// Folder under the app root that holds the installed scripts.
 const DIR: &str = "shell-integration";
+/// The file beside [`DIR`] whose lock makes installs take turns, across processes too.
+const LOCK: &str = "shell-integration.lock";
 
 /// Every installed script, relative to [`DIR`]. Feature scripts (`penta-prompt.*`,
 /// `penta-complete.zsh`) are sourced by the integration when their `PENTA_NATIVE_*` flag is 1.
@@ -58,11 +60,6 @@ const FILES: &[(&str, &str)] = &[
 /// `0600`, replaced atomically so a shell starting meanwhile never reads half a file). A symlink
 /// where the folder or one of its subfolders should be is refused, not followed.
 pub fn install_shell_integration(app_root: &Path) -> Result<PathBuf, PtyError> {
-    // Two installs at once (two tabs opening) must not remove each other's temporary files.
-    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = INSTALL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fail =
         |what: &str, e: &dyn std::fmt::Display| PtyError::Integration(format!("{what}: {e}"));
     let dir = app_root.join(DIR);
@@ -73,6 +70,23 @@ pub fn install_shell_integration(app_root: &Path) -> Result<PathBuf, PtyError> {
         )));
     }
     std::fs::create_dir_all(app_root).map_err(|e| fail("creating the app folder", &e))?;
+    // Two installs at once (two tabs opening, or two Penta processes starting) must not remove
+    // each other's temporary files: a lock on a file beside the folder holds the other until
+    // this one is done. It is released when `_one_at_a_time` is dropped.
+    let lock_path = app_root.join(LOCK);
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(PtyError::Integration(format!(
+            "{} is a link; the shell's hooks are not installed through links",
+            lock_path.display()
+        )));
+    }
+    let _one_at_a_time = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .and_then(|f| f.lock().map(|()| f))
+        .map_err(|e| fail("locking the install", &e))?;
     let mut folders: Vec<PathBuf> = vec![dir.clone()];
     folders.extend(
         FILES
