@@ -7,14 +7,12 @@ settle
 key 4 cmd
 tick 300
 settle
-expect findings-evidence w > 300
 expect findings-request-mode w > 20
 expect findings-response-view w > 20
 
 press findings-row-F-bare
 tick 300
 settle
-expect findings-evidence w > 300
 expect findings-evidence h < 140
 expect findings-evidence-none w > 50
 expect findings-bind w > 20

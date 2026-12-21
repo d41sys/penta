@@ -13,7 +13,7 @@ Keep the Rust workspace strictly modular and UI-agnostic using flat, prefix-free
 - `crates/protect` (`protect`) — Encrypted Vault, Agent Vault Proxy, Secret/PII Scanner, Honeytokens, Private PKI/KMS.
 - `crates/workflow` (`workflow`) — Hybrid DAG + AI workflow engine, baseline diff, cross-plane correlation, CBOM, bench.
 - `crates/proxy` (`proxy`) — Built-in MITM HTTP/HTTPS/WS/SOCKS5 recording proxy & web workbench.
-- `crates/pty` (`pty`) — Cross-OS PTY terminal bridge, 5-shell integration, and OSC security filter.
+- `crates/pty` (`pty`) — Cross-OS PTY terminal bridge, zsh and bash integration, and OSC security filter.
 - `crates/re` (`re`) — Static disassembler workbench and authenticated NDJSON v2 worker supervisor.
 - `crates/remote` (`remote`) — Policy-gated hardened OpenSSH transport and TOFU pinning.
 - `crates/plugins` (`plugins`) — JIT plugin host (`plugin.yaml`, `GUIDE.md`, MCP, persistent Luau workers, command lenses).
@@ -31,10 +31,10 @@ Keep the Rust workspace strictly modular and UI-agnostic using flat, prefix-free
 ## Local Checks Before Opening a PR
 
 ```bash
-make check
+just check
 ```
 
-`make check` is the gate CI runs: `fmt`, `rust`, `desktop` and `spec`. Run one target alone while iterating.
+`just check` is the gate CI runs: `fmt`, `lint`, `test` and `spec`; CI also runs `just live`. Run one recipe alone while iterating; `just` lists them.
 
 ## Design Rules
 

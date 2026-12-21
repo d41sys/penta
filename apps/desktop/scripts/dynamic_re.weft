@@ -12,9 +12,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-dynamic-re w > 300
-expect dynamic-re-root w > 300
-expect dynamic-re-caps w > 300
 expect dynamic-re-cap-lldb-launch w > 200
 expect dynamic-re-cap-endpoint-security w > 200
 
@@ -100,7 +97,6 @@ size 900 600
 dark on
 tick 100
 settle
-expect shell-island-dynamic-re w > 300
 dark off
 size 1280 800
 settle

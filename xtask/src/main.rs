@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::env;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use serde::Deserialize;
@@ -16,6 +17,7 @@ struct CargoMetadata {
 struct Package {
     id: String,
     name: String,
+    manifest_path: String,
     dependencies: Vec<Dependency>,
 }
 
@@ -46,18 +48,42 @@ const FORBIDDEN_IN_UI: &[&str] = &[
     "remote", "plugins", "agent", "workflow", "lab", "host", "cli", "daemon", "penta",
 ];
 
-fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(program)
-        .args(args)
-        .status()
-        .map_err(|e| format!("failed to launch `{program}`: {e}"))?;
-    if !status.success() {
-        return Err(format!(
-            "`{program} {}` exited with {status}",
-            args.join(" ")
+/// Each `tests/*.rs` is a binary of its own, linked against the whole crate and its dependencies.
+/// A crate keeps all its integration tests in one binary, `tests/it/main.rs`, with one module per
+/// file. The desktop app's tests are exempt: they drive the app binary and link little.
+fn check_test_binaries(pkg: &Package, errors: &mut Vec<String>) {
+    if pkg.name == "penta" {
+        return;
+    }
+    let Some(tests) = Path::new(&pkg.manifest_path)
+        .parent()
+        .map(|dir| dir.join("tests"))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&tests) else {
+        return;
+    };
+    let mut loose: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "rs"))
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    loose.sort();
+    let has_it = tests.join("it").join("main.rs").is_file();
+    if (has_it && !loose.is_empty()) || loose.len() > 1 {
+        errors.push(format!(
+            "crate `{}` builds {} test binaries: move {} into tests/it/ and add a `mod` line for each to tests/it/main.rs",
+            pkg.name,
+            loose.len() + usize::from(has_it),
+            loose
+                .iter()
+                .map(|n| format!("tests/{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
-    Ok(())
 }
 
 fn check_layers() -> Result<(), String> {
@@ -87,6 +113,7 @@ fn check_layers() -> Result<(), String> {
                 pkg.name
             ));
         }
+        check_test_binaries(pkg, &mut errors);
         for dep in &pkg.dependencies {
             if dep.kind.as_deref() == Some("dev") {
                 continue;
@@ -128,46 +155,12 @@ fn check_layers() -> Result<(), String> {
     Ok(())
 }
 
-fn check_all() -> Result<(), String> {
-    run("cargo", &["fmt", "--all", "--", "--check"])?;
-    check_layers()?;
-    run(
-        "cargo",
-        &[
-            "clippy",
-            "--workspace",
-            "--exclude",
-            "penta",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    run("cargo", &["test", "--workspace", "--exclude", "penta"])?;
-    run(
-        "cargo",
-        &[
-            "clippy",
-            "-p",
-            "penta",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    run("cargo", &["test", "-p", "penta"])?;
-    Ok(())
-}
-
 fn main() -> ExitCode {
     let cmd = env::args().nth(1).unwrap_or_else(|| "help".to_string());
     let res = match cmd.as_str() {
         "layers" => check_layers(),
-        "check" => check_all(),
         _ => {
-            println!("Usage: cargo xtask <layers|check>");
+            println!("Usage: cargo xtask layers");
             Ok(())
         }
     };

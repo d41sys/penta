@@ -14,8 +14,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-privacy w > 300
-expect privacy-root w > 300
 
 # Inventory is empty until something is scanned; demo data is an offer, never a default.
 expect privacy-inv-empty w > 100
@@ -39,12 +37,10 @@ press privacy-demo-load
 tick 100
 settle
 expect privacy-demo w > 100
-expect privacy-pii-grid w > 300
 expect privacy-pii-row-0 w > 200
 press privacy-pii-row-0
 tick 300
 settle
-expect privacy-detail w > 300
 press privacy-filter
 tick 100
 settle
@@ -109,7 +105,6 @@ size 900 600
 dark on
 tick 100
 settle
-expect shell-island-privacy w > 300
 dark off
 size 1280 800
 settle

@@ -3,33 +3,44 @@
 ## Every change: clean, check, review
 
 1. **Clean first.** Delete the dead code, stale API or outdated pattern in the area you touch before adding to it. Never silence it with `#[allow(dead_code)]`.
-2. **Check.** `make check` must exit 0. Read the exit code of `make` itself, not of a pipe behind it.
+2. **Check.** `just check` must exit 0. Read the exit code of `just` itself, not of a pipe behind it.
 3. **Verify the behaviour.** Run what you changed (CLI command, test for the new case, the desktop UI) and report what you saw. Green tests on unchanged behaviour prove nothing about the new one.
-4. **Review the diff** before reporting done: every hunk needed, no leftover debug code, no loosened lint or test. Changes to `penta-policy`, `penta-protect` or the proxy get a second, independent reviewer.
+4. **Review the diff** before reporting done: every hunk needed, no leftover debug code, no loosened lint or test. Changes to `policy`, `protect` or `proxy` crates get a second, independent reviewer.
 
 A mistake made twice becomes a type, a lint or a test, not another line in this file.
 
-## `make check`
+## `just check`
 
-It is the gate CI runs (macOS). Toolchain is pinned in `rust-toolchain.toml`. Narrower targets while iterating:
+It is the gate CI runs (macOS), with `just live` beside it. Toolchain is pinned in `rust-toolchain.toml`; `brew install just cargo-nextest` gives the tools. `just` lists every recipe. Narrower ones while iterating:
 
-| Target | Covers |
+| Recipe | Covers |
 |---|---|
-| `make fmt` | rustfmt, workspace and desktop crate |
-| `make rust` | clippy `-D warnings`, `cargo test --workspace`, CLI smoke |
-| `make desktop` | clippy `-D warnings` and tests (unit, layout lint, scripts) for `apps/desktop` |
-| `make spec` | plugins, guides and registry agree; desktop safety lints strict |
+| `just fmt` | rustfmt over every crate |
+| `just lint` | clippy `-D warnings`, every crate and target |
+| `just test [args]` | every test but the live ones (cargo-nextest, `.config/nextest.toml`), then doctests; `just test -p penta` narrows it |
+| `just live` | real shells, agents and sockets on the wall clock (`live_tests` in the `justfile`) |
+| `just spec` | crate layers; plugins, guides and registry agree |
+| `just shots [pane]` | a picture of every pane's pages in `target/shots` |
 
-A new gate goes in the `Makefile`, never only in `.github/workflows/ci.yml`.
+A new gate goes in the `justfile`, never only in `.github/workflows/ci.yml`.
 
 ## Layout
 
-Crate boundaries are in `CONTRIBUTING.md`. Dependencies point inward: UI and CLI depend on crates, crates never depend on `apps/`. `apps/desktop` is a separate Cargo workspace.
+Crate boundaries are in `CONTRIBUTING.md`. Dependencies point inward: UI and CLI depend on crates, crates never depend on `apps/` (`cargo xtask layers` enforces it). One Cargo workspace holds every crate and app.
 
 ## Rules
 
 - No `unsafe`; the workspace forbids it.
 - No `unwrap()` or `expect()` outside tests; return the crate's error type.
-- Network, filesystem and shell access go through `penta-policy`. Do not add a second path around it.
+- Network, filesystem and shell access go through the `policy` crate. Do not add a second path around it.
 - Every plugin in `examples/plugins/` ships `plugin.yaml` and `GUIDE.md` and is listed in `registry/registry.json`.
 - `docs/`, `.audit/` and `.overnight/` are local notes. They may be stale; the code and tests are the source of truth.
+- `FEATURES.md` says what Penta does, each claim pointing at its code; a change that adds, removes or renames a feature updates it. A change people notice gets a line under `## Unreleased` in `CHANGELOG.md`.
+
+## UI
+
+- Tern (stencil-hq/tern) is the reference for how a screen looks and behaves.
+- Every setting does something; no control, label or copy is invented to fill space.
+- A result is told in a toast, not a banner over the pane.
+- Words are plain and short; a control's spoken name is the words already on or beside it.
+- The layout lint (`apps/desktop/tests/layout_lint.rs`) has no allow list: a finding is fixed in the pane, never waived.

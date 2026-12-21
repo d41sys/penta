@@ -24,7 +24,7 @@ fn swatches(app: &App, cx: &Cx) -> El<App> {
     let mut r = row()
         .key("settings-accent")
         .role(Role::RadioGroup)
-        .label("Accent color")
+        .label(cx.text("settings.appearance.accent_color"))
         .h(tk.control_h)
         .gap(space::XS)
         .align(Align::Center);
@@ -33,11 +33,11 @@ fn swatches(app: &App, cx: &Cx) -> El<App> {
         let mut ring = el()
             .key(format!("settings-accent-{}", accent.id()))
             .role(Role::Radio)
-            .label(accent.label())
+            .label(cx.text(accent_key(accent)))
             .selected(on)
             .focusable()
             .focus_ring(t.colors.focus_ring)
-            .tooltip(accent.label())
+            .tooltip(cx.text(accent_key(accent)))
             .size(ring_d, ring_d)
             .radius(ring_d / 2.0)
             .align(Align::Center)
@@ -79,7 +79,7 @@ fn px_row(
     };
     let control = Stepper {
         base: name.base,
-        shown: format!("{now} px"),
+        shown: cx.format("settings.appearance.px", &[("now", &now)]),
         can_down: now > range.0,
         can_up: now < range.1,
         is_default: now == default,
@@ -110,7 +110,7 @@ fn font_size(app: &App, cx: &Cx, size: Size) -> Row<App> {
     };
     let control = Stepper {
         base: "font",
-        shown: format!("{px} px"),
+        shown: cx.format("settings.appearance.px_2", &[("px", &px)]),
         can_down: px > FONT_SIZE_RANGE.0,
         can_up: px < FONT_SIZE_RANGE.1,
         is_default: px == BASE_FONT_SIZE,
@@ -125,16 +125,38 @@ fn font_size(app: &App, cx: &Cx, size: Size) -> Row<App> {
         cx,
         size,
         "settings-row-font",
-        "UI font size",
-        "The size every pane, bar and popup draws its words at.",
+        cx.text("settings.appearance.ui_font_size"),
+        cx.text("settings.appearance.size_every_pane_bar_and"),
         control,
     )
 }
 
+/// The key of a part's name.
+fn parts_key(parts: Parts) -> &'static str {
+    match parts {
+        Parts::Lines => "settings.appearance.parts_lines",
+        Parts::Surfaces => "settings.appearance.parts_surfaces",
+    }
+}
+
+/// The key of an accent's name.
+fn accent_key(accent: Accent) -> &'static str {
+    match accent {
+        Accent::Cyan => "settings.appearance.accent_cyan",
+        Accent::Cobalt => "settings.appearance.accent_cobalt",
+        Accent::Emerald => "settings.appearance.accent_emerald",
+        Accent::Amber => "settings.appearance.accent_amber",
+        Accent::Rose => "settings.appearance.accent_rose",
+        Accent::Mono => "settings.appearance.accent_mono",
+    }
+}
+
 fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let a = app.shell.appearance;
-    let themes: Vec<(ThemePref, &'static str)> =
-        ThemePref::ALL.iter().map(|p| (*p, p.label())).collect();
+    let themes: Vec<(ThemePref, &str)> = ThemePref::ALL
+        .iter()
+        .map(|p| (*p, cx.text(p.label())))
+        .collect();
     let look = vec![
         page::choice(
             app,
@@ -142,19 +164,20 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "theme",
-                label: "Theme",
-                help: "Light or dark, or follow macOS.",
+                label: cx.text("settings.appearance.theme"),
+                help: cx.text("settings.appearance.light_or_dark_or_follow"),
             },
             &themes,
             a.theme,
             |s: &mut App, act, v| change(s, act, |ap| ap.theme = v),
-        ),
+        )
+        .also(cx.text("settings.appearance.dark_mode_light_mode_night")),
         Row::auto(
             cx,
             size,
             "settings-row-accent",
-            "Accent color",
-            "The current selection, focus rings and the primary action.",
+            cx.text("settings.appearance.accent_color"),
+            cx.text("settings.appearance.current_selection_focus_rings_and"),
             swatches(app, cx),
         ),
         page::choice(
@@ -163,10 +186,10 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "parts",
-                label: "Parts",
-                help: "Lines: regions separated by lines. Surfaces: regions as tiles.",
+                label: cx.text("settings.appearance.parts"),
+                help: cx.text("settings.appearance.lines_regions_separated_by_lines"),
             },
-            &Parts::ALL.map(|p| (p, p.label())),
+            &Parts::ALL.map(|p| (p, cx.text(parts_key(p)))),
             a.look.parts,
             |s: &mut App, act, v| change(s, act, |ap| ap.look.parts = v),
         ),
@@ -176,10 +199,10 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "corners",
-                label: "Corners",
-                help: "How round panes, controls and tags are.",
+                label: cx.text("settings.appearance.corners"),
+                help: cx.text("settings.appearance.how_round_panes_controls_and"),
             },
-            &CORNERS,
+            &CORNERS.map(|(v, l)| (v, cx.text(l))),
             a.look.corners,
             |s: &mut App, act, v| change(s, act, |ap| ap.look.corners = v),
         ),
@@ -189,10 +212,10 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "density",
-                label: "Density",
-                help: "The height of controls and the room between them.",
+                label: cx.text("settings.appearance.density"),
+                help: cx.text("settings.appearance.height_of_controls_and_room"),
             },
-            &DENSITIES,
+            &DENSITIES.map(|(v, l)| (v, cx.text(l))),
             a.look.density,
             |s: &mut App, act, v| change(s, act, |ap| ap.look.density = v),
         ),
@@ -205,10 +228,10 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "motion",
-                label: "Motion",
-                help: "Reduced swaps movement for a quick fade. System follows macOS.",
+                label: cx.text("settings.appearance.motion"),
+                help: cx.text("settings.appearance.reduced_swaps_movement_for_quick"),
             },
-            &MotionPref::ALL.map(|m| (m, m.label())),
+            &MotionPref::ALL.map(|m| (m, cx.text(m.label()))),
             a.motion,
             |s: &mut App, act, v| change(s, act, |ap| ap.motion = v),
         ),
@@ -219,8 +242,8 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "pane-gap",
-                label: "Pane gap",
-                help: "The room between two panes.",
+                label: cx.text("settings.appearance.pane_gap"),
+                help: cx.text("settings.appearance.room_between_two_panes"),
             },
             a.pane_gap,
             PANE_GAP,
@@ -232,8 +255,8 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "edge-gap",
-                label: "Edge gap",
-                help: "The room between the panes and the window's edge.",
+                label: cx.text("settings.appearance.edge_gap"),
+                help: cx.text("settings.appearance.room_between_panes_and_windows"),
             },
             a.edge_gap,
             EDGE_GAP,
@@ -246,18 +269,18 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "pane-headers",
-                label: "Pane headers",
-                help: "When a pane shows its title bar with its sections and actions.",
+                label: cx.text("settings.appearance.pane_headers"),
+                help: cx.text("settings.appearance.when_pane_shows_its_title"),
             },
-            &PaneHeaders::ALL.map(|h| (h, h.label())),
+            &PaneHeaders::ALL.map(|h| (h, cx.text(h.label()))),
             a.pane_headers,
             |s: &mut App, act, v| change(s, act, |ap| ap.pane_headers = v),
         ),
         page::switch(
             cx,
             "dim-unfocused",
-            "Dim unfocused panes",
-            "Fade the panes that do not hold the focus, while a tab has several.",
+            cx.text("settings.appearance.dim_unfocused_panes"),
+            cx.text("settings.appearance.fade_panes_that_do_not"),
             a.dim_unfocused,
             |s: &mut App, act, on| change(s, act, |ap| ap.dim_unfocused = on),
         ),
@@ -267,10 +290,13 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "tabs",
-                label: "Tabs",
-                help: "Along the top of the window, or in a column at its left.",
+                label: cx.text("settings.appearance.tabs"),
+                help: cx.text("settings.appearance.along_top_of_window_or"),
             },
-            &[(TabsPlace::Top, "Top"), (TabsPlace::Side, "Side")],
+            &[
+                (TabsPlace::Top, cx.text("settings.appearance.top")),
+                (TabsPlace::Side, cx.text("settings.appearance.side")),
+            ],
             a.tabs,
             |s: &mut App, act, v| change(s, act, |ap| ap.tabs = v),
         ),
@@ -278,34 +304,34 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let footer = [
         (
             "footer-path",
-            "Workspace folder",
-            "The open workspace's path.",
+            cx.text("settings.appearance.workspace_folder"),
+            cx.text("settings.appearance.open_workspaces_path"),
             a.footer.path,
         ),
         (
             "footer-branch",
-            "Git branch",
-            "The branch of the workspace's repository, when it has one.",
+            cx.text("settings.appearance.git_branch"),
+            cx.text("settings.appearance.branch_of_workspaces_repository_when"),
             a.footer.branch,
         ),
         (
             "footer-memory",
-            "Memory in use",
-            "How much of this computer's memory is in use.",
+            cx.text("settings.appearance.memory_in_use"),
+            cx.text("settings.appearance.how_much_of_this_computers"),
             a.footer.memory,
         ),
         (
             "footer-proxy",
-            "Proxy state",
-            "Whether the recording proxy is listening, and where.",
+            cx.text("settings.appearance.proxy_state"),
+            cx.text("settings.appearance.whether_recording_proxy_is_listening"),
             a.footer.proxy,
         ),
     ];
     let mut status = vec![page::switch(
         cx,
         "status-bar",
-        "Status bar",
-        "The bar along the window's bottom edge.",
+        cx.text("settings.appearance.status_bar"),
+        cx.text("settings.appearance.bar_along_windows_bottom_edge"),
         a.status_bar,
         |s: &mut App, act, on| change(s, act, |ap| ap.status_bar = on),
     )];
@@ -327,10 +353,15 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ));
     }
     vec![
-        Group::new("Look", look),
-        Group::new("Type and motion", type_and_motion),
-        Group::new("Panes", panes).notes(["The gaps apply to the Surfaces look; Lines has none."]),
-        Group::new("Status bar", status).notes(["The items show only while the status bar is on."]),
+        Group::new(cx.text("settings.appearance.look"), look),
+        Group::new(
+            cx.text("settings.appearance.type_and_motion"),
+            type_and_motion,
+        ),
+        Group::new(cx.text("settings.appearance.panes"), panes)
+            .notes([cx.text("settings.appearance.gaps_apply_to_surfaces_look")]),
+        Group::new(cx.text("settings.appearance.status_bar"), status)
+            .notes([cx.text("settings.appearance.items_show_only_while_status")]),
     ]
 }
 
@@ -338,6 +369,7 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 pub(super) fn reset(a: Appearance) -> Appearance {
     Appearance {
         restore_tabs: a.restore_tabs,
+        language: a.language,
         chat_width: a.chat_width,
         terminal_text: a.terminal_text,
         ..Appearance::default()
@@ -346,12 +378,23 @@ pub(super) fn reset(a: Appearance) -> Appearance {
 
 /// What the section has: the look, then the layout, then the rendering, each under its heading.
 pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
-    let part =
-        |part: &'static str, groups: Vec<Group<App>>| groups.into_iter().map(move |g| g.part(part));
-    part("Theme and typography", look_groups(app, cx, size))
-        .chain(part("Layout", layout::groups(app, cx, size)))
-        .chain(part("Rendering", rendering::groups(app, cx, size)))
-        .collect()
+    let part = |part: &str, groups: Vec<Group<App>>| {
+        let part = part.to_string();
+        groups.into_iter().map(move |g| g.part(part.clone()))
+    };
+    part(
+        cx.text("settings.appearance.theme_and_typography"),
+        look_groups(app, cx, size),
+    )
+    .chain(part(
+        cx.text("settings.appearance.layout"),
+        layout::groups(app, cx, size),
+    ))
+    .chain(part(
+        cx.text("settings.appearance.rendering"),
+        rendering::groups(app, cx, size),
+    ))
+    .collect()
 }
 
 /// Reads the drafts of the layout and rendering rows, once.
@@ -374,26 +417,41 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
         page::status_text(
             cx,
             "settings-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+            if dirty {
+                cx.text("settings.appearance.unsaved_changes")
+            } else {
+                cx.text("settings.appearance.saved")
+            }
+            .to_string(),
         ),
         vec![
-            ui::button(cx, "settings-reset", "Reset appearance", Kind::Quiet)
-                .disabled(a == reset(a))
-                .on_press(|s: &mut App, act| change(s, act, |ap| *ap = reset(*ap)))
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-reset",
+                cx.text("settings.appearance.reset_appearance"),
+                Kind::Quiet,
+            )
+            .disabled(a == reset(a))
+            .on_press(|s: &mut App, act| change(s, act, |ap| *ap = reset(*ap)))
+            .build(cx),
             layout::reset_button(app, cx),
             rendering::reset_button(app, cx),
-            ui::button(cx, "settings-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .on_press(|s: &mut App, act| {
-                    if layout::dirty(s) {
-                        layout::save(s);
-                    }
-                    if rendering::dirty(s) {
-                        rendering::save(s, act);
-                    }
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-save",
+                cx.text("settings.appearance.save"),
+                Kind::Primary,
+            )
+            .disabled(!dirty)
+            .on_press(|s: &mut App, act| {
+                if layout::dirty(s) {
+                    layout::save(s);
+                }
+                if rendering::dirty(s) {
+                    rendering::save(s, act);
+                }
+            })
+            .build(cx),
         ],
     ))
 }

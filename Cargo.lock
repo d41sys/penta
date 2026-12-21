@@ -4407,6 +4407,7 @@ dependencies = [
  "url",
  "vt100",
  "weft",
+ "weft-catalog",
  "weft-text",
  "workflow",
  "workspace",
@@ -7173,7 +7174,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "weft"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "weft-core",
  "weft-kit",
@@ -7183,7 +7184,7 @@ dependencies = [
 [[package]]
 name = "weft-anim"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "weft-base",
 ]
@@ -7191,12 +7192,12 @@ dependencies = [
 [[package]]
 name = "weft-base"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 
 [[package]]
 name = "weft-catalog"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "serde_json",
 ]
@@ -7204,7 +7205,7 @@ dependencies = [
 [[package]]
 name = "weft-core"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "accesskit",
  "gif",
@@ -7229,7 +7230,7 @@ dependencies = [
 [[package]]
 name = "weft-edit"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "unicode-segmentation",
  "zeroize",
@@ -7238,7 +7239,7 @@ dependencies = [
 [[package]]
 name = "weft-gfx"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "bytemuck",
  "png",
@@ -7251,7 +7252,7 @@ dependencies = [
 [[package]]
 name = "weft-kit"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "weft-core",
  "weft-md",
@@ -7260,7 +7261,7 @@ dependencies = [
 [[package]]
 name = "weft-md"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "pulldown-cmark",
  "weft-core",
@@ -7269,7 +7270,7 @@ dependencies = [
 [[package]]
 name = "weft-platform"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -7312,7 +7313,7 @@ dependencies = [
 [[package]]
 name = "weft-text"
 version = "0.1.0"
-source = "git+https://github.com/d41sys/weft.git?rev=aedf7ac6b61ef482562504a63a8ab58eeb686aab#aedf7ac6b61ef482562504a63a8ab58eeb686aab"
+source = "git+https://github.com/d41sys/weft.git?rev=305e427f1056b844b87b69feb5a781b44a44446d#305e427f1056b844b87b69feb5a781b44a44446d"
 dependencies = [
  "fontdb",
  "memmap2",

@@ -252,8 +252,6 @@ struct Run {
     rows_built: u64,
     mean_ms: f64,
     worst_ms: f64,
-    /// Wall time of the whole interaction per event, input and proxied work included, ms.
-    wall_ms: f64,
     phases_ms: [f64; PHASES.len()],
 }
 
@@ -578,11 +576,9 @@ impl Bench {
     /// still take. What the trace says of all of them.
     fn measure(&mut self, events: usize, mut each: impl FnMut(&mut Bench, usize)) -> Run {
         self.sink.take();
-        let start = std::time::Instant::now();
         for i in 0..events {
             each(self, i);
         }
-        let wall = start.elapsed().as_secs_f64() * 1000.0 / events.max(1) as f64;
         for _ in 0..TAIL_FRAMES {
             if !self.rt.is_settling() {
                 break;
@@ -595,31 +591,7 @@ impl Bench {
                 println!("{f}");
             }
         }
-        Run {
-            wall_ms: wall,
-            ..Run::of(&frames)
-        }
-    }
-
-    /// The first field a person can type in: the key of the first editable field in the tree.
-    fn first_field(&mut self) -> Option<String> {
-        fn find(node: &Value) -> Option<String> {
-            let key = node["key"].as_str().unwrap_or("");
-            let editable = node.get("caret").is_some()
-                && node["read_only"] != Value::Bool(true)
-                && node["disabled"] != Value::Bool(true)
-                && !key.is_empty()
-                && !key.starts_with("shell-palette");
-            if editable {
-                return Some(key.to_string());
-            }
-            node["children"].as_array()?.iter().find_map(find)
-        }
-        find(&self.rt.tree())
-    }
-
-    fn elements(&self) -> u64 {
-        self.rt.stats().elements_alive
+        Run::of(&frames)
     }
 }
 
@@ -633,121 +605,7 @@ fn hover_points(n: usize) -> impl Iterator<Item = (f32, f32)> {
     })
 }
 
-struct Cell {
-    pane: &'static str,
-    what: &'static str,
-    events: usize,
-    elements: u64,
-    run: Run,
-}
-
-impl Cell {
-    fn print(&self) {
-        let r = &self.run;
-        println!(
-            "{:<13} {:<9} ev {:>3} frames {:>3}  views {:>3}  layouts {:>3}  shaped {:>5}  \
-             rows {:>4}  elements {:>6}  mean {:>7.2} ms (view {:.2} place {:.2} solve {:.2} \
-             paint {:.2})  worst {:>7.2} ms  wall/ev {:>7.2} ms",
-            self.pane,
-            self.what,
-            self.events,
-            r.frames,
-            r.views,
-            r.layouts,
-            r.shaped,
-            r.rows_built,
-            self.elements,
-            r.mean_ms,
-            r.phases_ms[1],
-            r.phases_ms[3],
-            r.phases_ms[4],
-            r.phases_ms[8],
-            r.worst_ms,
-            r.wall_ms,
-        );
-    }
-}
-
 const HOVERS: usize = 40;
-const KEYS: usize = 20;
-const RESIZES: usize = 10;
-
-/// Every interaction that needs nothing pane-specific, on `pane`: the pointer crossing the
-/// window, typing in the first field, switching to another sub-tab and back, resizing the
-/// window, opening the palette and typing in it.
-fn interactions(pane: Pane) -> Vec<Cell> {
-    let mut b = bench(2_000, 0);
-    b.open(pane);
-    let id = pane.id();
-    let mut cells = Vec::new();
-    let mut cell = |b: &mut Bench, what: &'static str, events: usize, run: Run| {
-        cells.push(Cell {
-            pane: id,
-            what,
-            events,
-            elements: b.elements(),
-            run,
-        });
-    };
-    let run = b.measure(HOVERS, |b, i| {
-        let (x, y) = hover_points(HOVERS).nth(i).unwrap();
-        b.tick(|rt| rt.pointer_move(x, y));
-    });
-    cell(&mut b, "hover", HOVERS, run);
-    if let Some(field) = b.first_field() {
-        b.rt.focus(&field);
-        b.settle();
-        let run = b.measure(KEYS, |b, _| {
-            b.tick(|rt| {
-                rt.key_down(&weft::KeyEvent::new("a"));
-            })
-        });
-        cell(&mut b, "type", KEYS, run);
-        b.rt.blur();
-        b.settle();
-    }
-    let tabs = crate::panes::subtabs(b.rt.state(), pane);
-    if let (Some(other), Some(home)) = (
-        tabs.iter().find(|t| !t.active).map(|t| t.key.clone()),
-        tabs.iter().find(|t| t.active).map(|t| t.key.clone()),
-    ) {
-        let run = b.measure(2, |b, i| {
-            let key = if i == 0 { &other } else { &home };
-            b.tick(|rt| {
-                rt.press_key(key);
-            });
-        });
-        cell(&mut b, "subtab", 2, run);
-    }
-    let run = b.measure(RESIZES, |b, i| {
-        let size = if i % 2 == 0 { (1200.0, 760.0) } else { WINDOW };
-        b.tick(|rt| rt.resize(size, 1.0));
-    });
-    cell(&mut b, "resize", RESIZES, run);
-    let run = b.measure(5, |b, i| match i {
-        0 => b.tick(|rt| rt.update(|app, _| app.open_palette())),
-        1..=3 => b.tick(|rt| {
-            rt.key_down(&weft::KeyEvent::new("s"));
-        }),
-        _ => b.tick(|rt| {
-            rt.key_down(&weft::KeyEvent::new("Escape"));
-        }),
-    });
-    cell(&mut b, "palette", 5, run);
-    cells
-}
-
-/// Prints the table of every pane's everyday interactions:
-/// `cargo test -p penta perf -- --ignored --nocapture every_pane`.
-#[test]
-#[ignore = "prints a table, asserts nothing"]
-fn every_pane_interactions_table() {
-    for pane in Pane::ALL {
-        for cell in interactions(pane) {
-            cell.print();
-        }
-    }
-}
 
 // ---- Interactions that need data -----------------------------------------------------------
 
@@ -796,21 +654,17 @@ fn capture(app: &mut App, act: &mut weft::Act, i: usize) {
     app.on_event(act, ev);
 }
 
-/// 60 frames of the proxy recording 200 exchanges a second (3 or 4 a frame), `pane` on screen
-/// and `loaded` panes opened before it, as a person leaves them.
+/// 60 frames of the proxy recording 200 exchanges a second (3 or 4 a frame), `pane` on screen.
 /// `logger`: the Logger sub-tab of Dashboard, which `pane` then is.
-fn live_traffic(pane: Pane, logger: bool, loaded: &[Pane]) -> Cell {
+fn live_traffic(pane: Pane, logger: bool) -> Run {
     let mut b = bench(ROWS, 0);
-    for p in loaded {
-        b.open(*p);
-    }
     if logger {
         b.open_logger();
     } else {
         b.open(pane);
     }
     let mut next = 0;
-    let run = b.measure(FRAMES, |b, f| {
+    b.measure(FRAMES, |b, f| {
         let n = if f % 3 == 2 { 4 } else { 3 };
         b.tick(|rt| {
             for _ in 0..n {
@@ -821,134 +675,9 @@ fn live_traffic(pane: Pane, logger: bool, loaded: &[Pane]) -> Cell {
             // window, where the frame runs after everything that is waiting.
             while rt.run_proxied() > 0 {}
         });
-    });
-    Cell {
-        pane: if logger { "logger" } else { pane.id() },
-        what: if loaded.is_empty() {
-            "live"
-        } else {
-            "live+open"
-        },
-        events: FRAMES,
-        elements: b.elements(),
-        run,
-    }
+    })
 }
 
-fn history_selection() -> Vec<Cell> {
-    let mut b = bench(ROWS, 0);
-    b.open(Pane::History);
-    let ids: Vec<i64> =
-        b.rt.state()
-            .history
-            .rows
-            .iter()
-            .take(12)
-            .map(|r| r.data.record.id)
-            .collect();
-    let run = b.measure(ids.len(), |b, i| {
-        press(b, &format!("history-grid:r{}", ids[i]))
-    });
-    let mut cells = vec![Cell {
-        pane: "history",
-        what: "select",
-        events: ids.len(),
-        elements: b.elements(),
-        run,
-    }];
-    let run = b.measure(KEYS, |b, _| press_named(b, "ArrowDown"));
-    cells.push(Cell {
-        pane: "history",
-        what: "arrows",
-        events: KEYS,
-        elements: b.elements(),
-        run,
-    });
-    cells
-}
-
-fn history_big_message() -> Vec<Cell> {
-    let mut b = bench(200, 1 << 20);
-    b.open(Pane::History);
-    let id = b.rt.state().history.rows[0].data.record.id;
-    let mut cells = Vec::new();
-    let run = b.measure(1, |b, _| press(b, &format!("history-grid:r{id}")));
-    cells.push(Cell {
-        pane: "history-1MiB",
-        what: "select",
-        events: 1,
-        elements: b.elements(),
-        run,
-    });
-    let run = b.measure(HOVERS, |b, i| {
-        let (x, y) = hover_points(HOVERS).nth(i).unwrap();
-        b.tick(|rt| rt.pointer_move(x, y));
-    });
-    cells.push(Cell {
-        pane: "history-1MiB",
-        what: "hover",
-        events: HOVERS,
-        elements: b.elements(),
-        run,
-    });
-    let run = b.measure(4, |b, i| press(b, &format!("history-response-mode:{i}")));
-    cells.push(Cell {
-        pane: "history-1MiB",
-        what: "modes",
-        events: 4,
-        elements: b.elements(),
-        run,
-    });
-    cells
-}
-
-fn intruder_results() -> Vec<Cell> {
-    let mut b = bench(10, 0);
-    seed_intruder(&mut b, 5000);
-    b.open(Pane::Intruder);
-    let mut cells = Vec::new();
-    let mut cell = |b: &mut Bench, what: &'static str, events: usize, run: Run| {
-        cells.push(Cell {
-            pane: "intruder-5k",
-            what,
-            events,
-            elements: b.elements(),
-            run,
-        });
-    };
-    let run = b.measure(HOVERS, |b, i| {
-        let (x, y) = hover_points(HOVERS).nth(i).unwrap();
-        b.tick(|rt| rt.pointer_move(x, y));
-    });
-    cell(&mut b, "hover", HOVERS, run);
-    let run = b.measure(6, |b, i| press(b, &format!("intruder-row-{}", i + 1)));
-    cell(&mut b, "select", 6, run);
-    let field = b.first_field().expect("the filter field is on screen");
-    assert!(b.rt.focus(&field));
-    let run = b.measure(KEYS, |b, _| {
-        b.tick(|rt| {
-            rt.key_down(&weft::KeyEvent::new("1"));
-        })
-    });
-    cell(&mut b, "filter", KEYS, run);
-    b.rt.update(|app, _| app.intruder.filter_text.clear());
-    b.settle();
-    // Results arriving: 50 a frame, a second of a fast attack.
-    let run = b.measure(FRAMES, |b, _| {
-        b.tick(|rt| {
-            rt.update(|app, _| {
-                let from = app.intruder.rows.len();
-                for i in from..from + 50 {
-                    app.intruder.rows.push(intruder_row(i));
-                }
-            })
-        });
-    });
-    cell(&mut b, "stream", FRAMES, run);
-    cells
-}
-
-/// A request with a `size`-byte JSON body in Repeater, and typing at the end of it.
 /// A bench with a Repeater tab holding a JSON request of about `size` bytes.
 fn big_repeater(size: usize) -> Bench {
     let mut b = bench(10, 0);
@@ -980,80 +709,6 @@ fn big_repeater(size: usize) -> Bench {
     });
     b.settle();
     b
-}
-
-fn repeater_editor(size: usize) -> Vec<Cell> {
-    let mut b = big_repeater(size);
-    let what = if size >= 1 << 20 {
-        "repeater-1MiB"
-    } else {
-        "repeater-64KiB"
-    };
-    let mut cells = Vec::new();
-    b.open(Pane::Repeater);
-    assert!(
-        b.rt.focus("repeater-request-edit:area"),
-        "the raw request editor is on screen"
-    );
-    b.settle();
-    let run = b.measure(KEYS, |b, _| {
-        b.tick(|rt| {
-            rt.key_down(&weft::KeyEvent::new("x"));
-        })
-    });
-    cells.push(Cell {
-        pane: what,
-        what: "type",
-        events: KEYS,
-        elements: b.elements(),
-        run,
-    });
-    let run = b.measure(HOVERS, |b, i| {
-        let (x, y) = hover_points(HOVERS).nth(i).unwrap();
-        b.tick(|rt| rt.pointer_move(x, y));
-    });
-    cells.push(Cell {
-        pane: what,
-        what: "hover",
-        events: HOVERS,
-        elements: b.elements(),
-        run,
-    });
-    let run = b.measure(KEYS, |b, _| press_named(b, "ArrowDown"));
-    cells.push(Cell {
-        pane: what,
-        what: "caret",
-        events: KEYS,
-        elements: b.elements(),
-        run,
-    });
-    cells
-}
-
-/// Prints the table of the interactions that need data: 10 000 exchanges, a 1 MiB message, a
-/// 5 000-row attack, live traffic. Same command, `interaction_scenarios`.
-#[test]
-#[ignore = "prints a table, asserts nothing"]
-fn interaction_scenarios_table() {
-    let mut cells = repeater_editor(64 << 10);
-    cells.extend(repeater_editor(1 << 20));
-    cells.extend(history_selection());
-    cells.extend(history_big_message());
-    cells.extend(intruder_results());
-    for (pane, logger, loaded) in [
-        (Pane::History, false, vec![]),
-        (Pane::Dashboard, true, vec![]),
-        (
-            Pane::History,
-            false,
-            vec![Pane::SiteMap, Pane::Dashboard, Pane::Findings, Pane::Issues],
-        ),
-    ] {
-        cells.push(live_traffic(pane, logger, &loaded));
-    }
-    for cell in &cells {
-        cell.print();
-    }
 }
 
 // ---- What the fixes hold ---------------------------------------------------------------------
@@ -1262,20 +917,18 @@ fn the_palette_builds_only_the_rows_in_sight() {
 #[test]
 fn live_traffic_runs_one_view_a_frame_and_shapes_only_new_rows() {
     for (pane, logger) in [(Pane::History, false), (Pane::Dashboard, true)] {
-        let cell = live_traffic(pane, logger, &[]);
-        let run = &cell.run;
+        let run = live_traffic(pane, logger);
+        let name = if logger { "logger" } else { pane.id() };
         assert!(
             run.views <= run.frames as u64 + 2,
-            "{}: {} view runs in {} frames",
-            cell.pane,
+            "{name}: {} view runs in {} frames",
             run.views,
             run.frames
         );
         // 3 or 4 new rows a frame: a row is a dozen texts, and nothing else is shaped again.
         assert!(
             run.shaped <= 60 * 4 * 24,
-            "{}: {} texts shaped in 60 frames of new rows",
-            cell.pane,
+            "{name}: {} texts shaped in 60 frames of new rows",
             run.shaped
         );
     }

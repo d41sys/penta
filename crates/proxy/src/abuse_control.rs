@@ -677,8 +677,10 @@ mod tests {
             min_samples: 2,
             distress_threshold: 0.5,
             latency_spike_ms: 5_000,
-            base_backoff_ms: 500,
-            max_backoff_ms: 2_000,
+            // The longest backoff there is, so the circuit is still open when the run starts on
+            // a loaded machine (with 500 ms it half-opened first and the run dialled the port).
+            base_backoff_ms: policy::MAX_BACKOFF_MS,
+            max_backoff_ms: policy::MAX_BACKOFF_MS,
         })?;
 
         // Pre-trip the circuit for this host:port

@@ -4,9 +4,7 @@ use domain::WorkspaceStore;
 use policy::{AssessmentIdentity, NoiseProfile};
 use serde::Serialize;
 
-use crate::host::now_ms;
-
-pub(super) const NOISE_PROFILE_KV: &str = "noise_profile";
+use crate::host::{NOISE_PROFILE_KV, now_ms};
 /// Read by `host::unapplied_settings`: while enabled, this app refuses to start the proxy.
 const ASSESSMENT_IDENTITY_KV: &str = "assessment_identity_json";
 
@@ -64,16 +62,6 @@ pub(super) fn save_kv_json<T: Serialize>(
 ) -> Result<(), String> {
     let raw = serde_json::to_string(value).map_err(|e| e.to_string())?;
     store.set_kv(key, &raw, now_ms()).map_err(|e| e.to_string())
-}
-
-pub(super) fn load_noise_profile(store: &WorkspaceStore) -> NoiseProfile {
-    store
-        .get_kv(NOISE_PROFILE_KV)
-        .ok()
-        .flatten()
-        .map_or(NoiseProfile::Balanced, |raw| {
-            NoiseProfile::from_str_lossy(&raw)
-        })
 }
 
 pub(super) fn save_noise_profile(

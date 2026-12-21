@@ -78,7 +78,7 @@
 //!
 //! **Check controls** ([`checkbox`], [`switch`], [`radio_group`]): the only way a pane builds
 //! one. Weft's own label is 15 px; these set the words in the 13 px body, make the row 32 px
-//! high and the whole row the target. `tests/check_labels.rs` fails on one that is not.
+//! high and the whole row the target. rule 2 of `apps/desktop/tests/layout_lint.rs` fails on one that is not.
 //!
 //! **Options** ([`option_list`]): a group of on/off options with a count, All and None, one or
 //! two columns. Never a wrapping wall of checkboxes.

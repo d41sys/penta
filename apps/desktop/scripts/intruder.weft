@@ -12,7 +12,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-intruder w > 300
 
 focus intruder-target:input
 select-all

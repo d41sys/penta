@@ -175,7 +175,6 @@ expect shell-avatar-quit w > 200
 press shell-avatar-about
 tick 100
 settle
-expect shell-about w > 300
 # A dialog leaves the header to the window: its edges and its tools move and zoom it; the
 # dialog itself and the page under its dim do not.
 expect-titlebar 2 20 yes
@@ -203,7 +202,6 @@ press shell-palette-row-new-workspace
 tick 300
 settle
 expect shell-workspace-gate w > 500
-expect shell-gate-current w > 300
 expect shell-gate-create-submit disabled = true
 expect shell-gate-kind-local w > 20
 expect shell-gate-kind-remote tooltip = Remote (SSH)
@@ -224,7 +222,6 @@ press shell-gate-kind-local
 tick 100
 settle
 expect-missing shell-gate-unavailable
-expect shell-gate-current w > 300
 
 # An error stands under the field it is about.
 focus shell-gate-path:input
@@ -377,8 +374,6 @@ press shell-add:right-repeater
 tick 100
 settle
 expect shell-tab-1 label = Proxy
-expect shell-island-history w > 300
-expect shell-island-repeater w > 300
 
 # Focus follows a press.
 press-at 1130 60

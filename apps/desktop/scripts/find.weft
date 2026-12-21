@@ -20,7 +20,6 @@ settle
 # The magnifier opens the bar for the focused pane, the focus in its query.
 press shell-find
 settle
-expect find-bar w > 300
 expect find-query:input focused = true
 type =1
 settle

@@ -20,11 +20,12 @@ pub enum ThemePref {
 impl ThemePref {
     pub const ALL: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
 
+    /// The key of the name.
     pub fn label(self) -> &'static str {
         match self {
-            ThemePref::System => "System",
-            ThemePref::Dark => "Dark",
-            ThemePref::Light => "Light",
+            ThemePref::System => "shell.appearance.theme_pref_system",
+            ThemePref::Dark => "shell.appearance.theme_pref_dark",
+            ThemePref::Light => "shell.appearance.theme_pref_light",
         }
     }
 
@@ -34,6 +35,45 @@ impl ThemePref {
             ThemePref::Dark => SchemeChoice::Dark,
             ThemePref::Light => SchemeChoice::Light,
         }
+    }
+}
+
+/// The language of the window's words: the system's, or one the person chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    /// The first of the system's preferred languages that has words (`locales/`).
+    #[default]
+    System,
+    English,
+    Vietnamese,
+}
+
+impl Language {
+    pub const ALL: [Language; 3] = [Language::System, Language::English, Language::Vietnamese];
+
+    /// The key of the name the language is shown by. A language is named in itself, so that a
+    /// person who cannot read the window's words finds theirs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Language::System => "settings.general.language_system",
+            Language::English => "settings.general.language_english",
+            Language::Vietnamese => "settings.general.language_vietnamese",
+        }
+    }
+
+    /// The languages to tell the window, `None` to follow the system's.
+    pub(crate) fn locales(self) -> Option<Vec<String>> {
+        match self {
+            Language::System => None,
+            Language::English => Some(vec!["en".to_string()]),
+            Language::Vietnamese => Some(vec!["vi".to_string()]),
+        }
+    }
+
+    /// Whether this is the default, which the settings file leaves out.
+    fn is_system(&self) -> bool {
+        *self == Language::System
     }
 }
 
@@ -66,9 +106,9 @@ impl PaneHeaders {
 
     pub fn label(self) -> &'static str {
         match self {
-            PaneHeaders::Always => "Always",
-            PaneHeaders::WhenSplit => "When split",
-            PaneHeaders::Never => "Never",
+            PaneHeaders::Always => "shell.appearance.pane_headers_always",
+            PaneHeaders::WhenSplit => "shell.appearance.pane_headers_when_split",
+            PaneHeaders::Never => "shell.appearance.pane_headers_never",
         }
     }
 
@@ -97,9 +137,9 @@ impl MotionPref {
 
     pub fn label(self) -> &'static str {
         match self {
-            MotionPref::System => "System",
-            MotionPref::Reduced => "Reduced",
-            MotionPref::Full => "Full",
+            MotionPref::System => "shell.appearance.motion_pref_system",
+            MotionPref::Reduced => "shell.appearance.motion_pref_reduced",
+            MotionPref::Full => "shell.appearance.motion_pref_full",
         }
     }
 
@@ -156,10 +196,10 @@ impl ChatWidth {
 
     pub fn label(self) -> &'static str {
         match self {
-            ChatWidth::Narrow => "Narrow",
-            ChatWidth::Default => "Default",
-            ChatWidth::Wide => "Wide",
-            ChatWidth::Full => "Full",
+            ChatWidth::Narrow => "shell.appearance.chat_width_narrow",
+            ChatWidth::Default => "shell.appearance.chat_width_default",
+            ChatWidth::Wide => "shell.appearance.chat_width_wide",
+            ChatWidth::Full => "shell.appearance.chat_width_full",
         }
     }
 
@@ -185,15 +225,15 @@ pub const PANE_GAP: u8 = 8;
 pub const EDGE_GAP: u8 = 8;
 
 pub const DENSITIES: [(Density, &str); 3] = [
-    (Density::Compact, "Compact"),
-    (Density::Default, "Default"),
-    (Density::Comfortable, "Comfortable"),
+    (Density::Compact, "shell.appearance.density_compact"),
+    (Density::Default, "shell.appearance.density_default"),
+    (Density::Comfortable, "shell.appearance.density_comfortable"),
 ];
 
 pub const CORNERS: [(CornerStyle, &str); 3] = [
-    (CornerStyle::Sharp, "Sharp"),
-    (CornerStyle::Soft, "Soft"),
-    (CornerStyle::Round, "Round"),
+    (CornerStyle::Sharp, "shell.appearance.corners_sharp"),
+    (CornerStyle::Soft, "shell.appearance.corners_soft"),
+    (CornerStyle::Round, "shell.appearance.corners_round"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -216,6 +256,8 @@ pub struct Appearance {
     pub motion: MotionPref,
     /// Start-up: reopen the tabs the workspace had, rather than one HTTP History tab.
     pub restore_tabs: bool,
+    /// The language of the words.
+    pub language: Language,
     /// The Agent pane's message column.
     pub chat_width: ChatWidth,
     /// The terminal's text size relative to the interface's small text, px.
@@ -236,6 +278,7 @@ impl Default for Appearance {
             dim_unfocused: false,
             motion: MotionPref::System,
             restore_tabs: true,
+            language: Language::System,
             chat_width: ChatWidth::Default,
             terminal_text: 0,
         }
@@ -279,6 +322,11 @@ struct Saved {
     motion: MotionPref,
     #[serde(deserialize_with = "or_default")]
     restore_tabs: Option<bool>,
+    #[serde(
+        deserialize_with = "or_default",
+        skip_serializing_if = "Language::is_system"
+    )]
+    language: Language,
     #[serde(deserialize_with = "or_default")]
     chat_width: ChatWidth,
     #[serde(deserialize_with = "or_default")]
@@ -348,6 +396,7 @@ impl From<Saved> for Appearance {
             dim_unfocused: saved.dim_unfocused,
             motion: saved.motion,
             restore_tabs: saved.restore_tabs.unwrap_or(true),
+            language: saved.language,
             chat_width: saved.chat_width,
             terminal_text: saved
                 .terminal_text
@@ -374,6 +423,7 @@ impl From<Appearance> for Saved {
             dim_unfocused: a.dim_unfocused,
             motion: a.motion,
             restore_tabs: Some(a.restore_tabs),
+            language: a.language,
             chat_width: a.chat_width,
             terminal_text: a.terminal_text,
         }
@@ -385,7 +435,7 @@ impl Appearance {
         theme::penta_pair(self.look)
     }
 
-    /// Apply the themes and the scheme choice to the window now.
+    /// Apply the themes, the scheme choice and the language to the window now.
     pub fn apply(self, act: &mut Act) {
         let (light, dark) = self.themes();
         act.set_themes(light, dark);
@@ -393,6 +443,7 @@ impl Appearance {
         if let Some(reduced) = self.motion.reduced() {
             act.set_reduced_motion(reduced);
         }
+        act.set_locales(self.language.locales());
     }
 
     /// The theme the top bar's sun/moon switches to from `now`.

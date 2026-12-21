@@ -4,6 +4,7 @@
 mod backend;
 mod host;
 mod http_text;
+mod i18n;
 mod panes;
 #[cfg(test)]
 mod perf;
@@ -289,16 +290,7 @@ impl App {
     /// `smooth_scrolling`, `emulate_media`) to the running Weft window immediately.
     pub fn apply_rendering(&self, act: &mut Act) {
         let r = &self.shell.rendering_prefs;
-        act.set_pacing(Pacing {
-            vsync: if r.vsync { Vsync::On } else { Vsync::Off },
-            unsteered_fps: None,
-            max_fps: match r.frame_rate_cap {
-                ::settings::rendering::FrameRateCap::Display => None,
-                ::settings::rendering::FrameRateCap::Fps120 => Some(120),
-                ::settings::rendering::FrameRateCap::Fps60 => Some(60),
-                ::settings::rendering::FrameRateCap::Fps30 => Some(30),
-            },
-        });
+        act.set_pacing(pacing(r));
         act.set_wheel(ui::wheel_for(r.scroll_speed_pct, r.smooth_scrolling));
         let (light, dark) = self.shell.appearance.themes();
         match r.emulate_media {
@@ -755,6 +747,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
 }
 
 fn view(app: &App, cx: &Cx) -> El<App> {
+    i18n::sync(cx);
     let t = cx.theme();
     let top = shell::top_bar(app, cx);
     let stage = shell::stage(app, cx);
@@ -1002,25 +995,16 @@ fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
 /// Setup: themes, pacing, window, shortcuts, the UI proxy, the bus bridge and the first tab.
 fn setup(rt: &mut Runtime<App>, headless: bool) {
     rt.set_fonts(ui::fonts());
+    if let Ok(catalogs) = i18n::catalogs() {
+        rt.set_catalogs(catalogs.clone());
+    }
     let appearance = rt.state().shell.appearance;
+    rt.set_locale_override(appearance.language.locales());
     let (light, dark) = appearance.themes();
     rt.set_themes(light, dark);
     rt.set_scheme(appearance.theme.choice());
     let rendering = rt.state().shell.rendering_prefs.clone();
-    rt.set_pacing(Pacing {
-        vsync: if rendering.vsync {
-            Vsync::On
-        } else {
-            Vsync::Off
-        },
-        unsteered_fps: None,
-        max_fps: match rendering.frame_rate_cap {
-            ::settings::rendering::FrameRateCap::Display => None,
-            ::settings::rendering::FrameRateCap::Fps120 => Some(120),
-            ::settings::rendering::FrameRateCap::Fps60 => Some(60),
-            ::settings::rendering::FrameRateCap::Fps30 => Some(30),
-        },
-    });
+    rt.set_pacing(pacing(&rendering));
     rt.set_wheel(ui::wheel_for(
         rendering.scroll_speed_pct,
         rendering.smooth_scrolling,
@@ -1158,6 +1142,23 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             }
         }
         rt.finish_rows();
+    }
+}
+
+/// The window's pacing as Settings › Rendering says: vsync, and the frame-rate cap for all
+/// motion.
+fn pacing(r: &shell::rendering::RenderingPrefs) -> Pacing {
+    use ::settings::rendering::FrameRateCap;
+    Pacing {
+        vsync: if r.vsync { Vsync::On } else { Vsync::Off },
+        unsteered_fps: None,
+        max_fps: match r.frame_rate_cap {
+            FrameRateCap::Display => None,
+            FrameRateCap::Fps120 => Some(120),
+            FrameRateCap::Fps60 => Some(60),
+            FrameRateCap::Fps30 => Some(30),
+        },
+        ..Pacing::default()
     }
 }
 

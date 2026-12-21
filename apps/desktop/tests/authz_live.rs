@@ -55,8 +55,17 @@ fn record(
         .unwrap();
 }
 
-/// The lab, and a workspace holding the two requests Alice made, in scope.
+/// One test of this file at a time. On the CI runner the three apps running at once all stalled
+/// about 600 s in the batch (idle, a DNS lookup in flight) and then passed; one at a time they
+/// take 4 s together. Locally both ways pass in seconds. The cause is not found yet.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The lab, and a workspace holding the two requests Alice made, in scope. The test runs alone
+/// while it holds the second value.
 fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::PathBuf) {
+    let alone = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let lab = runtime
         .block_on(lab::start_practice_lab(0))
@@ -73,6 +82,9 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
             T0,
         )
         .unwrap();
+    // The lab is on this machine: replays are not paced (Balanced allows 10 a second, and the
+    // wide check sends 400).
+    store.set_kv("noise_profile", "off", T0).unwrap();
     record(
         &store,
         &blobs,
@@ -92,7 +104,7 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
         r#"{"flag":"PENTA{jwt_alg_none_verified}","role":"admin"}"#,
     );
     drop((store, blobs));
-    (runtime, lab, port, folder)
+    (runtime, (lab, alone), port, folder)
 }
 
 /// The box `(x, y, w, h)` of the element with `key` in a tree the script wrote (`tree <file>`).

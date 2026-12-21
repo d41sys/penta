@@ -22,7 +22,7 @@ The marketing page (`apps/web`) introduces Penta to early technical adopters and
 
 ## Positioning
 
-A native, memory-safe Rust + GPU-rendered security workbench where every network, filesystem, and shell call passes through a single fail-closed policy choke point (`penta-policy`) — replacing fragmented proxies, bloated JVMs, and Docker-heavy labs with one scope-enforced workspace and CLI.
+A native, memory-safe Rust + GPU-rendered security workbench where every network, filesystem, and shell call passes through a single fail-closed policy choke point (the `policy` crate) — replacing fragmented proxies, bloated JVMs, and Docker-heavy labs with one scope-enforced workspace and CLI.
 
 ## Operating Context
 
@@ -33,7 +33,7 @@ A native, memory-safe Rust + GPU-rendered security workbench where every network
 
 ## Capabilities and Constraints
 
-- **Verified architecture:** 10 Rust crates (`penta-core`, `penta-policy`, `penta-protect`, `penta-workflow`, `penta-proxy`, `penta-pty`, `penta-plugins`, `penta-agent`, `penta-lab`, `penta-cli`) plus `apps/desktop` (`penta-weft`).
+- **Architecture:** 18 Rust crates under `crates/` and the apps under `apps/` (`cli`, `daemon`, `desktop`, `web`); `CONTRIBUTING.md` lists each crate and `cargo xtask layers` keeps their layers.
 - **Safety guarantees:** Workspace-level `unsafe_code = "forbid"`; fail-closed scope policy (denylist and asset rules refused; out-of-scope traffic never sent by automated tools; optional hard NIST SP 800-82 `--passive-only` lock).
 - **Plugins & suites:** 36 JIT plugins across 6 suites (App & Web, AppSec & Supply Chain, Infra/AD & Cloud, Client & Binary, Frontier Specialists, DFIR & Purple Team), each shipping `plugin.yaml` and a beginner `GUIDE.md`.
 - **Current version:** `0.1.0-alpha.1` (Apache-2.0).
@@ -48,13 +48,13 @@ A native, memory-safe Rust + GPU-rendered security workbench where every network
 
 ## Evidence on Hand
 
-- Verified repository code, CLI subcommands (`crates/penta-cli/src/main.rs`), desktop panes (`apps/desktop/src/panes/`), and 36 plugins in `registry/registry.json` and `examples/plugins/`.
+- Verified repository code, CLI subcommands (`apps/cli/src/main.rs`), desktop panes (`apps/desktop/src/panes/`), and 36 plugins in `registry/registry.json` and `examples/plugins/`.
 - Interactive HTML demonstrations (MITM Intercept, Repeater, CLI) will be built at full fidelity with clearly labeled synthetic target traffic (`127.0.0.1` / example targets), plus an optional slot ready for real `apps/desktop` screenshots.
 - **Absences (never fabricate):** customer logos, user counts, benchmark speedups, testimonials, quotes, or Wave 1 seat counters.
 
 ## Product Principles
 
-1. **Scope before action:** Every demo and claim reflects Penta's fail-closed `penta-policy` boundary and authorized-use discipline.
+1. **Scope before action:** Every demo and claim reflects Penta's fail-closed `policy` boundary and authorized-use discipline.
 2. **Show the workbench, not slogans:** Let researchers inspect and operate raw HTTP interception, replay, and CLI flows directly on the page.
 3. **Zero bloat, zero hype:** Concise technical precision matching a Rust + GPU native tool; no inflated security marketing clichés.
 4. **Honest alpha readiness:** Position Wave 1 transparently as an early small-batch wave for hands-on practitioners.

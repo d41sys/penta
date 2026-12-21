@@ -1,6 +1,6 @@
 //! End-to-end checks of every Burp-equivalent tool against a live OWASP Juice Shop.
 //!
-//! Run with `PENTA_JUICE=http://127.0.0.1:3000 cargo test -p penta-proxy --test juice_shop_e2e
+//! Run with `PENTA_JUICE=http://127.0.0.1:3000 cargo test -p proxy --test it juice_shop_e2e
 //! -- --ignored`. Each test returns early when `PENTA_JUICE` is unset.
 //!
 //! Every test drives the same engine entry points the desktop commands call, so a pass here

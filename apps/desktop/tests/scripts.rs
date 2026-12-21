@@ -1,6 +1,7 @@
 //! Every script in `scripts/` runs headless against the built app, over a fresh workspace seeded
-//! with a few exchanges, and its snapshots are compared with `tests/snapshots`.
-//! `WEFT_UPDATE_SNAPSHOTS=1 cargo test` writes the goldens again.
+//! with a few exchanges, and its snapshots are compared with `tests/snapshots`: trees alone
+//! (`WEFT_PICTURES=off`), since pixels change with every restyle and the tree already pins
+//! bounds, roles and text. `WEFT_UPDATE_SNAPSHOTS=1 cargo test` writes the goldens again.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -14,6 +15,13 @@ use std::path::Path;
 use common::{T0, app, seed, seed_history};
 use domain::WorkspaceStore;
 use net::{echo_server, free_port};
+
+/// The app over `folder`, its script snapshots compared as trees alone.
+fn script_app(folder: &Path) -> std::process::Command {
+    let mut cmd = app(folder);
+    cmd.env("WEFT_PICTURES", "off");
+    cmd
+}
 
 /// Runs `scripts/<name>.weft` over its own seeded workspace.
 fn run(name: &str) {
@@ -30,7 +38,7 @@ fn run_over(folder: &Path, name: &str) {
         std::fs::write(&copy, steps.replace("{jwt}", &fill::lab_jwt())).unwrap();
         script = copy.display().to_string();
     }
-    let out = app(folder)
+    let out = script_app(folder)
         .args(["--script", &script])
         .output()
         .expect("the app starts");
@@ -72,6 +80,7 @@ scripts!(
     find,
     decoder,
     settings,
+    language,
     target,
     organizer,
     workflows,
@@ -94,30 +103,6 @@ fn every_script_in_the_folder_is_run_by_a_test() {
     tested.extend_from_slice(TESTED_WITH_SETUP);
     tested.sort();
     assert_eq!(names, tested, "add a test for the script (or remove it)");
-}
-
-#[test]
-fn a_picture_of_history_in_each_appearance() {
-    if std::env::var_os("WEFT_NO_GPU").is_some() {
-        return;
-    }
-    let folder = seed_history("picture");
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    for (name, extra) in [("light", None), ("dark", Some("--dark"))] {
-        let file = dir.join(format!("penta-weft-history-{name}.png"));
-        let out = app(&folder)
-            .args(["--snap", &file.display().to_string(), "--size", "1280x800"])
-            .args(extra)
-            .output()
-            .expect("the app starts");
-        assert!(
-            out.status.success(),
-            "{name}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let bytes = std::fs::read(&file).expect("the picture is written");
-        assert_eq!(&bytes[1..4], b"PNG", "{name} is a PNG");
-    }
 }
 
 /// Scripts whose test sets up more than [`seed`] does.
@@ -169,7 +154,7 @@ fn workspaces() {
         script.replace("{second}", &path.display().to_string()),
     )
     .unwrap();
-    let out = app(&first)
+    let out = script_app(&first)
         .args(["--script", &copy.display().to_string()])
         .output()
         .expect("the app starts");
@@ -202,7 +187,7 @@ fn intercept() {
         std::fs::remove_dir_all(&home).unwrap();
     }
     std::fs::create_dir_all(&home).unwrap();
-    let out = app(&folder)
+    let out = script_app(&folder)
         .env("HOME", &home)
         .args(["--script", "scripts/intercept.weft"])
         .output()
@@ -289,7 +274,7 @@ fn intruder() {
         .replace("{lab}", &lab.addr.port().to_string());
     let path = folder.parent().unwrap().join("intruder.weft");
     std::fs::write(&path, script).unwrap();
-    let out = app(&folder)
+    let out = script_app(&folder)
         .args(["--script", path.to_str().unwrap()])
         .output()
         .expect("the app starts");
@@ -337,7 +322,7 @@ fn scope() {
         std::fs::remove_dir_all(&home).unwrap();
     }
     std::fs::create_dir_all(&home).unwrap();
-    let out = app(&folder)
+    let out = script_app(&folder)
         .env("HOME", &home)
         .args(["--script", "scripts/scope.weft"])
         .output()

@@ -576,7 +576,7 @@ fn the_open_popover_lists_recent_files_and_the_workspace_folder() {
         other => panic!("{other:?}"),
     };
     assert!(listed.contains(&"tool.elf".to_string()), "{listed:?}");
-    assert_eq!(w.s().recent, vec![picked.display().to_string()]);
+    assert_eq!(w.s().recent, Some(vec![picked.display().to_string()]));
 }
 
 #[cfg(target_os = "macos")]

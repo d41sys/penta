@@ -188,20 +188,22 @@ fn section(app: &App, pane: Pane) -> usize {
 /// shows them; one name (not shown) for one text, none where there is nothing to search.
 fn scopes(app: &App, pane: Pane) -> &'static [&'static str] {
     match pane {
-        Pane::Repeater | Pane::History => &["Request", "Response"],
-        Pane::Dashboard if dashboard::logger_chosen(app) => &["Request", "Response"],
-        Pane::Comparer => &["A", "B"],
-        Pane::Intercept if app.intercept.tab == intercept::Tab::Queue => &["Message"],
-        Pane::Decoder => &["Input"],
+        Pane::Repeater | Pane::History => &["shell.find.request", "shell.find.response"],
+        Pane::Dashboard if dashboard::logger_chosen(app) => {
+            &["shell.find.request", "shell.find.response"]
+        }
+        Pane::Comparer => &["shell.find.a", "shell.find.b"],
+        Pane::Intercept if app.intercept.tab == intercept::Tab::Queue => &["shell.find.message"],
+        Pane::Decoder => &["shell.find.input"],
         // Playbook skills; not the Knowledge Base.
-        Pane::Notes if section(app, pane) != 0 => &["Note"],
+        Pane::Notes if section(app, pane) != 0 => &["shell.find.note"],
         Pane::Intruder => match app.intruder.tab {
-            intruder::Tab::Positions => &["Template"],
-            intruder::Tab::Results => &["Request", "Response"],
+            intruder::Tab::Positions => &["shell.find.template"],
+            intruder::Tab::Results => &["shell.find.request", "shell.find.response"],
             intruder::Tab::Payloads | intruder::Tab::Settings => &[],
         },
-        Pane::CodeReview if code_review::find_viewer(app) => &["File"],
-        Pane::Terminal => &["Output"],
+        Pane::CodeReview if code_review::find_viewer(app) => &["shell.find.file"],
+        Pane::Terminal => &["shell.find.output"],
         _ => &[],
     }
 }
@@ -559,14 +561,19 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let size = input_size(&tk);
-    let close_button = ui::icon_button(cx, "find-close", "Close find", Builtin::Close)
-        .on_press(|s: &mut App, a| close(s, a))
-        .build(cx);
+    let close_button = ui::icon_button(
+        cx,
+        "find-close",
+        cx.text("shell.find.close_find"),
+        Builtin::Close,
+    )
+    .on_press(|s: &mut App, a| close(s, a))
+    .build(cx);
     let frame = |body: El<App>| {
         col()
             .key("find-bar")
             .role(Role::Search)
-            .label("Find and replace")
+            .label(cx.text("shell.find.find_and_replace"))
             .w_full()
             .shrink(0.0)
             .child(body.pad_xy(tk.inset, tk.gap))
@@ -581,7 +588,7 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
                 .gap(tk.gap)
                 .align(Align::Center)
                 .child(
-                    ui::text::label(t, "There is nothing to search in this pane.")
+                    ui::text::label(t, cx.text("shell.find.there_is_nothing_to_search"))
                         .key("find-message")
                         .grow(1.0)
                         .min_w(0.0),
@@ -615,9 +622,9 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
             .tooltip(label)
     };
     let query = text_field(QUERY)
-        .label("Find")
+        .label(cx.text("shell.find.find"))
         .value(&st.query)
-        .placeholder("Find")
+        .placeholder(cx.text("shell.find.find"))
         .spellcheck(false)
         .family(Family::Mono)
         .font_size(ui::text::data_size(t))
@@ -647,21 +654,21 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
         .child(query)
         .trailing(flag(
             "find-query:case",
-            "Match case",
+            cx.text("shell.find.match_case"),
             "Aa",
             st.options.case_sensitive,
             |o| o.case_sensitive = !o.case_sensitive,
         ))
         .trailing(flag(
             "find-query:word",
-            "Whole word",
+            cx.text("shell.find.whole_word"),
             "ab",
             st.options.whole_word,
             |o| o.whole_word = !o.whole_word,
         ))
         .trailing(flag(
             "find-query:regex",
-            "Regular expression",
+            cx.text("shell.find.regular_expression"),
             ".*",
             st.options.regex,
             |o| o.regex = !o.regex,
@@ -671,15 +678,19 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
         .min_w(0.0);
 
     let count_words = match (st.replaced, total) {
-        (Some(n), _) => format!("{n} replaced"),
+        (Some(n), _) => cx.format("shell.find.replaced", &[("n", &n)]),
         _ if st.query.is_empty() || !has_text || error.is_some() => String::new(),
-        (None, 0) => "No results".to_string(),
-        (None, n) => format!("{} of {n}", current + 1),
+        (None, 0) => cx.text("shell.find.no_results").to_string(),
+        (None, n) => cx.format("shell.find.of", &[("current", &(current + 1)), ("n", &n)]),
     };
-    let count_w = ["No results", "999 replaced", "999 of 999"]
-        .iter()
-        .map(|w| ui::data_w(ui::text::data_size(t), w))
-        .fold(0.0, f32::max);
+    let count_w = [
+        cx.text("shell.find.no_results"),
+        cx.text("shell.find.999_replaced"),
+        cx.text("shell.find.999_of_999"),
+    ]
+    .iter()
+    .map(|w| ui::data_w(ui::text::data_size(t), w))
+    .fold(0.0, f32::max);
     let count = ui::text::data_muted(t, count_words)
         .key("find-count")
         .live(weft::Live::Polite)
@@ -698,9 +709,9 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
     let shown_replace = editable && st.show_replace;
     let disclosure = editable.then(|| {
         let (label, glyph) = if shown_replace {
-            ("Hide replace", Builtin::ChevronDown)
+            (cx.text("shell.find.hide_replace"), Builtin::ChevronDown)
         } else {
-            ("Show replace", Builtin::ChevronRight)
+            (cx.text("shell.find.show_replace"), Builtin::ChevronRight)
         };
         ui::icon_button(cx, "find-toggle-replace", label, glyph)
             .expanded(shown_replace)
@@ -709,11 +720,15 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
     });
 
     let scope_switch = (names.len() > 1).then(|| {
-        ui::segmented("find-scope", "Search in", names.iter().copied())
-            .selected(Some(scope_of(app, pane)))
-            .on_select(|s: &mut App, a, i| restart(s, a, |st| st.scope = i))
-            .build(cx)
-            .shrink(0.0)
+        ui::segmented(
+            "find-scope",
+            cx.text("shell.find.search_in"),
+            names.iter().map(|name| cx.text(name)),
+        )
+        .selected(Some(scope_of(app, pane)))
+        .on_select(|s: &mut App, a, i| restart(s, a, |st| st.scope = i))
+        .build(cx)
+        .shrink(0.0)
     });
 
     let find_row = row()
@@ -725,8 +740,22 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
         .children(disclosure)
         .child(query)
         .child(count)
-        .children(steps.then(|| stepper("find-prev", "Previous match", Builtin::ArrowUp, -1)))
-        .children(steps.then(|| stepper("find-next", "Next match", Builtin::ArrowDown, 1)))
+        .children(steps.then(|| {
+            stepper(
+                "find-prev",
+                cx.text("shell.find.previous_match"),
+                Builtin::ArrowUp,
+                -1,
+            )
+        }))
+        .children(steps.then(|| {
+            stepper(
+                "find-next",
+                cx.text("shell.find.next_match"),
+                Builtin::ArrowDown,
+                1,
+            )
+        }))
         .children(scope_switch)
         .child(close_button);
 
@@ -736,12 +765,12 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
 
     let replace_row = shown_replace.then(|| {
         let field = text_field(REPLACEMENT)
-            .label("Replace")
+            .label(cx.text("shell.find.replace"))
             .value(&st.replacement)
             .placeholder(if st.options.regex {
-                "Replace, $1 for a group"
+                cx.text("shell.find.replace_1_for_group")
             } else {
-                "Replace"
+                cx.text("shell.find.replace")
             })
             .spellcheck(false)
             .family(Family::Mono)
@@ -782,22 +811,35 @@ pub fn bar(app: &App, cx: &Cx, block: Block) -> Option<El<App>> {
             .child(field)
             .child(
                 ui::button_row("find-replace-actions")
-                    .button("find-replace-all", "Replace all", Kind::Quiet, move |b| {
-                        b.disabled(total == 0)
-                            .on_press(|s: &mut App, a| replace_all(s, a))
-                    })
-                    .button("find-replace-one", "Replace", Kind::Primary, move |b| {
-                        b.disabled(total == 0)
-                            .on_press(|s: &mut App, a| replace_one(s, a))
-                    })
+                    .button(
+                        "find-replace-all",
+                        cx.text("shell.find.replace_all"),
+                        Kind::Quiet,
+                        move |b| {
+                            b.disabled(total == 0)
+                                .on_press(|s: &mut App, a| replace_all(s, a))
+                        },
+                    )
+                    .button(
+                        "find-replace-one",
+                        cx.text("shell.find.replace"),
+                        Kind::Primary,
+                        move |b| {
+                            b.disabled(total == 0)
+                                .on_press(|s: &mut App, a| replace_one(s, a))
+                        },
+                    )
                     .build(cx),
             )
     });
 
     let message = match (&error, has_text) {
-        (Some(e), _) => Some((format!("Invalid regular expression: {e}"), t.colors.danger)),
+        (Some(e), _) => Some((
+            cx.format("shell.find.invalid_regular_expression", &[("e", &e)]),
+            t.colors.danger,
+        )),
         (None, false) => Some((
-            "There is no text to search here yet.".to_string(),
+            cx.text("shell.find.there_is_no_text_to").to_string(),
             t.colors.text_muted,
         )),
         (None, true) => None,

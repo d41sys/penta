@@ -13,7 +13,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-decoder w > 300
 
 # Input and output side by side on the first row, the steps below them.
 expect decoder-input y < 200

@@ -13,6 +13,8 @@ use crate::PtyError;
 
 /// Folder under the app root that holds the installed scripts.
 const DIR: &str = "shell-integration";
+/// The file beside [`DIR`] whose lock makes installs take turns, across processes too.
+const LOCK: &str = "shell-integration.lock";
 
 /// Every installed script, relative to [`DIR`]. Feature scripts (`penta-prompt.*`,
 /// `penta-complete.zsh`) are sourced by the integration when their `PENTA_NATIVE_*` flag is 1.
@@ -58,11 +60,6 @@ const FILES: &[(&str, &str)] = &[
 /// `0600`, replaced atomically so a shell starting meanwhile never reads half a file). A symlink
 /// where the folder or one of its subfolders should be is refused, not followed.
 pub fn install_shell_integration(app_root: &Path) -> Result<PathBuf, PtyError> {
-    // Two installs at once (two tabs opening) must not remove each other's temporary files.
-    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = INSTALL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fail =
         |what: &str, e: &dyn std::fmt::Display| PtyError::Integration(format!("{what}: {e}"));
     let dir = app_root.join(DIR);
@@ -73,6 +70,37 @@ pub fn install_shell_integration(app_root: &Path) -> Result<PathBuf, PtyError> {
         )));
     }
     std::fs::create_dir_all(app_root).map_err(|e| fail("creating the app folder", &e))?;
+    // Two installs at once (two tabs opening, or two Penta processes starting) must not remove
+    // each other's temporary files: a lock on a file beside the folder holds the other until
+    // this one is done. It is released when `_one_at_a_time` is dropped.
+    let lock_path = app_root.join(LOCK);
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(PtyError::Integration(format!(
+            "{} is a link; the shell's hooks are not installed through links",
+            lock_path.display()
+        )));
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).truncate(false).write(true);
+    // A link put there after the check above is refused by the open itself, and the file is
+    // the owner's alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .mode(0o600);
+    }
+    let _one_at_a_time = open
+        .open(&lock_path)
+        .and_then(|f| {
+            if f.metadata()?.is_file() {
+                Ok(f)
+            } else {
+                Err(std::io::Error::other("it is not a file"))
+            }
+        })
+        .and_then(|f| f.lock().map(|()| f))
+        .map_err(|e| fail("locking the install", &e))?;
     let mut folders: Vec<PathBuf> = vec![dir.clone()];
     folders.extend(
         FILES
@@ -216,6 +244,68 @@ fn skips_zsh_rcs(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An install waits while another holder (another process, as far as the lock can tell)
+    /// has the lock, and goes on once it lets go.
+    #[test]
+    fn an_install_waits_for_the_one_holding_the_lock() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = std::env::temp_dir().join(format!("penta-pty-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let root = scratch.join("app");
+        std::fs::create_dir_all(&root)?;
+        let held = std::fs::File::create(root.join(LOCK))?;
+        held.lock()?;
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
+            s.spawn(|| {
+                let _ = done_tx.send(install_shell_integration(&root).is_ok());
+            });
+            let waited = done
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err();
+            held.unlock()?;
+            assert!(waited, "the install did not wait for the lock");
+            assert!(done.recv_timeout(std::time::Duration::from_secs(10))?);
+            Ok(())
+        })?;
+        std::fs::remove_dir_all(&scratch)?;
+        Ok(())
+    }
+
+    /// Installs that overlap, each through its own handle on the lock, all succeed and leave
+    /// every script in place.
+    #[test]
+    fn installs_at_the_same_time_take_turns() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = std::env::temp_dir().join(format!("penta-pty-turns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let root = scratch.join("app");
+        let results: Vec<Result<PathBuf, PtyError>> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..3)
+                            .map(|_| install_shell_integration(&root))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map(|mut dirs| dirs.remove(0))
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|r| {
+                    r.join()
+                        .unwrap_or_else(|_| Err(PtyError::Integration("panic".into())))
+                })
+                .collect()
+        });
+        for r in results {
+            r?;
+        }
+        for (rel, content) in FILES {
+            assert_eq!(std::fs::read_to_string(root.join(DIR).join(rel))?, *content);
+        }
+        std::fs::remove_dir_all(&scratch)?;
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

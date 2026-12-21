@@ -67,7 +67,10 @@ pub(super) fn load(app: &mut App) {
                 app.scope.hosts.prefs = prefs.clone();
                 app.scope.hosts.saved_prefs = Some(prefs);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Hosts settings: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.hosts.hosts_settings", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -85,7 +88,10 @@ fn persist_registry(app: &mut App) {
         },
         |app, _, res| {
             if let Err(e) = res {
-                app.toast(Tone::Danger, format!("Hosts not saved: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("settings.hosts.hosts_not_saved", &[("e", &e)]),
+                );
             }
         },
     );
@@ -116,9 +122,15 @@ fn save_prefs(app: &mut App) {
             match res {
                 Ok(prefs) => {
                     app.scope.hosts.saved_prefs = Some(prefs);
-                    app.toast(Tone::Success, "Host routing settings saved.");
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.hosts.host_routing_settings_saved"),
+                    );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Host settings not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("settings.hosts.host_settings_not_saved", &[("e", &e)]),
+                ),
             }
         },
     );
@@ -138,13 +150,18 @@ fn add_draft_host(app: &mut App) {
         match port_raw.parse::<u16>() {
             Ok(p) if p > 0 => p,
             _ => {
-                app.scope.hosts.form_error =
-                    Some("Port must be a number between 1 and 65535.".to_string());
+                app.scope.hosts.form_error = Some(
+                    app.text("settings.hosts.port_must_be_number_between")
+                        .to_string(),
+                );
                 return;
             }
         }
     } else {
-        app.scope.hosts.form_error = Some("Port must be a number between 1 and 65535.".to_string());
+        app.scope.hosts.form_error = Some(
+            app.text("settings.hosts.port_must_be_number_between")
+                .to_string(),
+        );
         return;
     };
     let scope = active_scope(app);
@@ -170,7 +187,10 @@ fn add_draft_host(app: &mut App) {
         }
     };
     if let HostPolicyDecision::RequireApproval { reason } = validated.decision {
-        app.scope.hosts.form_error = Some(format!("Operator approval required: {reason}"));
+        app.scope.hosts.form_error = Some(app.format(
+            "settings.hosts.operator_approval_required",
+            &[("reason", &reason)],
+        ));
         return;
     }
 
@@ -194,7 +214,7 @@ fn add_draft_host(app: &mut App) {
             persist_registry(app);
             app.toast(
                 Tone::Success,
-                format!("Added remote host \u{201c}{name}\u{201d}."),
+                app.format("settings.hosts.added_remote_host", &[("name", &name)]),
             );
         }
         Err(err) => {
@@ -236,7 +256,7 @@ fn host_login_line(cx: &Cx, st: &HostsSettingsState, size: Size) -> El<App> {
     let user = field(
         cx,
         "settings-host-user",
-        "Username",
+        cx.text("settings.hosts.username"),
         &st.draft_user,
         "analyst",
     )
@@ -247,7 +267,7 @@ fn host_login_line(cx: &Cx, st: &HostsSettingsState, size: Size) -> El<App> {
     let jump = field(
         cx,
         "settings-host-jump",
-        "Jump host (optional)",
+        cx.text("settings.hosts.jump_host_optional"),
         &st.draft_jump,
         "bastion.lab.local",
     )
@@ -258,7 +278,7 @@ fn host_login_line(cx: &Cx, st: &HostsSettingsState, size: Size) -> El<App> {
     let keychain = field(
         cx,
         "settings-host-keychain",
-        "Keychain ref (optional)",
+        cx.text("settings.hosts.keychain_ref_optional"),
         &st.draft_keychain_ref,
         "keychain:lab-key",
     )
@@ -266,9 +286,14 @@ fn host_login_line(cx: &Cx, st: &HostsSettingsState, size: Size) -> El<App> {
     .build(cx)
     .grow(1.0)
     .min_w(0.0);
-    let add = ui::button(cx, "settings-host-add", "Add host", Kind::Primary)
-        .on_press(|s: &mut App, _| add_draft_host(s))
-        .build(cx);
+    let add = ui::button(
+        cx,
+        "settings-host-add",
+        cx.text("settings.hosts.add_host"),
+        Kind::Primary,
+    )
+    .on_press(|s: &mut App, _| add_draft_host(s))
+    .build(cx);
     let line = || row().w_full().gap(tk.gap);
     if size == Size::Compact {
         col()
@@ -298,10 +323,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     ui::field(
                         cx,
                         "settings-host-name",
-                        "Display name",
+                        cx.text("settings.hosts.display_name"),
                         st.draft_name.clone(),
                     )
-                    .placeholder("Staging Box")
+                    .placeholder(cx.text("settings.hosts.staging_box"))
                     .on_change(|s: &mut App, _, v| s.scope.hosts.draft_name = v)
                     .build(cx)
                     .grow(1.0)
@@ -311,7 +336,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     ui::field(
                         cx,
                         "settings-host-hostname",
-                        "Hostname or IP",
+                        cx.text("settings.hosts.hostname_or_ip"),
                         st.draft_hostname.clone(),
                     )
                     .placeholder("10.0.0.12")
@@ -321,11 +346,16 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     .min_w(0.0),
                 )
                 .child(
-                    ui::field(cx, "settings-host-port", "Port", st.draft_port.clone())
-                        .placeholder("22")
-                        .on_change(|s: &mut App, _, v| s.scope.hosts.draft_port = v)
-                        .build(cx)
-                        .w(84.0),
+                    ui::field(
+                        cx,
+                        "settings-host-port",
+                        cx.text("settings.hosts.port"),
+                        st.draft_port.clone(),
+                    )
+                    .placeholder("22")
+                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_port = v)
+                    .build(cx)
+                    .w(84.0),
                 ),
         )
         .child(host_login_line(cx, st, size));
@@ -341,8 +371,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let mut host_rows = vec![Row::stacked(
         cx,
         "settings-row-host-add",
-        "Add remote host",
-        "Validated through Penta's scope policy; secrets stay in your OS keychain, never in settings.",
+        cx.text("settings.hosts.add_remote_host"),
+        cx.text("settings.hosts.validated_through_pentas_scope_polic"),
         form_col,
     )];
 
@@ -368,7 +398,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::icon_button(
                     cx,
                     &format!("settings-host-up-{idx}"),
-                    "Move up",
+                    cx.text("settings.hosts.move_up"),
                     Builtin::ChevronUp,
                 )
                 .disabled(idx == 0)
@@ -383,7 +413,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::icon_button(
                     cx,
                     &format!("settings-host-down-{idx}"),
-                    "Move down",
+                    cx.text("settings.hosts.move_down"),
                     Builtin::ChevronDown,
                 )
                 .disabled(idx + 1 >= total_hosts)
@@ -398,7 +428,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::icon_button(
                     cx,
                     &format!("settings-host-forget-{idx}"),
-                    "Forget host",
+                    cx.text("settings.hosts.forget_host"),
                     Builtin::Close,
                 )
                 .on_press(move |s: &mut App, _| {
@@ -422,11 +452,16 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let mut ssh_rows = vec![Row::inline(
         cx,
         "settings-row-host-ssh-scan",
-        "Discover from ~/.ssh/config",
-        "Read-only scan of standard OpenSSH host entries (wildcards are skipped).",
-        ui::button(cx, "settings-host-ssh-scan", "Scan config", Kind::Quiet)
-            .on_press(|s: &mut App, _| scan_ssh_config(s))
-            .build(cx),
+        cx.text("settings.hosts.discover_from_ssh_config"),
+        cx.text("settings.hosts.read_only_scan_of_standard"),
+        ui::button(
+            cx,
+            "settings-host-ssh-scan",
+            cx.text("settings.hosts.scan_config"),
+            Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| scan_ssh_config(s))
+        .build(cx),
     )];
     for (idx, d) in st.discovered.iter().take(6).enumerate() {
         let entry = d.clone();
@@ -438,7 +473,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             ui::button(
                 cx,
                 &format!("settings-ssh-import-{idx}"),
-                "Import",
+                cx.text("settings.hosts.import"),
                 Kind::Quiet,
             )
             .on_press(move |s: &mut App, _| {
@@ -461,7 +496,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 if let HostPolicyDecision::RequireApproval { reason } = validated.decision {
                     s.toast(
                         Tone::Danger,
-                        format!("Operator approval required: {reason}"),
+                        s.format(
+                            "settings.hosts.operator_approval_required",
+                            &[("reason", &reason)],
+                        ),
                     );
                     return;
                 }
@@ -482,7 +520,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     persist_registry(s);
                     s.toast(
                         Tone::Success,
-                        format!("Imported host \u{201c}{}\u{201d}.", entry.alias),
+                        s.format("settings.hosts.imported_host", &[("alias", &entry.alias)]),
                     );
                 }
             })
@@ -501,7 +539,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             ui::button(
                 cx,
                 &format!("settings-host-key-forget-{idx}"),
-                "Forget key",
+                cx.text("settings.hosts.forget_key"),
                 Kind::Quiet,
             )
             .on_press(move |s: &mut App, _| {
@@ -516,9 +554,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         key_rows.push(Row::inline(
             cx,
             "settings-row-host-keys-empty",
-            "Pinned host keys",
-            "No host keys pinned yet. First connection prompts for TOFU verification.",
-            ui::tag(cx, "None", Tone::Neutral),
+            cx.text("settings.hosts.pinned_host_keys"),
+            cx.text("settings.hosts.no_host_keys_pinned_yet"),
+            ui::tag(cx, cx.text("settings.hosts.none"), Tone::Neutral),
         ));
     }
 
@@ -529,8 +567,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "host-localhost-routing",
-                label: "Localhost routing",
-                help: "Which machine answers localhost when working inside a remote host session.",
+                label: cx.text("settings.hosts.localhost_routing"),
+                help: cx.text("settings.hosts.which_machine_answers_localhost_when"),
             },
             &LocalhostRouting::ALL.map(|r| (r, r.label())),
             p.localhost_routing,
@@ -539,34 +577,34 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "host-allow-lab",
-            "Allow private lab hosts",
-            "Permit RFC1918 and .local/.lab remote hosts alongside active engagement scope (metadata IPs remain unconditionally denied).",
+            cx.text("settings.hosts.allow_private_lab_hosts"),
+            cx.text("settings.hosts.permit_rfc1918_and_local_lab"),
             p.allow_private_lab_hosts,
             |s: &mut App, _, on| s.scope.hosts.prefs.allow_private_lab_hosts = on,
         ),
         page::switch(
             cx,
             "host-notices",
-            "Connection notices",
-            "Notify when a remote host disconnects or fails to reconnect.",
+            cx.text("settings.hosts.connection_notices"),
+            cx.text("settings.hosts.notify_when_remote_host_disconnects"),
             p.connection_notices,
             |s: &mut App, _, on| s.scope.hosts.prefs.connection_notices = on,
         ),
         page::switch(
             cx,
             "host-share-sessions",
-            "Share local sessions",
-            "Allow authorized remote peers to attach to sessions on this machine.",
+            cx.text("settings.hosts.share_local_sessions"),
+            cx.text("settings.hosts.allow_authorized_remote_peers_to"),
             p.share_local_sessions,
             |s: &mut App, _, on| s.scope.hosts.prefs.share_local_sessions = on,
         ),
     ];
 
     vec![
-        Group::new("Remote hosts", host_rows),
-        Group::new("SSH config discovery", ssh_rows),
-        Group::new("Pinned host keys", key_rows),
-        Group::new("Routing and notices", routing_rows),
+        Group::new(cx.text("settings.hosts.remote_hosts"), host_rows),
+        Group::new(cx.text("settings.hosts.ssh_config_discovery"), ssh_rows),
+        Group::new(cx.text("settings.hosts.pinned_host_keys"), key_rows),
+        Group::new(cx.text("settings.hosts.routing_and_notices"), routing_rows),
     ]
 }
 
@@ -578,14 +616,24 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
         status_text(
             cx,
             "settings-hosts-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+            if dirty {
+                cx.text("settings.hosts.unsaved_changes")
+            } else {
+                cx.text("settings.hosts.saved")
+            }
+            .to_string(),
         ),
         vec![
-            ui::button(cx, "settings-hosts-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .loading(st.saving)
-                .on_press(|s: &mut App, _| save_prefs(s))
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-hosts-save",
+                cx.text("settings.hosts.save"),
+                Kind::Primary,
+            )
+            .disabled(!dirty)
+            .loading(st.saving)
+            .on_press(|s: &mut App, _| save_prefs(s))
+            .build(cx),
         ],
     ))
 }

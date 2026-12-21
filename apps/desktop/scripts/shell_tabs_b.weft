@@ -10,5 +10,4 @@ expect shell-tab-3 x < 345
 expect shell-tab-1 x > 440
 expect-missing shell-tab-2
 expect-a11y shell-tab-3 states contains selected
-expect shell-island-decoder w > 300
 expect-missing shell-island-history

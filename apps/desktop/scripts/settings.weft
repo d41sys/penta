@@ -139,6 +139,77 @@ key Backspace
 tick 100
 settle
 
+# Words the rows do not show find them too: "dark mode" the Theme row, "shortcut" Keyboard.
+focus settings-search:input
+type dark mode
+tick 100
+settle
+expect settings-nav-appearance w > 100
+expect settings-row-theme w > 100
+expect-missing settings-row-corners
+expect-missing settings-nav-keyboard
+select-all
+type shortcut
+tick 100
+settle
+expect settings-nav-keyboard w > 100
+expect-missing settings-nav-terminal
+press settings-nav-keyboard
+tick 100
+settle
+expect settings-title text = Keyboard
+focus settings-search:input
+select-all
+key Backspace
+tick 100
+settle
+
+# Cmd+] and Cmd+[ step through the sections, round the ends.
+press settings-nav-general
+tick 100
+settle
+key ] cmd
+tick 100
+settle
+expect settings-title text = Appearance
+key [ cmd
+tick 100
+settle
+expect settings-title text = General
+key [ cmd
+tick 100
+settle
+expect settings-title text = Advanced
+key ] cmd
+tick 100
+settle
+expect settings-title text = General
+
+# Up and Down walk the sections; Up from the first reaches the search.
+focus settings-nav-general
+key ArrowDown
+tick 100
+settle
+expect settings-nav-appearance focused = true
+key ArrowUp
+tick 100
+settle
+expect settings-nav-general focused = true
+key ArrowUp
+tick 100
+settle
+expect settings-search:input focused = true
+
+# Up and Down walk the controls of the open section's rows.
+press settings-nav-appearance
+tick 100
+settle
+focus settings-theme:0
+key ArrowDown
+tick 100
+settle
+expect settings-theme:1 focused = true
+
 # Appearance changes the window, this pane with it.
 press settings-nav-appearance
 tick 100

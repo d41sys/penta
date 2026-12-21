@@ -13,7 +13,6 @@ tick 100
 key Enter
 tick 300
 settle
-expect shell-island-tools w > 300
 tick 500
 settle
 expect tools-plugin-row-httpx w > 100

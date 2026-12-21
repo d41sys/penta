@@ -66,7 +66,7 @@ impl App {
         {
             self.toast(
                 weft::kit::Tone::Danger,
-                format!("Files panel not saved: {e}"),
+                self.format("shell.actions.files_panel_not_saved", &[("e", &e)]),
             );
         }
     }
@@ -102,7 +102,7 @@ impl App {
             if let Err(err) = catalog.save(&cfg_path) {
                 self.toast(
                     Tone::Danger,
-                    format!("Could not rename the workspace: {err}"),
+                    self.format("shell.actions.could_not_rename_workspace", &[("err", &err)]),
                 );
             }
             self.shell.workspace_recent = catalog.list_recent().to_vec();
@@ -176,8 +176,11 @@ impl App {
     pub fn toggle_zoom_pane(&mut self) {
         if self.shell.toggle_zoom() {
             let msg = match self.shell.zoomed {
-                Some(p) => format!("Zoomed {}.", p.title()),
-                None => "Restored split layout.".to_string(),
+                Some(p) => self.format(
+                    "shell.actions.zoomed",
+                    &[("title", &self.text(p.title_key()))],
+                ),
+                None => self.text("shell.actions.restored_split_layout").to_string(),
             };
             self.toast(Tone::Neutral, msg);
         }
@@ -188,7 +191,10 @@ impl App {
         if self.shell.reopen_closed_tab() {
             self.opened_active(act);
         } else {
-            self.toast(Tone::Neutral, "No recently closed tab to reopen.");
+            self.toast(
+                Tone::Neutral,
+                self.text("shell.actions.no_recently_closed_tab_to"),
+            );
         }
     }
 
@@ -212,9 +218,9 @@ impl App {
             self.opened_active(act);
             self.toast(
                 Tone::Neutral,
-                format!(
-                    "Parked {}. It waits in the strip under the panes.",
-                    pane.title()
+                self.format(
+                    "shell.actions.parked_it_waits_in_strip_2",
+                    &[("title", &self.text(pane.title_key()))],
                 ),
             );
         }
@@ -277,7 +283,10 @@ impl App {
     /// Equalize all splits in the active tab.
     pub fn equalize_splits(&mut self) {
         if self.shell.equalize_active_splits() {
-            self.toast(Tone::Neutral, "Equalized splits in active tab.");
+            self.toast(
+                Tone::Neutral,
+                self.text("shell.actions.equalized_splits_in_active_tab"),
+            );
         }
     }
 
@@ -344,14 +353,20 @@ impl App {
                     app.proxy_addr = Some(launch.proxy_addr.clone());
                     app.toast(
                         Tone::Success,
-                        format!(
-                            "Opened {} through the proxy on {}.",
-                            launch.browser, launch.proxy_addr
+                        app.format(
+                            "shell.actions.opened_through_proxy_on_2",
+                            &[
+                                ("browser", &launch.browser),
+                                ("proxy_addr", &launch.proxy_addr),
+                            ],
                         ),
                     );
                     panes::intercept::refresh(app);
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Browser did not open: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("shell.actions.browser_did_not_open", &[("e", &e)]),
+                ),
             }
         });
     }
@@ -366,10 +381,13 @@ impl App {
                 act.copy(settings.ca_pem);
                 app.toast(
                     Tone::Success,
-                    "Copied the proxy CA certificate. Import it as a trusted root.",
+                    app.text("shell.actions.copied_proxy_ca_certificate_import"),
                 );
             }
-            Err(e) => app.toast(Tone::Danger, format!("CA certificate: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("shell.actions.ca_certificate", &[("e", &e)]),
+            ),
         });
     }
 
@@ -380,7 +398,10 @@ impl App {
         };
         self.spawn(host.proxy_settings(), |app, act, result| match result {
             Ok(settings) => act.reveal_in_file_manager(settings.ca_file),
-            Err(e) => app.toast(Tone::Danger, format!("CA certificate: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("shell.actions.ca_certificate", &[("e", &e)]),
+            ),
         });
     }
 
@@ -413,7 +434,10 @@ impl App {
             if let Err(err) = catalog.save(&cfg_path) {
                 self.toast(
                     Tone::Danger,
-                    format!("Could not update recent workspaces: {err}"),
+                    self.format(
+                        "shell.actions.could_not_update_recent_workspaces",
+                        &[("err", &err)],
+                    ),
                 );
             }
             self.shell.workspace_recent = catalog.list_recent().to_vec();
