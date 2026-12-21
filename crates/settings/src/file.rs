@@ -35,6 +35,22 @@ const OPTIONS: ParseOptions = ParseOptions {
     allow_extended_string_escapes: false,
 };
 
+/// A setting's place in the file: its group, then its key in that group.
+pub type Place = (&'static str, &'static str);
+
+/// A setting that was renamed or retired. Reading the file carries its value to `to` (unless
+/// the file already has a value there), and takes `from` out of the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Renamed {
+    pub from: Place,
+    /// Where the value goes now; `None` for a setting that is gone.
+    pub to: Option<Place>,
+}
+
+/// The settings renamed or retired since a release shipped the old key. No key of the file has
+/// been renamed yet; add one here when one is.
+pub const RENAMED: &[Renamed] = &[];
+
 /// Why the settings file, or one group of it, does not read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsError {
@@ -75,6 +91,10 @@ impl Default for SettingsFile {
 impl SettingsFile {
     /// Read `text`. An empty file is one with every setting at its default.
     pub fn parse(text: &str) -> Result<SettingsFile, SettingsError> {
+        SettingsFile::parse_with(text, RENAMED)
+    }
+
+    fn parse_with(text: &str, renamed: &[Renamed]) -> Result<SettingsFile, SettingsError> {
         let root = match parse_to_serde_value::<Value>(text, &OPTIONS) {
             Ok(Value::Object(root)) => root,
             Ok(Value::Null) if text.trim().is_empty() => Map::new(),
@@ -85,10 +105,51 @@ impl SettingsFile {
             }
             Err(e) => return Err(SettingsError::Syntax(e.to_string())),
         };
-        Ok(SettingsFile {
+        let file = SettingsFile {
             text: text.to_string(),
             root,
-        })
+        };
+        file.migrated(renamed)
+    }
+
+    /// The file with each setting of `renamed` that it still has under its old key moved to
+    /// the new one, in the text as well as in what is read, so a later save cannot bring the
+    /// old key back.
+    fn migrated(self, renamed: &[Renamed]) -> Result<SettingsFile, SettingsError> {
+        let held = |place: Place| {
+            self.root
+                .get(place.0)
+                .and_then(Value::as_object)
+                .and_then(|group| group.get(place.1))
+        };
+        let todo: Vec<&Renamed> = renamed.iter().filter(|r| held(r.from).is_some()).collect();
+        if todo.is_empty() {
+            return Ok(self);
+        }
+        let cst = self.cst()?;
+        let top = cst.object_value_or_set();
+        for r in todo {
+            let Some(value) = held(r.from) else { continue };
+            if let Some(prop) = top
+                .get(r.from.0)
+                .and_then(|group| group.object_value())
+                .and_then(|group| group.get(r.from.1))
+            {
+                prop.remove();
+            }
+            if let Some(to) = r.to
+                && held(to).is_none()
+            {
+                top.object_value_or_set(to.0).append(to.1, input(value));
+            }
+            if let Some(group) = top.get(r.from.0).and_then(|group| group.object_value())
+                && group.properties().is_empty()
+                && let Some(prop) = top.get(r.from.0)
+            {
+                prop.remove();
+            }
+        }
+        SettingsFile::parse_with(&cst.to_string(), renamed)
     }
 
     /// The file's text, as it is written to disk.
@@ -96,14 +157,57 @@ impl SettingsFile {
         &self.text
     }
 
-    /// Group `id`. A group the file does not have is the default.
-    pub fn group<T: DeserializeOwned + Default>(&self, id: &str) -> Result<T, SettingsError> {
-        match self.root.get(id) {
-            None => Ok(T::default()),
-            Some(value) => T::deserialize(value).map_err(|e| SettingsError::Group {
-                id: id.to_string(),
-                reason: e.to_string(),
-            }),
+    /// Group `id`, and what of it does not read. A group the file does not have is the
+    /// default. A value that is not one its setting takes puts only that setting (or, in a list
+    /// group, that item) back at its default; every other one is kept.
+    pub fn group<T: DeserializeOwned + Default>(&self, id: &str) -> (T, Vec<SettingsError>) {
+        let Some(value) = self.root.get(id) else {
+            return (T::default(), Vec::new());
+        };
+        let whole = match T::deserialize(value) {
+            Ok(group) => return (group, Vec::new()),
+            Err(e) => e,
+        };
+        let problem = |reason: String| SettingsError::Group {
+            id: id.to_string(),
+            reason,
+        };
+        let mut problems = Vec::new();
+        let kept = match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, v)| {
+                        let one = Value::Object(Map::from_iter([((*key).clone(), (*v).clone())]));
+                        let read = T::deserialize(&one);
+                        if let Err(e) = &read {
+                            problems.push(problem(format!("{key}: {e}; kept at its default")));
+                        }
+                        read.is_ok()
+                    })
+                    .map(|(key, v)| (key.clone(), v.clone()))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, v)| {
+                        let read = T::deserialize(Value::Array(vec![(*v).clone()]));
+                        if let Err(e) = &read {
+                            problems.push(problem(format!("item {}: {e}; left out", i + 1)));
+                        }
+                        read.is_ok()
+                    })
+                    .map(|(_, v)| v.clone())
+                    .collect(),
+            ),
+            _ => {
+                return (T::default(), vec![problem(whole.to_string())]);
+            }
+        };
+        match T::deserialize(&kept) {
+            Ok(group) => (group, problems),
+            Err(e) => (T::default(), vec![problem(e.to_string())]),
         }
     }
 
@@ -259,7 +363,7 @@ mod tests {
     fn a_new_file_reads_as_the_defaults() {
         let file = SettingsFile::default();
         assert_eq!(SettingsFile::parse(file.text()).unwrap(), file);
-        assert_eq!(file.group::<Look>("look").unwrap(), Look::default());
+        assert_eq!(file.group::<Look>("look").0, Look::default());
         assert_eq!(SettingsFile::parse("").unwrap().changed("look"), None);
     }
 
@@ -275,7 +379,7 @@ mod tests {
             file.changed("look"),
             Some(&serde_json::json!({ "size": 13.1 }))
         );
-        assert_eq!(file.group::<Look>("look").unwrap(), look);
+        assert_eq!(file.group::<Look>("look"), (look.clone(), Vec::new()));
         assert!(file.text().contains("\"size\": 13.1"), "{}", file.text());
 
         file.set_group("look", &Look::default()).unwrap();
@@ -287,7 +391,7 @@ mod tests {
     fn an_edit_keeps_the_comments_and_the_keys_it_does_not_know() {
         let text = "{\n  // mine\n  \"look\": {\n    \"dark\": true, // at night\n    \"later\": 1\n  },\n  \"other\": [1, 2],\n}\n";
         let mut file = SettingsFile::parse(text).unwrap();
-        let mut look: Look = file.group("look").unwrap();
+        let (mut look, _): (Look, _) = file.group("look");
         assert!(look.dark);
         look.font = "Menlo".to_string();
         file.set_group("look", &look).unwrap();
@@ -300,7 +404,7 @@ mod tests {
             out.contains("\"later\": 1") && out.contains("\"other\": [1, 2]"),
             "{out}"
         );
-        assert_eq!(file.group::<Look>("look").unwrap(), look);
+        assert_eq!(file.group::<Look>("look"), (look.clone(), Vec::new()));
 
         let before = out.to_string();
         file.set_group("look", &look).unwrap();
@@ -315,7 +419,7 @@ mod tests {
     fn a_list_group_is_written_whole_and_removed_when_empty() {
         let mut file = SettingsFile::default();
         file.set_group("names", &vec!["a".to_string()]).unwrap();
-        assert_eq!(file.group::<Vec<String>>("names").unwrap(), ["a"]);
+        assert_eq!(file.group::<Vec<String>>("names").0, ["a"]);
         file.set_group("names", &Vec::<String>::new()).unwrap();
         assert_eq!(file.changed("names"), None);
         file.set_group(
@@ -340,12 +444,90 @@ mod tests {
             SettingsFile::parse("{ look: 1 }").is_err(),
             "bare keys are not JSON"
         );
+    }
 
-        let file = SettingsFile::parse(r#"{ "look": { "size": "big" } }"#).unwrap();
-        let err = file.group::<Look>("look").unwrap_err();
+    #[test]
+    fn a_bad_value_resets_only_its_setting() {
+        let file = SettingsFile::parse(
+            r#"{ "look": { "size": "big", "dark": true, "font": 3, "later": 1 } }"#,
+        )
+        .unwrap();
+        let (look, problems) = file.group::<Look>("look");
+        assert_eq!(
+            look,
+            Look {
+                dark: true,
+                ..Look::default()
+            }
+        );
+        let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        assert_eq!(said.len(), 2, "{said:?}");
         assert!(
-            err.to_string().starts_with("settings.json: \"look\": "),
-            "{err}"
+            said[0].starts_with("settings.json: \"look\": font: "),
+            "{said:?}"
+        );
+        assert!(said[1].contains("size: "), "{said:?}");
+
+        let (names, problems) = SettingsFile::parse(r#"{ "names": ["a", 2, "c"], "bad": 5 }"#)
+            .unwrap()
+            .group::<Vec<String>>("names");
+        assert_eq!(names, ["a", "c"]);
+        assert_eq!(problems.len(), 1);
+
+        let (look, problems) = SettingsFile::parse(r#"{ "look": 5 }"#)
+            .unwrap()
+            .group::<Look>("look");
+        assert_eq!((look, problems.len()), (Look::default(), 1));
+    }
+
+    const TABLE: &[Renamed] = &[
+        Renamed {
+            from: ("look", "colour"),
+            to: Some(("look", "dark")),
+        },
+        Renamed {
+            from: ("old", "gone"),
+            to: None,
+        },
+        Renamed {
+            from: ("old", "moved"),
+            to: Some(("look", "font")),
+        },
+    ];
+
+    #[test]
+    fn a_renamed_setting_carries_its_value_and_leaves_no_old_key() {
+        let text = "{\n  // mine\n  \"look\": { \"colour\": true },\n  \"old\": { \"gone\": 1, \"moved\": \"Menlo\" }\n}\n";
+        let mut file = SettingsFile::parse_with(text, TABLE).unwrap();
+        let (look, problems) = file.group::<Look>("look");
+        assert!(problems.is_empty());
+        assert_eq!(
+            look,
+            Look {
+                dark: true,
+                font: "Menlo".to_string(),
+                ..Look::default()
+            }
+        );
+        let out = file.text().to_string();
+        assert!(out.contains("// mine"), "{out}");
+        assert!(
+            !out.contains("colour") && !out.contains("gone") && !out.contains("\"old\""),
+            "{out}"
+        );
+
+        // Putting the new setting back at its default does not bring the old key back.
+        file.set_group("look", &Look::default()).unwrap();
+        let file = SettingsFile::parse_with(file.text(), TABLE).unwrap();
+        assert_eq!(file.changed("look"), None, "{}", file.text());
+
+        // A value already at the new place wins over the old one.
+        let both =
+            SettingsFile::parse_with(r#"{ "look": { "colour": true, "dark": false } }"#, TABLE)
+                .unwrap();
+        assert_eq!(
+            both.changed("look"),
+            Some(&serde_json::json!({ "dark": false }))
         );
     }
 }

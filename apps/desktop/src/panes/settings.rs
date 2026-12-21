@@ -36,7 +36,7 @@ mod workspace_page;
 use pty::PtyConfig;
 use settings::terminal::TerminalPrefs;
 use weft::kit::Dialog;
-use weft::{Act, Align, Builtin, Cx, Edges, El, Icon, Role, col, el, icon, row};
+use weft::{Act, Align, Builtin, Cx, Edges, El, Icon, KeyEvent, Nav, Role, col, el, icon, row};
 
 use crate::App;
 use crate::backend::user_settings::UserSettings;
@@ -113,6 +113,9 @@ pub enum Section {
 struct Spec {
     id: &'static str,
     label: &'static str,
+    /// Words people type for what the section holds, that its rows do not say. English, and
+    /// never shown: the search finds every row of the section by them.
+    words: &'static str,
     icon: fn() -> Icon,
     /// Reads what the section shows and is not read yet.
     load: fn(&mut App),
@@ -127,6 +130,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "general",
         label: "General",
+        words: "startup launch reopen restore previous tabs",
         icon: icons::settings,
         load: general::load,
         groups: general::groups,
@@ -135,6 +139,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "appearance",
         label: "Appearance",
+        words: "look style font size zoom",
         icon: icons::palette,
         load: appearance::load,
         groups: appearance::groups,
@@ -143,6 +148,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "sessions",
         label: "Sessions",
+        words: "cookies login account browser profile",
         icon: || weft::Builtin::Layers.icon(),
         load: sessions::load,
         groups: sessions::groups,
@@ -151,6 +157,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "hosts",
         label: "Hosts",
+        words: "ssh remote server machine connect",
         icon: || weft::Builtin::Monitor.icon(),
         load: hosts::load,
         groups: hosts::groups,
@@ -159,6 +166,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "proxy",
         label: "Proxy and TLS",
+        words: "interception certificate https tls mitm listener port socks",
         icon: icons::global,
         load: network::load,
         groups: network::groups,
@@ -167,6 +175,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "scope",
         label: "Target scope",
+        words: "target allow list include exclude domain",
         icon: icons::target,
         load: target::load,
         groups: target::groups,
@@ -175,6 +184,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "agents",
         label: "Agents",
+        words: "ai llm model claude codex automation",
         icon: || weft::Builtin::Bot.icon(),
         load: agents::load,
         groups: agents::groups,
@@ -183,6 +193,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "assistant",
         label: "Assistant",
+        words: "ai llm chat guard rails",
         icon: || weft::Builtin::Shield.icon(),
         load: assistant::load,
         groups: assistant::groups,
@@ -191,6 +202,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "terminal",
         label: "Terminal",
+        words: "shell console prompt zsh bash",
         icon: || weft::Builtin::SquareTerminal.icon(),
         load: workbench::load_terminal_section,
         groups: workbench::terminal_groups,
@@ -199,6 +211,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "keyboard",
         label: "Keyboard",
+        words: "shortcut shortcuts hotkey hotkeys keybinding keybindings keymap chord",
         icon: || weft::Builtin::CommandKey.icon(),
         load: keyboard::load,
         groups: keyboard::groups,
@@ -207,6 +220,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "logs",
         label: "Logs",
+        words: "debug diagnostics trace output file",
         icon: || weft::Builtin::Info.icon(),
         load: logs::load,
         groups: logs::groups,
@@ -215,6 +229,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "monitoring",
         label: "Monitoring",
+        words: "metrics performance cpu memory health stats",
         icon: || weft::Builtin::ChartLine.icon(),
         load: monitoring::load,
         groups: monitoring::groups,
@@ -223,6 +238,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: "advanced",
         label: "Advanced",
+        words: "experimental developer flags",
         icon: || weft::Builtin::Blocks.icon(),
         load: advanced::load,
         groups: advanced::groups,
@@ -311,7 +327,11 @@ fn results(app: &App, cx: &Cx, size: Size) -> Vec<(Section, Vec<Group<App>>)> {
     Section::ALL
         .into_iter()
         .filter_map(|section| {
-            let found = page::filtered((section.spec().groups)(app, cx, size), &terms);
+            let found = page::filtered(
+                (section.spec().groups)(app, cx, size),
+                &terms,
+                section.spec().words,
+            );
             (page::count(&found) > 0).then_some((section, found))
         })
         .collect()
@@ -612,7 +632,10 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
             } else {
                 (section.spec().groups)(app, cx, size)
             };
-            page::view(cx, &format!("settings-{}", section.id()), groups).max_w(PAGE_MAX_W)
+            page::view(cx, &format!("settings-{}", section.id()), groups)
+                .max_w(PAGE_MAX_W)
+                // Up and Down move between the rows' controls.
+                .arrow_nav(Nav::Vertical)
         }
         None => ui::empty_state(
             cx,
@@ -654,7 +677,14 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         Some(bar) => content.child(bar.max_w(PAGE_MAX_W + 2.0 * tk.inset)),
         None => content,
     };
-    if folded {
+    // Cmd+[ and Cmd+] step through the sections the nav lists.
+    let listed: Vec<Section> = if app.scope.searching() {
+        counts.iter().map(|(s, _)| *s).collect()
+    } else {
+        Section::ALL.to_vec()
+    };
+    let shown = section;
+    let frame = if folded {
         col()
             .key("settings-frame")
             .w_full()
@@ -667,7 +697,28 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
             .h_full()
             .child(nav(app, cx, &counts))
             .child(content)
-    }
+    };
+    frame.on_key(move |s: &mut App, ev: &KeyEvent| {
+        if !ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || listed.is_empty() {
+            return false;
+        }
+        let back = match ev.key.as_str() {
+            "[" => true,
+            "]" => false,
+            _ => return false,
+        };
+        let at = shown.and_then(|now| listed.iter().position(|l| *l == now));
+        let last = listed.len() - 1;
+        let to = match (at, back) {
+            (None, _) => 0,
+            (Some(0), true) => last,
+            (Some(at), true) => at - 1,
+            (Some(at), false) if at == last => 0,
+            (Some(at), false) => at + 1,
+        };
+        select_section(s, listed[to]);
+        true
+    })
 }
 
 /// A row of the nav: an icon and a name, `trail` at its end.
@@ -745,6 +796,8 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
         .shrink(0.0)
         .pad_xy(space::SM, tk.inset)
         .gap(space::XXS)
+        // Up and Down move through the search and the sections.
+        .arrow_nav(Nav::Vertical)
         .child(el().w_full().pad_xy(space::SM, 0.0).child(search))
         .child(el().h(tk.block - space::XXS));
     if !s.searching() {

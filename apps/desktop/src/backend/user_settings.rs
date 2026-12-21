@@ -119,12 +119,11 @@ impl UserSettings {
         self.file.changed(id)
     }
 
-    /// Group `id`, and why it does not read when it is the default for that reason.
+    /// Group `id`, and why any of its settings does not read (each is then at its default).
     pub fn group<T: DeserializeOwned + Default>(&self, id: &str) -> (T, Option<String>) {
-        match self.file.group(id) {
-            Ok(value) => (value, None),
-            Err(e) => (T::default(), Some(e.to_string())),
-        }
+        let (value, problems) = self.file.group(id);
+        let said: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        (value, (!said.is_empty()).then(|| said.join("; ")))
     }
 
     /// Write `value` as group `id`.
@@ -374,7 +373,7 @@ mod tests {
         });
         let on_disk = SettingsFile::parse(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            on_disk.group::<Look>("look").unwrap(),
+            on_disk.group::<Look>("look").0,
             Look {
                 size: 39,
                 dark: true

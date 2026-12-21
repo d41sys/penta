@@ -71,8 +71,8 @@ impl<S: 'static> Row<S> {
         self
     }
 
-    fn found_by(&self, terms: &[String]) -> bool {
-        let hay = format!("{} {}", self.label, self.words).to_lowercase();
+    fn found_by(&self, terms: &[String], section_words: &str) -> bool {
+        let hay = format!("{} {} {}", self.label, self.words, section_words).to_lowercase();
         terms.iter().all(|t| hay.contains(t.as_str()))
     }
 }
@@ -114,8 +114,13 @@ pub fn terms(query: &str) -> Vec<String> {
 }
 
 /// The rows the search finds: each group keeps the rows whose name or words hold every term,
-/// or all of them when its title does.
-pub fn filtered<S: 'static>(groups: Vec<Group<S>>, terms: &[String]) -> Vec<Group<S>> {
+/// or all of them when its title does. `section_words` are hidden words of the section the
+/// groups belong to ("shortcut" for Keyboard): every row is found by them, never shown.
+pub fn filtered<S: 'static>(
+    groups: Vec<Group<S>>,
+    terms: &[String],
+    section_words: &str,
+) -> Vec<Group<S>> {
     if terms.is_empty() {
         return groups;
     }
@@ -124,7 +129,7 @@ pub fn filtered<S: 'static>(groups: Vec<Group<S>>, terms: &[String]) -> Vec<Grou
         .filter_map(|mut g| {
             let title = g.title.to_lowercase();
             if !terms.iter().all(|t| title.contains(t.as_str())) {
-                g.rows.retain(|r| r.found_by(terms));
+                g.rows.retain(|r| r.found_by(terms, section_words));
             }
             (!g.rows.is_empty()).then_some(g)
         })
