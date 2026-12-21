@@ -5,7 +5,7 @@
 1. **Clean first.** Delete the dead code, stale API or outdated pattern in the area you touch before adding to it. Never silence it with `#[allow(dead_code)]`.
 2. **Check.** `just check` must exit 0. Read the exit code of `just` itself, not of a pipe behind it.
 3. **Verify the behaviour.** Run what you changed (CLI command, test for the new case, the desktop UI) and report what you saw. Green tests on unchanged behaviour prove nothing about the new one.
-4. **Review the diff** before reporting done: every hunk needed, no leftover debug code, no loosened lint or test. Changes to `penta-policy`, `penta-protect` or the proxy get a second, independent reviewer.
+4. **Review the diff** before reporting done: every hunk needed, no leftover debug code, no loosened lint or test. Changes to `policy`, `protect` or `proxy` crates get a second, independent reviewer.
 
 A mistake made twice becomes a type, a lint or a test, not another line in this file.
 
@@ -32,6 +32,15 @@ Crate boundaries are in `CONTRIBUTING.md`. Dependencies point inward: UI and CLI
 
 - No `unsafe`; the workspace forbids it.
 - No `unwrap()` or `expect()` outside tests; return the crate's error type.
-- Network, filesystem and shell access go through `penta-policy`. Do not add a second path around it.
+- Network, filesystem and shell access go through the `policy` crate. Do not add a second path around it.
 - Every plugin in `examples/plugins/` ships `plugin.yaml` and `GUIDE.md` and is listed in `registry/registry.json`.
 - `docs/`, `.audit/` and `.overnight/` are local notes. They may be stale; the code and tests are the source of truth.
+- `FEATURES.md` says what Penta does, each claim pointing at its code; a change that adds, removes or renames a feature updates it. A change people notice gets a line under `## Unreleased` in `CHANGELOG.md`.
+
+## UI
+
+- Tern (stencil-hq/tern) is the reference for how a screen looks and behaves.
+- Every setting does something; no control, label or copy is invented to fill space.
+- A result is told in a toast, not a banner over the pane.
+- Words are plain and short; a control's spoken name is the words already on or beside it.
+- The layout lint (`apps/desktop/tests/layout_lint.rs`) has no allow list: a finding is fixed in the pane, never waived.
