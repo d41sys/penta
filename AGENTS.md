@@ -3,28 +3,30 @@
 ## Every change: clean, check, review
 
 1. **Clean first.** Delete the dead code, stale API or outdated pattern in the area you touch before adding to it. Never silence it with `#[allow(dead_code)]`.
-2. **Check.** `make check` must exit 0. Read the exit code of `make` itself, not of a pipe behind it.
+2. **Check.** `just check` must exit 0. Read the exit code of `just` itself, not of a pipe behind it.
 3. **Verify the behaviour.** Run what you changed (CLI command, test for the new case, the desktop UI) and report what you saw. Green tests on unchanged behaviour prove nothing about the new one.
 4. **Review the diff** before reporting done: every hunk needed, no leftover debug code, no loosened lint or test. Changes to `penta-policy`, `penta-protect` or the proxy get a second, independent reviewer.
 
 A mistake made twice becomes a type, a lint or a test, not another line in this file.
 
-## `make check`
+## `just check`
 
-It is the gate CI runs (macOS). Toolchain is pinned in `rust-toolchain.toml`. Narrower targets while iterating:
+It is the gate CI runs (macOS), with `just live` beside it. Toolchain is pinned in `rust-toolchain.toml`; `brew install just cargo-nextest` gives the tools. `just` lists every recipe. Narrower ones while iterating:
 
-| Target | Covers |
+| Recipe | Covers |
 |---|---|
-| `make fmt` | rustfmt, workspace and desktop crate |
-| `make rust` | clippy `-D warnings`, `cargo test --workspace`, CLI smoke |
-| `make desktop` | clippy `-D warnings` and tests (unit, layout lint, scripts) for `apps/desktop` |
-| `make spec` | plugins, guides and registry agree; desktop safety lints strict |
+| `just fmt` | rustfmt over every crate |
+| `just lint` | clippy `-D warnings`, every crate and target |
+| `just test [args]` | every test but the live ones (cargo-nextest, `.config/nextest.toml`), then doctests; `just test -p penta` narrows it |
+| `just live` | real shells, agents and sockets on the wall clock (`live_tests` in the `justfile`) |
+| `just spec` | crate layers; plugins, guides and registry agree |
+| `just shots [pane]` | a picture of every pane's pages in `target/shots` |
 
-A new gate goes in the `Makefile`, never only in `.github/workflows/ci.yml`.
+A new gate goes in the `justfile`, never only in `.github/workflows/ci.yml`.
 
 ## Layout
 
-Crate boundaries are in `CONTRIBUTING.md`. Dependencies point inward: UI and CLI depend on crates, crates never depend on `apps/`. `apps/desktop` is a separate Cargo workspace.
+Crate boundaries are in `CONTRIBUTING.md`. Dependencies point inward: UI and CLI depend on crates, crates never depend on `apps/` (`cargo xtask layers` enforces it). One Cargo workspace holds every crate and app.
 
 ## Rules
 

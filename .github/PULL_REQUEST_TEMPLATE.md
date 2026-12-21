@@ -7,6 +7,5 @@
 
 - [ ] No bypass of `penta-policy` (scope, dial-time DNS pin, Shell AST, `cap-std`, nonce boundary)
 - [ ] Zero unnecessary default bloat (external tools remain on-demand plugins)
-- [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass
-- [ ] `cargo test --workspace` passes
-- [ ] `make check` (`fmt`, `rust`, `desktop`, `spec`) passes
+- [ ] `just check` (`fmt`, `lint`, `test`, `spec`) passes
+- [ ] `just live` passes when the change touches the PTY, Terminal, Dynamic RE, Tools, agent chat or Intercept

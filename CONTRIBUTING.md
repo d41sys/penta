@@ -31,10 +31,10 @@ Keep the Rust workspace strictly modular and UI-agnostic using flat, prefix-free
 ## Local Checks Before Opening a PR
 
 ```bash
-make check
+just check
 ```
 
-`make check` is the gate CI runs: `fmt`, `rust`, `desktop` and `spec`. Run one target alone while iterating.
+`just check` is the gate CI runs: `fmt`, `lint`, `test` and `spec`; CI also runs `just live`. Run one recipe alone while iterating; `just` lists them.
 
 ## Design Rules
 

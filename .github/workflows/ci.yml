@@ -14,15 +14,35 @@ concurrency:
 
 jobs:
   check:
-    name: make check (macOS)
+    name: just check (macOS)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
       - name: The same gate as local
-        run: make check
+        run: just check
+
+  live:
+    name: just live (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+      - name: Real shells, agents and sockets
+        run: just live

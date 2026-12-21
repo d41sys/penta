@@ -48,19 +48,6 @@ const FORBIDDEN_IN_UI: &[&str] = &[
     "remote", "plugins", "agent", "workflow", "lab", "host", "cli", "daemon", "penta",
 ];
 
-fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(program)
-        .args(args)
-        .status()
-        .map_err(|e| format!("failed to launch `{program}`: {e}"))?;
-    if !status.success() {
-        return Err(format!(
-            "`{program} {}` exited with {status}",
-            args.join(" ")
-        ));
-    }
-    Ok(())
-}
 
 /// Each `tests/*.rs` is a binary of its own, linked against the whole crate and its dependencies.
 /// A crate keeps all its integration tests in one binary, `tests/it/main.rs`, with one module per
@@ -169,46 +156,12 @@ fn check_layers() -> Result<(), String> {
     Ok(())
 }
 
-fn check_all() -> Result<(), String> {
-    run("cargo", &["fmt", "--all", "--", "--check"])?;
-    check_layers()?;
-    run(
-        "cargo",
-        &[
-            "clippy",
-            "--workspace",
-            "--exclude",
-            "penta",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    run("cargo", &["test", "--workspace", "--exclude", "penta"])?;
-    run(
-        "cargo",
-        &[
-            "clippy",
-            "-p",
-            "penta",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    run("cargo", &["test", "-p", "penta"])?;
-    Ok(())
-}
-
 fn main() -> ExitCode {
     let cmd = env::args().nth(1).unwrap_or_else(|| "help".to_string());
     let res = match cmd.as_str() {
         "layers" => check_layers(),
-        "check" => check_all(),
         _ => {
-            println!("Usage: cargo xtask <layers|check>");
+            println!("Usage: cargo xtask layers");
             Ok(())
         }
     };

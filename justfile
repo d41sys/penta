@@ -1,0 +1,48 @@
+# Penta's commands: `just` lists them. CI runs `just check` and `just live`; green here means
+# green there. The toolchain is pinned in rust-toolchain.toml; `brew install just cargo-nextest`
+# gives the two tools.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Tests that drive real shells, real agents or real sockets on the wall clock: their time
+# depends on the machine, so they run apart from the gate, in `just live` (CI runs both).
+live_tests := "(package(pty) & test(/^live::/)) | (package(penta) & kind(bin) & test(/^panes::(terminal|agent|intercept|dynamic_re|tools)::live::/))"
+
+# List the recipes
+default:
+    @just --list --unsorted
+
+# The gate: formatting, lints, every test but the live ones, spec checks
+check: fmt lint test spec
+
+# rustfmt over every crate
+fmt:
+    cargo fmt --all -- --check
+
+# Clippy at -D warnings over every crate and target
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Every test but the live ones, binaries side by side, then doctests (`just test -p penta`)
+test *args:
+    cargo nextest run --workspace --profile ci -E 'not ({{live_tests}})' {{args}}
+    cargo test --workspace --doc --quiet
+
+# Real shells (PTY, Terminal, Dynamic RE, Tools), agent chat and Intercept over loopback
+live *args:
+    cargo nextest run --workspace --profile ci -E '{{live_tests}}' {{args}}
+
+# Crate layers; plugins, guides and the registry agree
+spec:
+    cargo xtask layers
+    python3 scripts/check_spec.py
+
+# Pictures of every pane's pages, or one pane's (`just shots history`), in target/shots
+shots pane="":
+    {{ if pane == "" { "" } else { "LAYOUT_LINT_PANE=" + pane } }} \
+        LAYOUT_LINT_SHOTS={{justfile_directory()}}/target/shots \
+        cargo test -p penta --test layout_lint every_pane -- --nocapture
+
+# The optimized desktop app (dev builds are several times slower per frame)
+run:
+    cargo run --profile fast -p penta --bin penta
