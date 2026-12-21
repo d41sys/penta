@@ -80,11 +80,25 @@ pub fn install_shell_integration(app_root: &Path) -> Result<PathBuf, PtyError> {
             lock_path.display()
         )));
     }
-    let _one_at_a_time = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).truncate(false).write(true);
+    // A link put there after the check above is refused by the open itself, and the file is
+    // the owner's alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .mode(0o600);
+    }
+    let _one_at_a_time = open
         .open(&lock_path)
+        .and_then(|f| {
+            if f.metadata()?.is_file() {
+                Ok(f)
+            } else {
+                Err(std::io::Error::other("it is not a file"))
+            }
+        })
         .and_then(|f| f.lock().map(|()| f))
         .map_err(|e| fail("locking the install", &e))?;
     let mut folders: Vec<PathBuf> = vec![dir.clone()];
@@ -231,8 +245,35 @@ fn skips_zsh_rcs(arg: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Installs that overlap, each through its own handle on the lock as another process has,
-    /// all succeed and leave every script in place.
+    /// An install waits while another holder (another process, as far as the lock can tell)
+    /// has the lock, and goes on once it lets go.
+    #[test]
+    fn an_install_waits_for_the_one_holding_the_lock() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = std::env::temp_dir().join(format!("penta-pty-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let root = scratch.join("app");
+        std::fs::create_dir_all(&root)?;
+        let held = std::fs::File::create(root.join(LOCK))?;
+        held.lock()?;
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
+            s.spawn(|| {
+                let _ = done_tx.send(install_shell_integration(&root).is_ok());
+            });
+            let waited = done
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err();
+            held.unlock()?;
+            assert!(waited, "the install did not wait for the lock");
+            assert!(done.recv_timeout(std::time::Duration::from_secs(10))?);
+            Ok(())
+        })?;
+        std::fs::remove_dir_all(&scratch)?;
+        Ok(())
+    }
+
+    /// Installs that overlap, each through its own handle on the lock, all succeed and leave
+    /// every script in place.
     #[test]
     fn installs_at_the_same_time_take_turns() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = std::env::temp_dir().join(format!("penta-pty-turns-{}", std::process::id()));

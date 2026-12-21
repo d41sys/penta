@@ -482,27 +482,17 @@ fn load_recent(app: &mut App) {
 }
 
 /// Put `path` first in the workspace's list of files opened (paths only, never their bytes),
-/// now in the pane and then in the store.
+/// in the pane and in the store. The write is one small row, made here so that two files
+/// opened quickly are stored in the order they were opened.
 fn remember(app: &mut App, path: String) {
     load_recent(app);
     let list = app.reverse.recent.get_or_insert_default();
     list.retain(|p| *p != path);
     list.insert(0, path);
     list.truncate(MAX_RECENT);
-    let Ok(json) = serde_json::to_string(list) else {
-        return;
-    };
-    let Some(host) = &app.host else { return };
-    let store = host.store.clone();
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let _ = store.set_kv(RECENT_KEY, &json, now_ms());
-            })
-            .await
-        },
-        |_, _, _| {},
-    );
+    if let (Some(host), Ok(json)) = (&app.host, serde_json::to_string(list)) {
+        let _ = host.store.set_kv(RECENT_KEY, &json, now_ms());
+    }
 }
 
 // ---- Searching the navigator's lists -------------------------------------------------------
