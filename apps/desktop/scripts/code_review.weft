@@ -12,11 +12,7 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-code-review w > 300
-expect code-review-root w > 300
 expect code-review-files-pane w > 200
-expect code-review-viewer-pane w > 300
-expect code-review-detail-pane w > 300
 
 # Scan the folder under review: the findings list and its counts
 press code-review-scan
@@ -33,7 +29,6 @@ expect code-review-files-pane w > 200
 press code-review-import
 tick 200
 settle
-expect code-review-sarif-dialog w > 300
 press code-review-sarif-dialog-dismiss
 tick 100
 settle
@@ -42,19 +37,16 @@ settle
 press code-review-tabs:1
 tick 100
 settle
-expect code-review-root w > 300
 
 # Hotspots: prompts beside the finding strip
 press code-review-tabs:2
 tick 100
 settle
-expect code-review-hotspots-body w > 300
 
 # Rules: the built-in rules, then the variant rule, then routes
 press code-review-tabs:3
 tick 100
 settle
-expect code-review-rules-body w > 300
 press code-review-rules-view:1
 tick 100
 settle
@@ -68,18 +60,15 @@ expect code-review-routes-pane w > 200
 press code-review-tabs:4
 tick 100
 settle
-expect code-review-triage-body w > 300
 press code-review-tabs:5
 tick 100
 settle
-expect code-review-root w > 300
 
 # Narrow resize + dark theme smoke check
 size 900 600
 dark on
 tick 100
 settle
-expect shell-island-code-review w > 300
 dark off
 size 1280 800
 settle

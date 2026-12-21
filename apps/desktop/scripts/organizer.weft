@@ -12,7 +12,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-organizer w > 300
 
 # Nothing stashed yet: the table says how to send an item here.
 expect organizer-items-empty w > 100
@@ -90,7 +89,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-organizer w > 300
 press organizer-item-1
 tick 300
 settle

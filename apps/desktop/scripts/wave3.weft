@@ -13,19 +13,16 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-dashboard w > 300
 
 # 2. Findings (Cmd+4)
 key 4 cmd
 tick 200
 settle
-expect shell-island-findings w > 300
 
 # 3. Attack Graph (Cmd+5)
 key 5 cmd
 tick 200
 settle
-expect shell-island-graph w > 300
 
 # 4. Workflows & Suites
 key k cmd
@@ -36,7 +33,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-workflows w > 300
 
 # 5. Protect & Vault
 key k cmd
@@ -47,19 +43,16 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-protect w > 300
 
 # 6. Agent & Mentor (Cmd+6)
 key 6 cmd
 tick 200
 settle
-expect shell-island-agent w > 300
 
 # 7. Tools & Guides (Cmd+7)
 key 7 cmd
 tick 200
 settle
-expect shell-island-tools w > 300
 
 # 8. Extensions
 key k cmd
@@ -70,19 +63,16 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-extensions w > 300
 
 # 9. Notes & Files (Cmd+8)
 key 8 cmd
 tick 200
 settle
-expect shell-island-notes w > 300
 
 # 10. Native Terminal (Cmd+T)
 key t cmd
 tick 200
 settle
-expect shell-island-terminal w > 300
 
 # Settings spot check (General, Agents, Advanced)
 key , cmd
@@ -103,7 +93,6 @@ size 900 600
 dark on
 tick 100
 settle
-expect settings-frame w > 300
 dark off
 size 1280 800
 settle

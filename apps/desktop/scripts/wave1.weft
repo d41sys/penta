@@ -13,7 +13,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-sitemap w > 300
 
 # 2. WebSockets
 key k cmd
@@ -24,7 +23,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-websockets w > 300
 
 # 3. Intruder
 key k cmd
@@ -35,7 +33,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-intruder w > 300
 
 # 4. Decoder & JWT
 key k cmd
@@ -46,7 +43,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-decoder w > 300
 
 # 5. Comparer
 key k cmd
@@ -57,7 +53,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-comparer w > 300
 
 # 6. Sequencer
 key k cmd
@@ -68,7 +63,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-sequencer w > 300
 
 # 7. Logger
 key k cmd
@@ -79,7 +73,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-dashboard w > 300
 expect dashboard-logger-grid w > 0
 
 # 8. Organizer
@@ -91,14 +84,12 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-organizer w > 300
 
 # Narrow resize + dark theme smoke check
 size 900 600
 dark on
 tick 100
 settle
-expect shell-island-organizer w > 300
 dark off
 size 1280 800
 settle

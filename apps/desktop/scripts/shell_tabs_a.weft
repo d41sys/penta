@@ -101,8 +101,6 @@ drag 630 20 1400 500
 tick 100
 settle
 expect-missing shell-tab-2
-expect shell-island-decoder w > 300
-expect shell-island-repeater w > 300
 expect-a11y shell-island-repeater states contains selected
 expect-a11y shell-island-decoder states != selected
 

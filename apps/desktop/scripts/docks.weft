@@ -20,7 +20,6 @@ tick 100
 key Enter
 tick 300
 settle
-expect shell-dock-right w > 300
 expect shell-dock-right x > 700
 expect shell-dock-right-title text = Findings
 

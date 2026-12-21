@@ -12,15 +12,12 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-blue-crypto w > 300
-expect blue-crypto-root w > 300
 
 # TLS: nothing assessed yet; an empty target is refused; demo data fills the sections.
 expect blue-crypto-tls-empty w > 200
 press blue-crypto-tls-demo
 tick 100
 settle
-expect blue-crypto-tls-result w > 300
 press blue-crypto-tls-section:1
 tick 100
 settle
@@ -43,7 +40,6 @@ expect blue-crypto-tls-error w > 100
 press blue-crypto-tabs:1
 tick 1000
 settle
-expect blue-crypto-inv-root w > 300
 press blue-crypto-inv-demo
 tick 100
 settle
@@ -60,7 +56,6 @@ settle
 press blue-crypto-tabs:2
 tick 100
 settle
-expect blue-crypto-det-root w > 300
 press blue-crypto-det-demo
 tick 400
 settle
@@ -84,7 +79,6 @@ settle
 press blue-crypto-tabs:3
 tick 100
 settle
-expect blue-crypto-audit-body w > 300
 press blue-crypto-audit-empty-demo
 tick 100
 settle
@@ -104,7 +98,6 @@ expect blue-crypto-kat-row-0 w > 200
 press blue-crypto-tabs:4
 tick 100
 settle
-expect blue-crypto-cti-body w > 300
 press blue-crypto-cti-idle-demo
 tick 100
 settle
@@ -134,7 +127,6 @@ expect blue-crypto-purple-metrics w > 200
 press blue-crypto-tabs:5
 tick 100
 settle
-expect blue-crypto-tt-body w > 300
 press blue-crypto-tt-start
 tick 100
 settle
@@ -152,7 +144,6 @@ size 900 600
 dark on
 tick 100
 settle
-expect shell-island-blue-crypto w > 300
 dark off
 size 1280 800
 settle

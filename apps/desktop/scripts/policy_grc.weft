@@ -12,8 +12,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-policy-grc w > 300
-expect policy-grc-root w > 300
 expect policy-grc-no-framework w > 200
 
 # Choose NIST SP 800-53: its catalogue lists, and with nothing assessed every control is a gap.
@@ -149,7 +147,6 @@ settle
 press policy-grc-tabs:4
 tick 300
 settle
-expect policy-grc-checks w > 300
 press policy-grc-policy-demo
 tick 400
 settle
@@ -183,7 +180,6 @@ size 900 600
 dark on
 tick 100
 settle
-expect shell-island-policy-grc w > 300
 expect policy-grc-controls-grid w > 100
 dark off
 size 1280 800

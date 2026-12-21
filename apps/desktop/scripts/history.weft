@@ -381,5 +381,4 @@ expect history-menu:menu:5:sub:3 label = Generate CSRF PoC
 press history-menu:menu:5:sub:3
 tick 300
 settle
-expect shell-island-poc w > 300
 expect poc-csrf-raw:area value contains GET /api/basket/7

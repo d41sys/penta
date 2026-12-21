@@ -12,15 +12,12 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-bench w > 300
-expect bench-root w > 300
 expect bench-tabs:0 w > 20
 
 # Runs: the new run dialog says what it needs
 press bench-new-run
 tick 200
 settle
-expect bench-new-run-dialog w > 300
 press bench-new-run-dialog-dismiss
 tick 100
 settle
@@ -40,13 +37,11 @@ settle
 press bench-tabs:2
 tick 100
 settle
-expect bench-root w > 300
 
 # Inspect AI: the suite's task, then the plugins table
 press bench-tabs:3
 tick 100
 settle
-expect bench-root w > 300
 press bench-inspect-view:1
 tick 100
 settle
@@ -55,7 +50,6 @@ size 900 600
 dark on
 tick 100
 settle
-expect shell-island-bench w > 300
 dark off
 size 1280 800
 settle

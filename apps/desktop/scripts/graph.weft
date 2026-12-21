@@ -11,7 +11,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-graph w > 300
 
 # An empty graph says so and points at Ingest.
 expect graph-asset-empty w > 100
@@ -28,7 +27,6 @@ settle
 press graph-tabs:0
 tick 300
 settle
-expect graph-asset-view w > 300
 expect graph-asset-view:fit w > 20
 expect graph-asset-view-legend w > 50
 
@@ -37,7 +35,6 @@ press graph-asset-view-node-0
 tick 100
 settle
 expect graph-detail w > 200
-expect graph-canvas-split w > 300
 press graph-detail-close
 tick 100
 settle

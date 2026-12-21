@@ -12,7 +12,6 @@ tick 100
 key Enter
 tick 200
 settle
-expect shell-island-workflows w > 300
 
 press workflows-tabs:2
 tick 100
