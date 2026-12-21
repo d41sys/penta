@@ -243,6 +243,26 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_one_bad_value_keeps_the_rest_and_clamps_the_numbers() {
+        use crate::file::SettingsFile;
+        let read = |text: &str| {
+            SettingsFile::parse(text)
+                .unwrap()
+                .group::<TerminalPrefs>(GROUP)
+        };
+        let (prefs, problems) = read(&format!(
+            r#"{{ "{GROUP}": {{ "shell": 3, "scrollback": 9, "copy_on_select": true }} }}"#
+        ));
+        assert_eq!(problems.len(), 1);
+        assert_eq!(prefs.shell, "");
+        assert!(prefs.copy_on_select);
+        assert_eq!(prefs.normalized().scrollback, SCROLLBACK_RANGE.0);
+        let (prefs, problems) = read(&format!(r#"{{ "{GROUP}": {{ "scrollback": -5 }} }}"#));
+        assert_eq!(problems.len(), 1);
+        assert_eq!(prefs.scrollback, SCROLLBACK_ROWS);
+    }
+
+    #[test]
     fn terminal_security_prefs_clamps_bounds_and_dedups_lenses() {
         let p = TerminalSecurityPrefs {
             fold_output_lines: 9999,

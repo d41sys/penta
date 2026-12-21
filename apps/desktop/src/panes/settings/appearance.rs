@@ -148,7 +148,8 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             &themes,
             a.theme,
             |s: &mut App, act, v| change(s, act, |ap| ap.theme = v),
-        ),
+        )
+        .also("dark mode light mode night colour color scheme appearance"),
         Row::auto(
             cx,
             size,
