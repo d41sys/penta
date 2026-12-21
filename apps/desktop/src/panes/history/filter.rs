@@ -6,10 +6,10 @@
 //! other process can read; this app keeps the same JSON under the same key names in the
 //! workspace's key-value table instead.
 
-use penta_core::TrafficTool;
+use domain::TrafficTool;
 
 use super::Log;
-use penta_core::store::{MimeClass, TrafficQueryFilter, TrafficSearch};
+use domain::store::{MimeClass, TrafficQueryFilter, TrafficSearch};
 use serde::{Deserialize, Serialize};
 
 pub const STATIC_EXTENSIONS: &str = "png jpg jpeg gif svg ico css js woff woff2 ttf map";
@@ -40,7 +40,7 @@ pub fn mime_label(m: MimeClass) -> &'static str {
     }
 }
 
-pub const FILTER_TOOLS: [TrafficTool; 10] = [
+pub const FILTER_TOOLS: [TrafficTool; 11] = [
     TrafficTool::Proxy,
     TrafficTool::Repeater,
     TrafficTool::Intruder,
@@ -51,6 +51,7 @@ pub const FILTER_TOOLS: [TrafficTool; 10] = [
     TrafficTool::Import,
     TrafficTool::Agent,
     TrafficTool::Authz,
+    TrafficTool::Poc,
 ];
 
 pub fn tool_name(tool: TrafficTool) -> &'static str {
@@ -65,6 +66,7 @@ pub fn tool_name(tool: TrafficTool) -> &'static str {
         TrafficTool::Import => "import",
         TrafficTool::Agent => "agent",
         TrafficTool::Authz => "authz",
+        TrafficTool::Poc => "poc",
         TrafficTool::Unknown => "unknown",
     }
 }
@@ -106,7 +108,7 @@ pub fn expression_error(expression: &str) -> Option<String> {
     if src.is_empty() {
         return None;
     }
-    penta_core::store::FilterExpr::parse(src).err()
+    domain::store::FilterExpr::parse(src).err()
 }
 
 /// Add `value`, or take it away when it is there; the order is kept.

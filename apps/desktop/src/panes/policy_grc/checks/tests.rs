@@ -3,9 +3,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use penta_core::{EventBus, WorkspaceStore};
-use penta_policy::ScopePolicy;
-use penta_proxy::abuse_control::run_abuse_control_test;
+use ::policy::ScopePolicy;
+use domain::{EventBus, WorkspaceStore};
+use proxy::abuse_control::run_abuse_control_test;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

@@ -1,12 +1,12 @@
 //! The JWT Workbench: a token (its header, payload and signature in their own colours), the
 //! decoded header and claims as JSON to edit (editing re-encodes the token), its signature
 //! (algorithm, key or secret, whether it verifies) and the attack helpers that build a new token
-//! from it. Verifying and signing use `penta_proxy::decoder_crypto`; nothing here is simulated.
+//! from it. Verifying and signing use `proxy::decoder_crypto`; nothing here is simulated.
 
-use penta_proxy::decoder_crypto::{
+use proxy::decoder_crypto::{
     JwtKey, JwtVerification, jwt_sign, jwt_verify, load_jwt_keys, save_jwt_keys,
 };
-use penta_proxy::{DecoderStep, JwtInspectionResult, inspect_jwt, run_decoder_pipeline};
+use proxy::{DecoderStep, JwtInspectionResult, inspect_jwt, run_decoder_pipeline};
 use serde_json::{Map, Value};
 use weft::kit::{Banner, Tone};
 use weft::{Align, Builtin, Cx, El, Family, col, rich, row, span};
@@ -14,7 +14,7 @@ use weft::{Align, Builtin, Cx, El, Family, col, rich, row, span};
 use super::{Open, forge, muted_label, opener};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, color, form, space};
+use ui::{self, FadeScroll, Kind, Size, Tokens, color, form, space};
 
 /// A single-line field at the end of a form row.
 const FIELD_W: f32 = 260.0;
@@ -380,7 +380,7 @@ fn load_keys(app: &mut App) {
     app.decoder.jwt.keys = Keys::Loading;
     let read = async move {
         tokio::task::spawn_blocking(move || {
-            let root = penta_policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
+            let root = policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
             load_jwt_keys(&root)
         })
         .await
@@ -407,7 +407,7 @@ fn store_keys(
     let shown = keys.clone();
     let write = async move {
         tokio::task::spawn_blocking(move || {
-            let root = penta_policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
+            let root = policy::WorkspaceRoot::open(&dir).map_err(|e| e.to_string())?;
             save_jwt_keys(&root, &keys)
         })
         .await
@@ -583,10 +583,13 @@ fn token_part(w: &Workbench, cx: &Cx) -> El<App> {
             ),
         );
     }
-    ui::part("decoder-jwt-token-part")
-        .title("Token")
-        .well(well)
-        .build(t)
+    ui::card(
+        ui::part("decoder-jwt-token-part")
+            .title("Token")
+            .well(well)
+            .build(t),
+        t,
+    )
 }
 
 /// The inks of the header, the payload and the signature.
@@ -650,17 +653,21 @@ fn decoded_parts(w: &Workbench, size: Size, width: f32, cx: &Cx) -> El<App> {
     );
     let stacked = size == Size::Compact;
     let height = if stacked { 2.0 * JSON_H } else { JSON_H };
-    ui::split(
+    let split = ui::split(
         "decoder-jwt-json",
         "Resize the header and the claims",
         &w.json_split,
         (width, height),
     )
     .min(220.0, 220.0)
-    .stack(stacked)
-    .build(cx, header, claims, |s| &mut s.decoder.jwt.json_split)
-    .w_full()
-    .h(height)
+    .stack(stacked);
+    ui::card(
+        split
+            .build(cx, header, claims, |s| &mut s.decoder.jwt.json_split)
+            .w_full()
+            .h(height),
+        t,
+    )
 }
 
 /// What the audit says about the token: signature present, expiry and the findings.
@@ -1126,7 +1133,7 @@ fn keys_list(app: &App, size: Size, cx: &Cx) -> El<App> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_proxy::jwt_attack::{JwtForgeOptions, forge_jwt_variants};
+    use proxy::jwt_attack::{JwtForgeOptions, forge_jwt_variants};
 
     use super::*;
 

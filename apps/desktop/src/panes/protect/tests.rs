@@ -1,5 +1,5 @@
 use super::*;
-use penta_core::WorkspaceStore;
+use domain::WorkspaceStore;
 
 #[test]
 fn honeytoken_values_are_masked_and_kinds_read_as_words() {

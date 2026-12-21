@@ -5,11 +5,9 @@
 
 use std::rc::Rc;
 
-use penta_core::PrivacyEvidencePackInput;
-use penta_protect::{
-    PrivacyLineageReport, analyze_privacy_lineage, parse_privacy_lineage_input_json,
-};
-use penta_proxy::{PreConsentAuditReport, PreConsentExchange, audit_pre_consent_traffic};
+use domain::PrivacyEvidencePackInput;
+use protect::{PrivacyLineageReport, analyze_privacy_lineage, parse_privacy_lineage_input_json};
+use proxy::{PreConsentAuditReport, PreConsentExchange, audit_pre_consent_traffic};
 use weft::kit::{CodeEditor, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, TextAlign, Theme, col};
 
@@ -23,9 +21,9 @@ use super::samples::{sample_pre_consent_exchanges_json, sample_privacy_lineage_j
 use super::traffic;
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{self as cells, Col, Ink, Table};
-use crate::ui::tool::{detail, note, preview, region, result_scroll, summary, tone_ink};
-use crate::ui::{self, Held, Item, Kind};
+use ui::grid::{self as cells, Col, Ink, Table};
+use ui::tool::{detail, note, preview, region, result_scroll, summary, tone_ink};
+use ui::{self, Held, Item, Kind};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -129,7 +127,7 @@ fn risk_tone(score: u8) -> Tone {
     }
 }
 
-fn run_button(cx: &Cx, key: &str, words: &str, disabled: bool, f: fn(&mut App)) -> Item {
+fn run_button(cx: &Cx, key: &str, words: &str, disabled: bool, f: fn(&mut App)) -> Item<App> {
     Item::new(
         ui::button(cx, key, words, Kind::Primary)
             .icon(Builtin::Play)
@@ -157,7 +155,7 @@ fn input_region(cx: &Cx, key: &str, title: &str, editor: CodeEditor<App>) -> El<
 // ---- Lineage ------------------------------------------------------------------------------
 
 /// Inventory's Lineage view; `switch` is the Records / Lineage switch at the start of its bar.
-pub(super) fn view(app: &App, cx: &Cx, switch: Item) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx, switch: Item<App>) -> El<App> {
     let st = &app.privacy.lineage;
     let width = app.pane_width(cx, Pane::Privacy);
     let bar = ui::toolbar("privacy-lineage-bar", width)
@@ -416,7 +414,7 @@ fn lineage_result(app: &App, cx: &Cx, rw: f32) -> El<App> {
 }
 
 fn findings_table(t: &Theme, r: &PrivacyLineageReport, sel: usize, rw: f32) -> El<App> {
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = r
         .findings
         .iter()
@@ -456,7 +454,7 @@ fn findings_table(t: &Theme, r: &PrivacyLineageReport, sel: usize, rw: f32) -> E
 }
 
 fn flows_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = r
         .flows
         .iter()
@@ -520,7 +518,7 @@ fn flows_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
 }
 
 fn linddun_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = r
         .linddun_matrix
         .iter()
@@ -552,7 +550,7 @@ fn linddun_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
 }
 
 fn ai_alerts_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = ai_governance_alerts(r)
         .iter()
         .enumerate()

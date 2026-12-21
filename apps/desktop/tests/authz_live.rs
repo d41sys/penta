@@ -8,7 +8,7 @@
 mod common;
 
 use common::{T0, app, seed_history};
-use penta_core::{
+use domain::{
     BlobStore, HeaderList, TrafficRecord, TrafficScheme, TrafficState, TrafficTool, WorkspaceStore,
 };
 
@@ -33,7 +33,7 @@ fn record(
     let mut response_headers = HeaderList::new();
     response_headers.push("Content-Type", "application/json");
     let stored = blobs
-        .put(response.as_bytes(), &penta_core::blobs::pin())
+        .put(response.as_bytes(), &domain::blobs::pin())
         .unwrap();
     let record = TrafficRecord {
         timestamp_ms: at,
@@ -59,11 +59,11 @@ fn record(
 fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::PathBuf) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let lab = runtime
-        .block_on(penta_lab::start_practice_lab(0))
+        .block_on(lab::start_practice_lab(0))
         .expect("the practice lab starts");
     let port = lab.addr.port();
     let folder = seed_history(name);
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
     store
@@ -121,7 +121,7 @@ fn same(a: f64, b: f64) -> bool {
 #[test]
 fn two_identities_one_bypassed_and_one_enforced() {
     let (runtime, _lab, port, folder) = prepare("authz_live");
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let out = app(&folder)
         .args(["--script", "tests/authz_live.weft"])
         .output()
@@ -179,7 +179,7 @@ fn two_identities_one_bypassed_and_one_enforced() {
 #[test]
 fn the_tenth_identity_column_can_be_scrolled_to_and_chosen() {
     let (runtime, _lab, port, folder) = prepare("authz_wide");
-    let layout = penta_core::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
     for i in 0..40 {

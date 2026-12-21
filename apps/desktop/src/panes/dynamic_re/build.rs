@@ -3,11 +3,11 @@
 //! the line is pasted at the Terminal prompt. Penta only builds the line; the user reads it and
 //! presses Return in the Terminal.
 //!
-//! A value holding a character [`penta_pty::first_unreviewable_char`] refuses is refused here
+//! A value holding a character [`pty::first_unreviewable_char`] refuses is refused here
 //! with the same rule, so what the preview accepts is exactly what the paste accepts. A value
 //! that begins with `-` where a tool would read it as an option is refused as well.
 
-use penta_plugins::{quote_command, validate_symbol_identifier};
+use plugins::{quote_command, validate_symbol_identifier};
 
 /// What a session starts or watches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -161,7 +161,7 @@ impl Form {
 /// One line of text of a field: refused when it holds a character nobody can read, and the
 /// reason names the field.
 fn checked<'a>(label: &str, value: &'a str) -> Result<&'a str, String> {
-    if let Some((at, c)) = penta_pty::first_unreviewable_char(value) {
+    if let Some((at, c)) = pty::first_unreviewable_char(value) {
         return Err(format!(
             "{label} holds a control or invisible character (U+{:04X}, position {at}). Remove it first.",
             u32::from(c)
@@ -665,7 +665,7 @@ mod tests {
             ..form(Kind::LldbLaunch)
         };
         let cmd = build(&ok).unwrap();
-        assert_eq!(penta_pty::first_unreviewable_char(&cmd), None);
+        assert_eq!(pty::first_unreviewable_char(&cmd), None);
     }
 
     #[test]

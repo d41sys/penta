@@ -7,8 +7,8 @@ use weft::{Align, Builtin, Cursor, Cx, El, col, el, row, wrap_row};
 use super::{Dialog, IdleLock, MIN_PASSPHRASE, Phase, PolicyDraft, SecretRow, State};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{self, Col};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
+use ui::grid::{self, Col};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 use zeroize::Zeroizing;
 
 /// What the table says in a value's place while it is hidden. The same for every secret: it
@@ -300,7 +300,7 @@ fn secrets_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect.vault;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let table = grid::Table::new(&ink, &COLS).fit(width);
     let hint = st
         .shown

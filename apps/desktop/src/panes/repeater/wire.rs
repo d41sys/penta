@@ -2,8 +2,8 @@
 //! `lib/rawHttp.ts` do: the target origin, Content-Length kept in step with the body, the
 //! exact bytes of a verbatim send, and the editor text of a request built from parts.
 
-use penta_core::HeaderList;
-use penta_proxy::ReplayRequest;
+use domain::HeaderList;
+use proxy::ReplayRequest;
 
 use crate::http_text::{RawRequest, parse_request, request_text};
 

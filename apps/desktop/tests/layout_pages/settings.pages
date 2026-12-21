@@ -6,14 +6,6 @@ settle
 press settings-nav-appearance
 tick 100
 settle
-== layout
-press settings-nav-layout
-tick 100
-settle
-== rendering
-press settings-nav-rendering
-tick 100
-settle
 == sessions
 press settings-nav-sessions
 tick 100

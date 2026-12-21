@@ -1,12 +1,12 @@
 //! The context meter: what the next message would send, counted from the request itself (the
-//! messages and tool definitions `penta_agent::preview_request` builds for it, as the provider
+//! messages and tool definitions `agent::preview_request` builds for it, as the provider
 //! gets them), against what one run may spend (Settings > Agents > Run limits).
 
 use std::sync::Arc;
 
-use penta_agent::{
-    AgentMessage, LlmProviderKind, ReasoningEffort, RequestPreview, estimate_request_tokens,
-    preview_request, request_body,
+use agent::{
+    AgentMessage, LlmProviderKind, ModelLimits, ReasoningEffort, RequestPreview,
+    estimate_request_tokens, preview_request, request_body,
 };
 
 use super::autonomous::{FALLBACK_MODEL, RunPlan, plan_for, run_config};
@@ -33,6 +33,7 @@ pub struct Meter {
 pub struct Target {
     pub kind: LlmProviderKind,
     pub model: String,
+    pub limits: agent::ModelLimits,
     pub effort: Option<ReasoningEffort>,
 }
 
@@ -40,13 +41,14 @@ pub struct Target {
 pub fn count(host: &Host, plan: &RunPlan, target: &Target) -> Meter {
     let goal_mode = plan.goal.is_some() && plan.setup.mode.acts();
     let config = run_config(host, "meter".to_string(), goal_mode);
-    let options = plan.options(&host.workspace_dir);
+    let options = plan.options(host);
     let RequestPreview { messages, tools } =
         preview_request(&config, &plan.objective, &host.store, &options);
-    let weigh = |messages: &[AgentMessage], tools: &[penta_agent::ToolSchema]| {
+    let weigh = |messages: &[AgentMessage], tools: &[agent::ToolSchema]| {
         estimate_request_tokens(&request_body(
             target.kind,
             &target.model,
+            target.limits,
             target.effort,
             messages,
             tools,
@@ -121,11 +123,13 @@ pub fn refresh(app: &mut App) {
                 || Target {
                     kind: LlmProviderKind::Ollama,
                     model: FALLBACK_MODEL.to_string(),
+                    limits: ModelLimits::for_model(LlmProviderKind::Ollama, FALLBACK_MODEL),
                     effort,
                 },
                 |p| Target {
                     kind: p.profile_kind(),
                     model: p.model.clone(),
+                    limits: ModelLimits::for_model(p.profile_kind(), &p.model),
                     effort,
                 },
             )

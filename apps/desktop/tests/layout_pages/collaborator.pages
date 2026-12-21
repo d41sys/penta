@@ -74,7 +74,7 @@ press settings-scope-loopback
 press settings-scope-save
 tick 200
 settle
-key Escape
+key w cmd
 tick 300
 settle
 key 3 cmd

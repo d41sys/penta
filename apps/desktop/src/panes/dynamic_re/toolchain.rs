@@ -1,14 +1,14 @@
 //! Toolchain: the Dynamic RE and firmware plugins the registry lists and the workflow that
 //! chains them. It only lists: nothing here starts a tool.
 
-use penta_policy::ActionRisk;
-use penta_workflow::{WorkflowSpec, find_builtin_workflow};
+use policy::ActionRisk;
 use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El};
+use workflow::{WorkflowSpec, find_builtin_workflow};
 
 use crate::App;
 use crate::panes::{Pane, tools};
-use crate::ui::{self, grid, part};
+use ui::{self, grid, part};
 
 /// The plugins this pane shows, by registry id.
 const PLUGIN_IDS: [&str; 6] = ["frida", "ghidra", "aflpp", "foundry", "binwalk", "qemu"];
@@ -187,7 +187,7 @@ fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 fn workflow_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let open = ui::icon_button(
         cx,
         "dynamic-re-open-workflows",
@@ -286,6 +286,7 @@ mod tests {
                 .iter()
                 .all(|p| PLUGIN_IDS.contains(&p.id.to_lowercase().as_str()))
         );
-        assert!(plugins.iter().all(|p| p.tier == 2));
+        // A plugin with no pullable image runs from a pinned source (tier 3).
+        assert!(plugins.iter().all(|p| matches!(p.tier, 2 | 3)));
     }
 }

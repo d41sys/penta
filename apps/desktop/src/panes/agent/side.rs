@@ -2,15 +2,16 @@
 //! own (kept only while the app runs) and answers from a snapshot of the workspace with no
 //! tools; nothing of it is added to the chat, and the chat's messages are not sent with it.
 
-use penta_agent::{LlmPool, SideQuestionExchange, answer_side_question_with_pool};
+use agent::{SideQuestionExchange, answer_side_question_with_pool};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
 use super::autonomous::{Resolved, resolve_provider};
 use super::backend::provider_error_words;
+use super::model::Backend;
 use super::{chat, settings};
 use crate::App;
-use crate::ui::{self, Kind, SplitState, Tokens};
+use ui::{self, Kind, SplitState, Tokens};
 
 /// The most turns the panel keeps; the oldest go first.
 const MAX_TURNS: usize = 40;
@@ -110,6 +111,13 @@ fn ask(app: &mut App, question: String) -> bool {
             let resolved = tokio::task::spawn_blocking({
                 let host = std::sync::Arc::clone(&host);
                 move || {
+                    // The explainer is quick work: the fast model when one is chosen.
+                    let fast = settings::load_settings(&host)?.smol_provider;
+                    let backend = if fast.is_empty() {
+                        backend
+                    } else {
+                        Some(Backend::Provider(fast))
+                    };
                     let r = resolve_provider(&host, backend.as_ref())?;
                     let Resolved { entry, name, kind } = r;
                     let base_url = entry.base_url.clone();
@@ -124,7 +132,7 @@ fn ask(app: &mut App, question: String) -> bool {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, name, kind, base_url) = resolved;
-            let pool = LlmPool::new(entries, host.llm_breakers.clone());
+            let pool = settings::llm_pool(&host, entries, ::agent::ModelRole::Smol);
             let answer =
                 answer_side_question_with_pool(&question, &history, &host.store, &scope, &pool)
                     .await

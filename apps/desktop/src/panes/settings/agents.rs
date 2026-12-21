@@ -1,17 +1,17 @@
 //! The Agents section: where the models run, how far a run may go, how wide the chat is, the
 //! credential vault and the rules that keep the agent inside the engagement.
 
-use penta_agent::{AgentPlacement, AgentWorkbenchSettings, McpTransport, THOUGHT_LINES_RANGE};
+use agent::{AgentPlacement, AgentWorkbenchSettings, McpTransport, THOUGHT_LINES_RANGE};
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, row};
 
-use super::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
 use super::{agent_page, change, workspace_page};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::agent::limits::{HISTORY_RANGE, RunLimits, TOKENS_RANGE, TURNS_RANGE};
 use crate::shell::appearance::ChatWidth;
-use crate::ui::{self, Kind, Size, Tokens, space};
+use settings_ui::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
+use ui::{self, Kind, Size, Tokens, space};
 
 #[derive(Debug, Default)]
 pub(super) struct AgentWorkbenchUiState {
@@ -24,6 +24,7 @@ pub(super) struct AgentWorkbenchUiState {
     pub draft_mcp_name: String,
     pub draft_mcp_target: String,
     pub draft_mcp_env: String,
+    pub draft_web_search: String,
 }
 
 impl AgentWorkbenchUiState {
@@ -134,7 +135,7 @@ struct Limit {
     reset: fn(&mut RunLimits),
 }
 
-fn limit_row(cx: &Cx, size: Size, l: Limit) -> Row {
+fn limit_row(cx: &Cx, size: Size, l: Limit) -> Row<App> {
     let (can_down, can_up, is_default) = l.at;
     let (step, reset) = (l.step, l.reset);
     let control = Stepper {
@@ -160,7 +161,7 @@ fn limit_row(cx: &Cx, size: Size, l: Limit) -> Row {
     )
 }
 
-fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row> {
+fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
     let now = app.scope.agent_page.limits.unwrap_or_default();
     let d = RunLimits::default();
     vec![
@@ -262,7 +263,7 @@ fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row> {
     ]
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let wb = &app.scope.agent_wb;
     let c = &wb.settings.chat;
     let n = &wb.settings.notifications;
@@ -277,7 +278,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.agent_wb.settings.chat.thought_lines,
                 false,
@@ -285,7 +286,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 THOUGHT_LINES_RANGE,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.agent_wb.settings.chat.thought_lines,
                 true,
@@ -293,7 +294,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 THOUGHT_LINES_RANGE,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             s.scope.agent_wb.settings.chat.thought_lines =
                 AgentWorkbenchSettings::default().chat.thought_lines
         },
@@ -311,7 +312,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &ChatWidth::ALL.map(|w| (w, w.label())),
             app.shell.appearance.chat_width,
-            |s, act, v| change(s, act, |ap| ap.chat_width = v),
+            |s: &mut App, act, v| change(s, act, |ap| ap.chat_width = v),
         ),
         page::choice(
             app,
@@ -324,7 +325,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &AgentPlacement::ALL.map(|p| (p, p.label())),
             c.placement,
-            |s, _, v| s.scope.agent_wb.settings.chat.placement = v,
+            |s: &mut App, _, v| s.scope.agent_wb.settings.chat.placement = v,
         ),
         page::switch(
             cx,
@@ -332,7 +333,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Fold reasoning blocks",
             "Collapse model thinking blocks by default while keeping a summary header visible.",
             c.fold_thinking,
-            |s, _, on| s.scope.agent_wb.settings.chat.fold_thinking = on,
+            |s: &mut App, _, on| s.scope.agent_wb.settings.chat.fold_thinking = on,
         ),
         page::switch(
             cx,
@@ -340,7 +341,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Fold tool call groups",
             "Collapse consecutive tool execution steps into expandable groups.",
             c.fold_work,
-            |s, _, on| s.scope.agent_wb.settings.chat.fold_work = on,
+            |s: &mut App, _, on| s.scope.agent_wb.settings.chat.fold_work = on,
         ),
         Row::auto(
             cx,
@@ -356,7 +357,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Keep composer open",
             "Keep the prompt composer docked while a turn is running so follow-ups can be queued.",
             c.keep_composer_open,
-            |s, _, on| s.scope.agent_wb.settings.chat.keep_composer_open = on,
+            |s: &mut App, _, on| s.scope.agent_wb.settings.chat.keep_composer_open = on,
         ),
         page::switch(
             cx,
@@ -364,7 +365,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Show context meter line",
             "Display active token usage and workspace context indicators above the composer.",
             c.show_context_line,
-            |s, _, on| s.scope.agent_wb.settings.chat.show_context_line = on,
+            |s: &mut App, _, on| s.scope.agent_wb.settings.chat.show_context_line = on,
         ),
     ];
 
@@ -375,7 +376,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Notify on turn finished",
             "Show a notification when an agent run finishes its current response.",
             n.notify_turn_finished,
-            |s, _, on| s.scope.agent_wb.settings.notifications.notify_turn_finished = on,
+            |s: &mut App, _, on| s.scope.agent_wb.settings.notifications.notify_turn_finished = on,
         ),
         page::switch(
             cx,
@@ -383,7 +384,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Notify when attention needed",
             "Alert immediately when an agent pauses waiting for tool or scope approval.",
             n.notify_needs_attention,
-            |s, _, on| {
+            |s: &mut App, _, on| {
                 s.scope
                     .agent_wb
                     .settings
@@ -397,7 +398,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Background notifications only",
             "Suppress OS alerts while Penta is the focused frontmost window.",
             n.notify_in_background_only,
-            |s, _, on| {
+            |s: &mut App, _, on| {
                 s.scope
                     .agent_wb
                     .settings
@@ -505,66 +506,83 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
         ));
     }
 
-    let mut mcp_rows = vec![Row::stacked(
-        cx,
-        "settings-row-mcp-add",
-        "Add MCP tool server",
-        "Enter an https:// (or localhost http://) URL for Streamable HTTP, or an executable name for stdio. Auth uses env var names only.",
-        row()
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Center)
-            .child(
-                ui::field(
-                    cx,
-                    "settings-mcp-name",
-                    "Server name",
-                    wb.draft_mcp_name.clone(),
-                )
-                .placeholder("Server name")
-                .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_name = v)
-                .build(cx)
-                .grow(1.0)
-                .min_w(0.0),
+    let mut mcp_rows = vec![
+        Row::inline(
+            cx,
+            "settings-row-mcp-pinned-link",
+            "Pinned MCP servers (Tools › MCP)",
+            "Manage live SHA-256 tool-pinned MCP connections and prompt-injection screening.",
+            ui::button(
+                cx,
+                "settings-mcp-open-tools",
+                "Open Tools › MCP",
+                Kind::Quiet,
             )
-            .child(
-                ui::field(
-                    cx,
-                    "settings-mcp-target",
-                    "URL or command",
-                    wb.draft_mcp_target.clone(),
-                )
-                .placeholder("URL or command")
-                .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_target = v)
-                .build(cx)
-                .grow(1.4)
-                .min_w(0.0),
-            )
-            .child(
-                ui::field(
-                    cx,
-                    "settings-mcp-env",
-                    "Auth env var",
-                    wb.draft_mcp_env.clone(),
-                )
-                .placeholder("Auth env var")
-                .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_env = v)
-                .build(cx)
-                .grow(1.0)
-                .min_w(0.0),
-            )
-            .child(
-                ui::button(cx, "settings-mcp-add-btn", "Add", Kind::Primary)
-                    .disabled(
-                        wb.draft_mcp_name.trim().is_empty()
-                            || wb.draft_mcp_target.trim().is_empty(),
+            .icon(Builtin::ExternalLink)
+            .on_press(|s: &mut App, a| s.open_pane(a, crate::panes::Pane::Tools))
+            .build(cx),
+        ),
+        Row::stacked(
+            cx,
+            "settings-row-mcp-add",
+            "Add MCP tool server",
+            "Enter an https:// (or localhost http://) URL for Streamable HTTP, or an executable name for stdio. Auth uses env var names only.",
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    ui::field(
+                        cx,
+                        "settings-mcp-name",
+                        "Server name",
+                        wb.draft_mcp_name.clone(),
                     )
-                    .on_press(|s: &mut App, _| {
-                        let name = s.scope.agent_wb.draft_mcp_name.clone();
-                        let target = s.scope.agent_wb.draft_mcp_target.trim().to_string();
-                        let env = s.scope.agent_wb.draft_mcp_env.trim().to_string();
-                        let transport =
-                            if target.starts_with("http://") || target.starts_with("https://") {
+                    .placeholder("Server name")
+                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_name = v)
+                    .build(cx)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::field(
+                        cx,
+                        "settings-mcp-target",
+                        "URL or command",
+                        wb.draft_mcp_target.clone(),
+                    )
+                    .placeholder("URL or command")
+                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_target = v)
+                    .build(cx)
+                    .grow(1.4)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::field(
+                        cx,
+                        "settings-mcp-env",
+                        "Auth env var",
+                        wb.draft_mcp_env.clone(),
+                    )
+                    .placeholder("Auth env var")
+                    .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_mcp_env = v)
+                    .build(cx)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    ui::button(cx, "settings-mcp-add-btn", "Add", Kind::Primary)
+                        .disabled(
+                            wb.draft_mcp_name.trim().is_empty()
+                                || wb.draft_mcp_target.trim().is_empty(),
+                        )
+                        .on_press(|s: &mut App, _| {
+                            let name = s.scope.agent_wb.draft_mcp_name.clone();
+                            let target = s.scope.agent_wb.draft_mcp_target.trim().to_string();
+                            let env = s.scope.agent_wb.draft_mcp_env.trim().to_string();
+                            let transport = if target.starts_with("http://")
+                                || target.starts_with("https://")
+                            {
                                 McpTransport::StreamableHttp {
                                     url: target,
                                     auth_env_var: (!env.is_empty()).then_some(env),
@@ -575,18 +593,19 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                                     args: Vec::new(),
                                 }
                             };
-                        match s.scope.agent_wb.settings.add_mcp_server(&name, transport) {
-                            Ok(_) => {
-                                s.scope.agent_wb.draft_mcp_name.clear();
-                                s.scope.agent_wb.draft_mcp_target.clear();
-                                s.scope.agent_wb.draft_mcp_env.clear();
+                            match s.scope.agent_wb.settings.add_mcp_server(&name, transport) {
+                                Ok(_) => {
+                                    s.scope.agent_wb.draft_mcp_name.clear();
+                                    s.scope.agent_wb.draft_mcp_target.clear();
+                                    s.scope.agent_wb.draft_mcp_env.clear();
+                                }
+                                Err(err) => s.toast(Tone::Danger, err.to_string()),
                             }
-                            Err(err) => s.toast(Tone::Danger, err.to_string()),
-                        }
-                    })
-                    .build(cx),
-            ),
-    )];
+                        })
+                        .build(cx),
+                ),
+        ),
+    ];
     for (idx, srv) in wb.settings.mcp_servers.iter().enumerate() {
         let desc = match &srv.transport {
             McpTransport::Stdio { command, .. } => format!("stdio: {command}"),
@@ -628,6 +647,58 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
         ));
     }
 
+    let search_help = match &wb.settings.web_search_url {
+        Some(url) => format!(
+            "The agent's web_search tool asks {url}. https:// or localhost http://, no credentials in the address."
+        ),
+        None => "The agent's web_search tool is off. Enter the address of a search service that answers JSON (https:// or localhost http://) to turn it on.".to_string(),
+    };
+    let web_search_rows = vec![Row::stacked(
+        cx,
+        "settings-row-web-search",
+        "Search service",
+        search_help,
+        row()
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::field(
+                    cx,
+                    "settings-web-search-url",
+                    "Search service address",
+                    wb.draft_web_search.clone(),
+                )
+                .placeholder("https://search.example/search")
+                .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_web_search = v)
+                .build(cx)
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .child(
+                ui::button(cx, "settings-web-search-set", "Set", Kind::Primary)
+                    .disabled(wb.draft_web_search.trim().is_empty())
+                    .on_press(|s: &mut App, _| {
+                        let raw = s.scope.agent_wb.draft_web_search.clone();
+                        match s.scope.agent_wb.settings.set_web_search_url(&raw) {
+                            Ok(()) => s.scope.agent_wb.draft_web_search.clear(),
+                            Err(err) => s.toast(Tone::Danger, err.to_string()),
+                        }
+                    })
+                    .build(cx),
+            )
+            .child(
+                ui::button(cx, "settings-web-search-off", "Turn off", Kind::Quiet)
+                    .disabled(wb.settings.web_search_url.is_none())
+                    .on_press(|s: &mut App, _| {
+                        s.scope.agent_wb.draft_web_search.clear();
+                        // A blank address clears it.
+                        let _ = s.scope.agent_wb.settings.set_web_search_url("");
+                    })
+                    .build(cx),
+            ),
+    )];
+
     vec![
         Group::new("Models", agent_page::model_rows(app, cx)),
         Group::new("Run limits", limit_rows(app, cx, size))
@@ -636,6 +707,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
         Group::new("Notifications", notifications),
         Group::new("Custom agents", custom_rows),
         Group::new("MCP servers", mcp_rows),
+        Group::new("Web search", web_search_rows),
         Group::new("Credentials", vec![workspace_page::vault_row(app, cx)]),
         Group::new(
             "Safety",

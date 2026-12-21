@@ -1,6 +1,6 @@
 //! The finding form: a new finding or an edit, as a part with Cancel and Save in its strip.
 
-use penta_core::FindingRecord;
+use domain::FindingRecord;
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, el, row};
 
@@ -12,7 +12,7 @@ use super::{FindingsTab, IssueRow, OpenMenu, reload};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::message::Message;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, text as role};
 
 /// A finding being written (`id` `None`) or edited, as the form holds it.
 #[derive(Clone, Debug, Default, PartialEq)]

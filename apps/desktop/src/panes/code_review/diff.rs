@@ -153,7 +153,7 @@ pub(super) const DIFF_COLS: [grid::Col<'static>; 5] = [
 ];
 
 pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let t = cx.theme();
     let st = &app.code_review;
     let caption = st
@@ -273,7 +273,7 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
 
 /// A changed file's hunks as text: each hunk's header, then its lines with their number and
 /// `+`, `-` or a space.
-pub(super) fn diff_file_text(file: &penta_core::FileDiff) -> String {
+pub(super) fn diff_file_text(file: &domain::FileDiff) -> String {
     let mut out = String::new();
     for hunk in &file.hunks {
         out.push_str(&hunk.header);

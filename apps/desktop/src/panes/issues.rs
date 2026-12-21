@@ -1,14 +1,14 @@
 //! Target › Issues. Found: the workspace's findings and passive alerts, grouped by the issue
 //! definition that raised them, each group with its hosts and count; a group lists its
 //! instances, and each opens in Findings. Definitions: the catalogue of every issue Penta can
-//! raise (`penta_proxy::issue_defs`), searched and sorted, with each one's description,
+//! raise (`proxy::issue_defs`), searched and sorted, with each one's description,
 //! remediation and references.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use penta_core::{EventKind, FindingRecord, PassiveAlertRecord, WorkspaceEvent};
-use penta_proxy::issue_defs::{self, IssueDef, Severity};
+use domain::{EventKind, FindingRecord, PassiveAlertRecord, WorkspaceEvent};
+use proxy::issue_defs::{self, IssueDef, Severity};
 use weft::kit::Choice;
 use weft::{Act, Align, Builtin, Cx, El, col, row};
 
@@ -17,7 +17,7 @@ use crate::host::Host;
 use crate::panes::intercept::table::{control_w, segmented_w};
 use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, findings};
-use crate::ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
+use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
 
 /// Newest passive alerts read; the findings are read whole.
 const ALERT_LIMIT: usize = 10_000;
@@ -384,10 +384,7 @@ pub fn on_lag(app: &mut App) {
     }
     match app.issues.refresh.outdated(app.pane_visible(Pane::Issues)) {
         Due::Now => read_again(app),
-        Due::Later(wait) => app.spawn(
-            async move { tokio::time::sleep(wait).await },
-            |app, _, ()| read_again(app),
-        ),
+        Due::Later(wait) => app.later(wait, |app, _| read_again(app)),
         Due::Never => {}
     }
 }
@@ -785,7 +782,7 @@ fn definitions_view(app: &App, cx: &Cx) -> El<App> {
             ),
         );
     }
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let split = place(app, cx, DEFS_SPLIT).list_detail(320.0, 320.0);
     let layout = split.layout();
     let table = grid::Table::new(&ink, &DEF_COLS).fit(layout.first.0);

@@ -7,12 +7,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use penta_core::{
+use domain::{
     PrivacyEvidencePackInput, RegulatoryControlMapping, build_regulatory_control_mappings,
 };
-use penta_workflow::{WorkflowSpec, find_builtin_workflow};
 use weft::kit::{CodeEditor, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
+use workflow::{WorkflowSpec, find_builtin_workflow};
 
 use super::evidence::{
     ExportPreviewFormat, control_status_label, control_status_tone, render_privacy_export,
@@ -24,9 +24,9 @@ use super::table::stamp;
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use crate::ui::grid::{self as cells, Col, Ink, Table};
-use crate::ui::tool::{region, result_scroll, summary, tone_ink};
-use crate::ui::{self, Held, Item, Kind};
+use ui::grid::{self as cells, Col, Ink, Table};
+use ui::tool::{region, result_scroll, summary, tone_ink};
+use ui::{self, Held, Item, Kind};
 
 const W18_WORKFLOW_ID: &str = "privacy-lineage-dsar-audit";
 
@@ -333,7 +333,7 @@ pub(super) fn overwrite_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
 
 fn controls_table(cx: &Cx, width: f32, controls: &[RegulatoryControlMapping]) -> El<App> {
     let t = cx.theme();
-    let ink = Ink::of(t);
+    let ink = Ink::under_strip(t, ui::Surface::Island);
     let lines = controls
         .iter()
         .enumerate()

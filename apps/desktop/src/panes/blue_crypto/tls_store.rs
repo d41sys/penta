@@ -4,8 +4,8 @@
 
 use std::sync::Mutex;
 
-use penta_core::WorkspaceStore;
-use penta_proxy::TlsAssessment;
+use domain::WorkspaceStore;
+use proxy::TlsAssessment;
 
 /// Assessments kept per target.
 pub const MAX_HISTORY: usize = 20;

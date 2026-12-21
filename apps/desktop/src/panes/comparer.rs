@@ -4,8 +4,8 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use penta_core::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use penta_proxy::{
+use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
+use proxy::{
     ByteDiffResult, DiffLine, DiffMasks, DiffOp, DiffResult, WordDiffResult, compute_byte_diff,
     compute_text_diff_masked, compute_word_diff_masked,
 };
@@ -18,7 +18,7 @@ use weft::{
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{Message, Part};
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
 
 const DEFAULT_LEFT: &str =
     "HTTP/1.1 200 OK\nX-Role: user_a\n{\"invoice_id\": 101, \"owner\": \"alice\"}";
@@ -917,7 +917,7 @@ fn segments_w(tk: &Tokens, labels: &[&str]) -> f32 {
 // ---- View ---------------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`): Comparer is one view.
-pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
     Vec::new()
 }
 
@@ -1250,7 +1250,7 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
 fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Well);
     let c = &app.comparer;
     // The first mark column holds the region's inset before its glyph.
     let cols = [
@@ -1999,7 +1999,7 @@ pub(crate) fn find_side(app: &App, left: bool) -> &str {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use penta_proxy::compute_text_diff;
+    use proxy::compute_text_diff;
 
     fn no_masks() -> DiffMasks {
         DiffMasks::default()
@@ -2109,7 +2109,10 @@ mod tests {
         };
         receive(&mut app, &mut act, &msg, Part::Response);
         receive(&mut app, &mut act, &msg, Part::Request);
-        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Comparer);
+        assert_eq!(
+            app.shell.tabs[app.shell.active].focus,
+            Pane::Comparer.into()
+        );
         let c = &app.comparer;
         assert_eq!(c.items.len(), 2);
         assert_eq!(c.items[0].text, "HTTP/1.1 200 OK\n\nfirst");
@@ -2201,7 +2204,7 @@ mod tests {
             1.0,
             false,
         );
-        rt.set_fonts(crate::ui::fonts());
+        rt.set_fonts(ui::fonts());
         rt.advance(0.1);
         (temp, rt)
     }

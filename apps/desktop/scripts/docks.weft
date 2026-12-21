@@ -1,0 +1,87 @@
+# A pane docks on an edge of the window, stays beside every tab and goes back to a tab.
+size 1280 800
+settle
+expect-missing shell-dock-right
+
+key k cmd
+tick 100
+settle
+type Findings
+tick 100
+key Enter
+tick 300
+settle
+
+key k cmd
+tick 100
+settle
+type Dock focused pane on the right
+tick 100
+key Enter
+tick 300
+settle
+expect shell-dock-right w > 300
+expect shell-dock-right x > 700
+expect shell-dock-right-title text = Findings
+
+# Another tab: the dock is still there.
+key k cmd
+tick 100
+settle
+type Decoder
+tick 100
+key Enter
+tick 300
+settle
+expect shell-dock-right-title text = Findings
+
+key k cmd
+tick 100
+settle
+type Dock focused pane on the bottom
+tick 100
+key Enter
+tick 300
+settle
+expect shell-dock-bottom-title text = Decoder & JWT
+expect shell-dock-bottom y > 400
+expect shell-dock-right h > 500
+
+press shell-dock-right-undock
+tick 300
+settle
+expect-missing shell-dock-right
+expect shell-dock-bottom w > 900
+
+press shell-dock-bottom-close
+tick 300
+settle
+expect-missing shell-dock-bottom
+
+# A second terminal opens beside the first, each an island of its own.
+key k cmd
+tick 100
+settle
+type Terminal
+tick 100
+key Enter
+tick 300
+settle
+expect shell-island-terminal w > 900
+key k cmd
+tick 100
+settle
+type Split Terminal right
+tick 100
+key Enter
+tick 300
+settle
+expect shell-island-terminal w < 700
+expect shell-island-terminal-2 w > 400
+expect shell-island-terminal-2 x > 600
+
+# A right click in a pane opens the pane's menu: Zoom from it gives the pane the tab's room.
+secondary-press-at 1000 500
+tick 200
+settle
+expect shell-pane-menu:menu w > 100

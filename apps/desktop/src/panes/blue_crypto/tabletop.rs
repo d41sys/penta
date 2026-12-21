@@ -158,7 +158,7 @@ pub(super) fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(titles.iter().cloned())
         .selected(Some(st.scenario_idx))
         .open(st.scenario_open)
-        .on_open(|s, open| s.blue_crypto.tabletop.scenario_open = open)
+        .on_open(|s: &mut App, open| s.blue_crypto.tabletop.scenario_open = open)
         .on_choose(|s, idx| start_tabletop_scenario_action(s, idx, true));
     let complete = st
         .session

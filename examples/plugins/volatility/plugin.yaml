@@ -23,25 +23,41 @@ suggest_when:
 
 risk: passive
 
+source:
+  git: https://github.com/volatilityfoundation/volatility3
+  commit: 5e75cff62898042f0737e87407049d08df798262
+
 runtime:
-  tier: 2
-  ephemeral_supported: true
-  network: none
+  tier: 3
+  ephemeral_supported: false
+  network: proxy_required
   filesystem: workspace_ro
-  container:
-    image: ghcr.io/penta-plugins/volatility@sha256:96a1ad61fa3395146d2c2296da262e8acd00a9b0f274fdf2142e947dbcb901a1
-    entrypoint: ["vol"]
+  host:
+    command: ["{{source_dir}}/.venv/bin/vol"]
+    requires: ["python>=3.8"]
+    cwd: source
 
 actions:
+  - name: create_venv
+    description: Create the Python environment Volatility runs in (once, before installing).
+    risk: passive
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install Volatility 3 and its Python packages into its environment.
+    risk: passive
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "."]
+
   - name: run_plugin
     description: Run a read-only Volatility 3 analysis plugin against a RAM dump using offline symbol tables.
     risk: passive
     args_template:
       - "--offline"
+      - "-q"
       - "-r"
       - "json"
-      - "-c"
-      - "/tmp/vol-cache"
+      - "--cache-path"
+      - "{{run_dir}}"
       - "-f"
       - "{{memory_image}}"
       - "--"
@@ -50,11 +66,9 @@ actions:
       memory_image:
         type: string
         required: true
-        scope_checked: false
       plugin_name:
         type: string
         required: true
-        scope_checked: false
     output:
       format: json
       ingest_as: memory_artifacts
@@ -64,12 +78,13 @@ actions:
     risk: passive
     args_template:
       - "--offline"
+      - "-q"
       - "-r"
       - "json"
-      - "-c"
-      - "/tmp/vol-cache"
+      - "--cache-path"
+      - "{{run_dir}}"
       - "-o"
-      - "/tmp/vol-out"
+      - "{{run_dir}}"
       - "-f"
       - "{{memory_image}}"
       - "timeliner.Timeliner"
@@ -77,7 +92,6 @@ actions:
       memory_image:
         type: string
         required: true
-        scope_checked: false
     output:
       format: json
       ingest_as: forensic_timeline

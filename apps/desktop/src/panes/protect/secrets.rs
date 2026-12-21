@@ -99,7 +99,7 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
         bar = bar.end(Item::new(
             ui::segmented("protect-secrets-view", "Result", views)
                 .selected(Some(usize::from(st.secrets_view == SecretsView::Redacted)))
-                .on_select(|s, _, i| {
+                .on_select(|s: &mut App, _, i| {
                     s.protect.secrets_view = if i == 1 {
                         SecretsView::Redacted
                     } else {
@@ -230,7 +230,7 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<Ap
 
 fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let preview_w = if size == Size::Wide { 200.0 } else { 140.0 };
     let cols = [
         Col::fill("Finding", 120.0),

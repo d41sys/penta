@@ -11,7 +11,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(GRC_EDITOR_LABELS)
         .selected(Some(st.grc_input_section.index()))
         .open(st.grc_input_open)
-        .on_open(|s, open| s.policy_grc.checks.grc_input_open = open)
+        .on_open(|s: &mut App, open| s.policy_grc.checks.grc_input_open = open)
         .on_choose(|s, idx| {
             s.policy_grc.checks.grc_input_section = GrcInputSection::from_index(idx)
         })
@@ -405,7 +405,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 ))
                 .child(
                     grid::Table::new(
-                        &grid::Ink::of(cx.theme()),
+                        &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                         &[
                             grid::Col::text("Priority", 80.0),
                             grid::Col::text("Framework", 96.0).drops(2),

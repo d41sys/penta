@@ -1,14 +1,14 @@
 //! Options: the Vault roles requests can be replayed as, and how a replay is judged. A
 //! form-like page of groups in the centred column, under the same Save bar as Identities.
 
-use penta_proxy::authz::DEFAULT_SESSION_HEADERS;
+use proxy::authz::DEFAULT_SESSION_HEADERS;
 use weft::kit::{Banner, Tone};
 use weft::{Cx, El, col};
 
-use super::identities::{errors, save_bar};
-use super::{AuthzForm, OpenMenu, VAULT_ROLES, store_vault_secret};
+use super::identities::{problem, save_bar};
+use super::{AuthzForm, FormField, OpenMenu, VAULT_ROLES, store_vault_secret};
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, space};
+use ui::{self, FadeScroll, Kind, Size, Tokens, space};
 
 /// The width of a field that takes a sentence.
 const WIDE_W: f32 = 280.0;
@@ -40,7 +40,6 @@ pub(super) fn tab(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .fade_scroll_y(cx, "authz-settings-scroll", ui::Surface::Island)
                 .pad_xy(tk.inset, space::LG)
                 .gap(space::LG)
-                .children(errors(cx, s))
                 .child(ui::form::column("authz-column", page)),
         )
         .child(save_bar(app, cx))
@@ -83,7 +82,7 @@ fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .options(VAULT_ROLES)
                 .selected(Some(s.vault_role_idx))
                 .open(s.open_menu == Some(OpenMenu::VaultRole))
-                .on_open(|app, open| {
+                .on_open(|app: &mut App, open| {
                     app.authz.open_menu = open.then_some(OpenMenu::VaultRole);
                 })
                 .on_choose(|app, idx| app.authz.vault_role_idx = idx)
@@ -131,6 +130,8 @@ fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
 fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let s = &app.authz;
+    let errors = s.form_errors();
+    let similarity_problem = problem(&errors, FormField::Similarity);
     let switch = |key: &str, label: &str, on: bool, set: fn(&mut AuthzForm, bool)| {
         ui::switch(key, label)
             .on(on)
@@ -197,7 +198,9 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             "authz-similarity-field",
             size,
             "Similarity",
-            "From 0 to 1: a replay at least this like the original counts as bypassed.",
+            similarity_problem.unwrap_or(
+                "From 0 to 1: a replay at least this like the original counts as bypassed.",
+            ),
             ui::field(
                 cx,
                 "authz-similarity",
@@ -205,6 +208,7 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
                 &s.form.similarity_text,
             )
             .placeholder("0.90")
+            .invalid(similarity_problem.is_some())
             .on_change(|app: &mut App, _, v: String| {
                 app.authz.form.similarity_text = v.trim().to_string();
             })

@@ -14,19 +14,19 @@
 //! Find comments, Find scripts and Find references show what they find in a dialog
 //! ([`State`], drawn by [`overlay`]) with Copy. Open response in browser and Request in
 //! browser use the testing browser, which goes through the proxy: the response is served
-//! sandboxed from `penta_proxy::show`, never written to a file.
+//! sandboxed from `proxy::show`, never written to a file.
 
 use std::rc::Rc;
 
-use penta_core::store::TrafficAnnotationPatch;
-use penta_core::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
-use penta_proxy::codegen::{pastes_as_typed, printf_command, shell_escape, shell_line};
-use penta_proxy::linkfinder::{self, Script};
-use penta_proxy::{ReplayRequest, SnippetLang, decode_body_for_text, generate_request_snippet};
+use domain::store::TrafficAnnotationPatch;
+use domain::{BlobStore, HeaderList, TrafficRecord, WorkspaceStore};
+use proxy::codegen::{pastes_as_typed, printf_command, shell_escape, shell_line};
+use proxy::linkfinder::{self, Script};
+use proxy::{ReplayRequest, SnippetLang, decode_body_for_text, generate_request_snippet};
 use weft::kit::{Dialog, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 
-use penta_policy::{ScopePolicy, ScopeRule, ScopeRuleKind};
+use policy::{ScopePolicy, ScopeRule, ScopeRuleKind};
 
 use crate::App;
 use crate::host::{Detail, record_url};
@@ -36,8 +36,8 @@ use crate::panes::{
     Pane, comparer, decoder, findings, history, intruder, organizer, poc, repeater, scans,
     sequencer, settings,
 };
-use crate::theme;
-use crate::ui::{self, Tokens, grid, space, text as role};
+use ui::theme;
+use ui::{self, Tokens, grid, space, text as role};
 
 /// One recorded or held exchange, as much of it as the sender has.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,6 +105,51 @@ impl Message {
             record: None,
             source: source.to_string(),
         }
+    }
+
+    /// The requests an agent tool call sends, each with what to call it: an `http_request`, or the
+    /// attack and the control of a `verify_poc` or `retest_poc`. Empty for any other tool.
+    pub fn from_tool_call(
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Vec<(&'static str, Message)> {
+        let parts: &[(&'static str, &str)] = match tool {
+            "http_request" => &[("Request", "")],
+            "verify_poc" | "retest_poc" => &[("Attack", "attack"), ("Control", "control")],
+            _ => return Vec::new(),
+        };
+        parts
+            .iter()
+            .filter_map(|(label, key)| {
+                let args = if key.is_empty() {
+                    arguments
+                } else {
+                    arguments.get(key)?
+                };
+                let url = args.get("url")?.as_str()?;
+                let method = args
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                let host = url_host(url).to_string();
+                let rest = url.split_once("://").map_or(url, |(_, after)| after);
+                let path = rest.find(['/', '?']).map_or("/", |i| &rest[i..]);
+                let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+                if let Some(headers) = args.get("headers").and_then(serde_json::Value::as_object) {
+                    for (name, value) in headers {
+                        if let Some(value) = value.as_str() {
+                            raw.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                    }
+                }
+                raw.push_str("\r\n");
+                if let Some(body) = args.get("body").and_then(serde_json::Value::as_str) {
+                    raw.push_str(body);
+                }
+                Some((*label, Message::from_raw(url, raw, None, "Agent")))
+            })
+            .collect()
     }
 
     /// An Organizer item with its request and response read.
@@ -1013,9 +1058,9 @@ fn show_response(app: &mut App, msg: &Message) {
         app.toast(Tone::Neutral, "The message has no response.");
         return;
     };
-    let (head, body) = penta_proxy::show::split(resp);
+    let (head, body) = proxy::show::split(resp);
     let staged = if is_text_type(&header_value(head, "content-type").unwrap_or_default()) {
-        penta_proxy::show::stage(head, body, Some(&url)).map_err(|e| e.to_string())
+        proxy::show::stage(head, body, Some(&url)).map_err(|e| e.to_string())
     } else {
         Err("Penta holds this response as text only, so it cannot show it as received. Open it from History, which keeps the bytes.".to_string())
     };
@@ -1056,7 +1101,7 @@ fn stage_record(
     let headers = HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
     let body = match headers.get_joined("content-encoding") {
         Some(enc) => {
-            penta_proxy::encoding::decode_http_body(Some(&enc), &raw, penta_proxy::show::MAX_BYTES)
+            proxy::encoding::decode_http_body(Some(&enc), &raw, proxy::show::MAX_BYTES)
                 .map_err(|e| format!("the {enc} body could not be decoded: {e}"))?
                 .bytes
         }
@@ -1067,7 +1112,7 @@ fn stage_record(
         "HTTP/1.1 {}\r\nContent-Type: {content_type}",
         record.status_code
     );
-    penta_proxy::show::stage(&head, &body, Some(url)).map_err(|e| e.to_string())
+    proxy::show::stage(&head, &body, Some(url)).map_err(|e| e.to_string())
 }
 
 /// The value of header `name` in a response head (status line, then header lines).
@@ -1329,10 +1374,10 @@ mod tests {
     }
 
     fn rule(kind: ScopeRuleKind, host: &str) -> ScopeRule {
-        ScopeRule::try_from(penta_policy::ScopeRuleSpec {
+        ScopeRule::try_from(policy::ScopeRuleSpec {
             kind,
             enabled: true,
-            protocol: penta_policy::ScopeProtocol::Any,
+            protocol: policy::ScopeProtocol::Any,
             host: host.to_string(),
             host_regex: false,
             port: None,
@@ -1488,5 +1533,29 @@ mod tests {
         assert!(c.contains("-H 'X-A: 1'"));
         assert!(!c.contains("Host:"));
         assert!(c.contains("--data-raw 'q=1'"));
+    }
+
+    #[test]
+    fn a_proof_call_opens_its_attack_and_control_and_other_tools_open_nothing() {
+        let proof = serde_json::json!({
+            "attack": { "method": "post", "url": "http://shop.test:8080/a?q=1", "headers": { "X-A": "1" }, "body": "b=2" },
+            "control": { "method": "GET", "url": "http://shop.test:8080/a?q=0" }
+        });
+        let msgs = Message::from_tool_call("verify_poc", &proof);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].0, "Attack");
+        assert_eq!(msgs[0].1.method, "POST");
+        assert_eq!(msgs[0].1.host, "shop.test:8080");
+        assert_eq!(msgs[0].1.headers().get("x-a"), Some("1"));
+        assert_eq!(msgs[0].1.body(), b"b=2");
+        assert!(msgs[0].1.request.starts_with("POST /a?q=1 HTTP/1.1"));
+        assert_eq!(msgs[1].0, "Control");
+        let single = Message::from_tool_call(
+            "http_request",
+            &serde_json::json!({ "url": "https://x.test/p" }),
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].1.method, "GET");
+        assert!(Message::from_tool_call("list_assets", &serde_json::json!({})).is_empty());
     }
 }

@@ -7,21 +7,18 @@ use std::collections::BTreeMap;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
-use super::page::{self, Group, Named, Row, footer, status_text};
-use super::prefs::{load_kv_json, save_kv_json};
 use crate::App;
 use crate::shell::keymap::{
-    BindingSource, KEYBOARD_PREFS_KV, KeySequence, KeyTopic, KeybindOverride, KeyboardPrefs,
-    KeymapPreset, OptionAsAlt, ResolvedKeymap, SecureKeyboardMode,
+    BindingSource, GROUP, KeySequence, KeyTopic, KeybindOverride, KeyboardPrefs, KeymapPreset,
+    OptionAsAlt, ResolvedKeymap, SecureKeyboardMode,
 };
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use settings_ui::page::{self, Group, Named, Row, footer, status_text};
+use ui::{self, Kind, Size, Tokens, space, text};
 
 #[derive(Debug, Default)]
 pub(super) struct KeyboardState {
-    pub loaded: bool,
     pub prefs: KeyboardPrefs,
     pub saved: Option<KeyboardPrefs>,
-    pub saving: bool,
     pub editing_id: Option<String>,
     pub edit_draft: String,
     pub edit_error: Option<String>,
@@ -35,39 +32,17 @@ impl KeyboardState {
     }
 }
 
+/// Start the draft from what the settings file says, once.
 pub(super) fn load(app: &mut App) {
-    if app.scope.keyboard.loaded {
+    if app.scope.keyboard.saved.is_some() {
         return;
     }
-    let Some(host) = app.host.clone() else {
-        app.scope.keyboard.loaded = true;
-        app.scope.keyboard.saved = Some(app.scope.keyboard.prefs.clone());
-        return;
-    };
-    app.scope.keyboard.loaded = true;
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                load_kv_json::<KeyboardPrefs>(&host.store, KEYBOARD_PREFS_KV)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        |app, _, res| match res {
-            Ok(prefs) => {
-                app.shell.keyboard_prefs = prefs.clone();
-                app.scope.keyboard.prefs = prefs.clone();
-                app.scope.keyboard.saved = Some(prefs);
-            }
-            Err(e) => app.toast(Tone::Danger, format!("Keyboard settings: {e}")),
-        },
-    );
+    let prefs = app.shell.keyboard_prefs.clone();
+    app.scope.keyboard.prefs = prefs.clone();
+    app.scope.keyboard.saved = Some(prefs);
 }
 
 fn save(app: &mut App) {
-    if app.scope.keyboard.saving {
-        return;
-    }
     let prefs = app.scope.keyboard.prefs.clone();
     if let Err(err) = prefs.validate() {
         app.scope.keyboard.edit_error = Some(err.clone());
@@ -75,32 +50,12 @@ fn save(app: &mut App) {
         return;
     }
     app.scope.keyboard.edit_error = None;
-    app.shell.keyboard_prefs = prefs.clone();
-    let Some(host) = app.host.clone() else {
-        app.scope.keyboard.saved = Some(prefs);
+    if !app.save_setting(GROUP, &prefs) {
         return;
-    };
-    app.scope.keyboard.saving = true;
-    app.spawn(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                save_kv_json(&host.store, KEYBOARD_PREFS_KV, &prefs)?;
-                Ok::<_, String>(prefs)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        },
-        |app, _, res| {
-            app.scope.keyboard.saving = false;
-            match res {
-                Ok(prefs) => {
-                    app.scope.keyboard.saved = Some(prefs);
-                    app.toast(Tone::Success, "Keyboard settings saved.");
-                }
-                Err(e) => app.toast(Tone::Danger, format!("Keyboard settings not saved: {e}")),
-            }
-        },
-    );
+    }
+    app.shell.keyboard_prefs = prefs.clone();
+    app.scope.keyboard.saved = Some(prefs);
+    app.toast(Tone::Success, "Keyboard settings saved.");
 }
 
 fn apply_inline_bind(app: &mut App, cmd_id: &str) {
@@ -121,7 +76,7 @@ fn apply_inline_bind(app: &mut App, cmd_id: &str) {
     }
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let kb = &app.scope.keyboard;
     let p = &kb.prefs;
     let t = cx.theme();
@@ -140,7 +95,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &KeymapPreset::ALL.map(|pr| (pr, pr.label())),
             p.preset,
-            |s, _, v| s.scope.keyboard.prefs.preset = v,
+            |s: &mut App, _, v| s.scope.keyboard.prefs.preset = v,
         ),
         Row::auto(
             cx,
@@ -170,7 +125,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &OptionAsAlt::ALL.map(|o| (o, o.label())),
             p.option_as_alt,
-            |s, _, v| s.scope.keyboard.prefs.option_as_alt = v,
+            |s: &mut App, _, v| s.scope.keyboard.prefs.option_as_alt = v,
         ),
         page::switch(
             cx,
@@ -178,7 +133,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Swap Ctrl and Cmd",
             "Match a keyboard whose Control and Command keys are remapped at the OS level.",
             p.swap_ctrl_cmd,
-            |s, _, on| s.scope.keyboard.prefs.swap_ctrl_cmd = on,
+            |s: &mut App, _, on| s.scope.keyboard.prefs.swap_ctrl_cmd = on,
         ),
         page::switch(
             cx,
@@ -186,7 +141,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Input method in terminals",
             "Enable IME composition for CJK and accented characters inside terminal panes.",
             p.ime_in_terminals,
-            |s, _, on| s.scope.keyboard.prefs.ime_in_terminals = on,
+            |s: &mut App, _, on| s.scope.keyboard.prefs.ime_in_terminals = on,
         ),
         page::switch(
             cx,
@@ -194,7 +149,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Input method in editors",
             "Enable IME composition in code, notes, and request editors.",
             p.ime_in_editors,
-            |s, _, on| s.scope.keyboard.prefs.ime_in_editors = on,
+            |s: &mut App, _, on| s.scope.keyboard.prefs.ime_in_editors = on,
         ),
     ];
 
@@ -210,7 +165,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &SecureKeyboardMode::ALL.map(|m| (m, m.label())),
             p.secure_keyboard_entry,
-            |s, _, v| s.scope.keyboard.prefs.secure_keyboard_entry = v,
+            |s: &mut App, _, v| s.scope.keyboard.prefs.secure_keyboard_entry = v,
         ),
         page::switch(
             cx,
@@ -218,7 +173,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Show secure entry lock",
             "Display a lock indicator in the focused pane header while secure keyboard entry is active.",
             p.show_secure_lock_indicator,
-            |s, _, on| s.scope.keyboard.prefs.show_secure_lock_indicator = on,
+            |s: &mut App, _, on| s.scope.keyboard.prefs.show_secure_lock_indicator = on,
         ),
         Row::auto(
             cx,
@@ -260,7 +215,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Hide quick terminal on blur",
             "Clicking another window dismisses the overlay quick terminal.",
             p.quick_terminal_hide_on_blur,
-            |s, _, on| s.scope.keyboard.prefs.quick_terminal_hide_on_blur = on,
+            |s: &mut App, _, on| s.scope.keyboard.prefs.quick_terminal_hide_on_blur = on,
         ),
     ];
 
@@ -476,7 +431,6 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
             .build(cx),
             ui::button(cx, "settings-keyboard-save", "Save", Kind::Primary)
                 .disabled(!dirty)
-                .loading(kb.saving)
                 .on_press(|s: &mut App, _| save(s))
                 .build(cx),
         ],

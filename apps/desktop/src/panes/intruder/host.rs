@@ -1,12 +1,10 @@
-//! Backend calls for the Intruder pane: runs `penta_proxy::run_intruder_attack` through the
+//! Backend calls for the Intruder pane: runs `proxy::run_intruder_attack` through the
 //! workspace `ScopePolicy` (`for_operator`) and `EgressPacer`, tracks `AttackControl` in
 //! `host.intruder_controls`, and streams live `IntruderRow` updates to the UI thread.
 
 use std::sync::Arc;
 
-use penta_proxy::{
-    AttackContext, AttackControl, IntruderAttack, IntruderRunResult, run_intruder_attack,
-};
+use proxy::{AttackContext, AttackControl, IntruderAttack, IntruderRunResult, run_intruder_attack};
 use weft::Proxy;
 
 use crate::App;

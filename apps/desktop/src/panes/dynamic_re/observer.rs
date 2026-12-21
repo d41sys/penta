@@ -2,7 +2,7 @@
 //! script to the workspace and puts the `frida` command that loads it at the Terminal prompt;
 //! the user presses Return there. Nothing starts by itself.
 
-use penta_plugins::{
+use plugins::{
     DynamicReError, RenderedTelemetryObserver, TelemetryObserverTemplate,
     render_telemetry_observer, validate_symbol_identifier,
 };
@@ -13,7 +13,7 @@ use super::build::{self, Form, Kind as Session};
 use crate::App;
 use crate::panes::notes::write_confined_workspace_file;
 use crate::panes::{Pane, terminal};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, part, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, part, space, text as role};
 
 pub(super) const TEMPLATE_LABELS: [&str; 4] = [
     "TLS pinning audit",
@@ -162,7 +162,7 @@ fn form_part(app: &App, cx: &Cx, size: Size) -> El<App> {
             .options(TEMPLATE_LABELS)
             .selected(Some(st.template))
             .open(st.template_open)
-            .on_open(|s, open| s.dynamic_re.observer.template_open = open)
+            .on_open(|s: &mut App, open| s.dynamic_re.observer.template_open = open)
             .on_choose(|s, i| {
                 let st = &mut s.dynamic_re.observer;
                 st.select(i);

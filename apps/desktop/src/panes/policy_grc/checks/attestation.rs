@@ -62,7 +62,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             .options(EXPORT_FORMAT_LABELS)
             .selected(Some(st.export_format.index()))
             .open(st.export_format_open)
-            .on_open(|s, open| s.policy_grc.checks.export_format_open = open)
+            .on_open(|s: &mut App, open| s.policy_grc.checks.export_format_open = open)
             .on_choose(|s, idx| {
                 s.policy_grc.checks.export_format = ExportFormat::from_index(idx);
                 render_active_export(s, false);
@@ -217,7 +217,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ))
             .child(
                 grid::Table::new(
-                    &grid::Ink::of(cx.theme()),
+                    &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                     &[
                         grid::Col::text("Finding", 112.0).drops(2),
                         grid::Col::text("Severity", 88.0),

@@ -15,9 +15,9 @@ use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
-use crate::ui::{self, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+use ui::{self, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
 
-use penta_proxy::active::AuditRequest;
+use proxy::active::AuditRequest;
 
 use model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
@@ -285,7 +285,7 @@ pub fn rerun_task(app: &mut App, task_id: u64) {
 }
 
 /// The header's sub-tabs (`panes::subtabs`): Scans has one view, so none.
-pub fn subtabs(_app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
     Vec::new()
 }
 
@@ -473,7 +473,7 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
             )])
             .build(t);
     }
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let cols = [
         grid::Col::fill("Scan", 160.0),
         grid::Col::fill("Target", 180.0).drops(2),
@@ -525,10 +525,10 @@ mod tests {
 
     use std::sync::Arc;
 
-    use penta_core::{BlobStore, EventBus, WorkspaceStore};
-    use penta_policy::{EgressPacer, NoiseProfile, ScopePolicy};
-    use penta_proxy::browser::{BrowserCrawlReport, CrawledPage, PageForm, ScriptRequest};
-    use penta_proxy::crawler::{CrawlReport, DiscoveredForm};
+    use domain::{BlobStore, EventBus, WorkspaceStore};
+    use policy::{EgressPacer, NoiseProfile, ScopePolicy};
+    use proxy::browser::{BrowserCrawlReport, CrawledPage, PageForm, ScriptRequest};
+    use proxy::crawler::{CrawlReport, DiscoveredForm};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -942,9 +942,9 @@ mod tests {
         // 3. Enabled active YAML template helper loads cleanly from workspace store
         assert!(enabled_active_checks(&deps.store).is_empty());
 
-        let active_yaml = penta_proxy::templates::sample_active_template_yaml();
+        let active_yaml = proxy::templates::sample_active_template_yaml();
         deps.store
-            .upsert_audit_template(&penta_core::AuditTemplateRecord {
+            .upsert_audit_template(&domain::AuditTemplateRecord {
                 id: "tpl-active-test".into(),
                 name: "Sample Active Check".into(),
                 severity: "medium".into(),
@@ -959,7 +959,7 @@ mod tests {
         let mut audit_spec = ScanTaskSpec::default_for(ScanKind::Audit);
         audit_spec.name = "Loopback Active Audit".into();
         audit_spec.seeds = vec![format!("http://{addr}/about?q=hello")];
-        audit_spec.audit.checks = vec![penta_proxy::active::CheckId::XssReflected];
+        audit_spec.audit.checks = vec![proxy::active::CheckId::XssReflected];
         audit_spec.audit.test_headers.clear();
         audit_spec.audit.max_requests = 10;
         let (aid, _, a_ctrl) = reg.insert_task(audit_spec.clone()).unwrap();
@@ -1013,7 +1013,7 @@ mod tests {
     fn presets_round_trip_and_a_hand_edit_is_custom() {
         use super::model::{LIGHT_CHECKS, ScanKind};
         use super::wizard::{Preset, WizardState};
-        use penta_proxy::active::CheckId;
+        use proxy::active::CheckId;
 
         let mut w = WizardState {
             kind: ScanKind::Crawl,

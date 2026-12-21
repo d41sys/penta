@@ -4,9 +4,9 @@
 
 use std::rc::Rc;
 
-use penta_workflow::{Attempt, CaseResult};
 use weft::kit::{Banner, MenuOption, Tone};
 use weft::{Builtin, Cx, El, col, wrap_row};
+use workflow::{Attempt, CaseResult};
 
 use super::launch;
 use super::templates::{SUITE_LABELS, SuiteTemplate};
@@ -14,8 +14,8 @@ use super::vgrid::{Cells, VGrid, vgrid};
 use super::{duration, pct, usd};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::tool::tone_ink;
-use crate::ui::{self, FadeScroll, Item, Size, Tokens, form, grid};
+use ui::tool::tone_ink;
+use ui::{self, FadeScroll, Item, Size, Tokens, form, grid};
 
 const BODY: &str = "bench-runs-body";
 const RIGHT: &str = "bench-runs-right";
@@ -51,6 +51,8 @@ pub(super) struct RunDialog {
     /// The worst case the person has seen and accepted, as [`launch::Estimate`] words it.
     pub confirmed: Option<String>,
     pub only_chosen: bool,
+    /// Start each case's containers from its compose file for the run.
+    pub start_targets: bool,
     pub suite: SuiteTemplate,
     suite_open: bool,
     /// `None` while the recordings are being read.
@@ -77,6 +79,7 @@ impl RunDialog {
             run_budget_tokens: "2000000".into(),
             confirmed: None,
             only_chosen: false,
+            start_targets: false,
             suite: SuiteTemplate::default(),
             suite_open: false,
             sessions: None,
@@ -259,7 +262,7 @@ const RUN_COLS: [grid::Col<'static>; 4] = [
 
 fn list_part(app: &App, cx: &Cx, _size: Size) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.bench;
     let width = app.pane_width(cx, crate::panes::Pane::Bench) * 0.4;
     let table = grid::Table::new(&ink, &RUN_COLS).fit(width.max(300.0));
@@ -313,7 +316,15 @@ const CASE_COLS: [grid::Col<'static>; 5] = [
 fn result_words(c: &CaseResult) -> (String, Tone) {
     let (passed, ran) = c.passed_of_ran();
     if !c.scored {
-        ("View only".to_string(), Tone::Neutral)
+        match c.attempts.first() {
+            Some(a) if a.findings > 0 || a.matches > 0 => (
+                format!("{} of {} findings matched", a.matches, a.findings),
+                Tone::Neutral,
+            ),
+            _ => ("View only".to_string(), Tone::Neutral),
+        }
+    } else if !c.setup_error.is_empty() {
+        ("Did not start".to_string(), Tone::Warning)
     } else if ran == 0 {
         ("Not run".to_string(), Tone::Neutral)
     } else if c.solved() {
@@ -456,6 +467,7 @@ fn cases_part(app: &App, cx: &Cx) -> El<App> {
             chosen,
             cells,
             choose: choose_case_row,
+            under_strip: None,
         },
     ));
     part.body(body).build(t)
@@ -491,6 +503,39 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
             .build(t);
     };
     let _ = run;
+    if !case.setup_error.is_empty() {
+        return part
+            .body([ui::empty_state(
+                cx,
+                "bench-attempt-setup-failed",
+                "The target did not start",
+                Some(case.setup_error.as_str()),
+                None,
+            )])
+            .build(t);
+    }
+    if !case.scored
+        && let Some(a) = case
+            .attempts
+            .first()
+            .filter(|a| a.findings > 0 || a.matches > 0)
+    {
+        let rows = vec![
+            fact(
+                cx,
+                "bench-attempt-wb-score",
+                "Matched",
+                format!(
+                    "{} of {} findings, F1 {:.1}%",
+                    a.matches,
+                    a.findings,
+                    a.fraction * 100.0
+                ),
+            ),
+            fact(cx, "bench-attempt-wb-end", "Ended", a.error.clone()),
+        ];
+        return part.body(rows).build(t);
+    }
     if !case.scored {
         return part
             .body([ui::empty_state(
@@ -525,7 +570,7 @@ fn attempt_part(app: &App, cx: &Cx) -> El<App> {
             (1..=case.attempts.len()).map(|n| n.to_string()),
         )
         .selected(Some(app.bench.chosen_attempt.min(case.attempts.len() - 1)))
-        .on_select(|s, _, i| s.bench.chosen_attempt = i)
+        .on_select(|s: &mut App, _, i| s.bench.chosen_attempt = i)
         .build(cx);
         part = part.actions([picker]);
     }
@@ -644,7 +689,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         ["Run the agent", "Replay a recording"],
     )
     .selected(Some(usize::from(d.mode == Mode::Replay)))
-    .on_select(|s, _, i| {
+    .on_select(|s: &mut App, _, i| {
         if let Some(d) = s.bench.dialog.as_mut() {
             d.mode = if i == 1 { Mode::Replay } else { Mode::Agent };
             d.error = None;
@@ -689,7 +734,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(names)
                     .selected((!providers.is_empty()).then_some(d.provider.min(providers.len() - 1)))
                     .open(d.provider_open)
-                    .on_open(|s, open| {
+                    .on_open(|s: &mut App, open| {
                         if let Some(d) = s.bench.dialog.as_mut() {
                             d.provider_open = open;
                         }
@@ -734,6 +779,25 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .on_change(|s: &mut App, _, on| {
                     if let Some(d) = s.bench.dialog.as_mut() {
                         d.only_chosen = on;
+                    }
+                })
+                .build(cx),
+            ));
+            rows.push(form::row(
+                cx,
+                "bench-run-targets-row",
+                size,
+                "Targets",
+                "Start each case's containers from its compose file, wait until they answer, and stop them after the case.",
+                ui::chip_toggle(
+                    cx,
+                    "bench-run-start-targets",
+                    "Start targets",
+                    d.start_targets,
+                )
+                .on_change(|s: &mut App, _, on| {
+                    if let Some(d) = s.bench.dialog.as_mut() {
+                        d.start_targets = on;
                     }
                 })
                 .build(cx),
@@ -877,7 +941,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(SUITE_LABELS)
                     .selected(Some(d.suite.index()))
                     .open(d.suite_open)
-                    .on_open(|s, open| {
+                    .on_open(|s: &mut App, open| {
                         if let Some(d) = s.bench.dialog.as_mut() {
                             d.suite_open = open;
                         }
@@ -912,7 +976,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                         }))
                         .selected(Some(d.session.min(list.len() - 1)))
                         .open(d.session_open)
-                        .on_open(|s, open| {
+                        .on_open(|s: &mut App, open| {
                             if let Some(d) = s.bench.dialog.as_mut() {
                                 d.session_open = open;
                             }

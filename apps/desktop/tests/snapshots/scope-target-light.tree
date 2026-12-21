@@ -273,186 +273,390 @@ generic #shell @0,0,1280,800
   generic #shell-footer-proxy @1198.88,782,65.12,14
    image @1198.88,782,14,14 deco
    text @1216.88,782,47.12,14 t="Proxy off"
- generic #settings-popup:scrim @0,0,1280,800 ovl
- dialog #settings-popup @200,90,880,620 lb="Settings" ovl
-  generic #settings-frame @200,90,880,620
-   navigation #settings-nav @200,90,220,620 lb="Settings sections" sc=0,0,0,0 end
-    generic @208,106,204,32
-     generic #settings-search @216,106,188,32
-      textbox #settings-search:input @226,107,168,30 lb="Search settings" v="" ph="Search settings" tab sc=0,0,0,0 end
-    generic @208,140,204,10
-    link #settings-nav-general @208,152,204,32 lb="General" tab
-     image @216,160,16,16 deco
-     text @240,159,164,18 t="General" tip="General"
-    link #settings-nav-appearance @208,186,204,32 lb="Appearance" tab
-     image @216,194,16,16 deco
-     text @240,193,164,18 t="Appearance" tip="Appearance"
-    link #settings-nav-layout @208,220,204,32 lb="Layout" tab
-     image @216,228,16,16 deco
-     text @240,227,164,18 t="Layout" tip="Layout"
-    link #settings-nav-rendering @208,254,204,32 lb="Rendering" tab
-     image @216,262,16,16 deco
-     text @240,261,164,18 t="Rendering" tip="Rendering"
-    link #settings-nav-sessions @208,288,204,32 lb="Sessions" tab
-     image @216,296,16,16 deco
-     text @240,295,164,18 t="Sessions" tip="Sessions"
-    link #settings-nav-hosts @208,322,204,32 lb="Hosts" tab
-     image @216,330,16,16 deco
-     text @240,329,164,18 t="Hosts" tip="Hosts"
-    link #settings-nav-proxy @208,356,204,32 lb="Proxy and TLS" tab
-     image @216,364,16,16 deco
-     text @240,363,164,18 t="Proxy and TLS" tip="Proxy and TLS"
-    link #settings-nav-scope @208,390,204,32 lb="Target scope" tab
-     image @216,398,16,16 deco
-     text @240,397,164,18 t="Target scope" tip="Target scope"
-    link #settings-nav-agents @208,424,204,32 lb="Agents" tab
-     image @216,432,16,16 deco
-     text @240,431,164,18 t="Agents" tip="Agents"
-    link #settings-nav-assistant @208,458,204,32 lb="Assistant" tab
-     image @216,466,16,16 deco
-     text @240,465,164,18 t="Assistant" tip="Assistant"
-    link #settings-nav-terminal @208,492,204,32 lb="Terminal" tab
-     image @216,500,16,16 deco
-     text @240,499,164,18 t="Terminal" tip="Terminal"
-    link #settings-nav-keyboard @208,526,204,32 lb="Keyboard" tab
-     image @216,534,16,16 deco
-     text @240,533,164,18 t="Keyboard" tip="Keyboard"
-    link #settings-nav-logs @208,560,204,32 lb="Logs" tab
-     image @216,568,16,16 deco
-     text @240,567,164,18 t="Logs" tip="Logs"
-    link #settings-nav-monitoring @208,594,204,32 lb="Monitoring" tab
-     image @216,602,16,16 deco
-     text @240,601,164,18 t="Monitoring" tip="Monitoring"
-    link #settings-nav-advanced @208,628,204,32 lb="Advanced" tab
-     image @216,636,16,16 deco
-     text @240,635,164,18 t="Advanced" tip="Advanced"
-   generic #settings-section @420,90,660,620
-    generic #settings-head @420,90,660,60
-     text #settings-title @436,108,103.2,24 t="Target scope"
-     generic @547.2,120,480.8,0
-     button #settings-close @1036,106,28,28 lb="Close settings" tab tip="Close settings"
-      image @1043,113,14,14 deco
-    generic #settings-scroll @420,150,660,496 sc=0,0,0,262
-     generic #settings-scroll-fades @420,150,0,0
-      generic #settings-scroll-fade-bottom @420,624,0,0
-       image @420,624.5,660,0 deco trim_end=1 trim_start=0
-       image @420,625.5,660,0 deco trim_end=1 trim_start=0
-       image @420,626.5,660,0 deco trim_end=1 trim_start=0
-       image @420,627.5,660,0 deco trim_end=1 trim_start=0
-       image @420,628.5,660,0 deco trim_end=1 trim_start=0
-       image @420,629.5,660,0 deco trim_end=1 trim_start=0
-       image @420,630.5,660,0 deco trim_end=1 trim_start=0
-       image @420,631.5,660,0 deco trim_end=1 trim_start=0
-       image @420,632.5,660,0 deco trim_end=1 trim_start=0
-       image @420,633.5,660,0 deco trim_end=1 trim_start=0
-       image @420,634.5,660,0 deco trim_end=1 trim_start=0
-       image @420,635.5,660,0 deco trim_end=1 trim_start=0
-       image @420,636.5,660,0 deco trim_end=1 trim_start=0
-       image @420,637.5,660,0 deco trim_end=1 trim_start=0
-       image @420,638.5,660,0 deco trim_end=1 trim_start=0
-       image @420,639.5,660,0 deco trim_end=1 trim_start=0
-       image @420,640.5,660,0 deco trim_end=1 trim_start=0
-       image @420,641.5,660,0 deco trim_end=1 trim_start=0
-       image @420,642.5,660,0 deco trim_end=1 trim_start=0
-       image @420,643.5,660,0 deco trim_end=1 trim_start=0
-       image @420,644.5,660,0 deco trim_end=1 trim_start=0
-       image @420,645.5,660,0 deco trim_end=1 trim_start=0
-     generic #settings-scope @436,150,628,742
-      generic #settings-scope-0 @436,150,628,315
-       generic @436,150,628,20
-        text @436,150,628,20 t="Hosts"
-       generic @436,178,628,287
-        generic @436,178,628,1
-        generic #settings-scope-0-group @436,179,628,286
-         generic #settings-scope-0-rows @452,179,596,286
-          generic #settings-scope-lock @452,179,596,76
-           generic @452,191,524.24,52
-            text @452,191,110.31,18 t="Passive-only lock"
-            text @452,211,501.11,32 t="penta.yaml locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run."
-           generic @992.24,207,55.76,20
-            generic @992.24,207,55.76,20
-             text @1001.24,210.5,37.76,13 t="Locked"
-          generic @452,255,596,1
-          generic #settings-row-allow @452,256,596,104
-           generic @452,268,596,36
-            text @452,268,88.22,18 t="Allowed hosts"
-            text @452,288,418.35,16 t="Comma-separated hosts, ports, or wildcards authorized for active testing."
-           generic @452,316,596,32
-            generic #settings-scope-allow @452,316,596,32
-             textbox #settings-scope-allow:input @462,317,576,30 lb="Allowed hosts" v="shop.example, API.Example" ph="127.0.0.1:3000, *.target.local" sel=[25,25] caret=25 tab sc=0,0,0,0 end
-          generic @452,360,596,1
-          generic #settings-row-deny @452,361,596,104
-           generic @452,373,596,36
-            text @452,373,82.52,18 t="Denied hosts"
-            text @452,393,379.18,16 t="Never contacted, even from your browser. Overrides allowlist rules."
-           generic @452,421,596,32
-            generic #settings-scope-deny @452,421,596,32
-             textbox #settings-scope-deny:input @462,422,576,30 lb="Denied hosts" v="ads.example,tracker.example ads.example ,  cdn.example" ph="prod.example.com, billing.target.local" sel=[54,54] caret=54 foc tab sc=0,0,0,0 end
-      generic #settings-scope-1 @436,489,628,166
-       generic @436,489,628,20
-        text @436,489,628,20 t="Requests"
-       generic @436,517,628,138
-        generic @436,517,628,1
-        generic #settings-scope-1-group @436,518,628,137
-         generic #settings-scope-1-rows @452,518,596,137
-          generic #settings-row-loopback @452,518,596,60
-           generic @452,530,544,36
-            text @452,530,137.53,18 t="Allow loopback target"
-            text @452,550,448.44,16 t="Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab."
-           generic @1012,538,36,20
-            switch #settings-scope-loopback @1012,538,36,20 lb="Allow loopback target" ck tab
-             generic @1012,538,36,20
-              generic #settings-scope-loopback:pre @1015,548,16,0
-              generic #settings-scope-loopback:knob @1031,541,14,14
-              generic #settings-scope-loopback:post @1045,548,0,0
-          generic @452,578,596,1
-          generic #settings-row-record @452,579,596,76
-           generic @452,591,544,52
-            text @452,591,173.84,18 t="Record out-of-scope traffic"
-            text @452,611,530.19,32 t="Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch."
-           generic @1012,607,36,20
-            switch #settings-record-out-of-scope @1012,607,36,20 lb="Record out-of-scope traffic" ck=false tab
-             generic @1012,607,36,20
-              generic #settings-record-out-of-scope:pre @1015,617,0,0
-              generic #settings-record-out-of-scope:knob @1015,610,14,14
-              generic #settings-record-out-of-scope:post @1029,617,16,0
-      generic #settings-scope-2 @436,679,628,213
-       generic @436,679,628,20
-        text @436,679,628,20 t="Rules"
-       generic @436,707,628,161
-        generic @436,707,628,1
-        generic #settings-scope-2-group @436,708,628,160
-         generic #settings-scope-2-rows @452,708,596,160
-          generic #settings-row-rules @452,708,596,160
-           generic @452,720,596,36
-            text @452,720,97.4,18 t="Advanced rules"
-            text @452,740,329.81,16 t="Include and exclude rules by protocol, host, port and path."
-           generic @452,768,596,88
-            generic @452,768,596,88
-             generic @452,768,596,48
-              generic #settings-scope-rule-0 @452,768,596,20
-               generic @452,768,72,20
-                generic @458.55,768,58.9,20
-                 text @467.55,771.5,40.9,13 t="Exclude"
-               text @536,770,454.6,16 t="shop.example/admin" tip="shop.example/admin"
-               text @1002.6,770,45.4,16 t="Enabled"
-              generic #settings-scope-rule-1 @452,796,596,20
-               generic @452,796,72,20
-                generic @459.9,796,56.21,20
-                 text @468.9,799.5,38.21,13 t="Include"
-               text @536,798,450.78,16 t="https://*.lab.example:8443" tip="https://*.lab.example:8443"
-               text @998.78,798,49.22,16 t="Disabled"
-             button #settings-scope-rules-open @452,824,596,32 lb="Edit rules in Scope" tab
-              text @693.68,832,112.64,16 t="Edit rules in Scope"
-       generic #settings-scope-2-notes @436,876,628,16
-        text @452,876,596,16 t="Saving here keeps the rules. Edit them in the Scope pane."
-    generic #settings-actions @420,646,660,64
-     generic @436,670,164.94,16
-      image @436,670,16,16 deco
-      text #settings-scope-count @460,670,140.94,16 t="2 allowed, 3 denied" tip="2 allowed, 3 denied"
-     generic @608.94,678,280.46,0
-     group #settings-scope-actions @897.4,662,166.6,32 lb="Actions"
-      button #settings-scope-revert @897.4,662,65.17,32 lb="Revert" tab
-       text @910.4,670,39.17,16 t="Revert"
-      button #settings-scope-save @970.56,662,93.44,32 lb="Save scope" tab
-       text @982.56,670,69.44,16 t="Save scope"
+ generic #settings-panel:scrim @0,0,1280,800 ovl
+ dialog #settings-panel @120,39.75,1040,720.5 lb="Settings" ovl
+  generic @145,64.75,990,670.5
+   generic @145,64.75,990,24
+    generic @145,64.75,954,20
+     heading #settings-panel:title @145,64.75,954,20 t="Settings"
+    button #settings-panel:close @1111,64.75,24,24 lb="Close settings" tab
+     image @1116,69.75,14,14 deco
+   generic #settings-body @145,104.75,992,630.5
+    generic #settings-frame @145,104.75,992,630.5
+     navigation #settings-nav @145,104.75,220,630.5 lb="Settings sections" sc=0,0,0,0 end
+      generic @153,120.75,204,32
+       generic #settings-search @161,120.75,188,32
+        textbox #settings-search:input @171,121.75,168,30 lb="Search settings" v="" ph="Search settings" tab sc=0,0,0,0 end
+      generic @153,154.75,204,10
+      link #settings-nav-general @153,166.75,204,32 lb="General" tab
+       image @161,174.75,16,16 deco
+       text @185,173.75,164,18 t="General" tip="General"
+      link #settings-nav-appearance @153,200.75,204,32 lb="Appearance" tab
+       image @161,208.75,16,16 deco
+       text @185,207.75,164,18 t="Appearance" tip="Appearance"
+      link #settings-nav-sessions @153,234.75,204,32 lb="Sessions" tab
+       image @161,242.75,16,16 deco
+       text @185,241.75,164,18 t="Sessions" tip="Sessions"
+      link #settings-nav-hosts @153,268.75,204,32 lb="Hosts" tab
+       image @161,276.75,16,16 deco
+       text @185,275.75,164,18 t="Hosts" tip="Hosts"
+      link #settings-nav-proxy @153,302.75,204,32 lb="Proxy and TLS" tab
+       image @161,310.75,16,16 deco
+       text @185,309.75,164,18 t="Proxy and TLS" tip="Proxy and TLS"
+      link #settings-nav-scope @153,336.75,204,32 lb="Target scope" tab
+       image @161,344.75,16,16 deco
+       text @185,343.75,164,18 t="Target scope" tip="Target scope"
+      link #settings-nav-agents @153,370.75,204,32 lb="Agents" tab
+       image @161,378.75,16,16 deco
+       text @185,377.75,164,18 t="Agents" tip="Agents"
+      link #settings-nav-assistant @153,404.75,204,32 lb="Assistant" tab
+       image @161,412.75,16,16 deco
+       text @185,411.75,164,18 t="Assistant" tip="Assistant"
+      link #settings-nav-terminal @153,438.75,204,32 lb="Terminal" tab
+       image @161,446.75,16,16 deco
+       text @185,445.75,164,18 t="Terminal" tip="Terminal"
+      link #settings-nav-keyboard @153,472.75,204,32 lb="Keyboard" tab
+       image @161,480.75,16,16 deco
+       text @185,479.75,164,18 t="Keyboard" tip="Keyboard"
+      link #settings-nav-logs @153,506.75,204,32 lb="Logs" tab
+       image @161,514.75,16,16 deco
+       text @185,513.75,164,18 t="Logs" tip="Logs"
+      link #settings-nav-monitoring @153,540.75,204,32 lb="Monitoring" tab
+       image @161,548.75,16,16 deco
+       text @185,547.75,164,18 t="Monitoring" tip="Monitoring"
+      link #settings-nav-advanced @153,574.75,204,32 lb="Advanced" tab
+       image @161,582.75,16,16 deco
+       text @185,581.75,164,18 t="Advanced" tip="Advanced"
+     generic #settings-section @365,104.75,772,630.5
+      generic #settings-head @365,104.75,772,60
+       text #settings-title @381,122.75,103.2,24 t="Target scope"
+       generic @492.2,134.75,592.8,0
+       button #settings-file @1093,120.75,28,28 lb="Show settings.json, your settings as a file" tab tip="Show settings.json, your settings as a file"
+        image @1100,127.75,14,14 deco
+      generic #settings-scroll @365,164.75,772,506.5 sc=0,0,0,1782.5
+       generic #settings-scroll-fades @365,164.75,0,0
+        generic #settings-scroll-fade-bottom @365,649.75,0,0
+         image @365,650.25,772,0 deco trim_end=1 trim_start=0
+         image @365,651.25,772,0 deco trim_end=1 trim_start=0
+         image @365,652.25,772,0 deco trim_end=1 trim_start=0
+         image @365,653.25,772,0 deco trim_end=1 trim_start=0
+         image @365,654.25,772,0 deco trim_end=1 trim_start=0
+         image @365,655.25,772,0 deco trim_end=1 trim_start=0
+         image @365,656.25,772,0 deco trim_end=1 trim_start=0
+         image @365,657.25,772,0 deco trim_end=1 trim_start=0
+         image @365,658.25,772,0 deco trim_end=1 trim_start=0
+         image @365,659.25,772,0 deco trim_end=1 trim_start=0
+         image @365,660.25,772,0 deco trim_end=1 trim_start=0
+         image @365,661.25,772,0 deco trim_end=1 trim_start=0
+         image @365,662.25,772,0 deco trim_end=1 trim_start=0
+         image @365,663.25,772,0 deco trim_end=1 trim_start=0
+         image @365,664.25,772,0 deco trim_end=1 trim_start=0
+         image @365,665.25,772,0 deco trim_end=1 trim_start=0
+         image @365,666.25,772,0 deco trim_end=1 trim_start=0
+         image @365,667.25,772,0 deco trim_end=1 trim_start=0
+         image @365,668.25,772,0 deco trim_end=1 trim_start=0
+         image @365,669.25,772,0 deco trim_end=1 trim_start=0
+         image @365,670.25,772,0 deco trim_end=1 trim_start=0
+         image @365,671.25,772,0 deco trim_end=1 trim_start=0
+       generic #settings-scope @381,164.75,740,2273
+        generic #settings-scope-0 @381,164.75,740,315
+         generic @381,164.75,740,20
+          text @381,164.75,740,20 t="Hosts"
+         generic @381,192.75,740,287
+          generic @381,192.75,740,1
+          generic #settings-scope-0-group @381,193.75,740,286
+           generic #settings-scope-0-rows @397,193.75,708,286
+            generic #settings-scope-lock @397,193.75,708,76
+             generic @397,205.75,636.24,52
+              text @397,205.75,110.31,18 t="Passive-only lock"
+              text @397,225.75,631.38,32 t="penta.yaml locks this workspace to passive actions. Saving here keeps the lock. The lock checks the commands as written, not the files they run."
+             generic @1049.24,221.75,55.76,20
+              generic @1049.24,221.75,55.76,20
+               text @1058.24,225.25,37.76,13 t="Locked"
+            generic @397,269.75,708,1
+            generic #settings-row-allow @397,270.75,708,104
+             generic @397,282.75,708,36
+              text @397,282.75,88.22,18 t="Allowed hosts"
+              text @397,302.75,418.35,16 t="Comma-separated hosts, ports, or wildcards authorized for active testing."
+             generic @397,330.75,708,32
+              generic #settings-scope-allow @397,330.75,708,32
+               textbox #settings-scope-allow:input @407,331.75,688,30 lb="Allowed hosts" v="shop.example, API.Example" ph="127.0.0.1:3000, *.target.local" sel=[25,25] caret=25 tab sc=0,0,0,0 end
+            generic @397,374.75,708,1
+            generic #settings-row-deny @397,375.75,708,104
+             generic @397,387.75,708,36
+              text @397,387.75,82.52,18 t="Denied hosts"
+              text @397,407.75,379.18,16 t="Never contacted, even from your browser. Overrides allowlist rules."
+             generic @397,435.75,708,32
+              generic #settings-scope-deny @397,435.75,708,32
+               textbox #settings-scope-deny:input @407,436.75,688,30 lb="Denied hosts" v="ads.example,tracker.example ads.example ,  cdn.example" ph="prod.example.com, billing.target.local" sel=[54,54] caret=54 foc tab sc=0,0,0,0 end
+        generic #settings-scope-1 @381,503.75,740,166
+         generic @381,503.75,740,20
+          text @381,503.75,740,20 t="Requests"
+         generic @381,531.75,740,138
+          generic @381,531.75,740,1
+          generic #settings-scope-1-group @381,532.75,740,137
+           generic #settings-scope-1-rows @397,532.75,708,137
+            generic #settings-row-loopback @397,532.75,708,60
+             generic @397,544.75,656,36
+              text @397,544.75,137.53,18 t="Allow loopback target"
+              text @397,564.75,448.44,16 t="Permit automated tools to reach 127.0.0.1 for local targets and the Practice Lab."
+             generic @1069,552.75,36,20
+              switch #settings-scope-loopback @1069,552.75,36,20 lb="Allow loopback target" ck tab
+               generic @1069,552.75,36,20
+                generic #settings-scope-loopback:pre @1072,562.75,16,0
+                generic #settings-scope-loopback:knob @1088,555.75,14,14
+                generic #settings-scope-loopback:post @1102,562.75,0,0
+            generic @397,592.75,708,1
+            generic #settings-row-record @397,593.75,708,76
+             generic @397,605.75,656,52
+              text @397,605.75,173.84,18 t="Record out-of-scope traffic"
+              text @397,625.75,620.64,32 t="Off: once scope is set, the proxy passes out-of-scope traffic through without recording it. On: History records everything; scope still decides what automated tools may touch."
+             generic @1069,621.75,36,20
+              switch #settings-record-out-of-scope @1069,621.75,36,20 lb="Record out-of-scope traffic" ck=false tab
+               generic @1069,621.75,36,20
+                generic #settings-record-out-of-scope:pre @1072,631.75,0,0
+                generic #settings-record-out-of-scope:knob @1072,624.75,14,14
+                generic #settings-record-out-of-scope:post @1086,631.75,16,0
+        generic #settings-scope-2 @381,693.75,740,213
+         generic @381,693.75,740,20
+          text @381,693.75,740,20 t="Rules"
+         generic @381,721.75,740,161
+          generic @381,721.75,740,1
+          generic #settings-scope-2-group @381,722.75,740,160
+           generic #settings-scope-2-rows @397,722.75,708,160
+            generic #settings-row-rules @397,722.75,708,160
+             generic @397,734.75,708,36
+              text @397,734.75,97.4,18 t="Advanced rules"
+              text @397,754.75,329.81,16 t="Include and exclude rules by protocol, host, port and path."
+             generic @397,782.75,708,88
+              generic @397,782.75,708,88
+               generic @397,782.75,708,48
+                generic #settings-scope-rule-0 @397,782.75,708,20
+                 generic @397,782.75,72,20
+                  generic @403.55,782.75,58.9,20
+                   text @412.55,786.25,40.9,13 t="Exclude"
+                 text @481,784.75,566.6,16 t="shop.example/admin" tip="shop.example/admin"
+                 text @1059.6,784.75,45.4,16 t="Enabled"
+                generic #settings-scope-rule-1 @397,810.75,708,20
+                 generic @397,810.75,72,20
+                  generic @404.9,810.75,56.21,20
+                   text @413.9,814.25,38.21,13 t="Include"
+                 text @481,812.75,562.78,16 t="https://*.lab.example:8443" tip="https://*.lab.example:8443"
+                 text @1055.78,812.75,49.22,16 t="Disabled"
+               button #settings-scope-rules-open @397,838.75,708,32 lb="Edit rules in Scope" tab
+                text @694.68,846.75,112.64,16 t="Edit rules in Scope"
+         generic #settings-scope-2-notes @381,890.75,740,16
+          text @397,890.75,708,16 t="Saving here keeps the rules. Edit them in the Scope pane."
+        generic #settings-scope-3 @381,930.75,740,509
+         generic @381,930.75,740,20
+          text @381,930.75,740,20 t="Engagement"
+         generic @381,958.75,740,481
+          generic @381,958.75,740,1
+          generic #settings-scope-3-group @381,959.75,740,480
+           generic #settings-scope-3-rows @397,959.75,708,480
+            generic #settings-eng-status @397,959.75,708,60
+             generic @397,971.75,590.67,36
+              text @397,971.75,40.98,18 t="Status"
+              text @397,991.75,345.06,16 t="Agent runs that act on a target need an engagement in force."
+             generic @1003.67,979.75,101.33,20
+              generic @1003.67,979.75,101.33,20
+               text @1012.67,983.25,83.33,13 t="No engagement"
+            generic @397,1019.75,708,1
+            generic #settings-row-eng-name @397,1020.75,708,104
+             generic @397,1032.75,708,36
+              text @397,1032.75,87.84,18 t="Authorized by"
+              text @397,1052.75,214.69,16 t="The person who approved the testing."
+             generic @397,1080.75,708,32
+              generic #settings-eng-name @397,1080.75,708,32
+               textbox #settings-eng-name:input @407,1081.75,688,30 lb="Authorized by" v="" ph="Ada Lovelace" tab sc=0,0,0,0 end
+            generic @397,1124.75,708,1
+            generic #settings-row-eng-org @397,1125.75,708,104
+             generic @397,1137.75,708,36
+              text @397,1137.75,80.9,18 t="Organization"
+              text @397,1157.75,148.39,16 t="Whose systems these are."
+             generic @397,1185.75,708,32
+              generic #settings-eng-org @397,1185.75,708,32
+               textbox #settings-eng-org:input @407,1186.75,688,30 lb="Organization" v="" ph="Acme Corp" tab sc=0,0,0,0 end
+            generic @397,1229.75,708,1
+            generic #settings-row-eng-contact @397,1230.75,708,104
+             generic @397,1242.75,708,36
+              text @397,1242.75,50.18,18 t="Contact"
+              text @397,1262.75,303.59,16 t="How to reach the authorizer if something goes wrong."
+             generic @397,1290.75,708,32
+              generic #settings-eng-contact @397,1290.75,708,32
+               textbox #settings-eng-contact:input @407,1291.75,688,30 lb="Contact" v="" ph="security@acme.example" tab sc=0,0,0,0 end
+            generic @397,1334.75,708,1
+            generic #settings-row-eng-ref @397,1335.75,708,104
+             generic @397,1347.75,708,36
+              text @397,1347.75,64.12,18 t="Reference"
+              text @397,1367.75,313.86,16 t="The contract, ticket or rules-of-engagement document."
+             generic @397,1395.75,708,32
+              generic #settings-eng-ref @397,1395.75,708,32
+               textbox #settings-eng-ref:input @407,1396.75,688,30 lb="Reference" v="" ph="SOW-2026-114" tab sc=0,0,0,0 end
+        generic #settings-scope-4 @381,1463.75,740,420
+         generic @381,1463.75,740,20
+          text @381,1463.75,740,20 t="Coverage"
+         generic @381,1491.75,740,392
+          generic @381,1491.75,740,1
+          generic #settings-scope-4-group @381,1492.75,740,391
+           generic #settings-scope-4-rows @397,1492.75,708,391
+            generic #settings-row-eng-targets @397,1492.75,708,120
+             generic @397,1504.75,708,52
+              text @397,1504.75,47.47,18 t="Targets"
+              text @397,1524.75,687.28,32 t="Hosts, CIDR ranges or repositories the engagement covers, separated by commas. A bare * is refused. These become the scope."
+             generic @397,1568.75,708,32
+              generic #settings-eng-targets @397,1568.75,708,32
+               textbox #settings-eng-targets:input @407,1569.75,688,30 lb="Targets" v="" ph="app.acme.example, 10.20.0.0/24" tab sc=0,0,0,0 end
+            generic @397,1612.75,708,1
+            generic #settings-row-eng-days @397,1613.75,708,104
+             generic @397,1625.75,708,36
+              text @397,1625.75,95.86,18 t="Valid for (days)"
+              text @397,1645.75,549.44,16 t="The engagement ends this many days after you save. Leave it alone to keep the current end date."
+             generic @397,1673.75,708,32
+              generic #settings-eng-days @397,1673.75,708,32
+               textbox #settings-eng-days:input @407,1674.75,688,30 lb="Valid for (days)" v="30" ph="30" sel=[2,2] caret=2 tab sc=0,0,0,0 end
+            generic @397,1717.75,708,1
+            generic #settings-row-eng-rps @397,1718.75,708,104
+             generic @397,1730.75,708,36
+              text @397,1730.75,132.73,18 t="Requests per second"
+              text @397,1750.75,326.43,16 t="A ceiling for everything Penta sends. Empty for no ceiling."
+             generic @397,1778.75,708,32
+              generic #settings-eng-rps @397,1778.75,708,32
+               textbox #settings-eng-rps:input @407,1779.75,688,30 lb="Requests per second" v="" ph="10" tab sc=0,0,0,0 end
+            generic @397,1822.75,708,1
+            generic #settings-row-eng-passive @397,1823.75,708,60
+             generic @397,1835.75,656,36
+              text @397,1835.75,77.86,18 t="Passive only"
+              text @397,1855.75,240.33,16 t="Only reads run. Everything else is blocked."
+             generic @1069,1843.75,36,20
+              switch #settings-eng-passive @1069,1843.75,36,20 lb="Passive only" ck=false tab
+               generic @1069,1843.75,36,20
+                generic #settings-eng-passive:pre @1072,1853.75,0,0
+                generic #settings-eng-passive:knob @1072,1846.75,14,14
+                generic #settings-eng-passive:post @1086,1853.75,16,0
+        generic #settings-scope-5 @381,1907.75,740,373
+         generic @381,1907.75,740,20
+          text @381,1907.75,740,20 t="What the agent may do"
+         generic @381,1935.75,740,305
+          generic @381,1935.75,740,1
+          generic #settings-scope-5-group @381,1936.75,740,304
+           generic #settings-scope-5-rows @397,1936.75,708,304
+            generic #settings-row-eng-effect-read @397,1936.75,708,60
+             generic @397,1948.75,607.21,36
+              text @397,1948.75,38.84,18 t="Reads"
+              text @397,1968.75,225.3,16 t="Requests that do not change the target."
+             generic @1020.21,1950.75,84.79,32
+              generic @1020.21,1950.75,84.79,32
+               combobox #settings-eng-effect-read @1020.21,1950.75,84.79,32 lb="Allow" tab
+                generic #settings-eng-effect-read:body @1034.21,1951.75,34.79,30
+                 text @1034.21,1959.25,34.79,15 t="Allow"
+                generic #settings-eng-effect-read:chevron @1073,1952.75,28,28
+                 image @1080,1959.75,14,14 deco
+               generic @1020.21,1982.75,84.79,0
+                text @1034.21,1982.75,34.79,16 t="Reads"
+                text @1034.21,1998.75,34.79,16 t="Allow"
+                text @1034.21,2014.75,34.79,16 t="Warn"
+                text @1034.21,2030.75,34.79,16 t="Ask"
+                text @1034.21,2046.75,34.79,16 t="Block"
+            generic @397,1996.75,708,1
+            generic #settings-row-eng-effect-mutate @397,1997.75,708,60
+             generic @397,2009.75,592.28,36
+              text @397,2009.75,55.47,18 t="Changes"
+              text @397,2029.75,289.56,16 t="Writes, logins and anything not known to be a read."
+             generic @1005.28,2011.75,99.72,32
+              generic @1005.28,2011.75,99.72,32
+               combobox #settings-eng-effect-mutate @1005.28,2011.75,99.72,32 lb="Ask" tab
+                generic #settings-eng-effect-mutate:body @1019.28,2012.75,49.72,30
+                 text @1019.28,2020.25,49.72,15 t="Ask"
+                generic #settings-eng-effect-mutate:chevron @1073,2013.75,28,28
+                 image @1080,2020.75,14,14 deco
+               generic @1005.28,2043.75,99.72,0
+                text @1019.28,2043.75,49.72,16 t="Changes"
+                text @1019.28,2059.75,49.72,16 t="Allow"
+                text @1019.28,2075.75,49.72,16 t="Warn"
+                text @1019.28,2091.75,49.72,16 t="Ask"
+                text @1019.28,2107.75,49.72,16 t="Block"
+            generic @397,2057.75,708,1
+            generic #settings-row-eng-effect-noisy @397,2058.75,708,60
+             generic @397,2070.75,567.73,36
+              text @397,2070.75,82.84,18 t="Noisy probes"
+              text @397,2090.75,240.35,16 t="Scans and brute force that load the target."
+             generic @980.73,2072.75,124.27,32
+              generic @980.73,2072.75,124.27,32
+               combobox #settings-eng-effect-noisy @980.73,2072.75,124.27,32 lb="Ask" tab
+                generic #settings-eng-effect-noisy:body @994.73,2073.75,74.27,30
+                 text @994.73,2081.25,74.27,15 t="Ask"
+                generic #settings-eng-effect-noisy:chevron @1073,2074.75,28,28
+                 image @1080,2081.75,14,14 deco
+               generic @980.73,2104.75,124.27,0
+                text @994.73,2104.75,74.27,16 t="Noisy probes"
+                text @994.73,2120.75,74.27,16 t="Allow"
+                text @994.73,2136.75,74.27,16 t="Warn"
+                text @994.73,2152.75,74.27,16 t="Ask"
+                text @994.73,2168.75,74.27,16 t="Block"
+            generic @397,2118.75,708,1
+            generic #settings-row-eng-effect-destructive @397,2119.75,708,60
+             generic @397,2131.75,576.99,36
+              text @397,2131.75,73.07,18 t="Destructive"
+              text @397,2151.75,160.44,16 t="Deleting or overwriting data."
+             generic @989.99,2133.75,115.01,32
+              generic @989.99,2133.75,115.01,32
+               combobox #settings-eng-effect-destructive @989.99,2133.75,115.01,32 lb="Block" tab
+                generic #settings-eng-effect-destructive:body @1003.99,2134.75,65.01,30
+                 text @1003.99,2142.25,65.01,15 t="Block"
+                generic #settings-eng-effect-destructive:chevron @1073,2135.75,28,28
+                 image @1080,2142.75,14,14 deco
+               generic @989.99,2165.75,115.01,0
+                text @1003.99,2165.75,65.01,16 t="Destructive"
+                text @1003.99,2181.75,65.01,16 t="Allow"
+                text @1003.99,2197.75,65.01,16 t="Warn"
+                text @1003.99,2213.75,65.01,16 t="Ask"
+                text @1003.99,2229.75,65.01,16 t="Block"
+            generic @397,2179.75,708,1
+            generic #settings-row-eng-effect-irreversible @397,2180.75,708,60
+             generic @397,2192.75,578.88,36
+              text @397,2192.75,71.52,18 t="Irreversible"
+              text @397,2212.75,177.06,16 t="Actions that cannot be undone."
+             generic @991.88,2194.75,113.12,32
+              generic @991.88,2194.75,113.12,32
+               combobox #settings-eng-effect-irreversible @991.88,2194.75,113.12,32 lb="Block" tab
+                generic #settings-eng-effect-irreversible:body @1005.88,2195.75,63.12,30
+                 text @1005.88,2203.25,63.12,15 t="Block"
+                generic #settings-eng-effect-irreversible:chevron @1073,2196.75,28,28
+                 image @1080,2203.75,14,14 deco
+               generic @991.88,2226.75,113.12,0
+                text @1005.88,2226.75,63.12,16 t="Irreversible"
+                text @1005.88,2242.75,63.12,16 t="Allow"
+                text @1005.88,2258.75,63.12,16 t="Warn"
+                text @1005.88,2274.75,63.12,16 t="Ask"
+                text @1005.88,2290.75,63.12,16 t="Block"
+         generic #settings-scope-5-notes @381,2248.75,740,32
+          text @397,2248.75,708,32 t="Each kind of action is allowed, asked about, or blocked. Destructive and irreversible actions are blocked unless you change them here."
+        generic #settings-scope-6 @381,2304.75,740,133
+         generic @381,2304.75,740,20
+          text @381,2304.75,740,20 t="Save"
+         generic @381,2332.75,740,105
+          generic @381,2332.75,740,1
+          generic #settings-scope-6-group @381,2333.75,740,104
+           generic #settings-scope-6-rows @397,2333.75,708,104
+            generic #settings-row-eng-actions @397,2333.75,708,104
+             generic @397,2345.75,708,36
+              text @397,2345.75,30.28,18 t="Save"
+              text @397,2365.75,269.67,16 t="Saving applies the targets to the scope at once."
+             generic @397,2393.75,708,32
+              generic @397,2393.75,708,32
+               group #settings-eng-actions @397,2393.75,708,32 lb="Actions"
+                button #settings-eng-revert @397,2393.75,65.17,32 lb="Revert" dis
+                 text @410,2401.75,39.17,16 t="Revert" dis
+                button #settings-eng-save @470.17,2393.75,132.44,32 lb="Save engagement" tab
+                 text @482.17,2401.75,108.44,16 t="Save engagement"
+      generic #settings-actions @365,671.25,772,64
+       generic @381,695.25,164.94,16
+        image @381,695.25,16,16 deco
+        text #settings-scope-count @405,695.25,140.94,16 t="2 allowed, 3 denied" tip="2 allowed, 3 denied"
+       generic @553.94,703.25,392.46,0
+       group #settings-scope-actions @954.4,687.25,166.6,32 lb="Actions"
+        button #settings-scope-revert @954.4,687.25,65.17,32 lb="Revert" tab
+         text @967.4,695.25,39.17,16 t="Revert"
+        button #settings-scope-save @1027.56,687.25,93.44,32 lb="Save scope" tab
+         text @1039.56,695.25,69.44,16 t="Save scope"

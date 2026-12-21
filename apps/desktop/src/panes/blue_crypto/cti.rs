@@ -289,7 +289,7 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
         .options(CTI_VIEW_LABELS)
         .selected(Some(st.view.index()))
         .open(st.view_open)
-        .on_open(|s, open| s.blue_crypto.cti.view_open = open)
+        .on_open(|s: &mut App, open| s.blue_crypto.cti.view_open = open)
         .on_choose(|s, idx| s.blue_crypto.cti.view = CtiView::from_index(idx));
     let mut bar = ui::toolbar("blue-crypto-cti-bar", app.blue_crypto.splits.input_w(width)).start(
         select_item(
@@ -362,7 +362,7 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
                 .options(AUDIT_SOURCE_LABELS)
                 .selected(Some(audit_source_index(st.audit_source)))
                 .open(st.audit_source_open)
-                .on_open(|s, open| s.blue_crypto.cti.audit_source_open = open)
+                .on_open(|s: &mut App, open| s.blue_crypto.cti.audit_source_open = open)
                 .on_choose(|s, idx| {
                     s.blue_crypto.cti.audit_sel = 0;
                     switch_audit_source_action(s, audit_source_from_index(idx));

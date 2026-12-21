@@ -11,6 +11,7 @@ pub mod dashboard;
 pub mod decoder;
 pub mod dynamic_re;
 pub mod editor;
+pub mod engagement;
 pub mod extensions;
 pub mod files;
 mod filter_form;
@@ -45,7 +46,8 @@ pub mod tools;
 pub mod websockets;
 pub mod workflows;
 
-use penta_core::WorkspaceEvent;
+use domain::WorkspaceEvent;
+use ui::SubTab;
 use weft::{Act, Builtin, Cx, El, FileChoice, Icon};
 
 use crate::App;
@@ -91,6 +93,20 @@ pub enum Pane {
     File,
     Note,
 }
+
+impl ::workspace::Kind for Pane {
+    fn id(&self) -> &'static str {
+        Pane::id(*self)
+    }
+
+    /// The kinds whose state is held per instance; the rest hold one state for the app.
+    fn many(&self) -> bool {
+        matches!(self, Pane::Terminal)
+    }
+}
+
+/// One open pane: its kind and which of that kind it is. Most kinds have one.
+pub type Block = ::workspace::BlockId<Pane>;
 
 /// Tools that share one header: a pane of a group shows the group's title and its members as
 /// sub-tabs, and choosing one puts that member in the island.
@@ -335,17 +351,6 @@ impl Pane {
     }
 }
 
-/// One of a pane's top-level sections, drawn by the shell as a tab in the island's header.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubTab {
-    /// Its element's key, which scripts press.
-    pub key: String,
-    pub label: String,
-    /// A figure shown after the label.
-    pub count: Option<usize>,
-    pub active: bool,
-}
-
 /// Sub-tabs keyed `<key>:<i>` from `labels`, the one at `active` open.
 fn sections<'a>(
     key: &str,
@@ -364,10 +369,26 @@ fn sections<'a>(
         .collect()
 }
 
+/// What a pane is called where another of its kind may be open beside it: `Terminal`, then
+/// `Terminal 2`.
+pub fn label(block: Block) -> std::borrow::Cow<'static, str> {
+    match block.instance {
+        0 => block.title().into(),
+        n => format!("{} {}", block.title(), n + 1).into(),
+    }
+}
+
 /// A group island's sub-tabs are keyed by where the island stands among the active tab's
 /// islands of its group (`shell-island-proxy-tabs`, then `shell-island-proxy-2-tabs`, ...):
-/// they keep their keys while members swap in and out, and two islands never share one.
-fn group_tabs_key(app: &App, pane: Pane, group: Group) -> String {
+/// they keep their keys while members swap in and out, and two islands never share one. The
+/// floating pane's and a docked pane's have a key of their own.
+fn group_tabs_key(app: &App, pane: Block, group: Group) -> String {
+    if app.shell.floating() == Some(pane) {
+        return format!("shell-float-{}-tabs", group.id());
+    }
+    if let Some(edge) = app.shell.layout_runtime.docks.edge_of(pane) {
+        return format!("shell-dock-{}-{}-tabs", edge.id(), group.id());
+    }
     let nth = app.shell.active_tab().map_or(0, |t| {
         t.panes()
             .into_iter()
@@ -383,12 +404,14 @@ fn group_tabs_key(app: &App, pane: Pane, group: Group) -> String {
 
 /// The sections `pane`'s header shows: a grouped pane's are the group's members (keyed by
 /// [`group_tabs_key`]), the others' their own; none for a pane of one view.
-pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
+pub fn subtabs(app: &App, pane: impl Into<Block>) -> Vec<SubTab> {
+    let block = pane.into();
+    let pane = block.kind;
     if let Some(group) = pane.group() {
         let members = group.members();
         let at = members.iter().position(|&m| m == pane).unwrap_or(0);
         let mut tabs = sections(
-            &group_tabs_key(app, pane, group),
+            &group_tabs_key(app, block, group),
             members.iter().map(|m| m.title()),
             at,
         );
@@ -426,7 +449,7 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
         Pane::Repeater => repeater::subtabs(app),
         Pane::Scans => scans::subtabs(app),
         Pane::Sessions => sessions::subtabs(app),
-        Pane::Terminal => terminal::subtabs(app),
+        Pane::Terminal => terminal::subtabs(app, block.instance),
         Pane::Reverse => reverse::subtabs(app),
         Pane::File => files::subtabs(app),
         Pane::Note => note::subtabs(app),
@@ -445,8 +468,9 @@ pub fn subtabs(app: &App, pane: Pane) -> Vec<SubTab> {
 /// The actions `pane` puts in its island's header, after its sub-tabs and before the grip:
 /// 28 px chrome icon buttons ([`ui::chrome_button`]) with tooltips, its few primary actions.
 /// A pane's toolbar keeps the controls that act on what the toolbar filters.
-pub fn header_actions(app: &App, cx: &Cx, pane: Pane) -> Vec<El<App>> {
-    match pane {
+pub fn header_actions(app: &App, cx: &Cx, pane: impl Into<Block>) -> Vec<El<App>> {
+    let block = pane.into();
+    match block.kind {
         Pane::History => history::header_actions(app, cx, history::Log::History),
         Pane::Intercept => intercept::header_actions(app, cx),
         Pane::Repeater => repeater::header_actions(app, cx),
@@ -472,7 +496,7 @@ pub fn header_actions(app: &App, cx: &Cx, pane: Pane) -> Vec<El<App>> {
         Pane::Tools => tools::header_actions(app, cx),
         Pane::Extensions => extensions::header_actions(app, cx),
         Pane::Notes => notes::header_actions(app, cx),
-        Pane::Terminal => terminal::header_actions(app, cx),
+        Pane::Terminal => terminal::header_actions(app, cx, block.instance),
         Pane::CodeReview => code_review::header_actions(app, cx),
         Pane::Bench => bench::header_actions(app, cx),
         Pane::DynamicRe => dynamic_re::header_actions(app, cx),
@@ -488,14 +512,15 @@ pub fn header_actions(app: &App, cx: &Cx, pane: Pane) -> Vec<El<App>> {
 }
 
 /// The sub-tab at `index` of `pane`'s header was chosen.
-pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
-    if let Some(group) = pane.group() {
+pub fn select_subtab(app: &mut App, act: &mut Act, pane: impl Into<Block>, index: usize) {
+    let block = pane.into();
+    if let Some(group) = block.group() {
         if let Some(&member) = group.members().get(index) {
-            app.show_member(act, pane, member);
+            app.show_member(act, block, member);
         }
         return;
     }
-    match pane {
+    match block.kind {
         Pane::Authz => authz::select_section(app, index),
         Pane::Bench => bench::select_section(app, index),
         Pane::BlueCrypto => blue_crypto::select_section(app, index),
@@ -521,7 +546,7 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
         Pane::Repeater => repeater::select_section(app, index),
         Pane::Scans => scans::select_section(app, index),
         Pane::Sessions => sessions::select_section(app, index),
-        Pane::Terminal => terminal::select_section(app, index),
+        Pane::Terminal => terminal::select_section(app, block.instance, index),
         Pane::Reverse => reverse::select_section(app, index),
         Pane::File => files::select_section(app, index),
         Pane::Note => note::select_section(app, index),
@@ -537,8 +562,9 @@ pub fn select_subtab(app: &mut App, act: &mut Act, pane: Pane, index: usize) {
 }
 
 /// The pane's body: the shell draws its island and header around it.
-pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
-    match pane {
+pub fn view(pane: impl Into<Block>, app: &App, cx: &Cx) -> El<App> {
+    let block = pane.into();
+    match block.kind {
         Pane::History => history::view(app, cx, history::Log::History),
         Pane::Intercept => intercept::view(app, cx),
         Pane::Repeater => repeater::view(app, cx),
@@ -564,7 +590,7 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
         Pane::Tools => tools::view(app, cx),
         Pane::Extensions => extensions::view(app, cx),
         Pane::Notes => notes::view(app, cx),
-        Pane::Terminal => terminal::view(app, cx),
+        Pane::Terminal => terminal::view(app, cx, block.instance),
         Pane::CodeReview => code_review::view(app, cx),
         Pane::Bench => bench::view(app, cx),
         Pane::DynamicRe => dynamic_re::view(app, cx),
@@ -580,8 +606,9 @@ pub fn view(pane: Pane, app: &App, cx: &Cx) -> El<App> {
 }
 
 /// Runs when the pane comes into view: its tab becomes active, or it is split into one.
-pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
-    match pane {
+pub fn opened(pane: impl Into<Block>, app: &mut App, act: &mut Act) {
+    let block = pane.into();
+    match block.kind {
         Pane::History => history::opened(app, act, history::Log::History),
         Pane::Intercept => intercept::opened(app, act),
         Pane::Repeater => repeater::opened(app, act),
@@ -607,7 +634,7 @@ pub fn opened(pane: Pane, app: &mut App, act: &mut Act) {
         Pane::Tools => tools::opened(app, act),
         Pane::Extensions => extensions::opened(app, act),
         Pane::Notes => notes::opened(app, act),
-        Pane::Terminal => terminal::opened(app, act),
+        Pane::Terminal => terminal::opened(app, act, block.instance),
         Pane::CodeReview => code_review::opened(app, act),
         Pane::Bench => bench::opened(app, act),
         Pane::DynamicRe => dynamic_re::opened(app, act),

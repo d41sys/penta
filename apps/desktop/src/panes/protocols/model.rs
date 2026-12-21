@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use penta_core::protocols::capture::{Capture, Dir, Message};
-use penta_core::protocols::fields::{self, Field, Sample, Schema};
-use penta_core::protocols::framing::{self, Framing, LengthPrefix};
-use penta_core::protocols::{CaptureFormat, ProtocolCaptureReport, dissect_capture};
+use domain::protocols::capture::{Capture, Dir, Message};
+use domain::protocols::fields::{self, Field, Sample, Schema};
+use domain::protocols::framing::{self, Framing, LengthPrefix};
+use domain::protocols::{CaptureFormat, ProtocolCaptureReport, dissect_capture};
 
 /// The framing the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,7 +298,7 @@ impl FramingForm {
                 Ok(Framing::tlv(type_width as u8, width, self.big))
             }
             2 => {
-                let bytes = penta_core::protocols::text_to_bytes(&self.delimiter)
+                let bytes = domain::protocols::text_to_bytes(&self.delimiter)
                     .map_err(|_| "The delimiter is hex bytes, like 0d 0a.".to_string())?;
                 if bytes.is_empty() || bytes.len() > 8 {
                     return Err("The delimiter is 1 to 8 bytes.".into());

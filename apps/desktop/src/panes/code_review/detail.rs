@@ -2,7 +2,7 @@
 //! walk, and the reviewer's decision (confirm, dismiss with a reason, link a Penta finding).
 //! With nothing chosen, what the last scan covered and left out.
 
-use penta_core::review::{DismissReason, RuleInfo, StepRole, TriageState, rule_info};
+use domain::review::{DismissReason, RuleInfo, StepRole, TriageState, rule_info};
 use weft::{Align, Cursor, Role, col, row};
 
 use super::state::{Item, Status};

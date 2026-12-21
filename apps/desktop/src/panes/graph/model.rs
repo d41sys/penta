@@ -5,12 +5,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::host::now_ms;
-use crate::ui::color::Hue;
-use penta_agent::ScanFormat;
-use penta_core::{
+use agent::ScanFormat;
+use domain::{
     AssetKind, AssetNode, ExplorationKind, ExplorationNode, ExplorationStatus, GraphEdgeView,
     GraphSnapshot, HypothesisRecord, SearchableAsset, filter_assets_dsl,
 };
+use ui::color::Hue;
 
 /// Sub-tabs of the Attack Graph pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

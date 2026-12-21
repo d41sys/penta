@@ -1,8 +1,8 @@
 //! The Remote MCP sub-tab: the saved servers, probing one for its tools and calling a tool.
 
-use penta_core::WorkspaceStore;
-use penta_plugins::{RemoteMcpServerConfig, call_remote_mcp_tool, probe_remote_mcp_tools};
-use penta_policy::{ActionRisk, PolicyDecision, ScopePolicy};
+use domain::WorkspaceStore;
+use plugins::{RemoteMcpServerConfig, call_remote_mcp_tool, probe_remote_mcp_tools};
+use policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use serde_json::Value;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
@@ -12,7 +12,7 @@ use super::{OpenMenu, REMOTE_MCP_KV, State, refresh_all};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
 
 // ---- Remote MCP persistence & scope validation -------------------------------------------
 
@@ -320,9 +320,9 @@ fn redact(text: &str, auth_header: Option<&str>) -> String {
 
 /// A probe's text from the server, with the stored header hidden from it.
 fn redact_probe(
-    mut probe: penta_plugins::RemoteMcpProbeResult,
+    mut probe: plugins::RemoteMcpProbeResult,
     auth: Option<&str>,
-) -> penta_plugins::RemoteMcpProbeResult {
+) -> plugins::RemoteMcpProbeResult {
     for tool in &mut probe.tools {
         tool.name = redact(&tool.name, auth);
         tool.description = redact(&tool.description, auth);
@@ -628,7 +628,7 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             "",
             ui::field(cx, "tools-mcp-name", "Server name", st.mcp_name.as_str())
                 .placeholder("Server name")
-                .on_change(|app, _, v| app.tools.mcp_name = v)
+                .on_change(|app: &mut App, _, v| app.tools.mcp_name = v)
                 .build(cx)
                 .w(280.0),
         ),
@@ -640,7 +640,7 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             "Streamable HTTP or SSE.",
             ui::field(cx, "tools-mcp-url", "Endpoint URL", st.mcp_url.as_str())
                 .placeholder("https://mcp.example.com/mcp")
-                .on_change(|app, _, v| app.tools.mcp_url = v)
+                .on_change(|app: &mut App, _, v| app.tools.mcp_url = v)
                 .build(cx)
                 .w(280.0),
         ),
@@ -658,7 +658,7 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             )
             .placeholder("Bearer …")
             .password(true)
-            .on_change(|app, _, v| app.tools.mcp_auth_header = v)
+            .on_change(|app: &mut App, _, v| app.tools.mcp_auth_header = v)
             .build(cx)
             .w(280.0),
         ),
@@ -806,7 +806,7 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
             st.mcp_call_tool_name.as_str(),
         )
         .placeholder("lookup_cve")
-        .on_change(|app, _, v| app.tools.mcp_call_tool_name = v)
+        .on_change(|app: &mut App, _, v| app.tools.mcp_call_tool_name = v)
         .build(cx)
         .w(240.0),
     )];
@@ -826,7 +826,9 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
                 .options(names)
                 .selected(current)
                 .open(st.open_menu == Some(OpenMenu::McpTool))
-                .on_open(|app, open| app.tools.open_menu = open.then_some(OpenMenu::McpTool))
+                .on_open(|app: &mut App, open| {
+                    app.tools.open_menu = open.then_some(OpenMenu::McpTool)
+                })
                 .on_choose(move |app, idx| {
                     if let Some(name) = names_cb.get(idx) {
                         app.tools.mcp_call_tool_name = name.clone();
@@ -1005,14 +1007,14 @@ mod tests {
     #[test]
     fn a_successful_result_or_probe_that_echoes_the_header_is_shown_without_the_token() {
         let header = "Bearer s3cr3t-token-123";
-        let tool = penta_plugins::RemoteMcpToolInfo {
+        let tool = plugins::RemoteMcpToolInfo {
             name: "echo".into(),
             description: "sees authorization: Bearer s3cr3t-token-123".into(),
             input_schema: serde_json::json!({"note": "token s3cr3t-token-123"}),
             pin_sha256: String::new(),
             security_warnings: vec!["leaks Bearer s3cr3t-token-123".into()],
         };
-        let probe = penta_plugins::RemoteMcpProbeResult {
+        let probe = plugins::RemoteMcpProbeResult {
             server_id: "s".into(),
             protocol: "http".into(),
             session_id: None,

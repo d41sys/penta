@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use penta_agent::BreakerStatus;
+use agent::{BreakerStatus, ModelCapabilities, ModelLimits, RefutePolicy};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, el, row};
 
@@ -13,9 +13,9 @@ use crate::panes::agent::settings::{
     AcpAgentConfig, AgentSettings, AgentSettingsView, LlmKind, LlmProvider, get_settings_view,
     save_settings,
 };
-use crate::ui::{self, Kind, Tokens, space, text};
+use ui::{self, Kind, Tokens, space, text};
 
-use super::page::{Row, controls};
+use settings_ui::page::{Row, controls};
 
 #[derive(Debug, Default)]
 pub(super) struct AgentPageState {
@@ -30,6 +30,12 @@ pub(super) struct AgentPageState {
     pub default_provider_open: bool,
     pub default_acp_open: bool,
     pub provider_kind_open: bool,
+    pub reviewer_open: bool,
+    pub reasoning_open: bool,
+    pub smol_open: bool,
+    pub review_policy_open: bool,
+    /// What a reviewer's verdict does; saved in the workspace.
+    pub review_policy: RefutePolicy,
 
     // Provider editor (inline)
     pub editing_provider: bool,
@@ -40,6 +46,10 @@ pub(super) struct AgentPageState {
     pub prov_model: String,
     pub prov_api_key: String,
     pub prov_fallback: bool,
+    pub prov_caps: ModelCapabilities,
+    /// Context window and reply cap in tokens; blank keeps the built-in figures.
+    pub prov_context: String,
+    pub prov_max_output: String,
 
     // Custom ACP agent quick-add
     pub acp_form_open: bool,
@@ -58,6 +68,9 @@ impl AgentPageState {
         self.prov_model = "gpt-4o-mini".to_string();
         self.prov_api_key.clear();
         self.prov_fallback = false;
+        self.prov_caps = ModelCapabilities::default();
+        self.prov_context.clear();
+        self.prov_max_output.clear();
     }
 
     fn open_new_provider(&mut self) {
@@ -74,6 +87,15 @@ impl AgentPageState {
         self.prov_model = p.model.clone();
         self.prov_api_key.clear();
         self.prov_fallback = p.fallback;
+        self.prov_caps = p.capabilities;
+        self.prov_context = p
+            .limits
+            .map(|l| l.context_tokens.to_string())
+            .unwrap_or_default();
+        self.prov_max_output = p
+            .limits
+            .map(|l| l.max_output_tokens.to_string())
+            .unwrap_or_default();
     }
 }
 
@@ -127,17 +149,19 @@ pub(super) fn load_agent_page(app: &mut App) {
                     .collect();
                 let breakers = host.llm_breakers.snapshot(&ids, now_ms());
                 let limits = RunLimits::load(&host.store).unwrap_or_default();
-                Ok::<_, String>((view, breakers, limits))
+                let policy = RefutePolicy::load(&host.store).unwrap_or_default();
+                Ok::<_, String>((view, breakers, limits, policy))
             })
             .await
             .map_err(|e| e.to_string())?
         },
         |app, _, res| match res {
-            Ok((view, breakers, limits)) => {
+            Ok((view, breakers, limits, policy)) => {
                 let s = &mut app.scope.agent_page;
                 s.view = Some(view);
                 s.breakers = breakers;
                 s.limits = Some(limits);
+                s.review_policy = policy;
             }
             Err(e) => app.toast(Tone::Danger, format!("Agent settings: {e}")),
         },
@@ -185,6 +209,21 @@ fn persist_agent_settings(
     );
 }
 
+/// The limits typed into the provider form: blank fields take the built-in figure of the
+/// model, and two blank fields leave the built-in limits alone.
+fn provider_limits(kind: LlmKind, model: &str, context: &str, output: &str) -> Option<ModelLimits> {
+    let context = context.trim().parse::<u64>().ok().filter(|n| *n > 0);
+    let output = output.trim().parse::<u32>().ok().filter(|n| *n > 0);
+    if context.is_none() && output.is_none() {
+        return None;
+    }
+    let built_in = ModelLimits::for_model(kind.into(), model);
+    Some(ModelLimits {
+        context_tokens: context.unwrap_or(built_in.context_tokens),
+        max_output_tokens: output.unwrap_or(built_in.max_output_tokens),
+    })
+}
+
 fn save_provider_form(app: &mut App) {
     let Some(mut settings) = app
         .scope
@@ -201,6 +240,8 @@ fn save_provider_form(app: &mut App) {
     let model = s.prov_model.trim().to_string();
     let kind = s.prov_kind.unwrap_or(LlmKind::Openai);
     let fallback = s.prov_fallback;
+    let capabilities = s.prov_caps;
+    let limits = provider_limits(kind, &model, &s.prov_context, &s.prov_max_output);
     let api_key = s.prov_api_key.trim().to_string();
 
     let id = if let Some(existing_id) = s.edit_provider_id.clone() {
@@ -210,6 +251,8 @@ fn save_provider_form(app: &mut App) {
             target.base_url = base_url;
             target.model = model;
             target.fallback = fallback;
+            target.capabilities = capabilities;
+            target.limits = limits;
         }
         existing_id
     } else {
@@ -222,6 +265,8 @@ fn save_provider_form(app: &mut App) {
             base_url,
             model,
             fallback,
+            capabilities,
+            limits,
         });
         if settings.default_provider.is_empty() {
             settings.default_provider = new_id.clone();
@@ -248,6 +293,15 @@ fn delete_provider(app: &mut App, id: String) {
         return;
     };
     settings.providers.retain(|p| p.id != id);
+    for role in [
+        &mut settings.reviewer_provider,
+        &mut settings.reasoning_provider,
+        &mut settings.smol_provider,
+    ] {
+        if *role == id {
+            role.clear();
+        }
+    }
     if settings.default_provider == id {
         settings.default_provider = settings
             .providers
@@ -326,6 +380,7 @@ fn add_acp_agent(app: &mut App, id_hint: String, name: String, command: String, 
         command: command.trim().to_string(),
         env_names: Vec::new(),
         model: model.trim().to_string(),
+        sandbox: true,
     });
     if settings.default_acp_agent.is_empty() {
         settings.default_acp_agent = id;
@@ -358,6 +413,27 @@ fn delete_acp_agent(app: &mut App, id: String) {
     persist_agent_settings(app, settings, BTreeMap::new(), "ACP agent removed.");
 }
 
+fn set_acp_sandbox(app: &mut App, id: String, on: bool) {
+    let Some(mut settings) = app
+        .scope
+        .agent_page
+        .view
+        .as_ref()
+        .map(|v| v.settings.clone())
+    else {
+        return;
+    };
+    if let Some(agent) = settings.acp_agents.iter_mut().find(|a| a.id == id) {
+        agent.sandbox = on;
+    }
+    let words = if on {
+        "ACP agent will run in the sandbox."
+    } else {
+        "ACP agent will run without the sandbox."
+    };
+    persist_agent_settings(app, settings, BTreeMap::new(), words);
+}
+
 // ---- View ---------------------------------------------------------------------------------
 
 const LLM_KINDS: [(LlmKind, &str); 3] = [
@@ -366,7 +442,7 @@ const LLM_KINDS: [(LlmKind, &str); 3] = [
     (LlmKind::Ollama, "Ollama"),
 ];
 
-fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
+fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -504,6 +580,7 @@ fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
             .iter()
             .position(|(k, _)| Some(*k) == s.prov_kind)
             .unwrap_or(0);
+        let provider_kind = agent::LlmProviderKind::from(s.prov_kind.unwrap_or(LlmKind::Openai));
         let editor = col()
             .key("settings-agent-provider-editor")
             .w_full()
@@ -574,6 +651,70 @@ fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
             .child(
                 controls(cx)
                     .child(
+                        ui::field(
+                            cx,
+                            "settings-prov-context",
+                            "Context window (tokens)",
+                            s.prov_context.clone(),
+                        )
+                        .placeholder("built-in")
+                        .on_change(|app: &mut App, _, v| app.scope.agent_page.prov_context = v)
+                        .build(cx)
+                        .w(180.0),
+                    )
+                    .child(
+                        ui::field(
+                            cx,
+                            "settings-prov-max-output",
+                            "Max reply (tokens)",
+                            s.prov_max_output.clone(),
+                        )
+                        .placeholder("built-in")
+                        .on_change(|app: &mut App, _, v| {
+                            app.scope.agent_page.prov_max_output = v;
+                        })
+                        .build(cx)
+                        .w(180.0),
+                    ),
+            )
+            .child(
+                controls(cx)
+                    .child(
+                        ui::switch("settings-prov-tools", "Tool calling")
+                            .on(s.prov_caps.tool_calling(provider_kind, &s.prov_model))
+                            .on_change(|app: &mut App, _, on| {
+                                app.scope.agent_page.prov_caps.tool_calling = Some(on);
+                            })
+                            .build(cx),
+                    )
+                    .child(
+                        ui::switch("settings-prov-vision", "Reads images")
+                            .on(s.prov_caps.vision(&s.prov_model))
+                            .on_change(|app: &mut App, _, on| {
+                                app.scope.agent_page.prov_caps.vision = Some(on);
+                            })
+                            .build(cx),
+                    )
+                    .child(
+                        ui::switch("settings-prov-local", "Runs locally")
+                            .on(s.prov_caps.is_local(provider_kind, &s.prov_base_url))
+                            .on_change(|app: &mut App, _, on| {
+                                app.scope.agent_page.prov_caps.local = Some(on);
+                            })
+                            .build(cx),
+                    )
+                    .child(
+                        ui::switch("settings-prov-offensive", "Does not refuse exploit work")
+                            .on(s.prov_caps.offensive_suitable)
+                            .on_change(|app: &mut App, _, on| {
+                                app.scope.agent_page.prov_caps.offensive_suitable = on;
+                            })
+                            .build(cx),
+                    ),
+            )
+            .child(
+                controls(cx)
+                    .child(
                         ui::switch("settings-prov-fallback", "Use as failover backup")
                             .on(s.prov_fallback)
                             .on_change(|app: &mut App, _, on| {
@@ -630,7 +771,7 @@ fn providers_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
     ]
 }
 
-fn breakers_section(app: &App, cx: &Cx) -> Row {
+fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let breakers = &app.scope.agent_page.breakers;
@@ -713,7 +854,266 @@ fn breakers_section(app: &App, cx: &Cx) -> Row {
     )
 }
 
-fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
+fn intel_section(cx: &Cx, view: &AgentSettingsView) -> Row<App> {
+    Row::inline(
+        cx,
+        "settings-row-agent-intel",
+        "Online intel lookups",
+        "Lets agent runs look up CVE records, CISA KEV, EPSS and the public exploit index. Only four fixed public hosts are contacted, directly and never through the recording proxy. While upstream proxy rules are saved, lookups stay off, as sends do. Turn off to keep runs fully offline.",
+        ui::switch("settings-agent-intel", "Online intel lookups")
+            .on(!view.settings.offline_intel)
+            .on_change(|app: &mut App, _, on| {
+                let Some(mut settings) = app
+                    .scope
+                    .agent_page
+                    .view
+                    .as_ref()
+                    .map(|v| v.settings.clone())
+                else {
+                    return;
+                };
+                settings.offline_intel = !on;
+                persist_agent_settings(app, settings, BTreeMap::new(), "Intel lookups updated");
+            })
+            .build(cx),
+    )
+    .also("cve kev epss exploit offline air gap network")
+}
+
+/// Save what a verdict does and show it.
+fn set_review_policy(app: &mut App, policy: RefutePolicy) {
+    let Some(host) = app.host.clone() else { return };
+    app.scope.agent_page.review_policy = policy;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                policy
+                    .save(&host.store, now_ms())
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        |app, _, res: Result<(), String>| match res {
+            Ok(()) => app.toast(Tone::Success, "Review policy updated."),
+            Err(e) => app.toast(Tone::Danger, format!("Review policy not saved: {e}")),
+        },
+    );
+}
+
+/// The reviewer's model and what its verdict does, and whether runs use specialists.
+fn review_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
+    let s = &app.scope.agent_page;
+    let providers = &view.settings.providers;
+    // Entry 0 is "the model that found it"; the rest are the linked providers.
+    let ids: Vec<String> = providers.iter().map(|p| p.id.clone()).collect();
+    let selected = if view.settings.reviewer_provider.is_empty() {
+        Some(0)
+    } else {
+        ids.iter()
+            .position(|id| *id == view.settings.reviewer_provider)
+            .map(|i| i + 1)
+    };
+    let reasoning_ids = ids.clone();
+    let reasoning_selected = if view.settings.reasoning_provider.is_empty() {
+        Some(0)
+    } else {
+        ids.iter()
+            .position(|id| *id == view.settings.reasoning_provider)
+            .map(|i| i + 1)
+    };
+    let reasoning = ui::select("settings-agent-reasoning", "Reasoning model")
+        .max_w(260.0)
+        .options(
+            std::iter::once("Same as the agent".to_string()).chain(
+                providers
+                    .iter()
+                    .map(|p| format!("{} ({})", p.name, p.model)),
+            ),
+        )
+        .selected(reasoning_selected)
+        .open(s.reasoning_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.reasoning_open = open)
+        .on_choose(move |app: &mut App, i| {
+            let Some(mut next) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            next.reasoning_provider = i
+                .checked_sub(1)
+                .and_then(|j| reasoning_ids.get(j).cloned())
+                .unwrap_or_default();
+            persist_agent_settings(app, next, BTreeMap::new(), "Reasoning model updated.");
+        })
+        .build(cx);
+    let smol_ids = ids.clone();
+    let smol_selected = if view.settings.smol_provider.is_empty() {
+        Some(0)
+    } else {
+        ids.iter()
+            .position(|id| *id == view.settings.smol_provider)
+            .map(|i| i + 1)
+    };
+    let smol = ui::select("settings-agent-smol", "Fast model")
+        .max_w(260.0)
+        .options(
+            std::iter::once("Same as the agent".to_string()).chain(
+                providers
+                    .iter()
+                    .map(|p| format!("{} ({})", p.name, p.model)),
+            ),
+        )
+        .selected(smol_selected)
+        .open(s.smol_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.smol_open = open)
+        .on_choose(move |app: &mut App, i| {
+            let Some(mut next) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            next.smol_provider = i
+                .checked_sub(1)
+                .and_then(|j| smol_ids.get(j).cloned())
+                .unwrap_or_default();
+            persist_agent_settings(app, next, BTreeMap::new(), "Fast model updated.");
+        })
+        .build(cx);
+    let refusal = ui::switch("settings-agent-refusal-failover", "Fail over on refusal")
+        .on(view.settings.refusal_failover)
+        .on_change(|app: &mut App, _, on| {
+            let Some(mut settings) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            settings.refusal_failover = on;
+            persist_agent_settings(app, settings, BTreeMap::new(), "Refusal failover updated.");
+        })
+        .build(cx);
+    let reviewer = ui::select("settings-agent-reviewer", "Reviewer model")
+        .max_w(260.0)
+        .options(
+            std::iter::once("Same as the agent".to_string()).chain(
+                providers
+                    .iter()
+                    .map(|p| format!("{} ({})", p.name, p.model)),
+            ),
+        )
+        .selected(selected)
+        .open(s.reviewer_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.reviewer_open = open)
+        .on_choose(move |app: &mut App, i| {
+            let Some(mut next) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            next.reviewer_provider = i
+                .checked_sub(1)
+                .and_then(|j| ids.get(j).cloned())
+                .unwrap_or_default();
+            persist_agent_settings(app, next, BTreeMap::new(), "Reviewer model updated.");
+        })
+        .build(cx);
+    let policy = ui::select("settings-agent-review-policy", "Review policy")
+        .max_w(260.0)
+        .options(RefutePolicy::ALL.iter().map(|p| p.label().to_string()))
+        .selected(RefutePolicy::ALL.iter().position(|p| *p == s.review_policy))
+        .open(s.review_policy_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.review_policy_open = open)
+        .on_choose(|app: &mut App, i| {
+            if let Some(policy) = RefutePolicy::ALL.get(i) {
+                set_review_policy(app, *policy);
+            }
+        })
+        .build(cx);
+    let specialists = ui::switch("settings-agent-specialists", "Specialist agents")
+        .on(view.settings.use_specialists)
+        .on_change(|app: &mut App, _, on| {
+            let Some(mut settings) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            settings.use_specialists = on;
+            persist_agent_settings(app, settings, BTreeMap::new(), "Specialist agents updated.");
+        })
+        .build(cx);
+    vec![
+        Row::inline(
+            cx,
+            "settings-row-agent-reviewer",
+            "Reviewer model",
+            "After an agent proves a finding, a second model with a fresh context tries to refute it from the recorded evidence alone. Pick a different model to avoid the finder agreeing with itself.",
+            reviewer,
+        )
+        .also("review refute challenge second opinion verifier"),
+        Row::inline(
+            cx,
+            "settings-row-agent-review-policy",
+            "Review policy",
+            "Off skips the review. Advisory shows each verdict on the finding. Gate exports also holds back findings the reviewer disputed or could not decide, until you triage them.",
+            policy,
+        )
+        .also("review gate export dispute"),
+        Row::inline(
+            cx,
+            "settings-row-agent-specialists",
+            "Specialist agents",
+            "An agent run starts a coordinator that delegates to web, API and auth, code, binary, cloud and AI specialists. Each has its own tools and context; all share the engagement, the findings and one token budget.",
+            specialists,
+        )
+        .also("swarm coordinator specialist delegate subagent"),
+        Row::inline(
+            cx,
+            "settings-row-agent-reasoning",
+            "Reasoning model",
+            "The model the coordinator and the code, binary and AI specialists use. The web, API and cloud specialists use the run's own model.",
+            reasoning,
+        )
+        .also("reasoning model specialist coordinator"),
+        Row::inline(
+            cx,
+            "settings-row-agent-smol",
+            "Fast model",
+            "The model for quick, cheap work such as `/btw` explanations. A model without tool calling is fine here.",
+            smol,
+        )
+        .also("fast smol explain summary cheap model"),
+        Row::inline(
+            cx,
+            "settings-row-agent-refusal-failover",
+            "Fail over on refusal",
+            "Off by default. When on and a model declines a step (a safety stop, or it says it will not help), the whole conversation, including target data and tool output, is sent to the next provider in your failover list. A local model is never handed over to a hosted one. Providers marked as not refusing exploit work go first, at most twice per run. Scope and engagement rules are never changed, and the run log names the model that refused.",
+            refusal,
+        )
+        .also("refuse refusal decline uncensored failover offensive"),
+    ]
+}
+
+fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.scope.agent_page;
@@ -758,6 +1158,7 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
     } else {
         for (i, ag) in agents.iter().enumerate() {
             let del_id = ag.id.clone();
+            let sandbox_id = ag.id.clone();
             let detail = if ag.model.is_empty() {
                 ag.command.clone()
             } else {
@@ -776,6 +1177,14 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
                             .gap(space::XXS)
                             .child(text::body_strong(t, &ag.name).tooltip(&ag.name))
                             .child(text::data_muted(t, detail.clone()).tooltip(detail)),
+                    )
+                    .child(
+                        ui::switch(format!("settings-acp-sandbox-{i}"), "Sandbox")
+                            .on(ag.sandbox)
+                            .on_change(move |app: &mut App, _, on| {
+                                set_acp_sandbox(app, sandbox_id.clone(), on);
+                            })
+                            .build(cx),
                     )
                     .child(
                         ui::icon_button(
@@ -943,7 +1352,7 @@ fn acp_section(app: &App, cx: &Cx, view: &AgentSettingsView) -> Vec<Row> {
 }
 
 /// The provider, breaker and ACP rows; a placeholder row while the settings load.
-pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row> {
+pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row<App>> {
     let Some(view) = app.scope.agent_page.view.as_ref() else {
         return vec![Row::stacked(
             cx,
@@ -955,6 +1364,8 @@ pub(super) fn model_rows(app: &App, cx: &Cx) -> Vec<Row> {
     };
     let mut rows = providers_section(app, cx, view);
     rows.push(breakers_section(app, cx));
+    rows.push(intel_section(cx, view));
+    rows.extend(review_section(app, cx, view));
     rows.extend(acp_section(app, cx, view));
     rows
 }

@@ -1,0 +1,9 @@
+{
+  "id": "json_users",
+  "tool": "http_request",
+  "response_body": "{\"users\":[{\"id\":1,\"name\":\"alice\",\"role\":\"admin\"},{\"id\":2,\"name\":\"bob\",\"role\":\"user\"}],\"next\":null}",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

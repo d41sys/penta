@@ -4,12 +4,12 @@
 use weft::kit::Tone;
 use weft::{Act, Align, Cx, El, FileChoice, SaveOptions, col, row};
 
-use super::page::{self, Group, Row, controls};
 use super::workspace_page;
 use crate::App;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use settings_ui::page::{self, Group, Row, controls};
+use ui::{self, Kind, Size, Tokens, space, text};
 
 const LOOPBACK: &str = "127.0.0.1";
 const ALL_INTERFACES: &str = "0.0.0.0";
@@ -82,7 +82,7 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
     });
 }
 
-fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row {
+fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
     let s = &app.scope;
     let mut binds = vec![
         (
@@ -160,7 +160,7 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row {
     )
 }
 
-fn ca_row(cx: &Cx, page: &ProxyPage) -> Row {
+fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let fingerprint = page.fingerprint.clone();
@@ -233,7 +233,7 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row {
     )
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
     let t = cx.theme();
     let s = &app.scope;
     let listener = match (&s.proxy, &s.proxy_error) {
@@ -299,7 +299,7 @@ fn blocks_start(a: &crate::shell::host::Advanced) -> bool {
 
 /// The listener fields the Penta app saved and this app cannot apply, read-only: while one is
 /// set, start the proxy from the Penta app or change it there.
-fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row> {
+fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
     let t = cx.theme();
     let a = &page.advanced;
     let value = |key: &str, words: String| text::data(t, words).key(key).max_lines(8).selectable();

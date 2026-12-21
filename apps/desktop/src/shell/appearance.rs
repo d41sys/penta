@@ -1,11 +1,11 @@
 //! The Appearance settings: what React's `Appearance` keeps for the window chrome, saved as JSON
-//! in the workspace's `weft_appearance` key and applied to the themes and the shell's layout.
+//! in the settings file's `appearance` group and applied to the themes and the shell's layout.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use weft::{Act, CornerStyle, Density, Scheme, SchemeChoice, Theme};
 
-use crate::theme::{self, Accent, BASE_FONT_SIZE, FONT_SIZE_RANGE, Look};
-use crate::ui::tokens::Parts;
+use ui::theme::{self, Accent, BASE_FONT_SIZE, FONT_SIZE_RANGE, Look};
+use ui::tokens::Parts;
 
 /// React's `appearance.theme`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +196,8 @@ pub const CORNERS: [(CornerStyle, &str); 3] = [
     (CornerStyle::Round, "Round"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Saved", into = "Saved")]
 pub struct Appearance {
     pub theme: ThemePref,
     pub look: Look,
@@ -310,10 +311,8 @@ fn corners_id(c: CornerStyle) -> &'static str {
     }
 }
 
-impl Appearance {
-    /// The saved JSON; anything unreadable keeps its default.
-    pub fn parse(raw: &str) -> Appearance {
-        let saved: Saved = serde_json::from_str(raw).unwrap_or_default();
+impl From<Saved> for Appearance {
+    fn from(saved: Saved) -> Appearance {
         let base = Appearance::default();
         Appearance {
             theme: saved.theme,
@@ -355,30 +354,33 @@ impl Appearance {
                 .clamp(TERMINAL_TEXT_RANGE.0, TERMINAL_TEXT_RANGE.1),
         }
     }
+}
 
-    pub fn to_json(self) -> String {
-        let saved = Saved {
-            theme: self.theme,
-            accent: Some(self.look.accent.id().to_string()),
-            density: Some(density_id(self.look.density).to_string()),
-            corners: Some(corners_id(self.look.corners).to_string()),
-            ui_font_size: (self.look.font_size != BASE_FONT_SIZE).then_some(self.look.font_size),
-            tabs_position: self.tabs,
-            parts: self.look.parts,
-            status_bar: Some(self.status_bar),
-            footer: self.footer,
-            pane_gap: Some(self.pane_gap),
-            edge_gap: Some(self.edge_gap),
-            pane_headers: self.pane_headers,
-            dim_unfocused: self.dim_unfocused,
-            motion: self.motion,
-            restore_tabs: Some(self.restore_tabs),
-            chat_width: self.chat_width,
-            terminal_text: self.terminal_text,
-        };
-        serde_json::to_string(&saved).unwrap_or_default()
+impl From<Appearance> for Saved {
+    fn from(a: Appearance) -> Saved {
+        Saved {
+            theme: a.theme,
+            accent: Some(a.look.accent.id().to_string()),
+            density: Some(density_id(a.look.density).to_string()),
+            corners: Some(corners_id(a.look.corners).to_string()),
+            ui_font_size: (a.look.font_size != BASE_FONT_SIZE).then_some(a.look.font_size),
+            tabs_position: a.tabs,
+            parts: a.look.parts,
+            status_bar: Some(a.status_bar),
+            footer: a.footer,
+            pane_gap: Some(a.pane_gap),
+            edge_gap: Some(a.edge_gap),
+            pane_headers: a.pane_headers,
+            dim_unfocused: a.dim_unfocused,
+            motion: a.motion,
+            restore_tabs: Some(a.restore_tabs),
+            chat_width: a.chat_width,
+            terminal_text: a.terminal_text,
+        }
     }
+}
 
+impl Appearance {
     pub fn themes(self) -> (Theme, Theme) {
         theme::penta_pair(self.look)
     }
@@ -412,6 +414,15 @@ impl Appearance {
 mod tests {
     use super::*;
 
+    /// The saved JSON read back; anything unreadable keeps its default.
+    fn parse(raw: &str) -> Appearance {
+        serde_json::from_str(raw).unwrap_or_default()
+    }
+
+    fn to_json(a: Appearance) -> String {
+        serde_json::to_string(&a).unwrap_or_default()
+    }
+
     #[test]
     fn the_newer_settings_read_back_and_an_older_file_takes_their_defaults() {
         let a = Appearance {
@@ -431,9 +442,9 @@ mod tests {
             terminal_text: -2,
             ..Appearance::default()
         };
-        assert_eq!(Appearance::parse(&a.to_json()), a);
+        assert_eq!(parse(&to_json(a)), a);
 
-        let old = Appearance::parse(
+        let old = parse(
             r#"{"theme":"dark","accent":"rose","layout":"flush","density":"compact","corners":"soft","ui_font_size":15,"tabs_position":"side","status_bar":false}"#,
         );
         let d = Appearance::default();
@@ -468,7 +479,7 @@ mod tests {
             (d.motion, d.restore_tabs, d.chat_width, d.terminal_text)
         );
 
-        let wild = Appearance::parse(r#"{"pane_gap":200,"edge_gap":200,"terminal_text":99}"#);
+        let wild = parse(r#"{"pane_gap":200,"edge_gap":200,"terminal_text":99}"#);
         assert_eq!(wild.pane_gap, PANE_GAP_RANGE.1);
         assert_eq!(wild.edge_gap, EDGE_GAP_RANGE.1);
         assert_eq!(wild.terminal_text, TERMINAL_TEXT_RANGE.1);
@@ -487,28 +498,25 @@ mod tests {
         a.look.parts = Parts::Surfaces;
         a.tabs = TabsPlace::Side;
         a.status_bar = false;
-        assert_eq!(Appearance::parse(&a.to_json()), a);
-        assert!(Appearance::parse(r#"{"theme":"dark"}"#).status_bar);
+        assert_eq!(parse(&to_json(a)), a);
+        assert!(parse(r#"{"theme":"dark"}"#).status_bar);
         assert_eq!(
-            Appearance::parse(r#"{"theme":"dark"}"#).look.parts,
+            parse(r#"{"theme":"dark"}"#).look.parts,
             Parts::Lines,
             "a file from before Parts reads as the default look"
         );
-        assert_eq!(
-            Appearance::parse(r#"{"parts":"plaid"}"#).look.parts,
-            Parts::Lines
-        );
+        assert_eq!(parse(r#"{"parts":"plaid"}"#).look.parts, Parts::Lines);
 
-        let odd = Appearance::parse(r#"{"accent":"plaid","ui_font_size":99,"theme":"dark"}"#);
+        let odd = parse(r#"{"accent":"plaid","ui_font_size":99,"theme":"dark"}"#);
         assert_eq!(odd.look.accent, Look::default().accent);
         assert_eq!(odd.look.font_size, FONT_SIZE_RANGE.1);
         assert_eq!(odd.theme, ThemePref::Dark);
-        assert_eq!(Appearance::parse("not json"), Appearance::default());
+        assert_eq!(parse("not json"), Appearance::default());
     }
 
     #[test]
     fn one_unreadable_field_keeps_the_others() {
-        let a = Appearance::parse(
+        let a = parse(
             r#"{"theme":"sepia","accent":"rose","layout":"grid","density":"compact","ui_font_size":"big","tabs_position":"side"}"#,
         );
         assert_eq!(a.theme, ThemePref::System);

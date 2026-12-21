@@ -30,8 +30,8 @@ use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair, Which};
 use crate::panes::editor::view::Mode;
 use crate::panes::history::host::HistoryDetail;
-use crate::ui::grid::{self as cells, Col, Ink, Table};
-use crate::ui::{self, Item, Kind, Tokens};
+use ui::grid::{self as cells, Col, Ink, Table};
+use ui::{self, Item, Kind, Tokens};
 
 /// What the tab shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -520,7 +520,9 @@ fn table(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
     } else {
         let head = Rc::new(move |_: &App, cx: &Cx| {
-            Table::new(&Ink::of(cx.theme()), &COLS).fit(width).head()
+            Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+                .fit(width)
+                .head()
         });
         let held = Rc::clone(&listing);
         grid(
@@ -671,7 +673,7 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
 // ---- The tab ------------------------------------------------------------------------------
 
 /// The segmented switch between what the tab shows.
-pub(super) fn switch(cx: &Cx, current: View) -> Item {
+pub(super) fn switch(cx: &Cx, current: View) -> Item<App> {
     let labels = ["Matches", "Pre-consent audit"];
     let w =
         ui::control_w(cx.theme(), labels[1], false) + ui::control_w(cx.theme(), labels[0], false);

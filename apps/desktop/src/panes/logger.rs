@@ -3,7 +3,7 @@
 //! second [`crate::panes::history::State`], `Log::Logger`); what it adds is the Live and Paused
 //! switch (in the shared toolbar) and the CSV export here.
 
-use penta_core::store::TrafficQueryRow;
+use domain::store::TrafficQueryRow;
 use weft::kit::Tone;
 
 use crate::App;
@@ -11,7 +11,7 @@ use crate::host::now_ms;
 use crate::panes::history::tool_name;
 
 /// A tool as the CSV names it: `Proxy`, `Repeater`.
-pub(crate) fn tool_label(tool: penta_core::TrafficTool) -> String {
+pub(crate) fn tool_label(tool: domain::TrafficTool) -> String {
     let name = tool_name(tool);
     let mut chars = name.chars();
     chars
@@ -89,7 +89,7 @@ pub fn export_csv(app: &mut App) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use penta_core::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
+    use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
 
     use super::*;
 

@@ -1,7 +1,7 @@
 //! Workspace files: the panel on the window's left (a tree with a filter, git marks and a
 //! preview card) and the File pane, whose sub-tabs are the files opened from it, each a
 //! viewer and editor with syntax highlighting. Every read, listing and write goes through
-//! `penta_policy::WorkspaceRoot`, so a path outside the workspace is refused.
+//! `policy::WorkspaceRoot`, so a path outside the workspace is refused.
 
 mod doc;
 mod pane;
@@ -15,10 +15,10 @@ use weft::{Act, Cx, El};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::panes::SubTab;
 use crate::panes::notes::{
     create_confined_workspace_file, delete_confined_workspace_file, write_confined_workspace_file,
 };
+use ui::SubTab;
 
 pub(crate) use doc::{Content, HEAD_LIMIT, VIEW_LIMIT, read_view};
 use tree::{Entry, Git};
@@ -227,11 +227,11 @@ pub(super) fn refresh(app: &mut App) {
         async move {
             tokio::task::spawn_blocking(move || {
                 let entries = tree::list(&ws)?;
-                let (git, off) = match penta_core::code_review::ConfinedRepo::open(&ws)
+                let (git, off) = match domain::code_review::ConfinedRepo::open(&ws)
                     .and_then(|r| r.git_status())
                 {
                     Ok(marks) => (Some(marks), None),
-                    Err(penta_core::code_review::CodeReviewError::GitMarksOff { reason }) => {
+                    Err(domain::code_review::CodeReviewError::GitMarksOff { reason }) => {
                         (None, Some(reason))
                     }
                     Err(_) => (None, None),
@@ -248,7 +248,7 @@ pub(super) fn refresh(app: &mut App) {
 /// The files, git's marks over them, and why the marks are off when they are.
 type Listing = (
     Vec<Entry>,
-    Option<penta_core::code_review::GitMarks>,
+    Option<domain::code_review::GitMarks>,
     Option<String>,
 );
 

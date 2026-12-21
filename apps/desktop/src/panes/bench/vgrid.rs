@@ -7,7 +7,7 @@ use std::rc::Rc;
 use weft::{Act, Align, Cursor, Cx, El, KeyEvent, Role, ScrollState, col, list};
 
 use crate::App;
-use crate::ui::{self, grid};
+use ui::{self, grid};
 
 /// The cells of the row at a place: one per column of the model.
 pub(super) type Cells = Rc<dyn Fn(&App, &Cx, &grid::Ink, usize) -> Vec<Option<El<App>>>>;
@@ -26,6 +26,9 @@ pub(super) struct VGrid {
     pub cells: Cells,
     /// What choosing the row at a place does.
     pub choose: fn(&mut App, usize),
+    /// What the table lies on when a title strip sits directly above it: the head then takes
+    /// the colour of the rows, so two grey bars are never stacked.
+    pub under_strip: Option<ui::Surface>,
 }
 
 pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
@@ -42,6 +45,7 @@ pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
         chosen,
         cells,
         choose,
+        under_strip,
     } = g;
     let scroll_key = key.to_string();
     let mut view = list(
@@ -52,7 +56,10 @@ pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
             None => format!("{key}:head"),
         },
         move |s: &App, cx: &Cx, i| {
-            let ink = grid::Ink::of(cx.theme());
+            let ink = match under_strip {
+                Some(on) => grid::Ink::under_strip(cx.theme(), on),
+                None => grid::Ink::of(cx.theme()),
+            };
             let table = grid::Table::new(&ink, cols).fit(width);
             match i.checked_sub(1) {
                 Some(r) => table

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::run::FuzzApproval;
-use penta_policy::{ActionRisk, EgressPacer, PinnedResolver, ScopePolicy};
+use policy::{ActionRisk, EgressPacer, PinnedResolver, ScopePolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -306,7 +306,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use penta_policy::PaceConfig;
+    use policy::PaceConfig;
     use tokio::net::TcpListener;
 
     /// An echo server on a free port: each connection gets its bytes back; every connection's

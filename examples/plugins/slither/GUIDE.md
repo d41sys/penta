@@ -6,6 +6,9 @@
 ## What It Does
 `slither` executes Trail of Bits Slither inside an air-gapped, read-only Tier-2 OCI container (`--network=none`, `--read-only`, `--cap-drop=ALL`) to perform static dataflow and control-flow analysis across local Solidity smart contracts, surfacing reentrancy, access-control, proxy-upgradeability, and arithmetic defects in JSON or SARIF 2.1.0 format.
 
+## Image Provenance
+The container image is Trail of Bits' own, `ghcr.io/crytic/slither` tag `0.11.6`, pinned by the digest of its multi-arch index. The image carries `solc` builds for its own architecture, so no compiler is downloaded at run time for the pragma versions it ships. Review the pin before bumping it.
+
 ## When to Use
 - Running rapid static vulnerability triage on local Solidity or Foundry/Hardhat contract repositories before stateful invariant fuzzing with `foundry` or `echidna`.
 - Generating deterministic OASIS SARIF 2.1.0 reports for Penta's living findings ledger without downloading compilers over the network.
@@ -14,8 +17,8 @@
 ## Common Flags
 | Flag | Meaning |
 |---|---|
-| `--json <path>` | Write structured detector results into `/tmp/slither-report.json` |
-| `--sarif <path>` | Emit findings in OASIS SARIF 2.1.0 format inside `/tmp` |
+| `--json <path>` | Write structured detector results into `/out/slither-report.json` (the run directory) |
+| `--sarif <path>` | Emit findings in OASIS SARIF 2.1.0 format into the run directory |
 | `--no-fail-pedantic` | Return structured findings cleanly without aborting on low-severity informational checks |
 | `-- <target_path>` | Separate CLI flags from the local workspace contract file or project directory |
 
@@ -25,9 +28,9 @@
 
 ## Scoped Example
 ```bash
-# Run Slither static detectors and write structured JSON findings to /tmp
-slither --json /tmp/slither-report.json --no-fail-pedantic -- /workspace/contracts
+# Run Slither static detectors and write structured JSON findings to the run directory
+slither --json /out/slither-report.json --no-fail-pedantic -- /workspace/contracts
 
 # Export OASIS SARIF 2.1.0 smart-contract findings
-slither --sarif /tmp/slither-report.sarif --no-fail-pedantic -- /workspace/contracts
+slither --sarif /out/slither-report.sarif --no-fail-pedantic -- /workspace/contracts
 ```

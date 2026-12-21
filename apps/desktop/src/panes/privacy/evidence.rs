@@ -1,21 +1,21 @@
 //! What the tools of the Privacy pane that predate the pane's rebuild still need: the
 //! evidence-pack formats, the erasure check's form model, and the words for their results.
 
-use penta_core::{
+use domain::{
     HeaderList, PrivacyEvidencePackInput, RedactedPrivacyExport, export_dpia_markdown,
     export_privacy_pack_html, export_regulatory_evidence_pack_json, export_ropa_markdown,
 };
-use penta_policy::ActionRisk;
-use penta_protect::{
+use policy::ActionRisk;
+use protect::{
     ConsentBasis, LinddunCategory as LineageLinddunCategory, PrivacyFinding, PrivacyLineageReport,
     PrivacySeverity as LineageSeverity,
 };
-use penta_proxy::{
+use proxy::{
     DsarSurfaceStatus, DsarVerdict, DsarVerifyConfig, PrivacyFindingCategory,
     PrivacySeverity as AuditSeverity,
 };
-use penta_workflow::WorkflowNodeKind;
 use weft::kit::Tone;
+use workflow::WorkflowNodeKind;
 
 /// The evidence-pack artifacts the Exports tab renders from a pack's JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

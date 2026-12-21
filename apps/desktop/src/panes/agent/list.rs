@@ -13,7 +13,7 @@ use super::chats::ChatRow;
 use super::model::{AgentTaskState, ChatId, ago, day_label};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, FadeScroll, Size, Tokens, color, form, space, text};
+use ui::{self, FadeScroll, Size, Tokens, color, form, space, text};
 
 #[derive(Default)]
 pub struct ListState {
@@ -150,6 +150,249 @@ fn chat_row(app: &App, cx: &Cx, row_data: &ChatRow, now: i64, compact: bool) -> 
         .child(menu)
 }
 
+/// The daemon's jobs for this workspace: state and spend, with the buttons that follow, pause,
+/// continue or stop one, and the live lines of the one being followed.
+fn jobs_section(app: &App, cx: &Cx) -> Option<El<App>> {
+    use crate::backend::job_inbox as jobs;
+    use protocol::HostCommand;
+    let inbox = &app.agent.inbox;
+    if !inbox.connected() {
+        return None;
+    }
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut section = col()
+        .key("agent-jobs")
+        .w_full()
+        .pad_xy(tk.inset, tk.gap)
+        .gap(space::SM)
+        .child(
+            row()
+                .w_full()
+                .align(Align::Center)
+                .child(
+                    text::caption(t, format!("Background jobs \u{b7} {}", inbox.jobs.len()))
+                        .grow(1.0),
+                )
+                .child(
+                    ui::icon_button(
+                        cx,
+                        "agent-jobs-new",
+                        "Start a background job",
+                        Builtin::Plus,
+                    )
+                    .on_press(|app: &mut App, _| {
+                        app.agent.inbox.form = Some(jobs::JobForm::default());
+                    })
+                    .build(cx),
+                ),
+        );
+    for job in inbox.jobs.iter().take(8) {
+        let id = job.id.clone();
+        let followed = inbox.attached.as_deref() == Some(id.as_str());
+        let live = matches!(
+            job.state.as_str(),
+            "queued" | "running" | "waiting_approval"
+        );
+        let cap = job
+            .limits
+            .max_usd
+            .map_or(String::new(), |c| format!(" of ${c:.2}"));
+        let reason = job
+            .pause_reason
+            .as_deref()
+            .map_or(String::new(), |r| format!(" ({r})"));
+        let mut buttons = ui::button_row(&format!("agent-job-act-{id}"));
+        let follow_id = id.clone();
+        buttons = if followed {
+            buttons.button(
+                &format!("agent-job-detach-{id}"),
+                "Detach",
+                ui::Kind::Quiet,
+                |b| b.on_press(|app: &mut App, _| jobs::detach(app)),
+            )
+        } else {
+            buttons.button(
+                &format!("agent-job-attach-{id}"),
+                "Follow",
+                ui::Kind::Quiet,
+                move |b| b.on_press(move |app: &mut App, _| jobs::attach(app, follow_id.clone())),
+            )
+        };
+        let (pause_id, cancel_id) = (id.clone(), id.clone());
+        if live {
+            buttons = buttons
+                .button(
+                    &format!("agent-job-pause-{id}"),
+                    "Pause",
+                    ui::Kind::Quiet,
+                    move |b| {
+                        b.on_press(move |app: &mut App, _| {
+                            jobs::job_command(
+                                app,
+                                HostCommand::PauseJob {
+                                    job_id: pause_id.clone(),
+                                },
+                            );
+                        })
+                    },
+                )
+                .button(
+                    &format!("agent-job-cancel-{id}"),
+                    "Cancel",
+                    ui::Kind::Danger,
+                    move |b| {
+                        b.on_press(move |app: &mut App, _| {
+                            jobs::job_command(
+                                app,
+                                HostCommand::CancelJob {
+                                    job_id: cancel_id.clone(),
+                                },
+                            );
+                        })
+                    },
+                );
+        } else if job.state == "paused" {
+            let resume_id = id.clone();
+            buttons = buttons.button(
+                &format!("agent-job-resume-{id}"),
+                "Resume",
+                ui::Kind::Primary,
+                move |b| {
+                    b.on_press(move |app: &mut App, _| {
+                        jobs::job_command(
+                            app,
+                            HostCommand::ResumeJob {
+                                job_id: resume_id.clone(),
+                                raise: None,
+                                accept_scope_change: false,
+                            },
+                        );
+                    })
+                },
+            );
+        }
+        section = section.child(
+            col()
+                .key(format!("agent-job-{id}"))
+                .w_full()
+                .pad(tk.inset)
+                .gap(space::XS)
+                .radius(tk.radius.control)
+                .fill(if followed {
+                    color::selection(t)
+                } else {
+                    color::hover(t)
+                })
+                .child(
+                    text::body_strong(t, job.objective.clone())
+                        .max_lines(2)
+                        .tooltip(job.objective.clone()),
+                )
+                .child(text::caption(
+                    t,
+                    format!(
+                        "{}{reason} \u{b7} ${:.4}{cap} \u{b7} {} tokens",
+                        job.state, job.spent.usd, job.spent.tokens
+                    ),
+                ))
+                .child(buttons.at_end().build(cx)),
+        );
+    }
+    if inbox.attached.is_some() {
+        let tail = inbox.log.len().saturating_sub(12);
+        section = section.child(
+            col()
+                .key("agent-job-log")
+                .w_full()
+                .pad(tk.inset)
+                .gap(space::XXS)
+                .radius(tk.radius.control)
+                .fill(color::hover(t))
+                .children(inbox.log[tail..].iter().enumerate().map(|(i, line)| {
+                    text::caption(t, line.clone())
+                        .max_lines(2)
+                        .key(format!("agent-job-log-{i}"))
+                })),
+        );
+    }
+    Some(section)
+}
+
+/// What a background job waits to be allowed to do: one card per request with its answer buttons.
+fn inbox_cards(app: &App, cx: &Cx) -> Option<El<App>> {
+    let waiting = &app.agent.inbox.pending;
+    if waiting.is_empty() {
+        return None;
+    }
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mut cards = col()
+        .key("agent-inbox")
+        .w_full()
+        .pad_xy(tk.inset, tk.gap)
+        .gap(space::SM)
+        .child(text::caption(
+            t,
+            format!("Waiting for you \u{b7} {}", waiting.len()),
+        ));
+    for request in waiting {
+        let (approve_id, reject_id) = (request.id.clone(), request.id.clone());
+        let can_run = !request.truncated;
+        let id = request.id.clone();
+        cards = cards.child(
+            col()
+                .key(format!("agent-inbox-{id}"))
+                .w_full()
+                .pad(tk.inset)
+                .gap(space::XS)
+                .radius(tk.radius.control)
+                .fill(color::hover(t))
+                .child(text::body_strong(t, request.tool.clone()).max_lines(1))
+                .child(
+                    text::caption(t, request.summary.clone())
+                        .max_lines(3)
+                        .tooltip(request.summary.clone()),
+                )
+                .child(text::caption(t, request.reason.clone()).color(t.colors.warning))
+                .child(
+                    ui::button_row(&format!("agent-inbox-act-{id}"))
+                        .button(
+                            &format!("agent-inbox-no-{id}"),
+                            "Reject",
+                            ui::Kind::Quiet,
+                            move |b| {
+                                b.on_press(move |app: &mut App, _| {
+                                    crate::backend::job_inbox::resolve(
+                                        app,
+                                        reject_id.clone(),
+                                        false,
+                                    );
+                                })
+                            },
+                        )
+                        .button(
+                            &format!("agent-inbox-yes-{id}"),
+                            "Approve",
+                            ui::Kind::Primary,
+                            move |b| {
+                                b.disabled(!can_run).on_press(move |app: &mut App, _| {
+                                    crate::backend::job_inbox::resolve(
+                                        app,
+                                        approve_id.clone(),
+                                        true,
+                                    );
+                                })
+                            },
+                        )
+                        .at_end()
+                        .build(cx),
+                ),
+        );
+    }
+    Some(cards)
+}
+
 /// The list as a part: a search field over the groups.
 pub fn list_part(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
@@ -213,12 +456,73 @@ pub fn list_part(app: &App, cx: &Cx, size: Size) -> El<App> {
                 .on_press(|app: &mut App, _| new_chat(app))
                 .build(cx),
         ])
-        .body([col().w_full().pad_xy(tk.inset, tk.gap).child(search), body])
+        .body(
+            inbox_cards(app, cx)
+                .into_iter()
+                .chain(jobs_section(app, cx))
+                .chain([col().w_full().pad_xy(tk.inset, tk.gap).child(search), body]),
+        )
         .build(t)
 }
 
 /// The rename and delete dialogs, while one is open.
 pub fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
+    if let Some(form) = &app.agent.inbox.form {
+        let edit = |change: fn(&mut crate::backend::job_inbox::JobForm, String)| {
+            move |app: &mut App, _: &mut weft::Act, v: String| {
+                if let Some(form) = app.agent.inbox.form.as_mut() {
+                    change(form, v);
+                }
+            }
+        };
+        let field =
+            |key: &'static str,
+             label: &'static str,
+             value: &str,
+             change: fn(&mut crate::backend::job_inbox::JobForm, String)| {
+                form::field(
+                    cx,
+                    key,
+                    label,
+                    ui::field(cx, &format!("{key}-input"), label, value.to_string())
+                        .on_change(edit(change))
+                        .build(cx)
+                        .w_full(),
+                )
+            };
+        return ui::dialog("agent-job-new", "Start a background job")
+            .field(field(
+                "agent-job-objective",
+                "What should it do?",
+                &form.objective,
+                |f, v| f.objective = v,
+            ))
+            .field(field(
+                "agent-job-mode",
+                "Mode (act, ask, plan)",
+                &form.mode,
+                |f, v| f.mode = v,
+            ))
+            .field(field(
+                "agent-job-budget",
+                "Stop at this many US dollars (empty: no limit)",
+                &form.budget_usd,
+                |f, v| f.budget_usd = v,
+            ))
+            .field(field(
+                "agent-job-minutes",
+                "Stop after this many minutes (empty: no limit)",
+                &form.max_minutes,
+                |f, v| f.max_minutes = v,
+            ))
+            .focus("agent-job-objective-input:input")
+            .primary("Start", |app: &mut App, _| {
+                crate::backend::job_inbox::submit(app)
+            })
+            .primary_enabled(!form.objective.trim().is_empty())
+            .on_dismiss(|app: &mut App, _| app.agent.inbox.form = None)
+            .build(cx);
+    }
     let l = &app.agent.autonomous.list;
     if let Some((id, title)) = &l.rename {
         let id = *id;

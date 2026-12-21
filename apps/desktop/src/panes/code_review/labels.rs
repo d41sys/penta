@@ -8,7 +8,7 @@ const IDENT_MAX: usize = 240;
 /// A file name, rule id or tool name as shown: they come from a repository or an imported
 /// report, so controls, line breaks and invisible characters are made visible.
 pub(super) fn ident(s: &str) -> String {
-    ui::text::sanitize_identifier(s, IDENT_MAX)
+    pty::sanitize_identifier(s, IDENT_MAX)
 }
 
 pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {

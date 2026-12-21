@@ -1,9 +1,9 @@
 //! The Pipeline: the input beside the output on the first row, the chain's steps below, and
 //! "Add step" directly under the last step.
 
-use penta_proxy::DecoderStep;
-use penta_proxy::decoder::is_printable_text;
-use penta_proxy::decoder_crypto::AesMode;
+use proxy::DecoderStep;
+use proxy::decoder::is_printable_text;
+use proxy::decoder_crypto::AesMode;
 use weft::kit::{Banner, Tone};
 use weft::{Align, Builtin, Cx, El, col, row};
 
@@ -15,8 +15,8 @@ use super::{
 };
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::part::title_strip;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, space};
+use ui::part::title_strip;
+use ui::{self, FadeScroll, Kind, Size, Tokens, space};
 
 /// The room a step's number takes, and the widest its operation select grows.
 const STEP_NUM_W: f32 = 24.0;

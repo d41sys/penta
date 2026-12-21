@@ -3,8 +3,8 @@
 
 use std::rc::Rc;
 
-use penta_core::grc::catalogue::{self, CatControl, Catalogue};
-use penta_core::grc::posture::{EvidenceLink, ImplStatus, valid_date};
+use domain::grc::catalogue::{self, CatControl, Catalogue};
+use domain::grc::posture::{EvidenceLink, ImplStatus, valid_date};
 use weft::kit::{MenuOption, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 
@@ -12,11 +12,9 @@ use super::host::Entry;
 use super::model::{self, Load};
 use super::{PANE, evidence};
 use crate::App;
-use crate::ui::listing::{self, Grid};
-use crate::ui::tool::{select_w, tone_ink};
-use crate::ui::{
-    self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role, text_w,
-};
+use ui::listing::{self, Grid};
+use ui::tool::{select_w, tone_ink};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role, text_w};
 
 pub(super) const GRID_KEY: &str = "policy-grc-controls-grid";
 
@@ -240,7 +238,7 @@ fn list_body(
     listing: Rc<ui::Held<listing::Listing<usize>>>,
 ) -> El<App> {
     let st = &app.policy_grc;
-    let head: listing::HeadFn = Rc::new(move |_: &App, cx: &Cx| {
+    let head: listing::HeadFn<App> = Rc::new(move |_: &App, cx: &Cx| {
         grid::Table::new(&grid::Ink::of(cx.theme()), &COLS)
             .fit(width)
             .head()
@@ -258,7 +256,7 @@ fn list_body(
                 None,
             ));
     }
-    let row: listing::RowFn = {
+    let row: listing::RowFn<App> = {
         let listing = Rc::clone(&listing);
         Rc::new(move |app: &App, cx: &Cx, r: usize| {
             let t = cx.theme();
@@ -481,7 +479,7 @@ fn evidence_list(
     app: &App,
     cx: &Cx,
     control: &str,
-    state: &penta_core::grc::posture::ControlState,
+    state: &domain::grc::posture::ControlState,
 ) -> El<App> {
     let t = cx.theme();
     let st = &app.policy_grc;

@@ -1,8 +1,8 @@
 apiVersion: penta/v1
 id: sigma
 name: sigma
-version: 1.0.8
-summary: Sigma CLI offline detection rule validator and SIEM query converter for DFIR and Purple Team coverage audits.
+version: 4.2.0
+summary: Sigma CLI detection rule validator and SIEM query converter for DFIR and Purple Team coverage audits.
 suite: dfir-purple
 license: LGPL-2.1-only
 
@@ -24,16 +24,46 @@ suggest_when:
 
 risk: passive
 
+source:
+  git: https://github.com/SigmaHQ/sigma-cli
+  commit: 4455ed9d38708901ddf9ff28354d7521348191dd
+
 runtime:
-  tier: 2
-  ephemeral_supported: true
-  network: none
+  tier: 3
+  ephemeral_supported: false
+  network: proxy_required
   filesystem: workspace_ro
-  container:
-    image: ghcr.io/penta-plugins/sigma@sha256:40e1e7c5fed7c9bc9cb3736b0ac1c721d4da419a3eaae4b36e8da13098de8ef4
-    entrypoint: ["sigma"]
+  host:
+    command: ["{{source_dir}}/.venv/bin/sigma"]
+    requires: ["python>=3.9"]
+    cwd: source
 
 actions:
+  - name: create_venv
+    description: Create the Python environment sigma runs in (once, before installing).
+    risk: passive
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install sigma-cli and its Python packages into its environment.
+    risk: passive
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "."]
+
+  - name: install_backend
+    description: Install one pySigma backend plugin (for example splunk) so rules can be converted to its query language.
+    risk: passive
+    args_template:
+      - "plugin"
+      - "install"
+      - "{{backend}}"
+    params:
+      backend:
+        type: string
+        required: true
+    output:
+      format: text
+      ingest_as: detection_validation
+
   - name: check_rules
     description: Validate Sigma YAML detection rules offline for schema compliance and MITRE ATT&CK tag hygiene.
     risk: passive
@@ -46,7 +76,6 @@ actions:
       rules_path:
         type: string
         required: true
-        scope_checked: false
     output:
       format: text
       ingest_as: detection_validation
@@ -58,25 +87,27 @@ actions:
       - "convert"
       - "--target"
       - "{{target_backend}}"
+      - "--pipeline"
+      - "{{pipeline}}"
       - "--format"
       - "{{output_format}}"
       - "--output"
-      - "/tmp/sigma-queries.out"
+      - "{{run_dir}}/sigma-queries.out"
       - "--"
       - "{{rules_path}}"
     params:
       target_backend:
         type: string
         required: true
-        scope_checked: false
+      pipeline:
+        type: string
+        required: true
       output_format:
         type: string
         required: true
-        scope_checked: false
       rules_path:
         type: string
         required: true
-        scope_checked: false
     output:
       format: text
       ingest_as: detection_queries

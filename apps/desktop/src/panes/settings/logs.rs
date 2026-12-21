@@ -3,16 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use penta_core::{
-    AppLogLevel, AppLogPrefs, DiagnosticsBundle, LOG_CAPACITY_RANGE, LogFilterDirective,
-};
+use domain::{AppLogLevel, AppLogPrefs, DiagnosticsBundle, LOG_CAPACITY_RANGE, LogFilterDirective};
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, col, row};
 
-use super::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use settings_ui::page::{self, Group, Named, Row, Stepper, footer, nudge, status_text};
+use ui::{self, Kind, Size, Tokens, space, text};
 
 #[derive(Debug, Default)]
 pub(super) struct LogsSettingsState {
@@ -139,8 +137,7 @@ fn export_diagnostics(app: &mut App) {
         async move {
             tokio::task::spawn_blocking(move || {
                 let json = bundle.to_pretty_json().map_err(|e| e.to_string())?;
-                let root =
-                    penta_policy::WorkspaceRoot::open(&host.folder).map_err(|e| e.to_string())?;
+                let root = policy::WorkspaceRoot::open(&host.folder).map_err(|e| e.to_string())?;
                 root.write_bytes(&rel, json.as_bytes())
                     .map_err(|e| e.to_string())?;
                 Ok::<_, String>(rel)
@@ -161,7 +158,7 @@ fn export_diagnostics(app: &mut App) {
     );
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let st = &app.scope.logs;
     let p = &st.prefs;
     let d = AppLogPrefs::default();
@@ -178,7 +175,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
     }
     .build(
         cx,
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.logs.prefs.ring_capacity,
                 false,
@@ -186,7 +183,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 LOG_CAPACITY_RANGE,
             )
         },
-        |s, _| {
+        |s: &mut App, _| {
             nudge(
                 &mut s.scope.logs.prefs.ring_capacity,
                 true,
@@ -194,7 +191,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
                 LOG_CAPACITY_RANGE,
             )
         },
-        |s, _| s.scope.logs.prefs.ring_capacity = AppLogPrefs::default().ring_capacity,
+        |s: &mut App, _| s.scope.logs.prefs.ring_capacity = AppLogPrefs::default().ring_capacity,
     );
 
     let mut directive_box = col().w_full().gap(space::XS).child(
@@ -204,7 +201,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Runtime filter directive",
             p.filter_directive.clone(),
         )
-        .placeholder("info,penta_proxy=debug,penta_agent=trace")
+        .placeholder("info,proxy=debug,agent=trace")
         .on_change(|s: &mut App, _, v| {
             s.scope.logs.prefs.filter_directive = v;
             s.scope.logs.filter_error = None;
@@ -239,7 +236,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             },
             &AppLogLevel::ALL.map(|l| (l, l.label())),
             p.max_level,
-            |s, _, v| s.scope.logs.prefs.max_level = v,
+            |s: &mut App, _, v| s.scope.logs.prefs.max_level = v,
         ),
         Row::auto(
             cx,
@@ -255,7 +252,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Show timestamps",
             "Display millisecond timestamps beside each entry in the log stream.",
             p.show_timestamps,
-            |s, _, on| s.scope.logs.prefs.show_timestamps = on,
+            |s: &mut App, _, on| s.scope.logs.prefs.show_timestamps = on,
         ),
         page::switch(
             cx,
@@ -263,7 +260,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Preserve log across reloads",
             "Keep captured entries when switching or reloading workspace views.",
             p.preserve_log,
-            |s, _, on| s.scope.logs.prefs.preserve_log = on,
+            |s: &mut App, _, on| s.scope.logs.prefs.preserve_log = on,
         ),
         page::switch(
             cx,
@@ -271,7 +268,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
             "Write rotating log files",
             "Persist secret-redacted JSONL logs to disk (16 MiB per file, 2 rotated archives kept).",
             p.write_to_file,
-            |s, _, on| s.scope.logs.prefs.write_to_file = on,
+            |s: &mut App, _, on| s.scope.logs.prefs.write_to_file = on,
         ),
     ];
 

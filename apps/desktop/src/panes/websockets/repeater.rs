@@ -1,12 +1,12 @@
 //! Resend, the WS Repeater in the WebSockets detail: connect and disconnect via
-//! `penta_proxy::open_ws_repeater` stored in `host.ws_sessions`, edit the handshake headers,
+//! `proxy::open_ws_repeater` stored in `host.ws_sessions`, edit the handshake headers,
 //! compose frames (Text, Binary, Ping, Pong), and read the frames of the session, each one
 //! shown in the tables when pressed.
 
 use std::sync::Arc;
 
-use penta_core::WebSocketFrameRecord;
-use penta_proxy::WsOpcode;
+use domain::WebSocketFrameRecord;
+use proxy::WsOpcode;
 use weft::kit::Tone;
 use weft::{Align, Cx, El, col, el, list, row};
 
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::App;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, num, row_of};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, text as role, text_w};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, text as role, text_w};
 
 const COMPOSER_OPCODES: &[(WsOpcode, &str)] = &[
     (WsOpcode::Text, "Text"),

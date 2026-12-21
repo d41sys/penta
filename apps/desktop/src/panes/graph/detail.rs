@@ -3,7 +3,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use penta_core::GraphEdgeView;
+use domain::GraphEdgeView;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, Edges, El, col, memo, row};
 
@@ -14,7 +14,7 @@ use super::model::{
 };
 use super::{asset_message, marker};
 use crate::App;
-use crate::ui::{self, FadeScroll, Parts, Surface, Tokens, grid, space, text as role};
+use ui::{self, FadeScroll, Parts, Surface, Tokens, grid, space, text as role};
 
 /// How many connections the part lists before it says how many more there are.
 const CONNECTIONS_MAX: usize = 24;
@@ -357,7 +357,7 @@ fn list(app: &App, cx: &Cx) -> El<App> {
         &EXPLORATION_GROUPS
     };
     let shown = scene.layout.nodes.len().min(NODE_LIST_MAX);
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let cols = [
         grid::Col::text("Kind", 124.0),
         grid::Col::fill("Name", 160.0),

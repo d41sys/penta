@@ -2,8 +2,8 @@
 //! whose body reads Description, Reproduction, Remediation and Notes between hairlines.
 //! Evidence is its own part under it (`evidence::part`).
 
-use penta_agent::OwaspTop10;
-use penta_core::{FindingLane, SlaPolicy, lookup_living_remediation};
+use agent::OwaspTop10;
+use domain::{FindingLane, SlaPolicy, lookup_living_remediation};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, row, wrap_row};
 
@@ -12,10 +12,11 @@ use super::model::{
     SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, triage_label,
 };
 use super::{
-    IssueRow, edit, lane_label, lane_tone, now_ms, outcome_label, retest_selected, verdict_tone,
+    IssueRow, challenge_selected, edit, lane_label, lane_tone, now_ms, outcome_label,
+    retest_selected, trace_selected, verdict_tone,
 };
 use crate::App;
-use crate::ui::{self, FadeScroll, Kind, Tokens, space, text as role};
+use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
 use weft::col;
 
 /// Whether Retest has something to replay for `issue`.
@@ -94,13 +95,27 @@ pub(super) fn part(app: &App, cx: &Cx, _width: f32) -> El<App> {
     .disabled(!can_retest(issue) || f.retest_busy)
     .on_press(|app: &mut App, _| retest_selected(app))
     .build(cx);
+    let challenge_btn = ui::button(
+        cx,
+        "findings-challenge-btn",
+        if f.challenge_busy {
+            "Reviewing…"
+        } else {
+            "Challenge"
+        },
+        Kind::Quiet,
+    )
+    .icon(Builtin::Search)
+    .disabled(f.challenge_busy)
+    .on_press(|app: &mut App, _| challenge_selected(app))
+    .build(cx);
     let strip = ui::part::title_strip(
         t,
         "findings-detail-strip",
         Some(&finding.title),
         None,
         None,
-        [edit_btn, retest_btn],
+        [edit_btn, retest_btn, challenge_btn],
     );
 
     let description = section(
@@ -122,6 +137,8 @@ pub(super) fn part(app: &App, cx: &Cx, _width: f32) -> El<App> {
         .child(meta(cx, issue, &f.sla))
         .child(description)
         .child(reproduction(cx, issue))
+        .child(root_cause_section(app, cx, issue))
+        .child(review_section(cx, issue))
         .child(remediation(cx, issue))
         .child(notes(cx, issue, &f.sla));
     ui::part("findings-detail")
@@ -168,7 +185,11 @@ pub(super) fn meta(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
                 (!finding.vuln_class.trim().is_empty())
                     .then(|| role::data_muted(t, finding.vuln_class.clone())),
             )
-            .child(role::data_muted(t, format!("CVSS {:.1}", issue.cvss_score))),
+            .children(
+                issue
+                    .cvss_score
+                    .map(|s| role::data_muted(t, format!("CVSS {s:.1}"))),
+            ),
     )
 }
 
@@ -177,6 +198,54 @@ pub(super) fn owasp_words(issue: &IssueRow) -> String {
     owasp_class_of(&issue.finding.vuln_class).map_or_else(
         || "Not in the OWASP Top 10 (no mapped CWE)".to_string(),
         |c: OwaspTop10| c.to_string(),
+    )
+}
+
+/// What the independent reviewer concluded, newest first, with its reason.
+fn review_section(cx: &Cx, issue: &IssueRow) -> El<App> {
+    let t = cx.theme();
+    let body = if issue.reviews.is_empty() {
+        vec![
+            role::body(
+                t,
+                "Not reviewed. Challenge has a second model with a fresh context try to refute the finding from its recorded evidence.",
+            )
+            .color(t.colors.text_muted),
+        ]
+    } else {
+        issue
+            .reviews
+            .iter()
+            .rev()
+            .map(|r| {
+                let tone = match r.verdict {
+                    domain::RefuteVerdict::Confirm => Tone::Success,
+                    domain::RefuteVerdict::Refute => Tone::Danger,
+                    domain::RefuteVerdict::Unsure => Tone::Warning,
+                };
+                row()
+                    .key(format!("findings-review-{}", r.id))
+                    .w_full()
+                    .gap(space::SM)
+                    .align(Align::Start)
+                    .child(role::data_muted(t, ui::utc_stamp(r.ts_ms)).shrink(0.0))
+                    .child(ui::tag(cx, r.verdict.as_str(), tone))
+                    .child(
+                        role::label(t, r.reason.clone())
+                            .color(t.colors.text_body)
+                            .min_w(0.0)
+                            .grow(1.0),
+                    )
+                    .child(role::data_muted(t, r.reviewer_model.clone()).shrink(0.0))
+            })
+            .collect()
+    };
+    section(
+        cx,
+        "findings-sec-review",
+        "Independent review",
+        Vec::new(),
+        body,
     )
 }
 
@@ -316,6 +385,62 @@ fn reproduction(cx: &Cx, issue: &IssueRow) -> El<App> {
     poc_section(cx, "findings-sec-reproduction", "Reproduction", issue)
 }
 
+/// The root cause: the PoC followed to the code, each step a checked claim, with the action
+/// that traces it.
+fn root_cause_section(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
+    let t = cx.theme();
+    let f = &app.findings;
+    let trace_btn = ui::button(
+        cx,
+        "findings-trace-btn",
+        if f.trace_busy {
+            "Tracing…"
+        } else {
+            "Trace root cause"
+        },
+        Kind::Quiet,
+    )
+    .disabled(f.trace_busy)
+    .on_press(|app: &mut App, _| trace_selected(app))
+    .build(cx);
+    let body = match f.traces.get(&issue.finding.id) {
+        Some(trace) => {
+            let mut lines: Vec<El<App>> = trace
+                .lines
+                .iter()
+                .map(|l| role::body(t, l.clone()))
+                .collect();
+            if trace.dropped > 0 {
+                lines.push(
+                    role::body(
+                        t,
+                        format!(
+                            "{} claim(s) left out: their citation did not hold when re-checked.",
+                            trace.dropped
+                        ),
+                    )
+                    .color(t.colors.text_muted),
+                );
+            }
+            lines
+        }
+        None => vec![
+            role::body(
+                t,
+                "Not traced yet. Trace root cause follows the PoC to the code that causes the bug; every step cites its evidence.",
+            )
+            .color(t.colors.text_muted),
+        ],
+    };
+    section(
+        cx,
+        "findings-sec-root-cause",
+        "Root cause",
+        vec![trace_btn],
+        body,
+    )
+}
+
 fn remediation(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
     let rem = lookup_living_remediation(&issue.finding.vuln_class);
@@ -368,7 +493,14 @@ fn notes(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
             lifecycle,
             ui::form::fact(t, "PoE level", issue.poe_level.clone()),
             ui::form::fact(t, "Fingerprint", issue.fingerprint.clone()),
-            ui::form::fact(t, "CVSS vector", issue.cvss_vector.clone()),
+            ui::form::fact(
+                t,
+                "CVSS vector",
+                issue
+                    .cvss_vector
+                    .clone()
+                    .unwrap_or_else(|| "Not scored".to_string()),
+            ),
             ui::form::fact(t, "Finding ID", issue.finding.id.clone()),
             ui::form::fact(t, "Updated", ui::utc_stamp(issue.updated_ms)),
         ],

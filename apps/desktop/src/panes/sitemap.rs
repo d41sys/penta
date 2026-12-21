@@ -7,11 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use penta_core::store::DeletedTraffic;
-use penta_core::{
-    EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceEvent,
-};
-use penta_policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
+use domain::store::DeletedTraffic;
+use domain::{EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceEvent};
+use policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
     Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, Theme, col, el, icon, list,
@@ -25,8 +23,8 @@ use crate::panes::history::HistoryDetail;
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, history, issues, repeater, scope};
-use crate::theme;
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::theme;
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
 
 /// Newest exchanges the site map reads; matches `target_cmds.rs`.
 const SITE_MAP_ROW_LIMIT: usize = 10_000;
@@ -81,6 +79,7 @@ fn tool_label(tool: TrafficTool) -> &'static str {
         TrafficTool::Import => "Import",
         TrafficTool::Agent => "Agent",
         TrafficTool::Authz => "Authz",
+        TrafficTool::Poc => "PoC",
         TrafficTool::Unknown => "Unknown",
     }
 }
@@ -1020,10 +1019,7 @@ pub fn on_lag(app: &mut App) {
         .outdated(app.pane_visible(Pane::SiteMap))
     {
         Due::Now => read_again(app),
-        Due::Later(wait) => app.spawn(
-            async move { tokio::time::sleep(wait).await },
-            |app, _, ()| read_again(app),
-        ),
+        Due::Later(wait) => app.later(wait, |app, _| read_again(app)),
         Due::Never => {}
     }
 }
@@ -1761,7 +1757,7 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let total = requests.len();
     let chosen_id = s.chosen_exchange();
     let room = width.max(240.0);
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let head = grid::Table::new(&ink, &REQUEST_COLS).fit(room).head();
 
     let req_list = list(
@@ -2437,7 +2433,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_host_takes_its_requests_and_the_bodies_only_they_used() {
-        use penta_core::TrafficState;
+        use domain::TrafficState;
         let dir =
             std::env::temp_dir().join(format!("penta-weft-sitemap-delete-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2449,11 +2445,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let put = |b: &str| {
-            host.blobs
-                .put(b.as_bytes(), &penta_core::blobs::pin())
-                .unwrap()
-        };
+        let put = |b: &str| host.blobs.put(b.as_bytes(), &domain::blobs::pin()).unwrap();
         let (own, shared, other) = (put("shop only"), put("shared body"), put("other only"));
         let record = |h: &str, path: &str, req: &str, resp: &str| TrafficRecord {
             timestamp_ms: 1,
@@ -2522,10 +2514,10 @@ mod tests {
             )
         );
         // Bodies written before the grace window, so the deletion may take them.
-        let written = std::time::SystemTime::now() - 2 * penta_core::blobs::BLOB_REMOVAL_GRACE;
+        let written = std::time::SystemTime::now() - 2 * domain::blobs::BLOB_REMOVAL_GRACE;
         // A new folder's workspace data lives in `<folder>/.penta/workspace`.
         let blobs_dir =
-            penta_core::WorkspaceLayout::from_root(dir.join(".penta").join("workspace")).blobs_dir;
+            domain::WorkspaceLayout::from_root(dir.join(".penta").join("workspace")).blobs_dir;
         for hash in [&own, &shared, &other] {
             std::fs::File::open(blobs_dir.join(&hash[..2]).join(hash))
                 .and_then(|f| f.set_modified(written))

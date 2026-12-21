@@ -11,9 +11,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use penta_agent::{LlmPoolEntry, LlmProviderKind};
-use penta_core::WorkspaceStore;
-use penta_policy::{ShellLaunch, resolve_shell_launch};
+use agent::{LlmPool, LlmPoolEntry, LlmProviderKind, ModelCapabilities, ModelLimits, ModelRole};
+use domain::WorkspaceStore;
+use policy::{ShellLaunch, resolve_shell_launch};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Host;
@@ -61,6 +61,12 @@ pub(crate) struct LlmProvider {
     /// Tried, in list order, when the default provider fails (401/402/429/5xx).
     #[serde(default)]
     pub fallback: bool,
+    /// What the model can do; blank fields follow a guess from the model name and URL.
+    #[serde(default)]
+    pub capabilities: ModelCapabilities,
+    /// Context window and reply cap, when the built-in table has the wrong ones.
+    #[serde(default)]
+    pub limits: Option<ModelLimits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +81,14 @@ pub(crate) struct AcpAgentConfig {
     /// Model to switch new sessions to; empty keeps the agent's own default.
     #[serde(default)]
     pub model: String,
+    /// Run the agent in the OS sandbox with the proxy as its only way out. On unless the
+    /// operator turns it off for an agent that cannot run there.
+    #[serde(default = "sandbox_on")]
+    pub sandbox: bool,
+}
+
+const fn sandbox_on() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -84,6 +98,23 @@ pub(crate) struct AgentSettings {
     pub default_provider: String,
     pub acp_agents: Vec<AcpAgentConfig>,
     pub default_acp_agent: String,
+    /// Agent runs make no CVE, KEV, EPSS or exploit-index lookups on the network when set; CVE ids
+    /// and exploit searches are answered from the workspace's offline snapshot when it has one.
+    /// Off by default.
+    pub offline_intel: bool,
+    /// The provider whose model reviews findings; empty uses the model that found them.
+    pub reviewer_provider: String,
+    /// The provider the coordinator and the code, binary and AI specialists use; empty uses
+    /// the run's own model.
+    pub reasoning_provider: String,
+    /// The provider for quick, cheap work (the `/btw` explainer); empty uses the run's own
+    /// model.
+    pub smol_provider: String,
+    /// A model that declines a step hands it, with the whole conversation, to the next provider.
+    /// Off unless the operator turns it on.
+    pub refusal_failover: bool,
+    /// Autonomous runs start a coordinator that delegates to specialists. Off by default.
+    pub use_specialists: bool,
 }
 
 impl AgentSettings {
@@ -129,6 +160,26 @@ pub(crate) struct LlmConfigPayload {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
+    pub capabilities: ModelCapabilities,
+    pub limits: Option<ModelLimits>,
+}
+
+impl LlmConfigPayload {
+    /// The first entry of a failover pool for this provider.
+    pub(crate) fn pool_entry(&self) -> LlmPoolEntry {
+        LlmPoolEntry {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            provider: self.provider.into(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            api_key: (!self.api_key.trim().is_empty()).then(|| self.api_key.clone()),
+            enabled: true,
+            priority: 0,
+            limits_override: self.limits,
+            capabilities: self.capabilities,
+        }
+    }
 }
 
 struct AgentPreset {
@@ -177,6 +228,42 @@ const AGENT_PRESETS: &[AgentPreset] = &[
     },
 ];
 
+/// The hosts an ACP agent's own model traffic goes to, and nothing else: a sandboxed session
+/// reaches these on port 443 whatever the engagement scope says. A known agent gets its
+/// vendor's hosts; any other (omp, a custom command) gets the HTTPS endpoints of the model
+/// providers configured here.
+pub(crate) fn provider_hosts(agent_id: &str, providers: &[LlmProvider]) -> Vec<String> {
+    let known: &[&str] = match agent_id {
+        "claude_code" => &[
+            "api.anthropic.com",
+            "statsig.anthropic.com",
+            "console.anthropic.com",
+            "claude.ai",
+        ],
+        "codex" => &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+        "gemini" => &[
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+        ],
+        "copilot" => &["api.githubcopilot.com", "api.github.com"],
+        _ => &[],
+    };
+    if !known.is_empty() {
+        return known.iter().map(|h| (*h).to_string()).collect();
+    }
+    let mut hosts: Vec<String> = providers
+        .iter()
+        .filter_map(|p| url::Url::parse(&p.base_url).ok())
+        .filter(|u| u.scheme() == "https")
+        .filter_map(|u| u.host_str().map(str::to_ascii_lowercase))
+        .filter(|h| h != "localhost" && h.parse::<std::net::IpAddr>().is_err())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
 type Secrets = BTreeMap<String, String>;
 
 fn home_dir() -> Option<PathBuf> {
@@ -198,7 +285,7 @@ pub(crate) fn config_dir(host: &Host) -> PathBuf {
 /// Resolve an agent command line through `penta-policy`: split without a shell, executable on
 /// login `PATH` (or absolute / `~/`).
 pub(crate) fn resolve_agent_command(command: &str) -> Result<ShellLaunch, String> {
-    resolve_with_path(command, penta_pty::login_path())
+    resolve_with_path(command, pty::login_path())
 }
 
 fn resolve_with_path(command: &str, search_path: Option<&OsStr>) -> Result<ShellLaunch, String> {
@@ -209,7 +296,7 @@ fn resolve_with_path(command: &str, search_path: Option<&OsStr>) -> Result<Shell
 
 /// Detect known ACP agents installed on this machine using the login `PATH`.
 pub(crate) fn detect_acp_agents() -> Vec<DetectedAgent> {
-    detect_with_path(penta_pty::login_path())
+    detect_with_path(pty::login_path())
 }
 
 fn detect_with_path(search_path: Option<&OsStr>) -> Vec<DetectedAgent> {
@@ -296,6 +383,8 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         base_url: "http://127.0.0.1:11434/v1/chat/completions".to_string(),
         model: "llama3.1".to_string(),
         fallback: false,
+        capabilities: ModelCapabilities::default(),
+        limits: None,
     }];
     if let Ok(Some(raw)) = store.get_kv(LEGACY_POOL_KEY)
         && let Ok(legacy) = serde_json::from_str::<Vec<LlmPoolEntry>>(&raw)
@@ -311,6 +400,8 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
             base_url: entry.base_url,
             model: entry.model,
             fallback: entry.enabled,
+            capabilities: entry.capabilities,
+            limits: entry.limits_override,
         }));
     }
     let acp_agents: Vec<AcpAgentConfig> = detected
@@ -322,6 +413,7 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
                 command: d.command.clone()?,
                 env_names: Vec::new(),
                 model: String::new(),
+                sandbox: true,
             })
         })
         .collect();
@@ -330,6 +422,12 @@ fn seeded_settings(store: &WorkspaceStore, detected: &[DetectedAgent]) -> AgentS
         default_acp_agent: acp_agents.first().map(|a| a.id.clone()).unwrap_or_default(),
         providers,
         acp_agents,
+        offline_intel: false,
+        reviewer_provider: String::new(),
+        reasoning_provider: String::new(),
+        smol_provider: String::new(),
+        refusal_failover: false,
+        use_specialists: false,
     }
 }
 
@@ -353,6 +451,21 @@ fn load_settings_locked(dir: &Path, store: &WorkspaceStore) -> Result<AgentSetti
 
 fn load_secrets_in(dir: &Path) -> Result<Secrets, String> {
     Ok(read_json(&dir.join(SECRETS_FILE))?.unwrap_or_default())
+}
+
+/// The client for public vulnerability feeds, or `None` when the user turned online intel off
+/// or saved upstream routing is set. This host cannot apply that routing, and a direct dial
+/// would go around it, so intel stays off just as sends do (`unapplied_routing`). Unreadable
+/// settings also fail closed; the run itself reports unreadable settings.
+pub(crate) fn intel_client(host: &Host) -> Option<std::sync::Arc<agent::IntelClient>> {
+    if load_settings(host).ok()?.offline_intel {
+        return None;
+    }
+    if !crate::host::unapplied_routing(&host.store).ok()?.is_empty() {
+        return None;
+    }
+    let egress = policy::IntelEgress::new().ok()?;
+    Some(std::sync::Arc::new(agent::IntelClient::new(egress)))
 }
 
 /// Load the per-user agent settings (seeding defaults on first launch).
@@ -398,7 +511,7 @@ pub(crate) fn validate(settings: &AgentSettings) -> Result<(), String> {
         for name in &a.env_names {
             if name.trim().is_empty()
                 || name.contains('=')
-                || penta_policy::sandbox::is_forbidden_env_key(name)
+                || policy::sandbox::is_forbidden_env_key(name)
             {
                 return Err(format!(
                     "{}: environment variable '{name}' is not allowed.",
@@ -520,6 +633,8 @@ pub(crate) fn llm_config(
         base_url: provider.base_url.clone(),
         model: provider.model.clone(),
         api_key,
+        capabilities: provider.capabilities,
+        limits: provider.limits,
     }))
 }
 
@@ -538,6 +653,8 @@ pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<Ll
     if let Some(saved) = settings.providers.iter().find(|p| is_primary(p)) {
         primary.id.clone_from(&saved.id);
         primary.name.clone_from(&saved.name);
+        primary.capabilities = saved.capabilities;
+        primary.limits_override = saved.limits;
     }
     let fallbacks: Vec<LlmPoolEntry> = settings
         .providers
@@ -553,9 +670,25 @@ pub(crate) fn llm_pool_entries(host: &Host, mut primary: LlmPoolEntry) -> Vec<Ll
             api_key: secrets.get(&provider_key_slot(&p.id)).cloned(),
             enabled: true,
             priority,
+            limits_override: p.limits,
+            capabilities: p.capabilities,
         })
         .collect();
     std::iter::once(primary).chain(fallbacks).collect()
+}
+
+/// Refusal failover is on only when the settings were read and say so.
+fn failover_from(loaded: Result<AgentSettings, String>) -> bool {
+    loaded.is_ok_and(|s| s.refusal_failover)
+}
+
+/// The failover pool of `entries` for `role`: a model that cannot serve the role is skipped,
+/// and a refusal moves on to the next one unless Settings turned that off.
+pub(crate) fn llm_pool(host: &Host, entries: Vec<LlmPoolEntry>, role: ModelRole) -> LlmPool {
+    let refusal_failover = failover_from(load_settings(host));
+    LlmPool::new(entries, host.llm_breakers.clone())
+        .with_role(role)
+        .with_refusal_failover(refusal_failover)
 }
 
 /// Return the operator-configured environment variables for `agent` from the owner-only secrets file.
@@ -590,6 +723,34 @@ pub(crate) fn remember_agent_model(host: &Host, agent_id: &str, model: &str) -> 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn an_agent_reaches_only_its_own_providers_hosts() {
+        let provider = |url: &str| LlmProvider {
+            id: "p".into(),
+            name: "p".into(),
+            kind: LlmKind::Openai,
+            base_url: url.into(),
+            model: "m".into(),
+            fallback: false,
+            capabilities: ModelCapabilities::default(),
+            limits: None,
+        };
+        let configured = [
+            provider("https://api.mistral.ai/v1/chat/completions"),
+            provider("http://127.0.0.1:11434/v1"),
+            provider("http://plain.example/v1"),
+        ];
+        let claude = provider_hosts("claude_code", &configured);
+        assert!(claude.contains(&"api.anthropic.com".to_string()));
+        assert!(
+            !claude
+                .iter()
+                .any(|h| h.contains("openai") || h.contains("mistral"))
+        );
+        assert_eq!(provider_hosts("omp", &configured), ["api.mistral.ai"]);
+        assert!(provider_hosts("custom", &[]).is_empty());
+    }
+
     use super::*;
 
     fn sample_settings() -> AgentSettings {
@@ -601,6 +762,8 @@ mod tests {
                 base_url: "https://api.example/v1/chat/completions".into(),
                 model: "gpt".into(),
                 fallback: false,
+                capabilities: ModelCapabilities::default(),
+                limits: None,
             }],
             default_provider: "p1".into(),
             acp_agents: vec![AcpAgentConfig {
@@ -609,9 +772,65 @@ mod tests {
                 command: "omp --mode acp".into(),
                 env_names: vec!["OPENAI_API_KEY".into()],
                 model: String::new(),
+                sandbox: true,
             }],
             default_acp_agent: "omp".into(),
+            offline_intel: false,
+            reviewer_provider: String::new(),
+            reasoning_provider: String::new(),
+            smol_provider: String::new(),
+            refusal_failover: false,
+            use_specialists: false,
         }
+    }
+
+    #[test]
+    fn model_capabilities_round_trip_and_older_files_keep_failover_off() {
+        let old: AgentSettings = serde_json::from_str(
+            r#"{"providers":[{"id":"p1","name":"Main","kind":"openai","base_url":"https://a.test/v1","model":"m"}],"default_provider":"p1"}"#,
+        )
+        .expect("a file from before capabilities");
+        assert!(
+            !old.refusal_failover,
+            "refusal failover is off unless turned on"
+        );
+        assert!(
+            !failover_from(Err("unreadable".into())),
+            "a read error means off"
+        );
+        assert!(failover_from(Ok(AgentSettings {
+            refusal_failover: true,
+            ..AgentSettings::default()
+        })));
+        assert_eq!(old.providers[0].capabilities, ModelCapabilities::default());
+        assert!(old.smol_provider.is_empty());
+
+        let mut settings = sample_settings();
+        settings.refusal_failover = true;
+        settings.smol_provider = "p1".into();
+        settings.providers[0].capabilities = ModelCapabilities {
+            tool_calling: Some(false),
+            offensive_suitable: true,
+            ..ModelCapabilities::default()
+        };
+        settings.providers[0].limits = Some(ModelLimits {
+            context_tokens: 64_000,
+            max_output_tokens: 4096,
+        });
+        let back: AgentSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).expect("serialises"))
+                .expect("reads back");
+        assert_eq!(back, settings);
+    }
+
+    #[test]
+    fn online_intel_is_on_unless_the_saved_file_says_otherwise() {
+        let legacy: AgentSettings =
+            serde_json::from_str(r#"{"default_provider":"p1"}"#).expect("legacy file");
+        assert!(!legacy.offline_intel, "a file without the key stays online");
+        let off: AgentSettings =
+            serde_json::from_str(r#"{"offline_intel":true}"#).expect("saved file");
+        assert!(off.offline_intel);
     }
 
     #[test]

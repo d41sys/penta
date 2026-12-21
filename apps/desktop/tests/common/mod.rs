@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use penta_core::store::TrafficAnnotationPatch;
-use penta_core::{
+use domain::store::TrafficAnnotationPatch;
+use domain::{
     BlobStore, HeaderList, TrafficRecord, TrafficScheme, TrafficState, TrafficTool, WorkspaceStore,
     init_workspace,
 };
@@ -115,11 +115,7 @@ pub fn seed(test: &str) -> PathBuf {
             response_headers.push("Content-Type", ex.content_type);
         }
         let put = |body: &str| {
-            (!body.is_empty()).then(|| {
-                blobs
-                    .put(body.as_bytes(), &penta_core::blobs::pin())
-                    .unwrap()
-            })
+            (!body.is_empty()).then(|| blobs.put(body.as_bytes(), &domain::blobs::pin()).unwrap())
         };
         let record = TrafficRecord {
             timestamp_ms: T0 + i as i64 * 1000,
@@ -156,7 +152,7 @@ pub fn seed(test: &str) -> PathBuf {
 }
 
 pub fn app(folder: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_penta-weft"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_penta"));
     cmd.env("PENTA_WEFT_WORKSPACE", folder);
     // Which tools the Tools pane lists as installed: a fixed table, not this machine's PATH.
     cmd.env("PENTA_TOOLS_ON_PATH", "httpx,nmap,lldb,sample,log");
@@ -186,7 +182,7 @@ fn seed_history_extra(folder: &Path) {
     ];
     const DURATIONS: [u64; 7] = [2, 1, 11, 25_020, 5, 340, 1_200];
     let data = folder.join(".penta").join("workspace");
-    let layout = penta_core::WorkspaceLayout::from_root(&data);
+    let layout = domain::WorkspaceLayout::from_root(&data);
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
@@ -249,11 +245,10 @@ fn seed_history_extra(folder: &Path) {
             status_code: if answered { status } else { 0 },
             request_blob_hash: (!request_body.is_empty()).then(|| {
                 blobs
-                    .put(request_body.as_bytes(), &penta_core::blobs::pin())
+                    .put(request_body.as_bytes(), &domain::blobs::pin())
                     .unwrap()
             }),
-            response_blob_hash: answered
-                .then(|| blobs.put(&body, &penta_core::blobs::pin()).unwrap()),
+            response_blob_hash: answered.then(|| blobs.put(&body, &domain::blobs::pin()).unwrap()),
             request_headers_json: request_headers.to_json(),
             response_headers_json: response_headers.to_json(),
             scheme: if host.ends_with(":443") {

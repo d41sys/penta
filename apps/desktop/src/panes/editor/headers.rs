@@ -1,19 +1,20 @@
-//! The headers table: one look for every name and value list of a message, read-only in the
-//! viewer's Headers view and editable in the Inspector.
+//! The headers list: one look for every name and value list of a message, read-only in the
+//! viewer's Headers view and editable in the Inspector. It is a list of lines, not a grid: no
+//! column header and no rule between rows, the name column alone tells the two apart.
 //!
 //! A row is the name (mono, the key colour, in a column as wide as the longest name so a name
 //! is never cut) and the value (mono, the body colour, taking the rest). Read-only, a value is
 //! cut with an ellipsis and a tooltip, or wraps when the viewer wraps. Editable, the name and
 //! value are the same words in cells that look like text until the pointer is over them: no
-//! box per cell. [`head`] is the muted column header over the rows.
+//! box per cell.
 
 use std::rc::Rc;
 
-use weft::{Act, Align, Color, Cx, El, Family, Theme, col, el, row, text, text_field};
+use weft::{Act, Align, Color, Cx, El, Family, Theme, col, row, text, text_field};
 
 use crate::App;
-use crate::theme::{self, Syntax};
-use crate::ui::{self, Tokens, color, space};
+use ui::theme::{self, Syntax};
+use ui::{self, Tokens, color, space};
 
 /// The name column's least and greatest width. A name wider than the greatest wraps.
 const NAME_MIN: f32 = 96.0;
@@ -32,12 +33,9 @@ pub struct Look {
     pub name: Color,
     pub value: Color,
     pub muted: Color,
-    pub line: Color,
-    /// The header row's fill.
-    pub head: Color,
     pub inset: f32,
     pub gap: f32,
-    /// A row's height: the grid's, which is a control's, so a cell is a control high.
+    /// An editable row's height: a control's, so a cell is a control high.
     pub row_h: f32,
 }
 
@@ -50,8 +48,6 @@ impl Look {
             name: theme::syntax_color(t, Syntax::Key),
             value: t.colors.text_body,
             muted: t.colors.text_muted,
-            line: color::hairline(t),
-            head: color::head(t),
             // A table in a well starts clear of the well's own inset and line.
             inset: tk.inset + space::SM,
             gap: tk.gap,
@@ -68,10 +64,14 @@ impl Look {
         }
     }
 
-    /// The room above and below a line of words in a row.
+    /// The room above and below a line of words in an editable row.
     fn lead(&self) -> f32 {
         (self.row_h - self.line_h) / 2.0
     }
+
+    /// The room above and below the words of a read-only row: lines of a text, closer than
+    /// controls.
+    const READ_LEAD: f32 = space::XS;
 
     fn mono(&self, e: El<App>) -> El<App> {
         e.family(Family::Mono)
@@ -101,8 +101,9 @@ enum Height {
 
 fn frame(look: &Look, name_w: f32, height: Height, name: El<App>, value: El<App>) -> El<App> {
     let base = match height {
-        Height::Fixed => row().h(look.row_h),
-        Height::Wrapped | Height::Grown => row().min_h(look.row_h),
+        Height::Fixed => row().h(look.line_h + 2.0 * Look::READ_LEAD),
+        Height::Wrapped => row().min_h(look.line_h + 2.0 * Look::READ_LEAD),
+        Height::Grown => row().min_h(look.row_h),
     };
     // No shrink: a list squeezes its rows to the heights it last measured.
     base.w_full()
@@ -112,44 +113,23 @@ fn frame(look: &Look, name_w: f32, height: Height, name: El<App>, value: El<App>
         } else {
             Align::Center
         })
-        .pad_xy(look.inset - CELL_X, 0.0)
+        // A wrapped row keeps a line's lead over and under its words: one line sits in the
+        // middle as in a fixed row, and more lines keep the same room from the next row.
+        .pad_xy(
+            look.inset - CELL_X,
+            if height == Height::Wrapped {
+                Look::READ_LEAD
+            } else {
+                0.0
+            },
+        )
         .gap(look.gap)
-        .children((height != Height::Grown).then(|| {
-            el().absolute()
-                .left(0.0)
-                .right(0.0)
-                .bottom(0.0)
-                .h(1.0)
-                .fill(look.line)
-        }))
         .child(name.w(name_w).shrink(0.0))
         .child(value.w(0.0).grow(1.0))
 }
 
 fn height_of(wrap: bool) -> Height {
     if wrap { Height::Wrapped } else { Height::Fixed }
-}
-
-/// The column header over the rows: Name and Value, muted. Its texts are `<key>-n` and
-/// `<key>-v`.
-pub fn head(look: &Look, key: &str, name_w: f32, wrap: bool) -> El<App> {
-    let word = |s: &str, k: String| {
-        text(s.to_string())
-            .font_size(look.size)
-            .line_height(look.line_h)
-            .color(look.muted)
-            .max_lines(1)
-            .pad_xy(CELL_X, 0.0)
-            .key(k)
-    };
-    frame(
-        look,
-        name_w,
-        height_of(wrap),
-        word("Name", format!("{key}-n")),
-        word("Value", format!("{key}-v")),
-    )
-    .fill(look.head)
 }
 
 /// A read-only row. `name` takes `name_color` (the key colour for a header, the start line's

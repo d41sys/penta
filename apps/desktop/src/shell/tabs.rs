@@ -8,8 +8,9 @@
 use serde::{Deserialize, Serialize};
 use weft::{Color, Theme};
 
-use super::{Axis, Node, Pane, SplitNode, State, Tab, Zone};
-use crate::ui::color::{self, Hue};
+use super::{Axis, Block, Node, SplitNode, State, Tab, Zone};
+use crate::panes::Pane;
+use ui::color::{self, Hue};
 
 /// A tab's or a group chip's fill: none at rest, a grey while it is the chosen one. Never a
 /// colour of the tab, and never the accent.
@@ -301,6 +302,23 @@ impl State {
         })
     }
 
+    /// Move the tab `tab` one place toward the end (`forward`) or the start, as a drop on the
+    /// far half of its neighbour does. `false` at either end.
+    pub(super) fn shift_tab(&mut self, tab: u32, forward: bool) -> bool {
+        let Some(at) = self.tab_at(tab) else {
+            return false;
+        };
+        let next = if forward {
+            Some(at + 1)
+        } else {
+            at.checked_sub(1)
+        };
+        let Some(neighbour) = next.and_then(|i| self.tabs.get(i)).map(|t| t.id) else {
+            return false;
+        };
+        self.drop_tab(tab, neighbour, forward)
+    }
+
     /// Drop the tab `moved` on `group`'s chip: on the chip's later half it joins the group
     /// as its first tab, on the earlier half it stands loose just before the group.
     pub(super) fn drop_on_chip(&mut self, moved: u32, group: u32, join: bool) -> bool {
@@ -318,7 +336,8 @@ impl State {
     /// another tab: its panes join that tab beside `target` and its own tab goes. The tab
     /// that took them becomes the active one, focused on the moved tab's focused pane.
     /// `false` when `zone` is no edge, `moved` holds `target`, or either is not here.
-    pub(super) fn merge_tab(&mut self, moved: u32, target: Pane, zone: Zone) -> bool {
+    pub(super) fn merge_tab(&mut self, moved: u32, target: impl Into<Block>, zone: Zone) -> bool {
+        let target = target.into();
         let Some((axis, first)) = zone.split() else {
             return false;
         };
@@ -334,7 +353,7 @@ impl State {
         // where it was.
         let (tree, focus) = (self.tabs[from].root.clone(), self.tabs[from].focus);
         let at = &mut self.tabs[host];
-        if !graft(&mut at.root, target, tree, axis, first, id) {
+        if !::workspace::graft(&mut at.root, target, tree, axis, first, id) {
             return false;
         }
         at.focus = focus;
@@ -342,33 +361,6 @@ impl State {
         self.active = self.tab_at(host_id).unwrap_or(0);
         self.prune_groups();
         true
-    }
-}
-
-/// The leaf `at` of `node` split with the tree `with` along `axis`, `with` first when `first`;
-/// `false` when `at` is not in `node`.
-fn graft(node: &mut Node, at: Pane, with: Node, axis: Axis, first: bool, id: u32) -> bool {
-    match node {
-        Node::Leaf(p) if *p == at => {
-            let side = Node::Leaf(at);
-            let (a, b) = if first { (with, side) } else { (side, with) };
-            *node = Node::Split(Box::new(SplitNode {
-                id,
-                axis,
-                ratio: 0.5,
-                first: a,
-                second: b,
-            }));
-            true
-        }
-        Node::Leaf(_) => false,
-        Node::Split(s) => {
-            if s.first.contains(at) {
-                graft(&mut s.first, at, with, axis, first, id)
-            } else {
-                graft(&mut s.second, at, with, axis, first, id)
-            }
-        }
     }
 }
 
@@ -384,6 +376,16 @@ struct Saved {
     active: u32,
     tabs: Vec<SavedTab>,
     groups: Vec<SavedGroup>,
+    /// The panes docked on the window's edges; left out of the JSON while there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    docks: Vec<SavedDock>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedDock {
+    edge: String,
+    pane: String,
+    size: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -416,7 +418,7 @@ enum SavedNode {
 }
 
 impl SavedNode {
-    fn of(node: &Node) -> SavedNode {
+    fn of(node: &Node<Block>) -> SavedNode {
         match node {
             Node::Leaf(p) => SavedNode::Pane(p.id().to_string()),
             Node::Split(s) => SavedNode::Split {
@@ -432,17 +434,17 @@ impl SavedNode {
     /// fresh id from `id`; `None` when no pane of it reads.
     fn read(
         &self,
-        seen: &mut Vec<Pane>,
+        seen: &mut Vec<Block>,
         migrated: &mut bool,
         id: &mut impl FnMut() -> u32,
-    ) -> Option<Node> {
+    ) -> Option<Node<Block>> {
         match self {
             SavedNode::Pane(p) => {
                 // Logger is a sub-tab of the Dashboard now: a saved Logger pane that takes
                 // the Dashboard's place is a migration, told so the Logger sub-tab is chosen.
-                let old = Pane::from_id(p).is_none() && p == "logger";
-                let pane = Pane::from_id(p)
-                    .or_else(|| old.then_some(Pane::Dashboard))
+                let old = p == "logger";
+                let pane = Block::parse(p, &Pane::ALL)
+                    .or_else(|| old.then_some(Pane::Dashboard.into()))
                     .filter(|p| !seen.contains(p))?;
                 *migrated |= old;
                 seen.push(pane);
@@ -537,6 +539,17 @@ impl State {
                     collapsed: g.collapsed,
                 })
                 .collect(),
+            docks: ::workspace::Edge::ALL
+                .into_iter()
+                .filter_map(|edge| {
+                    let dock = self.layout_runtime.docks.get(edge)?;
+                    Some(SavedDock {
+                        edge: edge.id().to_string(),
+                        pane: dock.pane.id().to_string(),
+                        size: dock.size,
+                    })
+                })
+                .collect(),
         };
         serde_json::to_string(&saved).unwrap_or_default()
     }
@@ -598,7 +611,7 @@ impl State {
             };
             let mut panes = Vec::new();
             root.panes(&mut panes);
-            let focus = Pane::from_id(&t.focus)
+            let focus = Block::parse(&t.focus, &Pane::ALL)
                 .filter(|p| panes.contains(p))
                 .unwrap_or_else(|| root.first_pane());
             let fresh = if kept_tabs.contains(&t.id) && !placed.contains(&t.id) {
@@ -621,7 +634,24 @@ impl State {
                     .map(|(_, new)| *new),
             });
         }
-        if tabs.is_empty() {
+        // A docked pane is one no tab holds, on an edge nothing else is saved on.
+        let mut docks = ::workspace::Docks::default();
+        for d in &saved.docks {
+            let (Some(edge), Some(pane)) = (
+                ::workspace::Edge::from_id(&d.edge),
+                Block::parse(&d.pane, &Pane::ALL),
+            ) else {
+                continue;
+            };
+            if seen.contains(&pane) || docks.get(edge).is_some() {
+                continue;
+            }
+            seen.push(pane);
+            docks.put(edge, pane);
+            docks.resize(edge, d.size);
+        }
+        // Every pane may be docked and no tab left: that is a layout too.
+        if tabs.is_empty() && docks.is_empty() {
             return None;
         }
         self.active = tab_ids
@@ -650,6 +680,7 @@ impl State {
             })
             .collect();
         self.tabs = tabs;
+        self.layout_runtime.docks = docks;
         for tab in &mut self.tabs {
             if tab
                 .group
@@ -728,10 +759,10 @@ mod tests {
     fn four() -> (State, [u32; 4]) {
         let mut s = State::default();
         for p in [
-            Pane::History,
-            Pane::Intercept,
-            Pane::Repeater,
-            Pane::Decoder,
+            Block::first(Pane::History),
+            Block::first(Pane::Intercept),
+            Block::first(Pane::Repeater),
+            Block::first(Pane::Decoder),
         ] {
             s.open_in_new_tab(p);
         }
@@ -741,6 +772,29 @@ mod tests {
 
     fn order(s: &State) -> Vec<u32> {
         s.tabs.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn shifting_a_tab_moves_it_one_place_and_the_order_is_saved() {
+        let (mut s, [a, b, c, d]) = four();
+        // Decoder (`d`) is active, opened last.
+        assert!(s.shift_tab(d, false));
+        assert_eq!(order(&s), vec![a, b, d, c]);
+        assert_eq!(s.tabs[s.active].id, d, "the active tab goes with its place");
+        assert!(s.shift_tab(a, true));
+        assert_eq!(order(&s), vec![b, a, d, c]);
+        assert_eq!(s.tabs[s.active].id, d);
+        assert!(
+            !s.shift_tab(b, false),
+            "the first tab has no place before it"
+        );
+        assert!(!s.shift_tab(c, true), "the last tab has no place after it");
+        assert_eq!(order(&s), vec![b, a, d, c]);
+        let mut back = State::default();
+        assert!(back.read_layout(&s.layout_json()).is_some());
+        let titles = |s: &State| -> Vec<Vec<Block>> { s.tabs.iter().map(|t| t.panes()).collect() };
+        assert_eq!(titles(&back), titles(&s));
+        assert_eq!(back.tabs[back.active].panes(), s.tabs[s.active].panes());
     }
 
     #[test]
@@ -949,6 +1003,68 @@ mod tests {
     }
 
     #[test]
+    fn a_second_terminal_is_saved_under_its_own_id_and_read_back_as_itself() {
+        let second = Block {
+            kind: Pane::Terminal,
+            instance: 1,
+        };
+        let mut s = State::default();
+        s.reveal(Pane::Terminal);
+        s.split(Axis::Down, second);
+        let raw = s.layout_json();
+        assert!(raw.contains(r#""pane":"terminal-2""#), "{raw}");
+        let mut back = State::default();
+        assert!(back.read_layout(&raw).is_some());
+        assert_eq!(
+            back.tabs[0].panes(),
+            vec![Block::first(Pane::Terminal), second]
+        );
+        assert_eq!(back.tabs[0].focus, second);
+        // A number on a kind that has one state is not a pane.
+        let raw = raw.replace("terminal-2", "history-2");
+        let mut back = State::default();
+        assert!(back.read_layout(&raw).is_some());
+        assert_eq!(back.tabs[0].panes(), vec![Block::first(Pane::Terminal)]);
+    }
+
+    #[test]
+    fn the_docks_are_saved_with_their_sizes_and_read_back() {
+        use ::workspace::Edge;
+        let mut s = State::default();
+        s.reveal(Pane::History);
+        assert!(
+            !s.layout_json().contains("docks"),
+            "none docked, none saved"
+        );
+        s.split(Axis::Right, Pane::Repeater);
+        s.split(Axis::Right, Pane::Terminal);
+        assert!(s.dock_pane(Pane::Repeater, Edge::Right));
+        assert!(s.dock_pane(Pane::Terminal, Edge::Bottom));
+        s.layout_runtime.docks.resize(Edge::Right, 420.0);
+        let raw = s.layout_json();
+        let mut back = State::default();
+        assert!(back.read_layout(&raw).is_some());
+        assert_eq!(back.layout_runtime.docks, s.layout_runtime.docks);
+        assert_eq!(back.tabs[0].panes(), vec![Block::first(Pane::History)]);
+        // A dock naming a pane a tab holds, an edge twice or no edge at all is left out.
+        let raw = raw
+            .replace(r#""pane":"repeater""#, r#""pane":"history""#)
+            .replace(r#""edge":"bottom""#, r#""edge":"top""#);
+        let mut back = State::default();
+        assert!(back.read_layout(&raw).is_some());
+        assert!(back.layout_runtime.docks.is_empty());
+        // The only pane docked: no tab is left, and the dock still reads back.
+        let mut s = State::default();
+        s.reveal(Pane::History);
+        assert!(s.dock_pane(Pane::History, Edge::Left));
+        assert!(s.tabs.is_empty());
+        let mut back = State::default();
+        assert!(back.read_layout(&s.layout_json()).is_some());
+        assert!(back.tabs.is_empty());
+        assert_eq!(back.layout_runtime.docks, s.layout_runtime.docks);
+    }
+
+    #[test]
     fn a_saved_logger_pane_becomes_the_dashboard_once() {
         let logger = r#"{"active":1,"tabs":[
             {"id":1,"root":{"pane":"logger"},"focus":"logger","color":"Grey","group":null}]}"#;
@@ -958,7 +1074,7 @@ mod tests {
             Some(true),
             "the Logger pane was migrated"
         );
-        assert_eq!(s.tabs[0].panes(), vec![Pane::Dashboard]);
+        assert_eq!(s.tabs[0].panes(), vec![Block::first(Pane::Dashboard)]);
         // Saved again, the layout names the Dashboard: reading it migrates nothing, so the
         // sub-tab the person chose since stays.
         let saved = s.layout_json();
@@ -977,7 +1093,7 @@ mod tests {
             .tabs
             .iter()
             .flat_map(Tab::panes)
-            .filter(|p| *p == Pane::Dashboard)
+            .filter(|p| p.kind == Pane::Dashboard)
             .count();
         assert_eq!(dashboards, 1);
     }
@@ -1013,20 +1129,6 @@ mod tests {
     fn a_dock_that_does_not_take_leaves_both_tabs_where_they_were() {
         let (mut s, [_, b, _, _]) = four();
         let before = s.tabs.clone();
-        let mut tree = Node::Leaf(Pane::History);
-        assert!(!graft(
-            &mut tree,
-            Pane::Decoder,
-            Node::Leaf(Pane::Repeater),
-            Axis::Right,
-            true,
-            99
-        ));
-        assert_eq!(
-            tree,
-            Node::Leaf(Pane::History),
-            "a graft that misses changes nothing"
-        );
         // A merge onto a pane of the same tab, or on no edge, changes nothing either.
         let own = s.tabs[1].focus;
         assert!(!s.merge_tab(b, own, Zone::Right));
@@ -1038,7 +1140,7 @@ mod tests {
     /// hover, selected), for every accent and both schemes, it is a grey.
     #[test]
     fn tab_fills_are_greys_whatever_the_tab_colour_or_the_accent() {
-        use crate::theme::{Accent, Look, penta_pair};
+        use ui::theme::{Accent, Look, penta_pair};
         let grey = |c: Color| (c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b)) < 0.12;
         for accent in Accent::ALL {
             let look = Look {

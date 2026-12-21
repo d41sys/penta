@@ -4,12 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use penta_policy::WorkspaceRoot;
+use policy::WorkspaceRoot;
 use weft::{Align, Builtin, Cx, El, Proxy, el, icon, row};
 
 use crate::App;
 use crate::host::Host;
-use crate::ui::{self, Tokens, space, text};
+use ui::{self, Tokens, space, text};
 
 /// A path as a person reads it: the home folder as `~`. A headless run (a script, a snapshot)
 /// shows `…/` and the last name alone, since the rest names the computer and its user.
@@ -217,38 +217,150 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         (None, None) => None,
     };
     let widgets = app.shell.appearance.footer;
-    if let Some(path) = path.filter(|_| widgets.path) {
-        let max = (cx.size().0 * PATH_SHARE).max(0.0);
-        bar = bar.child(
-            item(
-                "shell-footer-path",
-                Builtin::Folder,
-                text::caption(t, fit_middle(&path, tk.text.caption.size, max))
-                    .max_lines(1)
-                    .tooltip(path.as_str()),
-            )
-            .shrink(1.0)
-            .min_w(0.0),
-        );
-    }
+    let layout_prefs = &app.shell.layout_prefs;
     let fresh = status.branch_of.as_deref() == app.host.as_ref().map(|h| h.folder.as_path());
-    if let Some(branch) = status.branch.as_deref().filter(|_| fresh && widgets.branch) {
-        bar = bar.child(item(
-            "shell-footer-branch",
-            Builtin::GitFork,
-            text::caption(t, branch)
-                .max_lines(1)
-                .tooltip(format!("Git branch {branch}")),
-        ));
-    }
-    // Following the terminal: its folder, branch and last command.
     let terminal = app
         .shell
         .active_tab()
-        .filter(|tab| tab.focus == crate::panes::Pane::Terminal)
+        .filter(|tab| tab.focus.kind == crate::panes::Pane::Terminal)
         .and_then(|_| crate::panes::terminal::footer_info(app));
+    let seg_enabled = |kind: super::layout_state::StatusSegmentKind| -> bool {
+        layout_prefs
+            .status_segments
+            .iter()
+            .find(|s| s.kind == kind)
+            .is_some_and(|s| s.enabled)
+    };
+    let mut left_items: Vec<El<App>> = Vec::new();
+    let mut right_items: Vec<El<App>> = Vec::new();
+    for seg in &layout_prefs.status_segments {
+        if !seg.enabled {
+            continue;
+        }
+        match seg.kind {
+            super::layout_state::StatusSegmentKind::WorkspacePath => {
+                if let Some(path) = path.as_ref().filter(|_| widgets.path) {
+                    let max = (cx.size().0 * PATH_SHARE).max(0.0);
+                    left_items.push(
+                        item(
+                            "shell-footer-path",
+                            Builtin::Folder,
+                            text::caption(t, fit_middle(path, tk.text.caption.size, max))
+                                .max_lines(1)
+                                .tooltip(path.as_str()),
+                        )
+                        .shrink(1.0)
+                        .min_w(0.0),
+                    );
+                }
+            }
+            super::layout_state::StatusSegmentKind::GitBranch => {
+                if let Some(branch) = status.branch.as_deref().filter(|_| fresh && widgets.branch) {
+                    left_items.push(item(
+                        "shell-footer-branch",
+                        Builtin::GitFork,
+                        text::caption(t, branch)
+                            .max_lines(1)
+                            .tooltip(format!("Git branch {branch}")),
+                    ));
+                }
+            }
+            super::layout_state::StatusSegmentKind::SessionName => {
+                let name = crate::panes::settings::active_session_label(app);
+                left_items.push(item(
+                    "shell-footer-session",
+                    Builtin::Layers,
+                    text::caption(t, name)
+                        .max_lines(1)
+                        .tooltip(format!("Active session: {name}")),
+                ));
+            }
+            super::layout_state::StatusSegmentKind::ActiveHost => {
+                let host_label = crate::panes::settings::active_host_label(app);
+                left_items.push(item(
+                    "shell-footer-host",
+                    Builtin::Monitor,
+                    text::caption(t, host_label)
+                        .max_lines(1)
+                        .tooltip(format!("Target host: {host_label}")),
+                ));
+            }
+            super::layout_state::StatusSegmentKind::MemoryUsage => {
+                if let Some((used, all)) = status.memory.filter(|_| widgets.memory) {
+                    let words = format!("{} of {} GB", gib(used), gib(all));
+                    right_items.push(item(
+                        "shell-footer-memory",
+                        Builtin::Monitor,
+                        text::caption(t, words.as_str()).tooltip(format!("Memory in use: {words}")),
+                    ));
+                }
+            }
+            super::layout_state::StatusSegmentKind::ProxyState => {
+                if widgets.proxy {
+                    let (proxy, ink) = match &app.proxy_addr {
+                        Some(addr) => (format!("Proxy on {addr}"), t.colors.success),
+                        None => ("Proxy off".to_string(), t.colors.text_muted),
+                    };
+                    right_items.push(
+                        row()
+                            .key("shell-footer-proxy")
+                            .shrink(0.0)
+                            .gap(space::XS)
+                            .align(Align::Center)
+                            .child(
+                                icon(Builtin::Wifi)
+                                    .size(tk.text.caption.line)
+                                    .color(ink)
+                                    .el(),
+                            )
+                            .child(text::caption(t, proxy).color(ink)),
+                    );
+                }
+            }
+            super::layout_state::StatusSegmentKind::FrameStats => {
+                let snap = app.shell.perf_monitor.summary();
+                let words = format!("{:.0} fps · {:.1} ms", snap.current_fps, snap.p95_frame_ms);
+                right_items.push(item(
+                    "shell-footer-perf",
+                    Builtin::ChartLine,
+                    text::caption(t, words.as_str())
+                        .tooltip("Rolling frame rate and p95 frame time"),
+                ));
+            }
+            super::layout_state::StatusSegmentKind::LogAlerts => {
+                let (errs, warns, total) = app.shell.app_logs.counts();
+                let words = if errs > 0 || warns > 0 {
+                    format!("{errs} err · {warns} warn")
+                } else {
+                    format!("{total} logs")
+                };
+                right_items.push(item(
+                    "shell-footer-logs",
+                    Builtin::Info,
+                    text::caption(t, words.as_str()).tooltip("Buffered application log entries"),
+                ));
+            }
+        }
+    }
+    let sep = |key: &str| {
+        el().key(key)
+            .w(1.0)
+            .h(10.0)
+            .shrink(0.0)
+            .fill(ui::color::hairline(t))
+    };
+    let separated = layout_prefs.status_bar_style == super::layout_state::StatusBarStyle::Separated;
+    for (idx, seg_el) in left_items.into_iter().enumerate() {
+        if separated && idx > 0 {
+            bar = bar.child(sep(&format!("shell-footer-sep-l-{idx}")));
+        }
+        bar = bar.child(seg_el);
+    }
+    // Following the terminal: its folder, branch and last command.
     if let Some(info) = terminal {
-        if let Some(dir) = info.directory.filter(|_| widgets.path) {
+        if let Some(dir) = info.directory.filter(|_| {
+            widgets.path && seg_enabled(super::layout_state::StatusSegmentKind::WorkspacePath)
+        }) {
             bar = bar.child(
                 item(
                     "shell-footer-terminal-dir",
@@ -263,7 +375,9 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                 .min_w(0.0),
             );
         }
-        if let Some(branch) = info.branch.filter(|_| widgets.branch) {
+        if let Some(branch) = info.branch.filter(|_| {
+            widgets.branch && seg_enabled(super::layout_state::StatusSegmentKind::GitBranch)
+        }) {
             let words = if info.dirty {
                 format!("{branch}*")
             } else {
@@ -301,42 +415,18 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         }
     }
     bar = bar.child(el().grow(1.0));
-    if let Some((used, all)) = status.memory.filter(|_| widgets.memory) {
-        let words = format!("{} of {} GB", gib(used), gib(all));
-        bar = bar.child(item(
-            "shell-footer-memory",
-            Builtin::Monitor,
-            text::caption(t, words.as_str()).tooltip(format!("Memory in use: {words}")),
-        ));
+    for (idx, seg_el) in right_items.into_iter().enumerate() {
+        if separated && idx > 0 {
+            bar = bar.child(sep(&format!("shell-footer-sep-r-{idx}")));
+        }
+        bar = bar.child(seg_el);
     }
-    let (proxy, ink) = match &app.proxy_addr {
-        Some(addr) => (format!("Proxy on {addr}"), t.colors.success),
-        None => ("Proxy off".to_string(), t.colors.text_muted),
-    };
-    if !widgets.proxy {
-        return Some(bar);
-    }
-    bar = bar.child(
-        row()
-            .key("shell-footer-proxy")
-            .shrink(0.0)
-            .gap(space::XS)
-            .align(Align::Center)
-            .child(
-                icon(Builtin::Wifi)
-                    .size(tk.text.caption.line)
-                    .color(ink)
-                    .el(),
-            )
-            .child(text::caption(t, proxy).color(ink)),
-    );
     Some(bar)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{GIB, Status, fit_middle, head_branch};
-    use crate::ui;
 
     #[test]
     fn a_read_that_shows_the_same_words_is_no_change() {

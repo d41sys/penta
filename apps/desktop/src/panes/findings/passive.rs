@@ -2,15 +2,15 @@
 //! the chosen alert over the exchange it was raised on (the shared message pair), with Promote
 //! to turn an alert into a finding.
 
-use penta_core::PassiveAlertRecord;
+use domain::PassiveAlertRecord;
 use weft::kit::{ContextMenu, MenuOption, Tone};
-use weft::{Align, ContextEvent, Cursor, Cx, El, col, row};
+use weft::{Align, Builtin, ContextEvent, Cursor, Cx, El, col, row};
 
 use super::model::{SEVERITIES, filter_passive_alerts, severity_bucket};
 use super::{Master, evidence, issues_placeholder, reload, select_alert};
 use crate::App;
 use crate::panes::message::{self, MenuKind, Message};
-use crate::ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
 
 pub(super) fn promote_passive(app: &mut App, alert_id: i64) {
     let Some(host) = app.host.clone() else {
@@ -42,7 +42,7 @@ const COLS: [grid::Col<'static>; 5] = [
     grid::Col::fill("Alert", 120.0),
     grid::Col::text("Location", 220.0).drops(1),
     grid::Col::text("Rule", 168.0).drops(2),
-    grid::Col::text("", 96.0),
+    grid::Col::text("", 44.0),
 ];
 
 /// The message menu on `msg`, at the pointer.
@@ -140,15 +140,17 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             |_| alert(cx, selected),
             |w| {
                 selected.map(|_| {
-                    ui::part("findings-evidence")
-                        .title("Exchange")
-                        .body([evidence::exchange_pair(
-                            app,
-                            cx,
-                            w,
-                            "This alert has no exchange recorded.",
-                        )])
-                        .build(t)
+                    evidence::Evidence::Pair(
+                        ui::part("findings-evidence")
+                            .title("Exchange")
+                            .body([evidence::exchange_pair(
+                                app,
+                                cx,
+                                w,
+                                "This alert has no exchange recorded.",
+                            )])
+                            .build(t),
+                    )
                 })
             },
         )
@@ -176,14 +178,17 @@ fn table(app: &App, cx: &Cx, visible: &[&PassiveAlertRecord], width: f32) -> El<
             let aid = alert.id;
             let loc = format!("{}{}", alert.host, alert.path);
             let action = match &alert.promoted_finding_id {
-                Some(fid) => {
-                    grid::words(&ink, "Promoted", ink.muted).tooltip(format!("Finding {fid}"))
-                }
-                None => ui::button(
-                    cx,
+                // One glyph a row: a worded button on every row of a long table outweighs it.
+                Some(fid) => weft::icon(Builtin::Check)
+                    .size(Tokens::of(t).icon)
+                    .color(ink.muted)
+                    .el()
+                    .label("Promoted")
+                    .tooltip(format!("Promoted: finding {fid}")),
+                None => ui::chrome_button(
                     &format!("findings-promote-{aid}"),
-                    "Promote",
-                    Kind::Ghost,
+                    "Promote to a finding",
+                    Builtin::ArrowUp,
                 )
                 .on_press(move |app: &mut App, _| promote_passive(app, aid))
                 .build(cx)

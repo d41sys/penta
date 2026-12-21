@@ -8,7 +8,7 @@ use super::build::{self, Form, Kind as Session};
 use super::caps::{self, CAPABILITIES};
 use crate::App;
 use crate::panes::{Pane, terminal};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, part, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, part, space, text as role};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {
@@ -51,7 +51,7 @@ const CAP_COLS: [grid::Col<'static>; 4] = [
 fn caps_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.dynamic_re;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let table = grid::Table::new(&ink, &CAP_COLS).fit(width);
     let rows = CAPABILITIES
         .iter()

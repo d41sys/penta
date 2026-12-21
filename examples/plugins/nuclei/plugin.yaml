@@ -30,10 +30,10 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/projectdiscovery/nuclei/releases/download/v3.3.7/nuclei_3.3.7_macOS_arm64.zip
-        sha256: "1111111111111111111111111111111111111111111111111111111111111111"
+        sha256: "22753ea9522fde4e36be2781bddc1755fee20ac0aa6548842ee7dbde53ca514b"
       linux-amd64:
         url: https://github.com/projectdiscovery/nuclei/releases/download/v3.3.7/nuclei_3.3.7_linux_amd64.zip
-        sha256: "2222222222222222222222222222222222222222222222222222222222222222"
+        sha256: "725ef892fcffd1b03ad4f0874942fc4b623c0419b6b6c6c91fe4a5a65671f77c"
 
 actions:
   - name: scan_templates

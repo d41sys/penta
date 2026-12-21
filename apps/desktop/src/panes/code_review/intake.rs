@@ -177,7 +177,7 @@ pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .options(TRIAGE_SOURCE_OPTIONS)
         .selected(Some(st.triage_source_idx))
         .open(st.triage_source_open)
-        .on_open(|s, open| s.code_review.triage_source_open = open)
+        .on_open(|s: &mut App, open| s.code_review.triage_source_open = open)
         .on_choose(|s, idx| s.code_review.triage_source_idx = idx)
         .build(cx);
     let markdown = export_triage_queue_markdown(&st.triage_queue);
@@ -252,7 +252,7 @@ pub(super) fn view_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
         TriageView::Markdown => 1,
         TriageView::Csv => 2,
     }))
-    .on_select(|s, _, idx| {
+    .on_select(|s: &mut App, _, idx| {
         s.code_review.triage_view = match idx {
             1 => TriageView::Markdown,
             2 => TriageView::Csv,
@@ -292,7 +292,7 @@ pub(super) fn view_triage(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let t = cx.theme();
     let st = &app.code_review;
     if let Some(err) = &st.triage_error {

@@ -4,9 +4,9 @@
 
 use std::collections::HashSet;
 
-use penta_proxy::active::AuditRequest;
-use penta_proxy::intruder::{AttackContext, AttackControl};
-use penta_proxy::jwt_attack::{
+use proxy::active::AuditRequest;
+use proxy::intruder::{AttackContext, AttackControl};
+use proxy::jwt_attack::{
     JwtAttackReport, JwtForgeOptions, JwtForgeResult, JwtProbeSummary, JwtVariant,
     forge_jwt_variants, run_jwt_attack,
 };
@@ -17,7 +17,7 @@ use super::jwt::{set_jwt_input, strip_bearer};
 use super::muted_label;
 use crate::App;
 use crate::http_text::parse_request;
-use crate::ui::{self, Kind, Size, Tokens, form, space};
+use ui::{self, Kind, Size, Tokens, form, space};
 
 const MAX_ATTACK_VARIANTS: usize = 64;
 /// A single-line field at the end of a form row.
@@ -614,7 +614,7 @@ fn build_audit_request(origin: &str, raw: &str) -> Result<AuditRequest, String> 
 
 #[cfg(test)]
 mod tests {
-    use penta_proxy::decoder_crypto::{jwt_sign, jwt_verify};
+    use proxy::decoder_crypto::{jwt_sign, jwt_verify};
 
     use super::*;
 

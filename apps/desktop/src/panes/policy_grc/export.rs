@@ -5,14 +5,14 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 
-use penta_core::grc::{export, posture::Posture};
+use domain::grc::{export, posture::Posture};
 use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 
 use super::model::{self, Format, Preview, Tab};
 use crate::App;
 use crate::host::now_ms;
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text as role, text_w};
+use ui::{self, Item, Kind, Size, Tokens, space, text as role, text_w};
 
 fn button_w(t: &weft::Theme, label: &str, icon: bool) -> f32 {
     let tk = Tokens::of(t);
@@ -109,12 +109,12 @@ fn preview(format: Format, text: Arc<str>) -> Preview {
 
 pub(super) fn render_text(
     format: Format,
-    cat: &penta_core::grc::catalogue::Catalogue,
+    cat: &domain::grc::catalogue::Catalogue,
     posture: &Posture,
     workspace: &str,
     now: i64,
     today: &str,
-    dangling: &std::collections::HashSet<penta_core::grc::posture::EvidenceLink>,
+    dangling: &std::collections::HashSet<domain::grc::posture::EvidenceLink>,
 ) -> String {
     // OSCAL and CSV have no way to mark a reference unresolved, so a link to something gone is
     // left out of them rather than read back as live evidence; the Markdown report lists it.
@@ -288,7 +288,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             }
         })
         .build(cx);
-    let select_w = crate::ui::tool::select_w(t, &labels, 280.0);
+    let select_w = ui::tool::select_w(t, &labels, 280.0);
     let file_w = match size {
         Size::Compact => 184.0,
         Size::Regular => 240.0,

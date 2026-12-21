@@ -13,7 +13,7 @@ use crate::App;
 use crate::backend::workspace_catalog::{
     CreateField, WorkspaceCatalog, create_workspace_dir, desktop_config_path,
 };
-use crate::panes::{self, Pane};
+use crate::panes::{self, Block, Pane};
 
 impl App {
     /// Tell every pane of the active tab it is in view and keep its tab visible in the strip.
@@ -24,8 +24,10 @@ impl App {
             && let Some(group) = tab.focus.group()
         {
             let focus = tab.focus;
-            self.shell.chrome.last_member.insert(group, focus);
+            self.shell.chrome.last_member.insert(group, focus.kind);
         }
+        // First, so a terminal pane that just closed has let go of its session.
+        panes::terminal::sync(self);
         let active = self.shell.active_tab().map(|t| (t.id, t.panes()));
         if let Some((tab_id, panes)) = active {
             act.scroll_into_view(format!("shell-tab-{tab_id}"));
@@ -33,6 +35,15 @@ impl App {
                 panes::opened(pane, self, act);
             }
         }
+        let aside = self
+            .shell
+            .floating()
+            .into_iter()
+            .chain(self.shell.layout_runtime.docks.panes());
+        for pane in aside.collect::<Vec<_>>() {
+            panes::opened(pane, self, act);
+        }
+        panes::terminal::sync(self);
     }
 
     /// Show or hide the files panel, and keep the choice for the workspace.
@@ -62,6 +73,12 @@ impl App {
 
     /// The tabs of the workspace just opened: the ones it saved, else one HTTP History tab.
     pub(crate) fn enter_workspace_tabs(&mut self, act: &mut Act) {
+        // What was parked, floating or docked belongs to the workspace just left.
+        self.shell.layout_runtime.parked.clear();
+        self.shell.layout_runtime.floating = None;
+        self.shell.layout_runtime.docks = ::workspace::Docks::default();
+        self.shell.zoomed = None;
+        self.shell.closed_tabs.clear();
         if !self.shell.appearance.restore_tabs || !self.restore_tabs() {
             let shell = &mut self.shell;
             shell.tabs.clear();
@@ -100,7 +117,8 @@ impl App {
     }
 
     /// The pane is in the active tab, so it is drawn.
-    pub fn pane_visible(&self, pane: Pane) -> bool {
+    pub fn pane_visible(&self, pane: impl Into<Block>) -> bool {
+        let pane = pane.into();
         self.shell.visible(pane)
     }
 
@@ -117,7 +135,7 @@ impl App {
             .shell
             .tabs
             .get(at)
-            .is_some_and(|t| t.panes().contains(&Pane::Note))
+            .is_some_and(|t| t.root.contains(Pane::Note.into()))
         {
             crate::panes::note::flush_pending(self);
         }
@@ -125,25 +143,164 @@ impl App {
         self.opened_active(act);
     }
 
-    pub fn close_pane(&mut self, act: &mut Act, pane: Pane) {
+    pub fn close_pane(&mut self, act: &mut Act, pane: impl Into<Block>) {
+        let pane = pane.into();
         crate::panes::organizer::flush_pending(self);
-        if pane == Pane::Note {
+        if pane.kind == Pane::Note {
             crate::panes::note::flush_pending(self);
         }
         let before = self.shell.active_tab().map(|t| t.id);
         self.shell.close_pane(pane);
         if self.shell.active_tab().map(|t| t.id) != before {
             self.opened_active(act);
+        } else {
+            panes::terminal::sync(self);
+            self.save_tabs();
         }
     }
 
-    pub fn open_in_new_tab(&mut self, act: &mut Act, pane: Pane) {
+    pub fn open_in_new_tab(&mut self, act: &mut Act, pane: impl Into<Block>) {
+        let pane = pane.into();
         self.shell.open_in_new_tab(pane);
         self.opened_active(act);
     }
 
+    /// Open `pane` using the configured `LayoutPrefs.new_pane_placement`.
+    pub fn open_with_placement(&mut self, act: &mut Act, pane: impl Into<Block>) {
+        let pane = pane.into();
+        self.shell.open_with_placement(pane);
+        self.opened_active(act);
+    }
+
+    /// Toggle zooming the focused pane to fill its tab (`⇧⌘↩`).
+    pub fn toggle_zoom_pane(&mut self) {
+        if self.shell.toggle_zoom() {
+            let msg = match self.shell.zoomed {
+                Some(p) => format!("Zoomed {}.", p.title()),
+                None => "Restored split layout.".to_string(),
+            };
+            self.toast(Tone::Neutral, msg);
+        }
+    }
+
+    /// Reopen the most recently closed tab (`⌥⇧⌘T`).
+    pub fn reopen_closed_tab(&mut self, act: &mut Act) {
+        if self.shell.reopen_closed_tab() {
+            self.opened_active(act);
+        } else {
+            self.toast(Tone::Neutral, "No recently closed tab to reopen.");
+        }
+    }
+
+    /// Move the active tab one place toward the end (`forward`) or the start, and save the order.
+    pub fn move_active_tab(&mut self, act: &mut Act, forward: bool) {
+        let Some(id) = self.shell.active_tab().map(|t| t.id) else {
+            return;
+        };
+        if self.shell.shift_tab(id, forward) {
+            self.save_tabs();
+            act.scroll_into_view(format!("shell-tab-{id}"));
+        }
+    }
+
+    /// Park the currently focused pane off-screen without losing its state.
+    pub fn park_focused_pane(&mut self, act: &mut Act) {
+        let Some(pane) = self.shell.active_tab().map(|t| t.focus) else {
+            return;
+        };
+        if self.shell.park_pane(pane) {
+            self.opened_active(act);
+            self.toast(
+                Tone::Neutral,
+                format!(
+                    "Parked {}. It waits in the strip under the panes.",
+                    pane.title()
+                ),
+            );
+        }
+    }
+
+    /// Float the focused pane over every tab (picture in picture).
+    pub fn float_focused_pane(&mut self, act: &mut Act) {
+        let Some(pane) = self.shell.active_tab().map(|t| t.focus) else {
+            return;
+        };
+        if self.shell.float_pane(pane) {
+            self.opened_active(act);
+        }
+    }
+
+    /// Dock the focused pane on `edge` of the window, beside every tab.
+    pub fn dock_focused_pane(&mut self, act: &mut Act, edge: ::workspace::Edge) {
+        let Some(pane) = self.shell.active_tab().map(|t| t.focus) else {
+            return;
+        };
+        if self.shell.dock_pane(pane, edge) {
+            self.opened_active(act);
+        }
+    }
+
+    /// Put the pane docked on `edge` back in a tab.
+    pub fn undock_pane(&mut self, act: &mut Act, edge: ::workspace::Edge) {
+        if self.shell.undock(edge) {
+            self.opened_active(act);
+        }
+    }
+
+    /// Put the floating pane back in a tab.
+    pub fn dock_floating_pane(&mut self, act: &mut Act) {
+        if self.shell.dock_floating() {
+            self.opened_active(act);
+        }
+    }
+
+    /// Close the floating pane.
+    pub fn close_floating_pane(&mut self, act: &mut Act) {
+        if let Some(pane) = self.shell.floating() {
+            self.close_pane(act, pane);
+        }
+    }
+
+    /// Unpark `pane` back into the active workspace.
+    pub fn unpark_pane(&mut self, act: &mut Act, pane: impl Into<Block>) {
+        let pane = pane.into();
+        if self.shell.unpark_pane(pane) {
+            self.opened_active(act);
+        }
+    }
+
+    /// Resize the split containing the focused pane to `ratio` (e.g. 1/3, 1/2, 2/3).
+    pub fn size_focused_split(&mut self, ratio: f32) {
+        let _ = self.shell.size_focused_split(ratio);
+    }
+
+    /// Equalize all splits in the active tab.
+    pub fn equalize_splits(&mut self) {
+        if self.shell.equalize_active_splits() {
+            self.toast(Tone::Neutral, "Equalized splits in active tab.");
+        }
+    }
+
+    /// Put a pane of `kind` beside the focused one: another of it when the kind allows several
+    /// and one is open already (a second terminal), else the one there is.
+    pub fn split_another(&mut self, act: &mut Act, axis: Axis, kind: Pane) {
+        let block = Block::free(kind, self.shell.blocks()).unwrap_or(kind.into());
+        self.split(act, axis, block);
+    }
+
+    /// The focus went to `pane`'s island.
+    pub(crate) fn focus_pane(&mut self, pane: Block) {
+        self.shell.focus(pane);
+        panes::terminal::sync(self);
+        // A docked or floating terminal has the keys without being its tab's focus.
+        if pane.kind == Pane::Terminal && self.shell.visible(pane) {
+            self.terminal.make_current(pane.instance);
+        }
+    }
+
     /// Put `pane` beside the focused pane of the active tab; with no tab it opens in one.
-    pub fn split(&mut self, act: &mut Act, axis: Axis, pane: Pane) {
+    pub fn split(&mut self, act: &mut Act, axis: Axis, pane: impl Into<Block>) {
+        let pane = pane.into();
         if self.shell.active_tab().is_none() {
             self.open_pane(act, pane);
             return;
@@ -157,14 +314,7 @@ impl App {
     pub fn set_appearance(&mut self, act: &mut Act, next: Appearance) {
         self.shell.appearance = next;
         next.apply(act);
-        let Some(host) = self.host.clone() else {
-            return;
-        };
-        self.spawn(host.save_appearance(next.to_json()), |app, _, result| {
-            if let Err(e) = result {
-                app.toast(Tone::Danger, format!("Appearance not saved: {e}"));
-            }
-        });
+        self.save_setting(::settings::APPEARANCE, &next);
     }
 
     /// Flip between dark and light themes from the currently rendered scheme.

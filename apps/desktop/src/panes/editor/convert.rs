@@ -7,7 +7,7 @@
 //! functions do). A decoder whose bytes are not UTF-8 text refuses rather than replacing bytes,
 //! so a conversion never silently corrupts a binary value.
 
-use penta_proxy::decoder::{DecoderStep, run_decoder_pipeline};
+use proxy::decoder::{DecoderStep, run_decoder_pipeline};
 
 /// The characters "key characters" encodes: those with a meaning in a URL or a form, plus
 /// quotes and brackets. Control characters, spaces and anything outside ASCII are encoded too.

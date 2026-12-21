@@ -16,7 +16,7 @@ use super::model::{
     result_summary, tool_target,
 };
 use crate::App;
-use crate::ui::{self, Kind, Tokens, space, text};
+use ui::{self, Kind, Tokens, space, text};
 
 const EXAMPLE_PROMPTS: [&str; 3] = [
     "List the in-scope hosts and the endpoints History has seen for each.",
@@ -90,7 +90,34 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(body)
+        .children(taint_chip(app, cx))
         .child(composer::composer(app, cx, width))
+}
+
+/// Stays above the composer while the open chat's run is tainted by instruction-like tool
+/// output; ACP chats carry a note that the guard does not reach an external agent's own tools.
+fn taint_chip(app: &App, cx: &Cx) -> Option<El<App>> {
+    let a = &app.agent.autonomous;
+    if let Some(note) = a.open.as_ref().and_then(|c| c.taint.as_ref()) {
+        let rest = if a.setup().backend.as_ref().is_some_and(|b| b.is_acp()) {
+            "Penta cannot hold this agent's calls: read its next permission request with care."
+        } else {
+            "Calls that change state need your approval until you clear it."
+        };
+        let words = format!(
+            "Tainted: instruction-like content in `{}` ({}). {rest}",
+            note.label,
+            note.rule.replace('_', " ")
+        );
+        return Some(chat::warning_line(cx, "agent-taint-chip", &words));
+    }
+    a.setup().backend.as_ref().is_some_and(|b| b.is_acp()).then(|| {
+        chat::notice(
+            cx,
+            "agent-acp-guard-note",
+            "Penta cannot see what this agent's own tools return, so the prompt-injection guard does not cover it.",
+        )
+    })
 }
 
 fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
@@ -150,6 +177,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     summary: String::new(),
                     tone: Tone::Neutral,
                     details: vec![("Thought", words.clone())],
+                    requests: Vec::new(),
                 },
             )),
             AgentEntry::Tool {
@@ -183,13 +211,28 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                         summary: result.as_deref().map(result_summary).unwrap_or_default(),
                         tone: status.tone(),
                         details,
+                        requests: crate::panes::message::Message::from_tool_call(name, arguments),
                     },
                 ));
                 if *status == ToolStatus::PendingApproval {
-                    out.push(approval_row(app, cx, id, idx, call_id));
+                    let held = view.taint.as_ref().filter(|n| n.held.contains(call_id));
+                    if let Some(note) = held {
+                        out.push(chat::warning_line(
+                            cx,
+                            &format!("agent-taint-{idx}"),
+                            &format!(
+                                "Held: `{}` returned instruction-like content ({}): \"{}\"",
+                                note.label,
+                                note.rule.replace('_', " "),
+                                note.excerpt
+                            ),
+                        ));
+                    }
+                    out.push(approval_row(app, cx, id, idx, call_id, held.is_some()));
                 }
             }
             AgentEntry::Plan { steps, .. } => out.push(plan_view(cx, idx, steps)),
+            AgentEntry::Agents { nodes, .. } => out.push(agents_view(app, cx, id, idx, nodes)),
             AgentEntry::Notice {
                 at_ms,
                 text: words,
@@ -265,6 +308,143 @@ fn retry_for(cx: &Cx, offer: bool, id: ChatId) -> Option<El<App>> {
     offer.then(|| chat::retry_button(cx, "agent-retry", move |app| retry_last(app, id)))
 }
 
+/// The agents of a run with specialists as a tree: who started whom, what each is doing, how
+/// much it has spent and with which model.
+fn agents_view(
+    app: &App,
+    cx: &Cx,
+    chat_id: ChatId,
+    idx: usize,
+    nodes: &[agent::AgentNode],
+) -> El<App> {
+    use agent::AgentStatus;
+    let t = cx.theme();
+    let mut list = col()
+        .key(format!("agent-tree-{idx}"))
+        .w_full()
+        .gap(space::XS)
+        .child(text::caption(t, "Agents"));
+    // Depth-first from the coordinator, children in the order they started.
+    let mut order: Vec<(&agent::AgentNode, usize)> = Vec::new();
+    fn walk<'a>(
+        nodes: &'a [agent::AgentNode],
+        parent: Option<agent::AgentId>,
+        depth: usize,
+        out: &mut Vec<(&'a agent::AgentNode, usize)>,
+    ) {
+        for node in nodes.iter().filter(|n| n.parent == parent) {
+            out.push((node, depth));
+            walk(nodes, Some(node.id), depth + 1, out);
+        }
+    }
+    walk(nodes, None, 0, &mut order);
+    for (node, depth) in order {
+        let tone = match node.status {
+            AgentStatus::Done => Tone::Success,
+            AgentStatus::Failed => Tone::Danger,
+            AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Queued => Tone::Accent,
+            AgentStatus::BudgetStopped => Tone::Warning,
+            AgentStatus::Cancelled => Tone::Neutral,
+        };
+        let detail = format!(
+            "{} tokens · {}",
+            node.tokens,
+            if node.model.is_empty() {
+                "no model yet"
+            } else {
+                node.model.as_str()
+            }
+        );
+        let line = row()
+            .key(format!("agent-tree-{idx}-{}", node.id))
+            .w_full()
+            .gap(space::SM)
+            .align(Align::Center)
+            .pad_start(space::LG * depth as f32)
+            .child(text::data(t, format!("{} {}", node.id, node.specialist)).shrink(0.0))
+            .child(ui::tag(cx, node.status.as_str(), tone))
+            .child(
+                text::caption(t, node.task.objective.clone())
+                    .max_lines(1)
+                    .tooltip(node.task.objective.clone())
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(text::caption(t, detail).shrink(0.0));
+        list = list.child(line);
+        if !node.status.is_terminal() {
+            list = list.child(agent_controls(app, cx, chat_id, idx, node.id, depth));
+        }
+    }
+    list
+}
+
+/// A note field and a Stop button for one running agent of the tree.
+fn agent_controls(
+    app: &App,
+    cx: &Cx,
+    chat_id: ChatId,
+    idx: usize,
+    agent_id: agent::AgentId,
+    depth: usize,
+) -> El<App> {
+    let note = app
+        .agent
+        .autonomous
+        .steer_inputs
+        .get(&(chat_id, agent_id))
+        .cloned()
+        .unwrap_or_default();
+    row()
+        .key(format!("agent-tree-{idx}-{agent_id}-controls"))
+        .w_full()
+        .gap(space::SM)
+        .align(Align::Center)
+        .pad_start(space::LG * (depth + 1) as f32)
+        .child(
+            ui::field(
+                cx,
+                &format!("agent-steer-{idx}-{agent_id}"),
+                &format!("Note for {agent_id}"),
+                note,
+            )
+            .placeholder("Tell this agent what to do differently")
+            .on_change(move |app: &mut App, _, v| {
+                app.agent
+                    .autonomous
+                    .steer_inputs
+                    .insert((chat_id, agent_id), v);
+            })
+            .build(cx)
+            .grow(1.0)
+            .min_w(160.0),
+        )
+        .child(
+            ui::button_row(&format!("agent-tree-{idx}-{agent_id}-actions"))
+                .button(
+                    &format!("agent-steer-send-{idx}-{agent_id}"),
+                    "Send note",
+                    Kind::Quiet,
+                    move |b| {
+                        b.on_press(move |app: &mut App, _: &mut weft::Act| {
+                            super::autonomous::steer_agent(app, chat_id, agent_id);
+                        })
+                    },
+                )
+                .button(
+                    &format!("agent-stop-{idx}-{agent_id}"),
+                    "Stop",
+                    Kind::Danger,
+                    move |b| {
+                        b.on_press(move |app: &mut App, _: &mut weft::Act| {
+                            super::autonomous::stop_agent(app, chat_id, agent_id);
+                        })
+                    },
+                )
+                .build(cx),
+        )
+}
+
 fn plan_view(cx: &Cx, idx: usize, steps: &[super::model::PlanStep]) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -302,7 +482,14 @@ fn plan_view(cx: &Cx, idx: usize, steps: &[super::model::PlanStep]) -> El<App> {
 
 /// Allow, Allow always or Deny for a tool call that waits, with a note for the agent when it
 /// is denied.
-fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) -> El<App> {
+fn approval_row(
+    app: &App,
+    cx: &Cx,
+    chat_id: ChatId,
+    idx: usize,
+    call_id: &str,
+    held: bool,
+) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let decide = |decision: ToolCallDecision| {
         let id = call_id.to_string();
@@ -310,10 +497,40 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
             resolve_tool_call(app, chat_id, id.clone(), decision);
         }
     };
-    let (reject, always, approve) = (
+    let (reject, always, approve, clear) = (
         decide(ToolCallDecision::Reject),
         decide(ToolCallDecision::ApproveAlways),
         decide(ToolCallDecision::Approve),
+        decide(ToolCallDecision::ApproveAndClearTaint),
+    );
+    let mut actions = ui::button_row(&format!("agent-gate-{idx}-actions")).button(
+        &format!("agent-reject-{idx}"),
+        "Deny",
+        Kind::Danger,
+        move |b| b.on_press(reject),
+    );
+    // A held call cannot be allowed for good: the choice is this call, or this call and the
+    // taint.
+    actions = if held {
+        actions.button(
+            &format!("agent-clear-{idx}"),
+            "Allow and clear taint",
+            Kind::Quiet,
+            move |b| b.on_press(clear),
+        )
+    } else {
+        actions.button(
+            &format!("agent-always-{idx}"),
+            "Always allow",
+            Kind::Quiet,
+            move |b| b.on_press(always),
+        )
+    };
+    let actions = actions.button(
+        &format!("agent-approve-{idx}"),
+        if held { "Allow once" } else { "Allow" },
+        Kind::Primary,
+        move |b| b.on_press(approve),
     );
     let id_input = call_id.to_string();
     let redirect = app
@@ -328,28 +545,7 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
         .w_full()
         .gap(tk.gap)
         .align(Align::Center)
-        .child(
-            ui::button_row(&format!("agent-gate-{idx}-actions"))
-                .button(
-                    &format!("agent-reject-{idx}"),
-                    "Deny",
-                    Kind::Danger,
-                    move |b| b.on_press(reject),
-                )
-                .button(
-                    &format!("agent-always-{idx}"),
-                    "Always allow",
-                    Kind::Quiet,
-                    move |b| b.on_press(always),
-                )
-                .button(
-                    &format!("agent-approve-{idx}"),
-                    "Allow",
-                    Kind::Primary,
-                    move |b| b.on_press(approve),
-                )
-                .build(cx),
-        )
+        .child(actions.build(cx))
         .child(
             ui::field(
                 cx,

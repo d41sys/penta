@@ -193,7 +193,7 @@ pub(super) fn parse_line_range(start: &str, end: &str) -> Result<(u32, u32), &'s
 
 /// The hotspots the list shows: the repository scan's, else the parsed diff's, in the chosen
 /// category.
-pub(super) fn shown_hotspots(st: &State) -> (Vec<&penta_core::SecurityHotspot>, &'static str) {
+pub(super) fn shown_hotspots(st: &State) -> (Vec<&domain::SecurityHotspot>, &'static str) {
     let (scores, source) = if st.hotspot_scores.is_empty() {
         (&st.diff_hotspots, "from the parsed diff")
     } else {
@@ -218,7 +218,7 @@ pub(super) fn hotspots_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .options(ALL_HOTSPOT_CATEGORIES.map(category_label))
         .selected(Some(selected))
         .open(st.category_open)
-        .on_open(|s, open| s.code_review.category_open = open)
+        .on_open(|s: &mut App, open| s.code_review.category_open = open)
         .on_choose(|s, idx| {
             s.code_review.hotspot_category_filter = idx
                 .checked_sub(1)
@@ -259,7 +259,7 @@ pub(super) fn view_hotspots(app: &App, cx: &Cx, size: Size) -> El<App> {
             FindingList::Hotspots => 0,
             FindingList::Annotations => 1,
         }))
-        .on_select(|s, _, idx| {
+        .on_select(|s: &mut App, _, idx| {
             s.code_review.finding_list = if idx == 1 {
                 FindingList::Annotations
             } else {
@@ -299,7 +299,7 @@ pub(super) fn view_hotspots(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 pub(super) fn hotspot_list(app: &App, cx: &Cx) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let st = &app.code_review;
     if st.hotspot_scanning {
         return ui::loading_state(
@@ -631,7 +631,7 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(SEVERITY_OPTIONS.map(ui::text::capitalize))
                     .selected(Some(st.ann_severity_idx))
                     .open(st.ann_severity_open)
-                    .on_open(|s, open| s.code_review.ann_severity_open = open)
+                    .on_open(|s: &mut App, open| s.code_review.ann_severity_open = open)
                     .on_choose(|s, idx| s.code_review.ann_severity_idx = idx)
                     .build(cx),
             ),

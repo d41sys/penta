@@ -11,6 +11,7 @@ use weft::{
     WheelEvent, col, list, rich, row, span,
 };
 
+use super::Of;
 use super::actions;
 use super::blocks::{Block, Prompt};
 use super::input::{INPUT_KEY, RESTART_KEY, input_field};
@@ -22,7 +23,7 @@ use super::session::{Input, resize_pty, write_bytes_to_pty};
 use super::{TerminalTab, pty_grid, raw_mode};
 use crate::App;
 use crate::shell::find;
-use crate::ui::{self, FadeScroll, Tokens, space};
+use ui::{self, FadeScroll, Tokens, space};
 
 /// What one row of the console is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,15 +136,16 @@ pub(super) fn item_at(items: &[Item], abs: u64) -> usize {
         .min(items.len().saturating_sub(1))
 }
 
-fn item_key(item: Item, first_screen: u64) -> String {
-    match item {
+fn item_key(of: Of, item: Item, first_screen: u64) -> String {
+    let key = match item {
         Item::Row(abs) if abs < first_screen => format!("terminal-history-{abs}"),
         Item::Row(abs) => format!("terminal-screen-{}", abs - first_screen),
         Item::Bar { id, .. } => format!("terminal-block-{id}-bar"),
         Item::Foot { id, .. } => format!("terminal-block-{id}-foot"),
         Item::Folded { id, .. } => format!("terminal-block-{id}-folded"),
         Item::Refusal { id, .. } => format!("terminal-block-{id}-refused"),
-    }
+    };
+    of.key(&key)
 }
 
 /// How long a command took, as a person reads it.
@@ -168,11 +170,17 @@ pub(super) fn short_dir(prompt: &Prompt) -> String {
 
 /// The session's screen: its scrollback, then the grid with the cursor, in a scroll view that
 /// keeps to its end.
-pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i8) -> El<App> {
+pub(super) fn build_console(
+    cx: &Cx,
+    app: &App,
+    of: Of,
+    tab: &TerminalTab,
+    text_delta: i8,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let running = tab.life == super::Life::Running;
-    let focused = cx.is_focused(INPUT_KEY);
+    let focused = cx.is_focused(&of.key(INPUT_KEY));
     let cursor = match (running, focused) {
         (false, _) => None,
         (true, true) => Some(CursorLook::Block),
@@ -187,7 +195,10 @@ pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i
     // view now: its blank rows at the foot would push the last screen out of a view that keeps
     // to the end, so only the rows down to the last one written are drawn.
     let shown = tab.shown_rows();
-    let marks = find::marks(app, crate::panes::Pane::Terminal, 0).map(Rc::new);
+    // Find marks the pane its bar is open in.
+    let marks = find::marks(app, crate::panes::Pane::Terminal, 0)
+        .filter(|_| of.0 == find::instance(app))
+        .map(Rc::new);
     let line_ranges: Option<Rc<[Range<usize>]>> = marks.as_ref().map(|_| {
         let screen = &tab.screen;
         let n = screen.history_len() as u64 + u64::from(rows);
@@ -214,15 +225,15 @@ pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i
     let items_key = Rc::clone(&items);
 
     let lines = list(
-        "terminal-lines",
+        of.key("terminal-lines"),
         items.len(),
-        move |i| item_key(items_key[i], first_screen),
+        move |i| item_key(of, items_key[i], first_screen),
         move |app: &App, cx: &Cx, i| {
             let Some(tab) = app.terminal.tab_by_id(&sid) else {
                 return row().h(paint.line_h);
             };
             let item = items_row[i];
-            let key = item_key(item, tab.screen.first_screen_row());
+            let key = item_key(of, item, tab.screen.first_screen_row());
             // A row keeps its own height: the list's box is the sum of what it knows of its
             // rows (a bar is taller than the estimate until it is measured), and a row that
             // shrinks to fit it would be measured short.
@@ -237,10 +248,10 @@ pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i
                     line_ranges.as_deref(),
                     first_row,
                 ),
-                Item::Bar { id, .. } => bar_row(cx, tab, &paint, id, key, i == 0),
-                Item::Foot { id, .. } => foot_row(cx, tab, &paint, id, key, i == 0),
+                Item::Bar { id, .. } => bar_row(cx, of, tab, &paint, id, key, i == 0),
+                Item::Foot { id, .. } => foot_row(cx, of, tab, &paint, id, key, i == 0),
                 Item::Folded { id, .. } => folded_row(cx, tab, id, key),
-                Item::Refusal { id, .. } => refusal_row(cx, tab, &paint, id, key),
+                Item::Refusal { id, .. } => refusal_row(cx, of, tab, &paint, id, key),
             };
             built.shrink(0.0)
         },
@@ -271,14 +282,16 @@ pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i
     let (cell_w, line_h) = (paint.cell_w, paint.line_h);
     let link_sid = tab.id.clone();
     let lines = if mouse_on {
-        mouse_reports(lines, &tab.id, cell_w, line_h)
+        mouse_reports(lines, of, &tab.id, cell_w, line_h)
     } else {
         // A press and release in one place on a link opens it, and a finished selection is
         // copied when the setting says so. (A press handler would take the press from the
         // text selection, so this hears the drag every press starts.)
         lines.on_drag_with(
             move |app: &mut App, act: &mut Act, e: DragEvent| match e.phase {
-                DragPhase::Start => act.focus(if running { INPUT_KEY } else { RESTART_KEY }),
+                DragPhase::Start => {
+                    act.focus(of.key(if running { INPUT_KEY } else { RESTART_KEY }))
+                }
                 DragPhase::End => {
                     if e.dx.abs() > 3.0 || e.dy.abs() > 3.0 {
                         actions::selection_finished(app, act);
@@ -300,14 +313,14 @@ pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i
         let left = pad_x + f32::from(ccol) * paint.cell_w;
         let w = f32::from(cols.saturating_sub(ccol).max(1)) * paint.cell_w;
         weft::el()
-            .key("terminal-cursor")
+            .key(of.key("terminal-cursor"))
             .absolute()
             .left(left)
             .top(top.max(0.0))
             .w(0.0)
             .h(0.0)
             .child(
-                input_field(cx, tab, paint.size)
+                input_field(cx, of, tab, paint.size)
                     .absolute()
                     .left(0.0)
                     .top(0.0)
@@ -321,7 +334,7 @@ pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i
         None => format!("{} in {}", tab.title, tab.working_dir),
     };
     col()
-        .key("terminal-console")
+        .key(of.key("terminal-console"))
         .role(Role::Region)
         .label(label)
         .w_full()
@@ -329,7 +342,7 @@ pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i
         .h(0.0)
         .align(Align::Start)
         .stick_to_end()
-        .fade_scroll_y(cx, "terminal-scroll", ui::Surface::Well)
+        .fade_scroll_y(cx, &of.key("terminal-scroll"), ui::Surface::Well)
         .on_scroll(move |app: &mut App, s: ScrollState| {
             let grid = pty_grid(s.viewport.w, s.viewport.h, cell_w, line_h, pad_x, pad_y);
             resize_pty(app, &grid_sid, grid);
@@ -338,7 +351,7 @@ pub(super) fn build_console(cx: &Cx, app: &App, tab: &TerminalTab, text_delta: i
         // after the shell ended, the focus to Restart (so the pane takes the focus too).
         .on_drag_with(move |_: &mut App, act: &mut Act, e: DragEvent| {
             if e.phase == DragPhase::Start {
-                act.focus(if running { INPUT_KEY } else { RESTART_KEY });
+                act.focus(of.key(if running { INPUT_KEY } else { RESTART_KEY }));
             }
         })
         .pad_xy(pad_x, pad_y)
@@ -467,14 +480,19 @@ fn status_chip(cx: &Cx, paint: &Paint, b: &Block, key: &str) -> El<App> {
 
 /// The actions on a block, shown while its row is reached: fold, copy the command, copy the
 /// output, run it again.
-fn block_actions(cx: &Cx, tab: &TerminalTab, b: &Block) -> El<App> {
+fn block_actions(cx: &Cx, of: Of, tab: &TerminalTab, b: &Block) -> El<App> {
     let sid = tab.id.clone();
     let id = b.id;
     let button = |key: &str, label: &str, icon: Builtin, f: fn(&mut App, &mut Act, &str, u64)| {
         let sid = sid.clone();
-        ui::icon_button(cx, &format!("terminal-block-{id}-{key}"), label, icon)
-            .on_press(move |app: &mut App, act: &mut Act| f(app, act, &sid, id))
-            .build(cx)
+        ui::icon_button(
+            cx,
+            &of.key(&format!("terminal-block-{id}-{key}")),
+            label,
+            icon,
+        )
+        .on_press(move |app: &mut App, act: &mut Act| f(app, act, &sid, id))
+        .build(cx)
     };
     let mut actions = row().gap(space::XS).align(Align::Center).shrink(0.0);
     if b.can_fold() || b.folded {
@@ -521,7 +539,15 @@ fn block_actions(cx: &Cx, tab: &TerminalTab, b: &Block) -> El<App> {
 }
 
 /// The native prompt's bar: the folder and branch, and for a block that ran, how it ended.
-fn bar_row(cx: &Cx, tab: &TerminalTab, paint: &Paint, id: u64, key: String, top: bool) -> El<App> {
+fn bar_row(
+    cx: &Cx,
+    of: Of,
+    tab: &TerminalTab,
+    paint: &Paint,
+    id: u64,
+    key: String,
+    top: bool,
+) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let Some(b) = tab.screen.blocks().get(id) else {
@@ -589,9 +615,9 @@ fn bar_row(cx: &Cx, tab: &TerminalTab, paint: &Paint, id: u64, key: String, top:
             cx,
             paint,
             b,
-            &format!("terminal-block-{id}-status"),
+            &of.key(&format!("terminal-block-{id}-status")),
         ));
-        bar = bar.child(block_actions(cx, tab, b));
+        bar = bar.child(block_actions(cx, of, tab, b));
     }
     head(cx, key, "Prompt", top, bar)
 }
@@ -627,7 +653,15 @@ fn head(cx: &Cx, key: String, label: &str, top: bool, content: El<App>) -> El<Ap
 }
 
 /// The status line under a block of a shell that draws its own prompt.
-fn foot_row(cx: &Cx, tab: &TerminalTab, paint: &Paint, id: u64, key: String, top: bool) -> El<App> {
+fn foot_row(
+    cx: &Cx,
+    of: Of,
+    tab: &TerminalTab,
+    paint: &Paint,
+    id: u64,
+    key: String,
+    top: bool,
+) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let Some(b) = tab.screen.blocks().get(id) else {
         return row().h(BAR_H);
@@ -644,10 +678,10 @@ fn foot_row(cx: &Cx, tab: &TerminalTab, paint: &Paint, id: u64, key: String, top
                 cx,
                 paint,
                 b,
-                &format!("terminal-block-{id}-status"),
+                &of.key(&format!("terminal-block-{id}-status")),
             ))
             .child(row().grow(1.0).min_w(0.0))
-            .child(block_actions(cx, tab, b)),
+            .child(block_actions(cx, of, tab, b)),
     )
 }
 
@@ -680,7 +714,7 @@ fn folded_row(cx: &Cx, tab: &TerminalTab, id: u64, key: String) -> El<App> {
 }
 
 /// Why a command line did not run: it was refused and never reached the shell.
-fn refusal_row(cx: &Cx, tab: &TerminalTab, paint: &Paint, id: u64, key: String) -> El<App> {
+fn refusal_row(cx: &Cx, of: Of, tab: &TerminalTab, paint: &Paint, id: u64, key: String) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let Some(why) = tab.screen.blocks().get(id).and_then(|b| b.refused.as_ref()) else {
@@ -702,7 +736,7 @@ fn refusal_row(cx: &Cx, tab: &TerminalTab, paint: &Paint, id: u64, key: String) 
         )
         .child(
             col()
-                .key(format!("terminal-block-{id}-refused-text"))
+                .key(of.key(&format!("terminal-block-{id}-refused-text")))
                 .grow(1.0)
                 .min_w(0.0)
                 .child(
@@ -725,7 +759,7 @@ fn refusal_row(cx: &Cx, tab: &TerminalTab, paint: &Paint, id: u64, key: String) 
 /// `lines` (the rows' box) reporting the pointer to the program in session `sid`: the primary
 /// button's press, drag and release, the wheel, the pointer moving, and a secondary click (as
 /// the right button going down and up where the pointer last was).
-fn mouse_reports(lines: El<App>, sid: &str, cell_w: f32, line_h: f32) -> El<App> {
+fn mouse_reports(lines: El<App>, of: Of, sid: &str, cell_w: f32, line_h: f32) -> El<App> {
     let (drag_sid, move_sid, wheel_sid, menu_sid) = (
         sid.to_string(),
         sid.to_string(),
@@ -734,7 +768,7 @@ fn mouse_reports(lines: El<App>, sid: &str, cell_w: f32, line_h: f32) -> El<App>
     );
     lines
         .on_drag_with(move |app: &mut App, act: &mut Act, e: DragEvent| {
-            act.focus(INPUT_KEY);
+            act.focus(of.key(INPUT_KEY));
             let Some(tab) = app.terminal.tab_by_id_mut(&drag_sid) else {
                 return;
             };

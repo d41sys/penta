@@ -1,7 +1,7 @@
 //! The Handled mode of Intercept's queue (`InterceptHistoryTab`): what happened to each held
 //! message this proxy session, newest first, from the controller's decision history.
 
-use penta_proxy::{InterceptDecision, InterceptOutcome, InterceptPhase};
+use proxy::{InterceptDecision, InterceptOutcome, InterceptPhase};
 use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Align, Builtin, ContextEvent, Cx, El, col, el, list, row};
 
@@ -9,7 +9,7 @@ use super::table::{W, cell, data, empty, fit, head, row_of, words};
 use super::traffic_url;
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Size, grid, space, text as role};
+use ui::{self, FadeScroll, Size, grid, space, text as role};
 
 fn outcome(o: InterceptOutcome) -> &'static str {
     match o {

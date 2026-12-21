@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use penta_plugins::{
+use plugins::{
     ActionParam, DomainSuiteMeta, PluginAction, PluginManifest, PluginRegistry, quote_command,
 };
-use penta_policy::ActionRisk;
+use policy::ActionRisk;
 use weft::kit::Tone;
 
 const OFFLINE_REVERSING_IDS: &[&str] = &[
@@ -153,7 +153,7 @@ pub fn find_on_path(bin: &str) -> Option<PathBuf> {
     let search = |path_var: &std::ffi::OsStr| search_path(path_var, trimmed);
     std::env::var_os("PATH")
         .and_then(|p| search(&p))
-        .or_else(|| penta_pty::login_path().and_then(search))
+        .or_else(|| pty::login_path().and_then(search))
 }
 
 /// The first file named `trimmed` in the absolute folders of `path_var`.
@@ -209,10 +209,35 @@ pub fn resolve_registry_path() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Locate Penta's command-line program, which an agent session starts as `mcp serve`. A release
+/// build trusts only what ships beside the app; a debug build also takes the one built in this
+/// repository's target folder.
+pub fn resolve_penta_cli() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "cli.exe" } else { "cli" };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(name));
+    }
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/debug")
+                .join(name),
+        );
+        if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+            candidates.push(PathBuf::from(target).join("debug").join(name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// Build a fallback `PluginRegistry` populated from built-in workflows when `registry.json` is absent.
 pub fn build_fallback_registry() -> PluginRegistry {
     let mut by_suite: BTreeMap<String, DomainSuiteMeta> = BTreeMap::new();
-    for wf in penta_workflow::builtin_workflows() {
+    for wf in workflow::builtin_workflows() {
         let suite_id = wf.suite.as_str().to_string();
         let entry = by_suite
             .entry(suite_id.clone())
@@ -348,7 +373,7 @@ fn install_command(plugin: &LoadedPlugin, manifest: Option<&PluginManifest>) -> 
     if let Some(image) = manifest
         .and_then(|m| m.runtime.container.as_ref())
         .map(|c| c.image.as_str())
-        .filter(|image| penta_plugins::runner::validate_oci_image_ref(image).is_ok())
+        .filter(|image| plugins::runner::validate_oci_image_ref(image).is_ok())
     {
         return quote_command("docker", &["pull".to_string(), image.to_string()]);
     }
@@ -445,7 +470,7 @@ pub(super) fn load_tools(registry_path: Option<&Path>) -> Loaded {
             .as_ref()
             .and_then(|m| m.runtime.container.as_ref())
             .map(|c| c.image.as_str())
-            && penta_plugins::runner::validate_oci_image_ref(image).is_err()
+            && plugins::runner::validate_oci_image_ref(image).is_err()
         {
             notes.push(format!(
                 "Left out the registry entry \"{}\": its container image is not a pinned image reference.",

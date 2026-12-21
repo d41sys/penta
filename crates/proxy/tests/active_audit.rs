@@ -1,0 +1,299 @@
+//! Active audit engine against an in-process app with deliberately flawed endpoints.
+
+use std::net::SocketAddr;
+
+use bytes::Bytes;
+use domain::{HeaderList, WorkspaceStore};
+use http_body_util::Full;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use policy::{EgressPacer, NoiseProfile, PaceConfig, ScopePolicy};
+use proxy::active::{
+    ActiveAuditConfig, AuditEvent, AuditRequest, CheckId, InsertionKind, run_active_audit,
+};
+use proxy::audit_config::AuditStrategy;
+use proxy::intruder::{AttackContext, AttackControl};
+use tokio::net::TcpListener;
+
+fn query_value(query: &str, key: &str) -> String {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Route table of the test app. Each handler simulates one class of flaw (or none).
+fn respond(path: &str, query: &str) -> (u16, Vec<(&'static str, String)>, String) {
+    let html = ("Content-Type", "text/html".to_string());
+    match path {
+        "/item" => {
+            let id = query_value(query, "id");
+            if id.matches('\'').count() % 2 == 1 || id.ends_with('"') || id.ends_with('\\') {
+                return (
+                    500,
+                    vec![html],
+                    "You have an error in your SQL syntax near ''".into(),
+                );
+            }
+            if id.ends_with(" AND 7=8") {
+                return (200, vec![html], "<p>no rows</p>".into());
+            }
+            (
+                200,
+                vec![html],
+                format!(
+                    "<p>item row: widget, price 10, stock 42 ({})</p>",
+                    html_escape(&id)
+                ),
+            )
+        }
+        "/search" => {
+            let q = query_value(query, "q");
+            (
+                200,
+                vec![html],
+                format!("<html><p>Results for {q}</p></html>"),
+            )
+        }
+        "/view" => {
+            let file = query_value(query, "file");
+            let body = if file.contains("etc/passwd") {
+                "root:x:0:0:root:/root:/bin/bash\n".to_string()
+            } else {
+                "document body".to_string()
+            };
+            (200, vec![("Content-Type", "text/plain".into())], body)
+        }
+        "/go" => (
+            302,
+            vec![("Location", query_value(query, "next"))],
+            String::new(),
+        ),
+        "/greet" => {
+            let name = query_value(query, "name").replace("{{7*191}}", "1337");
+            (
+                200,
+                vec![html],
+                format!("<p>Hello {}</p>", html_escape(&name)),
+            )
+        }
+        "/ping" => {
+            let host = query_value(query, "host");
+            let out = if host.contains("echo pnt$((7*191))") {
+                "pnt1337"
+            } else {
+                "1 packet"
+            };
+            (200, vec![("Content-Type", "text/plain".into())], out.into())
+        }
+        _ => {
+            let name = query_value(query, "name");
+            (200, vec![html], format!("<p>Hi {}</p>", html_escape(&name)))
+        }
+    }
+}
+
+async fn start_app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    // Simulated time-based flaw: a MySQL-style sleep in `id` delays the reply.
+                    if req.uri().path() == "/slow"
+                        && query_value(req.uri().query().unwrap_or(""), "id").contains("SLEEP(2)")
+                    {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    let (status, headers, body) =
+                        respond(req.uri().path(), req.uri().query().unwrap_or(""));
+                    let mut builder = Response::builder().status(status);
+                    for (k, v) in headers {
+                        builder = builder.header(k, v);
+                    }
+                    Ok::<_, hyper::Error>(
+                        builder
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    Ok(addr)
+}
+
+fn get(url: String) -> AuditRequest {
+    AuditRequest {
+        method: "GET".into(),
+        url,
+        headers: HeaderList::new(),
+        body: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn active_audit_finds_each_flaw_and_stays_quiet_on_the_safe_endpoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let addr = start_app().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::new(PaceConfig {
+        requests_per_second: 10_000.0,
+        burst: 10_000.0,
+    });
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let requests: Vec<AuditRequest> = [
+        "/item?id=7",
+        "/search?q=shoes",
+        "/view?file=report.pdf",
+        "/go?next=/home",
+        "/greet?name=ann",
+        "/ping?host=localhost",
+        "/safe?name=ann",
+    ]
+    .iter()
+    .map(|p| get(format!("http://{addr}{p}")))
+    .collect();
+    let cfg = ActiveAuditConfig {
+        strategy: AuditStrategy::Fast,
+        test_headers: Vec::new(),
+        ..ActiveAuditConfig::default()
+    };
+    let mut streamed = 0usize;
+    let report = run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |event| {
+        if matches!(event, AuditEvent::Issue { .. }) {
+            streamed += 1;
+        }
+    })
+    .await;
+
+    assert_eq!(report.error, None);
+    assert_eq!(report.items_done, requests.len());
+    let mut found: Vec<(String, CheckId, String)> = report
+        .issues
+        .iter()
+        .filter(|i| i.insertion_point.kind == InsertionKind::Query)
+        .map(|i| {
+            let path = url::Url::parse(&i.url)
+                .map(|u| u.path().to_string())
+                .unwrap_or_default();
+            (path, i.check, i.insertion_point.name.clone())
+        })
+        .collect();
+    found.sort();
+    let mut expected = vec![
+        ("/item".to_string(), CheckId::SqlError, "id".to_string()),
+        ("/item".into(), CheckId::SqlBoolean, "id".into()),
+        ("/search".into(), CheckId::XssReflected, "q".into()),
+        ("/view".into(), CheckId::PathTraversal, "file".into()),
+        ("/go".into(), CheckId::OpenRedirect, "next".into()),
+        ("/greet".into(), CheckId::TemplateInjection, "name".into()),
+        ("/ping".into(), CheckId::CommandInjection, "host".into()),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+    assert!(report.issues.iter().all(|i| !i.url.contains("/safe")));
+    assert_eq!(streamed, report.issues.len());
+
+    // Every issue is stored as a finding that points at scanner proof traffic. SQL injection
+    // found by two techniques on one parameter is one finding (same weakness, same place).
+    let findings = store.list_findings()?;
+    let mut ids = std::collections::BTreeSet::new();
+    for issue in &report.issues {
+        let id = issue.finding_id.as_deref().ok_or("issue not persisted")?;
+        let finding = findings
+            .iter()
+            .find(|f| f.id == id)
+            .ok_or("finding missing")?;
+        let proof = store
+            .get_traffic_by_id(finding.traffic_id.ok_or("no proof traffic")?)?
+            .ok_or("proof traffic not recorded")?;
+        assert_eq!(proof.tool, domain::TrafficTool::Scanner);
+        ids.insert(id.to_string());
+    }
+    assert_eq!(ids.len(), expected.len() - 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn out_of_scope_requests_are_never_sent() -> Result<(), Box<dyn std::error::Error>> {
+    let addr = start_app().await?;
+    let policy = ScopePolicy::new(vec!["example.invalid".into()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let report = run_active_audit(
+        &[get(format!("http://{addr}/item?id=7"))],
+        &ActiveAuditConfig::default(),
+        ctx,
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    assert_eq!(report.requests_sent, 0);
+    assert!(report.issues.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn time_delay_is_confirmed_against_a_zero_delay_control()
+-> Result<(), Box<dyn std::error::Error>> {
+    let addr = start_app().await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let cfg = ActiveAuditConfig {
+        checks: vec![CheckId::SqlTime],
+        test_headers: Vec::new(),
+        time_delay_secs: 2,
+        ..ActiveAuditConfig::default()
+    };
+    let requests = [
+        get(format!("http://{addr}/slow?id=7")),
+        get(format!("http://{addr}/safe?name=ann")),
+    ];
+    let report = run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await;
+    let hits: Vec<(&str, &str)> = report
+        .issues
+        .iter()
+        .map(|i| (i.url.as_str(), i.insertion_point.name.as_str()))
+        .collect();
+    let slow_url = format!("http://{addr}/slow?id=7");
+    assert_eq!(hits, [(slow_url.as_str(), "id")]);
+    assert_eq!(report.issues[0].traffic_ids.len(), 3);
+    Ok(())
+}

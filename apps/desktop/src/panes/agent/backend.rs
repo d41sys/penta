@@ -1,7 +1,7 @@
 //! The providers a chat can use, as the picker shows them, and what a provider's failure
 //! means in words that say what to do.
 
-use penta_agent::LlmProviderKind;
+use agent::LlmProviderKind;
 
 use super::model::Backend;
 use super::settings::{AcpAgentConfig, AgentSettingsView, DetectedAgent, LlmKind};

@@ -1,0 +1,28 @@
+[package]
+name = "ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Penta's design system on the Weft GPU UI engine: tokens, text roles, themes and the components every pane is built from."
+
+[dependencies]
+weft.workspace = true
+# Toolbars measure their words with the fonts Weft draws them with.
+weft-text.workspace = true
+# A plugin's validated UI tree is drawn with the same components as a built-in pane.
+protocol = { path = "../protocol" }
+# The wheel is scaled by the rendering preferences' ranges.
+settings = { path = "../settings" }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

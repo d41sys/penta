@@ -1,0 +1,40 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native cross-OS CLI for the Penta zero-bloat AI red-team workspace."
+
+[[bin]]
+name = "cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+agent = { path = "../../crates/agent" }
+domain = { path = "../../crates/domain" }
+host = { path = "../../crates/host" }
+lab = { path = "../../crates/lab" }
+os = { path = "../../crates/os" }
+plugins = { path = "../../crates/plugins" }
+policy = { path = "../../crates/policy" }
+protect = { path = "../../crates/protect" }
+protocol = { path = "../../crates/protocol" }
+proxy = { path = "../../crates/proxy" }
+re = { path = "../../crates/re" }
+remote = { path = "../../crates/remote" }
+settings = { path = "../../crates/settings" }
+workflow = { path = "../../crates/workflow" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+tar.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

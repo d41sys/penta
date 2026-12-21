@@ -6,13 +6,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use penta_core::{CustomToolRecord, HeaderList};
-use penta_plugins::{
+use domain::{CustomToolRecord, HeaderList};
+use plugins::{
     CustomToolDryRunResult, CustomToolTemplate, MAX_CUSTOM_TOOL_OUTPUT_BYTES, dry_run_custom_tool,
     validate_params_against_schema,
 };
-use penta_policy::{PolicyDecision, SandboxProfile, parse_shell_commands, run_sandboxed_command};
-use penta_proxy::{ReplayOptions, ReplayRequest, replay_with_options};
+use policy::{PolicyDecision, SandboxProfile, parse_shell_commands, run_sandboxed_command};
+use proxy::{ReplayOptions, ReplayRequest, replay_with_options};
 use serde_json::{Value, json};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
@@ -22,7 +22,7 @@ use crate::App;
 use crate::backend::approval_gate;
 use crate::host::{Host, now_ms};
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
 
 const CUSTOM_TOOL_TIMEOUT_SECS: u64 = 15;
 const MAX_DISPLAY_OUTPUT_CHARS: usize = 8 * 1024;
@@ -757,7 +757,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             "",
             ui::field(cx, "tools-ct-name", "Name", st.ct_name.as_str())
                 .placeholder("Tool name")
-                .on_change(|app, _, v| app.tools.ct_name = v)
+                .on_change(|app: &mut App, _, v| app.tools.ct_name = v)
                 .build(cx)
                 .w(field_w),
         ),
@@ -774,7 +774,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 st.ct_description.as_str(),
             )
             .placeholder("What it does")
-            .on_change(|app, _, v| app.tools.ct_description = v)
+            .on_change(|app: &mut App, _, v| app.tools.ct_description = v)
             .build(cx)
             .w(field_w),
         ),
@@ -788,7 +788,9 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .options(["HTTP", "Command"])
                 .selected(Some(st.ct_kind_idx))
                 .open(st.open_menu == Some(OpenMenu::CustomKind))
-                .on_open(|app, open| app.tools.open_menu = open.then_some(OpenMenu::CustomKind))
+                .on_open(|app: &mut App, open| {
+                    app.tools.open_menu = open.then_some(OpenMenu::CustomKind)
+                })
                 .on_choose(|app, idx| {
                     app.tools.ct_kind_idx = idx;
                     app.tools.ct_dry_run = None;
@@ -809,7 +811,9 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .options(HTTP_METHODS)
                 .selected(Some(st.ct_method_idx))
                 .open(st.open_menu == Some(OpenMenu::HttpMethod))
-                .on_open(|app, open| app.tools.open_menu = open.then_some(OpenMenu::HttpMethod))
+                .on_open(|app: &mut App, open| {
+                    app.tools.open_menu = open.then_some(OpenMenu::HttpMethod)
+                })
                 .on_choose(|app, idx| {
                     app.tools.ct_method_idx = idx;
                     app.tools.open_menu = None;
@@ -851,7 +855,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         } else {
             "curl -sI {{url}}"
         })
-        .on_change(|app, _, v| app.tools.ct_target = v)
+        .on_change(|app: &mut App, _, v| app.tools.ct_target = v)
         .build(cx)
         .w_full(),
     )];
@@ -1027,7 +1031,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .child(el().grow(1.0))
                     .child(
                         ui::button(cx, "tools-ct-clear-out", "Clear", Kind::Ghost)
-                            .on_press(|app, _| app.tools.ct_exec_result = None)
+                            .on_press(|app: &mut App, _| app.tools.ct_exec_result = None)
                             .build(cx),
                     ),
                 ui::code_view("tools-ct-output", out_text, version)
@@ -1076,7 +1080,7 @@ fn run_tone(res: &CustomToolRunOutput) -> Tone {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use penta_policy::ScopePolicy;
+    use policy::ScopePolicy;
     #[test]
     fn an_http_error_status_is_not_shown_as_success() {
         let run = |status_code, exit_code| CustomToolRunOutput {

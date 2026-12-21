@@ -9,7 +9,7 @@ use std::rc::Rc;
 use weft::{Act, Align, Cx, El, KeyEvent, Role, ScrollState, col, list};
 
 use crate::App;
-use crate::ui::{self, grid};
+use ui::{self, grid};
 
 /// Builds the head row of a table for the frame.
 pub(super) type HeadFn = Rc<dyn Fn(&App, &Cx) -> El<App>>;

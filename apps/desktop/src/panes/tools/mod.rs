@@ -13,23 +13,23 @@ mod registry;
 
 use std::collections::HashMap;
 
-use penta_core::CustomToolRecord;
-use penta_plugins::{
+use ::plugins::{
     CustomToolDryRunResult, CustomToolTemplate, DomainSuiteMeta, RemoteMcpProbeResult,
     RemoteMcpServerConfig,
 };
-use penta_policy::PolicyDecision;
+use domain::CustomToolRecord;
+use policy::PolicyDecision;
 use weft::kit::Tone;
 use weft::md::Markdown;
 use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::{Pane, notes};
-use crate::ui::{self, Size};
+use ui::{self, Size};
 
 use custom::{CustomToolRunOutput, PendingCustomApproval};
 use mcp::load_remote_mcp_servers;
-pub use registry::{LoadedPlugin, load_registry_plugins, resolve_registry_path};
+pub use registry::{LoadedPlugin, load_registry_plugins, resolve_penta_cli, resolve_registry_path};
 pub use registry::{find_on_path, is_binary_on_path};
 
 const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
@@ -425,7 +425,7 @@ fn refresh_lab_status(app: &mut App) {
 // ---- View --------------------------------------------------------------------------------
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("tools-subtab", ToolsTab::LABELS, app.tools.tab.index())
 }
 

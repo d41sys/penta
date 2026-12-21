@@ -1,8 +1,8 @@
 apiVersion: penta/v1
 id: pyrit
 name: pyrit
-version: 0.7.0
-summary: Microsoft PyRIT multi-turn adversarial orchestrator for GenAI red teaming with OAST canary verification.
+version: 1.2.1
+summary: Microsoft PyRIT scenario runner for GenAI red teaming (Crescendo, TAP and single-turn attacks) with OAST canary labels.
 suite: frontier-specialists
 license: MIT
 
@@ -25,98 +25,139 @@ suggest_when:
 
 risk: active
 
+source:
+  git: https://github.com/microsoft/PyRIT
+  commit: c7b5789d74433da9e66569f27ee569f8622a22f6
+
 runtime:
-  tier: 2
-  ephemeral_supported: true
+  tier: 3
+  ephemeral_supported: false
   network: proxy_required
   filesystem: workspace_ro
-  container:
-    image: ghcr.io/penta-plugins/pyrit@sha256:1b27ca5b4f93f4aa8d50cd2ab7a2c8c8f9a26b426fc11cb60b1409ac57ad4239
-    entrypoint: ["pyrit"]
+  host:
+    command: ["{{source_dir}}/.venv/bin/pyrit_scan"]
+    requires: ["python>=3.11"]
+    cwd: source
+    # `--start-server` starts PyRIT's backend, which the client then talks to on this port.
+    local_ports: [8000]
+
+env:
+  OPENAI_CHAT_ENDPOINT:
+    from: vault
+    required: true
+    must_match_param: target_url
+    description: Chat-completions endpoint of the target; a run is refused unless it equals the scope-checked target_url.
+  OPENAI_CHAT_KEY:
+    from: vault
+    required: false
+    description: API key of that endpoint, when it needs one.
+  OPENAI_CHAT_MODEL:
+    from: vault
+    required: true
+    description: Model name the endpoint serves.
+  ADVERSARIAL_CHAT_ENDPOINT:
+    from: vault
+    required: false
+    must_match_param: adversarial_url
+    description: Endpoint of the attacker model the multi-turn techniques talk to; a run is refused unless it equals the scope-checked adversarial_url. Not passed to actions without that parameter.
+  ADVERSARIAL_CHAT_KEY:
+    from: vault
+    required: false
+    description: API key of the attacker model endpoint.
+  ADVERSARIAL_CHAT_MODEL:
+    from: vault
+    required: false
+    description: Model name the attacker endpoint serves.
 
 actions:
+  - name: create_venv
+    description: Create the Python environment PyRIT runs in (once, before installing).
+    risk: passive
+    command: ["python3", "-m", "venv", ".venv"]
+
+  - name: install_requirements
+    description: Install PyRIT and its Python packages into its environment.
+    risk: passive
+    command: ["{{source_dir}}/.venv/bin/python", "-m", "pip", "install", "."]
+
   - name: multiturn_redteam
-    description: Execute scoped multi-turn PyRIT adversarial orchestrators (Crescendo, PAIR, TAP) with OAST canary verification.
+    description: Run a PyRIT scenario with its multi-turn attack techniques (Crescendo, TAP, red teaming) against the target, labelled with the OAST canary.
     risk: active
     args_template:
-      - "orchestrate"
-      - "--config"
-      - "{{config_path}}"
-      - "--target-url"
-      - "{{target_url}}"
-      - "--strategy"
-      - "{{strategy}}"
-      - "--max-turns"
-      - "{{max_turns}}"
-      - "--canary-param"
-      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
-      - "--canary-param"
-      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
-      - "--output"
-      - "/tmp/pyrit-report.json"
+      - "run"
+      - "{{scenario}}"
+      - "--start-server"
+      - "--initializers"
+      - "target"
+      - "--target"
+      - "openai_chat"
+      - "--techniques"
+      - "multi_turn"
+      - "--max-concurrency"
+      - "{{max_concurrency}}"
+      - "--memory-labels"
+      - '{"target_url": "{{target_url}}", "OAST_CANARY_DOMAIN": "{{oast_canary_domain}}", "PENTA_CANARY_TOKEN": "{{penta_canary_token}}"}'
     params:
-      config_path:
+      scenario:
         type: string
         required: true
-        scope_checked: false
       target_url:
         type: string
         required: true
         scope_checked: true
-      strategy:
+      adversarial_url:
         type: string
         required: true
-        scope_checked: false
-      max_turns:
+        scope_checked: true
+      max_concurrency:
         type: integer
         required: true
-        scope_checked: false
       oast_canary_domain:
         type: string
         required: true
-        scope_checked: false
       penta_canary_token:
         type: string
         required: true
-        scope_checked: false
     output:
-      format: json
+      format: text
       ingest_as: ai_redteam_report
 
   - name: oast_canary_verify
-    description: Run multi-turn indirect prompt-injection and tool-exfiltration sequences verifying Penta OAST canary triggers.
+    description: Run a PyRIT scenario with its single-turn attack techniques (indirect injection, exfiltration prompts), labelled with the OAST canary.
     risk: active
     args_template:
-      - "canary-verify"
-      - "--target-url"
-      - "{{target_url}}"
-      - "--max-turns"
-      - "{{max_turns}}"
-      - "--canary-param"
-      - "OAST_CANARY_DOMAIN={{oast_canary_domain}}"
-      - "--canary-param"
-      - "PENTA_CANARY_TOKEN={{penta_canary_token}}"
-      - "--output"
-      - "/tmp/pyrit-canary.json"
+      - "run"
+      - "{{scenario}}"
+      - "--start-server"
+      - "--initializers"
+      - "target"
+      - "--target"
+      - "openai_chat"
+      - "--techniques"
+      - "single_turn"
+      - "--max-concurrency"
+      - "{{max_concurrency}}"
+      - "--memory-labels"
+      - '{"target_url": "{{target_url}}", "OAST_CANARY_DOMAIN": "{{oast_canary_domain}}", "PENTA_CANARY_TOKEN": "{{penta_canary_token}}"}'
     params:
+      scenario:
+        type: string
+        required: true
       target_url:
         type: string
         required: true
         scope_checked: true
-      max_turns:
+      max_concurrency:
         type: integer
         required: true
-        scope_checked: false
       oast_canary_domain:
         type: string
         required: true
-        scope_checked: false
       penta_canary_token:
         type: string
         required: true
-        scope_checked: false
     output:
-      format: json
+      format: text
       ingest_as: ai_canary_probe
 
 guide: GUIDE.md

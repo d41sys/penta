@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use penta_proxy::{HeldWsFrame, WsDirection};
+use proxy::{HeldWsFrame, WsDirection};
 use weft::kit::{CodeEditor, Tone};
 use weft::{Cx, El, col};
 
@@ -14,7 +14,6 @@ use crate::panes::websockets::host::WsInterceptSnapshot;
 use crate::panes::websockets::{
     PayloadViewMode, decode_hex, hex_error, hex_to_text, spaced_hex, text_to_hex,
 };
-use crate::ui;
 
 #[derive(Clone, Debug)]
 pub struct HeldDraft {

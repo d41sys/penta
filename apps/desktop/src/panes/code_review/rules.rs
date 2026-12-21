@@ -28,7 +28,7 @@ pub(super) fn extract_and_correlate_routes_action(app: &mut App) {
                         .unwrap_or_default();
                     (graph, traffic)
                 } else {
-                    (penta_core::AssetGraph::default(), Vec::new())
+                    (domain::AssetGraph::default(), Vec::new())
                 };
                 let index = correlate_routes_with_blackbox(&routes, &graph, &traffic);
                 Ok::<_, String>((canonical_root, routes, index))
@@ -122,7 +122,7 @@ pub(super) const ROUTE_COLS: [grid::Col<'static>; 5] = [
 ];
 
 pub(super) fn routes_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let t = cx.theme();
     let st = &app.code_review;
     if st.routes_busy {
@@ -298,7 +298,7 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(SEVERITY_OPTIONS.map(ui::text::capitalize))
                     .selected(Some(st.variant_severity_idx))
                     .open(st.variant_severity_open)
-                    .on_open(|s, open| s.code_review.variant_severity_open = open)
+                    .on_open(|s: &mut App, open| s.code_review.variant_severity_open = open)
                     .on_choose(|s, idx| s.code_review.variant_severity_idx = idx)
                     .build(cx),
             ),
@@ -312,7 +312,7 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .options(SINK_KIND_OPTIONS)
                     .selected(Some(st.variant_sink_idx))
                     .open(st.variant_sink_open)
-                    .on_open(|s, open| s.code_review.variant_sink_open = open)
+                    .on_open(|s: &mut App, open| s.code_review.variant_sink_open = open)
                     .on_choose(|s, idx| s.code_review.variant_sink_idx = idx)
                     .build(cx),
             ),
@@ -421,7 +421,7 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         RulesView::Variant => 1,
         RulesView::Routes => 2,
     }))
-    .on_select(|s, _, i| {
+    .on_select(|s: &mut App, _, i| {
         s.code_review.rules_view = match i {
             1 => RulesView::Variant,
             2 => RulesView::Routes,
@@ -474,6 +474,9 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
     }
 }
 
+/// The widest a rule's explanation runs: a line a person reads in one sweep.
+const RULE_WORDS_W: f32 = 720.0;
+
 const RULE_COLS: [grid::Col<'static>; 4] = [
     grid::Col::fill("Rule", 140.0),
     grid::Col::text("Severity", 88.0),
@@ -484,16 +487,16 @@ const RULE_COLS: [grid::Col<'static>; 4] = [
 /// The rules the scan runs, each with what it covers and its limits.
 fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let st = &app.code_review;
-    let rows = penta_core::review::RULES
+    let rows = domain::review::RULES
         .iter()
         .enumerate()
         .map(|(i, r)| {
             let kind = match r.kind {
-                penta_core::review::RuleKind::Pattern => "Pattern",
-                penta_core::review::RuleKind::Taint => "Taint",
-                penta_core::review::RuleKind::Diff => "Diff",
+                domain::review::RuleKind::Pattern => "Pattern",
+                domain::review::RuleKind::Taint => "Taint",
+                domain::review::RuleKind::Diff => "Diff",
             };
             grid::Table::new(&ink, &RULE_COLS)
                 .row(
@@ -519,7 +522,7 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
         "Built-in rules",
         vec![ui::text::caption(
             t,
-            ui::count_label(penta_core::review::RULES.len(), "rule", "rules"),
+            ui::count_label(domain::review::RULES.len(), "rule", "rules"),
         )],
         grid::Table::new(&ink, &RULE_COLS).list(
             cx,
@@ -529,14 +532,49 @@ fn builtin_view(app: &App, cx: &Cx, _size: Size) -> El<App> {
             None,
         ),
     );
-    let detail = match penta_core::review::RULES.get(st.selected_rule) {
-        Some(r) => ui::strip(cx, "code-review-rule-detail")
-            .child(ui::text::data(t, r.id.to_string()))
-            .child(ui::text::label(t, format!("Languages: {}", r.languages)))
-            .child(ui::text::label(t, "What it finds"))
-            .child(ui::text::body(t, r.what.to_string()))
-            .child(ui::text::label(t, "What it does not see"))
-            .child(ui::text::body(t, r.limits.to_string())),
+    let detail = match domain::review::RULES.get(st.selected_rule) {
+        // The rule's name and level lead, its id and languages under them; then the two
+        // answers, each a named block of a readable width.
+        Some(r) => {
+            let block = |name: &str, words: &str| {
+                col()
+                    .w_full()
+                    .max_w(RULE_WORDS_W)
+                    .gap(space::XXS)
+                    .child(ui::text::body_strong(t, name.to_string()))
+                    .child(ui::text::body(t, words.to_string()))
+            };
+            ui::strip(cx, "code-review-rule-detail")
+                .gap(space::MD)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::XS)
+                        .child(ui::strip_head(
+                            cx,
+                            vec![
+                                ui::text::title(t, r.title.to_string()).min_w(0.0),
+                                ui::tag(
+                                    cx,
+                                    viewer::level_word(r.level),
+                                    viewer::level_tone(r.level),
+                                ),
+                            ],
+                            Vec::new(),
+                        ))
+                        .child(
+                            weft::row()
+                                .w_full()
+                                .gap(space::SM)
+                                .align(weft::Align::Center)
+                                .child(ui::text::data_muted(t, r.id.to_string()))
+                                .child(ui::text::data_muted(t, r.cwe.to_string()))
+                                .child(ui::text::label(t, r.languages.to_string())),
+                        ),
+                )
+                .child(block("What it finds", r.what))
+                .child(block("What it does not see", r.limits))
+        }
         None => ui::strip(cx, "code-review-rule-detail"),
     };
     let detail = ui::region(
@@ -647,7 +685,7 @@ fn opengrep_strip(app: &App, cx: &Cx) -> El<App> {
         .review
         .items
         .iter()
-        .filter(|i| i.f.engine == penta_core::review::Engine::Opengrep && !i.fixed)
+        .filter(|i| i.f.engine == domain::review::Engine::Opengrep && !i.fixed)
         .count();
     let mut strip = ui::strip(cx, "code-review-opengrep").child(ui::text::caption(
         t,

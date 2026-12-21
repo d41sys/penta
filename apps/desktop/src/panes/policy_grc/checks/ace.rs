@@ -12,7 +12,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(ACE_SCENARIO_LABELS)
         .selected(Some(st.ace_scenario_idx))
         .open(st.ace_scenario_open)
-        .on_open(|s, open| s.policy_grc.checks.ace_scenario_open = open)
+        .on_open(|s: &mut App, open| s.policy_grc.checks.ace_scenario_open = open)
         .on_choose(apply_ace_scenario_preset)
         .max_w(200.0)
         .build(cx);
@@ -38,7 +38,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(ACE_METHODS)
         .selected(Some(st.ace_method_idx))
         .open(st.ace_method_open)
-        .on_open(|s, open| s.policy_grc.checks.ace_method_open = open)
+        .on_open(|s: &mut App, open| s.policy_grc.checks.ace_method_open = open)
         .on_choose(|s, idx| s.policy_grc.checks.ace_method_idx = idx)
         .max_w(120.0)
         .build(cx);

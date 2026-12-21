@@ -1,0 +1,12 @@
+{"host":"timoxa5651.example.com","input":"example.com","source":"anubis"}
+{"host":"dockedferret8001.example.com","input":"example.com","source":"anubis"}
+{"host":"ekoz.example.com","input":"example.com","source":"anubis"}
+{"host":"autoblogs.example.com","input":"example.com","source":"crtname"}
+{"host":"softua61.example.com","input":"example.com","source":"crtname"}
+{"host":"oleg.derimedved.example.com","input":"example.com","source":"crtname"}
+{"host":"emudhra-lab.example.com","input":"example.com","source":"scanmalware"}
+{"host":"mail.example.com","input":"example.com","source":"scanmalware"}
+{"host":"www.example.com","input":"example.com","source":"shodanct"}
+{"host":"azen204817e.example.com","input":"example.com","source":"subdomaincenter"}
+{"host":"panwis.example.com","input":"example.com","source":"subdomaincenter"}
+{"host":"gwcjqbglc.example.com","input":"example.com","source":"subdomaincenter"}

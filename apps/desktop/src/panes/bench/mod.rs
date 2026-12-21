@@ -19,7 +19,6 @@ mod cases;
 mod compare;
 mod inspect;
 mod launch;
-mod run;
 mod runs;
 mod stats;
 mod store;
@@ -30,12 +29,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use penta_workflow::{BenchManifest, BenchRun, ImportFormat, ImportReport};
 use weft::{Act, Cx, El, col};
+use workflow::{BenchManifest, BenchRun, ImportFormat, ImportReport};
 
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Size};
+use ui::{self, Size};
 
 const TAB_LABELS: [&str; 4] = ["Runs", "Cases", "Compare", "Inspect AI"];
 
@@ -92,7 +91,7 @@ impl Drop for Running {
 struct Imported {
     pub manifest: Arc<BenchManifest>,
     pub format: ImportFormat,
-    pub skipped: Vec<penta_workflow::SkippedItem>,
+    pub skipped: Vec<workflow::SkippedItem>,
     pub view_only: usize,
     pub truncated: bool,
 }
@@ -177,10 +176,10 @@ impl State {
     fn push_run(&mut self, mut run: BenchRun) -> u64 {
         self.next_id += 1;
         run.id = self.next_id;
-        store::fit_transcripts(&mut run);
+        workflow::fit_transcripts(&mut run);
         let id = run.id;
         self.runs.push(run);
-        if self.runs.len() > store::MAX_RUNS {
+        if self.runs.len() > workflow::MAX_RUNS {
             self.runs.remove(0);
         }
         self.choose_run(id);
@@ -218,7 +217,7 @@ pub fn opened(app: &mut App, _act: &mut Act) {
 }
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections("bench-tabs", TAB_LABELS, app.bench.tab.index())
 }
 

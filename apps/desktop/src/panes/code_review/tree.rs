@@ -34,7 +34,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             LeftList::Files => 0,
             LeftList::Findings => 1,
         }))
-        .on_select(|s, _, i| {
+        .on_select(|s: &mut App, _, i| {
             s.code_review.review.left = if i == 1 {
                 LeftList::Findings
             } else {
@@ -87,7 +87,7 @@ fn filters(app: &App, cx: &Cx) -> El<App> {
         .options(StateFilter::ALL.map(StateFilter::label))
         .selected(StateFilter::ALL.iter().position(|f| *f == r.state_filter))
         .open(r.state_open)
-        .on_open(|s, open| s.code_review.review.state_open = open)
+        .on_open(|s: &mut App, open| s.code_review.review.state_open = open)
         .on_choose(|s, i| {
             if let Some(f) = StateFilter::ALL.get(i) {
                 s.code_review.review.state_filter = *f;
@@ -216,6 +216,18 @@ fn tree_row(app: &App, cx: &Cx, i: usize, tr: &TreeRow) -> El<App> {
         .align(Align::Center)
         .child(el().w(f32::from(tr.depth) * INDENT).shrink(0.0))
         .child(chevron.shrink(0.0))
+        // A folder and a file are told apart by a glyph as well as by the weight of the name.
+        .child(
+            weft::icon(if tr.dir {
+                Builtin::Folder
+            } else {
+                Builtin::File
+            })
+            .size(14.0)
+            .color(t.colors.text_muted)
+            .el()
+            .shrink(0.0),
+        )
         .child(
             grid::mono(
                 &ink,

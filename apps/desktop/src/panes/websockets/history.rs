@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use penta_core::store::WsFrameAnnotation;
-use penta_core::{TrafficTool, WebSocketFrameRecord, WsConnectionRecord};
-use penta_proxy::{WsSecurityFinding, WsSecuritySeverity};
+use domain::store::WsFrameAnnotation;
+use domain::{TrafficTool, WebSocketFrameRecord, WsConnectionRecord};
+use proxy::{WsSecurityFinding, WsSecuritySeverity};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, Role, TextAlign, col, el, list, row};
 
@@ -22,9 +22,9 @@ use crate::host::Host;
 use crate::panes::Pane;
 use crate::panes::editor::view::{self as message_view, DetailView as PayloadView, Keys, Mode};
 use crate::panes::message::{self, Message, Part};
-use crate::theme;
-use crate::ui::grid::{self, Col, Table};
-use crate::ui::{self, FadeScroll, Kind, Size, Tokens, space, text as role};
+use ui::grid::{self, Col, Table};
+use ui::theme;
+use ui::{self, FadeScroll, Kind, Size, Tokens, space, text as role};
 
 /// The setting that holds whether messages wrap: the message viewer's, shared by every tool.
 const WRAP_KEY: &str = "message.wrap";
@@ -813,7 +813,7 @@ fn table_list(
 }
 
 fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let s = &app.websockets.history;
     if let Some(e) = &s.conns_error {
         return empty(
@@ -881,7 +881,7 @@ fn connections(app: &App, cx: &Cx, width: f32) -> El<App> {
 }
 
 fn frames(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let s = &app.websockets.history;
     if s.selected_connection.is_none() && !s.no_connection {
         return empty(

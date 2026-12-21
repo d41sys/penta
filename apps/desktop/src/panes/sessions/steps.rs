@@ -3,8 +3,8 @@
 //! request it sends and its token source on the shared rules form (`panes::filter_form`),
 //! hung under its row.
 
-use penta_proxy::TokenExtractor;
-use penta_proxy::session_rules::{LoginStep, SessionAction};
+use proxy::TokenExtractor;
+use proxy::session_rules::{LoginStep, SessionAction};
 use weft::{Builtin, Cx, El, row};
 
 use super::editor::text_line;
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::App;
 use crate::panes::filter_form::{Form, line};
-use crate::ui::{self, grid, space};
+use ui::{self, grid, space};
 
 /// The panel's width: wide enough for the form's label column beside its controls.
 const PANEL_W: f32 = 600.0;

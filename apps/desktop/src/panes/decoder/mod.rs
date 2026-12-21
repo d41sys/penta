@@ -6,18 +6,16 @@ mod forge;
 mod jwt;
 mod pipeline;
 
-use penta_proxy::decoder::is_printable_text;
-use penta_proxy::decoder_crypto::{AesMode, HmacAlgorithm, Sha3Bits};
-use penta_proxy::{
-    DecoderBytes, DecoderPipelineResult, DecoderStep, run_decoder_pipeline, smart_decode,
-};
+use proxy::decoder::is_printable_text;
+use proxy::decoder_crypto::{AesMode, HmacAlgorithm, Sha3Bits};
+use proxy::{DecoderBytes, DecoderPipelineResult, DecoderStep, run_decoder_pipeline, smart_decode};
 use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{Message, Part};
-use crate::ui::{self, Item, Kind, Size, Tokens, space};
+use ui::{self, Item, Kind, Size, Tokens, space};
 
 pub(crate) use jwt::set_jwt_input;
 
@@ -671,7 +669,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// The header's sub-tabs (`panes::subtabs`).
-pub fn subtabs(app: &App) -> Vec<super::SubTab> {
+pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
     super::sections(
         "decoder-tab",
         ["Pipeline", "JWT Workbench"],
@@ -911,7 +909,7 @@ mod tests {
         };
         receive(&mut app, &mut act, &msg, Part::Response);
         assert_eq!(app.decoder.tab, DecoderTab::Pipeline);
-        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Decoder);
+        assert_eq!(app.shell.tabs[app.shell.active].focus, Pane::Decoder.into());
         assert_eq!(app.decoder.input, "aGk=");
         assert_eq!(app.decoder.pipeline_result.final_output.0, b"hi");
 

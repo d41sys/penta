@@ -3,13 +3,13 @@
 //! (its proxy refuses to start while one is enabled), so it neither saves, tests nor deletes
 //! them.
 
-use penta_core::LuauHookRecord;
+use domain::LuauHookRecord;
 use weft::kit::{CodeEditor, Tone};
 use weft::{Cx, El, Role, col};
 
 use crate::App;
 use crate::panes::intercept::table::{W, cell, empty, fit, head, note, num, row_of, words};
-use crate::ui::{self, FadeScroll, Size, grid};
+use ui::{self, FadeScroll, Size, grid};
 
 #[derive(Default)]
 pub struct State {

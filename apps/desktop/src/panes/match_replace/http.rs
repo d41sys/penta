@@ -5,16 +5,14 @@
 
 use std::collections::BTreeMap;
 
-use penta_proxy::{
-    RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, validate_rewrite_rule,
-};
+use proxy::{RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, validate_rewrite_rule};
 use weft::kit::{Dialog, SwitchSize, Tone};
 use weft::{Align, Builtin, Cx, El, Role, col, el, row};
 
 use crate::App;
 use crate::panes::filter_form as ff;
 use crate::panes::intercept::table::{W, cell, data, empty, fit, head, note, row_of, words};
-use crate::ui::{self, FadeScroll, Kind as Button, Size, Tokens, grid, space, text as role};
+use ui::{self, FadeScroll, Kind as Button, Size, Tokens, grid, space, text as role};
 
 /// Placeholders the proxy fills itself (`BUILTIN_VARIABLES` in penta-proxy).
 const BUILTIN_VARIABLES: [&str; 4] = ["timestamp", "timestamp_ms", "uuid", "random"];
@@ -1026,7 +1024,7 @@ fn rule_row(app: &App, cx: &Cx, index: usize, rule: &RewriteRule, size: Size) ->
 /// The rules table, filtered by `query`; its empty state says how to fill it.
 pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
     let t = cx.theme();
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.match_replace.http;
     let mut region = col().key("intercept-rewrite").w_full().h_full();
     if !s.problems.is_empty() {

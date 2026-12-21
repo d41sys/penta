@@ -9,20 +9,19 @@
 
 use std::rc::Rc;
 
-use penta_proxy::TlsAssessment;
-use penta_workflow::crypto_inventory::{
-    AssetSource, Collected, CryptoAsset, build_cbom, collect, validate_cbom,
-};
+use proxy::TlsAssessment;
 use weft::kit::{MenuOption, Tone};
 use weft::{Cursor, Cx, El, col, row};
+use workflow::crypto_inventory::{
+    AssetSource, Collected, CryptoAsset, build_cbom, collect, validate_cbom,
+};
 
-use super::inset;
 use super::table::{Grid, grid};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{Col, Ink, Table};
-use crate::ui::tool::tone_ink;
-use crate::ui::{self, FadeScroll, Held, Item, Kind, grid as cells, space};
+use ui::grid::{Col, Ink, Table};
+use ui::tool::tone_ink;
+use ui::{self, FadeScroll, Held, Item, Kind, grid as cells, space};
 
 /// Newest exchanges read for their headers.
 pub(super) const MAX_EXCHANGES: usize = 5_000;
@@ -134,9 +133,8 @@ impl State {
 /// workspace has any. Held in memory; the CBOM cannot be saved from it.
 fn load_demo(app: &mut App) {
     let demo = super::samples::demo_tls_assessment(crate::host::now_ms());
-    let rows = penta_workflow::crypto_inventory::dedupe(
-        penta_workflow::crypto_inventory::assets_from_tls(&demo),
-    );
+    let rows =
+        workflow::crypto_inventory::dedupe(workflow::crypto_inventory::assets_from_tls(&demo));
     let st = &mut app.blue_crypto.inventory;
     st.demo = true;
     st.generation += 1;
@@ -203,8 +201,11 @@ fn table(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
     let t = cx.theme();
     let st = &app.blue_crypto.inventory;
     let count = st.shown.as_ref().map_or(0, |s| s.len());
-    let head =
-        Rc::new(move |_: &App, cx: &Cx| Table::new(&Ink::of(cx.theme()), &COLS).fit(width).head());
+    let head = Rc::new(move |_: &App, cx: &Cx| {
+        Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+            .fit(width)
+            .head()
+    });
     let chosen = st.chosen.and_then(|c| {
         st.shown
             .as_ref()
@@ -257,12 +258,29 @@ fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
             )])
             .build(t);
     };
+    // The asset's name leads, with its kind and whether it is weak; the facts follow it.
+    let mut lead = vec![
+        ui::tag(cx, a.kind.label().to_string(), Tone::Neutral),
+        ui::text::body_strong(t, a.name.clone())
+            .max_lines(1)
+            .min_w(0.0)
+            .tooltip(a.name.clone()),
+    ];
+    if a.weak.is_some() {
+        lead.push(ui::tag(cx, "Weak", Tone::Danger));
+    }
+    let actions = match a.source {
+        AssetSource::Traffic { traffic_id, .. } => vec![
+            ui::button(cx, "blue-crypto-inv-open", "Open exchange", Kind::Quiet)
+                .on_press(move |app: &mut App, act| open_exchange(app, act, traffic_id))
+                .build(cx),
+        ],
+        _ => Vec::new(),
+    };
     let mut facts = col()
         .key("blue-crypto-inv-facts")
         .w_full()
         .gap(space::XS)
-        .child(ui::form::fact(t, "Kind", a.kind.label().to_string()))
-        .child(ui::form::fact(t, "Name", a.name.clone()))
         .child(ui::form::fact(t, "Source", a.source.label()))
         .child(ui::form::fact(t, "Where", a.detail.clone()))
         .child(ui::form::fact(
@@ -276,23 +294,17 @@ fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
     if let Some(w) = &a.weak {
         facts = facts.child(ui::form::fact(t, "Weak", w.clone()));
     }
-    let mut body = col()
+    let body = col()
         .w_full()
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "blue-crypto-inv-detail-scroll", ui::Surface::Island)
-        .gap(space::SM)
-        .child(inset(cx, facts));
-    if let AssetSource::Traffic { traffic_id, .. } = a.source {
-        body = body.child(inset(
-            cx,
-            row().child(
-                ui::button(cx, "blue-crypto-inv-open", "Open exchange", Kind::Quiet)
-                    .on_press(move |app: &mut App, act| open_exchange(app, act, traffic_id))
-                    .build(cx),
-            ),
-        ));
-    }
+        .child(
+            ui::strip(cx, "blue-crypto-inv-chosen")
+                .gap(space::SM)
+                .child(ui::strip_head(cx, lead, actions))
+                .child(facts),
+        );
     ui::part("blue-crypto-inv-detail")
         .title("Detail")
         .body([body])

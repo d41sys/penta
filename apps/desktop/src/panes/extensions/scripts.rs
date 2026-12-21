@@ -80,7 +80,7 @@ pub(super) fn view_luau_scripts(app: &App, cx: &Cx, width: f32, size: Size) -> E
                 st.script_name.as_str(),
             )
             .placeholder("Script name")
-            .on_change(|app, _, v| app.extensions.script_name = v)
+            .on_change(|app: &mut App, _, v| app.extensions.script_name = v)
             .build(cx)
             .w(name_w),
             name_w,
@@ -93,7 +93,7 @@ pub(super) fn view_luau_scripts(app: &App, cx: &Cx, width: f32, size: Size) -> E
                 st.script_entry.as_str(),
             )
             .placeholder("run")
-            .on_change(|app, _, v| app.extensions.script_entry = v)
+            .on_change(|app: &mut App, _, v| app.extensions.script_entry = v)
             .build(cx)
             .w(88.0),
             88.0,
@@ -104,7 +104,7 @@ pub(super) fn view_luau_scripts(app: &App, cx: &Cx, width: f32, size: Size) -> E
                     .options(history_opts)
                     .selected(Some(st.script_history_idx))
                     .open(st.open_menu == Some(OpenMenu::ScriptHistory))
-                    .on_open(|app, open| {
+                    .on_open(|app: &mut App, open| {
                         app.extensions.open_menu = open.then_some(OpenMenu::ScriptHistory);
                     })
                     .on_choose(|app, idx| {

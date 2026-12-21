@@ -1,17 +1,28 @@
 [workspace]
 resolver = "2"
-exclude = ["apps/desktop"]
 members = [
-    "crates/penta-core",
-    "crates/penta-policy",
-    "crates/penta-protect",
-    "crates/penta-workflow",
-    "crates/penta-proxy",
-    "crates/penta-pty",
-    "crates/penta-plugins",
-    "crates/penta-agent",
-    "crates/penta-lab",
-    "crates/penta-cli",
+    "crates/protocol",
+    "crates/settings",
+    "crates/os",
+    "crates/domain",
+    "crates/policy",
+    "crates/protect",
+    "crates/workflow",
+    "crates/proxy",
+    "crates/pty",
+    "crates/re",
+    "crates/remote",
+    "crates/plugins",
+    "crates/agent",
+    "crates/lab",
+    "crates/host",
+    "crates/ui",
+    "crates/settings_ui",
+    "crates/workspace",
+    "apps/cli",
+    "apps/daemon",
+    "apps/desktop",
+    "xtask",
 ]
 
 [workspace.package]
@@ -21,6 +32,9 @@ license = "Apache-2.0"
 repository = "https://github.com/d41sys/penta"
 
 [workspace.dependencies]
+# The GPU UI engine the desktop app and its UI crates are drawn with; one pin for all of them.
+weft = { git = "https://github.com/d41sys/weft.git", rev = "d0884b45a3a101e5790b87b1d8d0cc212fe7c843", features = ["kit", "md"] }
+weft-text = { git = "https://github.com/d41sys/weft.git", rev = "d0884b45a3a101e5790b87b1d8d0cc212fe7c843" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: receipts hash f64 bits, so a report read back from JSON must parse to the same bits.
@@ -36,6 +50,7 @@ cap-std = "3"
 cap-primitives = "3"
 rand = "0.9"
 hex = "0.4"
+jsonschema = { version = "0.66", default-features = false }
 sha2 = "0.10"
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 base64 = "0.22"
@@ -73,6 +88,10 @@ x509-parser = "0.18"
 # Sigma rule parsing and evaluation for the Crypto and Blue Ops detection tests (MIT or Apache-2.0).
 sigma-rust = "0.7"
 proptest = "1"
+# The settings file is JSON with comments; edits made from the Settings pane keep the comments (MIT).
+jsonc-parser = { version = "0.34", features = ["serde", "cst"] }
+# Watches the settings file so an edit made in any editor applies at once (CC0-1.0).
+notify = "9"
 shell-words = "1.1"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
@@ -88,9 +107,21 @@ all = { level = "warn", priority = -1 }
 unwrap_used = "warn"
 expect_used = "warn"
 
+# The terminal's emulator reads every byte a shell prints: unoptimized it parses about 2 MB/s
+# in a dev build, optimized about 7 MB/s.
+[profile.dev.package.vt100]
+opt-level = 3
+
 # scrypt (key-file KDF, 128 MiB) is ~40x slower unoptimised: keep unlock usable in dev and test builds.
 [profile.dev.package.scrypt]
 opt-level = 3
 
 [profile.dev.package.salsa20]
 opt-level = 3
+
+# The build to use the desktop app with day to day: optimized, quick to link.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false

@@ -9,20 +9,21 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use url::Url;
 
-use penta_agent::{
+use agent::{
     CANONICAL_COVERAGE_OUTCOMES, CoverageOutcome, OwaspTop10, compute_finding_fingerprint,
     owasp_top10_for_cwe, owasp_top10_for_vuln_class,
 };
-use penta_core::{
+use domain::{
     AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
     FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
-    SlaPolicy, WorkspaceStore, default_cvss4_for_finding, enrich_findings,
+    SlaPolicy, WorkspaceStore, embed_engagement_csv, embed_engagement_html, embed_engagement_json,
+    embed_engagement_sarif, engagement_markdown_section, enrich_findings,
     enrich_findings_with_retests, export_attestation_markdown, export_executive_report_html,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_pdf,
     export_findings_sarif, finding_is_open, redact_enriched_findings,
 };
-use penta_protect::SecretScanner;
-use penta_proxy::ReplayResponse;
+use protect::SecretScanner;
+use proxy::ReplayResponse;
 use serde_json::json;
 
 use crate::host::now_ms;
@@ -81,6 +82,8 @@ pub fn triage_label(state: &str) -> &'static str {
         "false_positive" => "False positive",
         "fixed" => "Fixed",
         "duplicate" => "Duplicate",
+        "disputed" => "Disputed",
+        "needs_review" => "Needs review",
         _ => "New",
     }
 }
@@ -190,8 +193,11 @@ pub struct IssueRow {
     pub path: Option<String>,
     pub evidence: Vec<FindingEvidenceRecord>,
     pub retests: Vec<FindingRetestRecord>,
-    pub cvss_score: f64,
-    pub cvss_vector: String,
+    /// What an independent reviewer concluded, oldest first.
+    pub reviews: Vec<domain::FindingRefutationRecord>,
+    /// Computed from the finding's stored base metrics; `None` when it has none.
+    pub cvss_score: Option<f64>,
+    pub cvss_vector: Option<String>,
     /// When the finding, its triage, evidence or a retest last changed.
     pub updated_ms: i64,
     pub lane: FindingLane,
@@ -328,7 +334,7 @@ pub fn weekly_trend(rows: &[IssueRow], now_ms: i64, weeks: usize) -> Vec<WeekCou
 /// of the Penta check whose id it is (active check slugs, API rule ids, passive rule ids).
 pub fn owasp_class_of(vuln_class: &str) -> Option<OwaspTop10> {
     owasp_top10_for_vuln_class(vuln_class).or_else(|| {
-        penta_proxy::issue_defs::find(vuln_class.trim())
+        proxy::issue_defs::find(vuln_class.trim())
             .and_then(|d| d.cwe)
             .and_then(owasp_top10_for_cwe)
     })
@@ -526,6 +532,23 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             .or_default()
             .push(rt);
     }
+    let mut review_map: HashMap<String, Vec<domain::FindingRefutationRecord>> = HashMap::new();
+    for review in store.list_refutations(None).map_err(|e| e.to_string())? {
+        review_map
+            .entry(review.finding_id.clone())
+            .or_default()
+            .push(review);
+    }
+    let cvss_map: HashMap<String, domain::export::CvssV4Score> = store
+        .list_finding_cvss4_vectors()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter_map(|r| {
+            domain::export::validate_cvss4_vector(&r.vector)
+                .ok()
+                .map(|s| (r.finding_id, s))
+        })
+        .collect();
     let mut locations: BTreeMap<i64, Option<(String, String)>> = BTreeMap::new();
 
     let mut rows = findings
@@ -587,13 +610,15 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                     computed_fp,
                 ),
             };
-            let cvss = default_cvss4_for_finding(&finding.vuln_class, &finding.severity);
+            let cvss = cvss_map.get(&finding.id);
             let evidence = evidence_map.remove(&finding.id).unwrap_or_default();
             let retests = retest_map.remove(&finding.id).unwrap_or_default();
+            let reviews = review_map.remove(&finding.id).unwrap_or_default();
             let updated_ms = evidence
                 .iter()
                 .map(|e| e.created_at_ms)
                 .chain(retests.iter().map(|r| r.timestamp_ms))
+                .chain(reviews.iter().map(|r| r.ts_ms))
                 .chain(triage_updated)
                 .fold(finding.created_at_ms, i64::max);
             let (lane, closed_at_ms) = lifecycles.remove(&finding.id).unwrap_or_default();
@@ -609,8 +634,9 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 path,
                 evidence,
                 retests,
-                cvss_score: cvss.score,
-                cvss_vector: cvss.vector,
+                reviews,
+                cvss_score: cvss.map(|c| c.score),
+                cvss_vector: cvss.map(|c| c.vector.clone()),
                 updated_ms,
             })
         })
@@ -1060,7 +1086,7 @@ pub fn promote_passive_alert_in_store(
     Ok((rec, true))
 }
 
-/// Validate a coverage ledger entry using `penta_agent::CoverageOutcome::parse`.
+/// Validate a coverage ledger entry using `agent::CoverageOutcome::parse`.
 pub fn validate_coverage_entry(
     id: String,
     surface: String,
@@ -1145,6 +1171,7 @@ pub fn render_redacted_export(
     store: &WorkspaceStore,
     workspace_name: &str,
     scope: &[String],
+    engagement: Option<&serde_json::Value>,
     format: ExportFormat,
 ) -> Result<RedactedExport, String> {
     let findings = store.list_findings().map_err(|e| e.to_string())?;
@@ -1152,7 +1179,13 @@ pub fn render_redacted_export(
     let evidence = store
         .list_finding_evidence(None)
         .map_err(|e| e.to_string())?;
-    let enriched = enrich_findings(&findings, &triages, &evidence);
+    let cvss4 = store
+        .list_finding_cvss4_vectors()
+        .map_err(|e| e.to_string())?;
+    let enriched = gate_reviewed(
+        store,
+        enrich_findings(&findings, &triages, &evidence, &cvss4),
+    )?;
     let rendered = match format {
         ExportFormat::Html => {
             let coverage = store
@@ -1161,18 +1194,37 @@ pub fn render_redacted_export(
             let passive = store
                 .list_passive_alerts(500)
                 .map_err(|e| format!("list passive alerts: {e}"))?;
-            export_executive_report_html(workspace_name, &enriched, &coverage, &passive)
+            let html = export_executive_report_html(workspace_name, &enriched, &coverage, &passive);
+            engagement.map_or_else(|| html.clone(), |e| embed_engagement_html(&html, e))
         }
-        ExportFormat::Markdown => export_findings_markdown(&enriched),
-        ExportFormat::Json => export_findings_json(&enriched),
-        ExportFormat::Csv => export_findings_csv(&enriched),
-        ExportFormat::Sarif => export_findings_sarif(&enriched),
+        ExportFormat::Markdown => {
+            let md = export_findings_markdown(&enriched);
+            engagement.map_or_else(
+                || md.clone(),
+                |e| format!("{}{md}", engagement_markdown_section(e)),
+            )
+        }
+        ExportFormat::Json => {
+            let json = export_findings_json(&enriched);
+            engagement.map_or_else(|| json.clone(), |e| embed_engagement_json(&json, e))
+        }
+        ExportFormat::Csv => {
+            let csv = export_findings_csv(&enriched);
+            engagement.map_or_else(|| csv.clone(), |e| embed_engagement_csv(&csv, e))
+        }
+        ExportFormat::Sarif => {
+            let sarif = export_findings_sarif(&enriched);
+            engagement.map_or_else(|| sarif.clone(), |e| embed_engagement_sarif(&sarif, e))
+        }
         ExportFormat::Pdf | ExportFormat::Attestation => {
             let retests = store
                 .list_finding_retests(None)
                 .map_err(|e| e.to_string())?;
-            let enriched = enrich_findings_with_retests(&findings, &triages, &evidence, &retests);
-            return render_laid_out(store, workspace_name, scope, format, &enriched);
+            let enriched = gate_reviewed(
+                store,
+                enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4),
+            )?;
+            return render_laid_out(store, workspace_name, scope, engagement, format, &enriched);
         }
     };
     let (redacted, secrets_redacted) = SecretScanner::new().redact_text_for_export(&rendered);
@@ -1184,13 +1236,27 @@ pub fn render_redacted_export(
     })
 }
 
+/// Under the Gate review policy, drops what the reviewer disputed or could not decide.
+fn gate_reviewed(
+    store: &WorkspaceStore,
+    enriched: Vec<domain::EnrichedFinding>,
+) -> Result<Vec<domain::EnrichedFinding>, String> {
+    let policy = agent::RefutePolicy::load(store).map_err(|e| e.to_string())?;
+    Ok(if policy == agent::RefutePolicy::Gate {
+        domain::withhold_unreviewed(enriched)
+    } else {
+        enriched
+    })
+}
+
 /// PDF or the attestation report of `enriched`, its fields redacted before layout.
 fn render_laid_out(
     store: &WorkspaceStore,
     workspace_name: &str,
     scope: &[String],
+    engagement: Option<&serde_json::Value>,
     format: ExportFormat,
-    enriched: &[penta_core::EnrichedFinding],
+    enriched: &[domain::EnrichedFinding],
 ) -> Result<RedactedExport, String> {
     let lanes: HashMap<String, FindingLane> = store
         .list_finding_lifecycles()
@@ -1201,7 +1267,7 @@ fn render_laid_out(
     let (redacted, secrets_redacted) =
         redact_enriched_findings(enriched, &ScannerRedactor(SecretScanner::new()));
     let content = if format == ExportFormat::Pdf {
-        export_findings_pdf(workspace_name, &redacted, &lanes, now_ms())
+        export_findings_pdf(workspace_name, &redacted, &lanes, now_ms(), engagement)
     } else {
         let systems = store.tested_systems().map_err(|e| e.to_string())?;
         let coverage = store
@@ -1216,6 +1282,10 @@ fn render_laid_out(
             lanes: &lanes,
             generated_at_ms: now_ms(),
         });
+        let markdown = engagement.map_or_else(
+            || markdown.clone(),
+            |e| format!("{}{markdown}", engagement_markdown_section(e)),
+        );
         // Hosts and coverage notes are not finding fields; the whole text is redacted too.
         SecretScanner::new().redact_text_for_export(&markdown).0
     };

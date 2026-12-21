@@ -14,7 +14,7 @@ use super::scene::Scene;
 use super::{Panel, button_w, detail, drawn_count, rebuild, strip_h};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, Item, Kind, Size, Tokens, space, text as role};
+use ui::{self, Item, Kind, Size, Tokens, space, text as role};
 
 /// The canvas's box, from the pane's: what is left of the part holding it once the toolbar, the
 /// side part's share, the part's strip and, in Surfaces, its insets are taken off. Events carry
@@ -68,7 +68,7 @@ fn canvas_toolbar(
     app: &App,
     cx: &Cx,
     width: f32,
-    start: Vec<Item>,
+    start: Vec<Item<App>>,
     more: Vec<MenuOption<App>>,
 ) -> El<App> {
     let tk = Tokens::of(cx.theme());

@@ -8,7 +8,7 @@ use std::num::NonZeroU16;
 use super::blocks::{Blocks, Mark, Placed};
 
 /// Rows of scrollback a session keeps unless Settings › Terminal says otherwise.
-pub(crate) const SCROLLBACK_ROWS: usize = 2_000;
+pub(crate) use settings::terminal::SCROLLBACK_ROWS;
 /// Answers given at most per `Screen::feed`: a stream of questions gets this many.
 pub(super) const MAX_REPLIES: usize = 16;
 

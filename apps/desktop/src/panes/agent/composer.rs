@@ -16,7 +16,7 @@ use super::settings::LlmKind;
 use super::{acp, chat};
 use crate::App;
 use crate::panes::settings::Section;
-use crate::ui::{self, Kind, Parts, Tokens, color, space, text};
+use ui::{self, Kind, Parts, Tokens, color, space, text};
 
 /// The most lines the words field grows to before it scrolls.
 const MAX_ROWS: u32 = 8;

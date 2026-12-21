@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use penta_core::re::{Stage, XrefInfo, XrefKind};
+use domain::re::{Stage, XrefInfo, XrefKind};
 use weft::{
     Act, Align, Builtin, Cursor, Cx, DropAction, DropPayload, DropPhase, El, OpenOptions, col, el,
     row,
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::{self, FadeScroll, Kind, Surface, Tokens, grid, space, text};
+use ui::{self, FadeScroll, Kind, Surface, Tokens, grid, space, text};
 
 const SPLIT_ROWS: &str = "reverse-split-rows";
 const SPLIT_COLS: &str = "reverse-split-cols";
@@ -324,7 +324,7 @@ fn listing_view(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
             None,
         );
     }
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, Surface::Island);
     let table = grid::Table::new(&ink, &LISTING_COLS).fit(width);
     let total = f.lines.len();
     let first = (s.listing_page * LISTING_PAGE).min(total);

@@ -1,15 +1,15 @@
 //! The Target scope section: the hosts the proxy and the tools may reach, and how requests
 //! outside them are handled. The rules themselves are edited in the Scope pane.
 
-use penta_policy::ScopeRuleKind;
+use policy::ScopeRuleKind;
 use weft::kit::Tone;
 use weft::{Act, Align, Cx, El, col, el, icon, row};
 
-use super::page::{self, Group, Row};
 use crate::App;
-use crate::panes::{Pane, scope};
+use crate::panes::{Pane, engagement, scope};
 use crate::shell::icons;
-use crate::ui::{self, Kind, Size, Tokens, space, text};
+use settings_ui::page::{self, Group, Row};
+use ui::{self, Kind, Size, Tokens, space, text};
 
 /// The saved advanced rules, read-only: Target › Scope edits them.
 fn rules(app: &App, cx: &Cx) -> El<App> {
@@ -53,13 +53,12 @@ fn rules(app: &App, cx: &Cx) -> El<App> {
     list
 }
 
-/// Close Settings and open Target › Scope, where the rules are edited.
+/// Open Target › Scope, where the rules are edited.
 fn open_scope_pane(app: &mut App, act: &mut Act) {
-    super::close(app);
     app.open_pane(act, Pane::Scope);
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let s = &app.target_scope;
     let mut hosts = Vec::new();
     if s.passive_only_lock() {
@@ -130,16 +129,19 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group> {
         scope::RULES_HELP,
         rules_control,
     )];
-    vec![
+    let mut groups = vec![
         Group::new("Hosts", hosts),
         Group::new("Requests", behaviour),
         Group::new("Rules", rules)
             .notes(["Saving here keeps the rules. Edit them in the Scope pane."]),
-    ]
+    ];
+    groups.extend(engagement::groups(app, cx, size));
+    groups
 }
 
 pub(super) fn load(app: &mut App) {
     scope::ensure_loaded(app);
+    engagement::ensure_loaded(app);
 }
 
 pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {

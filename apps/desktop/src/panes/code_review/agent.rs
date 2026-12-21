@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
-use penta_agent::{AgentMessage, LlmPool, LlmPoolEntry, estimate_request_tokens, request_body};
-use penta_core::review::{Engine, Level, ReviewFinding, fingerprint_for};
+use ::agent::{AgentMessage, estimate_request_tokens, request_body};
+use domain::review::{Engine, Level, ReviewFinding, fingerprint_for};
 use serde::Deserialize;
 
 use super::*;
@@ -213,7 +213,7 @@ pub(super) fn open(app: &mut App) {
     r.agent.reply = None;
     r.agent.suggestions.clear();
     r.agent.preview = None;
-    if let Err(why) = penta_core::review::agent_may_read(&file) {
+    if let Err(why) = domain::review::agent_may_read(&file) {
         r.agent.error = Some(why);
         r.dialog = Some(Modal::Agent);
         return;
@@ -249,17 +249,15 @@ pub(super) fn open(app: &mut App) {
                     "No model is linked. Link one in Settings > Agents, then send again."
                         .to_string()
                 })?;
-                let entry = LlmPoolEntry {
-                    id: cfg.id.clone(),
-                    name: cfg.name.clone(),
-                    provider: cfg.provider.into(),
-                    base_url: cfg.base_url.clone(),
-                    model: cfg.model.clone(),
-                    api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
-                    enabled: true,
-                    priority: 0,
-                };
-                let body = request_body(entry.provider, &entry.model, None, &messages, &[]);
+                let entry = cfg.pool_entry();
+                let body = request_body(
+                    entry.provider,
+                    &entry.model,
+                    entry.limits(),
+                    None,
+                    &messages,
+                    &[],
+                );
                 let bytes = serde_json::to_vec(&body).map_or(0, |b| b.len());
                 Ok::<_, String>(Preview {
                     file,
@@ -299,7 +297,7 @@ pub(super) fn send(app: &mut App) {
         return;
     };
     // The file may have been marked since the preview was made.
-    if let Err(why) = penta_core::review::agent_may_read(&preview.file) {
+    if let Err(why) = domain::review::agent_may_read(&preview.file) {
         r.agent.error = Some(why);
         return;
     }
@@ -330,23 +328,14 @@ pub(super) fn send(app: &mut App) {
                 move || {
                     let cfg = settings::llm_config(&host, None)?
                         .ok_or_else(|| "No model is linked.".to_string())?;
-                    let entry = LlmPoolEntry {
-                        id: cfg.id.clone(),
-                        name: cfg.name.clone(),
-                        provider: cfg.provider.into(),
-                        base_url: cfg.base_url.clone(),
-                        model: cfg.model.clone(),
-                        api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
-                        enabled: true,
-                        priority: 0,
-                    };
+                    let entry = cfg.pool_entry();
                     Ok::<_, String>((settings::llm_pool_entries(&host, entry), cfg))
                 }
             })
             .await
             .map_err(|e| e.to_string())??;
             let (entries, cfg) = cfg;
-            let pool = LlmPool::new(entries, host.llm_breakers.clone());
+            let pool = settings::llm_pool(&host, entries, ::agent::ModelRole::Default);
             // No tools: the model can read the lines it was given and nothing else.
             pool.complete_with_telemetry(&messages, &[])
                 .await

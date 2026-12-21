@@ -23,17 +23,17 @@ jobs:
         include:
           - target_label: macos-arm64
             os: macos-latest
-            bin: penta
+            bin: cli
             archive: penta-cli-macos-arm64.tar.gz
             archive_format: tar.gz
           - target_label: linux-x86_64
             os: ubuntu-latest
-            bin: penta
+            bin: cli
             archive: penta-cli-linux-x86_64.tar.gz
             archive_format: tar.gz
           - target_label: windows-x86_64
             os: windows-latest
-            bin: penta.exe
+            bin: cli.exe
             archive: penta-cli-windows-x86_64.zip
             archive_format: zip
     steps:
@@ -42,7 +42,7 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build release CLI binary
-        run: cargo build --release --locked -p penta-cli
+        run: cargo build --release --locked -p cli
       - name: Package CLI (Unix tar.gz)
         if: matrix.archive_format == 'tar.gz'
         env:
@@ -98,10 +98,8 @@ jobs:
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop -> target
       - name: Build release desktop binary
-        run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
+        run: cargo build --release --locked -p penta
 
       - name: Stage macOS tarball, .app bundle, optional Apple codesign, and .dmg
         if: matrix.platform == 'macos'
@@ -118,12 +116,12 @@ jobs:
             VERSION="0.1.0"
           fi
 
-          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C apps/desktop/target/release penta-weft
+          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C target/release penta
 
           APP_DIR="dist/dmg-root/Penta.app"
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
-          cp apps/desktop/target/release/penta-weft "${APP_DIR}/Contents/MacOS/penta-weft"
-          chmod 0755 "${APP_DIR}/Contents/MacOS/penta-weft"
+          cp target/release/penta "${APP_DIR}/Contents/MacOS/penta"
+          chmod 0755 "${APP_DIR}/Contents/MacOS/penta"
 
           cat > "${APP_DIR}/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -133,7 +131,7 @@ jobs:
             <key>CFBundleDevelopmentRegion</key>
             <string>en</string>
             <key>CFBundleExecutable</key>
-            <string>penta-weft</string>
+            <string>penta</string>
             <key>CFBundleIdentifier</key>
             <string>dev.penta.desktop</string>
             <key>CFBundleInfoDictionaryVersion</key>
@@ -209,11 +207,11 @@ jobs:
             VERSION="0.1.0"
           fi
 
-          tar -czf dist/penta-desktop-linux-x86_64.tar.gz -C apps/desktop/target/release penta-weft
+          tar -czf dist/penta-desktop-linux-x86_64.tar.gz -C target/release penta
 
           DEB_ROOT="dist/deb-root"
           mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
-          install -m 0755 apps/desktop/target/release/penta-weft "${DEB_ROOT}/usr/bin/penta-weft"
+          install -m 0755 target/release/penta "${DEB_ROOT}/usr/bin/penta"
 
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
           Package: penta-desktop
@@ -231,7 +229,7 @@ jobs:
           Type=Application
           Name=Penta
           Comment=Penta Security Workbench
-          Exec=/usr/bin/penta-weft
+          Exec=/usr/bin/penta
           Categories=Development;Security;
           Terminal=false
           EOF
@@ -247,7 +245,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $binPath = "apps\desktop\target\release\penta-weft.exe"
+          $binPath = "target\release\penta.exe"
 
           if ($env:WINDOWS_CERT_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
             $pfxPath = Join-Path $env:RUNNER_TEMP "penta-codesign.pfx"

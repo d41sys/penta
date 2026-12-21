@@ -1,11 +1,11 @@
 //! What the dissector flagged in the capture: cleartext credentials and risky Modbus or UDS
 //! requests. The report is made when the capture is loaded.
 
-use penta_core::protocols::ProtocolCaptureReport;
+use domain::protocols::ProtocolCaptureReport;
 use weft::{Cx, El, col};
 
 use crate::App;
-use crate::ui::{self, grid};
+use ui::{self, grid};
 
 const COLS: [grid::Col<'static>; 5] = [
     grid::Col::text("Severity", 88.0),

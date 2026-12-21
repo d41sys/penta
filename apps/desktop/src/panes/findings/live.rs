@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use penta_core::{
+use domain::{
     FindingEvidenceRecord, FindingRecord, HeaderList, PassiveAlertRecord, TrafficRecord,
     TrafficScheme, TrafficState, TrafficTool, WorkspaceLayout, WorkspaceStore,
 };
@@ -669,6 +669,42 @@ fn copy_poc_says_the_copy_is_not_redacted() {
     });
     w.press("findings-copy-poc");
     assert_eq!(w.last_note(), "Copied PoC (not redacted)");
+}
+
+#[test]
+fn a_finding_shows_its_independent_review_and_challenge_says_why_it_cannot_run() {
+    let mut w = window(|store| {
+        store
+            .upsert_finding(&finding("F-a", "high", "CWE-79", None))
+            .unwrap();
+        store
+            .record_refutation(&domain::FindingRefutationRecord {
+                id: 0,
+                finding_id: "F-a".into(),
+                ts_ms: 5,
+                verdict: domain::RefuteVerdict::Refute,
+                reason: "The control matched the oracle too.".into(),
+                evidence_ids: Vec::new(),
+                reviewer_provider: "p".into(),
+                reviewer_model: "m".into(),
+                turns: 2,
+                prompt_tokens: 1,
+                completion_tokens: 1,
+            })
+            .unwrap();
+    });
+    assert!(
+        w.on_screen("findings-review-1"),
+        "the verdict is on the finding"
+    );
+    assert!(w.on_screen("findings-challenge-btn"));
+    w.press("findings-challenge-btn");
+    assert!(
+        w.last_note().starts_with("Review failed"),
+        "no active engagement: {}",
+        w.last_note()
+    );
+    assert!(!w.f().challenge_busy, "the button is free again");
 }
 
 // ---- Export -------------------------------------------------------------------------------

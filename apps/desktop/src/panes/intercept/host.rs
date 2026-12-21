@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use penta_core::{LuauHookRecord, PersistedRewriteRule, SseEventRecord, WorkspaceStore};
-use penta_proxy::{
+use domain::{LuauHookRecord, PersistedRewriteRule, SseEventRecord, WorkspaceStore};
+use proxy::{
     InterceptDecision, InterceptPhase, InterceptRule, PendingIntercept, QuickExclusion,
     RewriteRule, default_intercept_rules, load_rewrite_variables, save_rewrite_variables,
     validate_intercept_rules, validate_rewrite_rule,

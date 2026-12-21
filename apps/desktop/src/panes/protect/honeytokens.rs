@@ -116,7 +116,7 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
-    let ink = grid::Ink::of(t);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let is_oast = HONEYTOKEN_KINDS
         .get(st.ht_kind_idx)
         .is_some_and(|(_, k)| *k == HoneytokenKind::OastCallbackUrl);
@@ -247,7 +247,7 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
                 .options(HONEYTOKEN_KINDS.iter().map(|(l, _)| *l))
                 .selected(Some(st.ht_kind_idx))
                 .open(st.open == Some(OpenMenu::HoneytokenKind))
-                .on_open(|s, o| s.protect.open = o.then_some(OpenMenu::HoneytokenKind))
+                .on_open(|s: &mut App, o| s.protect.open = o.then_some(OpenMenu::HoneytokenKind))
                 .on_choose(|s, idx| {
                     s.protect.ht_kind_idx = idx;
                     s.protect.open = None;

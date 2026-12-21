@@ -365,7 +365,7 @@ pub(super) fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
         .options(CRYPTO_TOOL_LABELS)
         .selected(Some(st.tool.index()))
         .open(st.tool_open)
-        .on_open(|s, open| s.blue_crypto.audit.tool_open = open)
+        .on_open(|s: &mut App, open| s.blue_crypto.audit.tool_open = open)
         .on_choose(|s, idx| {
             let audit = &mut s.blue_crypto.audit;
             audit.tool = CryptoTool::from_index(idx);
@@ -613,7 +613,7 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             ))
             .child(
                 grid::Table::new(
-                    &grid::Ink::of(cx.theme()),
+                    &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                     &[
                         grid::Col::fill("Series", 160.0),
                         grid::Col::num("Readings", 96.0),
@@ -713,7 +713,7 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .collect();
             scroll = scroll.child(
                 grid::Table::new(
-                    &grid::Ink::of(cx.theme()),
+                    &grid::Ink::under_strip(cx.theme(), ui::Surface::Island),
                     &[
                         grid::Col::text("Result", 80.0),
                         grid::Col::text("Algorithm", 120.0),

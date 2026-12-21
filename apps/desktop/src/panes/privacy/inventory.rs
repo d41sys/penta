@@ -13,8 +13,8 @@ use super::table::{Cache, Grid, Listing, grid, stamp};
 use super::{lineage, saved_changed};
 use crate::App;
 use crate::panes::Pane;
-use crate::ui::grid::{self as cells, Col, Ink, Table};
-use crate::ui::{self, FadeScroll, Held, Item, Kind};
+use ui::grid::{self as cells, Col, Ink, Table};
+use ui::{self, FadeScroll, Held, Item, Kind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum View {
@@ -139,8 +139,11 @@ fn row_of(app: &App, cx: &Cx, width: f32, rows: &[InvRow], at: usize) -> El<App>
 fn table(app: &App, cx: &Cx, width: f32, held: &Rc<Held<Vec<InvRow>>>) -> El<App> {
     let list = listing(app, held);
     let (rows_for_row, chosen) = (Rc::clone(held), chosen_at(app, held));
-    let head =
-        Rc::new(move |_: &App, cx: &Cx| Table::new(&Ink::of(cx.theme()), &COLS).fit(width).head());
+    let head = Rc::new(move |_: &App, cx: &Cx| {
+        Table::new(&Ink::under_strip(cx.theme(), ui::Surface::Island), &COLS)
+            .fit(width)
+            .head()
+    });
     let body = grid(
         cx,
         Grid {
@@ -318,7 +321,7 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
 }
 
 /// The Records / Lineage switch.
-fn switch(cx: &Cx, current: View) -> Item {
+fn switch(cx: &Cx, current: View) -> Item<App> {
     let labels = ["Records", "Lineage"];
     let w =
         ui::control_w(cx.theme(), labels[0], false) + ui::control_w(cx.theme(), labels[1], false);

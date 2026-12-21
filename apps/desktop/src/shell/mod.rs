@@ -3,8 +3,10 @@
 //! tab strip (its tabs, splits, colours and groups) persist; the first run opens one HTTP
 //! History tab.
 //!
-//! Each pane kind holds one state for the whole app, so a pane is open in at most one place: a
-//! pane opened or split in where it already is moves there.
+//! The layout holds blocks ([`Block`]): a kind of pane and which of that kind it is. Most kinds
+//! hold one state for the whole app, so they are open in at most one place (opened or split in
+//! where they already are, they move there); a kind that keeps its state per instance, the
+//! terminal, can be open in several.
 
 mod actions;
 pub mod appearance;
@@ -31,370 +33,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use weft::kit::{DropdownModel, Tone};
 
 use crate::backend::workspace_catalog::RecentWorkspace;
-use crate::panes::Pane;
+use crate::panes::{Block, Pane};
 use appearance::Appearance;
 
-pub use palette::{palette, shortcuts};
-pub use stage::{pane_body_size, pane_body_width, stage};
+pub use palette::{dispatch_key_window, palette, shortcuts_for};
+pub use stage::{pane_body_size, stage};
 pub use topbar::{top_bar, traffic_lights};
 pub use workspace::{GateError, GateField, workspace_gate};
 
-/// Which way a split lays out its two sides: React's `horizontal` (side by side, "split
-/// right") and `vertical` (one above the other, "split down").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Axis {
-    Right,
-    Down,
-}
-
-impl Axis {
-    pub fn label(self) -> &'static str {
-        match self {
-            Axis::Right => "right",
-            Axis::Down => "down",
-        }
-    }
-}
-
-/// The smallest and largest share a split gives its first side (React's `updateRatio`).
-const RATIO_RANGE: (f32, f32) = (0.2, 0.8);
-
-/// Where a pane dropped on an island lands: beside it on one of its edges, or in its place
-/// (the two swap).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Zone {
-    Left,
-    Right,
-    Top,
-    Bottom,
-    Centre,
-}
-
-impl Zone {
-    pub const ALL: [Zone; 5] = [
-        Zone::Left,
-        Zone::Right,
-        Zone::Top,
-        Zone::Bottom,
-        Zone::Centre,
-    ];
-
-    /// The last part of its drop target's key.
-    pub fn id(self) -> &'static str {
-        match self {
-            Zone::Left => "left",
-            Zone::Right => "right",
-            Zone::Top => "top",
-            Zone::Bottom => "bottom",
-            Zone::Centre => "centre",
-        }
-    }
-
-    /// The split an edge makes, and whether the moved pane is its first side.
-    fn split(self) -> Option<(Axis, bool)> {
-        match self {
-            Zone::Left => Some((Axis::Right, true)),
-            Zone::Right => Some((Axis::Right, false)),
-            Zone::Top => Some((Axis::Down, true)),
-            Zone::Bottom => Some((Axis::Down, false)),
-            Zone::Centre => None,
-        }
-    }
-}
-
-/// A way the keyboard moves the focused pane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dir {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-impl Dir {
-    pub const ALL: [Dir; 4] = [Dir::Left, Dir::Right, Dir::Up, Dir::Down];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Dir::Left => "left",
-            Dir::Right => "right",
-            Dir::Up => "up",
-            Dir::Down => "down",
-        }
-    }
-
-    /// The edge of the whole tab a pane with no neighbour this way goes to.
-    fn zone(self) -> Zone {
-        match self {
-            Dir::Left => Zone::Left,
-            Dir::Right => Zone::Right,
-            Dir::Up => Zone::Top,
-            Dir::Down => Zone::Bottom,
-        }
-    }
-}
-
-/// A pane's share of its tab: x, y, width, height out of 1.
-type Share = [f32; 4];
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Node {
-    Leaf(Pane),
-    Split(Box<SplitNode>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SplitNode {
-    pub id: u32,
-    pub axis: Axis,
-    /// The first side's share of the room, in [`RATIO_RANGE`].
-    pub ratio: f32,
-    pub first: Node,
-    pub second: Node,
-}
-
-impl Node {
-    /// The panes from left to right, top to bottom.
-    pub fn panes(&self, out: &mut Vec<Pane>) {
-        match self {
-            Node::Leaf(p) => out.push(*p),
-            Node::Split(s) => {
-                s.first.panes(out);
-                s.second.panes(out);
-            }
-        }
-    }
-
-    fn first_pane(&self) -> Pane {
-        match self {
-            Node::Leaf(p) => *p,
-            Node::Split(s) => s.first.first_pane(),
-        }
-    }
-
-    pub fn contains(&self, pane: Pane) -> bool {
-        match self {
-            Node::Leaf(p) => *p == pane,
-            Node::Split(s) => s.first.contains(pane) || s.second.contains(pane),
-        }
-    }
-
-    /// Every leaf `a` becomes `b` and every `b` becomes `a`.
-    fn swap(&mut self, a: Pane, b: Pane) {
-        match self {
-            Node::Leaf(p) if *p == a => *p = b,
-            Node::Leaf(p) if *p == b => *p = a,
-            Node::Leaf(_) => {}
-            Node::Split(s) => {
-                s.first.swap(a, b);
-                s.second.swap(a, b);
-            }
-        }
-    }
-
-    /// `side` and `new` split in two along `axis`, `new` first when `new_first`.
-    fn paired(side: Node, new: Pane, axis: Axis, new_first: bool, id: u32) -> Node {
-        let new = Node::Leaf(new);
-        let (first, second) = if new_first { (new, side) } else { (side, new) };
-        Node::Split(Box::new(SplitNode {
-            id,
-            axis,
-            ratio: 0.5,
-            first,
-            second,
-        }))
-    }
-
-    /// The leaf `at` split with `new` along `axis`; `false` when `at` is not here.
-    fn dock(&mut self, at: Pane, new: Pane, axis: Axis, new_first: bool, id: u32) -> bool {
-        match self {
-            Node::Leaf(p) if *p == at => {
-                *self = Node::paired(Node::Leaf(at), new, axis, new_first, id);
-                true
-            }
-            Node::Leaf(_) => false,
-            Node::Split(s) => {
-                s.first.dock(at, new, axis, new_first, id)
-                    || s.second.dock(at, new, axis, new_first, id)
-            }
-        }
-    }
-
-    /// The tree with `pane` dropped on `target`'s `zone` (`id` names a split it makes), or
-    /// `None` when that moves nothing: the pane is the target, either is not here, or it
-    /// would land where it is.
-    pub fn moved(&self, pane: Pane, target: Pane, zone: Zone, id: u32) -> Option<Node> {
-        if pane == target || !self.contains(pane) || !self.contains(target) {
-            return None;
-        }
-        let next = match zone.split() {
-            None => {
-                let mut next = self.clone();
-                next.swap(pane, target);
-                next
-            }
-            Some((axis, new_first)) => {
-                let mut rest = self.clone().without(pane)?;
-                rest.dock(target, pane, axis, new_first, id);
-                rest
-            }
-        };
-        (!next.same_shape(self)).then_some(next)
-    }
-
-    /// The tree with `pane` on the `zone` edge of the whole of it, or `None` when it is
-    /// already there or alone.
-    fn moved_to_edge(&self, pane: Pane, zone: Zone, id: u32) -> Option<Node> {
-        let (axis, new_first) = zone.split()?;
-        let rest = self.clone().without(pane)?;
-        let next = Node::paired(rest, pane, axis, new_first, id);
-        (!next.same_shape(self)).then_some(next)
-    }
-
-    /// The same panes in the same splits, whatever the ids and ratios.
-    fn same_shape(&self, other: &Node) -> bool {
-        match (self, other) {
-            (Node::Leaf(a), Node::Leaf(b)) => a == b,
-            (Node::Split(a), Node::Split(b)) => {
-                a.axis == b.axis && a.first.same_shape(&b.first) && a.second.same_shape(&b.second)
-            }
-            _ => false,
-        }
-    }
-
-    /// Each pane's share of the tab, gutters left out.
-    fn shares(&self, at: Share, out: &mut Vec<(Pane, Share)>) {
-        match self {
-            Node::Leaf(p) => out.push((*p, at)),
-            Node::Split(s) => {
-                let [x, y, w, h] = at;
-                let (a, b) = match s.axis {
-                    Axis::Right => (
-                        [x, y, w * s.ratio, h],
-                        [x + w * s.ratio, y, w * (1.0 - s.ratio), h],
-                    ),
-                    Axis::Down => (
-                        [x, y, w, h * s.ratio],
-                        [x, y + h * s.ratio, w, h * (1.0 - s.ratio)],
-                    ),
-                };
-                s.first.shares(a, out);
-                s.second.shares(b, out);
-            }
-        }
-    }
-
-    /// The pane beside `pane` on its `dir` side that shares the most of that edge with it.
-    fn neighbour(&self, pane: Pane, dir: Dir) -> Option<Pane> {
-        const EPS: f32 = 1e-4;
-        let mut shares = Vec::new();
-        self.shares([0.0, 0.0, 1.0, 1.0], &mut shares);
-        let [x, y, w, h] = shares.iter().find(|(p, _)| *p == pane)?.1;
-        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| (a1.min(b1) - a0.max(b0)).max(0.0);
-        shares
-            .iter()
-            .filter(|(p, _)| *p != pane)
-            .filter_map(|&(p, [px, py, pw, ph])| {
-                let touches = match dir {
-                    Dir::Left => (px + pw - x).abs() < EPS,
-                    Dir::Right => (px - (x + w)).abs() < EPS,
-                    Dir::Up => (py + ph - y).abs() < EPS,
-                    Dir::Down => (py - (y + h)).abs() < EPS,
-                };
-                let shared = match dir {
-                    Dir::Left | Dir::Right => overlap(y, y + h, py, py + ph),
-                    Dir::Up | Dir::Down => overlap(x, x + w, px, px + pw),
-                };
-                (touches && shared > EPS).then_some((p, shared))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(p, _)| p)
-    }
-
-    /// Put `new` beside `at`, after it (React's `splitLeaf`): `false` when `at` is not here.
-    fn split(&mut self, at: Pane, axis: Axis, new: Pane, id: u32) -> bool {
-        match self {
-            Node::Leaf(p) if *p == at => {
-                *self = Node::Split(Box::new(SplitNode {
-                    id,
-                    axis,
-                    ratio: 0.5,
-                    first: Node::Leaf(at),
-                    second: Node::Leaf(new),
-                }));
-                true
-            }
-            Node::Leaf(_) => false,
-            Node::Split(s) => s.first.split(at, axis, new, id) || s.second.split(at, axis, new, id),
-        }
-    }
-
-    /// The tree without `pane`; a split left with one side becomes that side (`closeLeaf`).
-    fn without(self, pane: Pane) -> Option<Node> {
-        match self {
-            Node::Leaf(p) => (p != pane).then_some(Node::Leaf(p)),
-            Node::Split(s) => {
-                let SplitNode {
-                    id,
-                    axis,
-                    ratio,
-                    first,
-                    second,
-                } = *s;
-                match (first.without(pane), second.without(pane)) {
-                    (Some(first), Some(second)) => Some(Node::Split(Box::new(SplitNode {
-                        id,
-                        axis,
-                        ratio,
-                        first,
-                        second,
-                    }))),
-                    (Some(side), None) | (None, Some(side)) => Some(side),
-                    (None, None) => None,
-                }
-            }
-        }
-    }
-
-    fn contains_split(&self, id: u32) -> bool {
-        match self {
-            Node::Leaf(_) => false,
-            Node::Split(s) => {
-                s.id == id || s.first.contains_split(id) || s.second.contains_split(id)
-            }
-        }
-    }
-
-    fn ratio_mut(&mut self, id: u32) -> Option<&mut f32> {
-        match self {
-            Node::Leaf(_) => None,
-            Node::Split(s) => {
-                if s.id == id {
-                    return Some(&mut s.ratio);
-                }
-                if s.first.contains_split(id) {
-                    s.first.ratio_mut(id)
-                } else {
-                    s.second.ratio_mut(id)
-                }
-            }
-        }
-    }
-}
+pub use ::workspace::{Axis, Dir, Node, SplitNode, Zone};
+use ::workspace::{RATIO_RANGE, set_parent_split_ratio};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tab {
     pub id: u32,
-    pub root: Node,
+    pub root: Node<Block>,
     /// The pane with focus: the one an accent edge marks and a split goes beside.
-    pub focus: Pane,
+    pub focus: Block,
     pub color: tabs::TabColor,
     /// The [`tabs::TabGroup`] it belongs to.
     pub group: Option<u32>,
 }
 
 impl Tab {
-    pub fn panes(&self) -> Vec<Pane> {
+    pub fn panes(&self) -> Vec<Block> {
         let mut out = Vec::new();
         self.root.panes(&mut out);
         out
@@ -403,7 +65,7 @@ impl Tab {
     /// What the tab strip calls the tab: the open file's or note's name for a File or Note
     /// pane, else [`Tab::title`].
     pub fn title_in(&self, app: &crate::App) -> String {
-        match self.focus {
+        match self.focus.kind {
             Pane::File => crate::panes::files::tab_title(app),
             Pane::Note => crate::panes::note::tab_title(app),
             _ => self.title(),
@@ -460,6 +122,8 @@ pub struct State {
     saving: bool,
     /// The files panel's width when its divider was taken hold of.
     files_drag_w: f32,
+    /// The size a dock had when the drag of its divider began.
+    dock_drag: f32,
     pending_layout: Option<String>,
     pub appearance: Appearance,
     pub notes: Vec<Note>,
@@ -495,12 +159,24 @@ pub struct State {
     pub layout_runtime: layout_state::LayoutRuntime,
     /// Layered keyboard shortcut and input preferences.
     pub keyboard_prefs: keymap::KeyboardPrefs,
+    /// Pending first chord of a multi-key prefix shortcut sequence (e.g. `Ctrl+B`).
+    pub pending_prefix: Option<keymap::KeyChord>,
+    /// Block temporarily zoomed to fill its active tab (`⇧⌘↩`).
+    pub zoomed: Option<Block>,
+    /// Recently closed tabs (newest last, capped to 20) for `⌥⇧⌘T` Reopen Closed Tab.
+    pub closed_tabs: Vec<Vec<Block>>,
     /// Rendering engine and debug overlay preferences.
     pub rendering_prefs: rendering::RenderingPrefs,
+    /// What a new terminal starts with (shell, scrollback, prompt, copy on select).
+    pub terminal_prefs: settings::terminal::TerminalPrefs,
+    /// Terminal security (OSC 52/8/9, paste guards, output folding, command lenses).
+    pub terminal_security_prefs: settings::terminal::TerminalSecurityPrefs,
+    /// Files & editor preferences (auto-save, line numbers, wrap, tab width, sort).
+    pub editor_prefs: settings::editor::EditorPrefs,
     /// Structured in-memory application log ring buffer.
-    pub app_logs: penta_core::AppLogRingBuffer,
+    pub app_logs: domain::AppLogRingBuffer,
     /// Rolling 240-frame performance monitor and Chrome Trace recorder.
-    pub perf_monitor: penta_core::PerformanceMonitor,
+    pub perf_monitor: domain::PerformanceMonitor,
 }
 
 impl State {
@@ -513,20 +189,58 @@ impl State {
         self.tabs.get(self.active)
     }
 
-    /// The pane is in the active tab.
-    pub fn visible(&self, pane: Pane) -> bool {
-        self.active_tab().is_some_and(|t| t.root.contains(pane))
+    /// The pane is out of the tabs and in view with every one of them: it floats or is docked.
+    pub fn aside(&self, pane: impl Into<Block>) -> bool {
+        let pane = pane.into();
+        self.floating() == Some(pane) || self.layout_runtime.docks.edge_of(pane).is_some()
     }
 
-    fn tab_of(&self, pane: Pane) -> Option<usize> {
+    /// The pane is in the active tab, floats over it, or is docked beside it.
+    pub fn visible(&self, pane: impl Into<Block>) -> bool {
+        let pane = pane.into();
+        self.aside(pane) || self.active_tab().is_some_and(|t| t.root.contains(pane))
+    }
+
+    /// Every pane the layout holds: in the tabs, parked and floating.
+    pub fn blocks(&self) -> Vec<Block> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            tab.root.panes(&mut out);
+        }
+        out.extend(&self.layout_runtime.parked);
+        out.extend(self.floating());
+        out.extend(self.layout_runtime.docks.panes());
+        out
+    }
+
+    /// The pane floating over every tab.
+    pub fn floating(&self) -> Option<Block> {
+        self.layout_runtime.floating.map(|(p, _)| p)
+    }
+
+    /// `pane` is about to be placed in a tab: it is no longer parked or floating.
+    fn unstash(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
+        self.layout_runtime.unpark(pane);
+        self.layout_runtime.docks.remove(pane);
+        if self.floating() == Some(pane) {
+            self.layout_runtime.floating = None;
+        }
+    }
+
+    fn tab_of(&self, pane: impl Into<Block>) -> Option<usize> {
+        let pane = pane.into();
         self.tabs.iter().position(|t| t.root.contains(pane))
     }
 
     /// Go to the tab that holds `pane` and focus it. A group member not open takes the
     /// island of its group shown nearest (the active tab, else the first tab with one); any
     /// other pane opens in a new tab.
-    pub fn reveal(&mut self, pane: Pane) {
-        if let Some(at) = self.tab_of(pane) {
+    pub fn reveal(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
+        if self.aside(pane) {
+            // It is in view over or beside the tabs already.
+        } else if let Some(at) = self.tab_of(pane) {
             self.active = at;
             self.tabs[at].focus = pane;
         } else if let Some((at, island)) = self.group_island(pane) {
@@ -539,7 +253,8 @@ impl State {
 
     /// The tab and island showing a member of `pane`'s group: the active tab first, and in a
     /// tab its focused pane before the others.
-    fn group_island(&self, pane: Pane) -> Option<(usize, Pane)> {
+    fn group_island(&self, pane: impl Into<Block>) -> Option<(usize, Block)> {
+        let pane = pane.into();
         let group = pane.group()?;
         let island = |t: &Tab| {
             Some(t.focus)
@@ -557,7 +272,9 @@ impl State {
             })
     }
 
-    fn push_tab(&mut self, pane: Pane) {
+    fn push_tab(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
+        self.unstash(pane);
         let id = self.next_id();
         self.tabs.push(Tab {
             id,
@@ -570,14 +287,22 @@ impl State {
     }
 
     /// Take `pane` out of whichever tab holds it; a tab left empty closes.
-    fn detach(&mut self, pane: Pane) {
+    fn detach(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
+        self.unstash(pane);
+        if self.zoomed == Some(pane) {
+            self.zoomed = None;
+        }
         let Some(at) = self.tab_of(pane) else { return };
         let tab = &mut self.tabs[at];
         let root = std::mem::replace(&mut tab.root, Node::Leaf(pane));
         match root.without(pane) {
-            Some(rest) => {
+            Some(mut rest) => {
                 if tab.focus == pane {
                     tab.focus = rest.first_pane();
+                }
+                if self.layout_prefs.balance_splits_automatically {
+                    ::workspace::equalize_node_ratios(&mut rest);
                 }
                 tab.root = rest;
             }
@@ -589,16 +314,96 @@ impl State {
         if at >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(at);
+        let removed = self.tabs.remove(at);
+        if self.zoomed.is_some_and(|z| removed.root.contains(z)) {
+            self.zoomed = None;
+        }
         if self.active > at || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
         self.prune_groups();
     }
 
+    /// Reopen the most recently closed tab (with its split layout). Returns `true` if one was restored.
+    pub fn reopen_closed_tab(&mut self) -> bool {
+        let Some(panes) = self.closed_tabs.pop() else {
+            return false;
+        };
+        let Some((&first, rest)) = panes.split_first() else {
+            return false;
+        };
+        self.open_in_new_tab(first);
+        for &pane in rest {
+            let _ = self.split(Axis::Right, pane);
+        }
+        true
+    }
+
+    /// Toggle zooming the active tab's focused pane to fill the whole tab.
+    pub fn toggle_zoom(&mut self) -> bool {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return false;
+        };
+        if matches!(tab.root, Node::Leaf(_)) {
+            self.zoomed = None;
+            return false;
+        }
+        if self.zoomed == Some(tab.focus) {
+            self.zoomed = None;
+        } else {
+            self.zoomed = Some(tab.focus);
+        }
+        true
+    }
+
+    /// Set the ratio of the split immediately containing the focused pane (`0.2..=0.8`).
+    pub fn size_focused_split(&mut self, ratio: f32) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+        let target = tab.focus;
+        let clamped = ratio.clamp(RATIO_RANGE.0, RATIO_RANGE.1);
+        set_parent_split_ratio(&mut tab.root, target, clamped)
+    }
+
+    /// Open `pane` honoring `layout_prefs.new_pane_placement`.
+    pub fn open_with_placement(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
+        match self.layout_prefs.new_pane_placement {
+            layout_state::NewPanePlacement::NewTab => self.open_in_new_tab(pane),
+            layout_state::NewPanePlacement::SplitRight => {
+                if !self.split(Axis::Right, pane) {
+                    self.reveal(pane);
+                }
+            }
+            layout_state::NewPanePlacement::SplitDown => {
+                if !self.split(Axis::Down, pane) {
+                    self.reveal(pane);
+                }
+            }
+            layout_state::NewPanePlacement::WhereItFits => {
+                let panes = self.active_tab().map_or(0, |t| t.panes().len());
+                if panes == 0 {
+                    self.open_in_new_tab(pane);
+                } else if panes == 1 {
+                    if !self.split(Axis::Right, pane) {
+                        self.reveal(pane);
+                    }
+                } else if panes == 2 {
+                    if !self.split(Axis::Down, pane) {
+                        self.reveal(pane);
+                    }
+                } else {
+                    self.open_in_new_tab(pane);
+                }
+            }
+        }
+    }
+
     /// The + menu's row: `pane` in a tab of its own (React's `openBlockInNewTab`). A pane that
     /// already has a tab to itself is gone to.
-    pub fn open_in_new_tab(&mut self, pane: Pane) {
+    pub fn open_in_new_tab(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
         if let Some(at) = self.tab_of(pane)
             && self.tabs[at].root == Node::Leaf(pane)
         {
@@ -611,7 +416,8 @@ impl State {
 
     /// Put `pane` beside the focused pane of the active tab (React's `splitFocusedWith`);
     /// `false` when there is nothing to split or `pane` is the focused one.
-    pub fn split(&mut self, axis: Axis, pane: Pane) -> bool {
+    pub fn split(&mut self, axis: Axis, pane: impl Into<Block>) -> bool {
+        let pane = pane.into();
         let Some(focus) = self.active_tab().map(|t| t.focus) else {
             return false;
         };
@@ -630,7 +436,7 @@ impl State {
         if tab.root.split(focus, axis, pane, id) {
             tab.focus = pane;
             if self.layout_prefs.balance_splits_automatically {
-                layout_state::equalize_node_ratios(&mut tab.root);
+                ::workspace::equalize_node_ratios(&mut tab.root);
             }
         }
         true
@@ -641,11 +447,12 @@ impl State {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return false;
         };
-        layout_state::equalize_node_ratios(&mut tab.root)
+        ::workspace::equalize_node_ratios(&mut tab.root)
     }
 
     /// Park `pane` off-screen without clearing its state; its split collapses.
-    pub fn park_pane(&mut self, pane: Pane) -> bool {
+    pub fn park_pane(&mut self, pane: impl Into<Block>) -> bool {
+        let pane = pane.into();
         if self.tab_of(pane).is_none() {
             return false;
         }
@@ -654,10 +461,89 @@ impl State {
     }
 
     /// Deal a parked pane back into the workspace (beside focused pane or as a new tab).
-    pub fn unpark_pane(&mut self, pane: Pane) -> bool {
+    pub fn unpark_pane(&mut self, pane: impl Into<Block>) -> bool {
+        let pane = pane.into();
         if !self.layout_runtime.unpark(pane) {
             return false;
         }
+        self.place(pane);
+        true
+    }
+
+    /// Float `pane` over every tab, out of its split. The pane that floated before it is
+    /// parked: one floats at a time.
+    pub fn float_pane(&mut self, pane: impl Into<Block>) -> bool {
+        let pane = pane.into();
+        if self.floating() == Some(pane) || self.tab_of(pane).is_none() {
+            return false;
+        }
+        let corner = match self.layout_runtime.floating.take() {
+            Some((old, corner)) => {
+                self.layout_runtime.park(old);
+                corner
+            }
+            None => ::workspace::Corner::default(),
+        };
+        self.detach(pane);
+        self.layout_runtime.floating = Some((pane, corner));
+        true
+    }
+
+    /// Dock `pane` on `edge` of the window, out of its tab: it stays beside every tab. The
+    /// pane that was docked there goes back to a tab. `false` when nothing changed.
+    pub fn dock_pane(&mut self, pane: impl Into<Block>, edge: ::workspace::Edge) -> bool {
+        let pane = pane.into();
+        if self.layout_runtime.docks.edge_of(pane) == Some(edge) || !self.blocks().contains(&pane) {
+            return false;
+        }
+        self.detach(pane);
+        if let Some(old) = self.layout_runtime.docks.put(edge, pane) {
+            self.place(old);
+        }
+        true
+    }
+
+    /// Put a floating or docked `pane` back in a tab.
+    pub fn reveal_in_tab(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
+        if self.aside(pane) {
+            self.unstash(pane);
+            self.place(pane);
+        }
+    }
+
+    /// Put the pane docked on `edge` back in a tab; `false` when the edge is empty.
+    pub fn undock(&mut self, edge: ::workspace::Edge) -> bool {
+        let Some(pane) = self.layout_runtime.docks.take(edge) else {
+            return false;
+        };
+        self.place(pane);
+        true
+    }
+
+    /// Put the floating pane back in a tab; `false` when none floats.
+    pub fn dock_floating(&mut self) -> bool {
+        let Some((pane, _)) = self.layout_runtime.floating.take() else {
+            return false;
+        };
+        self.place(pane);
+        true
+    }
+
+    /// Move the floating pane to the next corner; `false` when none floats.
+    pub fn move_floating(&mut self) -> bool {
+        match &mut self.layout_runtime.floating {
+            Some((_, corner)) => {
+                *corner = corner.next();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Put a pane that is in no tab where new panes go (Settings › Layout).
+    fn place(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
         match self.layout_prefs.new_pane_placement {
             layout_state::NewPanePlacement::SplitRight => {
                 if !self.split(Axis::Right, pane) {
@@ -672,7 +558,6 @@ impl State {
             layout_state::NewPanePlacement::NewTab => self.open_in_new_tab(pane),
             layout_state::NewPanePlacement::WhereItFits => self.reveal(pane),
         }
-        true
     }
 
     /// Capture open tabs and parked panes as a serializable layout snapshot.
@@ -710,9 +595,9 @@ impl State {
         self.groups.clear();
         self.next_id = 0;
         for group in &snap.tab_panes {
-            let panes: Vec<Pane> = group
+            let panes: Vec<Block> = group
                 .iter()
-                .filter_map(|id| Pane::ALL.iter().copied().find(|p| p.id() == id))
+                .filter_map(|id| Block::parse(id, &Pane::ALL))
                 .collect();
             let Some((&first, rest)) = panes.split_first() else {
                 continue;
@@ -726,23 +611,54 @@ impl State {
             self.push_tab(Pane::History);
         }
         self.active = snap.active_tab.min(self.tabs.len().saturating_sub(1));
-        self.layout_runtime.parked = snap
+        // A pane is parked once, and only when nothing else holds it.
+        let mut parked: Vec<Block> = Vec::new();
+        for pane in snap
             .parked_panes
             .iter()
-            .filter_map(|id| Pane::ALL.iter().copied().find(|p| p.id() == id))
-            .collect();
+            .filter_map(|id| Block::parse(id, &Pane::ALL))
+        {
+            if !self.aside(pane) && self.tab_of(pane).is_none() && !parked.contains(&pane) {
+                parked.push(pane);
+            }
+        }
+        self.layout_runtime.parked = parked;
+        self.zoomed = None;
+        self.closed_tabs.clear();
     }
 
     /// Close `pane`'s island; its tab closes with its last pane.
-    pub fn close_pane(&mut self, pane: Pane) {
+    pub fn close_pane(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
+        // The last pane of a tab takes the tab with it: that is a tab to reopen.
+        if self
+            .tab_of(pane)
+            .is_some_and(|at| matches!(self.tabs[at].root, Node::Leaf(_)))
+        {
+            self.remember_closed(vec![pane]);
+        }
         self.detach(pane);
     }
 
     pub fn close_tab(&mut self, at: usize) {
+        if let Some(tab) = self.tabs.get(at) {
+            self.remember_closed(tab.panes());
+        }
         self.remove_tab(at);
     }
 
-    pub fn focus(&mut self, pane: Pane) {
+    /// Keeps the panes of a tab the person closed, for [`State::reopen_closed_tab`]. A tab
+    /// that went because its pane moved elsewhere (docked, floated, parked, split into
+    /// another tab) is not one: the pane is still open.
+    fn remember_closed(&mut self, panes: Vec<Block>) {
+        self.closed_tabs.push(panes);
+        if self.closed_tabs.len() > 20 {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    pub fn focus(&mut self, pane: impl Into<Block>) {
+        let pane = pane.into();
         if let Some(tab) = self.tabs.get_mut(self.active)
             && tab.root.contains(pane)
         {
@@ -752,7 +668,14 @@ impl State {
 
     /// Drop `pane` on `target`'s `zone` in the active tab; the moved pane takes the focus.
     /// `false` when nothing moved.
-    pub fn move_pane(&mut self, pane: Pane, target: Pane, zone: Zone) -> bool {
+    pub fn move_pane(
+        &mut self,
+        pane: impl Into<Block>,
+        target: impl Into<Block>,
+        zone: Zone,
+    ) -> bool {
+        let pane = pane.into();
+        let target = target.into();
         let id = self.next_id + 1;
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return false;
@@ -787,8 +710,24 @@ impl State {
     /// Show the group member `member` in `at`'s island in the active tab: when it is shown in
     /// another island of the tab the two swap, when it is in another tab it moves here and
     /// `at` closes, else it takes `at`'s place. It takes the focus. `false` when nothing
-    /// changed.
-    pub fn show_member(&mut self, at: Pane, member: Pane) -> bool {
+    /// changed. In the floating pane the member floats in `at`'s place and `at` closes.
+    pub fn show_member(&mut self, at: impl Into<Block>, member: impl Into<Block>) -> bool {
+        let at = at.into();
+        let member = member.into();
+        if at == member {
+            return false;
+        }
+        if let Some((floating, corner)) = self.layout_runtime.floating
+            && floating == at
+        {
+            self.detach(member);
+            self.layout_runtime.floating = Some((member, corner));
+            return true;
+        }
+        if self.layout_runtime.docks.edge_of(at).is_some() {
+            self.detach(member);
+            return self.layout_runtime.docks.replace(at, member);
+        }
         let Some(tab_id) = self
             .active_tab()
             .filter(|t| t.root.contains(at))
@@ -796,9 +735,7 @@ impl State {
         else {
             return false;
         };
-        if at == member {
-            return false;
-        }
+        self.unstash(member);
         if self.tabs[self.active].root.contains(member) {
             let tab = &mut self.tabs[self.active];
             tab.root.swap(at, member);
@@ -870,7 +807,14 @@ impl crate::App {
     }
 
     /// A group member chosen in `at`'s header: shown in its island ([`State::show_member`]).
-    pub fn show_member(&mut self, act: &mut weft::Act, at: Pane, member: Pane) {
+    pub fn show_member(
+        &mut self,
+        act: &mut weft::Act,
+        at: impl Into<Block>,
+        member: impl Into<Block>,
+    ) {
+        let at = at.into();
+        let member = member.into();
         if self.shell.show_member(at, member) {
             self.opened_active(act);
         }
@@ -882,7 +826,7 @@ mod tests {
     use super::*;
 
     /// A tab of `panes`, the first alone and each next one split after the focused one.
-    fn tab_of(panes: &[(Axis, Pane)]) -> State {
+    fn tab_of(panes: &[(Axis, Block)]) -> State {
         let mut s = State::default();
         for (i, &(axis, p)) in panes.iter().enumerate() {
             if i == 0 {
@@ -895,23 +839,21 @@ mod tests {
     }
 
     /// No pane twice, no split with an empty side (`Node` cannot hold one), the panes kept.
-    fn assert_sound(root: &Node, want: &[Pane]) {
-        let mut got = root.panes_vec();
+    fn assert_sound(root: &Node<Block>, want: &[Block]) {
+        let mut got = panes_of(root);
         got.sort_by_key(|p| p.id());
         let mut want = want.to_vec();
         want.sort_by_key(|p| p.id());
         assert_eq!(got, want);
     }
 
-    impl Node {
-        fn panes_vec(&self) -> Vec<Pane> {
-            let mut out = Vec::new();
-            self.panes(&mut out);
-            out
-        }
+    fn panes_of(node: &Node<Block>) -> Vec<Block> {
+        let mut out = Vec::new();
+        node.panes(&mut out);
+        out
     }
 
-    fn split(axis: Axis, first: Node, second: Node) -> Node {
+    fn split(axis: Axis, first: Node<Block>, second: Node<Block>) -> Node<Block> {
         Node::Split(Box::new(SplitNode {
             id: 0,
             axis,
@@ -921,7 +863,10 @@ mod tests {
         }))
     }
 
-    use Pane::{History as H, Intercept as I, Repeater as R, WebSockets as W};
+    const H: Block = Block::first(Pane::History);
+    const I: Block = Block::first(Pane::Intercept);
+    const R: Block = Block::first(Pane::Repeater);
+    const W: Block = Block::first(Pane::WebSockets);
 
     #[test]
     fn dropping_on_each_edge_splits_that_side_of_the_target() {
@@ -997,6 +942,175 @@ mod tests {
     }
 
     #[test]
+    fn a_kind_that_allows_it_is_open_twice_and_the_others_once() {
+        let mut s = state_with(Pane::Terminal);
+        let second = Block {
+            kind: Pane::Terminal,
+            instance: 1,
+        };
+        assert_eq!(Block::free(Pane::Terminal, s.blocks()), Some(second));
+        assert!(s.split(Axis::Right, second));
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(
+            s.tabs[0].panes(),
+            vec![Block::first(Pane::Terminal), second]
+        );
+        assert_eq!(s.tabs[0].focus, second);
+        // A parked or floating one still holds its number.
+        assert!(s.park_pane(second));
+        assert_eq!(
+            Block::free(Pane::Terminal, s.blocks()).map(|b| b.instance),
+            Some(2)
+        );
+        assert!(s.unpark_pane(second));
+        // Closing the first frees its number for the next.
+        s.close_pane(Pane::Terminal);
+        assert_eq!(s.tabs[0].panes(), vec![second]);
+        assert_eq!(
+            Block::free(Pane::Terminal, s.blocks()),
+            Some(Block::first(Pane::Terminal))
+        );
+        // History holds one state for the app: there is no second one to open.
+        s.reveal(Pane::History);
+        assert_eq!(Block::free(Pane::History, s.blocks()), None);
+    }
+
+    #[test]
+    fn a_docked_pane_leaves_its_tab_stays_beside_every_tab_and_goes_back() {
+        use ::workspace::Edge;
+        let mut s = state_with(H);
+        s.split(Axis::Right, R);
+        assert!(s.dock_pane(R, Edge::Right));
+        assert!(!s.dock_pane(R, Edge::Right), "already there");
+        assert!(!s.dock_pane(W, Edge::Left), "a pane that is not open");
+        assert_eq!(s.tabs[0].panes(), vec![H]);
+        assert!(s.visible(R) && s.aside(R));
+        // Another tab: the docked pane is still in view, and opening it adds nothing.
+        s.open_in_new_tab(I);
+        assert!(s.visible(R));
+        s.reveal(R);
+        assert_eq!((s.tabs.len(), s.tabs[1].panes()), (2, vec![I]));
+        // Another pane on that edge sends the first back to the tab; a pane moves edge to edge.
+        assert!(s.dock_pane(I, Edge::Right));
+        assert_eq!(s.layout_runtime.docks.panes(), vec![I]);
+        assert!(s.tab_of(R).is_some());
+        assert!(s.dock_pane(I, Edge::Bottom));
+        assert_eq!(s.layout_runtime.docks.edge_of(I), Some(Edge::Bottom));
+        assert_eq!(s.layout_runtime.docks.get(Edge::Right), None);
+        // Split into a tab, it is docked no more; so is one that is closed.
+        s.split(Axis::Down, I);
+        assert!(s.layout_runtime.docks.is_empty());
+        assert!(s.dock_pane(I, Edge::Left));
+        s.close_pane(I);
+        assert!(s.layout_runtime.docks.is_empty() && !s.blocks().contains(&I));
+        // Undocking puts it back in a tab.
+        assert!(s.dock_pane(R, Edge::Left));
+        assert!(s.undock(Edge::Left));
+        assert!(!s.undock(Edge::Left));
+        assert!(s.tab_of(R).is_some());
+    }
+
+    #[test]
+    fn only_a_tab_the_person_closed_is_one_to_reopen() {
+        use ::workspace::Edge;
+        // A tab that went because its pane moved elsewhere is not a closed tab.
+        let mut s = state_with(H);
+        s.open_in_new_tab(R);
+        assert!(s.dock_pane(R, Edge::Right));
+        s.open_in_new_tab(I);
+        assert!(s.float_pane(I));
+        s.open_in_new_tab(W);
+        assert!(s.park_pane(W));
+        assert_eq!(s.tabs.len(), 1);
+        assert!(!s.reopen_closed_tab());
+        assert!(s.aside(R) && s.aside(I), "what moved stays where it went");
+        // The last pane of a tab closed, and a tab closed whole, are.
+        s.open_in_new_tab(W);
+        s.close_pane(W);
+        assert!(s.reopen_closed_tab());
+        assert!(s.tab_of(W).is_some());
+        s.close_tab(s.tab_of(W).unwrap_or(0));
+        assert!(s.reopen_closed_tab());
+        assert!(!s.reopen_closed_tab());
+    }
+
+    #[test]
+    fn a_floating_pane_leaves_its_tab_stays_in_view_and_docks_back() {
+        let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, R)]);
+        assert!(s.float_pane(R));
+        assert_eq!(s.tabs[0].panes(), vec![H]);
+        assert_eq!(s.floating(), Some(R));
+        assert!(s.visible(R), "it floats over the active tab");
+        assert!(!s.float_pane(R), "it floats already");
+        assert!(s.move_floating());
+        assert!(s.dock_floating());
+        assert_eq!(s.floating(), None);
+        assert!(s.tabs.iter().any(|t| t.root.contains(R)));
+        assert!(!s.dock_floating());
+        assert!(!s.move_floating());
+    }
+
+    #[test]
+    fn a_section_picked_in_the_floating_pane_floats_in_its_place_and_no_pane_is_lost() {
+        let mut s = State::default();
+        s.push_tab(Pane::History);
+        s.push_tab(Pane::Findings);
+        s.push_tab(Pane::Intercept);
+        assert!(s.float_pane(Block::first(Pane::History)));
+        // Its own section again changes nothing.
+        assert!(!s.show_member(Block::first(Pane::History), Block::first(Pane::History)));
+        assert_eq!(s.floating(), Some(Block::first(Pane::History)));
+        // A member open in a tab leaves the tab and floats.
+        assert!(s.show_member(Block::first(Pane::History), Block::first(Pane::Intercept)));
+        assert_eq!(s.floating(), Some(Block::first(Pane::Intercept)));
+        assert_eq!(s.tab_of(Block::first(Pane::Intercept)), None);
+        // A parked member leaves the strip and floats.
+        s.push_tab(Pane::WebSockets);
+        assert!(s.park_pane(Block::first(Pane::WebSockets)));
+        assert!(s.show_member(
+            Block::first(Pane::Intercept),
+            Block::first(Pane::WebSockets)
+        ));
+        assert_eq!(s.floating(), Some(Block::first(Pane::WebSockets)));
+        assert!(
+            !s.layout_runtime
+                .parked
+                .contains(&Block::first(Pane::WebSockets))
+        );
+        // Going to the floating pane leaves it floating.
+        s.reveal(Pane::WebSockets);
+        assert_eq!(s.floating(), Some(Block::first(Pane::WebSockets)));
+        assert_eq!(s.tab_of(Block::first(Pane::WebSockets)), None);
+    }
+
+    #[test]
+    fn one_pane_floats_at_a_time_and_the_one_before_is_parked() {
+        let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, R), (Axis::Right, I)]);
+        assert!(s.float_pane(R));
+        assert!(s.float_pane(I));
+        assert_eq!(s.floating(), Some(I));
+        assert_eq!(s.layout_runtime.parked, vec![R]);
+    }
+
+    #[test]
+    fn a_pane_opened_in_a_tab_is_no_longer_parked_or_floating() {
+        let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, R), (Axis::Right, I)]);
+        assert!(s.park_pane(R));
+        assert!(s.float_pane(I));
+        s.reveal(R);
+        assert!(s.layout_runtime.parked.is_empty());
+        s.open_in_new_tab(I);
+        assert_eq!(s.floating(), None);
+        assert_eq!(s.tabs.iter().filter(|t| t.root.contains(I)).count(), 1);
+        assert!(s.park_pane(H));
+        s.close_pane(H);
+        assert!(
+            s.layout_runtime.parked.is_empty(),
+            "a closed pane is not kept parked"
+        );
+    }
+
+    #[test]
     fn choosing_a_member_swaps_with_its_island_in_the_same_tab() {
         let mut s = tab_of(&[(Axis::Right, H), (Axis::Right, W)]);
         s.focus(H);
@@ -1054,7 +1168,7 @@ mod tests {
         assert_eq!(s.tabs[0].title(), "Repeater");
     }
 
-    fn state_with(pane: Pane) -> State {
+    fn state_with(pane: impl Into<Block>) -> State {
         let mut s = State::default();
         s.reveal(pane);
         s
@@ -1063,12 +1177,15 @@ mod tests {
     #[test]
     fn splitting_puts_the_pane_after_the_focused_one() {
         let mut s = state_with(Pane::History);
-        assert!(s.split(Axis::Right, Pane::Repeater));
+        assert!(s.split(Axis::Right, Block::first(Pane::Repeater)));
         let tab = &s.tabs[0];
-        assert_eq!(tab.panes(), vec![Pane::History, Pane::Repeater]);
-        assert_eq!(tab.focus, Pane::Repeater);
+        assert_eq!(
+            tab.panes(),
+            vec![Block::first(Pane::History), Block::first(Pane::Repeater)]
+        );
+        assert_eq!(tab.focus, Block::first(Pane::Repeater));
         assert_eq!(tab.title(), "Repeater");
-        assert!(s.split(Axis::Down, Pane::Intercept));
+        assert!(s.split(Axis::Down, Block::first(Pane::Intercept)));
         assert_eq!(s.tabs[0].title(), "Proxy");
     }
 
@@ -1077,10 +1194,13 @@ mod tests {
         let mut s = state_with(Pane::Repeater);
         s.reveal(Pane::History);
         assert_eq!((s.tabs.len(), s.active), (2, 1));
-        assert!(s.split(Axis::Right, Pane::Repeater));
+        assert!(s.split(Axis::Right, Block::first(Pane::Repeater)));
         assert_eq!(s.tabs.len(), 1);
         assert_eq!(s.active, 0);
-        assert_eq!(s.tabs[0].panes(), vec![Pane::History, Pane::Repeater]);
+        assert_eq!(
+            s.tabs[0].panes(),
+            vec![Block::first(Pane::History), Block::first(Pane::Repeater)]
+        );
     }
 
     #[test]
@@ -1088,8 +1208,8 @@ mod tests {
         let mut s = state_with(Pane::History);
         s.split(Axis::Right, Pane::Repeater);
         s.close_pane(Pane::Repeater);
-        assert_eq!(s.tabs[0].root, Node::Leaf(Pane::History));
-        assert_eq!(s.tabs[0].focus, Pane::History);
+        assert_eq!(s.tabs[0].root, Node::Leaf(Block::first(Pane::History)));
+        assert_eq!(s.tabs[0].focus, Block::first(Pane::History));
         s.close_pane(Pane::History);
         assert!(s.tabs.is_empty());
     }
@@ -1116,8 +1236,11 @@ mod tests {
         s.split(Axis::Right, Pane::Repeater);
         s.reveal(Pane::Intercept);
         assert_eq!(s.tabs.len(), 1);
-        assert_eq!(s.tabs[0].panes(), vec![Pane::Intercept, Pane::Repeater]);
-        assert_eq!(s.tabs[0].focus, Pane::Intercept);
+        assert_eq!(
+            s.tabs[0].panes(),
+            vec![Block::first(Pane::Intercept), Block::first(Pane::Repeater)]
+        );
+        assert_eq!(s.tabs[0].focus, Block::first(Pane::Intercept));
     }
 
     #[test]
@@ -1127,9 +1250,9 @@ mod tests {
         assert_eq!((s.tabs.len(), s.active), (2, 1));
         s.reveal(Pane::WebSockets);
         assert_eq!((s.tabs.len(), s.active), (2, 0));
-        assert_eq!(s.tabs[0].root, Node::Leaf(Pane::WebSockets));
-        assert_eq!(s.tabs[0].focus, Pane::WebSockets);
-        assert_eq!(s.tabs[1].root, Node::Leaf(Pane::Repeater));
+        assert_eq!(s.tabs[0].root, Node::Leaf(Block::first(Pane::WebSockets)));
+        assert_eq!(s.tabs[0].focus, Block::first(Pane::WebSockets));
+        assert_eq!(s.tabs[1].root, Node::Leaf(Block::first(Pane::Repeater)));
     }
 
     #[test]
@@ -1139,8 +1262,11 @@ mod tests {
         s.reveal(Pane::Repeater);
         s.reveal(Pane::History);
         assert_eq!((s.tabs.len(), s.active), (2, 0));
-        assert_eq!(s.tabs[0].panes(), vec![Pane::History, Pane::WebSockets]);
-        assert_eq!(s.tabs[0].focus, Pane::History);
+        assert_eq!(
+            s.tabs[0].panes(),
+            vec![Block::first(Pane::History), Block::first(Pane::WebSockets)]
+        );
+        assert_eq!(s.tabs[0].focus, Block::first(Pane::History));
     }
 
     #[test]
@@ -1148,7 +1274,7 @@ mod tests {
         let mut s = state_with(Pane::Repeater);
         s.reveal(Pane::Intercept);
         assert_eq!((s.tabs.len(), s.active), (2, 1));
-        assert_eq!(s.tabs[1].root, Node::Leaf(Pane::Intercept));
+        assert_eq!(s.tabs[1].root, Node::Leaf(Block::first(Pane::Intercept)));
     }
 
     #[test]
@@ -1156,8 +1282,8 @@ mod tests {
         let mut s = state_with(Pane::History);
         s.open_in_new_tab(Pane::Intercept);
         assert_eq!((s.tabs.len(), s.active), (2, 1));
-        assert_eq!(s.tabs[0].root, Node::Leaf(Pane::History));
-        assert_eq!(s.tabs[1].root, Node::Leaf(Pane::Intercept));
+        assert_eq!(s.tabs[0].root, Node::Leaf(Block::first(Pane::History)));
+        assert_eq!(s.tabs[1].root, Node::Leaf(Block::first(Pane::Intercept)));
     }
 
     #[test]
@@ -1166,8 +1292,8 @@ mod tests {
         s.split(Axis::Down, Pane::Intercept);
         s.open_in_new_tab(Pane::Intercept);
         assert_eq!(s.tabs.len(), 2);
-        assert_eq!(s.tabs[0].root, Node::Leaf(Pane::History));
-        assert_eq!(s.tabs[1].root, Node::Leaf(Pane::Intercept));
+        assert_eq!(s.tabs[0].root, Node::Leaf(Block::first(Pane::History)));
+        assert_eq!(s.tabs[1].root, Node::Leaf(Block::first(Pane::Intercept)));
         assert_eq!(s.active, 1);
     }
 

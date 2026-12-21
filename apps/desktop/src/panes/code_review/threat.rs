@@ -293,7 +293,7 @@ pub(super) fn view_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
         ThreatPreviewMode::Mermaid => 1,
         ThreatPreviewMode::Markdown => 2,
     }))
-    .on_select(|s, _, idx| {
+    .on_select(|s: &mut App, _, idx| {
         s.code_review.threat_preview_mode = match idx {
             1 => ThreatPreviewMode::Mermaid,
             2 => ThreatPreviewMode::Markdown,
@@ -331,7 +331,7 @@ pub(super) fn view_threat(app: &App, cx: &Cx, size: Size) -> El<App> {
 }
 
 pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
-    let ink = grid::Ink::of(cx.theme());
+    let ink = grid::Ink::under_strip(cx.theme(), ui::Surface::Island);
     let t = cx.theme();
     let st = &app.code_review;
     if let Some(err) = &st.threat_error {
