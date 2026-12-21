@@ -111,6 +111,7 @@ impl Harness {
             workspace: self.workspace.clone(),
             proxy_url: None,
             proxy_ca_spki: None,
+            job_egress: None,
             verifier,
             engagement: Box::new(|| Ok(Some(active_engagement()))),
             docker: None,
@@ -1069,6 +1070,7 @@ impl plugins::ToolHost for StubTools {
                 writes_workspace: false,
             },
             origin: plugins::ToolOrigin::Native,
+            tags: Vec::new(),
             targets,
         };
         vec![

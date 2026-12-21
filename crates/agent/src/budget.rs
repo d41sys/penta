@@ -138,6 +138,29 @@ pub trait CallGate: Send + Sync {
     fn after_call(&self, usage: &TokenUsage, provider: &str, model: &str);
     /// The run is (not) waiting for an operator; waiting time is not active time.
     fn set_waiting(&self, waiting: bool);
+    /// How much of the tightest limit is used, as a share of what this view may use (1.0 is
+    /// the point where it stops). `None` when nothing is limited.
+    fn used_fraction(&self) -> Option<f64> {
+        None
+    }
+}
+
+/// Where the model is told how much budget is gone, as a share of the limit.
+pub const BUDGET_WARNING_LEVELS: [f64; 3] = [0.70, 0.85, 0.95];
+
+/// The notice for crossing warning level `level` (an index into [`BUDGET_WARNING_LEVELS`]).
+#[must_use]
+pub fn budget_warning(level: usize) -> String {
+    let percent =
+        (BUDGET_WARNING_LEVELS[level.min(BUDGET_WARNING_LEVELS.len() - 1)] * 100.0).round();
+    let advice = if level == 0 {
+        "Prioritise what is left and stop exploring side paths."
+    } else if level == 1 {
+        "Finish the checks in progress and prepare your report."
+    } else {
+        "Stop starting new work: save unwritten leads with `record_coverage` or `upsert_hypothesis` and write your final report now."
+    };
+    format!("Budget notice: about {percent}% of this run's budget is used. {advice}")
 }
 
 struct State {
@@ -303,6 +326,31 @@ impl JobBudget {
         Verdict::Go
     }
 
+    /// The share of the tightest limit used, relative to what this view may use.
+    #[must_use]
+    pub fn fraction(&self) -> Option<f64> {
+        let state = self.state();
+        let share = self.reserve.max(f64::MIN_POSITIVE);
+        [
+            state
+                .limits
+                .max_usd
+                .map(|max| state.spent.usd / (max * share)),
+            state
+                .limits
+                .max_tokens
+                .map(|max| state.spent.tokens as f64 / (max as f64 * share)),
+            state
+                .limits
+                .max_active_secs
+                .map(|max| self.active_ms_in(&state) as f64 / (max as f64 * 1000.0 * share)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|f| f.is_finite())
+        .reduce(f64::max)
+    }
+
     /// Count a finished call.
     pub fn record(&self, usage: &TokenUsage, provider: &str, model: &str) {
         let price = self
@@ -335,6 +383,10 @@ impl CallGate for JobBudget {
         } else {
             self.start_clock();
         }
+    }
+
+    fn used_fraction(&self) -> Option<f64> {
+        self.fraction()
     }
 }
 

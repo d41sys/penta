@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use ::agent::{AgentMessage, LlmPool, LlmPoolEntry, estimate_request_tokens, request_body};
+use ::agent::{AgentMessage, estimate_request_tokens, request_body};
 use domain::review::{Engine, Level, ReviewFinding, fingerprint_for};
 use serde::Deserialize;
 
@@ -249,17 +249,7 @@ pub(super) fn open(app: &mut App) {
                     "No model is linked. Link one in Settings > Agents, then send again."
                         .to_string()
                 })?;
-                let entry = LlmPoolEntry {
-                    id: cfg.id.clone(),
-                    name: cfg.name.clone(),
-                    provider: cfg.provider.into(),
-                    base_url: cfg.base_url.clone(),
-                    model: cfg.model.clone(),
-                    api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
-                    enabled: true,
-                    priority: 0,
-                    limits_override: None,
-                };
+                let entry = cfg.pool_entry();
                 let body = request_body(
                     entry.provider,
                     &entry.model,
@@ -338,24 +328,14 @@ pub(super) fn send(app: &mut App) {
                 move || {
                     let cfg = settings::llm_config(&host, None)?
                         .ok_or_else(|| "No model is linked.".to_string())?;
-                    let entry = LlmPoolEntry {
-                        id: cfg.id.clone(),
-                        name: cfg.name.clone(),
-                        provider: cfg.provider.into(),
-                        base_url: cfg.base_url.clone(),
-                        model: cfg.model.clone(),
-                        api_key: (!cfg.api_key.trim().is_empty()).then_some(cfg.api_key.clone()),
-                        enabled: true,
-                        priority: 0,
-                        limits_override: None,
-                    };
+                    let entry = cfg.pool_entry();
                     Ok::<_, String>((settings::llm_pool_entries(&host, entry), cfg))
                 }
             })
             .await
             .map_err(|e| e.to_string())??;
             let (entries, cfg) = cfg;
-            let pool = LlmPool::new(entries, host.llm_breakers.clone());
+            let pool = settings::llm_pool(&host, entries, ::agent::ModelRole::Default);
             // No tools: the model can read the lines it was given and nothing else.
             pool.complete_with_telemetry(&messages, &[])
                 .await

@@ -220,6 +220,29 @@ const DANGEROUS_KEYS: &[(&str, &str)] = &[
 /// one for every service that must be up. The gateway restarts itself if it exits, so a
 /// service that comes up late is reached without recreating the project.
 pub const GATEWAY_SERVICE: &str = "penta-gw";
+/// Stands for a credential the services of one lab share (a database password both the app and
+/// the database read). Each run gets its own value, so no fixed password ships in a catalogue.
+pub const LAB_SECRET_PLACEHOLDER: &str = "{{PENTA_LAB_SECRET}}";
+
+/// `yaml` with every [`LAB_SECRET_PLACEHOLDER`] replaced by one value fresh for this run.
+fn with_lab_secret(yaml: &str) -> String {
+    if !yaml.contains(LAB_SECRET_PLACEHOLDER) {
+        return yaml.to_string();
+    }
+    use std::hash::{BuildHasher, Hasher};
+    // Each `RandomState` is keyed from the process's random seed, so an empty hash differs per
+    // state; two give 128 bits.
+    let part = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    yaml.replace(
+        LAB_SECRET_PLACEHOLDER,
+        &format!("{:016x}{:016x}", part(), part()),
+    )
+}
+
 const FORWARD_LABEL_PREFIX: &str = "penta.forward.";
 const LAB_NETWORK: &str = "penta_lab";
 const EDGE_NETWORK: &str = "penta_edge";
@@ -852,7 +875,7 @@ pub async fn stand_up(
     std::fs::create_dir_all(run_dir)
         .map_err(|e| TargetError::Refused(format!("cannot create the run folder: {e}")))?;
     let file = run_dir.join(format!("{project}.compose.yaml"));
-    std::fs::write(&file, validated.yaml.as_bytes())
+    std::fs::write(&file, with_lab_secret(&validated.yaml).as_bytes())
         .map_err(|e| TargetError::Refused(format!("cannot write the compose file: {e}")))?;
     let mut target = RunningTarget {
         project,
@@ -989,6 +1012,29 @@ pub async fn tear_down(client: &DockerClient, t: &RunningTarget) -> Result<(), T
     )
     .await
     .map(drop)
+}
+
+#[cfg(test)]
+mod lab_secret_tests {
+    use super::{LAB_SECRET_PLACEHOLDER, with_lab_secret};
+
+    #[test]
+    fn every_placeholder_of_a_run_gets_one_fresh_value() {
+        let yaml = format!("a: P={LAB_SECRET_PLACEHOLDER}\nb: Q={LAB_SECRET_PLACEHOLDER}\n");
+        let one = with_lab_secret(&yaml);
+        let two = with_lab_secret(&yaml);
+        assert!(!one.contains(LAB_SECRET_PLACEHOLDER));
+        let value = |s: &str| {
+            s.lines()
+                .map(|l| l.split_once('=').map(|(_, v)| v.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let v1 = value(&one);
+        assert_eq!(v1[0], v1[1], "app and database must get the same value");
+        assert_eq!(v1[0].as_ref().map(String::len), Some(32));
+        assert_ne!(v1, value(&two), "each run gets its own value");
+        assert_eq!(with_lab_secret("a: 1\n"), "a: 1\n");
+    }
 }
 
 #[cfg(test)]

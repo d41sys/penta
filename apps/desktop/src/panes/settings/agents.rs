@@ -24,6 +24,7 @@ pub(super) struct AgentWorkbenchUiState {
     pub draft_mcp_name: String,
     pub draft_mcp_target: String,
     pub draft_mcp_env: String,
+    pub draft_web_search: String,
 }
 
 impl AgentWorkbenchUiState {
@@ -646,6 +647,58 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ));
     }
 
+    let search_help = match &wb.settings.web_search_url {
+        Some(url) => format!(
+            "The agent's web_search tool asks {url}. https:// or localhost http://, no credentials in the address."
+        ),
+        None => "The agent's web_search tool is off. Enter the address of a search service that answers JSON (https:// or localhost http://) to turn it on.".to_string(),
+    };
+    let web_search_rows = vec![Row::stacked(
+        cx,
+        "settings-row-web-search",
+        "Search service",
+        search_help,
+        row()
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::field(
+                    cx,
+                    "settings-web-search-url",
+                    "Search service address",
+                    wb.draft_web_search.clone(),
+                )
+                .placeholder("https://search.example/search")
+                .on_change(|s: &mut App, _, v| s.scope.agent_wb.draft_web_search = v)
+                .build(cx)
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .child(
+                ui::button(cx, "settings-web-search-set", "Set", Kind::Primary)
+                    .disabled(wb.draft_web_search.trim().is_empty())
+                    .on_press(|s: &mut App, _| {
+                        let raw = s.scope.agent_wb.draft_web_search.clone();
+                        match s.scope.agent_wb.settings.set_web_search_url(&raw) {
+                            Ok(()) => s.scope.agent_wb.draft_web_search.clear(),
+                            Err(err) => s.toast(Tone::Danger, err.to_string()),
+                        }
+                    })
+                    .build(cx),
+            )
+            .child(
+                ui::button(cx, "settings-web-search-off", "Turn off", Kind::Quiet)
+                    .disabled(wb.settings.web_search_url.is_none())
+                    .on_press(|s: &mut App, _| {
+                        s.scope.agent_wb.draft_web_search.clear();
+                        // A blank address clears it.
+                        let _ = s.scope.agent_wb.settings.set_web_search_url("");
+                    })
+                    .build(cx),
+            ),
+    )];
+
     vec![
         Group::new("Models", agent_page::model_rows(app, cx)),
         Group::new("Run limits", limit_rows(app, cx, size))
@@ -654,6 +707,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         Group::new("Notifications", notifications),
         Group::new("Custom agents", custom_rows),
         Group::new("MCP servers", mcp_rows),
+        Group::new("Web search", web_search_rows),
         Group::new("Credentials", vec![workspace_page::vault_row(app, cx)]),
         Group::new(
             "Safety",

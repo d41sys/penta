@@ -54,11 +54,13 @@ impl EffectClass {
     }
 }
 
-/// What the gate does with a class. `Ord`: `Allow` < `Ask` < `Block`.
+/// What the gate does with a class. `Ord`: `Allow` < `Warn` < `Ask` < `Block`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectAction {
     Allow,
+    /// Runs without approval; the run logs the call and tells the model it was flagged.
+    Warn,
     Ask,
     Block,
 }
@@ -162,7 +164,8 @@ pub struct EffectVerdict {
 
 impl EffectVerdict {
     /// The action after the operator's saved approval rules. A rule can turn `Ask` into
-    /// `Allow` (or tighten it to `Block`); it can never turn `Block` into anything else.
+    /// `Allow` (or tighten it to `Block`); it can never turn `Block` into anything else, and it
+    /// leaves `Warn` as it is.
     #[must_use]
     pub fn with_approval_rule(&self, rule: Option<ApprovalRuleAction>) -> EffectAction {
         match (self.action, rule) {
@@ -518,11 +521,11 @@ pub fn evaluate_effect(
     if chosen == EffectAction::Block {
         return blocked(format!("{reason}; blocked by the engagement rules"));
     }
-    if chosen == EffectAction::Allow && shown.truncated {
+    if chosen < EffectAction::Ask && shown.truncated {
         chosen = EffectAction::Ask;
         reason.push_str("; preview truncated");
     }
-    if chosen == EffectAction::Allow
+    if chosen < EffectAction::Ask
         && let Some(why_ask) = scope_ask
     {
         chosen = EffectAction::Ask;

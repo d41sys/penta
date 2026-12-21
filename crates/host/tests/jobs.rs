@@ -34,8 +34,8 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Script {
     turns: Mutex<Vec<LlmTurnResponse>>,
     requests: Mutex<usize>,
-    /// The first call waits until this is notified.
-    hold: Option<Arc<Notify>>,
+    /// The n-th call (counting from 1) waits until this is notified.
+    hold: Option<(usize, Arc<Notify>)>,
 }
 
 impl Script {
@@ -48,12 +48,16 @@ impl Script {
         })
     }
 
-    fn held(mut turns: Vec<LlmTurnResponse>, hold: Arc<Notify>) -> Arc<Self> {
+    fn held(turns: Vec<LlmTurnResponse>, hold: Arc<Notify>) -> Arc<Self> {
+        Self::held_at(1, turns, hold)
+    }
+
+    fn held_at(nth: usize, mut turns: Vec<LlmTurnResponse>, hold: Arc<Notify>) -> Arc<Self> {
         turns.reverse();
         Arc::new(Self {
             turns: Mutex::new(turns),
             requests: Mutex::new(0),
-            hold: Some(hold),
+            hold: Some((nth, hold)),
         })
     }
 
@@ -77,15 +81,17 @@ impl LlmBackend for Script {
         _tools: &'a [ToolSchema],
     ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
         Box::pin(async move {
-            let first = {
+            let nth = {
                 let mut n = self
                     .requests
                     .lock()
                     .map_err(|_| LlmError::InvalidResponse("lock".into()))?;
                 *n += 1;
-                *n == 1
+                *n
             };
-            if first && let Some(hold) = &self.hold {
+            if let Some((at, hold)) = &self.hold
+                && *at == nth
+            {
                 hold.notified().await;
             }
             self.turns
@@ -236,6 +242,7 @@ fn spec(dir: &Path, objective: &str) -> JobSpecWire {
         parent_id: None,
         max_turns: Some(20),
         watch_id: None,
+        swarm: false,
     }
 }
 
@@ -331,20 +338,21 @@ async fn the_money_cap_pauses_the_job_and_a_raised_cap_lets_it_finish() -> TestR
     let dir = workspace(tmp.path())?;
     let (addr, _) = target().await?;
     let factory = Arc::new(Scripted::default());
-    // $100 per million tokens: each 3000-token reply costs $0.30.
+    // $10 per million tokens: each 30000-token reply costs $0.30. The price is low so the
+    // estimated prompt (the tool list is long) does not reach the cap before the first call.
     let script = Script::new(vec![
-        reply("a", vec![http(addr, "c1", "GET", "/a")], 3000),
-        reply("b", vec![http(addr, "c2", "GET", "/b")], 3000),
-        reply("c", vec![http(addr, "c3", "GET", "/c")], 3000),
-        reply("d", vec![], 3000),
+        reply("a", vec![http(addr, "c1", "GET", "/a")], 30_000),
+        reply("b", vec![http(addr, "c2", "GET", "/b")], 30_000),
+        reply("c", vec![http(addr, "c3", "GET", "/c")], 30_000),
+        reply("d", vec![], 30_000),
     ]);
     factory.push(script.clone());
     let mgr = manager(tmp.path(), &factory);
     let mut s = spec(&dir, "spend");
     s.limits.max_usd = Some(0.8);
     s.price = Some(PriceWire {
-        input_per_million: 100.0,
-        output_per_million: 100.0,
+        input_per_million: 10.0,
+        output_per_million: 10.0,
     });
     let job = mgr.submit(s)?;
     let paused = wait_for(&mgr, &job.id, "paused", |j| j.state == "paused").await?;
@@ -861,6 +869,141 @@ async fn a_job_runs_a_native_tool_the_engagement_allows() -> TestResult {
     assert!(
         seen.lock().map(|h| !h.is_empty()).unwrap_or(false),
         "the native engine sent its probes"
+    );
+    Ok(())
+}
+
+// ---- swarm jobs -----------------------------------------------------------------------------
+
+fn swarm_spec(dir: &Path, objective: &str) -> JobSpecWire {
+    JobSpecWire {
+        swarm: true,
+        ..spec(dir, objective)
+    }
+}
+
+fn tool(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    }
+}
+
+/// One coordinator turn: start a web agent and wait for it, so only that agent asks next.
+fn delegate_and_wait() -> LlmTurnResponse {
+    reply(
+        "",
+        vec![
+            tool(
+                "d1",
+                "delegate",
+                json!({ "specialist": "web", "objective": "Probe the shop" }),
+            ),
+            tool("w1", "wait_agents", json!({})),
+        ],
+        10,
+    )
+}
+
+fn finish_goal(summary: &str) -> LlmTurnResponse {
+    reply(
+        "",
+        vec![tool(
+            "fin",
+            "finish_goal",
+            json!({ "status": "achieved", "summary": summary }),
+        )],
+        10,
+    )
+}
+
+#[tokio::test]
+async fn a_swarm_job_runs_a_coordinator_and_its_specialist_to_the_end() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = workspace(tmp.path())?;
+    let factory = Arc::new(Scripted::default());
+    factory.push(Script::new(vec![
+        delegate_and_wait(),
+        finish_goal("web found nothing"),
+        finish_goal("report written"),
+    ]));
+    let mgr = manager(tmp.path(), &factory);
+    let job = mgr.submit(swarm_spec(&dir, "assess the shop"))?;
+    let done = wait_for(&mgr, &job.id, "done", |j| j.state == "done").await?;
+    assert_eq!(done.stop_reason.as_deref(), Some("goal_achieved"));
+
+    let nodes = mgr.runtime(&dir)?.store.list_agent_nodes(Some(&job.id))?;
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    assert!(nodes.iter().all(|n| n.status == "done"), "{nodes:?}");
+    let events = collect_events(&mgr, &job.id, None).await;
+    assert!(events.iter().any(|(_, k)| k == "agent"), "{events:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_swarm_job_that_stops_midway_continues_its_tree_in_the_next_daemon() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = workspace(tmp.path())?;
+    let factory = Arc::new(Scripted::default());
+    let hold = Arc::new(Notify::new());
+    // The web agent's first model call never answers: the daemon stops while it works.
+    factory.push(Script::held_at(
+        2,
+        vec![delegate_and_wait(), finish_goal("never seen")],
+        Arc::clone(&hold),
+    ));
+    let first = manager(tmp.path(), &factory);
+    let job = first.submit(swarm_spec(&dir, "assess the shop"))?;
+    wait_for(&first, &job.id, "web agent started", |_| {
+        first.runtime(&dir).is_ok_and(|rt| {
+            rt.store
+                .list_agent_nodes(Some(&job.id))
+                .is_ok_and(|n| n.len() == 2)
+        })
+    })
+    .await?;
+    first.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(first.get_job(&job.id)?.state, "queued");
+
+    // The next daemon: the coordinator is not started over (no second delegate), the web agent
+    // starts its task, and the coordinator reads its report.
+    let second_factory = Arc::new(Scripted::default());
+    let script = Script::new(vec![
+        finish_goal("web found nothing"),
+        finish_goal("report written"),
+    ]);
+    second_factory.push(Arc::clone(&script) as Arc<dyn LlmBackend>);
+    let second = manager(tmp.path(), &second_factory);
+    assert!(second.restore_workspaces().is_empty());
+    wait_for(&second, &job.id, "done", |j| j.state == "done").await?;
+    let nodes = second
+        .runtime(&dir)?
+        .store
+        .list_agent_nodes(Some(&job.id))?;
+    assert_eq!(nodes.len(), 2, "{nodes:?}");
+    assert!(nodes.iter().all(|n| n.status == "done"), "{nodes:?}");
+    assert_eq!(script.requests(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_swarm_job_must_run_in_act_mode() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let dir = workspace(tmp.path())?;
+    let factory = Arc::new(Scripted::default());
+    factory.push(Script::new(vec![]));
+    let mgr = manager(tmp.path(), &factory);
+    let mut s = swarm_spec(&dir, "explain");
+    s.mode = "ask".into();
+    let job = mgr.submit(s)?;
+    let failed = wait_for(&mgr, &job.id, "failed", |j| j.state == "failed").await?;
+    assert!(
+        failed
+            .stop_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("act mode")),
+        "{failed:?}"
     );
     Ok(())
 }

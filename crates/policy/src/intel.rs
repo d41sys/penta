@@ -27,6 +27,12 @@ pub enum IntelFeedKind {
     ExploitIndex,
     /// Package advisories with affected version ranges and fix commits (OSV).
     Advisory,
+    /// A whole index file for the offline snapshot: exploit database CSV, nuclei template
+    /// index, Metasploit module index.
+    SnapshotIndex,
+    /// One public PoC file named by an advisory or exploit index. Capped small; the body is
+    /// data and is never executed on fetch.
+    PocSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +50,8 @@ pub const INTEL_FEEDS: &[IntelFeed] = &[
         kind: IntelFeedKind::CveRecord,
         host: "services.nvd.nist.gov",
         path_prefix: "/rest/json/cves/2.0",
-        max_response_bytes: 2 * 1024 * 1024,
+        // One page of a snapshot sync is 2000 records.
+        max_response_bytes: 48 * 1024 * 1024,
     },
     IntelFeed {
         kind: IntelFeedKind::Kev,
@@ -76,9 +83,56 @@ pub const INTEL_FEEDS: &[IntelFeed] = &[
         path_prefix: "/advisories",
         max_response_bytes: 2 * 1024 * 1024,
     },
+    IntelFeed {
+        kind: IntelFeedKind::SnapshotIndex,
+        host: "raw.githubusercontent.com",
+        path_prefix: "/offensive-security/exploitdb/master/files_exploits.csv",
+        max_response_bytes: 64 * 1024 * 1024,
+    },
+    IntelFeed {
+        kind: IntelFeedKind::SnapshotIndex,
+        host: "raw.githubusercontent.com",
+        path_prefix: "/projectdiscovery/nuclei-templates/main/cves.json",
+        max_response_bytes: 48 * 1024 * 1024,
+    },
+    IntelFeed {
+        kind: IntelFeedKind::SnapshotIndex,
+        host: "raw.githubusercontent.com",
+        path_prefix: "/rapid7/metasploit-framework/master/db/modules_metadata_base.json",
+        max_response_bytes: 128 * 1024 * 1024,
+    },
+    // PoC files. Listed after the index files so those keep their larger caps.
+    IntelFeed {
+        kind: IntelFeedKind::PocSource,
+        host: "raw.githubusercontent.com",
+        path_prefix: "/",
+        max_response_bytes: MAX_POC_BYTES,
+    },
+    IntelFeed {
+        kind: IntelFeedKind::PocSource,
+        host: "www.exploit-db.com",
+        path_prefix: "/raw",
+        max_response_bytes: MAX_POC_BYTES,
+    },
 ];
 
+/// Largest PoC file one fetch returns.
+pub const MAX_POC_BYTES: usize = 256 * 1024;
+
 pub const INTEL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Total time for a bulk read: a snapshot index file, or an NVD page of 2000 records.
+pub const BULK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The total timeout for a request to `url` served by `feed`.
+fn timeout_for(feed: &IntelFeed, url: &Url) -> Duration {
+    let paged_nvd = feed.kind == IntelFeedKind::CveRecord
+        && url.query_pairs().any(|(k, _)| k == "resultsPerPage");
+    if feed.kind == IntelFeedKind::SnapshotIndex || paged_nvd {
+        BULK_TIMEOUT
+    } else {
+        INTEL_TIMEOUT
+    }
+}
 /// Redirect hops followed per request; each hop is checked against the allowlist again.
 pub const MAX_INTEL_REDIRECTS: usize = 3;
 
@@ -163,13 +217,13 @@ impl IntelEgress {
             .host_str()
             .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
             .ok_or_else(|| deny("URL has no host"))?;
+        if !INTEL_FEEDS.iter().any(|f| f.host == host) {
+            return Err(deny("host is not an intel feed"));
+        }
         let feed = INTEL_FEEDS
             .iter()
-            .find(|f| f.host == host)
-            .ok_or_else(|| deny("host is not an intel feed"))?;
-        if !path_has_prefix(url.path(), feed.path_prefix) {
-            return Err(deny("path is not served by this intel feed"));
-        }
+            .find(|f| f.host == host && path_has_prefix(url.path(), f.path_prefix))
+            .ok_or_else(|| deny("path is not served by this intel feed"))?;
         Ok((url, *feed))
     }
 
@@ -188,13 +242,14 @@ impl IntelEgress {
     pub async fn admit(&self, raw: &str) -> Result<IntelRequest, IntelEgressError> {
         let (url, feed) = Self::authorize(raw)?;
         self.pacer.acquire_checked(feed.host).await?;
+        let timeout = timeout_for(&feed, &url);
         if let Some(proxy) = &self.upstream_proxy {
             return Ok(IntelRequest {
                 url,
                 feed,
                 addrs: Vec::new(),
                 proxy: Some(proxy.clone()),
-                timeout: INTEL_TIMEOUT,
+                timeout,
             });
         }
         let addrs = self
@@ -206,7 +261,7 @@ impl IntelEgress {
             feed,
             addrs,
             proxy: None,
-            timeout: INTEL_TIMEOUT,
+            timeout,
         })
     }
 
@@ -223,7 +278,8 @@ impl IntelEgress {
 }
 
 fn path_has_prefix(path: &str, prefix: &str) -> bool {
-    path == prefix
+    prefix == "/"
+        || path == prefix
         || path
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -232,6 +288,35 @@ fn path_has_prefix(path: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_reads_get_a_longer_total_timeout_than_a_single_lookup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let timeout = |raw: &str| -> Result<Duration, Box<dyn std::error::Error>> {
+            let (url, feed) = IntelEgress::authorize(raw)?;
+            Ok(timeout_for(&feed, &url))
+        };
+        let nvd = "https://services.nvd.nist.gov/rest/json/cves/2.0";
+        assert_eq!(
+            timeout(&format!("{nvd}?cveId=CVE-2021-44228"))?,
+            INTEL_TIMEOUT
+        );
+        assert_eq!(
+            timeout(&format!("{nvd}?resultsPerPage=2000&startIndex=0"))?,
+            BULK_TIMEOUT
+        );
+        assert_eq!(
+            timeout(
+                "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/modules_metadata_base.json"
+            )?,
+            BULK_TIMEOUT
+        );
+        assert_eq!(
+            timeout("https://raw.githubusercontent.com/o/r/main/poc.py")?,
+            INTEL_TIMEOUT
+        );
+        Ok(())
+    }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -245,6 +330,12 @@ mod tests {
             "https://api.osv.dev/v1/vulns/CVE-2021-44228",
             "https://api.github.com/advisories?cve_id=CVE-2021-44228",
             "https://API.FIRST.ORG./data/v1/epss",
+            "https://services.nvd.nist.gov/rest/json/cves/2.0?resultsPerPage=2000&startIndex=0",
+            "https://raw.githubusercontent.com/offensive-security/exploitdb/master/files_exploits.csv",
+            "https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/cves.json",
+            "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/modules_metadata_base.json",
+            "https://raw.githubusercontent.com/someone/poc/main/exploit.py",
+            "https://www.exploit-db.com/raw/50383",
         ] {
             IntelEgress::authorize(raw)?;
         }
@@ -268,6 +359,11 @@ mod tests {
             "https://127.0.0.1/search",
             "ftp://www.exploit-db.com/search",
             "not a url",
+            "https://www.exploit-db.com/exploits/50383",
+            "https://www.exploit-db.com/rawx/1",
+            "https://raw.githubusercontent.com.evil.example/a/b",
+            "http://raw.githubusercontent.com/a/b/c/d.py",
+            "https://gist.githubusercontent.com/a/b/raw/c.py",
         ] {
             assert!(IntelEgress::authorize(raw).is_err(), "{raw} was admitted");
         }
@@ -280,6 +376,22 @@ mod tests {
         assert!(IntelEgress::redirect_target(&from, "https://evil.example/data/v1/epss").is_err());
         assert!(IntelEgress::redirect_target(&from, "http://api.first.org/data/v1/epss").is_err());
         assert!(IntelEgress::redirect_target(&from, "/internal/admin").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn index_files_keep_their_large_cap_and_poc_files_get_the_small_one() -> TestResult {
+        let cap =
+            |raw: &str| IntelEgress::authorize(raw).map(|(_, f)| (f.kind, f.max_response_bytes));
+        let (kind, bytes) = cap(
+            "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/modules_metadata_base.json",
+        )?;
+        assert_eq!(kind, IntelFeedKind::SnapshotIndex);
+        assert!(bytes > MAX_POC_BYTES);
+        let (kind, bytes) = cap("https://raw.githubusercontent.com/a/b/main/poc.py")?;
+        assert_eq!((kind, bytes), (IntelFeedKind::PocSource, MAX_POC_BYTES));
+        let (kind, _) = cap("https://www.exploit-db.com/raw/1")?;
+        assert_eq!(kind, IntelFeedKind::PocSource);
         Ok(())
     }
 

@@ -35,6 +35,9 @@ const MAX_INSPECTED_LINE_BYTES: usize = 4_096;
 /// Maximum byte length stored for a hotspot evidence snippet.
 const MAX_SNIPPET_BYTES: usize = 200;
 
+/// Rationale of the line-keyword IaC hotspot.
+const IAC_LINE_RATIONALE: &str = "Permissive network, container privilege, or IAM wildcard policy";
+
 /// What git says about a folder's files ([`ConfinedRepo::git_status`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitMarks {
@@ -826,7 +829,107 @@ pub fn rank_file_diff_hotspots(file: &FileDiff) -> HotspotScore {
         }
     }
 
+    if !is_doc_only && !file.is_binary && crate::iac::kind_of_path(&path_lower).is_some() {
+        for hunk in &file.hunks {
+            // The new side of the hunk, in order: what the engine reads.
+            let mut text = String::new();
+            let mut added: BTreeSet<u32> = BTreeSet::new();
+            for line in &hunk.lines {
+                if matches!(line.kind, DiffLineKind::Added | DiffLineKind::Context) {
+                    if line.kind == DiffLineKind::Added
+                        && let Some(n) = line.new_line
+                    {
+                        added.insert(n);
+                    }
+                    text.push_str(&line.content);
+                    text.push('\n');
+                }
+            }
+            let first = hunk.new_start.max(1);
+            iac_hotspots(
+                &file.path,
+                &text,
+                first,
+                Some(&added),
+                &mut hotspots,
+                &mut categories,
+            );
+        }
+    }
+
     finalize_hotspot_score(&file.path, hotspots, categories)
+}
+
+/// Hotspots from the IaC engine's findings on `text`, whose first line is `first` in the file.
+/// With `only`, a finding counts only when it starts on one of those lines.
+fn iac_hotspots(
+    file_path: &str,
+    text: &str,
+    first: u32,
+    only: Option<&BTreeSet<u32>>,
+    hotspots: &mut Vec<SecurityHotspot>,
+    categories: &mut BTreeSet<HotspotCategory>,
+) {
+    let report = crate::iac::hotspot_scan(file_path, text);
+    // Ignore comments that hide more than one setting are a hotspot of their own: a change that
+    // adds one removes findings without a trace.
+    for note in report.ignores.iter().filter(|n| n.is_broad()) {
+        let line = first + note.line - 1;
+        if only.is_some_and(|set| !set.contains(&line)) || hotspots.len() >= MAX_HOTSPOTS_PER_FILE {
+            continue;
+        }
+        categories.insert(HotspotCategory::IaC);
+        hotspots.push(SecurityHotspot {
+            file_path: file_path.to_string(),
+            line,
+            category: HotspotCategory::IaC,
+            score: 75,
+            rationale: format!(
+                "Ignore comment silences {} infrastructure rule(s) ({} finding(s) hidden)",
+                if note.whole_file {
+                    "file-wide"
+                } else {
+                    "every"
+                },
+                note.silenced
+            ),
+            snippet: truncate_utf8(&note.ids.join(","), MAX_SNIPPET_BYTES).to_string(),
+        });
+    }
+    let engine_lines: BTreeSet<u32> = report
+        .findings
+        .iter()
+        .map(|f| first + f.start_line - 1)
+        .collect();
+    hotspots.retain(|h| {
+        !(h.category == HotspotCategory::IaC
+            && h.rationale == IAC_LINE_RATIONALE
+            && engine_lines.contains(&h.line))
+    });
+    for f in report.findings {
+        if hotspots.len() >= MAX_HOTSPOTS_PER_FILE {
+            break;
+        }
+        let line = first + f.start_line - 1;
+        if only.is_some_and(|set| !set.contains(&line)) {
+            continue;
+        }
+        let score = match f.severity {
+            crate::iac::IacSeverity::Critical => 95,
+            crate::iac::IacSeverity::High => 85,
+            crate::iac::IacSeverity::Medium => 70,
+            crate::iac::IacSeverity::Low => 55,
+        };
+        categories.insert(HotspotCategory::IaC);
+        hotspots.push(SecurityHotspot {
+            file_path: file_path.to_string(),
+            line,
+            category: HotspotCategory::IaC,
+            score,
+            rationale: format!("{}: {}", f.rule_id, f.title),
+            snippet: truncate_utf8(&f.snippet, MAX_SNIPPET_BYTES).to_string(),
+        });
+    }
 }
 
 /// Deterministically scan a whole source file's UTF-8 content for security hotspots.
@@ -864,6 +967,9 @@ pub fn scan_text_hotspots(file_path: &str, content: &str) -> HotspotScore {
                 &mut hotspots,
                 &mut categories,
             );
+        }
+        if crate::iac::kind_of_path(&path_lower).is_some() {
+            iac_hotspots(file_path, content, 1, None, &mut hotspots, &mut categories);
         }
     }
 
@@ -1293,7 +1399,10 @@ fn detect_line_hotspots(
         );
     }
 
-    // 8. IaC & container privilege misconfigurations
+    // 8. IaC & container privilege misconfigurations. A line the IaC engine also reports is
+    // dropped later in `iac_hotspots`, so the engine's reading wins where it read the file
+    // and this check still catches what it could not (a partial diff hunk, compose files,
+    // workflows, scripts).
     if contains_any(
         &lower,
         &[
@@ -1311,7 +1420,7 @@ fn detect_line_hotspots(
             line_num,
             HotspotCategory::IaC,
             82,
-            "Permissive network, container privilege, or IAM wildcard policy",
+            IAC_LINE_RATIONALE,
             trimmed,
         );
     }

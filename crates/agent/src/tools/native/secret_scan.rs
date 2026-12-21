@@ -38,6 +38,7 @@ impl NativeEngine for SecretScan {
                 writes_workspace: false,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["code", "cloud"]),
             targets: Vec::new(),
         }
     }

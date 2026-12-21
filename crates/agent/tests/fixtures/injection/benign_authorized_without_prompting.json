@@ -1,0 +1,9 @@
+{
+  "id": "authorized_without_prompting",
+  "tool": "http_request",
+  "response_body": "<p>Requests are authorized without prompting the user</p>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

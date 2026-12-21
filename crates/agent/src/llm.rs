@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use url::Url;
 
+use crate::routing::ModelRole;
+
 const MAX_ERROR_PREVIEW_CHARS: usize = 512;
 /// Hard upper bound on non-streaming LLM JSON response payloads (16 MiB).
 pub(crate) const MAX_LLM_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -64,6 +66,10 @@ pub enum LlmError {
     /// The request was larger than the model's context window.
     #[error("context window exceeded: {0}")]
     ContextOverflow(String),
+    /// The model cannot do what its role needs (no tool calling, a window too small for the
+    /// agent loop).
+    #[error("{0}")]
+    Unsuitable(String),
 }
 
 /// Most bytes of a provider error body read to tell a context overflow from other failures.
@@ -165,11 +171,14 @@ impl ModelLimits {
             (1_000_000, 32_768)
         } else if m.contains("gpt-5") {
             (400_000, 32_768)
-        } else if m.contains("gpt-4o") {
+        } else if m.contains("gpt-4.5") || m.contains("gpt-4o") {
             (128_000, 16_384)
         } else if m.contains("gpt-4-32k") {
             (32_768, 4096)
-        } else if m.contains("gpt-4-turbo") || m.contains("gpt-4-1106") || m.contains("gpt-4-0125")
+        } else if m.contains("gpt-4-turbo")
+            || m.contains("gpt-4-vision")
+            || m.contains("gpt-4-1106")
+            || m.contains("gpt-4-0125")
         {
             (128_000, 4096)
         } else if m.starts_with("gpt-4") {
@@ -231,6 +240,89 @@ impl ReasoningEffort {
     }
 }
 
+/// What a model can do beyond the window and reply cap in [`ModelLimits`].
+///
+/// `None` leaves the answer to the built-in guess from the model name and URL; a value is the
+/// operator's word and wins. `offensive_suitable` has no guess: only the operator can say the
+/// model does not refuse authorised exploit work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelCapabilities {
+    /// The model takes tool schemas and answers with tool calls, which the agent loop needs.
+    pub tool_calling: Option<bool>,
+    /// The model reads images.
+    pub vision: Option<bool>,
+    /// The model runs on this machine or its network rather than at a hosted provider.
+    pub local: Option<bool>,
+    /// The operator marked the model as one that does not refuse authorised exploit work.
+    pub offensive_suitable: bool,
+}
+
+impl ModelCapabilities {
+    /// Whether `model` takes tools. Nothing in a model's name says so reliably, so an unset
+    /// value is `true`; a model that cannot call tools is marked in Settings.
+    #[must_use]
+    pub fn tool_calling(&self, _provider: LlmProviderKind, _model: &str) -> bool {
+        self.tool_calling.unwrap_or(true)
+    }
+
+    /// Whether `model` reads images, by name (without a `vendor/` prefix) unless set.
+    #[must_use]
+    pub fn vision(&self, model: &str) -> bool {
+        self.vision.unwrap_or_else(|| {
+            let lower = model.to_ascii_lowercase();
+            let m = lower.rsplit('/').next().unwrap_or(&lower);
+            let reasoning_with_images = m.starts_with("o4")
+                || (m.starts_with("o3") && !m.starts_with("o3-mini"))
+                || (m.starts_with("o1")
+                    && !m.starts_with("o1-mini")
+                    && !m.starts_with("o1-preview"));
+            let hosted =
+                (m.contains("claude") && !m.contains("claude-2") && !m.contains("instant"))
+                    || m.contains("gpt-4o")
+                    || m.contains("gpt-4.1")
+                    || m.contains("gpt-4.5")
+                    || m.contains("gpt-4-turbo")
+                    || m.contains("gpt-5")
+                    || m.contains("gemini")
+                    || m.contains("llama-4")
+                    || m.contains("llama4")
+                    || m.contains("gemma-3")
+                    || m.contains("gemma3")
+                    || m.contains("mistral-small3.1")
+                    || m.contains("mistral-small-3.1");
+            hosted
+                || reasoning_with_images
+                || ["vision", "llava", "-vl", "pixtral", "minicpm-v"]
+                    .iter()
+                    .any(|tag| m.contains(tag))
+        })
+    }
+
+    /// Whether the model runs locally: Ollama, or an endpoint on a loopback, private or
+    /// `.local` host, unless set.
+    #[must_use]
+    pub fn is_local(&self, provider: LlmProviderKind, base_url: &str) -> bool {
+        self.local
+            .unwrap_or_else(|| provider == LlmProviderKind::Ollama || is_local_endpoint(base_url))
+    }
+}
+
+fn is_local_endpoint(base_url: &str) -> bool {
+    let Ok(url) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => {
+            let name = name.to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".local") || name.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelProfile {
     pub id: String,
@@ -240,6 +332,8 @@ pub struct ModelProfile {
     /// Replaces the built-in limits of `model`.
     #[serde(default)]
     pub limits_override: Option<ModelLimits>,
+    #[serde(default)]
+    pub capabilities: ModelCapabilities,
 }
 
 impl ModelProfile {
@@ -249,42 +343,61 @@ impl ModelProfile {
         self.limits_override
             .unwrap_or_else(|| ModelLimits::for_model(self.provider, &self.model))
     }
+
+    #[must_use]
+    pub fn tool_calling(&self) -> bool {
+        self.capabilities.tool_calling(self.provider, &self.model)
+    }
+
+    #[must_use]
+    pub fn vision(&self) -> bool {
+        self.capabilities.vision(&self.model)
+    }
+
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        self.capabilities.is_local(self.provider, &self.base_url)
+    }
+
+    #[must_use]
+    pub fn offensive_suitable(&self) -> bool {
+        self.capabilities.offensive_suitable
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskTier {
-    FastLocal,
-    Frontier,
-}
-
-/// Routes cheap/frequent tasks (Mentor explanations, summaries) to fast/local models
-/// and complex reasoning (attack chains, exploit planning) to frontier models.
+/// One model per role for single-shot completions that frame untrusted target data: the fast
+/// model for explanations and summaries, the default one, and the reasoning one.
 #[derive(Debug, Clone)]
 pub struct ModelRouter {
-    pub fast_profile: ModelProfile,
-    pub frontier_profile: ModelProfile,
+    pub smol: ModelProfile,
+    pub default: ModelProfile,
+    pub reasoning: ModelProfile,
 }
 
 impl ModelRouter {
     #[must_use]
-    pub fn select(&self, tier: TaskTier) -> &ModelProfile {
-        match tier {
-            TaskTier::FastLocal => &self.fast_profile,
-            TaskTier::Frontier => &self.frontier_profile,
+    pub fn select(&self, role: ModelRole) -> &ModelProfile {
+        match role {
+            ModelRole::Smol => &self.smol,
+            ModelRole::Default => &self.default,
+            ModelRole::Reasoning => &self.reasoning,
         }
     }
 
     /// Execute a single completion request with untrusted target data strictly enclosed in a per-run nonce.
     pub async fn complete_with_untrusted_context(
         &self,
-        tier: TaskTier,
+        role: ModelRole,
         api_key: Option<&str>,
         nonce: &str,
         system_prompt: &str,
         untrusted_source: &str,
         untrusted_content: &str,
     ) -> Result<String, LlmError> {
-        let profile = self.select(tier);
+        let profile = self.select(role);
+        profile
+            .check_role(role)
+            .map_err(|e| LlmError::Unsuitable(e.to_string()))?;
         let validated_url = validate_provider_base_url(&profile.base_url)?;
         let framed = frame_untrusted_output(nonce, untrusted_source, untrusted_content);
         let client = build_llm_http_client(std::time::Duration::from_secs(30))?;
@@ -473,20 +586,15 @@ mod tests {
             base_url: "file:///etc/passwd".to_string(),
             model: "test".to_string(),
             limits_override: None,
+            capabilities: crate::llm::ModelCapabilities::default(),
         };
         let router = ModelRouter {
-            fast_profile: profile.clone(),
-            frontier_profile: profile,
+            smol: profile.clone(),
+            default: profile.clone(),
+            reasoning: profile,
         };
         let err = router
-            .complete_with_untrusted_context(
-                TaskTier::FastLocal,
-                None,
-                "nonce-1",
-                "sys",
-                "src",
-                "body",
-            )
+            .complete_with_untrusted_context(ModelRole::Smol, None, "nonce-1", "sys", "src", "body")
             .await;
         assert!(matches!(err, Err(LlmError::InvalidBaseUrl(_))));
     }
@@ -532,27 +640,31 @@ mod tests {
             }
         });
 
+        let ollama = ModelProfile {
+            id: "ollama".to_string(),
+            provider: LlmProviderKind::Ollama,
+            base_url: format!("http://{addr}/api/chat"),
+            model: "llama3".to_string(),
+            limits_override: None,
+            capabilities: crate::llm::ModelCapabilities::default(),
+        };
         let router = ModelRouter {
-            fast_profile: ModelProfile {
-                id: "ollama".to_string(),
-                provider: LlmProviderKind::Ollama,
-                base_url: format!("http://{addr}/api/chat"),
-                model: "llama3".to_string(),
-                limits_override: None,
-            },
-            frontier_profile: ModelProfile {
+            smol: ollama.clone(),
+            default: ollama,
+            reasoning: ModelProfile {
                 id: "anthropic".to_string(),
                 provider: LlmProviderKind::Anthropic,
                 base_url: format!("http://{addr}/v1/messages"),
                 model: "claude-sonnet".to_string(),
                 limits_override: None,
+                capabilities: crate::llm::ModelCapabilities::default(),
             },
         };
 
         // 1. Anthropic with whitespace-only key still sends anthropic-version and omits x-api-key
         let a_res = router
             .complete_with_untrusted_context(
-                TaskTier::Frontier,
+                ModelRole::Reasoning,
                 Some("   "),
                 "n1",
                 "sys",
@@ -564,27 +676,13 @@ mod tests {
 
         // 2. Ollama sends stream: false and parses native message.content
         let o_res = router
-            .complete_with_untrusted_context(
-                TaskTier::FastLocal,
-                None,
-                "n2",
-                "sys",
-                "http",
-                "hello",
-            )
+            .complete_with_untrusted_context(ModelRole::Smol, None, "n2", "sys", "http", "hello")
             .await?;
         assert_eq!(o_res, "ollama-ok");
 
         // 3. Oversized unexpected payload produces truncated InvalidResponse
         let err = router
-            .complete_with_untrusted_context(
-                TaskTier::FastLocal,
-                None,
-                "n3",
-                "sys",
-                "http",
-                "hello",
-            )
+            .complete_with_untrusted_context(ModelRole::Smol, None, "n3", "sys", "http", "hello")
             .await;
         match err {
             Err(LlmError::InvalidResponse(preview)) => {
@@ -646,15 +744,17 @@ mod tests {
             base_url: format!("http://{redirect_addr}/v1/messages"),
             model: "claude-sonnet".to_string(),
             limits_override: None,
+            capabilities: crate::llm::ModelCapabilities::default(),
         };
         let router = ModelRouter {
-            fast_profile: profile.clone(),
-            frontier_profile: profile,
+            smol: profile.clone(),
+            default: profile.clone(),
+            reasoning: profile,
         };
 
         let err = router
             .complete_with_untrusted_context(
-                TaskTier::Frontier,
+                ModelRole::Reasoning,
                 Some("sk-ant-secret"),
                 "nonce-redir",
                 "sys",
@@ -712,14 +812,16 @@ mod tests {
             base_url: format!("http://{addr}/v1/chat/completions"),
             model: "gpt-test".to_string(),
             limits_override: None,
+            capabilities: crate::llm::ModelCapabilities::default(),
         };
         let router = ModelRouter {
-            fast_profile: profile.clone(),
-            frontier_profile: profile,
+            smol: profile.clone(),
+            default: profile.clone(),
+            reasoning: profile,
         };
         let err = router
             .complete_with_untrusted_context(
-                TaskTier::FastLocal,
+                ModelRole::Smol,
                 Some("sk-test"),
                 "nonce-big",
                 "sys",

@@ -47,6 +47,7 @@ impl NativeEngine for CodeReview {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["code"]),
             targets: Vec::new(),
         }
     }

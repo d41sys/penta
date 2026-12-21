@@ -14,8 +14,9 @@ use ui::{self, Kind, Size, space};
 const DAY_MS: i64 = 86_400_000;
 const MAX_DAYS: i64 = 365;
 const DEFAULT_DAYS: &str = "30";
-const ACTIONS: [(&str, EffectAction); 3] = [
+const ACTIONS: [(&str, EffectAction); 4] = [
     ("Allow", EffectAction::Allow),
+    ("Warn", EffectAction::Warn),
     ("Ask", EffectAction::Ask),
     ("Block", EffectAction::Block),
 ];

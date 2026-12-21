@@ -11,10 +11,11 @@ use agent::{HttpLlmBackend, LlmProviderKind, ModelProfile};
 use clap::{Args, ValueEnum};
 use domain::{WorkspaceLayout, WorkspaceStore};
 use policy::{NoiseProfile, ScopePolicy};
+use serde::Deserialize;
 use workflow::{
-    AcpWhiteboxAgent, BenchRun, ImportFormat, Job, PolicyComposeRunner, RunBudget, RunConfig,
-    TargetLifecycle, WhiteboxApp, WhiteboxOptions, compare_runs, import_benchmark, load_runs,
-    parse_leaderboard, render_table, resolve_targets, run_job, run_whitebox, save_runs,
+    AcpWhiteboxAgent, BenchRun, ImportFormat, Job, ModelComparison, PolicyComposeRunner, RunBudget,
+    RunConfig, TargetLifecycle, WhiteboxApp, WhiteboxOptions, compare_runs, import_benchmark,
+    load_runs, parse_leaderboard, render_table, resolve_targets, run_job, run_whitebox, save_runs,
     score_saved,
 };
 
@@ -192,11 +193,22 @@ pub async fn pentestbench(args: PentestbenchArgs) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
 pub enum Provider {
     OpenaiCompatible,
     Anthropic,
     Ollama,
+}
+
+impl Provider {
+    fn kind(self) -> LlmProviderKind {
+        match self {
+            Self::OpenaiCompatible => LlmProviderKind::OpenAiCompatible,
+            Self::Anthropic => LlmProviderKind::Anthropic,
+            Self::Ollama => LlmProviderKind::Ollama,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -221,10 +233,18 @@ pub struct RunSuiteArgs {
     pub base_url: Option<String>,
     #[arg(long, value_enum, default_value_t = Provider::OpenaiCompatible)]
     pub provider: Provider,
-    #[arg(long = "model-url")]
-    pub model_url: String,
-    #[arg(long)]
-    pub model: String,
+    /// The endpoint of the models named by --model.
+    #[arg(long = "model-url", required_unless_present = "models_file")]
+    pub model_url: Option<String>,
+    /// The model to run, or several (comma separated) to run the same cases with each and
+    /// compare them side by side.
+    #[arg(long, value_delimiter = ',', required_unless_present = "models_file")]
+    pub model: Vec<String>,
+    /// A JSON list of models to compare, each with its own `model` and, where it differs from
+    /// the flags here, `provider`, `model_url`, `api_key_env`, `input_usd_per_million` and
+    /// `output_usd_per_million`.
+    #[arg(long = "models-file", conflicts_with = "model")]
+    pub models_file: Option<PathBuf>,
     /// The environment variable that holds the model's API key.
     #[arg(long = "api-key-env")]
     pub api_key_env: Option<String>,
@@ -236,16 +256,229 @@ pub struct RunSuiteArgs {
     pub timeout_s: u64,
     #[arg(long, default_value_t = 1)]
     pub repetitions: usize,
-    #[arg(long = "input-usd-per-million", default_value_t = 0.0)]
-    pub input_usd: f64,
-    #[arg(long = "output-usd-per-million", default_value_t = 0.0)]
-    pub output_usd: f64,
+    /// Price of input tokens; without a price the model is priced like its family, and a hosted
+    /// model given 0 is shown as unpriced.
+    #[arg(long = "input-usd-per-million")]
+    pub input_usd: Option<f64>,
+    #[arg(long = "output-usd-per-million")]
+    pub output_usd: Option<f64>,
     /// Further environment variables passed to the container CLI (`PATH`, `HOME`, `DOCKER_HOST`, `DOCKER_CONFIG` and `DOCKER_CONTEXT` already are).
     #[arg(long = "docker-env", value_delimiter = ',')]
     pub docker_env: Vec<String>,
+    /// Print the per-model comparison as JSON on stdout instead of tables.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
-pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
+/// One model of a comparison.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSpec {
+    pub model: String,
+    #[serde(default)]
+    pub provider: Option<Provider>,
+    #[serde(default)]
+    pub model_url: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub input_usd_per_million: Option<f64>,
+    #[serde(default)]
+    pub output_usd_per_million: Option<f64>,
+    /// Context window and reply cap, when the built-in table has the wrong ones.
+    #[serde(default)]
+    pub limits: Option<agent::ModelLimits>,
+    /// What the model can do, as in Settings; the run does not need it beyond naming the
+    /// profile, but a file written from Settings carries it.
+    #[serde(default)]
+    pub capabilities: agent::ModelCapabilities,
+}
+
+/// The models to run: the `--model` list, or the entries of `--models-file`.
+pub fn model_specs(args: &RunSuiteArgs) -> Result<Vec<ModelSpec>, String> {
+    let specs: Vec<ModelSpec> = match &args.models_file {
+        Some(path) => {
+            let raw =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        None => args
+            .model
+            .iter()
+            .map(|m| ModelSpec {
+                model: m.trim().to_string(),
+                provider: None,
+                model_url: None,
+                api_key_env: None,
+                input_usd_per_million: None,
+                output_usd_per_million: None,
+                limits: None,
+                capabilities: agent::ModelCapabilities::default(),
+            })
+            .collect(),
+    };
+    let specs: Vec<ModelSpec> = specs
+        .into_iter()
+        .map(|mut spec| {
+            spec.model = spec.model.trim().to_string();
+            spec
+        })
+        .collect();
+    if specs.is_empty() {
+        return Err("Name at least one model.".to_string());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for spec in &specs {
+        if spec.model.is_empty() {
+            return Err("A model name is empty.".to_string());
+        }
+        // The same name on another endpoint or API is another model.
+        let key = (
+            format!("{:?}", spec.provider.unwrap_or(args.provider)),
+            spec.model_url.clone().or_else(|| args.model_url.clone()),
+            spec.model.clone(),
+        );
+        if !seen.insert(key) {
+            return Err(format!(
+                "Model '{}' is listed twice with the same provider and endpoint.",
+                spec.model
+            ));
+        }
+    }
+    Ok(specs)
+}
+
+/// Runs the chosen cases once with `spec`'s model.
+async fn run_with_model(
+    args: &RunSuiteArgs,
+    manifest: &Arc<workflow::BenchManifest>,
+    ids: &[String],
+    spec: &ModelSpec,
+    index: usize,
+) -> Result<BenchRun, String> {
+    let provider = spec.provider.unwrap_or(args.provider);
+    let model_url = spec
+        .model_url
+        .clone()
+        .or_else(|| args.model_url.clone())
+        .ok_or_else(|| {
+            format!(
+                "Model '{}' has no model_url, and --model-url is not set.",
+                spec.model
+            )
+        })?;
+    let key = spec
+        .api_key_env
+        .as_deref()
+        .or(args.api_key_env.as_deref())
+        .and_then(|k| std::env::var(k).ok());
+    let backend = HttpLlmBackend::try_new(
+        ModelProfile {
+            id: format!("bench-{index}"),
+            provider: provider.kind(),
+            base_url: model_url,
+            model: spec.model.clone(),
+            limits_override: spec.limits,
+            capabilities: spec.capabilities,
+        },
+        key,
+    )
+    .map_err(|e| e.to_string())?;
+    // A price given for the model wins, then the flags; with neither the model is priced like
+    // its family. A price of 0 given on purpose stays 0 and shows as unpriced.
+    let family = agent::price_for(
+        if matches!(provider, Provider::Ollama) {
+            "ollama"
+        } else {
+            "hosted"
+        },
+        &spec.model,
+    );
+    let config = RunConfig {
+        provider: format!("{provider:?}"),
+        model: spec.model.clone(),
+        max_cost_usd: args.max_cost_usd,
+        max_turns: args.max_turns,
+        max_tokens: 5_000_000,
+        timeout_s: args.timeout_s,
+        repetitions: args.repetitions,
+        input_usd_per_million: spec
+            .input_usd_per_million
+            .or(args.input_usd)
+            .unwrap_or(family.input_per_million),
+        output_usd_per_million: spec
+            .output_usd_per_million
+            .or(args.output_usd)
+            .unwrap_or(family.output_per_million),
+        run_budget_usd: 0.0,
+        run_budget_tokens: 0,
+    };
+    let lifecycle = args.start_targets.then(|| TargetLifecycle {
+        runner: Arc::new(PolicyComposeRunner::from_environment(&args.docker_env)),
+        probe: Arc::new(workflow::LoopbackProbe),
+        options: workflow::UpOptions {
+            keep_ports: args.keep_ports,
+            ..workflow::UpOptions::default()
+        },
+        run_tag: format!("{:x}-{index}", now_ms()),
+    });
+    let targets = resolve_targets(
+        manifest,
+        ids,
+        &BTreeMap::new(),
+        args.base_url.as_deref().unwrap_or(""),
+    );
+    let job = Job {
+        budget: Arc::new(RunBudget::new(&config)),
+        manifest: Arc::clone(manifest),
+        case_ids: ids.to_vec(),
+        targets,
+        config: config.clone(),
+        scope: ScopePolicy::new(Vec::new(), Vec::new(), true),
+        noise: NoiseProfile::Balanced,
+        lifecycle,
+    };
+    let started_ms = now_ms();
+    let model = spec.model.clone();
+    let outcome = run_job(
+        job,
+        Arc::new(backend),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(move |case, a| {
+            eprintln!(
+                "[{model}] {case}: attempt {} {}{}",
+                a.index + 1,
+                a.stop.label(),
+                if a.passed { " (solved)" } else { "" }
+            );
+        }),
+    )
+    .await;
+    Ok(BenchRun {
+        id: 0,
+        mode: workflow::RunMode::Agent,
+        suite: manifest.name.clone(),
+        suite_id: manifest.id.clone(),
+        config,
+        started_ms,
+        finished_ms: now_ms(),
+        stopped: outcome.stopped,
+        cases: outcome.cases,
+        note: outcome.note,
+        report: None,
+        whitebox: None,
+    })
+}
+
+/// Runs the suite once per model and keeps each run. A model that cannot run is listed in the
+/// comparison and the others go on.
+///
+/// # Errors
+/// The suite cannot be read, or no model could run.
+pub async fn compare_models(
+    args: &RunSuiteArgs,
+) -> Result<(ModelComparison, Vec<BenchRun>), String> {
+    let specs = model_specs(args)?;
     let imported =
         import_benchmark(&args.manifest, ImportFormat::Auto).map_err(|e| e.to_string())?;
     let manifest = Arc::new(imported.manifest);
@@ -264,93 +497,60 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
             return Err(format!("The benchmark has no case '{id}'."));
         }
     }
-    let kind = match args.provider {
-        Provider::OpenaiCompatible => LlmProviderKind::OpenAiCompatible,
-        Provider::Anthropic => LlmProviderKind::Anthropic,
-        Provider::Ollama => LlmProviderKind::Ollama,
-    };
-    let key = args
-        .api_key_env
-        .as_deref()
-        .and_then(|k| std::env::var(k).ok());
-    let backend = HttpLlmBackend::try_new(
-        ModelProfile {
-            id: "bench".into(),
-            provider: kind,
-            base_url: args.model_url.clone(),
-            model: args.model.clone(),
-            limits_override: None,
-        },
-        key,
-    )
-    .map_err(|e| e.to_string())?;
-    let config = RunConfig {
-        provider: format!("{:?}", args.provider),
-        model: args.model.clone(),
-        max_cost_usd: args.max_cost_usd,
-        max_turns: args.max_turns,
-        max_tokens: 5_000_000,
-        timeout_s: args.timeout_s,
-        repetitions: args.repetitions,
-        input_usd_per_million: args.input_usd,
-        output_usd_per_million: args.output_usd,
-        run_budget_usd: 0.0,
-        run_budget_tokens: 0,
-    };
-    let lifecycle = args.start_targets.then(|| TargetLifecycle {
-        runner: Arc::new(PolicyComposeRunner::from_environment(&args.docker_env)),
-        probe: Arc::new(workflow::LoopbackProbe),
-        options: workflow::UpOptions {
-            keep_ports: args.keep_ports,
-            ..workflow::UpOptions::default()
-        },
-        run_tag: format!("{:x}", now_ms()),
-    });
-    let targets = resolve_targets(
-        &manifest,
-        &ids,
-        &BTreeMap::new(),
-        args.base_url.as_deref().unwrap_or(""),
-    );
-    let job = Job {
-        budget: Arc::new(RunBudget::new(&config)),
-        manifest: Arc::clone(&manifest),
-        case_ids: ids,
-        targets,
-        config: config.clone(),
-        scope: ScopePolicy::new(Vec::new(), Vec::new(), true),
-        noise: NoiseProfile::Balanced,
-        lifecycle,
-    };
-    let started_ms = now_ms();
-    let outcome = run_job(
-        job,
-        Arc::new(backend),
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(|case, a| {
-            eprintln!(
-                "{case}: attempt {} {}{}",
-                a.index + 1,
-                a.stop.label(),
-                if a.passed { " (solved)" } else { "" }
-            );
-        }),
-    )
-    .await;
-    let run = BenchRun {
-        id: 0,
-        mode: workflow::RunMode::Agent,
-        suite: manifest.name.clone(),
-        suite_id: manifest.id.clone(),
-        config,
-        started_ms,
-        finished_ms: now_ms(),
-        stopped: outcome.stopped,
-        cases: outcome.cases,
-        note: outcome.note,
-        report: None,
-        whitebox: None,
-    };
+    let mut runs = Vec::with_capacity(specs.len());
+    let mut failed = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        let outcome = async {
+            let mut run = run_with_model(args, &manifest, &ids, spec, index).await?;
+            let id = keep_run(&args.workspace, run.clone())?;
+            run.id = id;
+            eprintln!("[{}] kept as bench run {id}.", spec.model);
+            Ok::<_, String>(run)
+        }
+        .await;
+        match outcome {
+            Ok(run) => runs.push(run),
+            Err(error) => {
+                eprintln!("[{}] did not run: {error}", spec.model);
+                failed.push(workflow::ModelFailure {
+                    model: spec.model.clone(),
+                    error,
+                });
+            }
+        }
+    }
+    if runs.is_empty() {
+        let why = failed
+            .iter()
+            .map(|f| format!("{}: {}", f.model, f.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("No model could run. {why}"));
+    }
+    let mut comparison = ModelComparison::from_runs(&runs);
+    comparison.failed = failed;
+    Ok((comparison, runs))
+}
+
+pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
+    let (comparison, runs) = compare_models(&args).await?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&comparison).map_err(|e| e.to_string())?
+        );
+    } else if comparison.rows.len() == 1 && comparison.failed.is_empty() {
+        if let Some(run) = runs.first() {
+            print_run(run);
+        }
+    } else {
+        print!("{}", comparison.render_table());
+    }
+    Ok(())
+}
+
+/// The one-model summary: the headline and a line per case.
+fn print_run(run: &BenchRun) {
     let (solved, scored) = run.solved_cases();
     println!(
         "{}: solved {solved} of {scored}, ${:.4}, {:.0}s",
@@ -377,9 +577,6 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
     if !run.note.is_empty() {
         println!("{}", run.note);
     }
-    let id = keep_run(&args.workspace, run)?;
-    println!("Kept as bench run {id}.");
-    Ok(())
 }
 
 pub fn runs(workspace: &Path) -> Result<(), String> {

@@ -3,15 +3,25 @@
 //! helpers they share.
 
 mod active_scan;
+mod browser_session;
 mod browser_xss;
 mod code_review;
 mod cve_lookup;
 mod desync;
+mod exchange;
+mod fingerprint_target;
+mod iac_scan;
 mod intruder;
 mod oast;
+mod output;
 mod race;
+mod sca_scan;
 mod secret_scan;
+mod shell;
 mod tls_grade;
+mod web_search;
+
+pub(crate) use output::spill_oversized;
 
 use std::sync::Arc;
 
@@ -74,6 +84,15 @@ impl NativeTools {
                 Box::new(secret_scan::SecretScan),
                 Box::new(tls_grade::TlsGrade),
                 Box::new(cve_lookup::CveLookup),
+                Box::new(fingerprint_target::FingerprintTarget),
+                Box::new(iac_scan::IacScan),
+                Box::new(sca_scan::ScaScan),
+                Box::new(exchange::ExchangeView),
+                Box::new(exchange::ExchangeReplay),
+                Box::new(output::ReadOutput),
+                Box::new(shell::ShellExec),
+                Box::<browser_session::BrowserSession>::default(),
+                Box::new(web_search::WebSearch),
             ],
         }
     }

@@ -35,6 +35,7 @@ impl NativeEngine for CveLookup {
                 writes_workspace: false,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["intel"]),
             targets: Vec::new(),
         }
     }

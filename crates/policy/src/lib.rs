@@ -53,7 +53,7 @@ pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
 pub use injection::{HitLevel, InjectionHit, InjectionRule, scan_untrusted};
 pub use intel::{
     INTEL_FEEDS, INTEL_TIMEOUT, IntelEgress, IntelEgressError, IntelFeed, IntelFeedKind,
-    IntelRequest, MAX_INTEL_REDIRECTS,
+    IntelRequest, MAX_INTEL_REDIRECTS, MAX_POC_BYTES,
 };
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
 pub use pace::{

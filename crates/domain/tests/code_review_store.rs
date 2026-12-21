@@ -287,9 +287,11 @@ fn hotspot_ranker_covers_all_categories_deterministically_with_clean_serde()
         "diff --git a/infra/main.tf b/infra/main.tf\n",
         "--- a/infra/main.tf\n",
         "+++ b/infra/main.tf\n",
-        "@@ -1,1 +1,2 @@\n",
+        "@@ -1,1 +1,4 @@\n",
         " resource \"aws_security_group\" \"open\" {\n",
-        "+  cidr_blocks = [\"0.0.0.0/0\"]\n",
+        "+  ingress {\n",
+        "+    cidr_blocks = [\"0.0.0.0/0\"]\n",
+        "+  }\n",
         "diff --git a/Cargo.toml b/Cargo.toml\n",
         "--- a/Cargo.toml\n",
         "+++ b/Cargo.toml\n",
@@ -853,5 +855,114 @@ fn code_review_annotation_enforces_body_and_category_caps_and_sanitization()
     assert_eq!(persisted.len(), 2);
     assert_eq!(persisted[0].id, "ann-boundary-ascii");
     assert_eq!(persisted[1].id, "ann-boundary-utf8");
+    Ok(())
+}
+
+fn iac_hotspots_of(score: &domain::HotspotScore) -> Vec<&domain::SecurityHotspot> {
+    score
+        .hotspots
+        .iter()
+        .filter(|h| h.category == HotspotCategory::IaC && h.score > 65)
+        .collect()
+}
+
+#[test]
+fn iac_hotspots_survive_partial_hunks_and_yaml_the_engine_does_not_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A hunk with three lines of context and no `apiVersion`/`kind` in sight.
+    let partial = concat!(
+        "diff --git a/deploy/app.yaml b/deploy/app.yaml\n",
+        "--- a/deploy/app.yaml\n",
+        "+++ b/deploy/app.yaml\n",
+        "@@ -20,3 +20,4 @@\n",
+        "       - name: app\n",
+        "         image: app:1.0\n",
+        "+        securityContext: {privileged: true}\n",
+        "+        privileged: true\n",
+    );
+    let ranked = rank_diff_hotspots(&parse_unified_diff(partial, None, None)?);
+    let hits = iac_hotspots_of(&ranked[0]);
+    assert!(
+        hits.iter().any(|h| h.line == 23),
+        "{:?}",
+        ranked[0].hotspots
+    );
+
+    // Compose files are YAML the engine has no rules for.
+    let compose = "services:\n  app:\n    privileged: true\n";
+    let scored = domain::scan_text_hotspots("docker-compose.yml", compose);
+    assert!(
+        iac_hotspots_of(&scored).iter().any(|h| h.line == 3),
+        "{:?}",
+        scored.hotspots
+    );
+
+    // Where the engine does read the file, one setting is one hotspot, not two.
+    let tf = "resource \"aws_security_group\" \"w\" {\n  ingress {\n    cidr_blocks = [\"0.0.0.0/0\"]\n  }\n}\n";
+    let scored = domain::scan_text_hotspots("main.tf", tf);
+    let on_line: Vec<_> = scored
+        .hotspots
+        .iter()
+        .filter(|h| h.category == HotspotCategory::IaC && h.line == 3)
+        .collect();
+    assert_eq!(on_line.len(), 1, "{on_line:?}");
+    assert!(
+        on_line[0].rationale.starts_with("IAC-TF-001"),
+        "{}",
+        on_line[0].rationale
+    );
+    Ok(())
+}
+
+#[test]
+fn an_ignore_that_hides_many_findings_is_a_hotspot_of_its_own()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dockerfile = "# penta:ignore-file=*\nFROM ubuntu:latest\n";
+    let scored = domain::scan_text_hotspots("Dockerfile", dockerfile);
+    let broad: Vec<_> = scored
+        .hotspots
+        .iter()
+        .filter(|h| h.rationale.contains("Ignore comment silences"))
+        .collect();
+    assert_eq!(broad.len(), 1, "{:?}", scored.hotspots);
+    assert_eq!(broad[0].line, 1);
+    // The engine's own findings are gone, as the ignore says; the hotspot is the trace.
+    assert!(
+        scored
+            .hotspots
+            .iter()
+            .all(|h| !h.rationale.starts_with("IAC-DOCKER"))
+    );
+
+    // The same line added in a diff is flagged too.
+    let diff = concat!(
+        "diff --git a/Dockerfile b/Dockerfile\n",
+        "--- a/Dockerfile\n",
+        "+++ b/Dockerfile\n",
+        "@@ -1,1 +1,2 @@\n",
+        "+# penta:ignore-file=*\n",
+        " FROM ubuntu:latest\n",
+    );
+    let ranked = rank_diff_hotspots(&parse_unified_diff(diff, None, None)?);
+    assert!(
+        ranked[0]
+            .hotspots
+            .iter()
+            .any(|h| h.rationale.contains("Ignore comment silences") && h.line == 1),
+        "{:?}",
+        ranked[0].hotspots
+    );
+
+    // A narrow ignore is not flagged.
+    let narrow = domain::scan_text_hotspots(
+        "Dockerfile",
+        "# penta:ignore=IAC-DOCKER-001\nFROM ubuntu:latest\n",
+    );
+    assert!(
+        narrow
+            .hotspots
+            .iter()
+            .all(|h| !h.rationale.contains("Ignore comment"))
+    );
     Ok(())
 }

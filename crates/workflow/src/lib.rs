@@ -44,10 +44,10 @@ pub use bench_manifest::{
     Attempt, AttemptStop, BenchCase, BenchManifest, BenchRun, CaseDelta, CaseLimits, CaseResult,
     CaseScorer, CaseSide, CaseTarget, ComposeRef, ComposeRunner, EnvKind, EnvVar, ImportFormat,
     ImportReport, Job, JobOutcome, LifecycleError, Loaded, MANIFEST_SCHEMA, MAX_RUNS,
-    ManifestError, OnAttempt, PolicyComposeRunner, RUNS_KV, RunBudget, RunComparison, RunConfig,
-    RunMode, Score, SkippedItem, TargetKind, TargetUrl, compare_runs, decode, encode,
-    fit_transcripts, import_benchmark, is_safe_relative, load_runs, parse_manifest,
-    parse_target_url, resolve_targets, run_job, save_runs,
+    ManifestError, ModelComparison, ModelFailure, ModelRow, OnAttempt, PolicyComposeRunner,
+    RUNS_KV, RunBudget, RunComparison, RunConfig, RunMode, Score, SkippedItem, TargetKind,
+    TargetUrl, compare_runs, decode, encode, fit_transcripts, import_benchmark, is_safe_relative,
+    load_runs, parse_manifest, parse_target_url, resolve_targets, run_job, save_runs,
 };
 pub use catalog::{builtin_workflows, find_builtin_workflow};
 pub use cross_plane::{
@@ -89,7 +89,10 @@ pub use policy_sspm::{
     PolicySspmError, PolicySspmFinding, PolicySspmReport, SspmBaselinePolicy, SspmProvider,
     SspmSnapshot, audit_policy_and_sspm, audit_policy_and_sspm_with_policy,
 };
-pub use rootcause::{MAX_CALL_DEPTH, TraceError, exchange_text, save_root_cause, trace_web};
+pub use rootcause::{
+    ExplainError, ExplainRequest, Explained, MAX_CALL_DEPTH, TraceError, exchange_text,
+    explain_poc, save_root_cause, trace_web,
+};
 pub use spec::{
     SuiteId, WorkflowMode, WorkflowNodeKind, WorkflowNodeSpec, WorkflowSafety, WorkflowSpec,
     WorkflowSpecError,

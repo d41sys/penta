@@ -115,6 +115,12 @@ pub struct FindingRefutationRecord {
     pub completion_tokens: u64,
 }
 
+pub(super) const MIGRATION_0040_NAME: &str = "0040_agent_node_resume";
+pub(super) const MIGRATION_0040_SQL: &str = r#"
+ALTER TABLE agent_nodes ADD COLUMN task_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE agent_nodes ADD COLUMN report_json TEXT;
+"#;
+
 /// One agent of a coordinator run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentNodeRecord {
@@ -130,6 +136,11 @@ pub struct AgentNodeRecord {
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
     pub summary: String,
+    /// The task the agent was given, as JSON; a resumed run starts an unfinished agent from it.
+    pub task_json: String,
+    /// What the agent reported when it ended, as JSON; `None` while it works. A resumed run
+    /// hands it to the agent that waits for this one.
+    pub report_json: Option<String>,
 }
 
 /// Marks where the reviewer's note starts inside `verification_note`, so a later review
@@ -314,11 +325,12 @@ impl WorkspaceStore {
         conn.execute(
             "INSERT INTO agent_nodes
                 (root_id, agent_id, parent_id, specialist, objective, status, model, tokens,
-                 started_ms, ended_ms, summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 started_ms, ended_ms, summary, task_json, report_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(root_id, agent_id) DO UPDATE SET
                 status = excluded.status, model = excluded.model, tokens = excluded.tokens,
-                ended_ms = excluded.ended_ms, summary = excluded.summary",
+                ended_ms = excluded.ended_ms, summary = excluded.summary,
+                report_json = COALESCE(excluded.report_json, agent_nodes.report_json)",
             params![
                 node.root_id,
                 node.agent_id,
@@ -331,6 +343,8 @@ impl WorkspaceStore {
                 node.started_ms,
                 node.ended_ms,
                 node.summary,
+                node.task_json,
+                node.report_json,
             ],
         )?;
         Ok(())
@@ -347,7 +361,7 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT root_id, agent_id, parent_id, specialist, objective, status, model, tokens,
-                    started_ms, ended_ms, summary
+                    started_ms, ended_ms, summary, task_json, report_json
              FROM agent_nodes
              WHERE (?1 IS NULL OR root_id = ?1)
              ORDER BY started_ms ASC, rowid ASC",
@@ -365,6 +379,8 @@ impl WorkspaceStore {
                 started_ms: r.get(8)?,
                 ended_ms: r.get(9)?,
                 summary: r.get(10)?,
+                task_json: r.get(11)?,
+                report_json: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -483,16 +499,24 @@ mod tests {
             started_ms: 1,
             ended_ms: None,
             summary: String::new(),
+            task_json: r#"{"objective":"o"}"#.into(),
+            report_json: None,
         };
         store.upsert_agent_node(&node)?;
         node.status = "done".into();
         node.tokens = 42;
         node.ended_ms = Some(9);
+        node.report_json = Some(r#"{"summary":"s"}"#.into());
+        store.upsert_agent_node(&node)?;
+        // A later status write that carries no report keeps the one already saved.
+        node.report_json = None;
         store.upsert_agent_node(&node)?;
         let rows = store.list_agent_nodes(Some("r"))?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "done");
         assert_eq!(rows[0].tokens, 42);
+        assert_eq!(rows[0].task_json, r#"{"objective":"o"}"#);
+        assert_eq!(rows[0].report_json.as_deref(), Some(r#"{"summary":"s"}"#));
         assert!(store.list_agent_nodes(Some("other"))?.is_empty());
         Ok(())
     }

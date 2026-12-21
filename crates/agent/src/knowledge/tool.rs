@@ -6,11 +6,12 @@ use serde_json::{Value, json};
 
 use super::index::{KbSet, KnowledgeEntry, lookup_knowledge, search_knowledge};
 use super::intel::{IntelClient, cve_intel, exploit_search, validate_cve_id};
+use super::snapshot::IntelSnapshot;
 
 const DEFAULT_LIMIT: usize = 5;
 const MAX_LIMIT: usize = 20;
 
-const OFFLINE_NOTICE: &str = "Online lookups are disabled for this run (no intel client), so only the offline index was searched.";
+const OFFLINE_NOTICE: &str = "Online lookups are disabled for this run (no intel client), so only the offline index was searched. `penta intel sync` builds an offline snapshot that answers CVE ids without the network.";
 
 fn limit_of(args: &Value) -> usize {
     args["limit"]
@@ -31,10 +32,13 @@ fn render(value: &Value) -> String {
 
 /// Answer a `knowledge_lookup` call. An identifier returns its records with relations; other
 /// text searches the offline index. With `online` and a CVE id the CVE record, KEV and EPSS are
-/// added, framed as untrusted because they come from the network.
+/// added, framed as untrusted because they come from the network. With no intel client (the run
+/// is offline) a CVE id is answered from the offline `snapshot` when there is one: record, KEV,
+/// EPSS and the exploit, template, module and lab links.
 pub async fn knowledge_lookup_tool(
     args: &Value,
     intel: Option<&IntelClient>,
+    snapshot: Option<&IntelSnapshot>,
     nonce: &str,
 ) -> String {
     let query = args["query"].as_str().unwrap_or("").trim();
@@ -57,6 +61,37 @@ pub async fn knowledge_lookup_tool(
             }
         },
     };
+
+    if intel.is_none()
+        && let (Some(snap), Ok(cve)) = (snapshot, validate_cve_id(query))
+    {
+        let (head, body) = match snap.cve_intel(&cve) {
+            Ok(Some(found)) => (
+                json!({ "query": cve, "mode": "cve", "results": [] }),
+                render(&json!(found)),
+            ),
+            Ok(None) => (
+                json!({
+                    "query": cve, "mode": "cve", "results": [],
+                    "notice": format!("{} holds nothing for this id.", snap.identity()),
+                }),
+                String::new(),
+            ),
+            Err(e) => (
+                json!({ "query": cve, "mode": "cve", "results": [], "notice": format!("offline snapshot error: {e}") }),
+                String::new(),
+            ),
+        };
+        return if body.is_empty() {
+            render(&head)
+        } else {
+            format!(
+                "{}\n{}",
+                render(&head),
+                frame_untrusted_output(nonce, "cve_snapshot", &body)
+            )
+        };
+    }
 
     if online && let Ok(cve) = validate_cve_id(query) {
         let Some(client) = intel else {
@@ -93,11 +128,37 @@ pub async fn knowledge_lookup_tool(
     render(&out)
 }
 
-/// Answer an `exploit_search` call. Everything it returns comes from the network and is framed
-/// as untrusted.
-pub async fn exploit_search_tool(args: &Value, intel: Option<&IntelClient>, nonce: &str) -> String {
+/// Answer an `exploit_search` call. Everything it returns comes from the network (or the offline
+/// snapshot's copy of it) and is framed as untrusted.
+pub async fn exploit_search_tool(
+    args: &Value,
+    intel: Option<&IntelClient>,
+    snapshot: Option<&IntelSnapshot>,
+    nonce: &str,
+) -> String {
     let Some(client) = intel else {
-        return "exploit_search error: online intel is disabled for this run.".to_string();
+        let Some(snap) = snapshot else {
+            return "exploit_search error: online intel is disabled for this run.".to_string();
+        };
+        let query = args["query"].as_str().unwrap_or("").trim();
+        if query.chars().count() < 2 {
+            return "exploit_search error: invalid exploit search query: shorter than 2 characters"
+                .to_string();
+        }
+        return match snap.search_exploits(query, limit_of(args)) {
+            Ok(hits) => frame_untrusted_output(
+                nonce,
+                "exploit_search",
+                &render(&json!({
+                    "query": query,
+                    "source": snap.identity(),
+                    "hits": hits.iter().map(|(cve, r)| json!({
+                        "cve": cve, "kind": r.kind, "id": r.id, "title": r.title, "url": r.url,
+                    })).collect::<Vec<_>>(),
+                })),
+            ),
+            Err(e) => format!("exploit_search error: {e}"),
+        };
     };
     let query = args["query"].as_str().unwrap_or("");
     match exploit_search(query, limit_of(args), client).await {
@@ -123,7 +184,7 @@ mod tests {
 
     #[tokio::test]
     async fn id_lookup_returns_the_record_with_source_and_version() -> TestResult {
-        let out = knowledge_lookup_tool(&json!({"query": "CWE-79"}), None, "n").await;
+        let out = knowledge_lookup_tool(&json!({"query": "CWE-79"}), None, None, "n").await;
         let v = parse(&out)?;
         assert_eq!(v["mode"], "lookup");
         assert_eq!(v["results"][0]["id"], "CWE-79");
@@ -143,6 +204,7 @@ mod tests {
         let out = knowledge_lookup_tool(
             &json!({"query": "prompt injection", "source": "LLM", "limit": 3}),
             None,
+            None,
             "n",
         )
         .await;
@@ -153,7 +215,8 @@ mod tests {
             v["results"][0]["relations"].as_array().map(Vec::len),
             Some(0)
         );
-        let bad = knowledge_lookup_tool(&json!({"query": "x", "source": "nope"}), None, "n").await;
+        let bad =
+            knowledge_lookup_tool(&json!({"query": "x", "source": "nope"}), None, None, "n").await;
         assert!(bad.contains("unknown source") && bad.contains("attack_enterprise"));
         Ok(())
     }
@@ -161,12 +224,14 @@ mod tests {
     #[tokio::test]
     async fn online_without_a_client_returns_the_offline_record_and_a_notice() -> TestResult {
         let out =
-            knowledge_lookup_tool(&json!({"query": "CWE-79", "online": true}), None, "n").await;
+            knowledge_lookup_tool(&json!({"query": "CWE-79", "online": true}), None, None, "n")
+                .await;
         let v = parse(&out)?;
         assert_eq!(v["results"][0]["id"], "CWE-79");
         assert!(v["notice"].as_str().is_some_and(|n| n.contains("disabled")));
         let cve = knowledge_lookup_tool(
             &json!({"query": "CVE-2021-44228", "online": true}),
+            None,
             None,
             "n",
         )
@@ -183,6 +248,7 @@ mod tests {
         let out = knowledge_lookup_tool(
             &json!({"query": "CVE-2021-44228", "online": true}),
             Some(&c),
+            None,
             "abc123",
         )
         .await;
@@ -196,8 +262,13 @@ mod tests {
             "{out}"
         );
         // Offline, the CVE id is not looked up at all.
-        let offline =
-            knowledge_lookup_tool(&json!({"query": "CVE-2021-44228"}), Some(&c), "abc123").await;
+        let offline = knowledge_lookup_tool(
+            &json!({"query": "CVE-2021-44228"}),
+            Some(&c),
+            None,
+            "abc123",
+        )
+        .await;
         assert!(!offline.contains("\"kev\""));
         Ok(())
     }
@@ -205,13 +276,71 @@ mod tests {
     #[tokio::test]
     async fn exploit_search_tool_frames_hits_and_reports_errors() -> TestResult {
         let (c, _) = client(feeds());
-        let out =
-            exploit_search_tool(&json!({"query": "log4j", "limit": 2}), Some(&c), "abc123").await;
+        let out = exploit_search_tool(
+            &json!({"query": "log4j", "limit": 2}),
+            Some(&c),
+            None,
+            "abc123",
+        )
+        .await;
         assert!(out.contains("abc123") && out.contains("exploits/50592"));
-        let err = exploit_search_tool(&json!({"query": "x"}), Some(&c), "abc123").await;
+        let err = exploit_search_tool(&json!({"query": "x"}), Some(&c), None, "abc123").await;
         assert!(err.starts_with("exploit_search error"));
-        let off = exploit_search_tool(&json!({"query": "log4j"}), None, "abc123").await;
+        let off = exploit_search_tool(&json!({"query": "log4j"}), None, None, "abc123").await;
         assert!(off.contains("disabled"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_offline_run_answers_a_cve_id_and_an_exploit_search_from_the_snapshot() -> TestResult
+    {
+        let dir = super::super::snapshot::tests::built("tool")?;
+        let snap = IntelSnapshot::open(&dir)?;
+        let out = knowledge_lookup_tool(
+            &json!({"query": "CVE-2021-41773"}),
+            None,
+            Some(&snap),
+            "nn1",
+        )
+        .await;
+        assert!(out.contains("nn1"), "snapshot text is framed as untrusted");
+        for want in [
+            "\"kev\"",
+            "\"epss\"",
+            "exploit-db",
+            "metasploit",
+            "nuclei",
+            "\"lab\"",
+            "offline snapshot",
+        ] {
+            assert!(out.contains(want), "{want} missing in {out}");
+        }
+        let none =
+            knowledge_lookup_tool(&json!({"query": "CVE-1999-0001"}), None, Some(&snap), "nn1")
+                .await;
+        assert!(none.contains("holds nothing"));
+        let hits = exploit_search_tool(
+            &json!({"query": "path traversal"}),
+            None,
+            Some(&snap),
+            "nn1",
+        )
+        .await;
+        assert!(
+            hits.contains("CVE-2021-41773") && hits.contains("exploit-db"),
+            "{hits}"
+        );
+        // With a live client the snapshot is not consulted.
+        let (c, _) = client(feeds());
+        let live = knowledge_lookup_tool(
+            &json!({"query": "CVE-2021-44228", "online": true}),
+            Some(&c),
+            Some(&snap),
+            "nn1",
+        )
+        .await;
+        assert!(live.contains("2021-12-10"));
+        std::fs::remove_dir_all(dir.parent().ok_or("no parent")?)?;
         Ok(())
     }
 }

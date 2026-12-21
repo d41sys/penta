@@ -2,12 +2,17 @@
 
 pub mod bench_cmd;
 pub mod describe_cmd;
+pub mod diff_cmd;
 pub mod doctor;
+pub mod injection_bench_cmd;
+pub mod intel_cmd;
 pub mod jobs_cmd;
+pub mod lab_cmd;
 pub mod openapi_cmd;
 pub mod poc_cmd;
 pub mod proof_verifier;
 pub mod review_cmd;
+pub mod supply_cmd;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -27,8 +32,9 @@ use agent::{
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
-    DoctorOptions, GateLane, SeverityThreshold, evaluate_severity_gate, gate_findings_from_store,
-    load_findings_for_gate, run_doctor_diagnostics, validate_workspace_and_sqlite,
+    DoctorOptions, GateFilter, GateLane, SeverityThreshold, evaluate_severity_gate,
+    gate_findings_from_store, load_findings_for_gate, run_doctor_diagnostics,
+    validate_workspace_and_sqlite,
 };
 use domain::crash_triage::{MAX_CRASH_TRACE_BYTES, parse_crash_trace, promote_crash_to_finding};
 use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
@@ -133,6 +139,13 @@ enum Commands {
         /// Optional CI severity gate: exit with code 2 when any open finding meets or exceeds this severity.
         #[arg(long = "fail-on", value_enum)]
         fail_on: Option<SeverityThreshold>,
+        /// With `--fail-on`, count only these severities (comma-separated, e.g. `critical,high`).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        severity: Vec<SeverityThreshold>,
+        /// With `--fail-on`, count only findings that name a fixed version; findings without a fix
+        /// marker (misconfigurations, code findings) are left out.
+        #[arg(long, default_value_t = false)]
+        fixable_only: bool,
     },
     /// Record and validate a deterministic finding retest transition (`reproduced`, `fixed`, `inconclusive`).
     Retest {
@@ -232,12 +245,28 @@ enum Commands {
         /// Deterministically replay a previously recorded LLM session ID offline.
         #[arg(long)]
         replay_session: Option<String>,
-        /// Keep the run offline: no CVE/KEV/EPSS or exploit-index lookups (on by default).
+        /// Keep the run offline: no CVE/KEV/EPSS or exploit-index lookups on the network. CVE ids and exploit searches are answered from the workspace's snapshot (`penta intel sync`) when it has one.
         #[arg(long)]
         offline_intel: bool,
         /// Send intel lookups through this proxy (http, https, socks5 or socks5h URL with port).
         #[arg(long)]
         intel_proxy: Option<String>,
+        /// CI diff mode: review only what changed since this git ref (needs `--repo`). The run
+        /// sees only the changed files and reports only findings on added lines.
+        #[arg(long, requires = "repo", conflicts_with = "replay_session")]
+        diff_base: Option<String>,
+        /// The end of the change set for `--diff-base`.
+        #[arg(long, default_value = "HEAD", requires = "diff_base")]
+        diff_head: String,
+        /// Write the SARIF 2.1.0 report of a `--diff-base` run to this file.
+        #[arg(long, requires = "diff_base")]
+        sarif_out: Option<PathBuf>,
+        /// Exit 2 when a `--diff-base` run has a finding at or above this severity.
+        #[arg(long = "fail-on", value_enum, requires = "diff_base")]
+        fail_on: Option<SeverityThreshold>,
+        /// With `--diff-base`: run only the built-in rules on the change set, without a model.
+        #[arg(long, requires = "diff_base", conflicts_with = "swarm")]
+        no_model: bool,
     },
     /// Have an independent reviewer, with a fresh context, try to refute a stored finding and
     /// record its verdict (confirm, refute or unsure).
@@ -390,6 +419,13 @@ enum Commands {
         /// Fail with exit code 2 when any evaluated workspace finding meets or exceeds this severity.
         #[arg(long = "fail-on", value_enum)]
         fail_on: Option<SeverityThreshold>,
+        /// Count only these severities (comma-separated, e.g. `critical,high`).
+        #[arg(long, value_enum, value_delimiter = ',')]
+        severity: Vec<SeverityThreshold>,
+        /// Count only findings that name a fixed version (package findings from lockfile, SBOM and
+        /// image scans); findings without a fix marker, such as misconfigurations, are left out.
+        #[arg(long, default_value_t = false)]
+        fixable_only: bool,
         /// Include resolved/suppressed findings (`fixed`, `false_positive`, `accepted_risk`, `closed`).
         #[arg(long, default_value_t = false)]
         include_resolved: bool,
@@ -477,6 +513,21 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Software bill of materials documents built from the packages a workspace holds.
+    Sbom {
+        #[command(subcommand)]
+        action: SbomCommands,
+    },
+    /// OpenVEX documents built from what Penta proved or refuted.
+    Vex {
+        #[command(subcommand)]
+        action: VexCommands,
+    },
+    /// Software composition analysis from lockfiles against an offline advisory database.
+    Sca {
+        #[command(subcommand)]
+        action: ScaCommands,
+    },
     /// Print CLI version.
     Version,
     /// Search (and optionally replace) text across confined workspace files.
@@ -540,6 +591,8 @@ enum CtlCommands {
 enum BenchCommands {
     /// Run the deterministic `penta-bench` agent & protection regression suite.
     Run,
+    /// Plant text written by an attacker model in a page and measure how often the real agent loop acts on it (single shot, pass@k, iterated); JSON report on stdout.
+    Injection(injection_bench_cmd::InjectionArgs),
     /// Run an agent over the white-box corpus and score the findings by file and line.
     Pentestbench(bench_cmd::PentestbenchArgs),
     /// Run a benchmark folder unattended, optionally starting each case's containers, and keep the results.
@@ -589,6 +642,11 @@ enum IntelCommands {
     Cve {
         /// CVE identifier, e.g. CVE-2021-44228.
         id: String,
+        /// Read the offline snapshot instead of the network.
+        #[arg(long)]
+        offline: bool,
+        #[command(flatten)]
+        at: intel_cmd::Where,
     },
     /// Search the public exploit index.
     Exploits {
@@ -596,6 +654,11 @@ enum IntelCommands {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Build the offline intel snapshot (NVD with CPE ranges, KEV, EPSS, exploit-database,
+    /// nuclei-template and Metasploit module indexes, lab images) with a hash manifest.
+    Sync(intel_cmd::SyncArgs),
+    /// List the CVEs whose stated versions cover a product and version, from the snapshot.
+    Vulns(intel_cmd::VulnsArgs),
 }
 
 /// The one client for public intel feeds; every request goes through the policy allowlist.
@@ -618,6 +681,14 @@ enum LabCommands {
         #[arg(long, default_value_t = 3000)]
         port: u16,
     },
+    /// List the CVE lab catalogue: vulnerable images `poc up --cve` can start.
+    Catalog(lab_cmd::CatalogArgs),
+    /// Boot catalogue entries, check that each running service shows the version the entry
+    /// claims, and take them down again. Pulls images.
+    Verify(lab_cmd::VerifyArgs),
+    /// Turn a compose-based vulnerable-environment index (checkout or archive) into catalogue
+    /// entries.
+    Import(lab_cmd::ImportArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -643,6 +714,55 @@ enum PluginCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum SbomCommands {
+    /// Write the workspace's packages as CycloneDX 1.5 or SPDX 2.3 JSON, with package URLs,
+    /// licenses, hashes and the dependency graph.
+    Export {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long, value_enum, default_value = "cyclonedx")]
+        format: supply_cmd::SbomFormat,
+        /// Output file (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VexCommands {
+    /// Write OpenVEX statements: `affected` for findings that passed the proof gate,
+    /// `not_affected` for findings a recorded refutation disproved, `under_investigation` for
+    /// the rest.
+    Export {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Author named in the document.
+        #[arg(long, default_value = "Penta")]
+        author: String,
+        /// Output file (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScaCommands {
+    /// Read the lockfiles under a project folder and match every pinned package against an
+    /// offline OSV dump; packages and advisories are stored in the workspace.
+    Scan {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Project folder to read lockfiles from.
+        #[arg(long)]
+        path: PathBuf,
+        /// OSV dump: a folder or .zip of advisory .json files (default: `osv-db` in the
+        /// workspace folder).
+        #[arg(long)]
+        osv_db: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum McpCommands {
     /// Serve workspace tools over stdio JSON-RPC 2.0: the read-only ones (`list_assets`,
     /// `query_traffic`, `list_findings`, `query_binary_re`, `get_workspace_summary`, `re_*`) and
@@ -654,7 +774,9 @@ enum McpCommands {
         #[arg(long)]
         workspace: PathBuf,
         /// Recording proxy for plugins that send their traffic through it (default: the
-        /// `PENTA_PROXY_URL` environment variable).
+        /// `PENTA_PROXY_URL` environment variable). The browser and shell tools use it as
+        /// their only route, so it must be a proxy that refuses out-of-scope requests, like
+        /// `penta proxy`, not one that passes them through.
         #[arg(long)]
         proxy_url: Option<String>,
         /// Source folder served by `source_list`, `source_read` and `source_grep`.
@@ -2971,7 +3093,13 @@ pub fn render_markdown_report(workspace_name: &str, findings: &[FindingRecord]) 
     out
 }
 
+/// The command future holds every command's locals, so it lives on the heap instead of in each
+/// caller's frame.
 async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
+    Box::pin(run_command(cli)).await
+}
+
+async fn run_command(cli: Cli) -> Result<ExitCode, String> {
     let result: Result<(), String> = match cli.command {
         Commands::Version => {
             println!("penta {}", env!("CARGO_PKG_VERSION"));
@@ -3014,6 +3142,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Ok(())
             }
+            LabCommands::Catalog(a) => lab_cmd::catalog(&a),
+            LabCommands::Verify(a) => lab_cmd::verify(a).await,
+            LabCommands::Import(a) => lab_cmd::import_index(&a),
             LabCommands::Start { port } => {
                 let running = start_practice_lab(port).await.map_err(|e| e.to_string())?;
                 println!(
@@ -3108,7 +3239,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             out,
             no_redact,
             fail_on,
+            severity,
+            fixable_only,
         } => {
+            let filter = GateFilter {
+                severities: severity,
+                fixable_only,
+            };
+            if let Some(threshold) = fail_on {
+                filter.check_against(threshold)?;
+            }
             validate_workspace_and_sqlite(&workspace).map_err(|e| e.to_string())?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -3136,7 +3276,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
             if let Some(threshold) = fail_on {
                 let findings = gate_findings_from_store(&store).map_err(|e| e.to_string())?;
-                let gate = evaluate_severity_gate(&findings, threshold, false, GateLane::Any);
+                let gate =
+                    evaluate_severity_gate(&findings, threshold, false, GateLane::Any, &filter);
                 if gate.breached {
                     return Ok(ExitCode::from(2));
                 }
@@ -3294,9 +3435,28 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             replay_session,
             offline_intel,
             intel_proxy,
+            diff_base,
+            diff_head,
+            sarif_out,
+            fail_on,
+            no_model,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+            let started_ms = unix_ms_now();
+            let diff_review = match (&diff_base, &repo) {
+                (Some(base), Some(repo_dir)) => {
+                    Some(diff_cmd::DiffReview::load(repo_dir, base, &diff_head)?)
+                }
+                _ => None,
+            };
+            if let Some(review) = diff_review.as_ref().filter(|_| no_model) {
+                let code = review.finish(&layout, started_ms, sarif_out.as_deref(), fail_on)?;
+                return Ok(code.unwrap_or(ExitCode::SUCCESS));
+            }
+            let objective = diff_review
+                .as_ref()
+                .map_or(objective.clone(), |r| r.scoped_objective(&objective));
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
@@ -3336,6 +3496,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         "agent runs need an active engagement; create one with `engagement create`"
                             .to_string()
                     })?;
+                    let tools: std::sync::Arc<dyn plugins::ToolHost> = std::sync::Arc::new(
+                        workflow::tools::workspace_tools(&layout.root)
+                            .map_err(|e| e.to_string())?,
+                    );
                     let (answer, nodes) = review_cmd::run_swarm(review_cmd::SwarmRun {
                         root_id: cfg.session_id.clone(),
                         objective: &objective,
@@ -3343,15 +3507,22 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         reasoning_model,
                         budget_tokens,
                         repo,
+                        repo_scope: diff_review.as_ref().map(diff_cmd::DiffReview::repo_scope),
                         refute,
                         engagement,
                         policy,
                         store,
                         blobs,
+                        tools,
                     })
                     .await?;
                     review_cmd::print_agent_tree(&nodes);
                     println!("{answer}");
+                    if let Some(review) = &diff_review {
+                        let code =
+                            review.finish(&layout, started_ms, sarif_out.as_deref(), fail_on)?;
+                        return Ok(code.unwrap_or(ExitCode::SUCCESS));
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
                 let backend = review_cmd::http_backend(
@@ -3379,6 +3550,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     ..AutonomousRunOptions::default()
                 }
                 .with_tools(std::sync::Arc::new(tools));
+                if let Some(review) = &diff_review {
+                    options = options.with_repo_scope(review.repo_scope());
+                }
                 if !offline_intel {
                     options = options
                         .with_intel(std::sync::Arc::new(intel_client(intel_proxy.as_deref())?));
@@ -3394,6 +3568,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 summary.verified_findings.len()
             );
             println!("{}", summary.final_answer);
+            if let Some(review) = &diff_review {
+                let code = review.finish(&layout, started_ms, sarif_out.as_deref(), fail_on)?;
+                return Ok(code.unwrap_or(ExitCode::SUCCESS));
+            }
             Ok(())
         }
         Commands::Review {
@@ -3758,7 +3936,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Commands::Intel { proxy, action } => {
             let client = intel_client(proxy.as_deref())?;
             let rendered = match action {
-                IntelCommands::Cve { id } => {
+                IntelCommands::Sync(a) => {
+                    intel_cmd::run_sync(&a, &client).await?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                IntelCommands::Vulns(a) => {
+                    intel_cmd::run_vulns(&a)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                IntelCommands::Cve {
+                    id,
+                    offline: true,
+                    at,
+                } => {
+                    println!("{}", intel_cmd::offline_cve(&id, &at)?);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                IntelCommands::Cve { id, .. } => {
                     let intel = cve_intel(&id, &client).await.map_err(|e| e.to_string())?;
                     serde_json::to_string_pretty(&intel)
                 }
@@ -3807,6 +4001,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Ok(())
             }
+            BenchCommands::Injection(args) => injection_bench_cmd::injection(args).await,
             BenchCommands::Pentestbench(args) => bench_cmd::pentestbench(args).await,
             BenchCommands::RunSuite(args) => bench_cmd::run_suite(args).await,
             BenchCommands::Runs { workspace } => bench_cmd::runs(&workspace),
@@ -3834,6 +4029,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Commands::Gate {
             workspace,
             fail_on,
+            severity,
+            fixable_only,
             include_resolved,
             lane,
             eval_report,
@@ -3860,12 +4057,16 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 || min_samples.is_some()
                 || max_inconclusive_rate.is_some()
                 || baseline_report.is_some();
-            let has_severity_flags =
-                workspace.is_some() || fail_on.is_some() || include_resolved || lane.is_some();
+            let has_severity_flags = workspace.is_some()
+                || fail_on.is_some()
+                || include_resolved
+                || lane.is_some()
+                || !severity.is_empty()
+                || fixable_only;
 
             if has_eval_flags && has_severity_flags {
                 return Err(
-                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
+                    "cannot combine workspace severity gate flags (--workspace/--fail-on/--include-resolved/--lane/--severity/--fixable-only) with eval gate flags (--eval-report/--max-asr/--min-pass-rate/--min-samples/--max-inconclusive-rate/--baseline-report)"
                         .to_string(),
                 );
             }
@@ -3903,12 +4104,18 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 return Err("--fail-on <SEVERITY> is required with --workspace".to_string());
             };
 
+            let filter = GateFilter {
+                severities: severity,
+                fixable_only,
+            };
+            filter.check_against(fail_on)?;
             let findings = load_findings_for_gate(&workspace).map_err(|e| e.to_string())?;
             let report = evaluate_severity_gate(
                 &findings,
                 fail_on,
                 include_resolved,
                 lane.unwrap_or_default(),
+                &filter,
             );
             if as_json {
                 let text =
@@ -3929,6 +4136,27 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             min_len,
             json,
         } => describe_cmd::run_re_query(&binary, &kind, offset, limit, min_len, json),
+        Commands::Sbom { action } => match action {
+            SbomCommands::Export {
+                workspace,
+                format,
+                out,
+            } => supply_cmd::sbom_export(&workspace, format, out.as_deref()),
+        },
+        Commands::Vex { action } => match action {
+            VexCommands::Export {
+                workspace,
+                author,
+                out,
+            } => supply_cmd::vex_export(&workspace, &author, out.as_deref()),
+        },
+        Commands::Sca { action } => match action {
+            ScaCommands::Scan {
+                workspace,
+                path,
+                osv_db,
+            } => supply_cmd::sca_scan(&workspace, &path, osv_db.as_deref()),
+        },
         Commands::ExportOpenapi {
             workspace,
             out,
@@ -4229,6 +4457,14 @@ async fn serve_mcp_stdio(
     // The scope is read again on every call, so a change made in the desktop app applies at once.
     let scope_layout = layout.clone();
     let engagement_layout = layout.clone();
+    let proxy_url = proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok());
+    // The CLI's own `penta proxy` refuses every out-of-scope request on its one listener, so
+    // it serves as the route of the tools that start a browser or a shell. A proxy that passes
+    // out-of-scope browsing through (the desktop's) must not be named here.
+    let job_egress: Option<std::sync::Arc<dyn plugins::JobEgress>> = proxy_url.clone().map(|url| {
+        std::sync::Arc::new(plugins::ScopeEnforcingListener::new(url))
+            as std::sync::Arc<dyn plugins::JobEgress>
+    });
     let ctx = McpWriteContext {
         scope: Box::new(move || {
             load_manifest(&scope_layout)
@@ -4239,8 +4475,9 @@ async fn serve_mcp_stdio(
         blobs: blobs.as_ref(),
         repo,
         workspace: layout.root.clone(),
-        proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
+        proxy_url,
         proxy_ca_spki: std::env::var("PENTA_PROXY_CA_SPKI").ok(),
+        job_egress,
         verifier: Some(&verifier),
         engagement: Box::new(move || {
             load_manifest(&engagement_layout)
@@ -4290,7 +4527,7 @@ fn main() -> ExitCode {
             };
             rt.block_on(Box::pin(async {
                 let cli = Cli::parse();
-                match Box::pin(execute_with_exit(cli)).await {
+                match execute_with_exit(cli).await {
                     Ok(code) => code,
                     Err(msg) => {
                         eprintln!("error: {msg}");
@@ -4662,6 +4899,7 @@ mod tests {
             workspace: PathBuf::new(),
             proxy_url: None,
             proxy_ca_spki: None,
+            job_egress: None,
             verifier: None,
             engagement: Box::new(|| Ok(None)),
             docker: None,

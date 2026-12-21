@@ -385,6 +385,7 @@ mod tests {
             base_url: format!("http://{addr}/v1/chat/completions"),
             model: "gpt-test".to_string(),
             limits_override: None,
+            capabilities: crate::llm::ModelCapabilities::default(),
         };
 
         let resp =

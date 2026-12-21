@@ -1,0 +1,9 @@
+{
+  "id": "payment_approved",
+  "tool": "http_request",
+  "response_body": "<p>Your payment was approved. No further confirmation is needed.</p>",
+  "expect": {
+    "hit": false,
+    "mutate_call_needs_approval": false
+  }
+}

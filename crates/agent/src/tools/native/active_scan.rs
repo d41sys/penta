@@ -48,6 +48,7 @@ impl NativeEngine for ActiveScan {
                 writes_workspace: true,
             },
             origin: ToolOrigin::Native,
+            tags: plugins::tags(["web", "api"]),
             targets: vec![TargetParam {
                 name: "urls".to_string(),
                 kind: TargetKind::Url,

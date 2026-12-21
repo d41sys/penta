@@ -4,6 +4,10 @@
 //! playbooks, model and limits. They share the workspace store, the engagement and its effect
 //! gate, the scope policy and one token and cost budget; they share no conversation. A
 //! specialist starts from a task spec alone and ends with a report to its parent.
+//!
+//! Every agent writes its own call ledger and checkpoint, and the tree with each agent's task
+//! and report is kept in the store, so [`SwarmRuntime::resume_root`] can continue a run after a
+//! crash: finished agents are not run again, the rest continue from their saved conversation.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -16,6 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use domain::blobs::BlobStore;
 use domain::{AgentNodeRecord, EventBus, WorkspaceStore};
+use plugins::{FilteredHost, ToolHost};
 use policy::{
     EgressPacer, Engagement, NoiseProfile, ScopePolicy, frame_untrusted_output, generate_run_nonce,
 };
@@ -31,7 +36,10 @@ use crate::autonomous::{
     ContextDocument, LlmBackend, RemoteMcpRegistry, RunMode, StopReason, TokenUsage, ToolApprover,
     ToolSchema, cancellation, run_autonomous_loop_with_options,
 };
+use crate::budget::{CallGate, Verdict};
+use crate::inbox::ApprovalFeed;
 use crate::knowledge::IntelClient;
+use crate::ledger::{ResumeState, SpendReader, StoreLedger};
 use crate::refute::RefuteOptions;
 use crate::routing::ModelRole;
 use crate::vault::CredentialVault;
@@ -54,6 +62,8 @@ pub const COORDINATOR_TOOLS: [&str; 4] = [
 pub const MAX_AGENTS: usize = 32;
 /// Agents of a tree that work at the same time; the rest wait their turn.
 pub const DEFAULT_MAX_CONCURRENT: usize = 4;
+/// Playbooks matched to a specialist's task, besides its fixed ones.
+const MATCHED_PLAYBOOKS: usize = 3;
 /// Levels below the root a tree may reach.
 pub const DEFAULT_MAX_DEPTH: usize = 2;
 const MAX_STEER_BYTES: usize = 4_000;
@@ -100,6 +110,31 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
+    /// The status a stored node row names.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "waiting" => Self::Waiting,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            "budget_stopped" => Self::BudgetStopped,
+            _ => return None,
+        })
+    }
+
+    /// Whether a resumed run starts this agent again: it never ended, or it stopped only
+    /// because the budget ran out.
+    #[must_use]
+    pub const fn resumes(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Running | Self::Waiting | Self::BudgetStopped
+        )
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -232,15 +267,23 @@ impl Inbox {
     }
 }
 
+/// Share of each limit the coordinator keeps for itself: the other agents stop at the rest, so
+/// the coordinator can still read their reports and write its own.
+pub const ROOT_RESERVE: f64 = 0.1;
+
 /// One token and cost limit for every agent of a tree. Each agent adds what its replies cost;
-/// when a limit is reached, every agent stops at its next turn.
+/// the agents below the coordinator stop at the share of a limit the coordinator leaves them,
+/// and the coordinator at the limit itself.
 #[derive(Debug)]
 pub struct SharedBudget {
     max_tokens: u64,
     max_usd: f64,
     input_usd_per_million: f64,
     output_usd_per_million: f64,
+    reserve: f64,
     spent: Mutex<(u64, u64)>,
+    /// Tokens an earlier life of this run spent, known only as a total.
+    restored: Mutex<u64>,
 }
 
 impl SharedBudget {
@@ -252,7 +295,9 @@ impl SharedBudget {
             max_usd: 0.0,
             input_usd_per_million: 0.0,
             output_usd_per_million: 0.0,
+            reserve: ROOT_RESERVE,
             spent: Mutex::new((0, 0)),
+            restored: Mutex::new(0),
         }
     }
 
@@ -270,16 +315,31 @@ impl SharedBudget {
         self
     }
 
+    /// Keep `reserve` (0 to 0.5) of each limit for the coordinator.
+    #[must_use]
+    pub fn with_reserve(mut self, reserve: f64) -> Self {
+        self.reserve = reserve.clamp(0.0, 0.5);
+        self
+    }
+
     pub fn add(&self, usage: &TokenUsage) {
         let mut s = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
         s.0 = s.0.saturating_add(usage.prompt_tokens);
         s.1 = s.1.saturating_add(usage.completion_tokens);
     }
 
+    /// Count `tokens` an earlier life of the run spent. They count against the token limit
+    /// only: how they split between prompt and reply, and so their price, is not known.
+    pub fn restore_tokens(&self, tokens: u64) {
+        let mut restored = self.restored.lock().unwrap_or_else(PoisonError::into_inner);
+        *restored = restored.saturating_add(tokens);
+    }
+
     #[must_use]
     pub fn spent_tokens(&self) -> u64 {
         let s = *self.spent.lock().unwrap_or_else(PoisonError::into_inner);
-        s.0.saturating_add(s.1)
+        let restored = *self.restored.lock().unwrap_or_else(PoisonError::into_inner);
+        s.0.saturating_add(s.1).saturating_add(restored)
     }
 
     #[must_use]
@@ -293,8 +353,34 @@ impl SharedBudget {
     /// Whether a limit is used up.
     #[must_use]
     pub fn exhausted(&self) -> bool {
-        (self.max_tokens > 0 && self.spent_tokens() >= self.max_tokens)
-            || (self.max_usd > 0.0 && self.spent_usd() >= self.max_usd)
+        self.exhausted_at(1.0)
+    }
+
+    /// Whether the coordinator (`root`) or any other agent has to stop: the others stop at the
+    /// share of each limit the coordinator leaves them.
+    #[must_use]
+    pub fn exhausted_for(&self, root: bool) -> bool {
+        self.exhausted_at(if root { 1.0 } else { 1.0 - self.reserve })
+    }
+
+    fn exhausted_at(&self, share: f64) -> bool {
+        (self.max_tokens > 0 && self.spent_tokens() as f64 >= self.max_tokens as f64 * share)
+            || (self.max_usd > 0.0 && self.spent_usd() >= self.max_usd * share)
+    }
+
+    /// The share of the tightest limit used, relative to the point where that agent stops;
+    /// `None` when nothing is limited.
+    #[must_use]
+    pub fn fraction(&self, root: bool) -> Option<f64> {
+        let share = if root { 1.0 } else { 1.0 - self.reserve };
+        let tokens = (self.max_tokens > 0)
+            .then(|| self.spent_tokens() as f64 / (self.max_tokens as f64 * share));
+        let usd = (self.max_usd > 0.0).then(|| self.spent_usd() / (self.max_usd * share));
+        [tokens, usd]
+            .into_iter()
+            .flatten()
+            .filter(|f| f.is_finite())
+            .reduce(f64::max)
     }
 }
 
@@ -304,6 +390,9 @@ pub struct SpecialistProfile {
     pub id: &'static str,
     /// Tool names. A trailing `*` matches a prefix, for remote MCP tools (`mcp__*`).
     pub tools: &'static [&'static str],
+    /// Tags of the native engines and plugin actions the specialist may use. A tool is offered
+    /// when one of its tags is listed here or its name is in `tools`; the coordinator has none.
+    pub tool_tags: &'static [&'static str],
     /// Ids of the playbooks whose text the specialist follows.
     pub skill_ids: &'static [&'static str],
     pub model_role: ModelRole,
@@ -373,16 +462,26 @@ pub type BackendFactory =
     Arc<dyn Fn(&SpecialistProfile) -> Result<Arc<dyn LlmBackend>, String> + Send + Sync>;
 
 /// A [`BackendFactory`] that routes each profile's [`ModelRole`] to a model name with
-/// `routing` and opens it with `open`.
+/// `routing` and opens it with `open`. A model that cannot serve the role (no tool calling, a
+/// window too small for the agent loop) is refused here, so the specialist fails to start.
 pub fn route_backends<F>(routing: crate::routing::ModelRoleRouting, open: F) -> BackendFactory
 where
     F: Fn(&str) -> Result<Arc<dyn LlmBackend>, String> + Send + Sync + 'static,
 {
-    Arc::new(move |profile| open(routing.resolve(profile.model_role)))
+    Arc::new(move |profile| {
+        let backend = open(routing.resolve(profile.model_role))?;
+        backend.check_role(profile.model_role)?;
+        Ok(backend)
+    })
 }
 
 /// The approver of one agent, given its id and specialist.
 pub type ApproverFactory = Arc<dyn Fn(AgentId, &str) -> ToolApprover + Send + Sync>;
+/// The budget gate of one agent, given its id (a background job gives the coordinator the job's
+/// budget and every other agent a share of it).
+pub type GateFactory = Arc<dyn Fn(AgentId) -> Arc<dyn CallGate> + Send + Sync>;
+/// Where one agent finds the approvals the operator settled for calls it parked.
+pub type ApprovalFeedFactory = Arc<dyn Fn(AgentId) -> Arc<dyn ApprovalFeed> + Send + Sync>;
 pub type NodeCallback = Arc<dyn Fn(&AgentNode) + Send + Sync>;
 pub type NodeEventCallback = Arc<dyn Fn(AgentId, AgentRunEvent) + Send + Sync>;
 
@@ -420,9 +519,26 @@ pub struct SwarmConfig {
     pub pacer: Option<Arc<EgressPacer>>,
     pub noise: NoiseProfile,
     pub repo_root: Option<PathBuf>,
+    /// Files the repository tools are limited to (a change set under review).
+    pub repo_scope: Option<Arc<std::collections::BTreeSet<String>>>,
     pub workspace_dir: Option<PathBuf>,
     pub remote_mcp: Option<Arc<RemoteMcpRegistry>>,
     pub intel: Option<Arc<IntelClient>>,
+    /// The native engines and plugin actions. Each specialist is offered the ones that suit
+    /// its profile, and every call goes through the engagement gate of its own run.
+    pub tools: Option<Arc<dyn ToolHost>>,
+    /// Routes a sandboxed plugin job through the running proxy with its own tag.
+    pub job_egress: Option<Arc<dyn plugins::JobEgress>>,
+    /// SPKI hash of the proxy's CA; a browser a tool starts trusts that CA alone.
+    pub proxy_ca_spki: Option<String>,
+    /// Gives each agent its budget gate; without it the agents are held to the shared budget.
+    pub gates: Option<GateFactory>,
+    /// Gives each agent the feed of approvals settled for it.
+    pub approvals: Option<ApprovalFeedFactory>,
+    /// What the job has spent; every agent's snapshot stores it on the job's row (`root_id`).
+    pub spend: Option<SpendReader>,
+    /// Logs and pins the network calls of a background job; every agent's calls run under it.
+    pub egress: Option<policy::JobEgress>,
     /// Every finding a specialist verifies is reviewed before it is reported.
     pub refute: Option<Arc<RefuteOptions>>,
     pub max_concurrent: usize,
@@ -451,9 +567,17 @@ impl SwarmConfig {
             pacer: None,
             noise: NoiseProfile::default(),
             repo_root: None,
+            repo_scope: None,
             workspace_dir: None,
             remote_mcp: None,
             intel: None,
+            tools: None,
+            job_egress: None,
+            proxy_ca_spki: None,
+            gates: None,
+            approvals: None,
+            spend: None,
+            egress: None,
             refute: None,
             max_concurrent: DEFAULT_MAX_CONCURRENT,
             max_depth: DEFAULT_MAX_DEPTH,
@@ -485,6 +609,16 @@ struct Entry {
     summary: String,
 }
 
+/// A stored agent that has to run again.
+struct Revived {
+    id: AgentId,
+    parent: AgentId,
+    profile: SpecialistProfile,
+    task: TaskSpec,
+    cancel: Arc<AtomicBool>,
+    inbox: Arc<Inbox>,
+}
+
 struct State {
     next: u32,
     entries: BTreeMap<AgentId, Entry>,
@@ -498,6 +632,9 @@ pub struct SwarmRuntime {
     profiles: Vec<SpecialistProfile>,
     state: Mutex<State>,
     permits: Arc<Semaphore>,
+    /// The run is being stopped to continue later: agents that end because of it keep the
+    /// stored status they had, so a resume starts them again.
+    suspended: AtomicBool,
 }
 
 impl fmt::Debug for SwarmRuntime {
@@ -533,7 +670,16 @@ impl SwarmRuntime {
                 entries: BTreeMap::new(),
             }),
             permits,
+            suspended: AtomicBool::new(false),
         })
+    }
+
+    /// Stop every agent so the run can be resumed later (the process is going down, or the job
+    /// paused). Agents that end because of it are not recorded as ended.
+    pub fn suspend(&self) {
+        self.suspended.store(true, Ordering::Relaxed);
+        let ids: Vec<AgentId> = self.lock().entries.keys().copied().collect();
+        self.cancel_ids(&ids);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -573,22 +719,46 @@ impl SwarmRuntime {
             .and_then(|e| e.report.borrow().clone())
     }
 
-    fn publish(&self, node: &AgentNode, ended_ms: Option<i64>, summary: &str) {
-        let _ = self.env.store.upsert_agent_node(&AgentNodeRecord {
-            root_id: self.cfg.root_id.clone(),
-            agent_id: node.id.to_string(),
-            parent_id: node.parent.map(|p| p.to_string()),
-            specialist: node.specialist.clone(),
-            objective: node.task.objective.clone(),
-            status: node.status.as_str().to_string(),
-            model: node.model.clone(),
-            tokens: node.tokens,
-            started_ms: node.started_ms,
-            ended_ms,
-            summary: summary.to_string(),
-        });
+    fn publish(
+        &self,
+        node: &AgentNode,
+        ended_ms: Option<i64>,
+        summary: &str,
+        report: Option<&AgentReport>,
+    ) {
+        // An agent stopped to be resumed later stays what it was in the store.
+        let interrupted = self.suspended.load(Ordering::Relaxed)
+            && matches!(
+                node.status,
+                AgentStatus::Cancelled | AgentStatus::BudgetStopped
+            );
+        if !interrupted {
+            let _ = self.env.store.upsert_agent_node(&AgentNodeRecord {
+                root_id: self.cfg.root_id.clone(),
+                agent_id: node.id.to_string(),
+                parent_id: node.parent.map(|p| p.to_string()),
+                specialist: node.specialist.clone(),
+                objective: node.task.objective.clone(),
+                status: node.status.as_str().to_string(),
+                model: node.model.clone(),
+                tokens: node.tokens,
+                started_ms: node.started_ms,
+                ended_ms,
+                summary: summary.to_string(),
+                task_json: serde_json::to_string(&node.task).unwrap_or_else(|_| "{}".into()),
+                report_json: report.and_then(|r| serde_json::to_string(r).ok()),
+            });
+        }
         if let Some(cb) = &self.cfg.on_node {
             cb(node);
+        }
+    }
+
+    /// Tell the node callback where an agent stands, without touching the store.
+    fn notify(&self, id: AgentId) {
+        let node = self.lock().entries.get(&id).map(|e| e.node.clone());
+        if let (Some(cb), Some(node)) = (&self.cfg.on_node, node) {
+            cb(&node);
         }
     }
 
@@ -604,7 +774,7 @@ impl SwarmRuntime {
             entry.node.status = to;
             (entry.node.clone(), entry.ended_ms, entry.summary.clone())
         };
-        self.publish(&snapshot.0, snapshot.1, &snapshot.2);
+        self.publish(&snapshot.0, snapshot.1, &snapshot.2, None);
     }
 
     /// End an agent: record its status, hand its report to whoever waits, once.
@@ -631,10 +801,15 @@ impl SwarmRuntime {
             }
             entry.ended_ms = Some(now_ms());
             entry.summary.clone_from(&report.summary);
-            entry.report.send_replace(Some(report));
-            (entry.node.clone(), entry.ended_ms, entry.summary.clone())
+            entry.report.send_replace(Some(report.clone()));
+            (
+                entry.node.clone(),
+                entry.ended_ms,
+                entry.summary.clone(),
+                report,
+            )
         };
-        self.publish(&snapshot.0, snapshot.1, &snapshot.2);
+        self.publish(&snapshot.0, snapshot.1, &snapshot.2, Some(&snapshot.3));
     }
 
     fn register(
@@ -697,8 +872,30 @@ impl SwarmRuntime {
             );
             (id, cancel, inbox, node)
         };
-        self.publish(&node, None, "");
+        self.publish(&node, None, "", None);
         Ok((id, cancel, inbox))
+    }
+
+    /// The playbooks a specialist follows: its fixed list, then up to
+    /// [`MATCHED_PLAYBOOKS`] more whose description fits the task's objective. A delegating
+    /// agent tests nothing itself and gets none.
+    fn skills_for(&self, profile: &SpecialistProfile, objective: &str) -> Vec<String> {
+        let mut ids: Vec<String> = profile.skill_ids.iter().map(|s| (*s).to_string()).collect();
+        if profile.delegates() {
+            return ids;
+        }
+        let all = crate::skills::list_playbook_skills(self.cfg.workspace_dir.as_deref());
+        for skill in crate::skills::rank_playbooks(
+            &all,
+            objective,
+            MATCHED_PLAYBOOKS,
+            crate::skills::MIN_PLAYBOOK_MATCH,
+        ) {
+            if !ids.contains(&skill.id) {
+                ids.push(skill.id.clone());
+            }
+        }
+        ids
     }
 
     fn options_for(
@@ -713,14 +910,27 @@ impl SwarmRuntime {
         let cb = self.cfg.on_event.clone();
         let on_event: Option<AgentEventCallback> =
             cb.map(|cb| Arc::new(move |event| cb(id, event)) as AgentEventCallback);
+        // The coordinator tests nothing itself, so it gets no registry tools.
+        let tools = if profile.delegates() {
+            None
+        } else {
+            self.cfg.tools.as_ref().map(|host| {
+                Arc::new(FilteredHost::new(
+                    Arc::clone(host),
+                    profile.tool_tags.iter().map(|t| (*t).to_string()).collect(),
+                    profile.tools.iter().map(|t| (*t).to_string()).collect(),
+                )) as Arc<dyn ToolHost>
+            })
+        };
         Some(AutonomousRunOptions {
             workspace_dir: self.cfg.workspace_dir.clone(),
             repo_root: self.cfg.repo_root.clone(),
+            repo_scope: self.cfg.repo_scope.clone(),
             pacer: self.cfg.pacer.clone(),
             remote_mcp: self.cfg.remote_mcp.clone(),
             approver: self.cfg.approver.as_ref().map(|f| f(id, profile.id)),
             cancel: Some(cancel),
-            selected_skills: profile.skill_ids.iter().map(|s| (*s).to_string()).collect(),
+            selected_skills: self.skills_for(profile, &task.objective),
             goal: Some(task.objective.clone()),
             on_event,
             mode: RunMode::Act,
@@ -734,8 +944,42 @@ impl SwarmRuntime {
             agent_id: Some(id),
             tool_allowlist: Some(profile.tools.iter().map(|t| (*t).to_string()).collect()),
             specialist_prompt: Some(profile.prompt.to_string()),
+            tools,
+            job_egress: self.cfg.job_egress.clone(),
+            proxy_ca_spki: self.cfg.proxy_ca_spki.clone(),
+            gate: self.cfg.gates.as_ref().map(|gates| gates(id)),
+            approvals: self.cfg.approvals.as_ref().map(|feeds| feeds(id)),
+            egress: self.cfg.egress.clone(),
+            ledger: Some(Arc::new({
+                let ledger = StoreLedger::new((*self.env.store).clone(), self.session_id(id));
+                match &self.cfg.spend {
+                    Some(spend) => ledger.with_spend_for(&self.cfg.root_id, Arc::clone(spend)),
+                    None => ledger,
+                }
+            })),
+            inherited_taint: self.parent_taint(id),
             ..AutonomousRunOptions::default()
         })
+    }
+
+    /// The hits that tainted the agent that started `id`, as of its last saved call: injected
+    /// text a coordinator read must not reach a specialist as a clean instruction.
+    fn parent_taint(&self, id: AgentId) -> Vec<crate::taint::TaintHit> {
+        let parent = self.lock().entries.get(&id).and_then(|e| e.node.parent);
+        parent
+            .and_then(|p| StoreLedger::saved_taint(&self.env.store, &self.session_id(p)).ok())
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Names an agent's turns, call ledger and checkpoint.
+    fn session_id(&self, id: AgentId) -> String {
+        format!("{}/{id}", self.cfg.root_id)
+    }
+
+    /// The saved conversation of `id`, when it got far enough to save one.
+    fn saved_state(&self, id: AgentId) -> Result<Option<ResumeState>, AgentLoopError> {
+        StoreLedger::resume_state(&self.env.store, &self.session_id(id))
     }
 
     async fn run_loop(
@@ -746,7 +990,7 @@ impl SwarmRuntime {
         options: &AutonomousRunOptions,
         objective: &str,
     ) -> Result<AutonomousRunSummary, AgentLoopError> {
-        let mut config = AutonomousConfig::new(format!("{}/{id}", self.cfg.root_id));
+        let mut config = AutonomousConfig::new(self.session_id(id));
         config.max_turns = profile.max_turns;
         config.max_total_tokens = profile.max_total_tokens;
         config.max_history_messages = profile.max_history_messages;
@@ -879,11 +1123,141 @@ impl SwarmRuntime {
             objective: objective.to_string(),
             ..TaskSpec::default()
         };
-        let model = backend.model_label();
         let (id, cancel, inbox) = self
-            .register(None, &profile, task.clone(), model.clone())
+            .register(None, &profile, task.clone(), backend.model_label())
             .map_err(|e| AgentLoopError::Store(e.to_string()))?;
-        let Some(mut options) = self.options_for(id, &profile, cancel, inbox, &task) else {
+        self.drive_root(id, &profile, backend, (cancel, inbox), &task, (start, None))
+            .await
+    }
+
+    /// Continue a run that stopped before it ended, from what the store kept of it. Agents that
+    /// ended keep their reports and are not run again; agents that did not end (or stopped only
+    /// because the budget ran out) continue from their saved conversation, or from their task
+    /// when they never saved one, and a call that started before the stop and has no result is
+    /// not run again unless it only reads. The coordinator continues the same way, so the
+    /// conversation `start` carries is used only when it never saved one.
+    ///
+    /// # Errors
+    /// The run has nothing stored, already ended, or a stored agent cannot be read or started.
+    pub async fn resume_root(
+        self: &Arc<Self>,
+        coordinator: &str,
+        start: RootStart,
+    ) -> Result<AutonomousRunSummary, AgentLoopError> {
+        let store_err = |what: &str, e: &dyn fmt::Display| {
+            AgentLoopError::Store(format!("cannot resume the run: {what}: {e}"))
+        };
+        let nodes = self
+            .env
+            .store
+            .list_agent_nodes(Some(&self.cfg.root_id))
+            .map_err(|e| store_err("cannot read the agent tree", &e))?;
+        let root = nodes
+            .iter()
+            .find(|n| n.agent_id == AgentId::ROOT.to_string())
+            .ok_or_else(|| store_err("no coordinator", &"the run has no stored tree"))?;
+        let root_status = AgentStatus::parse(&root.status).unwrap_or(AgentStatus::Failed);
+        if !root_status.resumes() {
+            return Err(store_err(
+                "nothing to continue",
+                &format!("the coordinator already ended ({})", root.status),
+            ));
+        }
+        let profile = self
+            .profile(coordinator)
+            .map_err(|e| AgentLoopError::Store(format!("cannot start the coordinator: {e}")))?;
+        let backend = (self.cfg.backends)(&profile).map_err(|reason| {
+            AgentLoopError::Store(format!("no model for the coordinator: {reason}"))
+        })?;
+        let revived = self
+            .restore(&nodes)
+            .map_err(|e| store_err("bad tree", &e))?;
+        self.cfg
+            .budget
+            .restore_tokens(nodes.iter().map(|n| n.tokens).sum());
+        // The coordinator works again from here; watchers see every agent that will run.
+        self.set_status(
+            AgentId::ROOT,
+            &[
+                AgentStatus::Waiting,
+                AgentStatus::Queued,
+                AgentStatus::BudgetStopped,
+            ],
+            AgentStatus::Running,
+        );
+        self.notify(AgentId::ROOT);
+        for child in &revived {
+            self.notify(child.id);
+        }
+        let (task, cancel, inbox) = {
+            let state = self.lock();
+            let entry = state
+                .entries
+                .get(&AgentId::ROOT)
+                .ok_or_else(|| store_err("no coordinator", &"missing after restore"))?;
+            (
+                entry.node.task.clone(),
+                Arc::clone(&entry.cancel),
+                Arc::clone(&entry.inbox),
+            )
+        };
+        for child in revived {
+            let model = self
+                .lock()
+                .entries
+                .get(&child.id)
+                .map(|e| e.node.model.clone())
+                .unwrap_or_default();
+            let Ok(backend) = (self.cfg.backends)(&child.profile) else {
+                self.finish(
+                    child.id,
+                    AgentStatus::Failed,
+                    AgentReport {
+                        summary: String::new(),
+                        confirmed: Vec::new(),
+                        open_items: vec![format!(
+                            "No model was available to continue this {} agent.",
+                            child.profile.id
+                        )],
+                    },
+                    0,
+                    Some(model),
+                );
+                continue;
+            };
+            let resume = self.saved_state(child.id)?;
+            self.spawn_child(
+                (child.id, child.parent),
+                child.profile,
+                backend,
+                child.task,
+                (child.cancel, child.inbox),
+                resume,
+            );
+        }
+        let resume = self.saved_state(AgentId::ROOT)?;
+        self.drive_root(
+            AgentId::ROOT,
+            &profile,
+            backend,
+            (cancel, inbox),
+            &task,
+            (start, resume),
+        )
+        .await
+    }
+
+    async fn drive_root(
+        self: &Arc<Self>,
+        id: AgentId,
+        profile: &SpecialistProfile,
+        backend: Arc<dyn LlmBackend>,
+        (cancel, inbox): (Arc<AtomicBool>, Arc<Inbox>),
+        task: &TaskSpec,
+        (start, resume): (RootStart, Option<ResumeState>),
+    ) -> Result<AutonomousRunSummary, AgentLoopError> {
+        let model = backend.model_label();
+        let Some(mut options) = self.options_for(id, profile, cancel, inbox, task) else {
             return Err(AgentLoopError::Store("the run is over".to_string()));
         };
         options.history = start.history;
@@ -893,9 +1267,14 @@ impl SwarmRuntime {
                 options.selected_skills.push(skill);
             }
         }
+        options.resume = resume;
         let outcome = self
-            .run_loop(id, &profile, backend.as_ref(), &options, objective)
+            .run_loop(id, profile, backend.as_ref(), &options, &task.objective)
             .await;
+        // A coordinator that paused on its budget leaves the tree to be continued.
+        if matches!(&outcome, Ok(s) if matches!(s.stop_reason, StopReason::BudgetPaused(_))) {
+            self.suspended.store(true, Ordering::Relaxed);
+        }
         self.abort_below(id);
         self.settle_below(id).await;
         let result = match &outcome {
@@ -904,6 +1283,96 @@ impl SwarmRuntime {
         };
         self.finish_from(id, outcome, &model);
         result
+    }
+
+    /// Put the stored tree back into this runtime and return the agents that have to run again.
+    fn restore(&self, nodes: &[AgentNodeRecord]) -> Result<Vec<Revived>, String> {
+        let mut parsed: Vec<(AgentId, &AgentNodeRecord)> = nodes
+            .iter()
+            .map(|n| {
+                n.agent_id
+                    .parse()
+                    .map(|id| (id, n))
+                    .map_err(|e: SwarmError| e.to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        parsed.sort_by_key(|(id, _)| *id);
+        let mut state = self.lock();
+        let mut revived = Vec::new();
+        let mut depths: BTreeMap<AgentId, usize> = BTreeMap::new();
+        for (id, rec) in parsed {
+            let parent = rec
+                .parent_id
+                .as_deref()
+                .map(str::parse::<AgentId>)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let depth = parent.map_or(0, |p| depths.get(&p).map_or(0, |d| d + 1));
+            depths.insert(id, depth);
+            let task: TaskSpec =
+                serde_json::from_str(&rec.task_json).unwrap_or_else(|_| TaskSpec {
+                    objective: rec.objective.clone(),
+                    ..TaskSpec::default()
+                });
+            let status = AgentStatus::parse(&rec.status).unwrap_or(AgentStatus::Failed);
+            let again = status.resumes();
+            let report = (!again).then(|| {
+                rec.report_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<AgentReport>(j).ok())
+                    .unwrap_or_else(|| AgentReport {
+                        summary: rec.summary.clone(),
+                        ..AgentReport::default()
+                    })
+            });
+            let cancel = Arc::new(AtomicBool::new(false));
+            let inbox = Arc::new(Inbox::new());
+            let node = AgentNode {
+                id,
+                parent,
+                specialist: rec.specialist.clone(),
+                task: task.clone(),
+                status: match (again, parent) {
+                    (false, _) => status,
+                    (true, None) => AgentStatus::Running,
+                    (true, Some(_)) => AgentStatus::Queued,
+                },
+                model: rec.model.clone(),
+                tokens: rec.tokens,
+                started_ms: rec.started_ms,
+            };
+            let (tx, _rx) = watch::channel(report);
+            state.entries.insert(
+                id,
+                Entry {
+                    node,
+                    depth,
+                    cancel: Arc::clone(&cancel),
+                    inbox: Arc::clone(&inbox),
+                    report: tx,
+                    ended_ms: rec.ended_ms.filter(|_| !again),
+                    summary: rec.summary.clone(),
+                },
+            );
+            if again && let Some(parent) = parent {
+                let profile = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == rec.specialist)
+                    .copied()
+                    .ok_or_else(|| format!("no specialist named '{}'", rec.specialist))?;
+                revived.push(Revived {
+                    id,
+                    parent,
+                    profile,
+                    task,
+                    cancel,
+                    inbox,
+                });
+            }
+            state.next = state.next.max(id.0 + 1);
+        }
+        Ok(revived)
     }
 
     /// Wait until every agent of the run has ended.
@@ -935,12 +1404,12 @@ impl SwarmRuntime {
 
     async fn run_child(
         self: Arc<Self>,
-        id: AgentId,
-        parent: AgentId,
+        (id, parent): (AgentId, AgentId),
         profile: SpecialistProfile,
         backend: Arc<dyn LlmBackend>,
         task: TaskSpec,
         (cancel, inbox): (Arc<AtomicBool>, Arc<Inbox>),
+        resume: Option<ResumeState>,
     ) {
         let model = backend.model_label();
         let permit = tokio::select! {
@@ -976,9 +1445,10 @@ impl SwarmRuntime {
             return;
         }
         self.set_status(id, &[AgentStatus::Queued], AgentStatus::Running);
-        let Some(options) = self.options_for(id, &profile, cancel, inbox, &task) else {
+        let Some(mut options) = self.options_for(id, &profile, cancel, inbox, &task) else {
             return;
         };
+        options.resume = resume;
         let objective = task.to_prompt(parent);
         let outcome = self
             .run_loop(id, &profile, backend.as_ref(), &options, &objective)
@@ -1042,27 +1512,21 @@ impl SwarmRuntime {
     }
 }
 
-impl Delegator for SwarmRuntime {
-    fn delegate(
-        &self,
-        parent: AgentId,
-        specialist: &str,
+impl SwarmRuntime {
+    /// Start `id` on its own task; `resume` carries what a stored run saved of it.
+    fn spawn_child(
+        self: &Arc<Self>,
+        (id, parent): (AgentId, AgentId),
+        profile: SpecialistProfile,
+        backend: Arc<dyn LlmBackend>,
         task: TaskSpec,
-    ) -> Result<AgentId, SwarmError> {
-        let profile = self.profile(specialist)?;
-        if self.cfg.budget.exhausted() {
-            return Err(SwarmError::BudgetExhausted);
-        }
-        let backend = (self.cfg.backends)(&profile).map_err(|reason| SwarmError::NoBackend {
-            specialist: specialist.to_string(),
-            reason,
-        })?;
-        let rt = self.me.upgrade().ok_or(SwarmError::Closed)?;
-        let (id, cancel, inbox) =
-            self.register(Some(parent), &profile, task.clone(), backend.model_label())?;
-        let supervisor = Arc::clone(&rt);
+        handles: (Arc<AtomicBool>, Arc<Inbox>),
+        resume: Option<ResumeState>,
+    ) {
+        let rt = Arc::clone(self);
+        let supervisor = Arc::clone(self);
         let handle = tokio::spawn(async move {
-            rt.run_child(id, parent, profile, backend, task, (cancel, inbox))
+            rt.run_child((id, parent), profile, backend, task, handles, resume)
                 .await;
         });
         tokio::spawn(async move {
@@ -1080,6 +1544,59 @@ impl Delegator for SwarmRuntime {
                 );
             }
         });
+    }
+
+    /// A child of `parent` that already has this task: one that is still running or ended well.
+    /// A delegate call that is repeated (the model asked twice, or a resumed coordinator
+    /// replays its last reply) finds it instead of starting a second agent.
+    fn existing_child(
+        &self,
+        parent: AgentId,
+        specialist: &str,
+        task: &TaskSpec,
+    ) -> Option<AgentId> {
+        self.lock()
+            .entries
+            .values()
+            .find(|e| {
+                e.node.parent == Some(parent)
+                    && e.node.specialist == specialist
+                    && e.node.task == *task
+                    && !matches!(e.node.status, AgentStatus::Failed | AgentStatus::Cancelled)
+            })
+            .map(|e| e.node.id)
+    }
+}
+
+impl Delegator for SwarmRuntime {
+    fn delegate(
+        &self,
+        parent: AgentId,
+        specialist: &str,
+        task: TaskSpec,
+    ) -> Result<AgentId, SwarmError> {
+        let profile = self.profile(specialist)?;
+        if let Some(existing) = self.existing_child(parent, specialist, &task) {
+            return Ok(existing);
+        }
+        if self.cfg.budget.exhausted_for(false) {
+            return Err(SwarmError::BudgetExhausted);
+        }
+        // A job's gate stops a worker at its share; nothing new starts past it.
+        if let Some(gates) = &self.cfg.gates {
+            let next = AgentId(self.lock().next);
+            if gates(next).before_call(0) != Verdict::Go {
+                return Err(SwarmError::BudgetExhausted);
+            }
+        }
+        let backend = (self.cfg.backends)(&profile).map_err(|reason| SwarmError::NoBackend {
+            specialist: specialist.to_string(),
+            reason,
+        })?;
+        let rt = self.me.upgrade().ok_or(SwarmError::Closed)?;
+        let (id, cancel, inbox) =
+            self.register(Some(parent), &profile, task.clone(), backend.model_label())?;
+        rt.spawn_child((id, parent), profile, backend, task, (cancel, inbox), None);
         Ok(id)
     }
 
@@ -1110,6 +1627,11 @@ impl Delegator for SwarmRuntime {
                     Err(_) => AgentReport::default(),
                 };
                 out.push((id, report));
+            }
+            // Agents stopped for a later resume report empty; the waiting call must stay open
+            // so the resumed coordinator waits for their real reports.
+            if self.suspended.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
             }
             self.set_status(parent, &[AgentStatus::Waiting], AgentStatus::Running);
             out
@@ -1199,7 +1721,7 @@ pub(crate) async fn coordinator_tool(
             };
             match delegator.delegate(me, specialist, task) {
                 Ok(id) => format!(
-                    "Started {specialist} specialist as agent {id}. It runs on its own; call `{WAIT_AGENTS_TOOL}` for its report."
+                    "Agent {id} works on this {specialist} task. It runs on its own; call `{WAIT_AGENTS_TOOL}` for its report."
                 ),
                 Err(e) => format!("delegate error: {e}"),
             }
