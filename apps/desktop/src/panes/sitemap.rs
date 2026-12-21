@@ -1625,6 +1625,7 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
                     .shrink(0.0)
                     .align(Align::Center)
                     .cursor(Cursor::Pointer)
+                    .label(if is_expanded { "Collapse" } else { "Expand" })
                     .on_press(move |app: &mut App| toggle_expand(app, &key_toggle))
                     .child(
                         icon(if is_expanded {

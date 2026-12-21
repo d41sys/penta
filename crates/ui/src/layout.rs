@@ -73,10 +73,33 @@ pub fn text_w(size: f32, words: &str) -> f32 {
     measure(words, "system-ui", size, false, super::tokens::REGULAR)
 }
 
-/// How wide one line of semibold sans `words` of `size` px is: what a segment keeps for its
-/// words so that choosing it (the words go bold) moves nothing.
+/// How wide one line of semibold sans `words` of `size` px is, each digit counted as the widest
+/// digit: what a segment keeps for its words so that choosing it (the words go bold) moves
+/// nothing, and so that a count in them ("Log 1", then "Log 3") moves nothing while it keeps
+/// its number of digits.
 pub fn strong_w(size: f32, words: &str) -> f32 {
-    measure(words, "system-ui", size, false, super::tokens::SEMIBOLD)
+    if !words.bytes().any(|b| b.is_ascii_digit()) {
+        return measure(words, "system-ui", size, false, super::tokens::SEMIBOLD);
+    }
+    let widest = ('0'..='9')
+        .max_by(|a, b| {
+            let w = |d: &char| {
+                measure(
+                    &d.to_string(),
+                    "system-ui",
+                    size,
+                    false,
+                    super::tokens::SEMIBOLD,
+                )
+            };
+            w(a).total_cmp(&w(b))
+        })
+        .unwrap_or('0');
+    let held: String = words
+        .chars()
+        .map(|c| if c.is_ascii_digit() { widest } else { c })
+        .collect();
+    measure(&held, "system-ui", size, false, super::tokens::SEMIBOLD)
 }
 
 /// How wide one line of medium-weight sans `words` of `size` px is: what a tab keeps for its

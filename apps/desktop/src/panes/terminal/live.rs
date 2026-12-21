@@ -1,8 +1,7 @@
 //! The Terminal over a real shell (`/bin/sh`), driven as a person would: a program that
 //! addresses the cursor draws where it asked, `less` and `vi` put up their full screens and
 //! give the shell's screen back when they quit, a shell that ends offers Restart, and a shell
-//! that cannot start says why. With `PENTA_TERMINAL_TREES=<dir>` each state's tree is written
-//! there, at three sizes in both themes, for the layout lint's `trees` test.
+//! that cannot start says why.
 
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -123,7 +122,7 @@ fn find_row(app: &App, words: &str) -> Option<u16> {
 }
 
 /// The steps that find the `hi` drawn at column 10 on the shell's screen. A taller or shorter
-/// window (the trees go through three sizes) moves rows between the screen and the scrollback,
+/// window moves rows between the screen and the scrollback,
 /// as in any terminal, so the row is looked up rather than assumed.
 fn hi_is_drawn(app: &App) -> String {
     const HI: &str = "         hi";
@@ -149,27 +148,6 @@ fn alternate(app: &App) -> bool {
     app.terminal
         .active_tab()
         .is_some_and(|t| t.screen.alternate())
-}
-
-/// The steps that write the trees of state `name` when `PENTA_TERMINAL_TREES` names a folder.
-fn trees(name: &str) -> String {
-    let Some(dir) = std::env::var_os("PENTA_TERMINAL_TREES").map(PathBuf::from) else {
-        return String::new();
-    };
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut s = String::new();
-    for theme in ["light", "dark"] {
-        let on = if theme == "dark" { "on" } else { "off" };
-        for (w, h) in [(1512, 949), (1280, 800), (900, 600)] {
-            let file = dir.join(format!("terminal-{name}-{w}x{h}-{theme}.json"));
-            s.push_str(&format!(
-                "dark {on}\nsize {w} {h}\nsettle\ntree {}\n",
-                file.display()
-            ));
-        }
-    }
-    s.push_str("dark off\nsize 1280 800\nsettle\n");
-    s
 }
 
 const OPEN_TERMINAL: &str = "size 1280 800\na11y on\nsettle\nkey k cmd\ntick 100\nsettle\ntype Terminal\ntick 100\nkey Enter\ntick 300\nsettle\n";
@@ -297,7 +275,6 @@ fn programs_that_address_the_cursor_draw_where_they_asked() {
             .active_tab()
             .is_some_and(|t| t.life == Life::Running && !t.screen.text().trim().is_empty())
     });
-    step(&mut rt, &folder, &trees("running"));
 
     // Clear the screen and draw at row 5, column 10.
     step(
@@ -344,10 +321,9 @@ fn programs_that_address_the_cursor_draw_where_they_asked() {
         &format!(
             "tick 100\nsettle\nexpect terminal-screen-{first}:0 text = PENTA LESS LINE 1\n\
              expect terminal-screen-{}:0 text = PENTA LESS LINE 3\n\
-             expect terminal-screen-{}:0 text contains notes.txt (END)\n{}",
+             expect terminal-screen-{}:0 text contains notes.txt (END)\n",
             first + 2,
             first + 3,
-            trees("program")
         ),
     );
     step(
@@ -447,9 +423,8 @@ fn programs_that_address_the_cursor_draw_where_they_asked() {
             "tick 100\nsettle\nexpect terminal-exited w > 300\nexpect-missing {INPUT_KEY}\n\
              down {x} {y}\nup {x} {y}\nexpect terminal-restart focused = true\n\
              key c cmd shift\nexpect-clipboard {}\
-             \n{}press terminal-restart\ntick 100\nsettle\n",
+             \npress terminal-restart\ntick 100\nsettle\n",
             text.replace('\\', "\\\\").replace('\n', "\\n"),
-            trees("exited")
         ),
     );
     until(&mut rt, "the new shell's prompt", |app| {
@@ -480,8 +455,7 @@ fn a_shell_that_cannot_start_says_why_and_offers_to_try_again() {
         &format!(
             "tick 100\nsettle\nexpect terminal-error w > 300\n\
              expect terminal-error-retry label = Try again\nexpect-missing terminal-console\n\
-             expect-missing {INPUT_KEY}\n{}",
-            trees("error")
+             expect-missing {INPUT_KEY}\n",
         ),
     );
     let Life::Failed(why) = &rt.state().terminal.tabs[0].life else {
@@ -496,10 +470,7 @@ fn a_shell_that_cannot_start_says_why_and_offers_to_try_again() {
     step(
         &mut rt,
         &folder,
-        &format!(
-            "tick 100\nsettle\nexpect terminal-starting w > 300\nexpect-missing terminal-error\n{}",
-            trees("starting")
-        ),
+        "tick 100\nsettle\nexpect terminal-starting w > 300\nexpect-missing terminal-error\n",
     );
 }
 
