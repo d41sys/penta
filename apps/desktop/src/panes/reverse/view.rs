@@ -642,6 +642,7 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
     let recent: Vec<FileEntry> = s
         .recent
         .iter()
+        .flatten()
         .filter(|p| matches(p))
         .map(|p| FileEntry {
             shown: p.clone(),

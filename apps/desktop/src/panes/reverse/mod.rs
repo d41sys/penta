@@ -224,7 +224,9 @@ pub struct State {
     files: Option<Result<Vec<FileEntry>, String>>,
     files_seq: u64,
     file_query: String,
-    recent: Vec<String>,
+    /// The files opened, newest first; `None` until read from the workspace. Kept here, not
+    /// read again, so a file just opened is listed before its write reaches the store.
+    recent: Option<Vec<String>>,
     splits: ui::Splits,
 }
 
@@ -262,6 +264,7 @@ fn toggle_open_panel(app: &mut App, on: bool) {
         }
         return;
     }
+    load_recent(app);
     let Some(host) = &app.host else { return };
     let (folder, data_dir) = (host.folder.clone(), host.workspace_dir.clone());
     let s = &mut app.reverse;
@@ -270,13 +273,6 @@ fn toggle_open_panel(app: &mut App, on: bool) {
     s.files = None;
     s.files_seq += 1;
     let seq = s.files_seq;
-    s.recent = host
-        .store
-        .get_kv(RECENT_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || list_files(&folder, &data_dir))
@@ -458,7 +454,7 @@ fn install(app: &mut App, l: Loaded) {
         tab: s.tab,
         nav: s.nav,
         splits: std::mem::take(&mut s.splits),
-        recent: std::mem::take(&mut s.recent),
+        recent: s.recent.take(),
         doc: Some(doc),
         // Kept so that a function read for the previous binary is not taken for this one's.
         function_seq: s.function_seq,
@@ -471,25 +467,37 @@ fn install(app: &mut App, l: Loaded) {
     }
 }
 
-/// Put `path` first in the workspace's list of files opened (paths only, never their bytes).
+/// Read the workspace's list of files opened, once.
+fn load_recent(app: &mut App) {
+    if app.reverse.recent.is_some() {
+        return;
+    }
+    let list = app
+        .host
+        .as_ref()
+        .and_then(|h| h.store.get_kv(RECENT_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    app.reverse.recent = Some(list);
+}
+
+/// Put `path` first in the workspace's list of files opened (paths only, never their bytes),
+/// now in the pane and then in the store.
 fn remember(app: &mut App, path: String) {
+    load_recent(app);
+    let list = app.reverse.recent.get_or_insert_default();
+    list.retain(|p| *p != path);
+    list.insert(0, path);
+    list.truncate(MAX_RECENT);
+    let Ok(json) = serde_json::to_string(list) else {
+        return;
+    };
     let Some(host) = &app.host else { return };
     let store = host.store.clone();
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let mut list: Vec<String> = store
-                    .get_kv(RECENT_KEY)
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default();
-                list.retain(|p| *p != path);
-                list.insert(0, path);
-                list.truncate(MAX_RECENT);
-                if let Ok(json) = serde_json::to_string(&list) {
-                    let _ = store.set_kv(RECENT_KEY, &json, now_ms());
-                }
+                let _ = store.set_kv(RECENT_KEY, &json, now_ms());
             })
             .await
         },
