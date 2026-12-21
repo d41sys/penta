@@ -44,9 +44,9 @@ impl WorkspaceKind {
 
     fn label(self) -> &'static str {
         match self {
-            WorkspaceKind::Local => "Local",
-            WorkspaceKind::Remote => "Remote (SSH)",
-            WorkspaceKind::Cloud => "Cloud",
+            WorkspaceKind::Local => "shell.workspace.kind_local",
+            WorkspaceKind::Remote => "shell.workspace.kind_remote",
+            WorkspaceKind::Cloud => "shell.workspace.kind_cloud",
         }
     }
 
@@ -63,8 +63,8 @@ impl WorkspaceKind {
     fn unavailable(self) -> Option<&'static str> {
         match self {
             WorkspaceKind::Local => None,
-            WorkspaceKind::Remote => Some("Remote workspaces over SSH are not available yet."),
-            WorkspaceKind::Cloud => Some("Cloud workspaces are not available yet."),
+            WorkspaceKind::Remote => Some("shell.workspace.remote_unavailable"),
+            WorkspaceKind::Cloud => Some("shell.workspace.cloud_unavailable"),
         }
     }
 }
@@ -139,7 +139,7 @@ fn workspace_row(
         .animate(Motion::ease(t.motion.fast))
         .enter(Transition::fade(Motion::ease(t.motion.normal)))
         .exit(Transition::fade(Motion::ease(t.motion.fast)))
-        .label(format!("{name}, {}", WorkspaceKind::Local.label()))
+        .label(format!("{name}, {}", cx.text(WorkspaceKind::Local.label())))
         .child(
             el().size(tk.chrome_h, tk.chrome_h)
                 .shrink(0.0)
@@ -184,7 +184,10 @@ fn workspace_row(
         r = r.child(
             text::caption(
                 t,
-                cx.format("shell.workspace.opened", &[("at", &(ago(at, now_ms())))]),
+                cx.format(
+                    "shell.workspace.opened",
+                    &[("at", &(ago(cx.strings(), at, now_ms())))],
+                ),
             )
             .shrink(0.0),
         );
@@ -317,7 +320,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                 ui::icon_button(
                     cx,
                     &format!("shell-gate-kind-{}", k.id()),
-                    k.label(),
+                    cx.text(k.label()),
                     k.icon(),
                 )
                 .selected(k == kind)
@@ -476,7 +479,8 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
     let body = col().key("shell-gate-body").w(inner).gap(t.spacing.s4);
     let body = match kind.unavailable() {
         Some(words) => body.child(heading()).child(
-            ui::empty_state(cx, "shell-gate-unavailable", words, None, None).pad_xy(0.0, space::XL),
+            ui::empty_state(cx, "shell-gate-unavailable", cx.text(words), None, None)
+                .pad_xy(0.0, space::XL),
         ),
         None => body.child(open_block).child(ui::divider(t)).child(create),
     };

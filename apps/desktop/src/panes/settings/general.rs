@@ -5,6 +5,7 @@ use weft::{Align, Cx, col, row};
 
 use super::change;
 use crate::App;
+use crate::shell::appearance::Language;
 use crate::shell::browser::{BrowserPrefs, ProfileMode};
 use settings_ui::page::{self, Group, Row};
 use ui::{self, Size, Tokens, text};
@@ -18,6 +19,7 @@ pub(super) fn load(app: &mut App) {
 
 pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     vec![
+        language_group(app, cx),
         browser_group(app, cx, size),
         Group::new(
             cx.text("settings.general.start_up"),
@@ -31,6 +33,32 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             )],
         ),
     ]
+}
+
+/// The language of the window's words: the system's, or one chosen here.
+fn language_group(app: &App, cx: &Cx) -> Group<App> {
+    let now = app.shell.appearance.language;
+    let select = ui::select("settings-language", cx.text("settings.general.language"))
+        .max_w(240.0)
+        .options(Language::ALL.map(|l| cx.text(l.label())))
+        .selected(Language::ALL.iter().position(|l| *l == now))
+        .open(app.scope.language_open)
+        .on_open(|s: &mut App, open| s.scope.language_open = open)
+        .on_choose_with(|s: &mut App, act, i| {
+            if let Some(&language) = Language::ALL.get(i) {
+                change(s, act, |ap| ap.language = language);
+            }
+        });
+    Group::new(
+        cx.text("settings.general.language"),
+        vec![Row::inline(
+            cx,
+            "settings-row-language",
+            cx.text("settings.general.language"),
+            cx.text("settings.general.language_help"),
+            select.build(cx),
+        )],
+    )
 }
 
 pub(super) fn load_browsers(app: &mut App) {
@@ -59,7 +87,7 @@ fn save_browser_prefs(app: &mut App, prefs: BrowserPrefs) {
 }
 
 /// What the testing browser rows say about it.
-const BROWSER_NOTE: &str = "Open browser starts it through the proxy with the Penta CA trusted. Chrome for Testing and Chromium do not update themselves or ask you to sign in, so runs stay repeatable.";
+const BROWSER_NOTE: &str = "settings.general.browser_note";
 
 fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
     let t = cx.theme();
@@ -75,7 +103,7 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
                 text::label(t, cx.text("settings.general.looking_for_browsers")),
             )],
         )
-        .notes([BROWSER_NOTE]);
+        .notes([cx.text(BROWSER_NOTE)]);
     };
     if view.browsers.is_empty() {
         return Group::new(
@@ -90,7 +118,7 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
                     .max_lines(3),
             )],
         )
-        .notes([BROWSER_NOTE]);
+        .notes([cx.text(BROWSER_NOTE)]);
     }
     let prefs = view.prefs.clone();
     let chosen = view.chosen().cloned();
@@ -186,7 +214,7 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
     })
     .build(cx);
     let mut profile = col().w_full().gap(tk.block).child(radio);
-    let mut notes = vec![BROWSER_NOTE.to_string()];
+    let mut notes = vec![cx.text(BROWSER_NOTE).to_string()];
     if let Some(b) = &chosen {
         notes.push(cx.format("settings.general.found_at", &[("path", &b.path)]));
     }
@@ -221,14 +249,11 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
         }
         if b.running {
             line = line.child(ui::tag(cx, "running", Tone::Warning));
-            notes.push(format!(
-                "Quit {0} completely (⌘Q) before opening the testing browser: a running {0} ignores the proxy settings.",
-                b.name
-            ));
+            notes.push(cx.format("settings.general.quit_before_testing", &[("name", &b.name)]));
         } else {
-            notes.push(format!(
-                "Your real profile sends its own background traffic (sync, extensions) through the proxy too. Quit {} before each launch.",
-                b.name
+            notes.push(cx.format(
+                "settings.general.your_real_profile_sends_its_2",
+                &[("name", &b.name)],
             ));
         }
         profile = profile.child(line);

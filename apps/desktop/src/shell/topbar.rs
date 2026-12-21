@@ -6,7 +6,7 @@ use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::motion::Motion;
 use weft::{
     Act, Align, Color, ContextEvent, Cross, Cx, Edges, El, Icon, Justify, KeyEvent, Role, Side,
-    col, el, icon, row, text_field,
+    Strings, col, el, icon, row, text_field,
 };
 
 use super::appearance::TabsPlace;
@@ -584,14 +584,14 @@ fn group_chip(
 }
 
 /// React's `formatRelativeTime`.
-pub(super) fn ago(at: u64, now: u64) -> String {
+pub(super) fn ago(words: &Strings, at: u64, now: u64) -> String {
     let sec = now.saturating_sub(at) / 1000;
     match sec {
-        0..5 => "just now".to_string(),
-        5..60 => format!("{sec}s ago"),
-        60..3600 => format!("{}m ago", sec / 60),
-        3600..86400 => format!("{}h ago", sec / 3600),
-        _ => format!("{}d ago", sec / 86400),
+        0..5 => words.get("shell.topbar.just_now").to_string(),
+        5..60 => words.format("shell.topbar.seconds_ago", &[("n", &sec)]),
+        60..3600 => words.format("shell.topbar.minutes_ago", &[("n", &(sec / 60))]),
+        3600..86400 => words.format("shell.topbar.hours_ago", &[("n", &(sec / 3600))]),
+        _ => words.format("shell.topbar.days_ago", &[("n", &(sec / 86400))]),
     }
 }
 
@@ -622,9 +622,9 @@ impl Age {
 
     fn title(self) -> &'static str {
         match self {
-            Age::Hour => "Past hour",
-            Age::Day => "Past day",
-            Age::Older => "Earlier",
+            Age::Hour => "shell.topbar.age_hour",
+            Age::Day => "shell.topbar.age_day",
+            Age::Older => "shell.topbar.age_older",
         }
     }
 }
@@ -639,7 +639,7 @@ fn note_heading(cx: &Cx, age: Age) -> El<App> {
         .h(tk.control_h)
         .pad_xy(tk.inset, 0.0)
         .align(Align::End)
-        .child(text::caption(t, age.title()).color(t.colors.text_muted))
+        .child(text::caption(t, cx.text(age.title())).color(t.colors.text_muted))
 }
 
 /// One notification: an unread mark, its tone's icon, the words and how long ago, and a
@@ -670,7 +670,7 @@ fn note_row(cx: &Cx, i: usize, n: &Note, now: u64) -> El<App> {
             .max_lines(NOTE_LINES)
             .tooltip(n.text.as_str()),
     );
-    words = words.child(text::caption(t, ago(n.at, now)));
+    words = words.child(text::caption(t, ago(cx.strings(), n.at, now)));
     row()
         .key(format!("shell-notes-{i}"))
         .w_full()
@@ -1080,11 +1080,12 @@ mod tests {
 
     #[test]
     fn relative_times_read_as_react_writes_them() {
-        assert_eq!(ago(10_000, 12_000), "just now");
-        assert_eq!(ago(0, 42_000), "42s ago");
-        assert_eq!(ago(0, 5 * 60_000), "5m ago");
-        assert_eq!(ago(0, 3 * 3_600_000), "3h ago");
-        assert_eq!(ago(0, 2 * 86_400_000), "2d ago");
+        let words = crate::i18n::catalogs().unwrap().strings_for::<&str>(&[]);
+        assert_eq!(ago(&words, 10_000, 12_000), "just now");
+        assert_eq!(ago(&words, 0, 42_000), "42s ago");
+        assert_eq!(ago(&words, 0, 5 * 60_000), "5m ago");
+        assert_eq!(ago(&words, 0, 3 * 3_600_000), "3h ago");
+        assert_eq!(ago(&words, 0, 2 * 86_400_000), "2d ago");
     }
 
     use weft::Runtime;

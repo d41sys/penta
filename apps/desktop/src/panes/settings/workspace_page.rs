@@ -100,19 +100,32 @@ const VAULT_ROLES: [(AuthRole, &str); 4] = [
 ];
 
 const NOISE_CHOICES: [(NoiseProfile, &str); 4] = [
-    (NoiseProfile::Off, "Off"),
-    (NoiseProfile::Quiet, "Stealth"),
-    (NoiseProfile::Balanced, "Balanced"),
-    (NoiseProfile::Aggressive, "Aggressive"),
+    (NoiseProfile::Off, "settings.workspace_page.noise_off"),
+    (NoiseProfile::Quiet, "settings.workspace_page.noise_stealth"),
+    (
+        NoiseProfile::Balanced,
+        "settings.workspace_page.noise_balanced",
+    ),
+    (
+        NoiseProfile::Aggressive,
+        "settings.workspace_page.noise_aggressive",
+    ),
 ];
 
 const APPROVAL_KINDS: [(&str, &str); 3] = [
-    ("string", "Substring"),
-    ("regex", "Regex"),
-    ("argv_prefix", "Argv prefix"),
+    ("string", "settings.workspace_page.rule_kind_substring"),
+    ("regex", "settings.workspace_page.rule_kind_regex"),
+    (
+        "argv_prefix",
+        "settings.workspace_page.rule_kind_argv_prefix",
+    ),
 ];
 
-const APPROVAL_ACTIONS: [(&str, &str); 3] = [("allow", "Allow"), ("ask", "Ask"), ("deny", "Deny")];
+const APPROVAL_ACTIONS: [(&str, &str); 3] = [
+    ("allow", "settings.workspace_page.action_allow"),
+    ("ask", "settings.workspace_page.action_ask"),
+    ("deny", "settings.workspace_page.action_deny"),
+];
 
 struct WorkspaceSnapshot {
     rest: RestApiStatus,
@@ -1139,7 +1152,7 @@ pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
     let picker = ui::segmented(
         "settings-noise-profile",
         cx.text("settings.workspace_page.noise_profile"),
-        NOISE_CHOICES.iter().map(|(_, l)| *l),
+        NOISE_CHOICES.iter().map(|(_, l)| cx.text(l)),
     )
     .selected(
         NOISE_CHOICES
@@ -1253,7 +1266,7 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
                     "settings-rule-kind",
                     cx.text("settings.workspace_page.match_kind"),
                 )
-                .options(APPROVAL_KINDS.iter().map(|(_, l)| *l))
+                .options(APPROVAL_KINDS.iter().map(|(_, l)| cx.text(l)))
                 .selected(Some(s.rule_kind_idx))
                 .open(s.rule_kind_open)
                 .on_open(|app: &mut App, open| app.scope.workspace_page.rule_kind_open = open)
@@ -1265,7 +1278,7 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
                     "settings-rule-action",
                     cx.text("settings.workspace_page.action"),
                 )
-                .options(APPROVAL_ACTIONS.iter().map(|(_, l)| *l))
+                .options(APPROVAL_ACTIONS.iter().map(|(_, l)| cx.text(l)))
                 .selected(Some(s.rule_action_idx))
                 .open(s.rule_action_open)
                 .on_open(|app: &mut App, open| {

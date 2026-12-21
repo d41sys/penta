@@ -20,11 +20,12 @@ pub enum ThemePref {
 impl ThemePref {
     pub const ALL: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
 
+    /// The key of the name.
     pub fn label(self) -> &'static str {
         match self {
-            ThemePref::System => "System",
-            ThemePref::Dark => "Dark",
-            ThemePref::Light => "Light",
+            ThemePref::System => "shell.appearance.theme_pref_system",
+            ThemePref::Dark => "shell.appearance.theme_pref_dark",
+            ThemePref::Light => "shell.appearance.theme_pref_light",
         }
     }
 
@@ -105,9 +106,9 @@ impl PaneHeaders {
 
     pub fn label(self) -> &'static str {
         match self {
-            PaneHeaders::Always => "Always",
-            PaneHeaders::WhenSplit => "When split",
-            PaneHeaders::Never => "Never",
+            PaneHeaders::Always => "shell.appearance.pane_headers_always",
+            PaneHeaders::WhenSplit => "shell.appearance.pane_headers_when_split",
+            PaneHeaders::Never => "shell.appearance.pane_headers_never",
         }
     }
 
@@ -136,9 +137,9 @@ impl MotionPref {
 
     pub fn label(self) -> &'static str {
         match self {
-            MotionPref::System => "System",
-            MotionPref::Reduced => "Reduced",
-            MotionPref::Full => "Full",
+            MotionPref::System => "shell.appearance.motion_pref_system",
+            MotionPref::Reduced => "shell.appearance.motion_pref_reduced",
+            MotionPref::Full => "shell.appearance.motion_pref_full",
         }
     }
 
@@ -195,10 +196,10 @@ impl ChatWidth {
 
     pub fn label(self) -> &'static str {
         match self {
-            ChatWidth::Narrow => "Narrow",
-            ChatWidth::Default => "Default",
-            ChatWidth::Wide => "Wide",
-            ChatWidth::Full => "Full",
+            ChatWidth::Narrow => "shell.appearance.chat_width_narrow",
+            ChatWidth::Default => "shell.appearance.chat_width_default",
+            ChatWidth::Wide => "shell.appearance.chat_width_wide",
+            ChatWidth::Full => "shell.appearance.chat_width_full",
         }
     }
 
@@ -224,15 +225,15 @@ pub const PANE_GAP: u8 = 8;
 pub const EDGE_GAP: u8 = 8;
 
 pub const DENSITIES: [(Density, &str); 3] = [
-    (Density::Compact, "Compact"),
-    (Density::Default, "Default"),
-    (Density::Comfortable, "Comfortable"),
+    (Density::Compact, "shell.appearance.density_compact"),
+    (Density::Default, "shell.appearance.density_default"),
+    (Density::Comfortable, "shell.appearance.density_comfortable"),
 ];
 
 pub const CORNERS: [(CornerStyle, &str); 3] = [
-    (CornerStyle::Sharp, "Sharp"),
-    (CornerStyle::Soft, "Soft"),
-    (CornerStyle::Round, "Round"),
+    (CornerStyle::Sharp, "shell.appearance.corners_sharp"),
+    (CornerStyle::Soft, "shell.appearance.corners_soft"),
+    (CornerStyle::Round, "shell.appearance.corners_round"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

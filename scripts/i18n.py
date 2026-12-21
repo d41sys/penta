@@ -6,7 +6,7 @@ source. Weft's build check (apps/desktop/build.rs) already fails the build when 
 key. This script covers what that cannot see: a key whose English changed after its translation
 was written.
 
-apps/desktop/locales/.ledger.json records, per locale, a hash of the English text each
+apps/desktop/locales/.ledger records, per locale, a hash of the English text each
 translation was written against. `stale` lists the keys whose English differs from the ledger or
 that the ledger has not seen; once a translator has read them, `ack` writes the current hashes.
 
@@ -24,7 +24,8 @@ import sys
 from pathlib import Path
 
 LOCALES = Path(__file__).resolve().parent.parent / "apps" / "desktop" / "locales"
-LEDGER = LOCALES / ".ledger.json"
+# Not `.json`: Weft reads every `*.json` in locales/ as a language.
+LEDGER = LOCALES / ".ledger"
 SOURCE = "en"
 
 

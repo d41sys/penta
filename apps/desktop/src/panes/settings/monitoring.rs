@@ -207,16 +207,24 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             "settings-row-mon-fps",
             cx.text("settings.monitoring.rolling_frame_rate_240_frames"),
-            format!(
-                "Avg {:.2} ms, p95 {:.2} ms, worst {:.2} ms ({} over 16 ms budget).",
-                summary.avg_frame_ms,
-                summary.p95_frame_ms,
-                summary.worst_frame_ms,
-                summary.over_budget_16ms
+            cx.format(
+                "settings.monitoring.avg_ms_p95_ms_worst_2",
+                &[
+                    ("avg_frame_ms", &(format!("{:.2}", summary.avg_frame_ms))),
+                    ("p95_frame_ms", &(format!("{:.2}", summary.p95_frame_ms))),
+                    (
+                        "worst_frame_ms",
+                        &(format!("{:.2}", summary.worst_frame_ms)),
+                    ),
+                    ("over_budget_16ms", &summary.over_budget_16ms),
+                ],
             ),
             ui::tag(
                 cx,
-                format!("{:.0} fps", summary.current_fps),
+                cx.format(
+                    "settings.monitoring.fps",
+                    &[("current_fps", &(format!("{:.0}", summary.current_fps)))],
+                ),
                 if summary.over_budget_33ms > 0 {
                     Tone::Warning
                 } else {
@@ -228,13 +236,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             "settings-row-mon-phases",
             cx.text("settings.monitoring.average_phase_breakdown"),
-            format!(
-                "Input {:.2} ms, Style {:.2} ms, Layout {:.2} ms, Paint {:.2} ms, GPU {:.2} ms.",
-                summary.avg_input_ms,
-                summary.avg_style_ms,
-                summary.avg_layout_ms,
-                summary.avg_paint_ms,
-                summary.avg_gpu_ms
+            cx.format(
+                "settings.monitoring.input_ms_style_ms_layout_2",
+                &[
+                    ("avg_input_ms", &(format!("{:.2}", summary.avg_input_ms))),
+                    ("avg_style_ms", &(format!("{:.2}", summary.avg_style_ms))),
+                    ("avg_layout_ms", &(format!("{:.2}", summary.avg_layout_ms))),
+                    ("avg_paint_ms", &(format!("{:.2}", summary.avg_paint_ms))),
+                    ("avg_gpu_ms", &(format!("{:.2}", summary.avg_gpu_ms))),
+                ],
             ),
             ui::tag(
                 cx,
@@ -250,13 +260,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             "settings-row-mon-subsystems",
             cx.text("settings.monitoring.process_and_subsystem_counters"),
-            format!(
-                "CPU {:.1}%, RSS {:.1} MiB, {} active PTY(s), {} proxy conn(s), {} agent run(s).",
-                metrics.cpu_pct,
-                rss_mib,
-                metrics.active_ptys,
-                metrics.active_proxy_conns,
-                metrics.active_agent_runs
+            cx.format(
+                "settings.monitoring.cpu_rss_mib_active_pty_2",
+                &[
+                    ("cpu_pct", &(format!("{:.1}", metrics.cpu_pct))),
+                    ("rss_mib", &(format!("{:.1}", rss_mib))),
+                    ("active_ptys", &metrics.active_ptys),
+                    ("active_proxy_conns", &metrics.active_proxy_conns),
+                    ("active_agent_runs", &metrics.active_agent_runs),
+                ],
             ),
             ui::button(
                 cx,
@@ -373,16 +385,21 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 "settings.monitoring.frame",
                 &[("frame_number", &slow.frame_number)],
             ),
-            format!(
-                "Wake: {} (layout {:.2} ms, paint {:.2} ms, gpu {:.2} ms).",
-                slow.wake_reason.label(),
-                slow.layout_ms,
-                slow.paint_ms,
-                slow.gpu_ms
+            cx.format(
+                "settings.monitoring.wake_layout_ms_paint_ms_2",
+                &[
+                    ("label", &(slow.wake_reason.label())),
+                    ("layout_ms", &(format!("{:.2}", slow.layout_ms))),
+                    ("paint_ms", &(format!("{:.2}", slow.paint_ms))),
+                    ("gpu_ms", &(format!("{:.2}", slow.gpu_ms))),
+                ],
             ),
             ui::tag(
                 cx,
-                format!("{:.1} ms", slow.total_ms),
+                cx.format(
+                    "settings.monitoring.ms_2",
+                    &[("total_ms", &(format!("{:.1}", slow.total_ms)))],
+                ),
                 if slow.total_ms > p.frame_budget.ms() {
                     Tone::Warning
                 } else {

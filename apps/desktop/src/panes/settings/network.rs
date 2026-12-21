@@ -179,8 +179,9 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         cx,
         "settings-row-listener",
         cx.text("settings.network.listener"),
-        format!(
-            "{hint} Keep it on loopback unless another device must send traffic through Penta."
+        cx.format(
+            "settings.network.keep_it_on_loopback_unless",
+            &[("hint", &hint)],
         ),
         fields,
     )
@@ -297,7 +298,7 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
             cx,
             "settings-row-listener",
             cx.text("settings.network.listener"),
-            LISTENER_HELP,
+            cx.text(LISTENER_HELP),
             row()
                 .w_full()
                 .gap(Tokens::of(t).gap)
@@ -331,7 +332,7 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
             cx,
             "settings-row-listener",
             cx.text("settings.network.listener"),
-            LISTENER_HELP,
+            cx.text(LISTENER_HELP),
             text::label(t, cx.text("settings.network.reading_proxy_settings"))
                 .key("settings-proxy-loading"),
         )],
@@ -357,7 +358,7 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
 }
 
 /// What the listener row says it is for.
-const LISTENER_HELP: &str = "The address the recording proxy listens on. Keep it on loopback unless another device must send traffic through Penta.";
+const LISTENER_HELP: &str = "settings.network.listener_help";
 
 /// Whether a saved listener field this app does not apply keeps it from starting the proxy
 /// (`host::unapplied_settings`).
@@ -399,8 +400,9 @@ fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
             cx,
             "settings-adv-invisible",
             cx.text("settings.network.invisible_tls_target_port"),
-            format!(
-                "Where a TLS client that connects straight to the listener goes; 443 is the default. {why}"
+            cx.format(
+                "settings.network.where_tls_client_that_connects",
+                &[("why", &why)],
             ),
             value(
                 "settings-adv-invisible-value",
@@ -411,8 +413,9 @@ fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
             cx,
             "settings-adv-upstream",
             cx.text("settings.network.upstream_proxy_rules"),
-            format!(
-                "The first enabled rule whose destination matches routes the connection. {why}"
+            cx.format(
+                "settings.network.first_enabled_rule_whose_destination",
+                &[("why", &why)],
             ),
             value("settings-adv-upstream-value", list_of(&a.upstream_rules)),
         ),

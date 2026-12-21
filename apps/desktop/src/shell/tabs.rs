@@ -722,7 +722,10 @@ impl crate::App {
             }
             let ok = result.is_ok();
             if let Err(e) = result {
-                app.toast(weft::kit::Tone::Danger, format!("Tabs not saved: {e}"));
+                app.toast(
+                    weft::kit::Tone::Danger,
+                    app.format("shell.tabs.tabs_not_saved", &[("e", &e)]),
+                );
             }
             if let Some(next) = app.shell.written(written, ok) {
                 app.write_tabs(next);

@@ -112,7 +112,7 @@ fn dock(app: &App, cx: &Cx, edge: ::workspace::Edge) -> Option<El<App>> {
         .align(Align::Center)
         .child(icon(pane.icon()).size(tk.icon).color(t.colors.accent).el())
         .child(
-            text::body_strong(t, panes::label(pane))
+            text::body_strong(t, panes::label(cx.strings(), pane))
                 .key(format!("shell-dock-{id}-title"))
                 .max_lines(1)
                 .grow(1.0)
@@ -141,7 +141,10 @@ fn dock(app: &App, cx: &Cx, edge: ::workspace::Edge) -> Option<El<App>> {
         .role(Role::Group)
         .label(cx.format(
             "shell.stage.docked_on",
-            &[("panes", &(panes::label(pane))), ("id", &id)],
+            &[
+                ("panes", &(panes::label(cx.strings(), pane))),
+                ("id", &cx.text(super::side_key(id))),
+            ],
         ))
         .w(w)
         .h(h)
@@ -182,7 +185,10 @@ fn dock_divider(app: &App, cx: &Cx, edge: ::workspace::Edge) -> El<App> {
     let mut divider = el()
         .key(format!("shell-dock-{}-divider", edge.id()))
         .role(Role::Separator)
-        .label(cx.format("shell.stage.resize_dock", &[("id", &(edge.id()))]))
+        .label(cx.format(
+            "shell.stage.resize_dock",
+            &[("id", &cx.text(super::side_key(edge.id())))],
+        ))
         .shrink(0.0)
         .cursor(if side {
             Cursor::ResizeX
@@ -278,7 +284,7 @@ fn park_strip(app: &App, cx: &Cx) -> El<App> {
                 &format!("shell-park-{}", pane.id()),
                 &cx.format(
                     "shell.stage.bring_back",
-                    &[("panes", &(panes::label(pane)))],
+                    &[("panes", &(panes::label(cx.strings(), pane)))],
                 ),
                 pane.icon(),
             )
@@ -328,7 +334,7 @@ fn floating(app: &App, cx: &Cx, pane: impl Into<Block>, corner: ::workspace::Cor
         .align(Align::Center)
         .child(icon(pane.icon()).size(tk.icon).color(t.colors.accent).el())
         .child(
-            text::body_strong(t, panes::label(pane))
+            text::body_strong(t, panes::label(cx.strings(), pane))
                 .key("shell-float-title")
                 .max_lines(1)
                 .grow(1.0)
@@ -367,7 +373,10 @@ fn floating(app: &App, cx: &Cx, pane: impl Into<Block>, corner: ::workspace::Cor
     let mut tile = col()
         .key("shell-float")
         .role(Role::Group)
-        .label(cx.format("shell.stage.floating", &[("panes", &(panes::label(pane)))]))
+        .label(cx.format(
+            "shell.stage.floating",
+            &[("panes", &(panes::label(cx.strings(), pane)))],
+        ))
         .absolute()
         .w(w)
         .h(h)
@@ -653,7 +662,10 @@ fn subtab_strip(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<El<App>> {
     Some(ui::subtab_bar(
         cx,
         &format!("shell-island-{}-subtabs", pane.id()),
-        &cx.format("shell.stage.sections", &[("title", &(pane.title()))]),
+        &cx.format(
+            "shell.stage.sections",
+            &[("title", &cx.text(pane.title_key()))],
+        ),
         tabs,
         move |s, a, i| panes::select_subtab(s, a, pane, i),
     ))
@@ -668,7 +680,7 @@ fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
     row()
         .key(format!("shell-island-{}-grip", pane.id()))
         .role(Role::Button)
-        .label(cx.format("shell.stage.move", &[("title", &(pane.title()))]))
+        .label(cx.format("shell.stage.move", &[("title", &cx.text(pane.title_key()))]))
         .tooltip(cx.text("shell.stage.drag_to_move"))
         .absolute()
         .top(-GRIP_ABOVE)
@@ -823,8 +835,8 @@ fn island(
     let flush = app.shell.appearance.flush();
     let radius = if flush { 0.0 } else { tk.radius.island };
     let (head_icon, head_title) = match pane.group() {
-        Some(g) => (g.icon(), g.title()),
-        None => (pane.icon(), pane.title()),
+        Some(g) => (g.icon(), cx.text(g.title_key())),
+        None => (pane.icon(), cx.text(pane.title_key())),
     };
     let header = Header::of(app, cx, pane, many);
     // One row: what it is and its sections on the pane inset, then its controls, the close
@@ -1186,7 +1198,10 @@ fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
     }
     .key(format!("shell-gutter-{id}"))
     .role(Role::Separator)
-    .label(cx.format("shell.stage.resize_split", &[("label", &(axis.label()))]))
+    .label(cx.format(
+        "shell.stage.resize_split",
+        &[("label", &cx.text(super::side_key(axis.label())))],
+    ))
     .shrink(0.0);
     if !flush {
         return g

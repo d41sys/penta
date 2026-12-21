@@ -69,7 +69,11 @@ impl Tab {
         match self.focus.kind {
             Pane::File => crate::panes::files::tab_title(app),
             Pane::Note => crate::panes::note::tab_title(app),
-            _ => self.title(),
+            _ => app.text(
+                self.focus
+                    .group()
+                    .map_or(self.focus.title_key(), |g| g.title_key()),
+            ),
         }
     }
 
@@ -96,6 +100,18 @@ pub struct Note {
 
 /// How many notifications the history keeps.
 const NOTES_KEPT: usize = 50;
+
+/// The key of a side's name (`Dir::label`, `Axis::label`, `Edge::id`), to put in a sentence.
+pub(crate) fn side_key(word: &str) -> &'static str {
+    match word {
+        "left" => "shell.side.left",
+        "right" => "shell.side.right",
+        "up" => "shell.side.up",
+        "down" => "shell.side.down",
+        "top" => "shell.side.top",
+        _ => "shell.side.bottom",
+    }
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()

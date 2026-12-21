@@ -33,11 +33,11 @@ fn swatches(app: &App, cx: &Cx) -> El<App> {
         let mut ring = el()
             .key(format!("settings-accent-{}", accent.id()))
             .role(Role::Radio)
-            .label(accent.label())
+            .label(cx.text(accent_key(accent)))
             .selected(on)
             .focusable()
             .focus_ring(t.colors.focus_ring)
-            .tooltip(accent.label())
+            .tooltip(cx.text(accent_key(accent)))
             .size(ring_d, ring_d)
             .radius(ring_d / 2.0)
             .align(Align::Center)
@@ -131,10 +131,32 @@ fn font_size(app: &App, cx: &Cx, size: Size) -> Row<App> {
     )
 }
 
+/// The key of a part's name.
+fn parts_key(parts: Parts) -> &'static str {
+    match parts {
+        Parts::Lines => "settings.appearance.parts_lines",
+        Parts::Surfaces => "settings.appearance.parts_surfaces",
+    }
+}
+
+/// The key of an accent's name.
+fn accent_key(accent: Accent) -> &'static str {
+    match accent {
+        Accent::Cyan => "settings.appearance.accent_cyan",
+        Accent::Cobalt => "settings.appearance.accent_cobalt",
+        Accent::Emerald => "settings.appearance.accent_emerald",
+        Accent::Amber => "settings.appearance.accent_amber",
+        Accent::Rose => "settings.appearance.accent_rose",
+        Accent::Mono => "settings.appearance.accent_mono",
+    }
+}
+
 fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let a = app.shell.appearance;
-    let themes: Vec<(ThemePref, &'static str)> =
-        ThemePref::ALL.iter().map(|p| (*p, p.label())).collect();
+    let themes: Vec<(ThemePref, &str)> = ThemePref::ALL
+        .iter()
+        .map(|p| (*p, cx.text(p.label())))
+        .collect();
     let look = vec![
         page::choice(
             app,
@@ -167,7 +189,7 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.appearance.parts"),
                 help: cx.text("settings.appearance.lines_regions_separated_by_lines"),
             },
-            &Parts::ALL.map(|p| (p, p.label())),
+            &Parts::ALL.map(|p| (p, cx.text(parts_key(p)))),
             a.look.parts,
             |s: &mut App, act, v| change(s, act, |ap| ap.look.parts = v),
         ),
@@ -180,7 +202,7 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.appearance.corners"),
                 help: cx.text("settings.appearance.how_round_panes_controls_and"),
             },
-            &CORNERS,
+            &CORNERS.map(|(v, l)| (v, cx.text(l))),
             a.look.corners,
             |s: &mut App, act, v| change(s, act, |ap| ap.look.corners = v),
         ),
@@ -193,7 +215,7 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.appearance.density"),
                 help: cx.text("settings.appearance.height_of_controls_and_room"),
             },
-            &DENSITIES,
+            &DENSITIES.map(|(v, l)| (v, cx.text(l))),
             a.look.density,
             |s: &mut App, act, v| change(s, act, |ap| ap.look.density = v),
         ),
@@ -209,7 +231,7 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.appearance.motion"),
                 help: cx.text("settings.appearance.reduced_swaps_movement_for_quick"),
             },
-            &MotionPref::ALL.map(|m| (m, m.label())),
+            &MotionPref::ALL.map(|m| (m, cx.text(m.label()))),
             a.motion,
             |s: &mut App, act, v| change(s, act, |ap| ap.motion = v),
         ),
@@ -250,7 +272,7 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.appearance.pane_headers"),
                 help: cx.text("settings.appearance.when_pane_shows_its_title"),
             },
-            &PaneHeaders::ALL.map(|h| (h, h.label())),
+            &PaneHeaders::ALL.map(|h| (h, cx.text(h.label()))),
             a.pane_headers,
             |s: &mut App, act, v| change(s, act, |ap| ap.pane_headers = v),
         ),
@@ -347,6 +369,7 @@ fn look_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 pub(super) fn reset(a: Appearance) -> Appearance {
     Appearance {
         restore_tabs: a.restore_tabs,
+        language: a.language,
         chat_width: a.chat_width,
         terminal_text: a.terminal_text,
         ..Appearance::default()

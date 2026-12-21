@@ -59,6 +59,7 @@
 //! found count must equal the listed one, so a count goes down and never up: more fails, fewer
 //! fails with the line to write, and a clean one fails until its line is deleted. A run of one
 //! look (`LAYOUT_LINT_PARTS`) compares only that look's lines.
+//! `LAYOUT_LINT_LOCALE=<tag>` runs the pages under that system language (`vi`).
 //! `LAYOUT_LINT_SHOTS=<dir>` also writes a picture of each case (`<case>-<W>x<H>-<theme>.png`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -305,8 +306,11 @@ fn run(
         std::fs::create_dir_all(s).unwrap();
     }
     let (widest_w, widest_h) = SIZES[SIZES.len() - 1];
+    // `LAYOUT_LINT_LOCALE=vi` lints the pages in that language.
+    let locale =
+        std::env::var("LAYOUT_LINT_LOCALE").map_or(String::new(), |l| format!("locale {l}\n"));
     let mut script =
-        format!("size {widest_w} {widest_h}\na11y on\nsettle\n{setup}tick 100\nsettle\n");
+        format!("size {widest_w} {widest_h}\na11y on\n{locale}settle\n{setup}tick 100\nsettle\n");
     let mut wanted = Vec::new();
     for (page, steps) in pages {
         script.push_str(&format!(

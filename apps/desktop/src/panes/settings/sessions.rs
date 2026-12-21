@@ -337,9 +337,13 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             &format!("settings-row-session-{idx}"),
             &sess.name,
-            format!(
-                "{} tab(s), {pane_count} pane(s) on {host_label}.",
-                sess.tabs.len()
+            cx.format(
+                "settings.sessions.tab_s_pane_s_on_2",
+                &[
+                    ("len", &(sess.tabs.len())),
+                    ("pane_count", &pane_count),
+                    ("host_label", &host_label),
+                ],
             ),
             actions_row,
         ));

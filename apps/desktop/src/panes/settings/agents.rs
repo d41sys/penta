@@ -106,12 +106,18 @@ fn save_workbench(app: &mut App) {
 }
 
 /// A limit's value in words: `600000` as "600k tokens".
-pub(super) fn tokens_words(n: u64) -> String {
+pub(super) fn tokens_words(cx: &Cx, n: u64) -> String {
     if n >= 1_000_000 {
         let m = n as f64 / 1_000_000.0;
-        format!("{} M tokens", (m * 10.0).round() / 10.0)
+        cx.format(
+            "settings.agents.millions_of_tokens",
+            &[("m", &((m * 10.0).round() / 10.0))],
+        )
     } else {
-        format!("{}k tokens", n / 1_000)
+        cx.format(
+            "settings.agents.thousands_of_tokens",
+            &[("k", &(n / 1_000))],
+        )
     }
 }
 
@@ -205,7 +211,7 @@ fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
                     label: cx.text("settings.agents.token_budget_per_request"),
                     help: cx.text("settings.agents.most_agent_may_spend_on"),
                 },
-                shown: tokens_words(now.tokens),
+                shown: tokens_words(cx, now.tokens),
                 at: (
                     now.tokens > TOKENS_RANGE.0,
                     now.tokens < TOKENS_RANGE.1,
@@ -262,7 +268,7 @@ fn limit_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
                     label: cx.text("settings.agents.token_budget_per_goal"),
                     help: cx.text("settings.agents.most_one_goal_may_spend"),
                 },
-                shown: tokens_words(now.goal_tokens),
+                shown: tokens_words(cx, now.goal_tokens),
                 at: (
                     now.goal_tokens > TOKENS_RANGE.0,
                     now.goal_tokens < TOKENS_RANGE.1,
@@ -324,7 +330,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 label: cx.text("settings.agents.chat_width"),
                 help: cx.text("settings.agents.how_wide_message_column_grows"),
             },
-            &ChatWidth::ALL.map(|w| (w, w.label())),
+            &ChatWidth::ALL.map(|w| (w, cx.text(w.label()))),
             app.shell.appearance.chat_width,
             |s: &mut App, act, v| change(s, act, |ap| ap.chat_width = v),
         ),

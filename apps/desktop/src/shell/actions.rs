@@ -176,7 +176,10 @@ impl App {
     pub fn toggle_zoom_pane(&mut self) {
         if self.shell.toggle_zoom() {
             let msg = match self.shell.zoomed {
-                Some(p) => self.format("shell.actions.zoomed", &[("title", &(p.title()))]),
+                Some(p) => self.format(
+                    "shell.actions.zoomed",
+                    &[("title", &self.text(p.title_key()))],
+                ),
                 None => self.text("shell.actions.restored_split_layout").to_string(),
             };
             self.toast(Tone::Neutral, msg);
@@ -215,9 +218,9 @@ impl App {
             self.opened_active(act);
             self.toast(
                 Tone::Neutral,
-                format!(
-                    "Parked {}. It waits in the strip under the panes.",
-                    pane.title()
+                self.format(
+                    "shell.actions.parked_it_waits_in_strip_2",
+                    &[("title", &self.text(pane.title_key()))],
                 ),
             );
         }
@@ -350,9 +353,12 @@ impl App {
                     app.proxy_addr = Some(launch.proxy_addr.clone());
                     app.toast(
                         Tone::Success,
-                        format!(
-                            "Opened {} through the proxy on {}.",
-                            launch.browser, launch.proxy_addr
+                        app.format(
+                            "shell.actions.opened_through_proxy_on_2",
+                            &[
+                                ("browser", &launch.browser),
+                                ("proxy_addr", &launch.proxy_addr),
+                            ],
                         ),
                     );
                     panes::intercept::refresh(app);

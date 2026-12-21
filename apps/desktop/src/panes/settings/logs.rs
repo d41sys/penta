@@ -364,8 +364,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             "settings-row-log-actions",
             cx.text("settings.logs.diagnostics_and_buffer"),
-            format!(
-                "{total} entry(ies) buffered; secrets are always scrubbed before retention or export."
+            cx.format(
+                "settings.logs.entry_ies_buffered_secrets_are",
+                &[("total", &total)],
             ),
             action_btns,
         ),

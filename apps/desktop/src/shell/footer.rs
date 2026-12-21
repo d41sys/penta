@@ -329,7 +329,13 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
             }
             super::layout_state::StatusSegmentKind::FrameStats => {
                 let snap = app.shell.perf_monitor.summary();
-                let words = format!("{:.0} fps · {:.1} ms", snap.current_fps, snap.p95_frame_ms);
+                let words = cx.format(
+                    "shell.footer.fps_ms",
+                    &[
+                        ("current_fps", &(format!("{:.0}", snap.current_fps))),
+                        ("p95_frame_ms", &(format!("{:.1}", snap.p95_frame_ms))),
+                    ],
+                );
                 right_items.push(item(
                     "shell-footer-perf",
                     Builtin::ChartLine,

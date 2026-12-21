@@ -751,13 +751,20 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
         for (i, b) in breakers.iter().enumerate() {
             let id_reset = b.profile_id.clone();
             let detail = match &b.last_error {
-                Some(err) => format!(
-                    "Tripped {} times, {} failures: {err}",
-                    b.trip_count, b.consecutive_failures
+                Some(err) => cx.format(
+                    "settings.agent_page.tripped_times_failures_2",
+                    &[
+                        ("trip_count", &b.trip_count),
+                        ("consecutive_failures", &b.consecutive_failures),
+                        ("err", &err),
+                    ],
                 ),
-                None => format!(
-                    "Tripped {} times, {} failures in a row",
-                    b.trip_count, b.consecutive_failures
+                None => cx.format(
+                    "settings.agent_page.tripped_times_failures_in_row_2",
+                    &[
+                        ("trip_count", &b.trip_count),
+                        ("consecutive_failures", &b.consecutive_failures),
+                    ],
                 ),
             };
             body = body.child(

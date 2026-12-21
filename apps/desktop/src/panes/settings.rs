@@ -252,7 +252,7 @@ impl Section {
     fn edited(self, file: &UserSettings) -> bool {
         use settings::{keymap, layout, rendering, terminal};
         // The appearance group's rows that General and Terminal show.
-        const START_UP: &str = "restore_tabs";
+        const START_UP: &[&str] = &["restore_tabs", "language"];
         const TERMINAL_TEXT: &str = "terminal_text";
         let appearance = |mine: &dyn Fn(&str) -> bool| {
             file.changed(settings::APPEARANCE)
@@ -261,9 +261,9 @@ impl Section {
         };
         let any = |groups: &[&str]| groups.iter().any(|group| file.changed(group).is_some());
         match self {
-            Section::General => appearance(&|key| key == START_UP),
+            Section::General => appearance(&|key| START_UP.contains(&key)),
             Section::Appearance => {
-                appearance(&|key| key != START_UP && key != TERMINAL_TEXT)
+                appearance(&|key| !START_UP.contains(&key) && key != TERMINAL_TEXT)
                     || any(&[layout::GROUP, layout::PRESETS_GROUP, rendering::GROUP])
             }
             Section::Terminal => {
@@ -367,6 +367,7 @@ pub struct State {
     browsers: Option<BrowserView>,
     browser_open: bool,
     profile_open: bool,
+    language_open: bool,
     workbench: workbench::WorkbenchState,
     layout: layout::LayoutSettingsState,
     rendering: rendering::RenderingSettingsState,
@@ -575,9 +576,7 @@ fn file_problem(app: &App, cx: &Cx) -> Option<El<App>> {
             .child(
                 text::body(
                     t,
-                    format!(
-                        "{why}. The last settings that read stay in use, and nothing is saved until the file is fixed."
-                    ),
+                    cx.format("settings.last_settings_that_read_stay", &[("why", &why)]),
                 )
                 .color(t.colors.danger)
                 .max_lines(3),

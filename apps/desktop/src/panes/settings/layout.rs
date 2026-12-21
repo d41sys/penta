@@ -460,9 +460,12 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             &format!("settings-row-layout-preset-{idx}"),
             &preset.name,
-            format!(
-                "{tab_count} tab(s), {} parked pane(s).",
-                preset.parked_panes.len()
+            cx.format(
+                "settings.layout.tab_s_parked_pane_s_2",
+                &[
+                    ("tab_count", &tab_count),
+                    ("len", &(preset.parked_panes.len())),
+                ],
             ),
             row()
                 .gap(space::SM)

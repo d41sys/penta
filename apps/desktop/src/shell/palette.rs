@@ -10,7 +10,7 @@ use weft::kit::Tone;
 use weft::motion::{Motion, Transition};
 use weft::{
     Act, Align, Builtin, Cross, Cx, El, Icon, KeyEvent, Placement, Rect, Role, Shortcuts, Side,
-    col, el, icon, overlay, row, text_field,
+    Strings, col, el, icon, overlay, row, text_field,
 };
 
 use super::launcher::{self, Category, Tool};
@@ -56,12 +56,12 @@ impl Scope {
 
     fn label(self) -> &'static str {
         match self {
-            Scope::All => "All",
-            Scope::Panes => "Panes",
-            Scope::Commands => "Commands",
-            Scope::Proxy => "Proxy",
-            Scope::Workspaces => "Workspaces",
-            Scope::Settings => "Settings",
+            Scope::All => "shell.palette.scope_all",
+            Scope::Panes => "shell.palette.scope_panes",
+            Scope::Commands => "shell.palette.scope_commands",
+            Scope::Proxy => "shell.palette.scope_proxy",
+            Scope::Workspaces => "shell.palette.scope_workspaces",
+            Scope::Settings => "shell.palette.scope_settings",
         }
     }
 
@@ -145,6 +145,8 @@ struct Entry {
     /// The heading a tool stands under in the Panes list.
     category: Option<Category>,
     keywords: Vec<&'static str>,
+    /// The English name of a pane or tool, which finds it as its title does in any language.
+    english: &'static str,
     workspace: Option<Work>,
     run: Run,
 }
@@ -166,9 +168,15 @@ impl Entry {
             scope,
             category: None,
             keywords: Vec::new(),
+            english: "",
             workspace: None,
             run,
         }
+    }
+
+    fn english(mut self, name: &'static str) -> Entry {
+        self.english = name;
+        self
     }
 
     fn category(mut self, category: Category) -> Entry {
@@ -200,11 +208,12 @@ impl Entry {
     /// A title match outranks a keyword match, so typing a pane's name picks that pane.
     fn rank(&self, needle: &str) -> Option<u8> {
         let title = self.title.to_lowercase();
-        if needle.is_empty() || title == needle {
+        let english = self.english.to_lowercase();
+        if needle.is_empty() || title == needle || english == needle {
             Some(0)
-        } else if title.starts_with(needle) {
+        } else if title.starts_with(needle) || english.starts_with(needle) {
             Some(1)
-        } else if title.contains(needle) {
+        } else if title.contains(needle) || english.contains(needle) {
             Some(2)
         } else if self.keywords.iter().any(|k| k.contains(needle)) {
             Some(3)
@@ -249,12 +258,13 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 Entry::new(
                     Scope::Panes,
                     tool.id(),
-                    tool.title(),
+                    cx.text(tool.title_key()),
                     tool.icon(),
                     Run::Tool(tool),
                 )
                 .category(category)
                 .keys(keys)
+                .english(tool.title())
                 .keywords(tool.keywords()),
             );
         }
@@ -262,9 +272,16 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
     // The File and Note panes have no cell in the + menu; the palette opens them.
     for p in [Pane::File, Pane::Note] {
         out.push(
-            Entry::new(Scope::Panes, p.id(), p.title(), p.icon(), Run::Pane(p))
-                .category(super::launcher::Category::Workbench)
-                .keywords(pane_keywords(p)),
+            Entry::new(
+                Scope::Panes,
+                p.id(),
+                cx.text(p.title_key()),
+                p.icon(),
+                Run::Pane(p),
+            )
+            .category(super::launcher::Category::Workbench)
+            .english(p.title())
+            .keywords(pane_keywords(p)),
         );
     }
     // A search also reaches a merged tool's sub-tabs, which the list itself folds away.
@@ -272,10 +289,17 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         for p in Pane::ALL {
             if let Some(g) = p.group() {
                 out.push(
-                    Entry::new(Scope::Panes, p.id(), p.title(), p.icon(), Run::Pane(p))
-                        .keys(keys_of(&format!("shell-pane-{}", p.id())))
-                        .keywords(pane_keywords(p))
-                        .meta(g.title()),
+                    Entry::new(
+                        Scope::Panes,
+                        p.id(),
+                        cx.text(p.title_key()),
+                        p.icon(),
+                        Run::Pane(p),
+                    )
+                    .keys(keys_of(&format!("shell-pane-{}", p.id())))
+                    .english(p.title())
+                    .keywords(pane_keywords(p))
+                    .meta(cx.text(g.title_key())),
                 );
             }
         }
@@ -291,7 +315,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 Run::Logger,
             )
             .keywords(["logs", "stream", "all tools"])
-            .meta(Pane::Dashboard.title()),
+            .meta(cx.text(Pane::Dashboard.title_key())),
         );
     }
     out.push(
@@ -392,7 +416,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 format!("dock-pane-{}", edge.id()),
                 cx.format(
                     "shell.palette.dock_focused_pane_on",
-                    &[("id", &(edge.id()))],
+                    &[("id", &cx.text(super::side_key(edge.id())))],
                 ),
                 Builtin::Layout.icon(),
                 Run::DockPane(edge),
@@ -404,10 +428,12 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 Entry::new(
                     Scope::Commands,
                     format!("undock-{}", edge.id()),
-                    format!(
-                        "Move {} from the {} dock to a tab",
-                        crate::panes::label(dock.pane),
-                        edge.id()
+                    cx.format(
+                        "shell.palette.move_from_dock_to_tab",
+                        &[
+                            ("pane", &crate::panes::label(cx.strings(), dock.pane)),
+                            ("edge", &cx.text(super::side_key(edge.id()))),
+                        ],
                     ),
                     dock.pane.icon(),
                     Run::Undock(edge),
@@ -424,7 +450,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 "dock-floating",
                 cx.format(
                     "shell.palette.dock_back_in_tab",
-                    &[("crate", &(crate::panes::label(floating)))],
+                    &[("crate", &(crate::panes::label(cx.strings(), floating)))],
                 ),
                 floating.icon(),
                 Run::DockFloating,
@@ -438,7 +464,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 "move-floating",
                 cx.format(
                     "shell.palette.move_to_next_corner",
-                    &[("crate", &(crate::panes::label(floating)))],
+                    &[("crate", &(crate::panes::label(cx.strings(), floating)))],
                 ),
                 floating.icon(),
                 Run::MoveFloating,
@@ -454,7 +480,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                 format!("unpark-{}", parked.id()),
                 cx.format(
                     "shell.palette.unpark",
-                    &[("crate", &(crate::panes::label(parked)))],
+                    &[("crate", &(crate::panes::label(cx.strings(), parked)))],
                 ),
                 parked.icon(),
                 Run::UnparkPane(parked),
@@ -506,7 +532,10 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Entry::new(
                 Scope::Commands,
                 format!("move-{}", dir.label()),
-                cx.format("shell.palette.move_pane", &[("label", &(dir.label()))]),
+                cx.format(
+                    "shell.palette.move_pane",
+                    &[("label", &cx.text(super::side_key(dir.label())))],
+                ),
                 Builtin::Move.icon(),
                 Run::Move(dir),
             )
@@ -590,7 +619,10 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
                     format!("split-{}-{}", axis.label(), p.id()),
                     cx.format(
                         "shell.palette.split",
-                        &[("title", &(p.title())), ("label", &(axis.label()))],
+                        &[
+                            ("title", &cx.text(p.title_key())),
+                            ("label", &cx.text(super::side_key(axis.label()))),
+                        ],
                     ),
                     glyph,
                     Run::Split(axis, p),
@@ -634,15 +666,15 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             icons::copy(),
             Run::CopyCa,
         )
-        .keywords(["pem", "certificate", "trust"]),
+        .keywords(["pem", "certificate", "trust", "copy ca"]),
     );
     out.push(
         Entry::new(
             Scope::Proxy,
             "reveal-ca",
-            format!(
-                "CA certificate ({})",
-                os::current_os_capabilities().file_manager_label
+            cx.format(
+                "shell.palette.ca_certificate",
+                &[("manager", &os::current_os_capabilities().file_manager_label)],
             ),
             icons::folder_2(),
             Run::RevealCa,
@@ -730,7 +762,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Entry::new(
                 Scope::Settings,
                 format!("settings-{}", s.id()),
-                s.label(),
+                cx.text(s.label()),
                 s.icon(),
                 Run::Section(s),
             )
@@ -979,7 +1011,7 @@ fn scope_chip(cx: &Cx, scope: Scope, on: bool) -> El<App> {
     let mut chip = row()
         .key(format!("shell-palette-scope-{}", scope.id()))
         .role(Role::Tab)
-        .label(scope.label())
+        .label(cx.text(scope.label()))
         .selected(on)
         .h(tk.tag_h + space::XS)
         .pad_xy(space::MD, 0.0)
@@ -987,7 +1019,7 @@ fn scope_chip(cx: &Cx, scope: Scope, on: bool) -> El<App> {
         .align(Align::Center)
         .hover_fill(ui::color::hover(t))
         .on_press(move |s: &mut App| s.palette_scope(scope))
-        .child(text::label(t, scope.label()).color(if on {
+        .child(text::label(t, cx.text(scope.label())).color(if on {
             t.colors.accent
         } else {
             t.colors.text_muted
@@ -1031,7 +1063,7 @@ fn heading(cx: &Cx, scope: Scope) -> El<App> {
             bottom: space::XS,
             left: space::SM,
         })
-        .child(text::caption(cx.theme(), scope.label()))
+        .child(text::caption(cx.theme(), cx.text(scope.label())))
 }
 
 /// A category's heading in the Panes list: quieter than a scope's.
@@ -1047,16 +1079,15 @@ fn category_heading(cx: &Cx, category: Category) -> El<App> {
             bottom: space::XS,
             left: space::SM,
         })
-        .child(text::caption(cx.theme(), category.label()).color(cx.theme().colors.text_muted))
+        .child(
+            text::caption(cx.theme(), cx.text(category.label()))
+                .color(cx.theme().colors.text_muted),
+        )
 }
 
 /// The words of a workspace's tab count.
-fn tab_count(n: usize) -> String {
-    if n == 1 {
-        "1 tab".to_string()
-    } else {
-        format!("{n} tabs")
-    }
+fn tab_count(words: &Strings, n: usize) -> String {
+    words.plural("shell.palette.tab_count", n as f64, &[])
 }
 
 /// The tail of a workspace row: its tab count, the mark of the open one, and Rename and
@@ -1066,7 +1097,7 @@ fn workspace_tail(cx: &Cx, e: &Entry, work: &Work) -> Vec<El<App>> {
     let mut out = Vec::new();
     if let Some(n) = work.tabs {
         out.push(
-            text::caption(t, tab_count(n))
+            text::caption(t, tab_count(cx.strings(), n))
                 .key(format!("shell-palette-tabs-{}", e.id))
                 .shrink(0.0),
         );

@@ -315,10 +315,12 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     cx,
                     &format!("settings-shortcut-{}", cmd_id),
                     &binding.label,
-                    format!(
-                        "Scope: {} (default {}).",
-                        binding.scope.label(),
-                        binding.default_chord
+                    cx.format(
+                        "settings.keyboard.scope_default_2",
+                        &[
+                            ("label", &(binding.scope.label())),
+                            ("default_chord", &binding.default_chord),
+                        ],
                     ),
                     box_col,
                 )
@@ -414,9 +416,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         if !rows.is_empty() {
             let mut group = Group::new(topic.label(), rows);
             if topic == KeyTopic::WindowAndPalette && !resolved.conflicts.is_empty() {
-                group = group.notes([format!(
-                    "{} shortcut conflict(s) detected across overlapping scopes.",
-                    resolved.conflicts.len()
+                group = group.notes([cx.format(
+                    "settings.keyboard.shortcut_conflict_s_detected_across_2",
+                    &[("len", &(resolved.conflicts.len()))],
                 )]);
             }
             out.push(group);

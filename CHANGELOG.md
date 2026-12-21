@@ -6,6 +6,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Added
 
+- Settings › General has a Language setting: System, English or Tiếng Việt. It applies at once, and the shell and Settings are translated to Vietnamese; other panes stay in English for now.
 - Settings search finds a row by words it does not show. "dark mode" finds Theme, and "shortcut" finds the Keyboard section. Each section has its own hidden words.
 - In Settings, Cmd+[ and Cmd+] step to the previous and next section, and Up and Down move between the search field, the sections and the rows' controls.
 - `FEATURES.md` lists what Penta does, with a pointer to the code for each claim.
