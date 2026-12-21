@@ -121,21 +121,28 @@ fn dock(app: &App, cx: &Cx, edge: ::workspace::Edge) -> Option<El<App>> {
         .child(
             ui::chrome_button(
                 &format!("shell-dock-{id}-undock"),
-                "Move back to a tab",
+                cx.text("shell.stage.move_back_to_tab"),
                 weft::Builtin::Layout,
             )
             .on_press(move |s: &mut App, a: &mut Act| s.undock_pane(a, edge))
             .build(cx),
         )
         .child(
-            ui::chrome_button(&format!("shell-dock-{id}-close"), "Close", icons::close())
-                .on_press(move |s: &mut App, a: &mut Act| s.close_pane(a, pane))
-                .build(cx),
+            ui::chrome_button(
+                &format!("shell-dock-{id}-close"),
+                cx.text("shell.stage.close"),
+                icons::close(),
+            )
+            .on_press(move |s: &mut App, a: &mut Act| s.close_pane(a, pane))
+            .build(cx),
         );
     let mut tile = col()
         .key(format!("shell-dock-{id}"))
         .role(Role::Group)
-        .label(format!("{} docked on the {id}", panes::label(pane)))
+        .label(cx.format(
+            "shell.stage.docked_on",
+            &[("panes", &(panes::label(pane))), ("id", &id)],
+        ))
         .w(w)
         .h(h)
         .shrink(0.0)
@@ -175,7 +182,7 @@ fn dock_divider(app: &App, cx: &Cx, edge: ::workspace::Edge) -> El<App> {
     let mut divider = el()
         .key(format!("shell-dock-{}-divider", edge.id()))
         .role(Role::Separator)
-        .label(format!("Resize the {} dock", edge.id()))
+        .label(cx.format("shell.stage.resize_dock", &[("id", &(edge.id()))]))
         .shrink(0.0)
         .cursor(if side {
             Cursor::ResizeX
@@ -249,7 +256,7 @@ fn park_strip(app: &App, cx: &Cx) -> El<App> {
     let mut strip = row()
         .key("shell-park-strip")
         .role(Role::Group)
-        .label("Parked panes")
+        .label(cx.text("shell.stage.parked_panes"))
         .w_full()
         .h(park_strip_h(app, cx))
         .shrink(0.0)
@@ -264,12 +271,15 @@ fn park_strip(app: &App, cx: &Cx) -> El<App> {
         })
         .gap(tk.gap)
         .align(Align::Center)
-        .child(text::caption(t, "Parked").key("shell-park-strip-label"));
+        .child(text::caption(t, cx.text("shell.stage.parked")).key("shell-park-strip-label"));
     for &pane in &app.shell.layout_runtime.parked {
         strip = strip.child(
             ui::chrome_button(
                 &format!("shell-park-{}", pane.id()),
-                &format!("Bring back {}", panes::label(pane)),
+                &cx.format(
+                    "shell.stage.bring_back",
+                    &[("panes", &(panes::label(pane)))],
+                ),
                 pane.icon(),
             )
             .on_press(move |s: &mut App, a: &mut Act| s.unpark_pane(a, pane))
@@ -327,7 +337,7 @@ fn floating(app: &App, cx: &Cx, pane: impl Into<Block>, corner: ::workspace::Cor
         .child(
             ui::chrome_button(
                 "shell-float-move",
-                "Move to the next corner",
+                cx.text("shell.stage.move_to_next_corner"),
                 weft::Builtin::Move,
             )
             .on_press(|s: &mut App, _: &mut Act| {
@@ -338,22 +348,26 @@ fn floating(app: &App, cx: &Cx, pane: impl Into<Block>, corner: ::workspace::Cor
         .child(
             ui::chrome_button(
                 "shell-float-dock",
-                "Dock back in a tab",
+                cx.text("shell.stage.dock_back_in_tab"),
                 weft::Builtin::Layout,
             )
             .on_press(|s: &mut App, a: &mut Act| s.dock_floating_pane(a))
             .build(cx),
         )
         .child(
-            ui::chrome_button("shell-float-close", "Close", icons::close())
-                .on_press(|s: &mut App, a: &mut Act| s.close_floating_pane(a))
-                .build(cx),
+            ui::chrome_button(
+                "shell-float-close",
+                cx.text("shell.stage.close"),
+                icons::close(),
+            )
+            .on_press(|s: &mut App, a: &mut Act| s.close_floating_pane(a))
+            .build(cx),
         );
     let edge = space::MD;
     let mut tile = col()
         .key("shell-float")
         .role(Role::Group)
-        .label(format!("Floating {}", panes::label(pane)))
+        .label(cx.format("shell.stage.floating", &[("panes", &(panes::label(pane)))]))
         .absolute()
         .w(w)
         .h(h)
@@ -424,7 +438,7 @@ fn files_panel(app: &App, cx: &Cx) -> El<App> {
     let divider = el()
         .key("shell-files-divider")
         .role(Role::Separator)
-        .label("Resize files panel")
+        .label(cx.text("shell.stage.resize_files_panel"))
         .w(FILES_DIVIDER_W)
         .h_full()
         .shrink(0.0)
@@ -639,7 +653,7 @@ fn subtab_strip(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<El<App>> {
     Some(ui::subtab_bar(
         cx,
         &format!("shell-island-{}-subtabs", pane.id()),
-        &format!("{} sections", pane.title()),
+        &cx.format("shell.stage.sections", &[("title", &(pane.title()))]),
         tabs,
         move |s, a, i| panes::select_subtab(s, a, pane, i),
     ))
@@ -654,8 +668,8 @@ fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
     row()
         .key(format!("shell-island-{}-grip", pane.id()))
         .role(Role::Button)
-        .label(format!("Move {}", pane.title()))
-        .tooltip("Drag to move")
+        .label(cx.format("shell.stage.move", &[("title", &(pane.title()))]))
+        .tooltip(cx.text("shell.stage.drag_to_move"))
         .absolute()
         .top(-GRIP_ABOVE)
         .left(((island_w - GRIP_W) / 2.0).max(0.0))
@@ -881,11 +895,11 @@ fn island(
             ui::pill_close_button(
                 cx,
                 &format!("shell-island-{id}-close"),
-                &format!("Close {head_title}"),
+                &cx.format("shell.stage.close_2", &[("head_title", &head_title)]),
                 tk.chrome_h,
                 icons::close(),
             )
-            .tooltip(format!("Close {head_title}"))
+            .tooltip(cx.format("shell.stage.close_2", &[("head_title", &head_title)]))
             .on_press_with(move |s: &mut App, a| s.close_pane(a, pane)),
         );
     }
@@ -1058,9 +1072,9 @@ fn pane_menu(app: &App, cx: &Cx, pane: Block) -> Vec<MenuOption<App>> {
         .into_iter()
         .map(|edge| {
             let words = match edge {
-                Edge::Left => "Left",
-                Edge::Right => "Right",
-                Edge::Bottom => "Bottom",
+                Edge::Left => cx.text("shell.stage.left"),
+                Edge::Right => cx.text("shell.stage.right"),
+                Edge::Bottom => cx.text("shell.stage.bottom"),
             };
             MenuOption::new(words)
                 .checked(shell.layout_runtime.docks.edge_of(pane) == Some(edge))
@@ -1072,11 +1086,11 @@ fn pane_menu(app: &App, cx: &Cx, pane: Block) -> Vec<MenuOption<App>> {
         })
         .collect();
     let mut items = vec![
-        MenuOption::new("Terminal to the right")
+        MenuOption::new(cx.text("shell.stage.terminal_to_right"))
             .icon(icons::columns_2())
             .disabled(!in_tab)
             .on_press(split(Axis::Right)),
-        MenuOption::new("Terminal below")
+        MenuOption::new(cx.text("shell.stage.terminal_below"))
             .icon(icons::rows_2())
             .disabled(!in_tab)
             .on_press(split(Axis::Down)),
@@ -1084,7 +1098,7 @@ fn pane_menu(app: &App, cx: &Cx, pane: Block) -> Vec<MenuOption<App>> {
     ];
     if aside {
         items.push(
-            MenuOption::new("Move back to a tab")
+            MenuOption::new(cx.text("shell.stage.move_back_to_tab"))
                 .icon(weft::Builtin::Layout)
                 .on_press(move |s: &mut App, a| {
                     s.shell.reveal_in_tab(pane);
@@ -1093,7 +1107,7 @@ fn pane_menu(app: &App, cx: &Cx, pane: Block) -> Vec<MenuOption<App>> {
         );
     } else {
         items.push(
-            MenuOption::new("Float over every tab")
+            MenuOption::new(cx.text("shell.stage.float_over_every_tab"))
                 .icon(weft::Builtin::Layers)
                 .shortcut(cx, "shell-float-pane")
                 .on_press(move |s: &mut App, a| {
@@ -1103,24 +1117,28 @@ fn pane_menu(app: &App, cx: &Cx, pane: Block) -> Vec<MenuOption<App>> {
                 }),
         );
         items.push(
-            MenuOption::new(if zoomed { "Unzoom" } else { "Zoom" })
-                .icon(weft::Builtin::Expand)
-                .shortcut(cx, "shell-zoom-pane")
-                .disabled(!splits)
-                .on_press(move |s: &mut App, _| {
-                    s.focus_pane(pane);
-                    s.toggle_zoom_pane();
-                }),
+            MenuOption::new(if zoomed {
+                cx.text("shell.stage.unzoom")
+            } else {
+                cx.text("shell.stage.zoom")
+            })
+            .icon(weft::Builtin::Expand)
+            .shortcut(cx, "shell-zoom-pane")
+            .disabled(!splits)
+            .on_press(move |s: &mut App, _| {
+                s.focus_pane(pane);
+                s.toggle_zoom_pane();
+            }),
         );
     }
     items.push(
-        MenuOption::new("Dock")
+        MenuOption::new(cx.text("shell.stage.dock"))
             .icon(weft::Builtin::Layout)
             .submenu(docks),
     );
     if !aside {
         items.push(
-            MenuOption::new("Park")
+            MenuOption::new(cx.text("shell.stage.park"))
                 .icon(weft::Builtin::Layers)
                 .shortcut(cx, "shell-park-pane")
                 .on_press(move |s: &mut App, a| {
@@ -1132,7 +1150,7 @@ fn pane_menu(app: &App, cx: &Cx, pane: Block) -> Vec<MenuOption<App>> {
     }
     items.extend([
         MenuOption::separator(),
-        MenuOption::new("Close")
+        MenuOption::new(cx.text("shell.stage.close"))
             .icon(icons::close())
             .shortcut(cx, "shell-close-pane")
             .on_press(move |s: &mut App, a| s.close_pane(a, pane)),
@@ -1168,7 +1186,7 @@ fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
     }
     .key(format!("shell-gutter-{id}"))
     .role(Role::Separator)
-    .label(format!("Resize split {}", axis.label()))
+    .label(cx.format("shell.stage.resize_split", &[("label", &(axis.label()))]))
     .shrink(0.0);
     if !flush {
         return g
@@ -1250,7 +1268,7 @@ fn node(
 fn side_tabs(app: &App, cx: &Cx) -> El<App> {
     let mut list = topbar::takes_gap_drops(col())
         .role(Role::TabList)
-        .label("Workspace tabs")
+        .label(cx.text("shell.stage.workspace_tabs"))
         .w(side_tabs_w(app))
         .shrink(0.0)
         .h_full()
@@ -1289,13 +1307,13 @@ pub fn stage(app: &App, cx: &Cx) -> El<App> {
         ui::empty_state(
             cx,
             "shell-open-error",
-            "The workspace did not open",
+            cx.text("shell.stage.workspace_did_not_open"),
             Some(error),
             Some(
                 ui::button(
                     cx,
                     "shell-open-error-switch",
-                    "Switch or Create Workspace…",
+                    cx.text("shell.stage.switch_or_create_workspace"),
                     ui::Kind::Primary,
                 )
                 .on_press(|s: &mut App, _| s.open_workspace_gate())
@@ -1320,8 +1338,8 @@ pub fn stage(app: &App, cx: &Cx) -> El<App> {
         ui::empty_state(
             cx,
             "shell-no-tabs",
-            "No pane open",
-            Some("Open one with + or ⌘K."),
+            cx.text("shell.stage.no_pane_open"),
+            Some(cx.text("shell.stage.open_one_with_or_k")),
             None,
         )
     };

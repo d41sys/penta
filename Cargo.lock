@@ -4408,6 +4408,7 @@ dependencies = [
  "url",
  "vt100",
  "weft",
+ "weft-catalog",
  "weft-text",
  "workflow",
  "workspace",

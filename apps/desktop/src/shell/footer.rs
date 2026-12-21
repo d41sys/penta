@@ -203,7 +203,7 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
     let mut bar = row()
         .key("shell-footer")
         .role(weft::Role::Status)
-        .label("Status bar")
+        .label(cx.text("shell.footer.status_bar"))
         .w_full()
         .h(BAR_H)
         .shrink(0.0)
@@ -213,7 +213,7 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         .align(Align::Center);
     let path = match (&app.host, &app.open_error) {
         (Some(h), _) => Some(shown_path(app, &h.folder)),
-        (None, Some(_)) => Some("No workspace".to_string()),
+        (None, Some(_)) => Some(cx.text("shell.footer.no_workspace").to_string()),
         (None, None) => None,
     };
     let widgets = app.shell.appearance.footer;
@@ -261,7 +261,7 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                         Builtin::GitFork,
                         text::caption(t, branch)
                             .max_lines(1)
-                            .tooltip(format!("Git branch {branch}")),
+                            .tooltip(cx.format("shell.footer.git_branch", &[("branch", &branch)])),
                     ));
                 }
             }
@@ -270,9 +270,9 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                 left_items.push(item(
                     "shell-footer-session",
                     Builtin::Layers,
-                    text::caption(t, name)
+                    text::caption(t, name.as_str())
                         .max_lines(1)
-                        .tooltip(format!("Active session: {name}")),
+                        .tooltip(cx.format("shell.footer.active_session", &[("name", &name)])),
                 ));
             }
             super::layout_state::StatusSegmentKind::ActiveHost => {
@@ -280,26 +280,36 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                 left_items.push(item(
                     "shell-footer-host",
                     Builtin::Monitor,
-                    text::caption(t, host_label)
-                        .max_lines(1)
-                        .tooltip(format!("Target host: {host_label}")),
+                    text::caption(t, host_label.as_str()).max_lines(1).tooltip(
+                        cx.format("shell.footer.target_host", &[("host_label", &host_label)]),
+                    ),
                 ));
             }
             super::layout_state::StatusSegmentKind::MemoryUsage => {
                 if let Some((used, all)) = status.memory.filter(|_| widgets.memory) {
-                    let words = format!("{} of {} GB", gib(used), gib(all));
+                    let words = cx.format(
+                        "shell.footer.of_gb",
+                        &[("used", &(gib(used))), ("all", &(gib(all)))],
+                    );
                     right_items.push(item(
                         "shell-footer-memory",
                         Builtin::Monitor,
-                        text::caption(t, words.as_str()).tooltip(format!("Memory in use: {words}")),
+                        text::caption(t, words.as_str())
+                            .tooltip(cx.format("shell.footer.memory_in_use", &[("words", &words)])),
                     ));
                 }
             }
             super::layout_state::StatusSegmentKind::ProxyState => {
                 if widgets.proxy {
                     let (proxy, ink) = match &app.proxy_addr {
-                        Some(addr) => (format!("Proxy on {addr}"), t.colors.success),
-                        None => ("Proxy off".to_string(), t.colors.text_muted),
+                        Some(addr) => (
+                            cx.format("shell.footer.proxy_on", &[("addr", &addr)]),
+                            t.colors.success,
+                        ),
+                        None => (
+                            cx.text("shell.footer.proxy_off").to_string(),
+                            t.colors.text_muted,
+                        ),
                     };
                     right_items.push(
                         row()
@@ -324,20 +334,24 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                     "shell-footer-perf",
                     Builtin::ChartLine,
                     text::caption(t, words.as_str())
-                        .tooltip("Rolling frame rate and p95 frame time"),
+                        .tooltip(cx.text("shell.footer.rolling_frame_rate_and_p95")),
                 ));
             }
             super::layout_state::StatusSegmentKind::LogAlerts => {
                 let (errs, warns, total) = app.shell.app_logs.counts();
                 let words = if errs > 0 || warns > 0 {
-                    format!("{errs} err · {warns} warn")
+                    cx.format(
+                        "shell.footer.err_warn",
+                        &[("errs", &errs), ("warns", &warns)],
+                    )
                 } else {
-                    format!("{total} logs")
+                    cx.format("shell.footer.logs", &[("total", &total)])
                 };
                 right_items.push(item(
                     "shell-footer-logs",
                     Builtin::Info,
-                    text::caption(t, words.as_str()).tooltip("Buffered application log entries"),
+                    text::caption(t, words.as_str())
+                        .tooltip(cx.text("shell.footer.buffered_application_log_entries")),
                 ));
             }
         }
@@ -386,14 +400,23 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
             bar = bar.child(item(
                 "shell-footer-terminal-branch",
                 Builtin::GitFork,
-                text::caption(t, words.as_str()).tooltip(format!("Git branch {words}")),
+                text::caption(t, words.as_str())
+                    .tooltip(cx.format("shell.footer.git_branch_2", &[("words", &words)])),
             ));
         }
         if let Some(cmd) = info.last_command {
             let (glyph, ink, state) = match (info.running, info.last_status) {
                 (true, _) => (Builtin::Play, t.colors.text_muted, "running".to_string()),
-                (false, Some(0)) => (Builtin::CircleCheck, t.colors.success, "exit 0".to_string()),
-                (false, Some(n)) => (Builtin::CircleX, t.colors.danger, format!("exit {n}")),
+                (false, Some(0)) => (
+                    Builtin::CircleCheck,
+                    t.colors.success,
+                    cx.text("shell.footer.exit_0").to_string(),
+                ),
+                (false, Some(n)) => (
+                    Builtin::CircleX,
+                    t.colors.danger,
+                    cx.format("shell.footer.exit", &[("n", &n)]),
+                ),
                 (false, None) => (Builtin::Play, t.colors.text_muted, "ended".to_string()),
             };
             bar = bar.child(

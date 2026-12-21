@@ -57,7 +57,10 @@ pub(super) fn load(app: &mut App) {
                 app.scope.sessions.prefs = prefs.clone();
                 app.scope.sessions.saved_prefs = Some(prefs);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Session settings: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.sessions.session_settings", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -75,7 +78,10 @@ fn persist_manager(app: &mut App) {
         },
         |app, _, res| {
             if let Err(e) = res {
-                app.toast(Tone::Danger, format!("Sessions not saved: {e}"));
+                app.toast(
+                    Tone::Danger,
+                    app.format("settings.sessions.sessions_not_saved", &[("e", &e)]),
+                );
             }
         },
     );
@@ -107,9 +113,15 @@ fn save_prefs(app: &mut App, act: &mut weft::Act) {
             match res {
                 Ok(prefs) => {
                     app.scope.sessions.saved_prefs = Some(prefs);
-                    app.toast(Tone::Success, "Session settings saved.");
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.sessions.session_settings_saved"),
+                    );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Session settings not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("settings.sessions.session_settings_not_saved", &[("e", &e)]),
+                ),
             }
         },
     );
@@ -193,7 +205,7 @@ fn switch_session_live(app: &mut App, act: &mut weft::Act, target_id: &str) {
         persist_manager(app);
         app.toast(
             Tone::Success,
-            format!("Switched to session \u{201c}{name}\u{201d}."),
+            app.format("settings.sessions.switched_to_session", &[("name", &name)]),
         );
     }
 }
@@ -206,7 +218,7 @@ fn create_session(app: &mut App) {
             persist_manager(app);
             app.toast(
                 Tone::Success,
-                format!("Created session \u{201c}{name}\u{201d}."),
+                app.format("settings.sessions.created_session", &[("name", &name)]),
             );
         }
         Err(err) => app.toast(Tone::Danger, err.to_string()),
@@ -221,8 +233,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let mut session_rows = vec![Row::stacked(
         cx,
         "settings-row-session-new",
-        "New workspace session",
-        "Create a named session with its own tabs, splits, and working directories.",
+        cx.text("settings.sessions.new_workspace_session"),
+        cx.text("settings.sessions.create_named_session_with_its"),
         row()
             .w_full()
             .gap(tk.gap)
@@ -231,10 +243,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::field(
                     cx,
                     "settings-session-new-name",
-                    "Session name",
+                    cx.text("settings.sessions.session_name"),
                     st.new_session_name.clone(),
                 )
-                .placeholder("API Audit")
+                .placeholder(cx.text("settings.sessions.api_audit"))
                 .on_change(|s: &mut App, _, v| s.scope.sessions.new_session_name = v)
                 .on_submit(|s: &mut App, _| create_session(s))
                 .build(cx)
@@ -242,10 +254,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 .min_w(0.0),
             )
             .child(
-                ui::button(cx, "settings-session-create", "Create", Kind::Primary)
-                    .disabled(st.new_session_name.trim().is_empty())
-                    .on_press(|s: &mut App, _| create_session(s))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "settings-session-create",
+                    cx.text("settings.sessions.create"),
+                    Kind::Primary,
+                )
+                .disabled(st.new_session_name.trim().is_empty())
+                .on_press(|s: &mut App, _| create_session(s))
+                .build(cx),
             ),
     )];
 
@@ -255,16 +272,23 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         let id_dup = sess.id.clone();
         let id_del = sess.id.clone();
         let pane_count: usize = sess.tabs.iter().map(|t| t.panes.len()).sum();
-        let host_label = sess.host_id.as_deref().unwrap_or("Local");
+        let host_label = sess
+            .host_id
+            .as_deref()
+            .unwrap_or(cx.text("settings.sessions.local"));
         let mut actions_row = row().gap(space::SM).align(Align::Center);
         if is_active {
-            actions_row = actions_row.child(ui::tag(cx, "Active", Tone::Accent));
+            actions_row = actions_row.child(ui::tag(
+                cx,
+                cx.text("settings.sessions.active"),
+                Tone::Accent,
+            ));
         } else {
             actions_row = actions_row.child(
                 ui::button(
                     cx,
                     &format!("settings-session-switch-{idx}"),
-                    "Switch",
+                    cx.text("settings.sessions.switch"),
                     Kind::Quiet,
                 )
                 .on_press(move |s: &mut App, a| {
@@ -278,7 +302,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::icon_button(
                     cx,
                     &format!("settings-session-dup-{idx}"),
-                    "Duplicate session",
+                    cx.text("settings.sessions.duplicate_session"),
                     Builtin::Copy,
                 )
                 .on_press(move |s: &mut App, _| {
@@ -297,7 +321,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 ui::icon_button(
                     cx,
                     &format!("settings-session-del-{idx}"),
-                    "Delete session",
+                    cx.text("settings.sessions.delete_session"),
                     Builtin::Close,
                 )
                 .on_press(move |s: &mut App, _| {
@@ -324,15 +348,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let mut finder_rows = vec![Row::stacked(
         cx,
         "settings-row-session-find",
-        "Find pane in all sessions",
-        "Search tabs and panes across every saved workspace session by title, kind, or command.",
+        cx.text("settings.sessions.find_pane_in_all_sessions"),
+        cx.text("settings.sessions.search_tabs_and_panes_across"),
         ui::field(
             cx,
             "settings-session-find-input",
-            "Filter panes",
+            cx.text("settings.sessions.filter_panes"),
             st.pane_query.clone(),
         )
-        .placeholder("Search panes across sessions")
+        .placeholder(cx.text("settings.sessions.search_panes_across_sessions"))
         .on_change(|s: &mut App, _, v| s.scope.sessions.pane_query = v)
         .build(cx)
         .w_full(),
@@ -348,7 +372,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             ui::button(
                 cx,
                 &format!("settings-session-hit-open-{idx}"),
-                "Focus",
+                cx.text("settings.sessions.focus"),
                 Kind::Quiet,
             )
             .on_press(move |s: &mut App, _| {
@@ -364,56 +388,56 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "session-restore",
-            "Restore sessions on launch",
-            "Reopen saved workspace sessions, tabs, and splits when Penta starts.",
+            cx.text("settings.sessions.restore_sessions_on_launch"),
+            cx.text("settings.sessions.reopen_saved_workspace_sessions_tabs"),
             p.restore_on_launch,
             |s: &mut App, _, on| s.scope.sessions.prefs.restore_on_launch = on,
         ),
         page::switch(
             cx,
             "session-close-empty",
-            "Close empty sessions",
-            "Automatically close a workspace session once its last tab is closed.",
+            cx.text("settings.sessions.close_empty_sessions"),
+            cx.text("settings.sessions.automatically_close_workspace_sessio"),
             p.close_empty_sessions,
             |s: &mut App, _, on| s.scope.sessions.prefs.close_empty_sessions = on,
         ),
         page::switch(
             cx,
             "session-confirm-close",
-            "Confirm before closing running tasks",
-            "Prompt before closing a pane, tab, or session with an active terminal or proxy task.",
+            cx.text("settings.sessions.confirm_before_closing_running_tasks"),
+            cx.text("settings.sessions.prompt_before_closing_pane_tab"),
             p.confirm_before_closing_running,
             |s: &mut App, _, on| s.scope.sessions.prefs.confirm_before_closing_running = on,
         ),
         page::switch(
             cx,
             "session-keep-alive",
-            "Keep sessions alive in background",
-            "Allow running session processes to outlive closing the desktop window.",
+            cx.text("settings.sessions.keep_sessions_alive_in_background"),
+            cx.text("settings.sessions.allow_running_session_processes_to"),
             p.keep_sessions_alive_in_background,
             |s: &mut App, _, on| s.scope.sessions.prefs.keep_sessions_alive_in_background = on,
         ),
         page::switch(
             cx,
             "session-start-login",
-            "Start background session helper at login",
-            "Initialize workspace session persistence automatically when signing in.",
+            cx.text("settings.sessions.start_background_session_helper_at"),
+            cx.text("settings.sessions.initialize_workspace_session_persist"),
             p.start_at_login,
             |s: &mut App, _, on| s.scope.sessions.prefs.start_at_login = on,
         ),
         page::switch(
             cx,
             "session-tray-icon",
-            "Show menu bar / tray icon",
-            "Keep quick session status and window reopen controls in the OS menu bar.",
+            cx.text("settings.sessions.show_menu_bar_tray_icon"),
+            cx.text("settings.sessions.keep_quick_session_status_and"),
             p.show_tray_icon,
             |s: &mut App, _, on| s.scope.sessions.prefs.show_tray_icon = on,
         ),
         page::switch(
             cx,
             "session-reconnect-hosts",
-            "Reconnect remote hosts on launch",
-            "Automatically reconnect saved remote hosts attached to restored sessions.",
+            cx.text("settings.sessions.reconnect_remote_hosts_on_launch"),
+            cx.text("settings.sessions.automatically_reconnect_saved_remote"),
             p.reconnect_remote_hosts_on_launch,
             |s: &mut App, _, on| s.scope.sessions.prefs.reconnect_remote_hosts_on_launch = on,
         ),
@@ -423,8 +447,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "session-cross-click",
-                label: "Clicking another session's tab",
-                help: "What happens when activating a tab owned by a different session.",
+                label: cx.text("settings.sessions.clicking_another_sessions_tab"),
+                help: cx.text("settings.sessions.what_happens_when_activating_tab"),
             },
             &CrossSessionClick::ALL.map(|c| (c, c.label())),
             p.cross_session_tab_click,
@@ -433,9 +457,18 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     ];
 
     vec![
-        Group::new("Workspace sessions", session_rows),
-        Group::new("Cross-session pane finder", finder_rows),
-        Group::new("Startup and lifecycle", lifecycle_rows),
+        Group::new(
+            cx.text("settings.sessions.workspace_sessions"),
+            session_rows,
+        ),
+        Group::new(
+            cx.text("settings.sessions.cross_session_pane_finder"),
+            finder_rows,
+        ),
+        Group::new(
+            cx.text("settings.sessions.startup_and_lifecycle"),
+            lifecycle_rows,
+        ),
     ]
 }
 
@@ -447,14 +480,24 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
         status_text(
             cx,
             "settings-sessions-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+            if dirty {
+                cx.text("settings.sessions.unsaved_changes")
+            } else {
+                cx.text("settings.sessions.saved")
+            }
+            .to_string(),
         ),
         vec![
-            ui::button(cx, "settings-sessions-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .loading(st.saving)
-                .on_press(|s: &mut App, a| save_prefs(s, a))
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-sessions-save",
+                cx.text("settings.sessions.save"),
+                Kind::Primary,
+            )
+            .disabled(!dirty)
+            .loading(st.saving)
+            .on_press(|s: &mut App, a| save_prefs(s, a))
+            .build(cx),
         ],
     ))
 }

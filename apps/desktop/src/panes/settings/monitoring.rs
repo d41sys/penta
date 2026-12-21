@@ -53,7 +53,10 @@ pub(super) fn load(app: &mut App) {
                 app.scope.monitoring.prefs = prefs.clone();
                 app.scope.monitoring.saved = Some(prefs);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Monitoring settings: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.monitoring.monitoring_settings", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -86,9 +89,18 @@ fn save(app: &mut App) {
             match res {
                 Ok(prefs) => {
                     app.scope.monitoring.saved = Some(prefs);
-                    app.toast(Tone::Success, "Monitoring settings saved.");
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.monitoring.monitoring_settings_saved"),
+                    );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Monitoring settings not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format(
+                        "settings.monitoring.monitoring_settings_not_saved",
+                        &[("e", &e)],
+                    ),
+                ),
             }
         },
     );
@@ -98,14 +110,20 @@ fn export_trace(app: &mut App) {
     let Some(host) = app.host.clone() else {
         app.toast(
             Tone::Warning,
-            "Open a workspace to export a performance trace.",
+            app.text("settings.monitoring.open_workspace_to_export_performance"),
         );
         return;
     };
     let json = match app.shell.perf_monitor.trace.export_chrome_trace_json() {
         Ok(j) => j,
         Err(e) => {
-            app.toast(Tone::Danger, format!("Trace serialization failed: {e}"));
+            app.toast(
+                Tone::Danger,
+                app.format(
+                    "settings.monitoring.trace_serialization_failed",
+                    &[("e", &e)],
+                ),
+            );
             return;
         }
     };
@@ -125,9 +143,18 @@ fn export_trace(app: &mut App) {
         |app, _, res| match res {
             Ok(rel) => {
                 app.scope.monitoring.last_trace_path = Some(rel.clone());
-                app.toast(Tone::Success, format!("Saved Chrome Trace JSON to {rel}."));
+                app.toast(
+                    Tone::Success,
+                    app.format(
+                        "settings.monitoring.saved_chrome_trace_json_to",
+                        &[("rel", &rel)],
+                    ),
+                );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Trace export failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.monitoring.trace_export_failed", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -143,7 +170,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
 
     let interval = Stepper {
         base: "mon-interval",
-        shown: format!("{} ms", p.sample_interval_ms),
+        shown: cx.format(
+            "settings.monitoring.ms",
+            &[("sample_interval_ms", &p.sample_interval_ms)],
+        ),
         can_down: p.sample_interval_ms > SAMPLE_INTERVAL_RANGE_MS.0,
         can_up: p.sample_interval_ms < SAMPLE_INTERVAL_RANGE_MS.1,
         is_default: p.sample_interval_ms == d.sample_interval_ms,
@@ -176,7 +206,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         Row::inline(
             cx,
             "settings-row-mon-fps",
-            "Rolling frame rate (240 frames)",
+            cx.text("settings.monitoring.rolling_frame_rate_240_frames"),
             format!(
                 "Avg {:.2} ms, p95 {:.2} ms, worst {:.2} ms ({} over 16 ms budget).",
                 summary.avg_frame_ms,
@@ -197,7 +227,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         Row::inline(
             cx,
             "settings-row-mon-phases",
-            "Average phase breakdown",
+            cx.text("settings.monitoring.average_phase_breakdown"),
             format!(
                 "Input {:.2} ms, Style {:.2} ms, Layout {:.2} ms, Paint {:.2} ms, GPU {:.2} ms.",
                 summary.avg_input_ms,
@@ -206,13 +236,20 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 summary.avg_paint_ms,
                 summary.avg_gpu_ms
             ),
-            ui::tag(cx, format!("{} frames", summary.frame_count), Tone::Neutral),
+            ui::tag(
+                cx,
+                cx.format(
+                    "settings.monitoring.frames",
+                    &[("frame_count", &summary.frame_count)],
+                ),
+                Tone::Neutral,
+            ),
         ),
         Row::auto(
             cx,
             size,
             "settings-row-mon-subsystems",
-            "Process and subsystem counters",
+            cx.text("settings.monitoring.process_and_subsystem_counters"),
             format!(
                 "CPU {:.1}%, RSS {:.1} MiB, {} active PTY(s), {} proxy conn(s), {} agent run(s).",
                 metrics.cpu_pct,
@@ -221,25 +258,30 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 metrics.active_proxy_conns,
                 metrics.active_agent_runs
             ),
-            ui::button(cx, "settings-mon-sample", "Sample frame", Kind::Quiet)
-                .on_press(|s: &mut App, _| {
-                    let next_num = s.shell.perf_monitor.frames().len() as u64 + 1;
-                    s.shell.perf_monitor.push_frame(FramePhaseSample {
-                        frame_number: next_num,
-                        timestamp_ms: now_ms(),
-                        total_ms: 4.2,
-                        input_ms: 0.4,
-                        style_ms: 0.8,
-                        layout_ms: 1.0,
-                        paint_ms: 1.1,
-                        gpu_ms: 0.9,
-                        other_ms: 0.0,
-                        wake_reason: FrameWakeReason::Tick,
-                        restyled_nodes: 2,
-                        laid_out_nodes: 1,
-                    });
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-mon-sample",
+                cx.text("settings.monitoring.sample_frame"),
+                Kind::Quiet,
+            )
+            .on_press(|s: &mut App, _| {
+                let next_num = s.shell.perf_monitor.frames().len() as u64 + 1;
+                s.shell.perf_monitor.push_frame(FramePhaseSample {
+                    frame_number: next_num,
+                    timestamp_ms: now_ms(),
+                    total_ms: 4.2,
+                    input_ms: 0.4,
+                    style_ms: 0.8,
+                    layout_ms: 1.0,
+                    paint_ms: 1.1,
+                    gpu_ms: 0.9,
+                    other_ms: 0.0,
+                    wake_reason: FrameWakeReason::Tick,
+                    restyled_nodes: 2,
+                    laid_out_nodes: 1,
+                });
+            })
+            .build(cx),
         ),
     ];
 
@@ -251,9 +293,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     .child(ui::tag(
         cx,
         if recording {
-            format!("Recording ({event_count})")
+            cx.format(
+                "settings.monitoring.recording",
+                &[("event_count", &event_count)],
+            )
         } else {
-            format!("{event_count} events")
+            cx.format(
+                "settings.monitoring.events",
+                &[("event_count", &event_count)],
+            )
         },
         if recording {
             Tone::Accent
@@ -266,9 +314,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             "settings-mon-trace-toggle",
             if recording {
-                "Stop trace"
+                cx.text("settings.monitoring.stop_trace")
             } else {
-                "Start trace"
+                cx.text("settings.monitoring.start_trace")
             },
             if recording {
                 Kind::Quiet
@@ -286,32 +334,45 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         .build(cx),
     )
     .child(
-        ui::button(cx, "settings-mon-trace-export", "Export JSON", Kind::Quiet)
-            .icon(Builtin::Download)
-            .disabled(event_count == 0)
-            .on_press(|s: &mut App, _| export_trace(s))
-            .build(cx),
+        ui::button(
+            cx,
+            "settings-mon-trace-export",
+            cx.text("settings.monitoring.export_json"),
+            Kind::Quiet,
+        )
+        .icon(Builtin::Download)
+        .disabled(event_count == 0)
+        .on_press(|s: &mut App, _| export_trace(s))
+        .build(cx),
     )
     .child(
-        ui::button(cx, "settings-mon-clear", "Clear", Kind::Quiet)
-            .disabled(summary.frame_count == 0)
-            .on_press(|s: &mut App, _| s.shell.perf_monitor.clear())
-            .build(cx),
+        ui::button(
+            cx,
+            "settings-mon-clear",
+            cx.text("settings.monitoring.clear"),
+            Kind::Quiet,
+        )
+        .disabled(summary.frame_count == 0)
+        .on_press(|s: &mut App, _| s.shell.perf_monitor.clear())
+        .build(cx),
     );
 
     let mut trace_rows = vec![Row::auto(
         cx,
         size,
         "settings-row-mon-trace",
-        "Chrome Trace recorder",
-        "Capture per-phase frame events (capped at 50,000 events) and export standard Trace Event JSON.",
+        cx.text("settings.monitoring.chrome_trace_recorder"),
+        cx.text("settings.monitoring.capture_per_phase_frame_events"),
         trace_controls,
     )];
     for (idx, slow) in app.shell.perf_monitor.slowest_frames(4).iter().enumerate() {
         trace_rows.push(Row::inline(
             cx,
             &format!("settings-row-mon-slow-{idx}"),
-            &format!("Frame #{}", slow.frame_number),
+            &cx.format(
+                "settings.monitoring.frame",
+                &[("frame_number", &slow.frame_number)],
+            ),
             format!(
                 "Wake: {} (layout {:.2} ms, paint {:.2} ms, gpu {:.2} ms).",
                 slow.wake_reason.label(),
@@ -335,24 +396,24 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "mon-enabled",
-            "Collect live frame telemetry",
-            "Track rolling 240-frame phase timings and wake reasons with bounded memory.",
+            cx.text("settings.monitoring.collect_live_frame_telemetry"),
+            cx.text("settings.monitoring.track_rolling_240_frame_phase"),
             p.enabled,
             |s: &mut App, _, on| s.scope.monitoring.prefs.enabled = on,
         ),
         page::switch(
             cx,
             "mon-hud",
-            "Show top-right frame stats HUD",
-            "Overlay live FPS and ms/frame in the top-right corner of the desktop window.",
+            cx.text("settings.monitoring.show_top_right_frame_stats"),
+            cx.text("settings.monitoring.overlay_live_fps_and_ms"),
             p.show_hud_overlay,
             |s: &mut App, _, on| s.scope.monitoring.prefs.show_hud_overlay = on,
         ),
         page::switch(
             cx,
             "mon-bg-profile",
-            "Background profiling",
-            "Continue sampling subsystem counters while the Monitoring view is closed.",
+            cx.text("settings.monitoring.background_profiling"),
+            cx.text("settings.monitoring.continue_sampling_subsystem_counters"),
             p.background_profiling,
             |s: &mut App, _, on| s.scope.monitoring.prefs.background_profiling = on,
         ),
@@ -362,8 +423,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "mon-budget",
-                label: "Frame budget threshold",
-                help: "Frames exceeding this duration are flagged as over-budget.",
+                label: cx.text("settings.monitoring.frame_budget_threshold"),
+                help: cx.text("settings.monitoring.frames_exceeding_this_duration_are"),
             },
             &FrameBudgetPreset::ALL.map(|b| (b, b.label())),
             p.frame_budget,
@@ -373,16 +434,25 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-mon-interval",
-            "Subsystem sample interval",
-            "How frequently CPU, RSS, PTY, and SQLite WAL counters refresh.",
+            cx.text("settings.monitoring.subsystem_sample_interval"),
+            cx.text("settings.monitoring.how_frequently_cpu_rss_pty"),
             interval,
         ),
     ];
 
     vec![
-        Group::new("Live telemetry", telemetry_rows),
-        Group::new("Trace recording and slowest frames", trace_rows),
-        Group::new("Monitoring preferences", config_rows),
+        Group::new(
+            cx.text("settings.monitoring.live_telemetry"),
+            telemetry_rows,
+        ),
+        Group::new(
+            cx.text("settings.monitoring.trace_recording_and_slowest_frames"),
+            trace_rows,
+        ),
+        Group::new(
+            cx.text("settings.monitoring.monitoring_preferences"),
+            config_rows,
+        ),
     ]
 }
 
@@ -394,14 +464,24 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
         status_text(
             cx,
             "settings-monitoring-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+            if dirty {
+                cx.text("settings.monitoring.unsaved_changes")
+            } else {
+                cx.text("settings.monitoring.saved")
+            }
+            .to_string(),
         ),
         vec![
-            ui::button(cx, "settings-monitoring-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .loading(st.saving)
-                .on_press(|s: &mut App, _| save(s))
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-monitoring-save",
+                cx.text("settings.monitoring.save"),
+                Kind::Primary,
+            )
+            .disabled(!dirty)
+            .loading(st.saving)
+            .on_press(|s: &mut App, _| save(s))
+            .build(cx),
         ],
     ))
 }

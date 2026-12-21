@@ -190,14 +190,14 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
                         .min_w(0.0)
                         .tooltip(me.name.as_str()),
                 )
-                .child(text::caption(t, "Local profile")),
+                .child(text::caption(t, cx.text("shell.menus.local_profile"))),
         );
     let status = match &app.proxy_addr {
-        Some(addr) => format!("Proxy on {addr}"),
-        None => "Proxy off".to_string(),
+        Some(addr) => cx.format("shell.menus.proxy_on", &[("addr", &addr)]),
+        None => cx.text("shell.menus.proxy_off").to_string(),
     };
     let machine = if me.machine.is_empty() {
-        "This Mac"
+        cx.text("shell.menus.this_mac")
     } else {
         me.machine.as_str()
     };
@@ -207,11 +207,11 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .child(
             menu_row(
                 "shell-avatar-signin",
-                "Sign in",
+                cx.text("shell.menus.sign_in"),
                 Builtin::LogIn.icon(),
                 |_, _| {},
             )
-            .description("Not available yet")
+            .description(cx.text("shell.menus.not_available_yet"))
             .disabled(true)
             .build(cx),
         )
@@ -219,7 +219,7 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .child(
             menu_row(
                 "shell-avatar-settings",
-                "Settings…",
+                cx.text("shell.menus.settings"),
                 icons::settings(),
                 move |s, a| {
                     close(s);
@@ -232,7 +232,7 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .child(
             menu_row(
                 "shell-avatar-keys",
-                "Keyboard shortcuts",
+                cx.text("shell.menus.keyboard_shortcuts"),
                 weft::Builtin::CommandKey.icon(),
                 move |s, a| {
                     close(s);
@@ -248,7 +248,7 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .child(
             menu_row(
                 "shell-avatar-about",
-                "About Penta",
+                cx.text("shell.menus.about_penta"),
                 icons::info_circle(),
                 move |s, _| {
                     close(s);
@@ -261,7 +261,7 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .child(fact(
             cx,
             "shell-avatar-device",
-            "Device",
+            cx.text("shell.menus.device"),
             WorkspaceKind::Local.icon(),
             machine,
             &status,
@@ -269,16 +269,16 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .child(fact(
             cx,
             "shell-avatar-user",
-            "Signed in as",
+            cx.text("shell.menus.signed_in_as"),
             weft::Builtin::User.icon(),
             &me.name,
-            &format!("Local user on {machine}"),
+            &cx.format("shell.menus.local_user_on", &[("machine", &machine)]),
         ))
         .child(ui::divider(t).margin_xy(0.0, space::XS))
         .child(
             menu_row(
                 "shell-avatar-new-workspace",
-                "New workspace…",
+                cx.text("shell.menus.new_workspace"),
                 icons::add(),
                 move |s, _| {
                     close(s);
@@ -290,7 +290,7 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .child(
             menu_row(
                 "shell-avatar-switch-workspace",
-                "Switch workspace…",
+                cx.text("shell.menus.switch_workspace"),
                 weft::Builtin::Layers.icon(),
                 move |s, _| {
                     close(s);
@@ -304,7 +304,7 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
         .child(
             menu_row(
                 "shell-avatar-quit",
-                "Quit Penta",
+                cx.text("shell.menus.quit_penta"),
                 weft::Builtin::LogOut.icon(),
                 move |s, a| {
                     close(s);
@@ -322,7 +322,7 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
     ui::dropdown(
         cx,
         "shell-avatar",
-        format!("Account: {}", me.name),
+        cx.format("shell.menus.account", &[("name", &me.name)]),
         trigger,
         app.shell.chrome.avatar.is_open(),
     )
@@ -342,7 +342,7 @@ pub(super) fn workspace(app: &App, cx: &Cx) -> El<App> {
     row()
         .key("shell-workspace")
         .role(Role::Button)
-        .label(format!("Workspace: {name}"))
+        .label(cx.format("shell.menus.workspace", &[("name", &name)]))
         .focusable()
         .focus_ring(t.colors.focus_ring)
         .h(tk.chrome_h)
@@ -373,7 +373,7 @@ pub(super) fn workspace(app: &App, cx: &Cx) -> El<App> {
 /// manifest's.
 pub(super) fn workspace_title(app: &App) -> String {
     let Some(host) = &app.host else {
-        return "No workspace".to_string();
+        return app.text("shell.menus.no_workspace").to_string();
     };
     super::palette::recent_of(app, &host.folder)
         .map_or_else(|| host.name().to_string(), |e| e.title().to_string())
@@ -391,18 +391,18 @@ pub(super) fn about(app: &App, cx: &Cx) -> Vec<El<App>> {
         .gap(space::XS)
         .child(text::body(
             t,
-            format!("Version {}", env!("CARGO_PKG_VERSION")),
+            cx.format(
+                "shell.menus.version",
+                &[("env", &(env!("CARGO_PKG_VERSION")))],
+            ),
         ))
         .child(
-            text::body(
-                t,
-                "An open web security workbench: proxy, history, repeater and the tools around them.",
-            )
-            .color(t.colors.text_muted)
-            .w(ABOUT_W - 2.0 * t.spacing.s5),
+            text::body(t, cx.text("shell.menus.open_web_security_workbench_proxy"))
+                .color(t.colors.text_muted)
+                .w(ABOUT_W - 2.0 * t.spacing.s5),
         );
-    Dialog::new("shell-about", "About Penta")
-        .close_label("Close About")
+    Dialog::new("shell-about", cx.text("shell.menus.about_penta"))
+        .close_label(cx.text("shell.menus.close_about"))
         .size(ABOUT_W)
         .on_dismiss(|s: &mut App, _| s.shell.chrome.about = false)
         .child(body)

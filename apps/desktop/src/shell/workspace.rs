@@ -181,10 +181,20 @@ fn workspace_row(
         );
     if let Some(at) = opened {
         let at = u64::try_from(at).unwrap_or(0);
-        r = r.child(text::caption(t, format!("Opened {}", ago(at, now_ms()))).shrink(0.0));
+        r = r.child(
+            text::caption(
+                t,
+                cx.format("shell.workspace.opened", &[("at", &(ago(at, now_ms())))]),
+            )
+            .shrink(0.0),
+        );
     }
     if current {
-        r = r.child(ui::tag(cx, "Current", Tone::Accent));
+        r = r.child(ui::tag(
+            cx,
+            cx.text("shell.workspace.current"),
+            Tone::Accent,
+        ));
     }
     r
 }
@@ -250,15 +260,20 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
             // No fill under the pointer: the row itself does nothing, and a fill there is the
             // grey of the Open button on it.
             .child(
-                ui::button(cx, &format!("shell-gate-open-{i}"), "Open", Kind::Quiet)
-                    .on_press(move |s: &mut App, a| s.switch_workspace(a, open.clone()))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    &format!("shell-gate-open-{i}"),
+                    cx.text("shell.workspace.open"),
+                    Kind::Quiet,
+                )
+                .on_press(move |s: &mut App, a| s.switch_workspace(a, open.clone()))
+                .build(cx),
             )
             .child(
                 ui::icon_button(
                     cx,
                     &format!("shell-gate-forget-{i}"),
-                    &format!("Forget {}", entry.name),
+                    &cx.format("shell.workspace.forget", &[("name", &entry.name)]),
                     icons::close(),
                 )
                 .on_press(move |s: &mut App, _| s.forget_recent_workspace(&forget))
@@ -268,8 +283,8 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
     }
     if !any {
         let words = match &app.open_error {
-            Some(_) => "No workspace is open and none was opened before.",
-            None => "No recent workspaces yet. Open a folder or create one below.",
+            Some(_) => cx.text("shell.workspace.no_workspace_is_open_and"),
+            None => cx.text("shell.workspace.no_recent_workspaces_yet_open"),
         };
         list = list.child(
             text::body(t, words)
@@ -285,13 +300,13 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
             .w_full()
             .gap(space::XS)
             .align(Align::Center)
-            .child(text::label(t, "Workspaces").color(t.colors.text_body))
+            .child(text::label(t, cx.text("shell.workspace.workspaces")).color(t.colors.text_body))
             .child(el().grow(1.0));
         // The three kinds are one choice: they stand in one track, the chosen one raised.
         let mut kinds = row()
             .key("shell-gate-kinds")
             .role(weft::Role::RadioGroup)
-            .label("Kind of workspace")
+            .label(cx.text("shell.workspace.kind_of_workspace"))
             .pad(space::XXS)
             .gap(space::XXS)
             .radius(Tokens::of(t).radius.control + space::XXS)
@@ -317,16 +332,16 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                 ui::icon_button(
                     cx,
                     "shell-gate-open-folder",
-                    "Open folder",
+                    cx.text("shell.workspace.open_folder"),
                     icons::folder_2(),
                 )
                 .disabled(kind != WorkspaceKind::Local)
-                .on_press(|_: &mut App, act| {
+                .on_press(|app: &mut App, act| {
                     act.open_panel(
                         "shell-workspace-pick",
                         OpenOptions::default()
                             .directories(true)
-                            .title("Open workspace folder"),
+                            .title(app.text("shell.workspace.open_workspace_folder")),
                     );
                 })
                 .build(cx),
@@ -369,7 +384,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                     ui::field(
                         cx,
                         "shell-gate-path",
-                        "New workspace folder",
+                        cx.text("shell.workspace.new_workspace_folder"),
                         app.shell.workspace_create_path.clone(),
                     )
                     .placeholder("/path/to/empty-folder")
@@ -385,15 +400,15 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                     ui::icon_button(
                         cx,
                         "shell-gate-browse",
-                        "Choose a folder",
+                        cx.text("shell.workspace.choose_folder"),
                         icons::folder_2(),
                     )
-                    .on_press(|_: &mut App, act| {
+                    .on_press(|app: &mut App, act| {
                         act.open_panel(
                             "shell-workspace-create-dir",
                             OpenOptions::default()
                                 .directories(true)
-                                .title("Choose an empty folder for the new workspace"),
+                                .title(app.text("shell.workspace.choose_empty_folder_for_new")),
                         );
                     })
                     .build(cx),
@@ -413,10 +428,10 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
             ui::field(
                 cx,
                 "shell-gate-name",
-                "New workspace name",
+                cx.text("shell.workspace.new_workspace_name"),
                 app.shell.workspace_create_name.clone(),
             )
-            .placeholder("Name")
+            .placeholder(cx.text("shell.workspace.name"))
             .on_change(|s: &mut App, _, v| {
                 s.shell.workspace_create_name = v;
                 s.shell.workspace_gate_error = None;
@@ -434,7 +449,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
     let create = col()
         .w_full()
         .gap(space::SM)
-        .child(text::label(t, "New workspace").color(t.colors.text_body))
+        .child(text::label(t, cx.text("shell.workspace.new_workspace")).color(t.colors.text_body))
         .child(
             row()
                 .key("shell-gate-create")
@@ -447,7 +462,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                     ui::button(
                         cx,
                         "shell-gate-create-submit",
-                        "Create and open",
+                        cx.text("shell.workspace.create_and_open"),
                         Kind::Primary,
                     )
                     .disabled(!can_create)
@@ -465,8 +480,8 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
         ),
         None => body.child(open_block).child(ui::divider(t)).child(create),
     };
-    Dialog::new("shell-workspace-gate", "Workspace")
-        .close_label("Close")
+    Dialog::new("shell-workspace-gate", cx.text("shell.workspace.workspace"))
+        .close_label(cx.text("shell.workspace.close"))
         .size(DIALOG_W)
         .on_dismiss(|s: &mut App, _| s.close_workspace_gate())
         .child(body)

@@ -145,12 +145,14 @@ fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
         })
         .collect();
     let mut items = vec![
-        MenuOption::new("Colour").submenu(colors),
+        MenuOption::new(app.text("shell.topbar.colour")).submenu(colors),
         MenuOption::separator(),
-        MenuOption::new("Add to new group").on_press(move |s: &mut App, _| {
-            s.shell.add_to_new_group(id);
-            s.save_tabs();
-        }),
+        MenuOption::new(app.text("shell.topbar.add_to_new_group")).on_press(
+            move |s: &mut App, _| {
+                s.shell.add_to_new_group(id);
+                s.save_tabs();
+            },
+        ),
     ];
     let others: Vec<MenuOption<App>> = app
         .shell
@@ -166,7 +168,7 @@ fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
         })
         .collect();
     if !others.is_empty() {
-        items.push(MenuOption::new("Add to group").submenu(others));
+        items.push(MenuOption::new(app.text("shell.topbar.add_to_group")).submenu(others));
     }
     if let Some(gid) = tab.group {
         let name = app
@@ -175,29 +177,33 @@ fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
             .map(|g| g.name.clone())
             .unwrap_or_default();
         items.push(
-            MenuOption::new("Remove from group").on_press(move |s: &mut App, _| {
-                s.shell.remove_from_group(id);
-                s.save_tabs();
-            }),
+            MenuOption::new(app.text("shell.topbar.remove_from_group")).on_press(
+                move |s: &mut App, _| {
+                    s.shell.remove_from_group(id);
+                    s.save_tabs();
+                },
+            ),
         );
         items.push(
-            MenuOption::new("Rename group").on_press(move |s: &mut App, a| {
-                s.shell.chrome.renaming = Some((gid, name.clone()));
-                let key = s.shell.group_key(gid);
-                a.focus(format!("{key}-name"));
-            }),
+            MenuOption::new(app.text("shell.topbar.rename_group")).on_press(
+                move |s: &mut App, a| {
+                    s.shell.chrome.renaming = Some((gid, name.clone()));
+                    let key = s.shell.group_key(gid);
+                    a.focus(format!("{key}-name"));
+                },
+            ),
         );
     }
     items.extend([
         MenuOption::separator(),
-        MenuOption::new("Close tab")
+        MenuOption::new(app.text("shell.topbar.close_tab"))
             .disabled(!many)
             .on_press(move |s: &mut App, a| {
                 if let Some(at) = s.shell.tabs.iter().position(|t| t.id == id) {
                     s.close_tab(a, at);
                 }
             }),
-        MenuOption::new("Close other tabs")
+        MenuOption::new(app.text("shell.topbar.close_other_tabs"))
             .disabled(!many)
             .on_press(move |s: &mut App, a| {
                 s.shell.close_other_tabs(id);
@@ -343,7 +349,7 @@ fn tab_button(app: &App, cx: &Cx, at: usize, side: bool, slide: Option<&Slide>) 
         let mut close = ui::pill_close_button(
             cx,
             &format!("{key}-close"),
-            &format!("Close tab {title}"),
+            &cx.format("shell.topbar.close_tab_2", &[("title", &title)]),
             TAB_CLOSE,
             icons::close(),
         )
@@ -457,7 +463,7 @@ fn group_chip(
         .filter(|(g, _)| *g == gid)
     {
         let field = text_field(format!("{key}-name"))
-            .label("Group name")
+            .label(cx.text("shell.topbar.group_name"))
             .value(draft.as_str());
         let field = if side {
             field.w_full()
@@ -513,9 +519,9 @@ fn group_chip(
         .align(Align::Center)
         .hover_fill(tabs::hover_fill(t))
         .tooltip(if group.collapsed {
-            "Show the group's tabs"
+            cx.text("shell.topbar.show_groups_tabs")
         } else {
-            "Fold the group's tabs"
+            cx.text("shell.topbar.fold_groups_tabs")
         })
         .on_item_drop_with(move |s: &mut App, a: &mut Act, drop| {
             let Some(moved) = tab_payload(&drop.payload) else {
@@ -683,7 +689,7 @@ fn note_row(cx: &Cx, i: usize, n: &Note, now: u64) -> El<App> {
         .child(
             ui::chrome_button(
                 &format!("shell-notes-{i}-dismiss"),
-                "Dismiss",
+                cx.text("shell.topbar.dismiss"),
                 icons::close(),
             )
             .on_press(move |s: &mut App, _| {
@@ -692,7 +698,7 @@ fn note_row(cx: &Cx, i: usize, n: &Note, now: u64) -> El<App> {
                 }
             })
             .build(cx)
-            .tooltip("Dismiss"),
+            .tooltip(cx.text("shell.topbar.dismiss")),
         )
 }
 
@@ -706,15 +712,19 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
     let mut tools = Vec::new();
     if unread > 0 {
         tools.push(
-            text::caption(t, format!("{unread} unread"))
+            text::caption(t, cx.format("shell.topbar.unread", &[("unread", &unread)]))
                 .key("shell-notes-unread")
                 .color(t.colors.text_muted),
         );
     }
     tools.push(
-        ui::chrome_button("shell-notes-close", "Close notifications", icons::close())
-            .on_press(|s: &mut App, _| s.shell.bell.close())
-            .build(cx),
+        ui::chrome_button(
+            "shell-notes-close",
+            cx.text("shell.topbar.close_notifications"),
+            icons::close(),
+        )
+        .on_press(|s: &mut App, _| s.shell.bell.close())
+        .build(cx),
     );
     let mut list = col()
         .w_full()
@@ -726,8 +736,8 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
             ui::empty_state(
                 cx,
                 "shell-notes-empty",
-                "No notifications yet",
-                Some("Saved settings, finished jobs and errors show up here."),
+                cx.text("shell.topbar.no_notifications_yet"),
+                Some(cx.text("shell.topbar.saved_settings_finished_jobs_and")),
                 None,
             )
             .pad_xy(tk.inset, space::XL),
@@ -748,7 +758,7 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
         .child(ui::section_header(
             cx,
             "shell-notes-head",
-            "Notifications",
+            cx.text("shell.topbar.notifications"),
             tools,
         ))
         .child(list);
@@ -757,18 +767,28 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
             ui::dialog_footer(
                 cx,
                 vec![
-                    ui::button(cx, "shell-notes-read", "Mark all read", Kind::Ghost)
-                        .icon(icons::check())
-                        .disabled(unread == 0)
-                        .on_press(|s: &mut App, _| {
-                            for n in &mut s.shell.notes {
-                                n.read = true;
-                            }
-                        })
-                        .build(cx),
-                    ui::button(cx, "shell-notes-clear", "Clear all", Kind::Danger)
-                        .on_press(|s: &mut App, _| s.shell.notes.clear())
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "shell-notes-read",
+                        cx.text("shell.topbar.mark_all_read"),
+                        Kind::Ghost,
+                    )
+                    .icon(icons::check())
+                    .disabled(unread == 0)
+                    .on_press(|s: &mut App, _| {
+                        for n in &mut s.shell.notes {
+                            n.read = true;
+                        }
+                    })
+                    .build(cx),
+                    ui::button(
+                        cx,
+                        "shell-notes-clear",
+                        cx.text("shell.topbar.clear_all"),
+                        Kind::Danger,
+                    )
+                    .on_press(|s: &mut App, _| s.shell.notes.clear())
+                    .build(cx),
                 ],
             )
             .pad_xy(tk.inset, space::SM),
@@ -780,9 +800,9 @@ fn notifications(app: &App, cx: &Cx) -> El<App> {
 /// The proxy tool's menu: start or stop it, the CA certificate, and its settings.
 fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
     let toggle = if app.proxy_addr.is_some() {
-        "Stop proxy"
+        app.text("shell.topbar.stop_proxy")
     } else {
-        "Start proxy"
+        app.text("shell.topbar.start_proxy")
     };
     vec![
         MenuOption::new(toggle)
@@ -790,13 +810,13 @@ fn proxy_items(app: &App) -> Vec<MenuOption<App>> {
             .disabled(app.proxy_busy)
             .on_press(|s: &mut App, _| s.toggle_proxy()),
         MenuOption::separator(),
-        MenuOption::new("Copy CA certificate (PEM)")
+        MenuOption::new(app.text("shell.topbar.copy_ca_certificate_pem"))
             .icon(icons::copy())
             .on_press(|s: &mut App, _| s.copy_ca()),
-        MenuOption::new("Show CA certificate in Finder")
+        MenuOption::new(app.text("shell.topbar.show_ca_certificate_in_finder"))
             .icon(icons::folder_2())
             .on_press(|s: &mut App, _| s.reveal_ca()),
-        MenuOption::new("Proxy listener settings")
+        MenuOption::new(app.text("shell.topbar.proxy_listener_settings"))
             .icon(icons::settings())
             .on_press(|s: &mut App, a| {
                 crate::panes::settings::open_section(s, a, crate::panes::settings::Section::Proxy)
@@ -811,7 +831,7 @@ fn tab_strip(app: &App, cx: &Cx) -> El<App> {
         row()
             .key("shell-tabs")
             .role(Role::TabList)
-            .label("Workspace tabs")
+            .label(cx.text("shell.topbar.workspace_tabs"))
             .gap(space::XXS)
             .align(Align::Center),
     );
@@ -841,7 +861,13 @@ fn tab_strip(app: &App, cx: &Cx) -> El<App> {
     let add = super::launcher::add(
         app,
         cx,
-        tool(cx, "shell-add", "Open tab or split", icons::add(), None),
+        tool(
+            cx,
+            "shell-add",
+            cx.text("shell.topbar.open_tab_or_split"),
+            icons::add(),
+            None,
+        ),
     );
     row()
         .key("shell-strip")
@@ -863,7 +889,7 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         .align(Align::Center);
     let held = app.intercept.held;
     if app.intercept.settings.enabled || held > 0 {
-        let label = format!("Intercept on, {held} held");
+        let label = cx.format("shell.topbar.intercept_on_held", &[("held", &held)]);
         out = out.child(
             tool(
                 cx,
@@ -877,8 +903,11 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         );
     }
     let (proxy_label, proxy_ink) = match &app.proxy_addr {
-        Some(addr) => (format!("Proxy listening on {addr}"), Some(t.colors.success)),
-        None => ("Proxy off".to_string(), None),
+        Some(addr) => (
+            cx.format("shell.topbar.proxy_listening_on", &[("addr", &addr)]),
+            Some(t.colors.success),
+        ),
+        None => (cx.text("shell.topbar.proxy_off").to_string(), None),
     };
     out = out.child(
         ui::dropdown(
@@ -896,7 +925,7 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
     let mut browser = tool(
         cx,
         "shell-browser",
-        "Open a browser through the proxy",
+        cx.text("shell.topbar.open_browser_through_proxy"),
         icons::global(),
         None,
     );
@@ -909,7 +938,7 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
             tool(
                 cx,
                 "shell-find",
-                "Find and replace (⌘F)",
+                cx.text("shell.topbar.find_and_replace_f"),
                 icons::magnifier(),
                 None,
             )
@@ -919,7 +948,7 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
             tool(
                 cx,
                 "shell-search",
-                "Command palette (/ or ⌘K)",
+                cx.text("shell.topbar.command_palette_or_k"),
                 icons::slash(),
                 None,
             )
@@ -928,7 +957,7 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
     let mut bell = tool(
         cx,
         "shell-bell",
-        "Notifications",
+        cx.text("shell.topbar.notifications"),
         icons::bell(),
         app.shell.bell.is_open().then_some(t.colors.text_strong),
     );
@@ -948,7 +977,7 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         ui::dropdown(
             cx,
             "shell-bell",
-            "Notifications",
+            cx.text("shell.topbar.notifications"),
             bell,
             app.shell.bell.is_open(),
         )
@@ -961,7 +990,7 @@ fn tools(app: &App, cx: &Cx) -> El<App> {
         tool(
             cx,
             "shell-settings",
-            "Settings (⌘,)",
+            cx.text("shell.topbar.settings"),
             icons::settings(),
             None,
         )
@@ -1006,7 +1035,13 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
         left = left.child(super::launcher::add(
             app,
             cx,
-            tool(cx, "shell-add", "Open tab or split", icons::add(), None),
+            tool(
+                cx,
+                "shell-add",
+                cx.text("shell.topbar.open_tab_or_split"),
+                icons::add(),
+                None,
+            ),
         ));
     }
     // `.tern-drag-spacer`: the bar's free room moves the window, and takes a tab dropped on it.

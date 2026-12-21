@@ -80,25 +80,25 @@ impl<S: 'static> Row<S> {
 /// A titled group of rows with notes under it.
 pub struct Group<S> {
     /// The named part of the page the group belongs to, when the page has several.
-    part: Option<&'static str>,
-    title: &'static str,
+    part: Option<String>,
+    title: String,
     rows: Vec<Row<S>>,
     notes: Vec<String>,
 }
 
 impl<S: 'static> Group<S> {
-    pub fn new(title: &'static str, rows: Vec<Row<S>>) -> Group<S> {
+    pub fn new(title: impl Into<String>, rows: Vec<Row<S>>) -> Group<S> {
         Group {
             part: None,
-            title,
+            title: title.into(),
             rows,
             notes: Vec::new(),
         }
     }
 
     /// Puts the group under the heading `part`; consecutive groups of one part share it.
-    pub fn part(mut self, part: &'static str) -> Group<S> {
-        self.part = Some(part);
+    pub fn part(mut self, part: impl Into<String>) -> Group<S> {
+        self.part = Some(part.into());
         self
     }
 
@@ -144,12 +144,14 @@ pub fn count<S: 'static>(groups: &[Group<S>]) -> usize {
 /// under that part's heading, keyed `<key>-part-<n>`, unless the group before it has the same.
 pub fn view<S: 'static>(cx: &Cx, key: &str, groups: Vec<Group<S>>) -> El<S> {
     let t = cx.theme();
-    let mut last = None;
+    let mut last: Option<String> = None;
     let mut parts = 0;
     let mut out = Vec::new();
     for (i, g) in groups.into_iter().enumerate() {
-        if g.part.is_some() && g.part != last {
-            let heading = text::heading(t, g.part.unwrap_or_default());
+        if let Some(part) = g.part.as_deref()
+            && g.part != last
+        {
+            let heading = text::heading(t, part);
             out.push(heading.key(format!("{key}-part-{parts}")));
             parts += 1;
         }
@@ -157,7 +159,7 @@ pub fn view<S: 'static>(cx: &Cx, key: &str, groups: Vec<Group<S>>) -> El<S> {
         out.push(form::section_notes(
             cx,
             &format!("{key}-{i}"),
-            g.title,
+            &g.title,
             None,
             g.rows.into_iter().map(|r| r.el),
             g.notes.iter().map(String::as_str),
@@ -181,7 +183,7 @@ pub fn choice<S: UiState, T: Copy + PartialEq + 'static>(
     cx: &Cx,
     size: Size,
     name: Named,
-    choices: &[(T, &'static str)],
+    choices: &[(T, &str)],
     now: T,
     set: impl Fn(&mut S, &mut Act, T) + 'static,
 ) -> Row<S> {
@@ -252,14 +254,19 @@ impl Stepper<'_> {
         ui::controls(
             cx,
             [
-                ui::button(cx, &format!("settings-{b}-default"), "Default", Kind::Ghost)
-                    .disabled(self.is_default)
-                    .on_press(default)
-                    .build(cx),
+                ui::button(
+                    cx,
+                    &format!("settings-{b}-default"),
+                    cx.text("settings.stepper.default"),
+                    Kind::Ghost,
+                )
+                .disabled(self.is_default)
+                .on_press(default)
+                .build(cx),
                 ui::icon_button(
                     cx,
                     &format!("settings-{b}-down"),
-                    "Smaller",
+                    cx.text("settings.stepper.smaller"),
                     weft::Builtin::Minus,
                 )
                 .disabled(!self.can_down)
@@ -272,7 +279,7 @@ impl Stepper<'_> {
                 ui::icon_button(
                     cx,
                     &format!("settings-{b}-up"),
-                    "Larger",
+                    cx.text("settings.stepper.larger"),
                     weft::Builtin::Plus,
                 )
                 .disabled(!self.can_up)

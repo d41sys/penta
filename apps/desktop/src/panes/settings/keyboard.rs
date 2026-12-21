@@ -46,7 +46,10 @@ fn save(app: &mut App) {
     let prefs = app.scope.keyboard.prefs.clone();
     if let Err(err) = prefs.validate() {
         app.scope.keyboard.edit_error = Some(err.clone());
-        app.toast(Tone::Danger, format!("Keyboard settings: {err}"));
+        app.toast(
+            Tone::Danger,
+            app.format("settings.keyboard.keyboard_settings", &[("err", &err)]),
+        );
         return;
     }
     app.scope.keyboard.edit_error = None;
@@ -55,7 +58,10 @@ fn save(app: &mut App) {
     }
     app.shell.keyboard_prefs = prefs.clone();
     app.scope.keyboard.saved = Some(prefs);
-    app.toast(Tone::Success, "Keyboard settings saved.");
+    app.toast(
+        Tone::Success,
+        app.text("settings.keyboard.keyboard_settings_saved"),
+    );
 }
 
 fn apply_inline_bind(app: &mut App, cmd_id: &str) {
@@ -90,8 +96,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "kb-preset",
-                label: "Keymap preset",
-                help: "Layer another keyboard convention over Penta's defaults.",
+                label: cx.text("settings.keyboard.keymap_preset"),
+                help: cx.text("settings.keyboard.layer_another_keyboard_convention_ov"),
             },
             &KeymapPreset::ALL.map(|pr| (pr, pr.label())),
             p.preset,
@@ -101,15 +107,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-kb-prefix",
-            "Prefix chord",
-            "Leader key pressed before commands in the Prefix preset (for example Ctrl+B).",
+            cx.text("settings.keyboard.prefix_chord"),
+            cx.text("settings.keyboard.leader_key_pressed_before_commands"),
             ui::field(
                 cx,
                 "settings-kb-prefix",
-                "Prefix chord",
+                cx.text("settings.keyboard.prefix_chord"),
                 p.prefix_chord.clone(),
             )
-            .placeholder("Ctrl+B")
+            .placeholder(cx.text("settings.keyboard.ctrl_b"))
             .on_change(|s: &mut App, _, v| s.scope.keyboard.prefs.prefix_chord = v)
             .build(cx)
             .w(180.0),
@@ -120,8 +126,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "kb-option-alt",
-                label: "Option as Alt",
-                help: "Which Option keys send Meta/Alt escape codes to terminal programs.",
+                label: cx.text("settings.keyboard.option_as_alt"),
+                help: cx.text("settings.keyboard.which_option_keys_send_meta"),
             },
             &OptionAsAlt::ALL.map(|o| (o, o.label())),
             p.option_as_alt,
@@ -130,24 +136,24 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "kb-swap-ctrl-cmd",
-            "Swap Ctrl and Cmd",
-            "Match a keyboard whose Control and Command keys are remapped at the OS level.",
+            cx.text("settings.keyboard.swap_ctrl_and_cmd"),
+            cx.text("settings.keyboard.match_keyboard_whose_control_and"),
             p.swap_ctrl_cmd,
             |s: &mut App, _, on| s.scope.keyboard.prefs.swap_ctrl_cmd = on,
         ),
         page::switch(
             cx,
             "kb-ime-terminals",
-            "Input method in terminals",
-            "Enable IME composition for CJK and accented characters inside terminal panes.",
+            cx.text("settings.keyboard.input_method_in_terminals"),
+            cx.text("settings.keyboard.enable_ime_composition_for_cjk"),
             p.ime_in_terminals,
             |s: &mut App, _, on| s.scope.keyboard.prefs.ime_in_terminals = on,
         ),
         page::switch(
             cx,
             "kb-ime-editors",
-            "Input method in editors",
-            "Enable IME composition in code, notes, and request editors.",
+            cx.text("settings.keyboard.input_method_in_editors"),
+            cx.text("settings.keyboard.enable_ime_composition_in_code"),
             p.ime_in_editors,
             |s: &mut App, _, on| s.scope.keyboard.prefs.ime_in_editors = on,
         ),
@@ -160,8 +166,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "kb-secure-entry",
-                label: "Secure keyboard entry",
-                help: "Prevent other apps from observing keystrokes during password prompts or always.",
+                label: cx.text("settings.keyboard.secure_keyboard_entry"),
+                help: cx.text("settings.keyboard.prevent_other_apps_from_observing"),
             },
             &SecureKeyboardMode::ALL.map(|m| (m, m.label())),
             p.secure_keyboard_entry,
@@ -170,8 +176,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "kb-secure-lock",
-            "Show secure entry lock",
-            "Display a lock indicator in the focused pane header while secure keyboard entry is active.",
+            cx.text("settings.keyboard.show_secure_entry_lock"),
+            cx.text("settings.keyboard.display_lock_indicator_in_focused"),
             p.show_secure_lock_indicator,
             |s: &mut App, _, on| s.scope.keyboard.prefs.show_secure_lock_indicator = on,
         ),
@@ -179,15 +185,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-kb-global-hotkey",
-            "Global show/hide hotkey",
-            "Chord that brings Penta to the front from any application (leave blank to disable).",
+            cx.text("settings.keyboard.global_show_hide_hotkey"),
+            cx.text("settings.keyboard.chord_that_brings_penta_to"),
             ui::field(
                 cx,
                 "settings-kb-global-hotkey",
-                "Global hotkey",
+                cx.text("settings.keyboard.global_hotkey"),
                 p.global_toggle_hotkey.clone(),
             )
-            .placeholder("Alt+Shift+P")
+            .placeholder(cx.text("settings.keyboard.alt_shift_p"))
             .on_change(|s: &mut App, _, v| s.scope.keyboard.prefs.global_toggle_hotkey = v)
             .build(cx)
             .w(180.0),
@@ -196,15 +202,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-kb-quick-hotkey",
-            "Quick terminal hotkey",
-            "Global chord that toggles the overlay quick terminal (leave blank to disable).",
+            cx.text("settings.keyboard.quick_terminal_hotkey"),
+            cx.text("settings.keyboard.global_chord_that_toggles_overlay"),
             ui::field(
                 cx,
                 "settings-kb-quick-hotkey",
-                "Quick terminal hotkey",
+                cx.text("settings.keyboard.quick_terminal_hotkey"),
                 p.quick_terminal_hotkey.clone(),
             )
-            .placeholder("Ctrl+`")
+            .placeholder(cx.text("settings.keyboard.ctrl"))
             .on_change(|s: &mut App, _, v| s.scope.keyboard.prefs.quick_terminal_hotkey = v)
             .build(cx)
             .w(180.0),
@@ -212,16 +218,22 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "kb-quick-hide-blur",
-            "Hide quick terminal on blur",
-            "Clicking another window dismisses the overlay quick terminal.",
+            cx.text("settings.keyboard.hide_quick_terminal_on_blur"),
+            cx.text("settings.keyboard.clicking_another_window_dismisses_ov"),
             p.quick_terminal_hide_on_blur,
             |s: &mut App, _, on| s.scope.keyboard.prefs.quick_terminal_hide_on_blur = on,
         ),
     ];
 
     let mut out = vec![
-        Group::new("Preset and modifiers", preset_rows),
-        Group::new("Security and global hotkeys", security_rows),
+        Group::new(
+            cx.text("settings.keyboard.preset_and_modifiers"),
+            preset_rows,
+        ),
+        Group::new(
+            cx.text("settings.keyboard.security_and_global_hotkeys"),
+            security_rows,
+        ),
     ];
 
     for topic in KeyTopic::ALL {
@@ -232,12 +244,12 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 .sequence
                 .as_ref()
                 .map(|s| s.format_canonical())
-                .unwrap_or_else(|| "Unbound".to_string());
+                .unwrap_or_else(|| cx.text("settings.keyboard.unbound").to_string());
             let sym_text = binding
                 .sequence
                 .as_ref()
                 .map(|s| s.format_symbols())
-                .unwrap_or_else(|| "Unbound".to_string());
+                .unwrap_or_else(|| cx.text("settings.keyboard.unbound").to_string());
             let is_modified =
                 matches!(binding.source, BindingSource::User | BindingSource::Unbound);
             let is_conflict = resolved.has_conflict(&binding.id);
@@ -255,10 +267,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                             ui::field(
                                 cx,
                                 &format!("settings-kb-edit-{}", cmd_id),
-                                "Shortcut chord",
+                                cx.text("settings.keyboard.shortcut_chord"),
                                 kb.edit_draft.clone(),
                             )
-                            .placeholder("Cmd+Shift+K or Ctrl+B C")
+                            .placeholder(cx.text("settings.keyboard.cmd_shift_k_or_ctrl"))
                             .on_change(|s: &mut App, _, v| {
                                 s.scope.keyboard.edit_draft = v;
                                 s.scope.keyboard.edit_error = None;
@@ -272,7 +284,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                             ui::button(
                                 cx,
                                 &format!("settings-kb-apply-{}", cmd_id),
-                                "Apply",
+                                cx.text("settings.keyboard.apply"),
                                 Kind::Primary,
                             )
                             .on_press(move |s: &mut App, _| apply_inline_bind(s, &save_id))
@@ -282,7 +294,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                             ui::button(
                                 cx,
                                 &format!("settings-kb-cancel-{}", cmd_id),
-                                "Cancel",
+                                cx.text("settings.keyboard.cancel"),
                                 Kind::Quiet,
                             )
                             .on_press(|s: &mut App, _| {
@@ -324,15 +336,23 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 let reset_id = cmd_id.clone();
                 let mut trailing = row().gap(space::SM).align(Align::Center);
                 if is_conflict {
-                    trailing = trailing.child(ui::tag(cx, "Conflict", Tone::Danger));
+                    trailing = trailing.child(ui::tag(
+                        cx,
+                        cx.text("settings.keyboard.conflict"),
+                        Tone::Danger,
+                    ));
                 } else if is_modified {
-                    trailing = trailing.child(ui::tag(cx, "Edited", Tone::Accent));
+                    trailing = trailing.child(ui::tag(
+                        cx,
+                        cx.text("settings.keyboard.edited"),
+                        Tone::Accent,
+                    ));
                 }
                 trailing = trailing.child(ui::key_hint(cx, [sym_text.as_str()])).child(
                     ui::icon_button(
                         cx,
                         &format!("settings-kb-rebind-{}", cmd_id),
-                        "Edit shortcut",
+                        cx.text("settings.keyboard.edit_shortcut"),
                         Builtin::Pencil,
                     )
                     .on_press(move |s: &mut App, _| {
@@ -347,7 +367,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                         ui::icon_button(
                             cx,
                             &format!("settings-kb-unbind-{}", cmd_id),
-                            "Unbind shortcut",
+                            cx.text("settings.keyboard.unbind_shortcut"),
                             Builtin::Close,
                         )
                         .on_press(move |s: &mut App, _| {
@@ -365,7 +385,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                         ui::icon_button(
                             cx,
                             &format!("settings-kb-reset-{}", cmd_id),
-                            "Reset to default",
+                            cx.text("settings.keyboard.reset_to_default"),
                             Builtin::Refresh,
                         )
                         .on_press(move |s: &mut App, _| {
@@ -379,7 +399,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     size,
                     &format!("settings-shortcut-{}", cmd_id),
                     &binding.label,
-                    format!("Scope: {}", binding.scope.label()),
+                    cx.format(
+                        "settings.keyboard.scope",
+                        &[("label", &(binding.scope.label()))],
+                    ),
                     trailing,
                 )
                 .also(&chord_text)
@@ -412,13 +435,18 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
         status_text(
             cx,
             "settings-keyboard-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+            if dirty {
+                cx.text("settings.keyboard.unsaved_changes")
+            } else {
+                cx.text("settings.keyboard.saved")
+            }
+            .to_string(),
         ),
         vec![
             ui::button(
                 cx,
                 "settings-keyboard-restore",
-                "Restore defaults",
+                cx.text("settings.keyboard.restore_defaults"),
                 Kind::Quiet,
             )
             .icon(Builtin::Refresh)
@@ -429,10 +457,15 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
                 s.scope.keyboard.edit_error = None;
             })
             .build(cx),
-            ui::button(cx, "settings-keyboard-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .on_press(|s: &mut App, _| save(s))
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-keyboard-save",
+                cx.text("settings.keyboard.save"),
+                Kind::Primary,
+            )
+            .disabled(!dirty)
+            .on_press(|s: &mut App, _| save(s))
+            .build(cx),
         ],
     ))
 }

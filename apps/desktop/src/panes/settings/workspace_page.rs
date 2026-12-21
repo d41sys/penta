@@ -192,7 +192,10 @@ fn read(app: &mut App) {
                     s.socks5_port_input = "1080".to_string();
                 }
             }
-            Err(e) => app.toast(Tone::Danger, format!("Workspace settings: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.workspace_page.workspace_settings", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -211,7 +214,7 @@ fn toggle_rest_api(app: &mut App, enabled: bool) {
             _ => {
                 app.toast(
                     Tone::Danger,
-                    "Choose a REST API port between 1024 and 65535.",
+                    app.text("settings.workspace_page.choose_rest_api_port_between"),
                 );
                 return;
             }
@@ -232,13 +235,16 @@ fn toggle_rest_api(app: &mut App, enabled: bool) {
                     app.toast(
                         Tone::Success,
                         if enabled {
-                            "Loopback REST API started."
+                            app.text("settings.workspace_page.loopback_rest_api_started")
                         } else {
-                            "Loopback REST API stopped."
+                            app.text("settings.workspace_page.loopback_rest_api_stopped")
                         },
                     );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("REST API error: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("settings.workspace_page.rest_api_error", &[("e", &e)]),
+                ),
             }
         },
     );
@@ -264,10 +270,13 @@ fn regenerate_rest_key(app: &mut App) {
                     app.scope.workspace_page.generated_api_key = update.api_key;
                     app.toast(
                         Tone::Success,
-                        "API key rotated. Copy it now; it will not be shown again.",
+                        app.text("settings.workspace_page.api_key_rotated_copy_it"),
                     );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Key rotation failed: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("settings.workspace_page.key_rotation_failed", &[("e", &e)]),
+                ),
             }
         },
     );
@@ -295,7 +304,7 @@ fn store_vault_secret(app: &mut App) {
     if header.is_empty() || secret.is_empty() {
         app.toast(
             Tone::Danger,
-            "Enter both a header name and secret value to seal in the vault.",
+            app.text("settings.workspace_page.enter_both_header_name_and"),
         );
         return;
     }
@@ -325,9 +334,15 @@ fn store_vault_secret(app: &mut App) {
                     app.scope.workspace_page.vault_roles = roles;
                     app.scope.workspace_page.vault_id.clear();
                     app.scope.workspace_page.vault_secret.clear();
-                    app.toast(Tone::Success, "Role secret sealed in Credential Vault.");
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.workspace_page.role_secret_sealed_in_credential"),
+                    );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Vault seal failed: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("settings.workspace_page.vault_seal_failed", &[("e", &e)]),
+                ),
             }
         },
     );
@@ -359,7 +374,7 @@ fn verify_integrity(app: &mut App) {
                             report.checked_blobs
                         );
                         app.scope.workspace_page.integrity_summary = Some((Tone::Success, msg));
-                        app.toast(Tone::Success, "Workspace integrity verified.");
+                        app.toast(Tone::Success, app.text("settings.workspace_page.workspace_integrity_verified"));
                     } else {
                         let msg = format!(
                             "{} issue(s) across {} checked blob(s): {}",
@@ -374,13 +389,13 @@ fn verify_integrity(app: &mut App) {
                                 .join(", ")
                         );
                         app.scope.workspace_page.integrity_summary = Some((Tone::Danger, msg));
-                        app.toast(Tone::Danger, "Workspace integrity check reported issues.");
+                        app.toast(Tone::Danger, app.text("settings.workspace_page.workspace_integrity_check_reported_i"));
                     }
                 }
                 Err(e) => {
                     app.scope.workspace_page.integrity_summary =
-                        Some((Tone::Danger, format!("Check failed: {e}")));
-                    app.toast(Tone::Danger, format!("Integrity check failed: {e}"));
+                        Some((Tone::Danger, app.format("settings.workspace_page.check_failed", &[("e", &e)])));
+                    app.toast(Tone::Danger, app.format("settings.workspace_page.integrity_check_failed", &[("e", &e)]));
                 }
             }
         },
@@ -426,12 +441,12 @@ fn compact_and_gc(app: &mut App) {
                         gc.files_removed, gc.bytes_freed, gc.files_retained
                     );
                     app.scope.workspace_page.gc_summary = Some((Tone::Success, msg));
-                    app.toast(Tone::Success, "Storage compacted and unreferenced blobs GC'd.");
+                    app.toast(Tone::Success, app.text("settings.workspace_page.storage_compacted_and_unreferenced_b"));
                 }
                 Err(e) => {
                     app.scope.workspace_page.gc_summary =
-                        Some((Tone::Danger, format!("GC failed: {e}")));
-                    app.toast(Tone::Danger, format!("Compact & GC failed: {e}"));
+                        Some((Tone::Danger, app.format("settings.workspace_page.gc_failed", &[("e", &e)])));
+                    app.toast(Tone::Danger, app.format("settings.workspace_page.compact_gc_failed", &[("e", &e)]));
                 }
             }
         },
@@ -478,12 +493,23 @@ fn export_archive(app: &mut App) {
                         summary.file_count, summary.total_bytes, summary.archive_path
                     );
                     app.scope.workspace_page.archive_summary = Some((Tone::Success, msg));
-                    app.toast(Tone::Success, "Workspace archive exported.");
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.workspace_page.workspace_archive_exported"),
+                    );
                 }
                 Err(e) => {
-                    app.scope.workspace_page.archive_summary =
-                        Some((Tone::Danger, format!("Export failed: {e}")));
-                    app.toast(Tone::Danger, format!("Archive export failed: {e}"));
+                    app.scope.workspace_page.archive_summary = Some((
+                        Tone::Danger,
+                        app.format("settings.workspace_page.export_failed", &[("e", &e)]),
+                    ));
+                    app.toast(
+                        Tone::Danger,
+                        app.format(
+                            "settings.workspace_page.archive_export_failed",
+                            &[("e", &e)],
+                        ),
+                    );
                 }
             }
         },
@@ -513,9 +539,18 @@ pub(super) fn save_identity(app: &mut App) {
                 Ok(identity) => {
                     app.scope.workspace_page.identity_origins = identity.allowed_origins.join(", ");
                     app.scope.workspace_page.identity_saved = Some(identity);
-                    app.toast(Tone::Success, "Assessment identity saved.");
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.workspace_page.assessment_identity_saved"),
+                    );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Assessment identity not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format(
+                        "settings.workspace_page.assessment_identity_not_saved",
+                        &[("e", &e)],
+                    ),
+                ),
             }
         },
     );
@@ -543,10 +578,19 @@ fn set_noise_profile(app: &mut App, profile: NoiseProfile) {
                     app.scope.workspace_page.noise_profile = profile;
                     app.toast(
                         Tone::Success,
-                        format!("Noise governor set to {}.", profile.as_str()),
+                        app.format(
+                            "settings.workspace_page.noise_governor_set_to",
+                            &[("as_str", &(profile.as_str()))],
+                        ),
                     );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Noise profile not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format(
+                        "settings.workspace_page.noise_profile_not_saved",
+                        &[("e", &e)],
+                    ),
+                ),
             }
         },
     );
@@ -584,9 +628,18 @@ fn add_approval_rule(app: &mut App) {
                     app.scope.workspace_page.approval_rules = rules;
                     app.scope.workspace_page.rule_name.clear();
                     app.scope.workspace_page.rule_pattern.clear();
-                    app.toast(Tone::Success, "Approval rule saved.");
+                    app.toast(
+                        Tone::Success,
+                        app.text("settings.workspace_page.approval_rule_saved"),
+                    );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Approval rule rejected: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format(
+                        "settings.workspace_page.approval_rule_rejected",
+                        &[("e", &e)],
+                    ),
+                ),
             }
         },
     );
@@ -608,9 +661,18 @@ fn delete_approval_rule(app: &mut App, id: String) {
         |app, _, res| match res {
             Ok(rules) => {
                 app.scope.workspace_page.approval_rules = rules;
-                app.toast(Tone::Success, "Approval rule deleted.");
+                app.toast(
+                    Tone::Success,
+                    app.text("settings.workspace_page.approval_rule_deleted"),
+                );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Delete approval rule failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format(
+                    "settings.workspace_page.delete_approval_rule_failed",
+                    &[("e", &e)],
+                ),
+            ),
         },
     );
 }
@@ -633,7 +695,10 @@ fn toggle_socks5(app: &mut App) {
                 app.scope.workspace_page.socks5_busy = false;
                 app.scope.workspace_page.socks5_addr = None;
                 app.scope.workspace_page.socks5_conns = 0;
-                app.toast(Tone::Success, "Loopback SOCKS5 proxy stopped.");
+                app.toast(
+                    Tone::Success,
+                    app.text("settings.workspace_page.loopback_socks5_proxy_stopped"),
+                );
             },
         );
         return;
@@ -646,11 +711,17 @@ fn toggle_socks5(app: &mut App) {
         .trim()
         .parse::<u16>()
     else {
-        app.toast(Tone::Danger, "Choose a SOCKS5 port between 1024 and 65535.");
+        app.toast(
+            Tone::Danger,
+            app.text("settings.workspace_page.choose_socks5_port_between_1024"),
+        );
         return;
     };
     if port < 1024 {
-        app.toast(Tone::Danger, "Choose a SOCKS5 port between 1024 and 65535.");
+        app.toast(
+            Tone::Danger,
+            app.text("settings.workspace_page.choose_socks5_port_between_1024"),
+        );
         return;
     }
     app.scope.workspace_page.socks5_busy = true;
@@ -677,10 +748,19 @@ fn toggle_socks5(app: &mut App) {
                     app.scope.workspace_page.socks5_conns = 0;
                     app.toast(
                         Tone::Success,
-                        format!("Loopback SOCKS5 listening on {addr}."),
+                        app.format(
+                            "settings.workspace_page.loopback_socks5_listening_on",
+                            &[("addr", &addr)],
+                        ),
                     );
                 }
-                Err(e) => app.toast(Tone::Danger, format!("SOCKS5 failed to start: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format(
+                        "settings.workspace_page.socks5_failed_to_start",
+                        &[("e", &e)],
+                    ),
+                ),
             }
         },
     );
@@ -700,15 +780,15 @@ pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row<App> {
                 .clone()
                 .unwrap_or_else(|| format!("http://127.0.0.1:{}", st.port)),
             if st.has_key {
-                ("Key set", Tone::Success)
+                (cx.text("settings.workspace_page.key_set"), Tone::Success)
             } else {
-                ("No key", Tone::Neutral)
+                (cx.text("settings.workspace_page.no_key"), Tone::Neutral)
             },
         ),
         None => (
             false,
             "http://127.0.0.1:8790".to_string(),
-            ("No key", Tone::Neutral),
+            (cx.text("settings.workspace_page.no_key"), Tone::Neutral),
         ),
     };
 
@@ -716,7 +796,11 @@ pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row<App> {
         controls(cx)
             .child(ui::tag(
                 cx,
-                if running { "Running" } else { "Stopped" },
+                if running {
+                    cx.text("settings.workspace_page.running")
+                } else {
+                    cx.text("settings.workspace_page.stopped")
+                },
                 if running {
                     Tone::Success
                 } else {
@@ -737,7 +821,7 @@ pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row<App> {
                 ui::field(
                     cx,
                     "settings-rest-port",
-                    "REST port",
+                    cx.text("settings.workspace_page.rest_port"),
                     s.rest_port_input.clone(),
                 )
                 .placeholder("8790")
@@ -748,18 +832,26 @@ pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row<App> {
                 .w(space::XXL * 2.0 + space::LG),
             )
             .child(
-                ui::switch("settings-rest-enable", "Enable REST API")
-                    .on(running)
-                    .disabled(s.rest_busy)
-                    .on_change(|app: &mut App, _, on| toggle_rest_api(app, on))
-                    .build(cx),
+                ui::switch(
+                    "settings-rest-enable",
+                    cx.text("settings.workspace_page.enable_rest_api"),
+                )
+                .on(running)
+                .disabled(s.rest_busy)
+                .on_change(|app: &mut App, _, on| toggle_rest_api(app, on))
+                .build(cx),
             )
             .child(
-                ui::button(cx, "settings-rest-regen", "Regenerate API key", Kind::Quiet)
-                    .icon(Builtin::Refresh)
-                    .loading(s.rest_busy)
-                    .on_press(|app: &mut App, _| regenerate_rest_key(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "settings-rest-regen",
+                    cx.text("settings.workspace_page.regenerate_api_key"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Refresh)
+                .loading(s.rest_busy)
+                .on_press(|app: &mut App, _| regenerate_rest_key(app))
+                .build(cx),
             ),
     );
 
@@ -775,7 +867,7 @@ pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row<App> {
                 .border(1.0, t.colors.accent)
                 .child(text::body_strong(
                     t,
-                    "New API key (shown once — send via X-Penta-Api-Key header)",
+                    cx.text("settings.workspace_page.new_api_key_shown_once"),
                 ))
                 .child(
                     row()
@@ -791,20 +883,33 @@ pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row<App> {
                                 .min_w(0.0),
                         )
                         .child(
-                            ui::button(cx, "settings-rest-copy-key", "Copy", Kind::Quiet)
-                                .icon(Builtin::Copy)
-                                .on_press(move |app: &mut App, act| {
-                                    act.copy(copy_key.clone());
-                                    app.toast(Tone::Success, "Copied REST API key.");
-                                })
-                                .build(cx),
+                            ui::button(
+                                cx,
+                                "settings-rest-copy-key",
+                                cx.text("settings.workspace_page.copy"),
+                                Kind::Quiet,
+                            )
+                            .icon(Builtin::Copy)
+                            .on_press(move |app: &mut App, act| {
+                                act.copy(copy_key.clone());
+                                app.toast(
+                                    Tone::Success,
+                                    app.text("settings.workspace_page.copied_rest_api_key"),
+                                );
+                            })
+                            .build(cx),
                         )
                         .child(
-                            ui::button(cx, "settings-rest-dismiss-key", "Dismiss", Kind::Ghost)
-                                .on_press(|app: &mut App, _| {
-                                    app.scope.workspace_page.generated_api_key = None;
-                                })
-                                .build(cx),
+                            ui::button(
+                                cx,
+                                "settings-rest-dismiss-key",
+                                cx.text("settings.workspace_page.dismiss"),
+                                Kind::Ghost,
+                            )
+                            .on_press(|app: &mut App, _| {
+                                app.scope.workspace_page.generated_api_key = None;
+                            })
+                            .build(cx),
                         ),
                 ),
         );
@@ -813,8 +918,8 @@ pub(super) fn rest_api_row(app: &App, cx: &Cx) -> Row<App> {
     Row::stacked(
         cx,
         "settings-row-workspace-rest",
-        "Local REST API",
-        "A local JSON API for scripts and CI. It listens on 127.0.0.1 only, on a port from 1024 to 65535, and only a hash of its key is kept.",
+        cx.text("settings.workspace_page.local_rest_api"),
+        cx.text("settings.workspace_page.local_json_api_for_scripts"),
         body,
     )
 }
@@ -829,13 +934,16 @@ pub(super) fn vault_row(app: &App, cx: &Cx) -> Row<App> {
         body = body.child(
             text::body(
                 t,
-                "No sealed role credentials in memory yet. Add a role header below for cross-role BOLA/Authz verification.",
+                cx.text("settings.workspace_page.no_sealed_role_credentials_in"),
             )
             .color(t.colors.text_muted),
         );
     } else {
         for (i, role) in s.vault_roles.iter().enumerate() {
-            let detail = format!("{}, header {}", role.id, role.header_name);
+            let detail = cx.format(
+                "settings.workspace_page.header",
+                &[("id", &role.id), ("header_name", &role.header_name)],
+            );
             body = body.child(
                 row()
                     .key(format!("settings-vault-role-{i}"))
@@ -849,7 +957,11 @@ pub(super) fn vault_row(app: &App, cx: &Cx) -> Row<App> {
                             .grow(1.0)
                             .min_w(0.0),
                     )
-                    .child(ui::tag(cx, "AES-256-GCM", Tone::Success)),
+                    .child(ui::tag(
+                        cx,
+                        cx.text("settings.workspace_page.aes_256_gcm"),
+                        Tone::Success,
+                    )),
             );
         }
     }
@@ -857,29 +969,37 @@ pub(super) fn vault_row(app: &App, cx: &Cx) -> Row<App> {
     body = body.child(
         controls(cx)
             .child(
-                ui::select("settings-vault-role", "Auth role")
-                    .options(VAULT_ROLES.iter().map(|(_, l)| *l))
-                    .selected(Some(s.vault_role_idx))
-                    .open(s.vault_role_open)
-                    .on_open(|app: &mut App, open| app.scope.workspace_page.vault_role_open = open)
-                    .on_choose(|app: &mut App, i| app.scope.workspace_page.vault_role_idx = i)
-                    .build(cx),
+                ui::select(
+                    "settings-vault-role",
+                    cx.text("settings.workspace_page.auth_role"),
+                )
+                .options(VAULT_ROLES.iter().map(|(_, l)| *l))
+                .selected(Some(s.vault_role_idx))
+                .open(s.vault_role_open)
+                .on_open(|app: &mut App, open| app.scope.workspace_page.vault_role_open = open)
+                .on_choose(|app: &mut App, i| app.scope.workspace_page.vault_role_idx = i)
+                .build(cx),
             )
             .child(
-                ui::field(cx, "settings-vault-id", "Credential ID", s.vault_id.clone())
-                    .placeholder("user-a-jwt")
-                    .on_change(|app: &mut App, _, v| app.scope.workspace_page.vault_id = v)
-                    .build(cx)
-                    .w(150.0),
+                ui::field(
+                    cx,
+                    "settings-vault-id",
+                    cx.text("settings.workspace_page.credential_id"),
+                    s.vault_id.clone(),
+                )
+                .placeholder("user-a-jwt")
+                .on_change(|app: &mut App, _, v| app.scope.workspace_page.vault_id = v)
+                .build(cx)
+                .w(150.0),
             )
             .child(
                 ui::field(
                     cx,
                     "settings-vault-header",
-                    "Header name",
+                    cx.text("settings.workspace_page.header_name"),
                     s.vault_header.clone(),
                 )
-                .placeholder("Authorization")
+                .placeholder(cx.text("settings.workspace_page.authorization"))
                 .on_change(|app: &mut App, _, v| app.scope.workspace_page.vault_header = v)
                 .build(cx)
                 .w(160.0),
@@ -891,10 +1011,10 @@ pub(super) fn vault_row(app: &App, cx: &Cx) -> Row<App> {
                 ui::field(
                     cx,
                     "settings-vault-secret",
-                    "Secret header value",
+                    cx.text("settings.workspace_page.secret_header_value"),
                     s.vault_secret.clone(),
                 )
-                .placeholder("Bearer eyJ…")
+                .placeholder(cx.text("settings.workspace_page.bearer_eyj"))
                 .on_change(|app: &mut App, _, v| app.scope.workspace_page.vault_secret = v)
                 .on_submit(|app: &mut App, _| store_vault_secret(app))
                 .build(cx)
@@ -902,19 +1022,24 @@ pub(super) fn vault_row(app: &App, cx: &Cx) -> Row<App> {
                 .min_w(200.0),
             )
             .child(
-                ui::button(cx, "settings-vault-store", "Seal in vault", Kind::Quiet)
-                    .icon(Builtin::Lock)
-                    .loading(s.vault_busy)
-                    .on_press(|app: &mut App, _| store_vault_secret(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "settings-vault-store",
+                    cx.text("settings.workspace_page.seal_in_vault"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Lock)
+                .loading(s.vault_busy)
+                .on_press(|app: &mut App, _| store_vault_secret(app))
+                .build(cx),
             ),
     );
 
     Row::stacked(
         cx,
         "settings-row-workspace-vault",
-        "Credential vault",
-        "Credentials for authorization tests, sealed in memory and tied to their role and header.",
+        cx.text("settings.workspace_page.credential_vault"),
+        cx.text("settings.workspace_page.credentials_for_authorization_tests"),
         body,
     )
 }
@@ -930,7 +1055,7 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
                 ui::button(
                     cx,
                     "settings-storage-verify",
-                    "Verify BLAKE3 integrity",
+                    cx.text("settings.workspace_page.verify_blake3_integrity"),
                     Kind::Quiet,
                 )
                 .icon(Builtin::Shield)
@@ -939,18 +1064,28 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
                 .build(cx),
             )
             .child(
-                ui::button(cx, "settings-storage-gc", "Compact & GC blobs", Kind::Quiet)
-                    .icon(Builtin::Refresh)
-                    .loading(s.storage_busy)
-                    .on_press(|app: &mut App, _| compact_and_gc(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "settings-storage-gc",
+                    cx.text("settings.workspace_page.compact_gc_blobs"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Refresh)
+                .loading(s.storage_busy)
+                .on_press(|app: &mut App, _| compact_and_gc(app))
+                .build(cx),
             )
             .child(
-                ui::button(cx, "settings-storage-export", "Export archive", Kind::Quiet)
-                    .icon(Builtin::Download)
-                    .loading(s.storage_busy)
-                    .on_press(|app: &mut App, _| export_archive(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "settings-storage-export",
+                    cx.text("settings.workspace_page.export_archive"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Download)
+                .loading(s.storage_busy)
+                .on_press(|app: &mut App, _| export_archive(app))
+                .build(cx),
             ),
     );
 
@@ -969,9 +1104,9 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
                     .child(ui::tag(
                         cx,
                         if *tone == Tone::Success {
-                            "OK"
+                            cx.text("settings.workspace_page.ok")
                         } else {
-                            "Error"
+                            cx.text("settings.workspace_page.error")
                         },
                         *tone,
                     ))
@@ -988,8 +1123,8 @@ pub(super) fn storage_row(app: &App, cx: &Cx) -> Row<App> {
     Row::stacked(
         cx,
         "settings-row-workspace-storage",
-        "Storage and integrity",
-        "Check that stored evidence is intact, free space from files nothing refers to, or export the workspace as an archive.",
+        cx.text("settings.workspace_page.storage_and_integrity"),
+        cx.text("settings.workspace_page.check_that_stored_evidence_is"),
         body,
     )
 }
@@ -1003,7 +1138,7 @@ pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
 
     let picker = ui::segmented(
         "settings-noise-profile",
-        "Noise profile",
+        cx.text("settings.workspace_page.noise_profile"),
         NOISE_CHOICES.iter().map(|(_, l)| *l),
     )
     .selected(
@@ -1039,8 +1174,8 @@ pub(super) fn noise_row(app: &App, cx: &Cx, size: Size) -> Row<App> {
     Row::stacked(
         cx,
         "settings-row-workspace-noise",
-        "Noise governor",
-        "How fast the agent and the tools may send requests. A change applies to running work at once.",
+        cx.text("settings.workspace_page.noise_governor"),
+        cx.text("settings.workspace_page.how_fast_agent_and_tools"),
         body,
     )
 }
@@ -1052,11 +1187,13 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
 
     let mut body = col().w_full().gap(space::SM);
     if s.approval_rules.is_empty() {
-        body = body.child(text::label(
-            t,
-            "No custom approval rules saved. Built-in penta-policy shell and tool rules still apply.",
-        )
-        .max_lines(3));
+        body = body.child(
+            text::label(
+                t,
+                cx.text("settings.workspace_page.no_custom_approval_rules_saved"),
+            )
+            .max_lines(3),
+        );
     } else {
         for (i, rule) in s.approval_rules.iter().enumerate() {
             let tone = match rule.action.as_str() {
@@ -1085,7 +1222,7 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
                         ui::icon_button(
                             cx,
                             &format!("settings-approval-del-{i}"),
-                            "Delete approval rule",
+                            cx.text("settings.workspace_page.delete_approval_rule"),
                             Builtin::Trash,
                         )
                         .on_press(move |app: &mut App, _| {
@@ -1100,31 +1237,42 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
     body = body.child(
         controls(cx)
             .child(
-                ui::field(cx, "settings-rule-name", "Rule name", s.rule_name.clone())
-                    .placeholder("Block DELETE")
-                    .on_change(|app: &mut App, _, v| app.scope.workspace_page.rule_name = v)
-                    .build(cx)
-                    .w(150.0),
+                ui::field(
+                    cx,
+                    "settings-rule-name",
+                    cx.text("settings.workspace_page.rule_name"),
+                    s.rule_name.clone(),
+                )
+                .placeholder(cx.text("settings.workspace_page.block_delete"))
+                .on_change(|app: &mut App, _, v| app.scope.workspace_page.rule_name = v)
+                .build(cx)
+                .w(150.0),
             )
             .child(
-                ui::select("settings-rule-kind", "Match kind")
-                    .options(APPROVAL_KINDS.iter().map(|(_, l)| *l))
-                    .selected(Some(s.rule_kind_idx))
-                    .open(s.rule_kind_open)
-                    .on_open(|app: &mut App, open| app.scope.workspace_page.rule_kind_open = open)
-                    .on_choose(|app: &mut App, i| app.scope.workspace_page.rule_kind_idx = i)
-                    .build(cx),
+                ui::select(
+                    "settings-rule-kind",
+                    cx.text("settings.workspace_page.match_kind"),
+                )
+                .options(APPROVAL_KINDS.iter().map(|(_, l)| *l))
+                .selected(Some(s.rule_kind_idx))
+                .open(s.rule_kind_open)
+                .on_open(|app: &mut App, open| app.scope.workspace_page.rule_kind_open = open)
+                .on_choose(|app: &mut App, i| app.scope.workspace_page.rule_kind_idx = i)
+                .build(cx),
             )
             .child(
-                ui::select("settings-rule-action", "Action")
-                    .options(APPROVAL_ACTIONS.iter().map(|(_, l)| *l))
-                    .selected(Some(s.rule_action_idx))
-                    .open(s.rule_action_open)
-                    .on_open(|app: &mut App, open| {
-                        app.scope.workspace_page.rule_action_open = open;
-                    })
-                    .on_choose(|app: &mut App, i| app.scope.workspace_page.rule_action_idx = i)
-                    .build(cx),
+                ui::select(
+                    "settings-rule-action",
+                    cx.text("settings.workspace_page.action"),
+                )
+                .options(APPROVAL_ACTIONS.iter().map(|(_, l)| *l))
+                .selected(Some(s.rule_action_idx))
+                .open(s.rule_action_open)
+                .on_open(|app: &mut App, open| {
+                    app.scope.workspace_page.rule_action_open = open;
+                })
+                .on_choose(|app: &mut App, i| app.scope.workspace_page.rule_action_idx = i)
+                .build(cx),
             ),
     );
     body = body.child(
@@ -1133,10 +1281,10 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
                 ui::field(
                     cx,
                     "settings-rule-pattern",
-                    "Pattern",
+                    cx.text("settings.workspace_page.pattern"),
                     s.rule_pattern.clone(),
                 )
-                .placeholder("httpx -silent")
+                .placeholder(cx.text("settings.workspace_page.httpx_silent"))
                 .on_change(|app: &mut App, _, v| app.scope.workspace_page.rule_pattern = v)
                 .on_submit(|app: &mut App, _| add_approval_rule(app))
                 .build(cx)
@@ -1144,19 +1292,24 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
                 .min_w(200.0),
             )
             .child(
-                ui::button(cx, "settings-rule-add", "Add rule", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .loading(s.rule_busy)
-                    .on_press(|app: &mut App, _| add_approval_rule(app))
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "settings-rule-add",
+                    cx.text("settings.workspace_page.add_rule"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Plus)
+                .loading(s.rule_busy)
+                .on_press(|app: &mut App, _| add_approval_rule(app))
+                .build(cx),
             ),
     );
 
     Row::stacked(
         cx,
         "settings-row-workspace-approvals",
-        "Approval rules",
-        "Rules that allow, ask about or deny a shell command or an agent's tool call before it runs.",
+        cx.text("settings.workspace_page.approval_rules"),
+        cx.text("settings.workspace_page.rules_that_allow_ask_about"),
         body,
     )
 }
@@ -1172,29 +1325,35 @@ pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
         .allowed_origins
         .first()
         .and_then(|o| draft.user_agent_for(o))
-        .unwrap_or_else(|| "Off, or no allowed origins".to_string());
+        .unwrap_or_else(|| {
+            cx.text("settings.workspace_page.off_or_no_allowed_origins")
+                .to_string()
+        });
     let body = col()
         .w_full()
         .gap(tk.gap)
         .child(
             controls(cx)
                 .child(
-                    ui::switch("settings-identity-enable", "Send Assessment User-Agent")
-                        .on(s.identity_enabled)
-                        .disabled(s.identity_saved.is_none())
-                        .on_change(|app: &mut App, _, on| {
-                            app.scope.workspace_page.identity_enabled = on;
-                        })
-                        .build(cx),
+                    ui::switch(
+                        "settings-identity-enable",
+                        cx.text("settings.workspace_page.send_assessment_user_agent"),
+                    )
+                    .on(s.identity_enabled)
+                    .disabled(s.identity_saved.is_none())
+                    .on_change(|app: &mut App, _, on| {
+                        app.scope.workspace_page.identity_enabled = on;
+                    })
+                    .build(cx),
                 )
                 .child(
                     ui::field(
                         cx,
                         "settings-identity-ref",
-                        "Engagement ref",
+                        cx.text("settings.workspace_page.engagement_ref"),
                         s.identity_ref.clone(),
                     )
-                    .placeholder("ENG-2026-01")
+                    .placeholder(cx.text("settings.workspace_page.eng_2026_01"))
                     .on_change(|app: &mut App, _, v| app.scope.workspace_page.identity_ref = v)
                     .build(cx)
                     .w(space::XXL * 4.0),
@@ -1204,10 +1363,10 @@ pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
             ui::field(
                 cx,
                 "settings-identity-origins",
-                "Allowed origins",
+                cx.text("settings.workspace_page.allowed_origins"),
                 s.identity_origins.clone(),
             )
-            .placeholder("https://app.target.local, http://127.0.0.1:3000")
+            .placeholder(cx.text("settings.workspace_page.https_app_target_local_http"))
             .on_change(|app: &mut App, _, v| app.scope.workspace_page.identity_origins = v)
             .on_submit(|app: &mut App, _| save_identity(app))
             .build(cx)
@@ -1219,14 +1378,19 @@ pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
                 .tooltip(preview)
                 .max_lines(1),
         );
-    let mut hint = "A User-Agent per allowed origin, so defenders can tell authorized traffic. Sent by the Penta app; while it is on, start the proxy from there.".to_string();
+    let mut hint = cx
+        .text("settings.workspace_page.user_agent_per_allowed_origin")
+        .to_string();
     if s.identity_saved.as_ref().is_some_and(|i| i.enabled) {
-        hint = format!("On: this app will not start the proxy. {hint}");
+        hint = cx.format(
+            "settings.workspace_page.on_this_app_will_not",
+            &[("hint", &hint)],
+        );
     }
     Row::stacked(
         cx,
         "settings-row-identity",
-        "Assessment User-Agent",
+        cx.text("settings.workspace_page.assessment_user_agent"),
         hint,
         body,
     )
@@ -1238,14 +1402,23 @@ pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row<App> {
     let running = s.socks5_addr.is_some();
 
     let status_text_str = match &s.socks5_addr {
-        Some(addr) => format!("{addr}, {} connections", s.socks5_conns),
-        None => "Stopped (loopback 127.0.0.1 only)".to_string(),
+        Some(addr) => cx.format(
+            "settings.workspace_page.connections",
+            &[("addr", &addr), ("socks5_conns", &s.socks5_conns)],
+        ),
+        None => cx
+            .text("settings.workspace_page.stopped_loopback_127_0_0")
+            .to_string(),
     };
 
     let control_row = controls(cx)
         .child(ui::tag(
             cx,
-            if running { "Running" } else { "Stopped" },
+            if running {
+                cx.text("settings.workspace_page.running")
+            } else {
+                cx.text("settings.workspace_page.stopped")
+            },
             if running {
                 Tone::Success
             } else {
@@ -1256,7 +1429,7 @@ pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row<App> {
             ui::field(
                 cx,
                 "settings-socks5-port",
-                "SOCKS5 port",
+                cx.text("settings.workspace_page.socks5_port"),
                 s.socks5_port_input.clone(),
             )
             .placeholder("1080")
@@ -1271,9 +1444,9 @@ pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row<App> {
                 cx,
                 "settings-socks5-toggle",
                 if running {
-                    "Stop SOCKS5"
+                    cx.text("settings.workspace_page.stop_socks5")
                 } else {
-                    "Start SOCKS5"
+                    cx.text("settings.workspace_page.start_socks5")
                 },
                 if running { Kind::Danger } else { Kind::Quiet },
             )
@@ -1296,8 +1469,8 @@ pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row<App> {
     Row::stacked(
         cx,
         "settings-row-workspace-socks5",
-        "SOCKS5 proxy",
-        "A SOCKS5 proxy on 127.0.0.1 for tools that cannot use an HTTP proxy. It enforces the workspace scope.",
+        cx.text("settings.workspace_page.socks5_proxy"),
+        cx.text("settings.workspace_page.socks5_proxy_on_127_0"),
         body,
     )
 }

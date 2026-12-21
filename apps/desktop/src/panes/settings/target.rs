@@ -18,8 +18,8 @@ fn rules(app: &App, cx: &Cx) -> El<App> {
     let mut list = col().w_full().gap(space::SM);
     for (i, spec) in app.target_scope.saved_rules().iter().enumerate() {
         let (kind, tone) = match spec.kind {
-            ScopeRuleKind::Include => ("Include", Tone::Success),
-            ScopeRuleKind::Exclude => ("Exclude", Tone::Danger),
+            ScopeRuleKind::Include => (cx.text("settings.target.include"), Tone::Success),
+            ScopeRuleKind::Exclude => (cx.text("settings.target.exclude"), Tone::Danger),
         };
         let pattern = scope::rule_pattern(spec);
         list = list.child(
@@ -46,7 +46,11 @@ fn rules(app: &App, cx: &Cx) -> El<App> {
                 )
                 .child(text::label(
                     t,
-                    if spec.enabled { "Enabled" } else { "Disabled" },
+                    if spec.enabled {
+                        cx.text("settings.target.enabled")
+                    } else {
+                        cx.text("settings.target.disabled")
+                    },
                 )),
         );
     }
@@ -68,7 +72,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             "settings-scope-lock",
             scope::LOCK_LABEL,
             scope::LOCK_HELP,
-            ui::tag(cx, "Locked", Tone::Warning),
+            ui::tag(cx, cx.text("settings.target.locked"), Tone::Warning),
         ));
     }
     hosts.push(Row::stacked(
@@ -105,7 +109,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ui::button(
             cx,
             "settings-scope-rules-open",
-            "Add rules in Scope",
+            cx.text("settings.target.add_rules_in_scope"),
             Kind::Quiet,
         )
         .on_press(open_scope_pane)
@@ -115,7 +119,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             ui::button(
                 cx,
                 "settings-scope-rules-open",
-                "Edit rules in Scope",
+                cx.text("settings.target.edit_rules_in_scope"),
                 Kind::Quiet,
             )
             .on_press(open_scope_pane)
@@ -130,10 +134,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         rules_control,
     )];
     vec![
-        Group::new("Hosts", hosts),
-        Group::new("Requests", behaviour),
-        Group::new("Rules", rules)
-            .notes(["Saving here keeps the rules. Edit them in the Scope pane."]),
+        Group::new(cx.text("settings.target.hosts"), hosts),
+        Group::new(cx.text("settings.target.requests"), behaviour),
+        Group::new(cx.text("settings.target.rules"), rules)
+            .notes([cx.text("settings.target.saving_here_keeps_rules_edit")]),
     ]
 }
 
@@ -165,13 +169,18 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
             )),
         vec![
             ui::button_row("settings-scope-actions")
-                .button("settings-scope-revert", "Revert", Kind::Ghost, move |b| {
-                    b.disabled(!dirty)
-                        .on_press(|s: &mut App, _| scope::revert(s))
-                })
+                .button(
+                    "settings-scope-revert",
+                    cx.text("settings.target.revert"),
+                    Kind::Ghost,
+                    move |b| {
+                        b.disabled(!dirty)
+                            .on_press(|s: &mut App, _| scope::revert(s))
+                    },
+                )
                 .button(
                     "settings-scope-save",
-                    "Save scope",
+                    cx.text("settings.target.save_scope"),
                     Kind::Primary,
                     move |b| b.loading(saving).on_press(|s: &mut App, _| scope::save(s)),
                 )

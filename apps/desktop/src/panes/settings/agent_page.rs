@@ -139,7 +139,10 @@ pub(super) fn load_agent_page(app: &mut App) {
                 s.breakers = breakers;
                 s.limits = Some(limits);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Agent settings: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.agent_page.agent_settings", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -148,7 +151,7 @@ fn persist_agent_settings(
     app: &mut App,
     settings: AgentSettings,
     secrets: BTreeMap<String, String>,
-    toast_msg: &'static str,
+    toast_key: &'static str,
 ) {
     let Some(host) = app.host.clone() else { return };
     if app.scope.agent_page.saving {
@@ -177,9 +180,13 @@ fn persist_agent_settings(
                 Ok((view, breakers)) => {
                     app.scope.agent_page.view = Some(view);
                     app.scope.agent_page.breakers = breakers;
-                    app.toast(Tone::Success, toast_msg);
+                    let msg = app.text(toast_key);
+                    app.toast(Tone::Success, msg);
                 }
-                Err(e) => app.toast(Tone::Danger, format!("Agent settings not saved: {e}")),
+                Err(e) => app.toast(
+                    Tone::Danger,
+                    app.format("settings.agent_page.agent_settings_not_saved", &[("e", &e)]),
+                ),
             }
         },
     );
@@ -234,7 +241,12 @@ fn save_provider_form(app: &mut App) {
         secrets.insert(format!("llm:{id}"), api_key);
     }
     app.scope.agent_page.reset_provider_editor();
-    persist_agent_settings(app, settings, secrets, "LLM provider saved.");
+    persist_agent_settings(
+        app,
+        settings,
+        secrets,
+        "settings.agent_page.llm_provider_saved",
+    );
 }
 
 fn delete_provider(app: &mut App, id: String) {
@@ -255,7 +267,12 @@ fn delete_provider(app: &mut App, id: String) {
             .map(|p| p.id.clone())
             .unwrap_or_default();
     }
-    persist_agent_settings(app, settings, BTreeMap::new(), "LLM provider removed.");
+    persist_agent_settings(
+        app,
+        settings,
+        BTreeMap::new(),
+        "settings.agent_page.llm_provider_removed",
+    );
 }
 
 fn clear_provider_key(app: &mut App, id: String) {
@@ -269,7 +286,12 @@ fn clear_provider_key(app: &mut App, id: String) {
         return;
     };
     let secrets = BTreeMap::from([(format!("llm:{id}"), String::new())]);
-    persist_agent_settings(app, settings, secrets, "Provider API key cleared.");
+    persist_agent_settings(
+        app,
+        settings,
+        secrets,
+        "settings.agent_page.provider_api_key_cleared",
+    );
 }
 
 fn reset_breakers(app: &mut App, profile_id: Option<String>) {
@@ -301,9 +323,18 @@ fn reset_breakers(app: &mut App, profile_id: Option<String>) {
         |app, _, res| match res {
             Ok(breakers) => {
                 app.scope.agent_page.breakers = breakers;
-                app.toast(Tone::Success, "Circuit breakers reset.");
+                app.toast(
+                    Tone::Success,
+                    app.text("settings.agent_page.circuit_breakers_reset"),
+                );
             }
-            Err(e) => app.toast(Tone::Danger, format!("Circuit breaker reset failed: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format(
+                    "settings.agent_page.circuit_breaker_reset_failed",
+                    &[("e", &e)],
+                ),
+            ),
         },
     );
 }
@@ -334,7 +365,12 @@ fn add_acp_agent(app: &mut App, id_hint: String, name: String, command: String, 
     app.scope.agent_page.acp_name.clear();
     app.scope.agent_page.acp_command.clear();
     app.scope.agent_page.acp_model.clear();
-    persist_agent_settings(app, settings, BTreeMap::new(), "ACP agent saved.");
+    persist_agent_settings(
+        app,
+        settings,
+        BTreeMap::new(),
+        "settings.agent_page.acp_agent_saved",
+    );
 }
 
 fn delete_acp_agent(app: &mut App, id: String) {
@@ -355,7 +391,12 @@ fn delete_acp_agent(app: &mut App, id: String) {
             .map(|a| a.id.clone())
             .unwrap_or_default();
     }
-    persist_agent_settings(app, settings, BTreeMap::new(), "ACP agent removed.");
+    persist_agent_settings(
+        app,
+        settings,
+        BTreeMap::new(),
+        "settings.agent_page.acp_agent_removed",
+    );
 }
 
 // ---- View ---------------------------------------------------------------------------------
@@ -377,39 +418,47 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
         .iter()
         .position(|id| *id == view.settings.default_provider);
     let default_picker = if providers.is_empty() {
-        text::label(t, "No providers configured")
+        text::label(t, cx.text("settings.agent_page.no_providers_configured"))
     } else {
         let ids_for_choose = provider_ids.clone();
-        ui::select("settings-agent-default-provider", "Default provider")
-            .max_w(260.0)
-            .options(providers.iter().map(|p| p.name.clone()))
-            .selected(selected_default)
-            .open(s.default_provider_open)
-            .on_open(|app: &mut App, open| app.scope.agent_page.default_provider_open = open)
-            .on_choose(move |app: &mut App, i| {
-                let Some(chosen) = ids_for_choose.get(i).cloned() else {
-                    return;
-                };
-                let Some(mut next) = app
-                    .scope
-                    .agent_page
-                    .view
-                    .as_ref()
-                    .map(|v| v.settings.clone())
-                else {
-                    return;
-                };
-                next.default_provider = chosen;
-                persist_agent_settings(app, next, BTreeMap::new(), "Default provider updated.");
-            })
-            .build(cx)
+        ui::select(
+            "settings-agent-default-provider",
+            cx.text("settings.agent_page.default_provider"),
+        )
+        .max_w(260.0)
+        .options(providers.iter().map(|p| p.name.clone()))
+        .selected(selected_default)
+        .open(s.default_provider_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.default_provider_open = open)
+        .on_choose(move |app: &mut App, i| {
+            let Some(chosen) = ids_for_choose.get(i).cloned() else {
+                return;
+            };
+            let Some(mut next) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            next.default_provider = chosen;
+            persist_agent_settings(
+                app,
+                next,
+                BTreeMap::new(),
+                "settings.agent_page.default_provider_updated",
+            );
+        })
+        .build(cx)
     };
 
     let mut list_col = col().w_full().gap(space::SM);
     if providers.is_empty() {
         list_col = list_col.child(text::label(
             t,
-            "No LLM providers configured yet. Add one below to run autonomous agent workflows.",
+            cx.text("settings.agent_page.no_llm_providers_configured_yet"),
         ));
     } else {
         for (i, prov) in providers.iter().enumerate() {
@@ -419,13 +468,20 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             let prov_edit = prov.clone();
             let del_id = prov.id.clone();
             let clear_id = prov.id.clone();
-            let detail = format!("{} at {}", prov.model, prov.base_url);
+            let detail = cx.format(
+                "settings.agent_page.at",
+                &[("model", &prov.model), ("base_url", &prov.base_url)],
+            );
 
             let mut badges = controls(cx)
                 .child(ui::tag(cx, prov.kind.label(), Tone::Neutral))
                 .child(ui::tag(
                     cx,
-                    if has_key { "Key set" } else { "No key" },
+                    if has_key {
+                        cx.text("settings.agent_page.key_set")
+                    } else {
+                        cx.text("settings.agent_page.no_key")
+                    },
                     if has_key {
                         Tone::Success
                     } else {
@@ -433,24 +489,37 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
                     },
                 ));
             if is_default {
-                badges = badges.child(ui::tag(cx, "Default", Tone::Accent));
+                badges = badges.child(ui::tag(
+                    cx,
+                    cx.text("settings.agent_page.default"),
+                    Tone::Accent,
+                ));
             }
             if prov.fallback {
-                badges = badges.child(ui::tag(cx, "Fallback", Tone::Warning));
+                badges = badges.child(ui::tag(
+                    cx,
+                    cx.text("settings.agent_page.fallback"),
+                    Tone::Warning,
+                ));
             }
 
             let mut actions = ui::controls(
                 cx,
                 [
-                    ui::button(cx, &format!("settings-prov-edit-{i}"), "Edit", Kind::Ghost)
-                        .on_press(move |app: &mut App, _| {
-                            app.scope.agent_page.open_edit_provider(&prov_edit);
-                        })
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        &format!("settings-prov-edit-{i}"),
+                        cx.text("settings.agent_page.edit"),
+                        Kind::Ghost,
+                    )
+                    .on_press(move |app: &mut App, _| {
+                        app.scope.agent_page.open_edit_provider(&prov_edit);
+                    })
+                    .build(cx),
                     ui::icon_button(
                         cx,
                         &format!("settings-prov-del-{i}"),
-                        "Remove provider",
+                        cx.text("settings.agent_page.remove_provider"),
                         Builtin::Trash,
                     )
                     .on_press(move |app: &mut App, _| delete_provider(app, del_id.clone()))
@@ -464,7 +533,7 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
                         ui::button(
                             cx,
                             &format!("settings-prov-clear-key-{i}"),
-                            "Clear key",
+                            cx.text("settings.agent_page.clear_key"),
                             Kind::Ghost,
                         )
                         .on_press(move |app: &mut App, _| clear_provider_key(app, clear_id.clone()))
@@ -514,9 +583,9 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             .child(text::body_strong(
                 t,
                 if s.edit_provider_id.is_some() {
-                    "Edit provider"
+                    cx.text("settings.agent_page.edit_provider")
                 } else {
-                    "Add LLM provider"
+                    cx.text("settings.agent_page.add_llm_provider")
                 },
             ))
             .child(
@@ -525,77 +594,108 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
                         ui::field(
                             cx,
                             "settings-prov-name",
-                            "Provider name",
+                            cx.text("settings.agent_page.provider_name"),
                             s.prov_name.clone(),
                         )
-                        .placeholder("OpenAI / Ollama")
+                        .placeholder(cx.text("settings.agent_page.openai_ollama"))
                         .on_change(|app: &mut App, _, v| app.scope.agent_page.prov_name = v)
                         .build(cx)
                         .w(200.0),
                     )
                     .child(
-                        ui::select("settings-prov-kind", "Provider API")
-                            .options(LLM_KINDS.iter().map(|(_, l)| *l))
-                            .selected(Some(kind_idx))
-                            .open(s.provider_kind_open)
-                            .on_open(|app: &mut App, open| {
-                                app.scope.agent_page.provider_kind_open = open;
-                            })
-                            .on_choose(|app: &mut App, i| {
-                                if let Some(&(kind, _)) = LLM_KINDS.get(i) {
-                                    app.scope.agent_page.prov_kind = Some(kind);
-                                }
-                            })
-                            .build(cx),
+                        ui::select(
+                            "settings-prov-kind",
+                            cx.text("settings.agent_page.provider_api"),
+                        )
+                        .options(LLM_KINDS.iter().map(|(_, l)| *l))
+                        .selected(Some(kind_idx))
+                        .open(s.provider_kind_open)
+                        .on_open(|app: &mut App, open| {
+                            app.scope.agent_page.provider_kind_open = open;
+                        })
+                        .on_choose(|app: &mut App, i| {
+                            if let Some(&(kind, _)) = LLM_KINDS.get(i) {
+                                app.scope.agent_page.prov_kind = Some(kind);
+                            }
+                        })
+                        .build(cx),
                     )
                     .child(
-                        ui::field(cx, "settings-prov-model", "Model", s.prov_model.clone())
-                            .placeholder("gpt-4o-mini")
-                            .on_change(|app: &mut App, _, v| app.scope.agent_page.prov_model = v)
-                            .build(cx)
-                            .w(180.0),
+                        ui::field(
+                            cx,
+                            "settings-prov-model",
+                            cx.text("settings.agent_page.model"),
+                            s.prov_model.clone(),
+                        )
+                        .placeholder("gpt-4o-mini")
+                        .on_change(|app: &mut App, _, v| app.scope.agent_page.prov_model = v)
+                        .build(cx)
+                        .w(180.0),
                     ),
             )
             .child(
-                ui::field(cx, "settings-prov-url", "Base URL", s.prov_base_url.clone())
-                    .placeholder("https://api.openai.com/v1/chat/completions")
-                    .on_change(|app: &mut App, _, v| app.scope.agent_page.prov_base_url = v)
-                    .build(cx)
-                    .w_full(),
+                ui::field(
+                    cx,
+                    "settings-prov-url",
+                    cx.text("settings.agent_page.base_url"),
+                    s.prov_base_url.clone(),
+                )
+                .placeholder("https://api.openai.com/v1/chat/completions")
+                .on_change(|app: &mut App, _, v| app.scope.agent_page.prov_base_url = v)
+                .build(cx)
+                .w_full(),
             )
             .child(
-                ui::field(cx, "settings-prov-key", "API key", s.prov_api_key.clone())
-                    .placeholder("sk-… (saved owner-only 0600)")
-                    .on_change(|app: &mut App, _, v| app.scope.agent_page.prov_api_key = v)
-                    .on_submit(|app: &mut App, _| save_provider_form(app))
-                    .build(cx)
-                    .w_full(),
+                ui::field(
+                    cx,
+                    "settings-prov-key",
+                    cx.text("settings.agent_page.api_key"),
+                    s.prov_api_key.clone(),
+                )
+                .placeholder(cx.text("settings.agent_page.sk_saved_owner_only_0600"))
+                .on_change(|app: &mut App, _, v| app.scope.agent_page.prov_api_key = v)
+                .on_submit(|app: &mut App, _| save_provider_form(app))
+                .build(cx)
+                .w_full(),
             )
             .child(
                 controls(cx)
                     .child(
-                        ui::switch("settings-prov-fallback", "Use as failover backup")
-                            .on(s.prov_fallback)
-                            .on_change(|app: &mut App, _, on| {
-                                app.scope.agent_page.prov_fallback = on;
-                            })
-                            .build(cx),
+                        ui::switch(
+                            "settings-prov-fallback",
+                            cx.text("settings.agent_page.use_as_failover_backup"),
+                        )
+                        .on(s.prov_fallback)
+                        .on_change(|app: &mut App, _, on| {
+                            app.scope.agent_page.prov_fallback = on;
+                        })
+                        .build(cx),
                     )
                     .child(el().grow(1.0))
                     .child(
                         ui::button_row("settings-prov-actions")
-                            .button("settings-prov-cancel", "Cancel", Kind::Ghost, |b| {
-                                b.on_press(|app: &mut App, _| {
-                                    app.scope.agent_page.reset_provider_editor();
-                                })
-                            })
-                            .button("settings-prov-save", "Save provider", Kind::Primary, {
-                                let saving = s.saving;
-                                move |b| {
-                                    b.loading(saving)
-                                        .on_press(|app: &mut App, _| save_provider_form(app))
-                                }
-                            })
+                            .button(
+                                "settings-prov-cancel",
+                                cx.text("settings.agent_page.cancel"),
+                                Kind::Ghost,
+                                |b| {
+                                    b.on_press(|app: &mut App, _| {
+                                        app.scope.agent_page.reset_provider_editor();
+                                    })
+                                },
+                            )
+                            .button(
+                                "settings-prov-save",
+                                cx.text("settings.agent_page.save_provider"),
+                                Kind::Primary,
+                                {
+                                    let saving = s.saving;
+                                    move |b| {
+                                        b.loading(saving)
+                                            .on_press(|app: &mut App, _| save_provider_form(app))
+                                    }
+                                },
+                            )
                             .build(cx),
                     ),
             );
@@ -603,10 +703,15 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
     } else {
         list_col = list_col.child(
             row().child(
-                ui::button(cx, "settings-prov-add", "Add provider", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| app.scope.agent_page.open_new_provider())
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "settings-prov-add",
+                    cx.text("settings.agent_page.add_provider"),
+                    Kind::Quiet,
+                )
+                .icon(Builtin::Plus)
+                .on_press(|app: &mut App, _| app.scope.agent_page.open_new_provider())
+                .build(cx),
             ),
         );
     }
@@ -616,18 +721,18 @@ fn providers_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -
             cx,
             size,
             "settings-row-agent-default-provider",
-            "Default provider",
-            "The model the autonomous agent and side questions use.",
+            cx.text("settings.agent_page.default_provider"),
+            cx.text("settings.agent_page.model_autonomous_agent_and_side"),
             default_picker,
         ),
         Row::stacked(
             cx,
             "settings-row-agent-providers",
-            "Providers",
-            "Where the models run. Settings are saved in ~/.penta/agent-settings.json; API keys are kept apart in owner-only storage.",
+            cx.text("settings.agent_page.providers"),
+            cx.text("settings.agent_page.where_models_run_settings_are"),
             list_col,
         )
-        .also("LLM openai anthropic ollama api key base url model failover fallback"),
+        .also(cx.text("settings.agent_page.llm_openai_anthropic_ollama_api")),
     ]
 }
 
@@ -638,7 +743,10 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
 
     let mut body = col().w_full().gap(space::SM);
     if breakers.is_empty() {
-        body = body.child(text::label(t, "No provider circuit breakers tracked."));
+        body = body.child(text::label(
+            t,
+            cx.text("settings.agent_page.no_provider_circuit_breakers_tracked"),
+        ));
     } else {
         for (i, b) in breakers.iter().enumerate() {
             let id_reset = b.profile_id.clone();
@@ -660,7 +768,11 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
                     .align(Align::Center)
                     .child(ui::tag(
                         cx,
-                        if b.is_open { "Open" } else { "Closed" },
+                        if b.is_open {
+                            cx.text("settings.agent_page.open")
+                        } else {
+                            cx.text("settings.agent_page.closed")
+                        },
                         if b.is_open {
                             Tone::Danger
                         } else {
@@ -679,7 +791,7 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
                         ui::button(
                             cx,
                             &format!("settings-breaker-reset-{i}"),
-                            "Reset",
+                            cx.text("settings.agent_page.reset"),
                             Kind::Ghost,
                         )
                         .disabled(!b.is_open && b.trip_count == 0 && b.consecutive_failures == 0)
@@ -695,7 +807,7 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
                 ui::button(
                     cx,
                     "settings-breakers-reset-all",
-                    "Reset all breakers",
+                    cx.text("settings.agent_page.reset_all_breakers"),
                     Kind::Quiet,
                 )
                 .icon(Builtin::Refresh)
@@ -708,8 +820,8 @@ fn breakers_section(app: &App, cx: &Cx) -> Row<App> {
     Row::stacked(
         cx,
         "settings-row-agent-breakers",
-        "Circuit breakers",
-        "A provider that keeps failing with rate limit or auth errors rests for 1, then 5, then 30 minutes while the others take over.",
+        cx.text("settings.agent_page.circuit_breakers"),
+        cx.text("settings.agent_page.provider_that_keeps_failing_with"),
         body,
     )
 }
@@ -725,44 +837,58 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
         .iter()
         .position(|id| *id == view.settings.default_acp_agent);
     let acp_picker = if agents.is_empty() {
-        text::label(t, "No ACP agents configured")
+        text::label(t, cx.text("settings.agent_page.no_acp_agents_configured"))
     } else {
         let ids_for_choose = agent_ids.clone();
-        ui::select("settings-agent-default-acp", "Default ACP agent")
-            .max_w(260.0)
-            .options(agents.iter().map(|a| a.name.clone()))
-            .selected(selected_acp)
-            .open(s.default_acp_open)
-            .on_open(|app: &mut App, open| app.scope.agent_page.default_acp_open = open)
-            .on_choose(move |app: &mut App, i| {
-                let Some(chosen) = ids_for_choose.get(i).cloned() else {
-                    return;
-                };
-                let Some(mut next) = app
-                    .scope
-                    .agent_page
-                    .view
-                    .as_ref()
-                    .map(|v| v.settings.clone())
-                else {
-                    return;
-                };
-                next.default_acp_agent = chosen;
-                persist_agent_settings(app, next, BTreeMap::new(), "Default ACP agent updated.");
-            })
-            .build(cx)
+        ui::select(
+            "settings-agent-default-acp",
+            cx.text("settings.agent_page.default_acp_agent"),
+        )
+        .max_w(260.0)
+        .options(agents.iter().map(|a| a.name.clone()))
+        .selected(selected_acp)
+        .open(s.default_acp_open)
+        .on_open(|app: &mut App, open| app.scope.agent_page.default_acp_open = open)
+        .on_choose(move |app: &mut App, i| {
+            let Some(chosen) = ids_for_choose.get(i).cloned() else {
+                return;
+            };
+            let Some(mut next) = app
+                .scope
+                .agent_page
+                .view
+                .as_ref()
+                .map(|v| v.settings.clone())
+            else {
+                return;
+            };
+            next.default_acp_agent = chosen;
+            persist_agent_settings(
+                app,
+                next,
+                BTreeMap::new(),
+                "settings.agent_page.default_acp_agent_updated",
+            );
+        })
+        .build(cx)
     };
 
     let mut body = col().w_full().gap(space::SM);
     if agents.is_empty() {
-        body = body.child(text::label(t, "No external ACP adapters configured."));
+        body = body.child(text::label(
+            t,
+            cx.text("settings.agent_page.no_external_acp_adapters_configured"),
+        ));
     } else {
         for (i, ag) in agents.iter().enumerate() {
             let del_id = ag.id.clone();
             let detail = if ag.model.is_empty() {
                 ag.command.clone()
             } else {
-                format!("{}, model {}", ag.command, ag.model)
+                cx.format(
+                    "settings.agent_page.model_2",
+                    &[("command", &ag.command), ("model", &ag.model)],
+                )
             };
             body = body.child(
                 row()
@@ -782,7 +908,7 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
                         ui::icon_button(
                             cx,
                             &format!("settings-acp-del-{i}"),
-                            "Remove ACP agent",
+                            cx.text("settings.agent_page.remove_acp_agent"),
                             Builtin::Trash,
                         )
                         .on_press(move |app: &mut App, _| delete_acp_agent(app, del_id.clone()))
@@ -794,13 +920,16 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
 
     // Detected presets list (omp, claude_code, codex, copilot, gemini)
     let mut presets_col = col().w_full().gap(space::XS);
-    presets_col = presets_col.child(text::caption(t, "Detected ACP presets"));
+    presets_col = presets_col.child(text::caption(
+        t,
+        cx.text("settings.agent_page.detected_acp_presets"),
+    ));
     for (i, det) in view.detected.iter().enumerate() {
         let already = agents.iter().any(|a| a.id == det.preset);
         let (badge_label, badge_tone) = match (&det.command, already) {
-            (_, true) => ("Added", Tone::Success),
-            (Some(_), false) => ("Ready", Tone::Accent),
-            (None, false) => ("Not found", Tone::Neutral),
+            (_, true) => (cx.text("settings.agent_page.added"), Tone::Success),
+            (Some(_), false) => (cx.text("settings.agent_page.ready"), Tone::Accent),
+            (None, false) => (cx.text("settings.agent_page.not_found"), Tone::Neutral),
         };
         let subtitle = det
             .command
@@ -831,7 +960,7 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
                 ui::button(
                     cx,
                     &format!("settings-acp-preset-add-{i}"),
-                    "Add",
+                    cx.text("settings.agent_page.add"),
                     Kind::Quiet,
                 )
                 .on_press(move |app: &mut App, _| {
@@ -858,52 +987,75 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
             .gap(tk.gap)
             .radius(tk.radius.control)
             .fill(ui::color::well(t))
-            .child(text::body_strong(t, "Add custom ACP agent"))
+            .child(text::body_strong(
+                t,
+                cx.text("settings.agent_page.add_custom_acp_agent"),
+            ))
             .child(
                 controls(cx)
                     .child(
-                        ui::field(cx, "settings-acp-name", "Agent name", s.acp_name.clone())
-                            .placeholder("Custom adapter")
-                            .on_change(|app: &mut App, _, v| app.scope.agent_page.acp_name = v)
-                            .build(cx)
-                            .w(200.0),
+                        ui::field(
+                            cx,
+                            "settings-acp-name",
+                            cx.text("settings.agent_page.agent_name"),
+                            s.acp_name.clone(),
+                        )
+                        .placeholder(cx.text("settings.agent_page.custom_adapter"))
+                        .on_change(|app: &mut App, _, v| app.scope.agent_page.acp_name = v)
+                        .build(cx)
+                        .w(200.0),
                     )
                     .child(
                         ui::field(
                             cx,
                             "settings-acp-model",
-                            "Default model",
+                            cx.text("settings.agent_page.default_model"),
                             s.acp_model.clone(),
                         )
-                        .placeholder("Optional")
+                        .placeholder(cx.text("settings.agent_page.optional"))
                         .on_change(|app: &mut App, _, v| app.scope.agent_page.acp_model = v)
                         .build(cx)
                         .w(180.0),
                     ),
             )
             .child(
-                ui::field(cx, "settings-acp-cmd", "Command", s.acp_command.clone())
-                    .placeholder("omp --mode acp")
-                    .on_change(|app: &mut App, _, v| app.scope.agent_page.acp_command = v)
-                    .build(cx)
-                    .w_full(),
+                ui::field(
+                    cx,
+                    "settings-acp-cmd",
+                    cx.text("settings.agent_page.command"),
+                    s.acp_command.clone(),
+                )
+                .placeholder(cx.text("settings.agent_page.omp_mode_acp"))
+                .on_change(|app: &mut App, _, v| app.scope.agent_page.acp_command = v)
+                .build(cx)
+                .w_full(),
             )
             .child(
                 controls(cx).child(el().grow(1.0)).child(
                     ui::button_row("settings-acp-actions")
-                        .button("settings-acp-cancel", "Cancel", Kind::Ghost, |b| {
-                            b.on_press(|app: &mut App, _| {
-                                app.scope.agent_page.acp_form_open = false;
-                            })
-                        })
-                        .button("settings-acp-save", "Add agent", Kind::Primary, |b| {
-                            b.on_press(|app: &mut App, _| {
-                                let name = app.scope.agent_page.acp_name.clone();
-                                let cmd = app.scope.agent_page.acp_command.clone();
-                                let model = app.scope.agent_page.acp_model.clone();
-                                add_acp_agent(app, name.clone(), name, cmd, model);
-                            })
-                        })
+                        .button(
+                            "settings-acp-cancel",
+                            cx.text("settings.agent_page.cancel"),
+                            Kind::Ghost,
+                            |b| {
+                                b.on_press(|app: &mut App, _| {
+                                    app.scope.agent_page.acp_form_open = false;
+                                })
+                            },
+                        )
+                        .button(
+                            "settings-acp-save",
+                            cx.text("settings.agent_page.add_agent"),
+                            Kind::Primary,
+                            |b| {
+                                b.on_press(|app: &mut App, _| {
+                                    let name = app.scope.agent_page.acp_name.clone();
+                                    let cmd = app.scope.agent_page.acp_command.clone();
+                                    let model = app.scope.agent_page.acp_model.clone();
+                                    add_acp_agent(app, name.clone(), name, cmd, model);
+                                })
+                            },
+                        )
                         .build(cx),
                 ),
             );
@@ -914,7 +1066,7 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
                 ui::button(
                     cx,
                     "settings-acp-add-custom",
-                    "Add custom agent",
+                    cx.text("settings.agent_page.add_custom_agent"),
                     Kind::Quiet,
                 )
                 .icon(Builtin::Plus)
@@ -929,18 +1081,18 @@ fn acp_section(app: &App, cx: &Cx, size: Size, view: &AgentSettingsView) -> Vec<
             cx,
             size,
             "settings-row-agent-default-acp",
-            "Default ACP agent",
-            "The coding or pentest tool the Agent pane's bridge starts.",
+            cx.text("settings.agent_page.default_acp_agent"),
+            cx.text("settings.agent_page.coding_or_pentest_tool_agent"),
             acp_picker,
         ),
         Row::stacked(
             cx,
             "settings-row-agent-acp",
-            "ACP agents",
-            "Tools that speak the Agent Client Protocol, found on your login PATH and started without a shell.",
+            cx.text("settings.agent_page.acp_agents"),
+            cx.text("settings.agent_page.tools_that_speak_agent_client"),
             body,
         )
-        .also("Claude Code Codex Gemini Copilot omp adapter preset"),
+        .also(cx.text("settings.agent_page.claude_code_codex_gemini_copilot")),
     ]
 }
 
@@ -950,9 +1102,13 @@ pub(super) fn model_rows(app: &App, cx: &Cx, size: Size) -> Vec<Row<App>> {
         return vec![Row::stacked(
             cx,
             "settings-row-agent-providers",
-            "Providers",
-            "Where the models run.",
-            text::label(cx.theme(), "Reading the agent settings…").key("settings-agent-loading"),
+            cx.text("settings.agent_page.providers"),
+            cx.text("settings.agent_page.where_models_run"),
+            text::label(
+                cx.theme(),
+                cx.text("settings.agent_page.reading_agent_settings"),
+            )
+            .key("settings-agent-loading"),
         )];
     };
     let mut rows = providers_section(app, cx, size, view);

@@ -46,7 +46,10 @@ pub(super) fn save(app: &mut App, act: &mut weft::Act) {
     app.shell.rendering_prefs = prefs.clone();
     app.apply_rendering(act);
     app.scope.rendering.saved = Some(prefs);
-    app.toast(Tone::Success, "Rendering settings saved.");
+    app.toast(
+        Tone::Success,
+        app.text("settings.rendering.rendering_settings_saved"),
+    );
 }
 
 pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
@@ -298,8 +301,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "render-fps-cap",
-                label: "Frame rate limit",
-                help: "Cap rendered frames per second to reduce power draw on battery.",
+                label: cx.text("settings.rendering.frame_rate_limit"),
+                help: cx.text("settings.rendering.cap_rendered_frames_per_second"),
             },
             &FrameRateCap::ALL.map(|c| (c, c.label())),
             p.frame_rate_cap,
@@ -308,8 +311,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "render-vsync",
-            "VSync",
-            "Synchronize frame presentation with the display's refresh cycle.",
+            cx.text("settings.rendering.vsync"),
+            cx.text("settings.rendering.synchronize_frame_presentation_with"),
             p.vsync,
             |s: &mut App, _, on| s.scope.rendering.prefs.vsync = on,
         ),
@@ -320,15 +323,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-render-code-font",
-            "Code font family",
-            "Monospace font used for terminals, editors, and disassembly (blank uses default).",
+            cx.text("settings.rendering.code_font_family"),
+            cx.text("settings.rendering.monospace_font_used_for_terminals"),
             ui::field(
                 cx,
                 "settings-render-code-font",
-                "Code font",
+                cx.text("settings.rendering.code_font"),
                 p.code_font_family.clone(),
             )
-            .placeholder("JetBrains Mono")
+            .placeholder(cx.text("settings.rendering.jetbrains_mono"))
             .on_change(|s: &mut App, _, v| s.scope.rendering.prefs.code_font_family = v)
             .build(cx)
             .w(200.0),
@@ -336,8 +339,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "render-ligatures",
-            "Font ligatures",
-            "Render programming ligatures in editors and terminals when supported by the font.",
+            cx.text("settings.rendering.font_ligatures"),
+            cx.text("settings.rendering.render_programming_ligatures_in_edit"),
             p.font_ligatures,
             |s: &mut App, _, on| s.scope.rendering.prefs.font_ligatures = on,
         ),
@@ -345,16 +348,16 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-render-line-height",
-            "Line height",
-            "Vertical line spacing multiplier for code and terminal rows.",
+            cx.text("settings.rendering.line_height"),
+            cx.text("settings.rendering.vertical_line_spacing_multiplier_for"),
             line_h,
         ),
         Row::auto(
             cx,
             size,
             "settings-row-render-cell-width",
-            "Cell width",
-            "Horizontal glyph cell width scale in monospace grids.",
+            cx.text("settings.rendering.cell_width"),
+            cx.text("settings.rendering.horizontal_glyph_cell_width_scale"),
             cell_w,
         ),
     ];
@@ -364,40 +367,40 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-render-opacity",
-            "Pane opacity",
-            "How opaque pane backgrounds are behind text and tables.",
+            cx.text("settings.rendering.pane_opacity"),
+            cx.text("settings.rendering.how_opaque_pane_backgrounds_are"),
             opacity,
         ),
         Row::auto(
             cx,
             size,
             "settings-row-render-frost",
-            "Surface frost blur",
-            "Backdrop blur strength on menus, popovers, and translucent panes.",
+            cx.text("settings.rendering.surface_frost_blur"),
+            cx.text("settings.rendering.backdrop_blur_strength_on_menus"),
             frost,
         ),
         Row::auto(
             cx,
             size,
             "settings-row-render-contrast",
-            "Contrast",
-            "Global display contrast adjustment.",
+            cx.text("settings.rendering.contrast"),
+            cx.text("settings.rendering.global_display_contrast_adjustment"),
             contrast,
         ),
         Row::auto(
             cx,
             size,
             "settings-row-render-saturation",
-            "Saturation",
-            "Global display color saturation adjustment.",
+            cx.text("settings.rendering.saturation"),
+            cx.text("settings.rendering.global_display_color_saturation_adju"),
             saturation,
         ),
         Row::auto(
             cx,
             size,
             "settings-row-render-gamma",
-            "Gamma",
-            "Gamma curve adjustment for mid-tone legibility.",
+            cx.text("settings.rendering.gamma"),
+            cx.text("settings.rendering.gamma_curve_adjustment_for_mid"),
             gamma,
         ),
     ];
@@ -409,8 +412,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "render-cursor-shape",
-                label: "Cursor shape",
-                help: "Default cursor geometry in terminal and code editors.",
+                label: cx.text("settings.rendering.cursor_shape"),
+                help: cx.text("settings.rendering.default_cursor_geometry_in_terminal"),
             },
             &CursorShape::ALL.map(|c| (c, c.label())),
             p.cursor_shape,
@@ -419,32 +422,32 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "render-cursor-blink",
-            "Cursor blink",
-            "Blink the cursor while a terminal or editor holds focus.",
+            cx.text("settings.rendering.cursor_blink"),
+            cx.text("settings.rendering.blink_cursor_while_terminal_or"),
             p.cursor_blink,
             |s: &mut App, _, on| s.scope.rendering.prefs.cursor_blink = on,
         ),
         page::switch(
             cx,
             "render-smooth-blink",
-            "Smooth cursor blink",
-            "Fade the cursor smoothly instead of hard on/off toggling.",
+            cx.text("settings.rendering.smooth_cursor_blink"),
+            cx.text("settings.rendering.fade_cursor_smoothly_instead_of"),
             p.smooth_blink,
             |s: &mut App, _, on| s.scope.rendering.prefs.smooth_blink = on,
         ),
         page::switch(
             cx,
             "render-smooth-scroll",
-            "Smooth scrolling",
-            "Ease mouse-wheel and trackpad scroll steps across lists and terminals.",
+            cx.text("settings.rendering.smooth_scrolling"),
+            cx.text("settings.rendering.ease_mouse_wheel_and_trackpad"),
             p.smooth_scrolling,
             |s: &mut App, _, on| s.scope.rendering.prefs.smooth_scrolling = on,
         ),
         page::switch(
             cx,
             "render-elastic",
-            "Elastic overscroll",
-            "Stretch and spring back when scrolling past the top or bottom edge.",
+            cx.text("settings.rendering.elastic_overscroll"),
+            cx.text("settings.rendering.stretch_and_spring_back_when"),
             p.elastic_overscroll,
             |s: &mut App, _, on| s.scope.rendering.prefs.elastic_overscroll = on,
         ),
@@ -452,8 +455,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx,
             size,
             "settings-row-render-scroll-speed",
-            "Scroll speed",
-            "Multiplier applied to wheel and trackpad scroll distances.",
+            cx.text("settings.rendering.scroll_speed"),
+            cx.text("settings.rendering.multiplier_applied_to_wheel_and"),
             scroll_speed,
         ),
     ];
@@ -462,8 +465,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         page::switch(
             cx,
             "render-hud-stats",
-            "Frame rendering stats overlay",
-            "Show live frame rate and frame time in the top-right corner of the window.",
+            cx.text("settings.rendering.frame_rendering_stats_overlay"),
+            cx.text("settings.rendering.show_live_frame_rate_and"),
             p.show_frame_stats_hud,
             |s: &mut App, _, on| s.scope.rendering.prefs.show_frame_stats_hud = on,
         ),
@@ -473,8 +476,8 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             size,
             Named {
                 base: "render-emulate-media",
-                label: "Emulate media feature",
-                help: "Override color scheme or reduced-motion queries immediately.",
+                label: cx.text("settings.rendering.emulate_media_feature"),
+                help: cx.text("settings.rendering.override_color_scheme_or_reduced"),
             },
             &MediaEmulation::ALL.map(|m| (m, m.label())),
             p.emulate_media,
@@ -483,11 +486,23 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     ];
 
     vec![
-        Group::new("Frame and GPU pipeline", pipeline),
-        Group::new("Typography and rasterization", typography),
-        Group::new("Surfaces and color", surfaces),
-        Group::new("Cursor and scrolling", cursor_scroll),
-        Group::new("Debug overlays and emulation", debug_overlays),
+        Group::new(
+            cx.text("settings.rendering.frame_and_gpu_pipeline"),
+            pipeline,
+        ),
+        Group::new(
+            cx.text("settings.rendering.typography_and_rasterization"),
+            typography,
+        ),
+        Group::new(cx.text("settings.rendering.surfaces_and_color"), surfaces),
+        Group::new(
+            cx.text("settings.rendering.cursor_and_scrolling"),
+            cursor_scroll,
+        ),
+        Group::new(
+            cx.text("settings.rendering.debug_overlays_and_emulation"),
+            debug_overlays,
+        ),
     ]
 }
 
@@ -501,7 +516,7 @@ pub(super) fn reset_button(app: &App, cx: &Cx) -> El<App> {
     ui::button(
         cx,
         "settings-rendering-reset",
-        "Reset rendering",
+        cx.text("settings.rendering.reset_rendering"),
         Kind::Quiet,
     )
     .disabled(app.scope.rendering.prefs == RenderingPrefs::default())

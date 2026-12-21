@@ -20,12 +20,12 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     vec![
         browser_group(app, cx, size),
         Group::new(
-            "Start-up",
+            cx.text("settings.general.start_up"),
             vec![page::switch(
                 cx,
                 "restore-tabs",
-                "Reopen tabs",
-                "Open the tabs the workspace had when you closed it. Off starts with one HTTP History tab.",
+                cx.text("settings.general.reopen_tabs"),
+                cx.text("settings.general.open_tabs_workspace_had_when"),
                 app.shell.appearance.restore_tabs,
                 |s: &mut App, act, on| change(s, act, |ap| ap.restore_tabs = on),
             )],
@@ -37,7 +37,13 @@ pub(super) fn load_browsers(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.spawn(host.testing_browsers(), |app, _, result| match result {
         Ok(view) => app.scope.browsers = Some(view),
-        Err(e) => app.toast(Tone::Danger, format!("Browsers could not be listed: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format(
+                "settings.general.browsers_could_not_be_listed",
+                &[("e", &e)],
+            ),
+        ),
     });
 }
 
@@ -60,31 +66,28 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
     let tk = Tokens::of(t);
     let Some(view) = &app.scope.browsers else {
         return Group::new(
-            "Testing browser",
+            cx.text("settings.general.testing_browser"),
             vec![Row::inline(
                 cx,
                 "settings-row-browser",
-                "Browser",
-                "The browser Open browser starts.",
-                text::label(t, "Looking for browsers…"),
+                cx.text("settings.general.browser"),
+                cx.text("settings.general.browser_open_browser_starts"),
+                text::label(t, cx.text("settings.general.looking_for_browsers")),
             )],
         )
         .notes([BROWSER_NOTE]);
     };
     if view.browsers.is_empty() {
         return Group::new(
-            "Testing browser",
+            cx.text("settings.general.testing_browser"),
             vec![Row::stacked(
                 cx,
                 "settings-row-browser",
-                "Browser",
-                "The browser Open browser starts.",
-                text::label(
-                    t,
-                    "No Chrome, Chromium, Edge or Brave found. Install one, or point another browser at the proxy and trust the CA certificate.",
-                )
-                .key("settings-browser-none")
-                .max_lines(3),
+                cx.text("settings.general.browser"),
+                cx.text("settings.general.browser_open_browser_starts"),
+                text::label(t, cx.text("settings.general.no_chrome_chromium_edge_or"))
+                    .key("settings-browser-none")
+                    .max_lines(3),
             )],
         )
         .notes([BROWSER_NOTE]);
@@ -97,45 +100,48 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
     let first = view.browsers.first().map_or("none", |b| b.name.as_str());
     let p = prefs.clone();
     let choose_ids = ids.clone();
-    let select = ui::select("settings-browser", "Testing browser")
-        .max_w(240.0)
-        .option(format!("Automatic ({first})"))
-        .options(view.browsers.iter().map(|b| {
-            if b.for_testing {
-                format!("{} (testing build)", b.name)
-            } else {
-                b.name.clone()
-            }
-        }))
-        .selected(ids.iter().position(|id| *id == prefs.browser))
-        .open(app.scope.browser_open)
-        .on_open(|s: &mut App, open| s.scope.browser_open = open)
-        .on_choose(move |s: &mut App, i| {
-            let Some(id) = choose_ids.get(i) else { return };
-            let has_profile = s
-                .scope
-                .browsers
-                .as_ref()
-                .and_then(|v| {
-                    v.browsers
-                        .iter()
-                        .find(|b| b.id == *id)
-                        .or_else(|| v.browsers.first())
-                })
-                .is_some_and(|b| b.user_data_dir.is_some());
-            save_browser_prefs(
-                s,
-                BrowserPrefs {
-                    browser: id.clone(),
-                    profile_mode: if has_profile {
-                        p.profile_mode
-                    } else {
-                        ProfileMode::Isolated
-                    },
-                    profile_directory: String::new(),
+    let select = ui::select(
+        "settings-browser",
+        cx.text("settings.general.testing_browser"),
+    )
+    .max_w(240.0)
+    .option(cx.format("settings.general.automatic", &[("first", &first)]))
+    .options(view.browsers.iter().map(|b| {
+        if b.for_testing {
+            cx.format("settings.general.testing_build", &[("name", &b.name)])
+        } else {
+            b.name.clone()
+        }
+    }))
+    .selected(ids.iter().position(|id| *id == prefs.browser))
+    .open(app.scope.browser_open)
+    .on_open(|s: &mut App, open| s.scope.browser_open = open)
+    .on_choose(move |s: &mut App, i| {
+        let Some(id) = choose_ids.get(i) else { return };
+        let has_profile = s
+            .scope
+            .browsers
+            .as_ref()
+            .and_then(|v| {
+                v.browsers
+                    .iter()
+                    .find(|b| b.id == *id)
+                    .or_else(|| v.browsers.first())
+            })
+            .is_some_and(|b| b.user_data_dir.is_some());
+        save_browser_prefs(
+            s,
+            BrowserPrefs {
+                browser: id.clone(),
+                profile_mode: if has_profile {
+                    p.profile_mode
+                } else {
+                    ProfileMode::Isolated
                 },
-            );
-        });
+                profile_directory: String::new(),
+            },
+        );
+    });
     let pick = row()
         .gap(tk.gap)
         .align(Align::Center)
@@ -144,7 +150,7 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
             ui::icon_button(
                 cx,
                 "settings-browser-refresh",
-                "Look for browsers again",
+                cx.text("settings.general.look_for_browsers_again"),
                 weft::Builtin::Refresh,
             )
             .on_press(|s: &mut App, _| load_browsers(s))
@@ -155,11 +161,14 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
     let p = prefs.clone();
     let radio = ui::radio_group(
         "settings-profile",
-        "Browser profile",
+        cx.text("settings.general.browser_profile"),
         [
-            Choice::new("Isolated testing profile (recommended)"),
-            Choice::new(format!("My {name} profile (logins, cookies, extensions)"))
-                .disabled(!personal_ok),
+            Choice::new(cx.text("settings.general.isolated_testing_profile_recommended")),
+            Choice::new(cx.format(
+                "settings.general.my_profile_logins_cookies_extensions",
+                &[("name", &name)],
+            ))
+            .disabled(!personal_ok),
         ],
     )
     .selected(Some(match prefs.profile_mode {
@@ -179,7 +188,7 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
     let mut profile = col().w_full().gap(tk.block).child(radio);
     let mut notes = vec![BROWSER_NOTE.to_string()];
     if let Some(b) = &chosen {
-        notes.push(format!("Found at {}.", b.path));
+        notes.push(cx.format("settings.general.found_at", &[("path", &b.path)]));
     }
     if prefs.profile_mode == ProfileMode::Personal
         && let Some(b) = &chosen
@@ -188,14 +197,14 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
         if b.profiles.len() > 1 {
             let dirs: Vec<String> = b.profiles.iter().map(|p| p.directory.clone()).collect();
             let now = if prefs.profile_directory.is_empty() {
-                "Default".to_string()
+                cx.text("settings.general.default").to_string()
             } else {
                 prefs.profile_directory.clone()
             };
             let p = prefs.clone();
             let at = dirs.iter().position(|d| *d == now);
             line = line.child(
-                ui::select("settings-profile-dir", "Profile")
+                ui::select("settings-profile-dir", cx.text("settings.general.profile"))
                     .options(b.profiles.iter().map(|p| p.name.clone()))
                     .selected(at)
                     .open(app.scope.profile_open)
@@ -225,21 +234,21 @@ fn browser_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
         profile = profile.child(line);
     }
     Group::new(
-        "Testing browser",
+        cx.text("settings.general.testing_browser"),
         vec![
             Row::auto(
                 cx,
                 size,
                 "settings-row-browser",
-                "Browser",
-                "The browser Open browser starts.",
+                cx.text("settings.general.browser"),
+                cx.text("settings.general.browser_open_browser_starts"),
                 pick,
             ),
             Row::stacked(
                 cx,
                 "settings-row-profile",
-                "Browser profile",
-                "Whether the browser uses a clean profile of its own or yours.",
+                cx.text("settings.general.browser_profile"),
+                cx.text("settings.general.whether_browser_uses_clean_profile"),
                 profile,
             ),
         ],

@@ -39,7 +39,7 @@ fn save_listener(app: &mut App) {
     let Ok(port) = app.scope.port_input.trim().parse::<u16>() else {
         app.toast(
             Tone::Danger,
-            "Listener not saved: the port must be a number from 1 to 65535.",
+            app.text("settings.network.listener_not_saved_port_must"),
         );
         return;
     };
@@ -55,13 +55,22 @@ fn save_listener(app: &mut App) {
                 app.scope.bind_input = addr.ip().to_string();
                 app.scope.port_input = addr.port().to_string();
                 let msg = if app.proxy_addr.is_some() {
-                    format!("Listener saved. Restart the proxy to listen on {addr}.")
+                    app.format(
+                        "settings.network.listener_saved_restart_proxy_to",
+                        &[("addr", &addr)],
+                    )
                 } else {
-                    format!("Listener saved: the proxy will listen on {addr}.")
+                    app.format(
+                        "settings.network.listener_saved_proxy_will_listen",
+                        &[("addr", &addr)],
+                    )
                 };
                 app.toast(Tone::Success, msg);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Listener not saved: {e}")),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.network.listener_not_saved", &[("e", &e)]),
+            ),
         },
     );
 }
@@ -76,9 +85,15 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
     app.spawn(host.export_ca(path, der), |app, _, result| match result {
         Ok(path) => app.toast(
             Tone::Success,
-            format!("Exported the CA certificate to {}.", path.display()),
+            app.format(
+                "settings.network.exported_ca_certificate_to",
+                &[("display", &(path.display()))],
+            ),
         ),
-        Err(e) => app.toast(Tone::Danger, format!("CA certificate not exported: {e}")),
+        Err(e) => app.toast(
+            Tone::Danger,
+            app.format("settings.network.ca_certificate_not_exported", &[("e", &e)]),
+        ),
     });
 }
 
@@ -87,11 +102,12 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
     let mut binds = vec![
         (
             LOOPBACK.to_string(),
-            "Loopback only (127.0.0.1)".to_string(),
+            cx.text("settings.network.loopback_only_127_0_0")
+                .to_string(),
         ),
         (
             ALL_INTERFACES.to_string(),
-            "All interfaces (0.0.0.0)".to_string(),
+            cx.text("settings.network.all_interfaces_0_0_0").to_string(),
         ),
     ];
     let bind = s.bind_input.trim().to_string();
@@ -99,25 +115,33 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         binds.push((bind.clone(), bind.clone()));
     }
     let values: Vec<String> = binds.iter().map(|(v, _)| v.clone()).collect();
-    let select = ui::select("settings-bind", "Proxy bind address")
-        .options(binds.into_iter().map(|(_, label)| label))
-        .selected(values.iter().position(|v| *v == bind))
-        .open(s.bind_open)
-        .on_open(|s: &mut App, open| s.scope.bind_open = open)
-        .on_choose(move |s: &mut App, i| {
-            if let Some(v) = values.get(i) {
-                s.scope.bind_input = v.clone();
-            }
-        });
+    let select = ui::select(
+        "settings-bind",
+        cx.text("settings.network.proxy_bind_address"),
+    )
+    .options(binds.into_iter().map(|(_, label)| label))
+    .selected(values.iter().position(|v| *v == bind))
+    .open(s.bind_open)
+    .on_open(|s: &mut App, open| s.scope.bind_open = open)
+    .on_choose(move |s: &mut App, i| {
+        if let Some(v) = values.get(i) {
+            s.scope.bind_input = v.clone();
+        }
+    });
     let running = app.proxy_addr.is_some();
     let mut fields = controls(cx).children([
         select.build(cx),
-        ui::field(cx, "settings-port", "Proxy port", s.port_input.clone())
-            .placeholder("8788")
-            .on_change(|s: &mut App, _, v| s.scope.port_input = v.trim().to_string())
-            .on_submit(|s: &mut App, _| save_listener(s))
-            .build(cx)
-            .w(space::XXL * 2.0 + space::LG),
+        ui::field(
+            cx,
+            "settings-port",
+            cx.text("settings.network.proxy_port"),
+            s.port_input.clone(),
+        )
+        .placeholder("8788")
+        .on_change(|s: &mut App, _, v| s.scope.port_input = v.trim().to_string())
+        .on_submit(|s: &mut App, _| save_listener(s))
+        .build(cx)
+        .w(space::XXL * 2.0 + space::LG),
         ui::tag(
             cx,
             if running { "running" } else { "stopped" },
@@ -139,16 +163,22 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
                 page.settings.bind_address, page.settings.port
             ));
     if restart {
-        fields = fields.child(ui::tag(cx, "restart to apply", Tone::Warning));
+        fields = fields.child(ui::tag(
+            cx,
+            cx.text("settings.network.restart_to_apply"),
+            Tone::Warning,
+        ));
     }
     let hint = match &app.proxy_addr {
-        Some(addr) => format!("Running on {addr}."),
-        None => "Not running. Used the next time the proxy or testing browser starts.".to_string(),
+        Some(addr) => cx.format("settings.network.running_on", &[("addr", &addr)]),
+        None => cx
+            .text("settings.network.not_running_used_next_time")
+            .to_string(),
     };
     Row::stacked(
         cx,
         "settings-row-listener",
-        "Listener",
+        cx.text("settings.network.listener"),
         format!(
             "{hint} Keep it on loopback unless another device must send traffic through Penta."
         ),
@@ -162,7 +192,10 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
     let fingerprint = page.fingerprint.clone();
     let file = page.settings.ca_file.clone();
     let save_options = |der: bool| SaveOptions {
-        title: Some("Export CA certificate".to_string()),
+        title: Some(
+            cx.text("settings.network.export_ca_certificate")
+                .to_string(),
+        ),
         name: Some(if der {
             "penta-proxy-ca.der".to_string()
         } else {
@@ -181,7 +214,11 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
                 .w_full()
                 .gap(tk.gap)
                 .align(Align::Center)
-                .child(ui::tag(cx, "SHA-256", Tone::Neutral))
+                .child(ui::tag(
+                    cx,
+                    cx.text("settings.network.sha_256"),
+                    Tone::Neutral,
+                ))
                 .child(
                     text::data(t, page.fingerprint.as_str())
                         .key("settings-ca-fingerprint")
@@ -191,39 +228,62 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
                         .min_w(0.0),
                 )
                 .child(
-                    ui::icon_button(cx, "settings-ca-copy", "Copy fingerprint", icons::copy())
-                        .on_press(move |s: &mut App, a| {
-                            a.copy(fingerprint.clone());
-                            s.toast(Tone::Success, "Copied the CA fingerprint.");
-                        })
-                        .build(cx),
+                    ui::icon_button(
+                        cx,
+                        "settings-ca-copy",
+                        cx.text("settings.network.copy_fingerprint"),
+                        icons::copy(),
+                    )
+                    .on_press(move |s: &mut App, a| {
+                        a.copy(fingerprint.clone());
+                        s.toast(
+                            Tone::Success,
+                            s.text("settings.network.copied_ca_fingerprint"),
+                        );
+                    })
+                    .build(cx),
                 ),
         )
         .child(
             controls(cx).children([
-                ui::button(cx, "settings-ca-show", "Show certificate file", Kind::Quiet)
-                    .icon(icons::folder_2())
-                    .on_press(move |_: &mut App, a| a.reveal_in_file_manager(file.clone()))
-                    .build(cx),
-                ui::button(cx, "settings-export-pem", "Export PEM…", Kind::Ghost)
-                    .icon(icons::download())
-                    .on_press(move |_: &mut App, act| {
-                        act.save_panel("settings-export-ca-pem", pem.clone())
-                    })
-                    .build(cx),
-                ui::button(cx, "settings-export-der", "Export DER…", Kind::Ghost)
-                    .icon(icons::download())
-                    .on_press(move |_: &mut App, act| {
-                        act.save_panel("settings-export-ca-der", der.clone())
-                    })
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "settings-ca-show",
+                    cx.text("settings.network.show_certificate_file"),
+                    Kind::Quiet,
+                )
+                .icon(icons::folder_2())
+                .on_press(move |_: &mut App, a| a.reveal_in_file_manager(file.clone()))
+                .build(cx),
+                ui::button(
+                    cx,
+                    "settings-export-pem",
+                    cx.text("settings.network.export_pem"),
+                    Kind::Ghost,
+                )
+                .icon(icons::download())
+                .on_press(move |_: &mut App, act| {
+                    act.save_panel("settings-export-ca-pem", pem.clone())
+                })
+                .build(cx),
+                ui::button(
+                    cx,
+                    "settings-export-der",
+                    cx.text("settings.network.export_der"),
+                    Kind::Ghost,
+                )
+                .icon(icons::download())
+                .on_press(move |_: &mut App, act| {
+                    act.save_panel("settings-export-ca-der", der.clone())
+                })
+                .build(cx),
             ]),
         );
     Row::stacked(
         cx,
         "settings-row-ca",
-        "CA certificate",
-        "Browsers and devices must trust this certificate before Penta can intercept HTTPS. The testing browser trusts it already. Through the proxy, open http://penta/ to download it on any device.",
+        cx.text("settings.network.ca_certificate"),
+        cx.text("settings.network.browsers_and_devices_must_trust"),
         body,
     )
 }
@@ -236,45 +296,60 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
         (None, Some(err)) => vec![Row::stacked(
             cx,
             "settings-row-listener",
-            "Listener",
+            cx.text("settings.network.listener"),
             LISTENER_HELP,
             row()
                 .w_full()
                 .gap(Tokens::of(t).gap)
                 .align(Align::Center)
                 .child(
-                    text::label(t, format!("The proxy settings could not be read: {err}"))
-                        .key("settings-proxy-error")
-                        .color(t.colors.danger)
-                        .max_lines(3)
-                        .grow(1.0)
-                        .min_w(0.0),
+                    text::label(
+                        t,
+                        cx.format(
+                            "settings.network.proxy_settings_could_not_be",
+                            &[("err", &err)],
+                        ),
+                    )
+                    .key("settings-proxy-error")
+                    .color(t.colors.danger)
+                    .max_lines(3)
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
                 .child(
-                    ui::button(cx, "settings-proxy-retry", "Try again", Kind::Quiet)
-                        .on_press(|s: &mut App, _| load_proxy(s))
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "settings-proxy-retry",
+                        cx.text("settings.network.try_again"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|s: &mut App, _| load_proxy(s))
+                    .build(cx),
                 ),
         )],
         (None, None) => vec![Row::stacked(
             cx,
             "settings-row-listener",
-            "Listener",
+            cx.text("settings.network.listener"),
             LISTENER_HELP,
-            text::label(t, "Reading the proxy settings…").key("settings-proxy-loading"),
+            text::label(t, cx.text("settings.network.reading_proxy_settings"))
+                .key("settings-proxy-loading"),
         )],
     };
     let mut groups = vec![
-        Group::new("Recording proxy", listener),
-        Group::new("SOCKS5 proxy", vec![workspace_page::socks5_row(app, cx)]),
+        Group::new(cx.text("settings.network.recording_proxy"), listener),
         Group::new(
-            "Assessment identity",
+            cx.text("settings.network.socks5_proxy"),
+            vec![workspace_page::socks5_row(app, cx)],
+        ),
+        Group::new(
+            cx.text("settings.network.assessment_identity"),
             vec![workspace_page::identity_row(app, cx)],
         ),
     ];
     if let Some(page) = s.proxy.as_ref().filter(|p| blocks_start(&p.advanced)) {
         groups.push(Group::new(
-            "Saved by the Penta app",
+            cx.text("settings.network.saved_by_penta_app"),
             penta_app_rows(cx, page),
         ));
     }
@@ -300,18 +375,21 @@ fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
     let value = |key: &str, words: String| text::data(t, words).key(key).max_lines(8).selectable();
     let list_of = |items: &[String]| {
         if items.is_empty() {
-            "None".to_string()
+            cx.text("settings.network.none").to_string()
         } else {
             items.join("\n")
         }
     };
-    let why = "This app cannot apply it, so it will not start the proxy while it is set. Change it in the Penta app.";
+    let why = cx.text("settings.network.this_app_cannot_apply_it");
     vec![
         Row::stacked(
             cx,
             "settings-adv-passthrough",
-            "TLS pass-through",
-            format!("Hosts tunneled without interception or recording. {why}"),
+            cx.text("settings.network.tls_pass_through"),
+            cx.format(
+                "settings.network.hosts_tunneled_without_interception",
+                &[("why", &why)],
+            ),
             value(
                 "settings-adv-passthrough-value",
                 list_of(&a.tls_passthrough),
@@ -320,7 +398,7 @@ fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
         Row::stacked(
             cx,
             "settings-adv-invisible",
-            "Invisible TLS target port",
+            cx.text("settings.network.invisible_tls_target_port"),
             format!(
                 "Where a TLS client that connects straight to the listener goes; 443 is the default. {why}"
             ),
@@ -332,7 +410,7 @@ fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
         Row::stacked(
             cx,
             "settings-adv-upstream",
-            "Upstream proxy rules",
+            cx.text("settings.network.upstream_proxy_rules"),
             format!(
                 "The first enabled rule whose destination matches routes the connection. {why}"
             ),
@@ -352,19 +430,29 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
         page::status_text(
             cx,
             "settings-proxy-status",
-            if dirty { "Unsaved changes" } else { "Saved" }.to_string(),
+            if dirty {
+                cx.text("settings.network.unsaved_changes")
+            } else {
+                cx.text("settings.network.saved")
+            }
+            .to_string(),
         ),
         vec![
-            ui::button(cx, "settings-proxy-save", "Save", Kind::Primary)
-                .disabled(!dirty)
-                .loading(s.workspace_page.identity_saving)
-                .on_press(|s: &mut App, _| {
-                    if s.scope.listener_dirty() {
-                        save_listener(s);
-                    }
-                    workspace_page::save_identity(s);
-                })
-                .build(cx),
+            ui::button(
+                cx,
+                "settings-proxy-save",
+                cx.text("settings.network.save"),
+                Kind::Primary,
+            )
+            .disabled(!dirty)
+            .loading(s.workspace_page.identity_saving)
+            .on_press(|s: &mut App, _| {
+                if s.scope.listener_dirty() {
+                    save_listener(s);
+                }
+                workspace_page::save_identity(s);
+            })
+            .build(cx),
         ],
     ))
 }

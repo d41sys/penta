@@ -37,6 +37,45 @@ impl ThemePref {
     }
 }
 
+/// The language of the window's words: the system's, or one the person chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    /// The first of the system's preferred languages that has words (`locales/`).
+    #[default]
+    System,
+    English,
+    Vietnamese,
+}
+
+impl Language {
+    pub const ALL: [Language; 3] = [Language::System, Language::English, Language::Vietnamese];
+
+    /// The key of the name the language is shown by. A language is named in itself, so that a
+    /// person who cannot read the window's words finds theirs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Language::System => "settings.general.language_system",
+            Language::English => "settings.general.language_english",
+            Language::Vietnamese => "settings.general.language_vietnamese",
+        }
+    }
+
+    /// The languages to tell the window, `None` to follow the system's.
+    pub(crate) fn locales(self) -> Option<Vec<String>> {
+        match self {
+            Language::System => None,
+            Language::English => Some(vec!["en".to_string()]),
+            Language::Vietnamese => Some(vec!["vi".to_string()]),
+        }
+    }
+
+    /// Whether this is the default, which the settings file leaves out.
+    fn is_system(&self) -> bool {
+        *self == Language::System
+    }
+}
+
 /// React's `appearance.tabsPosition`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -216,6 +255,8 @@ pub struct Appearance {
     pub motion: MotionPref,
     /// Start-up: reopen the tabs the workspace had, rather than one HTTP History tab.
     pub restore_tabs: bool,
+    /// The language of the words.
+    pub language: Language,
     /// The Agent pane's message column.
     pub chat_width: ChatWidth,
     /// The terminal's text size relative to the interface's small text, px.
@@ -236,6 +277,7 @@ impl Default for Appearance {
             dim_unfocused: false,
             motion: MotionPref::System,
             restore_tabs: true,
+            language: Language::System,
             chat_width: ChatWidth::Default,
             terminal_text: 0,
         }
@@ -279,6 +321,11 @@ struct Saved {
     motion: MotionPref,
     #[serde(deserialize_with = "or_default")]
     restore_tabs: Option<bool>,
+    #[serde(
+        deserialize_with = "or_default",
+        skip_serializing_if = "Language::is_system"
+    )]
+    language: Language,
     #[serde(deserialize_with = "or_default")]
     chat_width: ChatWidth,
     #[serde(deserialize_with = "or_default")]
@@ -348,6 +395,7 @@ impl From<Saved> for Appearance {
             dim_unfocused: saved.dim_unfocused,
             motion: saved.motion,
             restore_tabs: saved.restore_tabs.unwrap_or(true),
+            language: saved.language,
             chat_width: saved.chat_width,
             terminal_text: saved
                 .terminal_text
@@ -374,6 +422,7 @@ impl From<Appearance> for Saved {
             dim_unfocused: a.dim_unfocused,
             motion: a.motion,
             restore_tabs: Some(a.restore_tabs),
+            language: a.language,
             chat_width: a.chat_width,
             terminal_text: a.terminal_text,
         }
@@ -385,7 +434,7 @@ impl Appearance {
         theme::penta_pair(self.look)
     }
 
-    /// Apply the themes and the scheme choice to the window now.
+    /// Apply the themes, the scheme choice and the language to the window now.
     pub fn apply(self, act: &mut Act) {
         let (light, dark) = self.themes();
         act.set_themes(light, dark);
@@ -393,6 +442,7 @@ impl Appearance {
         if let Some(reduced) = self.motion.reduced() {
             act.set_reduced_motion(reduced);
         }
+        act.set_locales(self.language.locales());
     }
 
     /// The theme the top bar's sun/moon switches to from `now`.

@@ -308,7 +308,7 @@ pub(super) fn add(app: &App, cx: &Cx, trigger: El<App>) -> El<App> {
     ui::dropdown(
         cx,
         "shell-add",
-        "Open tab or split",
+        cx.text("shell.launcher.open_tab_or_split"),
         trigger,
         app.shell.add_menu.is_open(),
     )
@@ -347,10 +347,10 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
     let search = ui::field(
         cx,
         "shell-add-filter",
-        "Filter tools",
+        cx.text("shell.launcher.filter_tools"),
         app.shell.chrome.add_filter.clone(),
     )
-    .placeholder("Filter tools")
+    .placeholder(cx.text("shell.launcher.filter_tools"))
     .on_change(|s: &mut App, _, v| s.shell.chrome.add_filter = v)
     .on_submit(move |s: &mut App, a| {
         if let Some(pane) = first {
@@ -387,7 +387,10 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
                 .grow(1.0)
                 .justify(Justify::Center)
                 .pad_xy(0.0, space::XL)
-                .child(text::body(t, "No tool matches").color(t.colors.text_muted)),
+                .child(
+                    text::body(t, cx.text("shell.launcher.no_tool_matches"))
+                        .color(t.colors.text_muted),
+                ),
         );
     }
     for column in deal(parts, n).into_iter().filter(|c| !c.is_empty()) {
@@ -403,7 +406,7 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
         .child(search)
         .child(scroller)
         .child(
-            text::caption(t, "Hover a tool to split it beside the focused pane.")
+            text::caption(t, cx.text("shell.launcher.hover_tool_to_split_it"))
                 .color(t.colors.text_muted)
                 .pad_xy(0.0, tk.gap),
         )
@@ -498,7 +501,10 @@ fn cell(app: &App, cx: &Cx, tool: Tool) -> El<App> {
     let main = row()
         .key(format!("shell-add:open-{id}"))
         .role(Role::MenuItem)
-        .label(format!("Open {} in a new tab", tool.title()))
+        .label(cx.format(
+            "shell.launcher.open_in_new_tab",
+            &[("title", &(tool.title()))],
+        ))
         .focusable()
         .focus_ring(t.colors.focus_ring)
         .grow(1.0)
@@ -529,7 +535,10 @@ fn cell(app: &App, cx: &Cx, tool: Tool) -> El<App> {
     let split = |axis: Axis, glyph: weft::Icon| {
         ui::chrome_button(
             &format!("shell-add:{}-{id}", axis.label()),
-            &format!("Split {} {}", tool.title(), axis.label()),
+            &cx.format(
+                "shell.launcher.split",
+                &[("title", &(tool.title())), ("label", &(axis.label()))],
+            ),
             glyph,
         )
         .on_press(move |s: &mut App, a| {
