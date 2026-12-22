@@ -10,6 +10,9 @@ use crate::export::ExportRedactor;
 use crate::headers::HeaderList;
 use crate::store::{StoreError, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceStore};
 
+/// The HAR `comment` of a message whose body was left out of a redacted export.
+const BODY_LEFT_OUT: &str = "Body left out: it is compressed in a way Penta cannot unpack, so it was not checked for secrets.";
+
 #[derive(Debug, Error)]
 pub enum HarError {
     #[error("invalid HAR JSON: {0}")]
@@ -27,6 +30,16 @@ pub enum HarError {
 /// Export recorded traffic exchanges (and optional BLAKE3 request/response bodies) into HAR 1.2 JSON.
 #[must_use]
 pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) -> Value {
+    build_har(records, blobs, |_, body| Some(body))
+}
+
+/// The HAR document, each body passed with its message's headers through `read` first; a body
+/// `read` gives nothing for is left out and marked so.
+fn build_har(
+    records: &[TrafficRecord],
+    blobs: Option<&BlobStore>,
+    read: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>,
+) -> Value {
     let entries: Vec<Value> = records
         .iter()
         .map(|rec| {
@@ -38,11 +51,17 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
                 .as_deref()
                 .and_then(|h| blobs.and_then(|b| b.get(h).ok()))
                 .unwrap_or_default();
+            let req_read = read(&rec.request_headers_json, req_bytes);
+            let req_left_out = req_read.is_none();
+            let req_bytes = req_read.unwrap_or_default();
             let resp_bytes = rec
                 .response_blob_hash
                 .as_deref()
                 .and_then(|h| blobs.and_then(|b| b.get(h).ok()))
                 .unwrap_or_default();
+            let resp_read = read(&rec.response_headers_json, resp_bytes);
+            let resp_left_out = resp_read.is_none();
+            let resp_bytes = resp_read.unwrap_or_default();
 
             let (resp_text, resp_encoding) = match String::from_utf8(resp_bytes.clone()) {
                 Ok(text) => (text, None),
@@ -80,6 +99,9 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
             {
                 obj.insert("encoding".to_string(), json!(enc));
             }
+            if resp_left_out && let Some(obj) = content.as_object_mut() {
+                obj.insert("comment".to_string(), json!(BODY_LEFT_OUT));
+            }
 
             let http_version = if rec.http_version.is_empty() {
                 "HTTP/1.1"
@@ -100,6 +122,9 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
                 && let Some(obj) = request_obj.as_object_mut()
             {
                 obj.insert("postData".to_string(), req_post);
+            }
+            if req_left_out && let Some(obj) = request_obj.as_object_mut() {
+                obj.insert("comment".to_string(), json!(BODY_LEFT_OUT));
             }
 
             json!({
@@ -139,13 +164,27 @@ pub fn export_traffic_har(records: &[TrafficRecord], blobs: Option<&BlobStore>) 
 /// Export recorded traffic exchanges into HAR 1.2 JSON and pass every URL, header, request body,
 /// and response body (including decoding, scrubbing, and re-encoding `"encoding": "base64"` bodies)
 /// through the supplied [`ExportRedactor`].
+///
+/// A redactor finds nothing in compressed bytes, so a body with a `Content-Encoding` is written
+/// unpacked: `unpack` gets the header and the body, and a body it cannot unpack is left out.
 #[must_use]
 pub fn export_traffic_har_redacted<R: ExportRedactor + ?Sized>(
     records: &[TrafficRecord],
     blobs: Option<&BlobStore>,
     redactor: &R,
+    unpack: impl Fn(&str, &[u8]) -> Option<Vec<u8>>,
 ) -> (Value, usize) {
-    let mut har = export_traffic_har(records, blobs);
+    let mut har = build_har(records, blobs, |headers_json, body| {
+        let encoding = HeaderList::from_json(headers_json)
+            .ok()
+            .and_then(|h| h.get_joined("content-encoding"));
+        match encoding {
+            Some(encoding) if !body.is_empty() => unpack(&encoding, &body)
+                // Text under a leftover header was never compressed: it can be searched as it is.
+                .or_else(|| std::str::from_utf8(&body).is_ok().then_some(body)),
+            _ => Some(body),
+        }
+    });
     let count = redact_har_value(&mut har, redactor);
     (har, count)
 }
@@ -246,7 +285,15 @@ fn redact_har_header_array<R: ExportRedactor + ?Sized>(
         return 0;
     };
     for hdr in arr {
-        if let Some(val) = hdr.get_mut("value")
+        // A header entry is a name and a value apart, so no text pattern sees them together.
+        let credential = hdr
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::is_credential_header);
+        if credential && let Some(val) = hdr.get_mut("value") {
+            *val = json!("[REDACTED]");
+            total += 1;
+        } else if let Some(val) = hdr.get_mut("value")
             && let Some(s) = val.as_str()
         {
             let (next, c) = redactor.redact(s);
@@ -486,6 +533,61 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn a_compressed_body_is_redacted_unpacked_or_left_out() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("penta-har-packed-{}", std::process::id()));
+        let blobs = BlobStore::open(&dir)?;
+        let key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");
+        let text = format!("key={key}&page=1");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(text.as_bytes())?;
+        let packed = blobs.put(&gz.finish()?, &crate::blobs::pin())?;
+        let plain = blobs.put(text.as_bytes(), &crate::blobs::pin())?;
+        let unpack = |encoding: &str, body: &[u8]| {
+            let mut out = Vec::new();
+            (encoding == "gzip").then_some(())?;
+            flate2::read::GzDecoder::new(body)
+                .read_to_end(&mut out)
+                .ok()?;
+            Some(out)
+        };
+        let export = |encoding: &str, hash: &String| {
+            let headers = json!({ "Content-Encoding": encoding }).to_string();
+            let record = TrafficRecord {
+                request_blob_hash: Some(hash.clone()),
+                response_blob_hash: Some(hash.clone()),
+                request_headers_json: headers.clone(),
+                response_headers_json: headers,
+                ..TrafficRecord::default()
+            };
+            let gate = ExportRedactionGate::default();
+            export_traffic_har_redacted(&[record], Some(&blobs), &gate, unpack).0["log"]["entries"]
+                [0]
+            .clone()
+        };
+        // Unpacked, and plain text under a leftover header.
+        for (encoding, hash) in [("gzip", &packed), ("gzip", &plain), ("zstd", &plain)] {
+            let entry = export(encoding, hash);
+            for body in [
+                &entry["request"]["postData"]["text"],
+                &entry["response"]["content"]["text"],
+            ] {
+                let body = body.as_str().unwrap_or_default();
+                assert!(body.contains("page=1") && !body.contains(&key), "{body}");
+            }
+        }
+        // Bytes nothing here can read.
+        let entry = export("zstd", &packed);
+        assert_eq!(entry["response"]["content"]["text"], "");
+        assert_eq!(entry["response"]["content"]["comment"], BODY_LEFT_OUT);
+        assert_eq!(entry["request"]["comment"], BODY_LEFT_OUT);
+        assert!(entry["request"].get("postData").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn har_redaction_scrubs_headers_urls_plaintext_and_base64_binary_bodies()
     -> Result<(), Box<dyn std::error::Error>> {
         let nanos = SystemTime::now()
@@ -535,7 +637,7 @@ mod tests {
         };
 
         let gate = ExportRedactionGate::with_known_secrets([vault_secret.to_string()]);
-        let (har, count) = export_traffic_har_redacted(&[record], Some(&blobs), &gate);
+        let (har, count) = export_traffic_har_redacted(&[record], Some(&blobs), &gate, |_, _| None);
         assert!(count >= 6);
 
         let serialized = serde_json::to_string_pretty(&har)?;

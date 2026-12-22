@@ -21,6 +21,7 @@ use url::Url;
 
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
+use crate::group_send::{NO_VAULT, holds_handle};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::raw_http::{
     RawConn, RawReadError, RawResponse, RawTarget, host_header, record_exchange,
@@ -149,7 +150,7 @@ pub async fn run_desync_scan(
             timeout: Duration::from_millis(options.timeout_ms.max(1_000)),
             sent: 0,
             traffic_ids: Vec::new(),
-            unrecorded: None,
+            halted: None,
         };
         match prober.probe_all(options, control).await {
             Ok(found) => {
@@ -161,7 +162,7 @@ pub async fn run_desync_scan(
                     });
                 }
             }
-            Err(_) if prober.unrecorded.is_some() => {}
+            Err(_) if prober.halted.is_some() => {}
             Err(reason) => {
                 report.skipped += 1;
                 on_event(DesyncEvent::Skipped {
@@ -175,8 +176,8 @@ pub async fn run_desync_scan(
         on_event(DesyncEvent::Progress {
             requests_sent: report.requests_sent,
         });
-        if prober.unrecorded.is_some() {
-            report.error = prober.unrecorded;
+        if prober.halted.is_some() {
+            report.error = prober.halted;
             break;
         }
     }
@@ -190,7 +191,7 @@ struct Prober<'a, 'b> {
     sent: usize,
     traffic_ids: Vec<i64>,
     /// Why an exchange that was sent is missing from History; nothing more is sent after it.
-    unrecorded: Option<String>,
+    halted: Option<String>,
 }
 
 /// How one raw exchange ended.
@@ -206,6 +207,10 @@ impl Prober<'_, '_> {
         options: DesyncOptions,
         control: &AttackControl,
     ) -> Result<Vec<(DesyncKind, String)>, String> {
+        // Probes are written from these headers, and nothing here fills a handle in.
+        if holds_handle(&self.base.url, &self.base.headers, &self.base.body) {
+            return Err(ReplayError::Vault(NO_VAULT.to_string()).to_string());
+        }
         let target = RawTarget::resolve(&self.base.url, self.ctx.policy, ActionRisk::Active)
             .await
             .map_err(|e| e.to_string())?;
@@ -306,7 +311,7 @@ impl Prober<'_, '_> {
         );
         attack.extend_from_slice(&normal);
         for _ in 0..2 {
-            if self.unrecorded.is_some() {
+            if self.halted.is_some() {
                 return None;
             }
             self.ctx.pacer.acquire(&target.host).await;
@@ -378,7 +383,7 @@ impl Prober<'_, '_> {
 
     /// Send `raw` on a fresh connection and wait for one response.
     async fn exchange(&mut self, target: &RawTarget, raw: &[u8], body_text: &str) -> Probe {
-        if self.unrecorded.is_some() {
+        if self.halted.is_some() {
             return Probe::Closed;
         }
         self.ctx.pacer.acquire(&target.host).await;
@@ -437,12 +442,13 @@ impl Prober<'_, '_> {
             &req,
             resp,
             duration_ms,
+            String::new(),
         );
         match recorded {
             Ok(id) => self.traffic_ids.push(id),
             Err(err) => {
                 self.traffic_ids.extend(err.traffic_id());
-                self.unrecorded = Some(err.to_string());
+                self.halted = Some(err.to_string());
             }
         }
     }

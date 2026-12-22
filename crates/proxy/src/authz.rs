@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
+use crate::is_withheld_body;
 use crate::replay::{
     ReplayError, ReplayOptions, ReplayRequest, replay_with_options, token_jaccard_similarity,
 };
@@ -101,6 +102,9 @@ pub struct AuthzVariant {
     pub similarity: f64,
     pub verdict: AuthzVerdict,
     pub traffic_id: i64,
+    /// Why the responses could not be compared, when they could not be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,6 +192,9 @@ pub fn classify(
     let refused_redirect = (300..400).contains(&status) && !(300..400).contains(&original_status);
     let verdict = if matches!(status, 401 | 403) || marker_hit || refused_redirect {
         AuthzVerdict::Enforced
+    } else if is_withheld_body(original_body) || is_withheld_body(body) {
+        // Placeholders match each other whatever the server sent.
+        return (AuthzVerdict::Uncertain, 0.0);
     } else if status == original_status && similarity >= config.similarity_threshold {
         AuthzVerdict::Bypassed
     } else {
@@ -201,11 +208,13 @@ pub fn classify(
 /// allowed, nothing is configured to test, or the run was stopped before any variant was sent.
 ///
 /// # Errors
-/// [`ReplayError::Unrecorded`] when a variant was sent but History could not record it; the
-/// variants after it are not sent.
+/// [`ReplayError::Unrecorded`] when a variant was sent but History could not record it, and
+/// [`ReplayError::Vault`] when a handle names no credential; the variants after it are not sent.
+/// `vault` fills in the `{{vault:...}}` handles that identity headers carry.
 pub async fn check_authorization(
     original: AuthzOriginal<'_>,
     identities: &[AuthzIdentity],
+    vault: Option<&protect::AgentVaultBroker>,
     config: &AuthzConfig,
     ctx: AttackContext<'_>,
     control: &AttackControl,
@@ -254,11 +263,13 @@ pub async fn check_authorization(
             blobs: ctx.blobs,
             bus: ctx.bus,
             tool_source: ToolSource::Authz,
+            vault_broker: vault,
+            actor_label: "authz",
             ..ReplayOptions::default()
         };
         let resp = match replay_with_options(&req, ctx.policy, ctx.store, options).await {
             Ok(resp) => resp,
-            Err(err @ ReplayError::Unrecorded { .. }) => return Err(err),
+            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => return Err(err),
             Err(_) => continue,
         };
         if let Some(host) = &host {
@@ -273,7 +284,10 @@ pub async fn check_authorization(
             &resp.body,
             config,
         );
+        let note = (is_withheld_body(original.body) || is_withheld_body(&resp.body))
+            .then(|| "a response body was withheld, so the two cannot be compared".to_string());
         variants.push(AuthzVariant {
+            note,
             identity: name,
             status: resp.status_code,
             length: resp.body.len(),

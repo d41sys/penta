@@ -991,7 +991,7 @@ pub fn build_retest_evidence_blob(resp: &ReplayResponse) -> Vec<u8> {
     let rendered =
         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| resp.body_utf8.clone());
     SecretScanner::new()
-        .redact_text_for_export(&rendered)
+        .redact_http_text(&rendered)
         .0
         .into_bytes()
 }
@@ -1143,7 +1143,7 @@ struct ScannerRedactor(SecretScanner);
 
 impl ExportRedactor for ScannerRedactor {
     fn redact(&self, input: &str) -> (String, usize) {
-        self.0.redact_text_for_export(input)
+        self.0.redact_http_text(input)
     }
 }
 
@@ -1190,7 +1190,7 @@ pub fn render_redacted_export(
             return render_laid_out(store, workspace_name, scope, format, &enriched);
         }
     };
-    let (redacted, secrets_redacted) = SecretScanner::new().redact_text_for_export(&rendered);
+    let (redacted, secrets_redacted) = SecretScanner::new().redact_http_text(&rendered);
     Ok(RedactedExport {
         format,
         content: redacted,
@@ -1232,7 +1232,7 @@ fn render_laid_out(
             generated_at_ms: now_ms(),
         });
         // Hosts and coverage notes are not finding fields; the whole text is redacted too.
-        SecretScanner::new().redact_text_for_export(&markdown).0
+        SecretScanner::new().redact_http_text(&markdown).0
     };
     Ok(RedactedExport {
         format,

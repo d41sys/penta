@@ -7,6 +7,7 @@
 //! call from its result. The IDs of traffic and findings the dropped turns cited are appended
 //! to the checkpoint by code, so a summary that forgets one cannot lose it.
 
+use protect::ModelVisibleScrubber;
 use std::collections::BTreeSet;
 
 use std::sync::atomic::AtomicBool;
@@ -27,7 +28,6 @@ const THRESHOLD_PERCENT: u64 = 80;
 pub(crate) const CUT_RESULT_BYTES: usize = 2048;
 const CUT_NOTE: &str = "\n[cut to 2 KiB]";
 const CITED_IDS_LABEL: &str = "Cited IDs:";
-const REDACTED: &str = "[REDACTED]";
 
 const SUMMARY_PROMPT: &str = "You write the checkpoint of a penetration-test session. Earlier turns are about to be removed from the conversation; the checkpoint replaces them, so the work can go on from it alone.\n\
 Reply with Markdown using exactly these sections:\n\
@@ -187,17 +187,9 @@ fn existing_checkpoint(objective: &str) -> Option<&str> {
         .map(|at| objective[at + CHECKPOINT_TAG.len()..].trim())
 }
 
-fn scrub(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
-    for secret in secrets {
-        out = out.replace(secret.as_str(), REDACTED);
-    }
-    out
-}
-
-/// The dropped turns as plain text for the summarizer: tool results cut to 2 KiB, secret values
-/// removed.
-fn render_head(head: &[AgentMessage], secrets: &[String]) -> String {
+/// The dropped turns as plain text for the summarizer: tool results cut to 2 KiB, secrets
+/// scrubbed.
+fn render_head(head: &[AgentMessage], scrubber: &ModelVisibleScrubber<'_>) -> String {
     let mut out = String::new();
     for message in head {
         match message {
@@ -217,7 +209,9 @@ fn render_head(head: &[AgentMessage], secrets: &[String]) -> String {
             }
             AgentMessage::ToolResult { name, content, .. } => {
                 out.push_str(&format!("[result of {name}]\n"));
-                let shown = truncate_utf8_bytes(content, CUT_RESULT_BYTES);
+                // Scrubbed before the cut, which could otherwise leave half of a secret.
+                let content = scrubber.scrub(content);
+                let shown = truncate_utf8_bytes(&content, CUT_RESULT_BYTES);
                 out.push_str(shown);
                 if shown.len() < content.len() {
                     out.push_str(CUT_NOTE);
@@ -226,7 +220,7 @@ fn render_head(head: &[AgentMessage], secrets: &[String]) -> String {
         }
         out.push_str("\n\n");
     }
-    scrub(&out, secrets)
+    scrubber.scrub(&out)
 }
 
 /// Keeps the start and the end of `text` within `max_bytes`.
@@ -253,8 +247,8 @@ pub(crate) struct CompactionJob<'a> {
     pub tools: &'a [ToolSchema],
     pub objective_idx: usize,
     pub keep_tail: usize,
-    /// Credential values that must reach neither the summarizer nor the summary.
-    pub secrets: &'a [String],
+    /// Keeps credentials out of the summarizer's input and out of the summary.
+    pub scrubber: &'a ModelVisibleScrubber<'a>,
     /// Tokens left in the run's budget; a summary that could not fit is not attempted.
     pub token_room: u64,
 }
@@ -291,11 +285,11 @@ impl CompactionJob<'_> {
         let mut input = String::new();
         if let Some(previous) = &previous {
             input.push_str("Previous checkpoint:\n");
-            input.push_str(&scrub(previous, self.secrets));
+            input.push_str(&self.scrubber.scrub(previous));
             input.push_str("\n\n");
         }
         input.push_str("Turns to fold into the checkpoint:\n\n");
-        input.push_str(&render_head(head, self.secrets));
+        input.push_str(&render_head(head, self.scrubber));
         // Leave room for the summary prompt and the reply inside the window.
         let room = usize::try_from(self.limits.context_tokens / 5 * 3 * 4).unwrap_or(usize::MAX);
         let request = [
@@ -318,7 +312,7 @@ impl CompactionJob<'_> {
             )));
         }
 
-        let mut checkpoint = scrub(summary, self.secrets);
+        let mut checkpoint = self.scrubber.scrub(summary);
         if !ids.is_empty() {
             let list: Vec<&str> = ids.iter().map(String::as_str).collect();
             checkpoint.push_str(&format!("\n\n{CITED_IDS_LABEL} {}", list.join(", ")));
@@ -448,5 +442,25 @@ mod tests {
         };
         assert!(needs_compaction(&m, &[], &tight));
         assert!(!needs_compaction(&m, &[], &roomy));
+    }
+
+    #[test]
+    fn a_secret_across_the_cut_of_a_tool_result_leaves_no_part_behind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SECRET: &str = "Qm7xZp2Lk9Vw4Rt6Bn";
+        let vault = protect::AgentVaultBroker::ephemeral();
+        vault.set_role_credential(
+            protect::AuthRole::UserA,
+            "Authorization",
+            &format!("Bearer {SECRET}"),
+        )?;
+        // The cut falls eight characters into the secret.
+        let body = format!("{} {SECRET}", "a".repeat(CUT_RESULT_BYTES - 9));
+        let rendered = render_head(
+            &[result("c", &body)],
+            &ModelVisibleScrubber::new(Some(&vault)),
+        );
+        assert!(!rendered.contains(&SECRET[..6]), "{rendered}");
+        Ok(())
     }
 }

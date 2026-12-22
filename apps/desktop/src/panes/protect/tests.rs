@@ -93,7 +93,7 @@ fn scans_and_redacts_secrets_and_pii_cleanly() {
     );
     assert!(hits.iter().all(|h| !h.fingerprint_blake3.is_empty()));
 
-    let (redacted, count) = scanner.redact_text_for_export(DEFAULT_SCAN_INPUT);
+    let (redacted, count) = scanner.redact_http_text(DEFAULT_SCAN_INPUT);
     assert!(count >= 1);
     assert!(!redacted.contains("Sup3rS3cretPass!"));
 }
@@ -199,4 +199,16 @@ fn triages_sample_elf_generates_yara_and_persists_to_store()
     assert_eq!(list[0].sha256, report.sha256);
     assert_eq!(list[0].parse_report()?.format, BinaryFormat::Elf);
     Ok(())
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn redacting_pasted_text_masks_an_opaque_credential_header() {
+    let mut app = App::new(tempfile::tempdir().expect("dir").path(), true);
+    app.protect.scan_input = "Authorization: Bearer opaquecredentialvalue".to_string();
+    secrets::redact_for_export(&mut app);
+    assert_eq!(
+        app.protect.redacted_output.as_deref(),
+        Some("Authorization: Bearer [REDACTED]")
+    );
 }

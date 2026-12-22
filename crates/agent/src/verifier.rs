@@ -12,8 +12,15 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use domain::{BlobStore, HeaderList, WorkspaceStore};
 use policy::{
-    ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy, validate_upstream_proxy_url,
+    ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy, generate_run_nonce,
+    validate_upstream_proxy_url,
+};
+use protect::{AgentVaultBroker, extract_vault_handles};
+use proxy::browser::{OfflineRenderer, RecordedPage, find_chromium};
+use proxy::{
+    ReplayOptions, ReplayRequest, ToolSource, redact_response_with_vault, replay_with_options,
 };
 use regex::{Regex, RegexBuilder};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -30,6 +37,14 @@ const MAX_TIME_ORACLE_MS: u64 = 8_000;
 const MAX_REGEX_BYTES: usize = 1 << 20;
 const MAX_ORACLE_DEPTH: usize = 4;
 const MAX_ORACLE_TERMS: usize = 16;
+/// Where a `script_executed` payload calls the harness: each request replaces it with a fresh
+/// function name that exists only in that request.
+pub const XSS_MARKER: &str = "{{xss_marker}}";
+/// The marker after percent-encoding its braces, upper-cased: it is matched against
+/// upper-cased text, so `%7b` and `%7B` both count.
+const XSS_MARKER_ENCODED: &str = "%7B%7BXSS_MARKER%7D%7D";
+/// How long one response may take to load and run in the offline browser.
+const RENDER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum VerifyError {
@@ -43,6 +58,10 @@ pub enum VerifyError {
     ResponseTooLarge { limit_bytes: usize },
     #[error("HTTP error during PoC replay: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("PoC replay failed: {0}")]
+    Replay(String),
+    #[error("the browser for the script oracle failed: {0}")]
+    Browser(String),
 }
 
 /// Lifecycle of a finding in the store (`findings.status`).
@@ -105,7 +124,13 @@ impl PocRequest {
     /// Render a standalone, shell-safe, secret-redacted `curl` command reproducing this request.
     #[must_use]
     pub fn to_curl_command(&self) -> String {
-        let mut parts = vec!["curl".to_string(), "-sS".to_string(), "-i".to_string()];
+        // `-g`: brackets and braces in the URL are sent as written, not expanded by curl.
+        let mut parts = vec![
+            "curl".to_string(),
+            "-sS".to_string(),
+            "-g".to_string(),
+            "-i".to_string(),
+        ];
         let method = self.method.trim().to_ascii_uppercase();
         if !method.is_empty() && method != "GET" {
             parts.push("-X".to_string());
@@ -150,6 +175,12 @@ pub enum Oracle {
     TimeAtLeastMs {
         ms: u64,
     },
+    /// Script injected by the attack ran. The attack holds [`XSS_MARKER`] where its payload
+    /// runs JavaScript, always as a call with no arguments: `<img src=x onerror={{xss_marker}}()>`.
+    /// Each request gets a fresh function name in its place, and the response is loaded in a
+    /// browser with no network; the oracle holds when script in the page's origin called that
+    /// function with no arguments. A page that only echoes the payload as text does not call it.
+    ScriptExecuted,
     /// Every term holds.
     All {
         oracles: Vec<Oracle>,
@@ -161,6 +192,7 @@ enum CompiledOracle {
     Body(Regex),
     Header(String, Regex),
     Time(Duration),
+    Script,
     All(Vec<CompiledOracle>),
 }
 
@@ -206,6 +238,7 @@ impl Oracle {
                 }
                 Ok(CompiledOracle::Time(Duration::from_millis(*ms)))
             }
+            Self::ScriptExecuted => Ok(CompiledOracle::Script),
             Self::All { oracles } => {
                 if oracles.is_empty() || oracles.len() > MAX_ORACLE_TERMS {
                     return Err(VerifyError::InvalidSpec(format!(
@@ -251,6 +284,11 @@ impl CompiledOracle {
         self.any(&|o| matches!(o, Self::Time(_)))
     }
 
+    /// The oracle asks whether injected script ran, which a browser must show.
+    fn is_script(&self) -> bool {
+        self.any(&|o| matches!(o, Self::Script))
+    }
+
     fn holds(&self, obs: &Observation) -> bool {
         match self {
             Self::Status(s) => obs.status == *s,
@@ -260,6 +298,7 @@ impl CompiledOracle {
                 .iter()
                 .any(|(k, v)| k.eq_ignore_ascii_case(name) && re.is_match(v)),
             Self::Time(min) => obs.elapsed >= *min,
+            Self::Script => obs.script_ran == Some(true),
             Self::All(all) => all.iter().all(|o| o.holds(obs)),
         }
     }
@@ -287,6 +326,9 @@ pub struct Observation {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub elapsed: Duration,
+    /// Whether the injected script ran when the response was loaded in the offline browser;
+    /// `None` when the oracle does not ask.
+    pub script_ran: Option<bool>,
 }
 
 impl Observation {
@@ -297,6 +339,7 @@ impl Observation {
             "status": self.status,
             "headers": self.headers,
             "elapsed_ms": u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
+            "script_ran": self.script_ran,
             "body_base64": base64::engine::general_purpose::STANDARD.encode(&self.body),
         })
         .to_string()
@@ -414,6 +457,13 @@ pub async fn send_limited(
     if method_str.is_empty() {
         return Err(VerifyError::InvalidSpec(
             "HTTP method must not be empty".to_string(),
+        ));
+    }
+    // `send_vaulted` fills handles in before it gets here; nothing else does.
+    if holds_handle(req) {
+        return Err(VerifyError::PolicyDenied(
+            "the request holds a {{vault:…}} handle that no vault filled in; nothing was sent"
+                .to_string(),
         ));
     }
     let method = reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|e| {
@@ -545,6 +595,7 @@ pub async fn send_limited(
         headers,
         body,
         elapsed: started.elapsed(),
+        script_ran: None,
     })
 }
 
@@ -573,30 +624,362 @@ fn check_proof(proof: &PocProof) -> Result<CompiledOracle, VerifyError> {
             "the control request must go to the same host and port as the attack".to_string(),
         ));
     }
-    proof.oracle.compile(0)
+    let oracle = proof.oracle.compile(0)?;
+    // Every marker must be a call, not just a name: a parameter that takes only a function
+    // name (a JSONP callback) would otherwise run the harness's function with nothing injected.
+    if oracle.is_script() && !calls_marker(&proof.attack) {
+        return Err(VerifyError::InvalidSpec(format!(
+            "a script_executed oracle needs {XSS_MARKER}() in the attack, and each \
+             {XSS_MARKER} must be that call with no arguments, where the injected script runs"
+        )));
+    }
+    if !oracle.is_script() && (holds_marker(&proof.attack) || holds_marker(&proof.control)) {
+        return Err(VerifyError::InvalidSpec(format!(
+            "{XSS_MARKER} belongs to a script_executed oracle"
+        )));
+    }
+    Ok(oracle)
+}
+
+fn texts(req: &PocRequest) -> impl Iterator<Item = &String> {
+    std::iter::once(&req.url)
+        .chain(req.headers.values())
+        .chain(req.body.iter())
+}
+
+/// A stand-in for the marker that no request text holds.
+const MARKER_SEEN: &str = "\u{0}xss\u{0}";
+
+fn holds_marker(req: &PocRequest) -> bool {
+    texts(req).any(|text| fill_marker(text, MARKER_SEEN).contains(MARKER_SEEN))
+}
+
+/// `req` holds a marker, and every marker is followed by `()`, raw or percent-encoded.
+fn calls_marker(req: &PocRequest) -> bool {
+    holds_marker(req)
+        && texts(req).all(|text| {
+            let filled = fill_marker(text, MARKER_SEEN);
+            filled.split(MARKER_SEEN).skip(1).all(|after| {
+                let after = after.to_ascii_uppercase();
+                ["()", "(%29", "%28)", "%28%29"]
+                    .iter()
+                    .any(|call| after.starts_with(call))
+            })
+        })
+}
+
+/// `text` with every marker, raw or with its braces percent-encoded, replaced by `function`.
+fn fill_marker(text: &str, function: &str) -> String {
+    let text = text.replace(XSS_MARKER, function);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.to_ascii_uppercase().find(XSS_MARKER_ENCODED) {
+        out.push_str(&rest[..i]);
+        out.push_str(function);
+        rest = &rest[i + XSS_MARKER_ENCODED.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `req` with every marker replaced by `function`.
+fn with_marker(req: &PocRequest, function: &str) -> PocRequest {
+    PocRequest {
+        method: req.method.clone(),
+        url: fill_marker(&req.url, function),
+        headers: req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), fill_marker(v, function)))
+            .collect(),
+        body: req.body.as_deref().map(|b| fill_marker(b, function)),
+    }
+}
+
+/// The offline browser a `script_executed` oracle loads responses in, started on first use and
+/// shared by every request of one proof.
+#[derive(Debug, Default)]
+struct ScriptCheck {
+    renderer: Option<OfflineRenderer>,
+}
+
+impl ScriptCheck {
+    /// Close the browser, if one was started, and remove its profile.
+    async fn close(self) {
+        if let Some(renderer) = self.renderer {
+            renderer.close().await;
+        }
+    }
+    /// Whether the page `obs` makes at `url` calls `function`.
+    async fn ran(
+        &mut self,
+        url: &str,
+        obs: &Observation,
+        function: &str,
+    ) -> Result<bool, VerifyError> {
+        let compressed = obs.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-encoding") && !v.trim().eq_ignore_ascii_case("identity")
+        });
+        if compressed {
+            return Err(unverifiable(
+                "the response is compressed; send the attack without an Accept-Encoding header",
+            ));
+        }
+        if self.renderer.is_none() {
+            let exe = find_chromium().ok_or_else(|| {
+                VerifyError::Browser(
+                    "a script_executed oracle needs Chrome, Chromium, Edge or Brave installed"
+                        .to_string(),
+                )
+            })?;
+            let launched = OfflineRenderer::launch(&exe)
+                .await
+                .map_err(|e| VerifyError::Browser(e.to_string()))?;
+            self.renderer = Some(launched);
+        }
+        let Some(renderer) = &self.renderer else {
+            return Err(VerifyError::Browser(
+                "the browser did not start".to_string(),
+            ));
+        };
+        renderer
+            .page_calls(
+                RecordedPage {
+                    url,
+                    status: obs.status,
+                    headers: &obs.headers,
+                    body: &obs.body,
+                },
+                function,
+                RENDER_TIMEOUT,
+            )
+            .await
+            .map_err(|e| VerifyError::Browser(e.to_string()))
+    }
 }
 
 const TIMING_SAMPLES: usize = 3;
 
+/// The proxy a proof is configured to go through, and whose it is.
+#[derive(Debug, Clone, Copy)]
+pub enum ProxyRoute<'a> {
+    /// Penta's own listener, connecting straight to targets, and the History it records into. It
+    /// has no vault, so a proof with a `{{vault:...}}` handle is sent directly and recorded here
+    /// with the handle in place of the secret.
+    Listener {
+        url: &'a str,
+        store: &'a WorkspaceStore,
+        blobs: Option<&'a BlobStore>,
+    },
+    /// Any other proxy, and Penta's listener while it forwards to an upstream proxy: never gone
+    /// around, and never given a secret.
+    External(&'a str),
+}
+
+/// How every request of one proof leaves, so attack and control take the same route.
+#[derive(Debug, Clone, Copy)]
+enum Via<'a> {
+    Proxy(Option<&'a str>),
+    Recorded(&'a WorkspaceStore, Option<&'a BlobStore>),
+}
+
+/// [`send_once`], with the `{{vault:...}}` handles of `req` filled in by `vault` at the wire and
+/// their echoes scrubbed from the response.
+async fn send_vaulted(
+    policy: &ScopePolicy,
+    req: &PocRequest,
+    via: Via<'_>,
+    vault: Option<&AgentVaultBroker>,
+) -> Result<Observation, VerifyError> {
+    let proxy_url = match via {
+        Via::Proxy(url) => url,
+        Via::Recorded(store, blobs) => {
+            return send_recorded(policy, req, vault, store, blobs).await;
+        }
+    };
+    let Some(vault) = vault else {
+        return send_once(policy, req, proxy_url).await;
+    };
+    let headers: HeaderList = req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let injected = vault
+        .inject_http_request(
+            "verify_poc",
+            &req.method,
+            &req.url,
+            &headers,
+            req.body.as_deref().unwrap_or_default().as_bytes(),
+            policy,
+            None,
+        )
+        .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+    if injected.injected_handles.is_empty() {
+        return send_once(policy, req, proxy_url).await;
+    }
+    if proxy_url.is_some() {
+        return Err(exposes_secret());
+    }
+    let wire = PocRequest {
+        method: req.method.clone(),
+        url: injected.url.clone(),
+        headers: injected
+            .headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        body: req
+            .body
+            .as_ref()
+            .map(|_| String::from_utf8_lossy(&injected.body).into_owned()),
+    };
+    let mut obs = send_once(policy, &wire, None).await.map_err(|e| match e {
+        VerifyError::Http(e) => VerifyError::Http(e.without_url()),
+        other => VerifyError::PolicyDenied(injected.redactor.redact_text(&other.to_string())),
+    })?;
+    let mut echoed: HeaderList = std::mem::take(&mut obs.headers).into_iter().collect();
+    if let Some(reason) = redact_response_with_vault(&injected.redactor, &mut echoed, &mut obs.body)
+    {
+        return Err(unverifiable(&reason));
+    }
+    obs.headers = echoed
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    Ok(obs)
+}
+
+fn holds_handle(req: &PocRequest) -> bool {
+    std::iter::once(&req.url)
+        .chain(req.headers.values())
+        .chain(req.body.iter())
+        .any(|text| !extract_vault_handles(text).is_empty())
+}
+
+/// Send `req` straight to its target as Repeater does: the vault fills the handles in, and
+/// History keeps the exchange with the handles.
+async fn send_recorded(
+    policy: &ScopePolicy,
+    req: &PocRequest,
+    vault: Option<&AgentVaultBroker>,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+) -> Result<Observation, VerifyError> {
+    let request = ReplayRequest {
+        method: req.method.trim().to_ascii_uppercase(),
+        url: req.url.clone(),
+        headers: req
+            .headers
+            .iter()
+            .filter(|(name, _)| !is_framing_header(name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        body: req.body.clone().unwrap_or_default().into_bytes(),
+    };
+    let options = ReplayOptions {
+        blobs,
+        vault_broker: vault,
+        actor_label: "verify_poc",
+        tool_source: ToolSource::Agent,
+        ..ReplayOptions::default()
+    };
+    let resp = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        replay_with_options(&request, policy, store, options),
+    )
+    .await
+    .map_err(|_| VerifyError::Replay("the request timed out".to_string()))?
+    .map_err(|e| VerifyError::Replay(e.to_string()))?;
+    if let Some(reason) = resp.withheld {
+        return Err(unverifiable(&reason));
+    }
+    if resp.body.len() > MAX_POC_RESPONSE_BYTES {
+        return Err(VerifyError::ResponseTooLarge {
+            limit_bytes: MAX_POC_RESPONSE_BYTES,
+        });
+    }
+    Ok(Observation {
+        status: resp.status_code,
+        headers: resp
+            .headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        body: resp.body,
+        elapsed: Duration::from_millis(resp.duration_ms),
+        script_ran: None,
+    })
+}
+
+/// An oracle run on the placeholder would prove or clear a finding on nothing.
+fn unverifiable(reason: &str) -> VerifyError {
+    VerifyError::PolicyDenied(format!("the response cannot be verified: {reason}"))
+}
+
+fn exposes_secret() -> VerifyError {
+    VerifyError::PolicyDenied(
+        "a request with a role credential cannot go through the configured proxy without \
+         exposing the secret to it; stop the proxy, then verify again. Nothing was sent"
+            .to_string(),
+    )
+}
+
+/// The route both requests of a proof take, decided before either is sent. A configured proxy
+/// that is not Penta's own is never gone around, and would have to be given the secret a handle
+/// stands for, to keep: so those two do not go together.
+fn route<'a>(proof: &PocProof, proxy: Option<ProxyRoute<'a>>) -> Result<Via<'a>, VerifyError> {
+    let secret = holds_handle(&proof.attack) || holds_handle(&proof.control);
+    match proxy {
+        None => Ok(Via::Proxy(None)),
+        Some(ProxyRoute::Listener { store, blobs, .. }) if secret => {
+            Ok(Via::Recorded(store, blobs))
+        }
+        Some(ProxyRoute::Listener { url, .. }) => Ok(Via::Proxy(Some(url))),
+        Some(ProxyRoute::External(_)) if secret => Err(exposes_secret()),
+        Some(ProxyRoute::External(url)) => Ok(Via::Proxy(Some(url))),
+    }
+}
+
 /// Send `req` once, or [`TIMING_SAMPLES`] times for a timing oracle and keep the response with
 /// the median elapsed time, so one slow or fast answer does not decide.
+/// For a script oracle the request first gets a fresh marker, and the response kept is loaded
+/// in `scripts`' browser.
 async fn sample(
     policy: &ScopePolicy,
     req: &PocRequest,
-    proxy_url: Option<&str>,
+    via: Via<'_>,
+    vault: Option<&AgentVaultBroker>,
     oracle: &CompiledOracle,
+    scripts: &mut ScriptCheck,
 ) -> Result<Observation, VerifyError> {
     let n = if oracle.is_timing() {
         TIMING_SAMPLES
     } else {
         1
     };
+    let marker = oracle
+        .is_script()
+        .then(|| format!("pnt_{}", generate_run_nonce()));
+    let filled;
+    let req = match &marker {
+        Some(function) => {
+            filled = with_marker(req, function);
+            &filled
+        }
+        None => req,
+    };
     let mut all = Vec::with_capacity(n);
     for _ in 0..n {
-        all.push(send_once(policy, req, proxy_url).await?);
+        all.push(send_vaulted(policy, req, via, vault).await?);
     }
     all.sort_by_key(|o| o.elapsed);
-    Ok(all.swap_remove(n / 2))
+    let mut kept = all.swap_remove(n / 2);
+    if let Some(function) = &marker {
+        kept.script_ran = Some(scripts.ran(&req.url, &kept, function).await?);
+    }
+    Ok(kept)
 }
 
 fn is_success(status: u16) -> bool {
@@ -662,10 +1045,27 @@ fn dismissed(
 pub async fn run_proof(
     policy: &ScopePolicy,
     proof: &PocProof,
-    proxy_url: Option<&str>,
+    proxy: Option<ProxyRoute<'_>>,
+    vault: Option<&AgentVaultBroker>,
 ) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
-    let attack = sample(policy, &proof.attack, proxy_url, &oracle).await?;
+    // Both take the same route: neither is sent when one could not be.
+    let via = route(proof, proxy)?;
+    let mut scripts = ScriptCheck::default();
+    let report = prove(policy, proof, via, vault, &oracle, &mut scripts).await;
+    scripts.close().await;
+    report
+}
+
+async fn prove(
+    policy: &ScopePolicy,
+    proof: &PocProof,
+    via: Via<'_>,
+    vault: Option<&AgentVaultBroker>,
+    oracle: &CompiledOracle,
+    scripts: &mut ScriptCheck,
+) -> Result<ProofReport, VerifyError> {
+    let attack = sample(policy, &proof.attack, via, vault, oracle, scripts).await?;
     if !oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -687,7 +1087,7 @@ pub async fn run_proof(
             proof,
         ));
     }
-    let control = sample(policy, &proof.control, proxy_url, &oracle).await?;
+    let control = sample(policy, &proof.control, via, vault, oracle, scripts).await?;
     if !control_is_valid(attack.status, control.status, proof.expected_control_status) {
         let status = control.status;
         return Ok(dismissed(
@@ -709,7 +1109,15 @@ pub async fn run_proof(
             proof,
         ));
     }
-    let replay = sample(policy, &uncached(&proof.attack), proxy_url, &oracle).await?;
+    let replay = sample(
+        policy,
+        &uncached(&proof.attack),
+        via,
+        vault,
+        oracle,
+        scripts,
+    )
+    .await?;
     if served_from_cache(&replay) {
         return Ok(dismissed(
             attack,
@@ -747,10 +1155,27 @@ pub async fn run_proof(
 pub async fn verify_fix(
     policy: &ScopePolicy,
     proof: &PocProof,
-    proxy_url: Option<&str>,
+    proxy: Option<ProxyRoute<'_>>,
+    vault: Option<&AgentVaultBroker>,
 ) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
-    let attack = sample(policy, &proof.attack, proxy_url, &oracle).await?;
+    // Both take the same route: neither is sent when one could not be.
+    let via = route(proof, proxy)?;
+    let mut scripts = ScriptCheck::default();
+    let report = check_fix(policy, proof, via, vault, &oracle, &mut scripts).await;
+    scripts.close().await;
+    report
+}
+
+async fn check_fix(
+    policy: &ScopePolicy,
+    proof: &PocProof,
+    via: Via<'_>,
+    vault: Option<&AgentVaultBroker>,
+    oracle: &CompiledOracle,
+    scripts: &mut ScriptCheck,
+) -> Result<ProofReport, VerifyError> {
+    let attack = sample(policy, &proof.attack, via, vault, oracle, scripts).await?;
     if oracle.holds(&attack) {
         return Ok(dismissed(
             attack,
@@ -783,7 +1208,7 @@ pub async fn verify_fix(
             proof,
         ));
     }
-    let control = sample(policy, &proof.control, proxy_url, &oracle).await?;
+    let control = sample(policy, &proof.control, via, vault, oracle, scripts).await?;
     let control_ok = match proof.expected_control_status {
         Some(expected) => control.status == expected,
         None => (200..300).contains(&control.status),
@@ -943,7 +1368,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    run_proof(&policy, &proof(bad.clone()), None).await,
+                    run_proof(&policy, &proof(bad.clone()), None, None).await,
                     Err(VerifyError::InvalidSpec(_))
                 ),
                 "{bad:?} must be refused"
@@ -958,7 +1383,7 @@ mod tests {
             oracle: body_has("ok"),
         };
         assert!(matches!(
-            run_proof(&policy, &same, None).await,
+            run_proof(&policy, &same, None, None).await,
             Err(VerifyError::InvalidSpec(_))
         ));
 
@@ -967,7 +1392,7 @@ mod tests {
             let mut bad = proof(body_has("ok"));
             bad.attack.method = method.to_string();
             assert!(matches!(
-                run_proof(&policy, &bad, None).await,
+                run_proof(&policy, &bad, None, None).await,
                 Err(VerifyError::InvalidSpec(_))
             ));
         }
@@ -976,7 +1401,8 @@ mod tests {
             run_proof(
                 &policy,
                 &proof(body_has("ok")),
-                Some("http://127.0.0.1:8080/badpath")
+                Some(ProxyRoute::External("http://127.0.0.1:8080/badpath")),
+                None,
             )
             .await,
             Err(VerifyError::ProxyInvalid(_))
@@ -990,7 +1416,7 @@ mod tests {
             oracle: body_has("ami-id"),
         };
         assert!(matches!(
-            run_proof(&policy, &metadata, None).await,
+            run_proof(&policy, &metadata, None, None).await,
             Err(VerifyError::PolicyDenied(_))
         ));
 
@@ -1000,7 +1426,7 @@ mod tests {
         post.attack.method = "post".to_string();
         post.attack.body = Some("x=1".to_string());
         assert!(matches!(
-            run_proof(&locked, &post, None).await,
+            run_proof(&locked, &post, None, None).await,
             Err(VerifyError::PolicyDenied(_))
         ));
     }
@@ -1052,7 +1478,7 @@ mod tests {
             control: get(format!("http://{addr}/p?q=benign")),
             oracle: body_has("PENTA-MARK"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::OracleHeldOnControl));
         assert_eq!(report.level, ProofLevel::L1Claim);
         assert!(report.control.is_some() && report.replay.is_none());
@@ -1078,7 +1504,7 @@ mod tests {
             control: get(format!("http://{addr}/search?q=harmless")),
             oracle: body_has(r"<svg/onload=alert\(1\)>"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, None);
         assert_eq!(report.level, ProofLevel::L3Replayed);
         let control = report.control.as_ref().ok_or("control")?;
@@ -1104,7 +1530,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ReplayDiverged));
         Ok(())
     }
@@ -1125,7 +1551,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ControlInvalid(500)));
         Ok(())
     }
@@ -1140,7 +1566,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(
             report.dismissal,
             Some(DismissalReason::OracleFailedOnAttack)
@@ -1166,7 +1592,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         Ok(())
     }
@@ -1188,7 +1614,7 @@ mod tests {
                 ],
             },
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::OracleHeldOnControl));
         Ok(())
     }
@@ -1219,14 +1645,20 @@ mod tests {
             oracle: body_has("HIT"),
         };
 
-        let ok = verify_fix(&local_policy(patched), &proof_for(patched), None).await?;
+        let ok = verify_fix(&local_policy(patched), &proof_for(patched), None, None).await?;
         assert_eq!((ok.level, ok.dismissal), (ProofLevel::L4FixVerified, None));
 
-        let still = verify_fix(&local_policy(vulnerable), &proof_for(vulnerable), None).await?;
+        let still = verify_fix(
+            &local_policy(vulnerable),
+            &proof_for(vulnerable),
+            None,
+            None,
+        )
+        .await?;
         assert_eq!(still.level, ProofLevel::L3Replayed);
         assert_eq!(still.dismissal, Some(DismissalReason::FixNotEffective));
 
-        let crash = verify_fix(&local_policy(crashing), &proof_for(crashing), None).await?;
+        let crash = verify_fix(&local_policy(crashing), &proof_for(crashing), None, None).await?;
         assert_eq!(crash.dismissal, Some(DismissalReason::AttackErrored(500)));
         Ok(())
     }
@@ -1258,7 +1690,7 @@ mod tests {
     async fn a_refused_control_is_a_baseline_only_when_the_proof_declares_it() -> TestResult {
         for refused in [400, 401, 403, 404, 429] {
             let addr = marker_server(refused, 200).await?;
-            let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+            let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
             assert_eq!(
                 report.dismissal,
                 Some(DismissalReason::ControlInvalid(refused)),
@@ -1268,11 +1700,11 @@ mod tests {
         let addr = marker_server(401, 200).await?;
         let mut proof = marker_proof(addr);
         proof.expected_control_status = Some(401);
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         // A declared status must be the one that came back.
         proof.expected_control_status = Some(403);
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ControlInvalid(401)));
         Ok(())
     }
@@ -1283,7 +1715,7 @@ mod tests {
         let mut proof = marker_proof(addr);
         proof.control = get("http://127.0.0.1:1/?v=control".to_string());
         assert!(matches!(
-            run_proof(&local_policy(addr), &proof, None).await,
+            run_proof(&local_policy(addr), &proof, None, None).await,
             Err(VerifyError::InvalidSpec(m)) if m.contains("same host")
         ));
         Ok(())
@@ -1292,7 +1724,7 @@ mod tests {
     #[tokio::test]
     async fn an_error_page_that_echoes_the_marker_is_not_an_attack_success() -> TestResult {
         let addr = marker_server(200, 404).await?;
-        let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+        let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
         assert_eq!(
             report.dismissal,
             Some(DismissalReason::AttackNotSuccessful(404))
@@ -1302,7 +1734,7 @@ mod tests {
         proof.oracle = Oracle::All {
             oracles: vec![Oracle::Status { status: 404 }, body_has("PENTA-MARK")],
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.dismissal, None);
         Ok(())
     }
@@ -1331,7 +1763,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
         };
-        let report = run_proof(&local_policy(addr), &proof, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         assert_eq!(
             control_hits.load(Ordering::SeqCst),
@@ -1363,7 +1795,7 @@ mod tests {
                 (200, headers, body.to_string(), zero())
             })
             .await?;
-            let report = run_proof(&local_policy(addr), &marker_proof(addr), None).await?;
+            let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
             assert_eq!(
                 report.dismissal,
                 Some(DismissalReason::ReplayCached),
@@ -1401,7 +1833,7 @@ mod tests {
             // The oracle no longer matches the wall's body.
             let mut proof = marker_proof(addr);
             proof.oracle = body_has("NO-SUCH-TEXT");
-            let report_nomatch = verify_fix(&local_policy(addr), &proof, None).await?;
+            let report_nomatch = verify_fix(&local_policy(addr), &proof, None, None).await?;
             assert_eq!(
                 report_nomatch.dismissal,
                 Some(DismissalReason::AttackBlocked(wall)),
@@ -1413,7 +1845,7 @@ mod tests {
             let addr = marker_server(control, 200).await?;
             let mut proof = marker_proof(addr);
             proof.oracle = body_has("NO-SUCH-TEXT");
-            let report = verify_fix(&local_policy(addr), &proof, None).await?;
+            let report = verify_fix(&local_policy(addr), &proof, None, None).await?;
             assert_eq!(
                 report.dismissal,
                 Some(DismissalReason::ControlInvalid(control)),

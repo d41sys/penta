@@ -514,9 +514,14 @@ async fn execute_custom_tool_on_host(
             "method": template.method,
             "arguments": params_val,
         });
-        let rule_decision =
-            approval_gate::gate_tool_call(&host.store, &tool_name, &gate_args, "operator")
-                .unwrap_or(PolicyDecision::Allow);
+        let rule_decision = approval_gate::gate_tool_call(
+            &host.store,
+            &host.vault,
+            &tool_name,
+            &gate_args,
+            "operator",
+        )
+        .unwrap_or(PolicyDecision::Allow);
         let combined = stricter_decision(dry_decision, rule_decision);
         match combined {
             PolicyDecision::Deny { reason } => {

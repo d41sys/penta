@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
 use std::time::Instant;
 
-use agent::CredentialVault;
 use domain::{EventBus, FindingRecord, TrafficRecord, WorkspaceStore};
 use policy::{ActionRisk, ScopePolicy};
 use protect::{AccessBundle, AgentVaultBroker, ScanSurface, SecretScanner, SecretVault};
@@ -679,7 +678,7 @@ async fn bench_passive_only_lock(budget: &BenchmarkBudget) -> BenchmarkCheckResu
         let outcome = match WorkspaceStore::open_in_memory() {
             Ok(store) => {
                 let bus = EventBus::new();
-                let vault = CredentialVault::generate_ephemeral();
+                let vault = AgentVaultBroker::ephemeral();
                 let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
                 run_workflow(
                     &spec,

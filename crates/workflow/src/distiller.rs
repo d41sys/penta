@@ -42,8 +42,7 @@ pub fn distill_tool_output(
     max_excerpt_chars: usize,
 ) -> DistilledToolDelta {
     let raw_bytes = raw_output.len();
-    let (redacted_text, redacted_secrets_count) =
-        SecretScanner::new().redact_text_for_export(raw_output);
+    let (redacted_text, redacted_secrets_count) = SecretScanner::new().redact_http_text(raw_output);
     let (raw_blob_hash, blob_store_error) = match blobs {
         // No row names the archived output, so nothing outlives the put itself.
         Some(b) => match b.put(redacted_text.as_bytes(), &domain::blobs::pin()) {
@@ -265,6 +264,20 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn an_opaque_credential_header_in_tool_output_is_masked() {
+        let delta = distill_tool_output(
+            "httpx",
+            "Authorization: Bearer opaquecredentialvalue",
+            "n1",
+            None,
+            600,
+        );
+        let summary = delta.nonce_framed_summary;
+        assert!(summary.contains("Bearer [REDACTED]"), "{summary}");
+        assert!(!summary.contains("opaquecredential"), "{summary}");
     }
 
     #[test]

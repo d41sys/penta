@@ -18,7 +18,7 @@ use thiserror::Error;
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
-    VerifyError, run_proof,
+    ProxyRoute, VerifyError, run_proof,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -313,7 +313,9 @@ pub struct GateContext<'a> {
     pub blobs: Option<&'a BlobStore>,
     /// Root that `code_refs` are read from, through the confined filesystem capability.
     pub repo_root: Option<&'a Path>,
-    pub proxy_url: Option<&'a str>,
+    pub proxy: Option<ProxyRoute<'a>>,
+    /// Fills in the `{{vault:...}}` handles of the proof's requests.
+    pub vault: Option<&'a protect::AgentVaultBroker>,
     pub now_ms: i64,
 }
 
@@ -426,7 +428,7 @@ pub async fn submit_finding(
         )?);
     }
 
-    let report = run_proof(ctx.policy, proof, ctx.proxy_url).await?;
+    let report = run_proof(ctx.policy, proof, ctx.proxy, ctx.vault).await?;
     if let Some(reason) = report.dismissal.clone() {
         return Ok(dismiss(reason, ProofLevel::L2Evidence, Some(report))?);
     }
@@ -660,7 +662,8 @@ mod tests {
             store: &store,
             blobs: Some(&blobs),
             repo_root: None,
-            proxy_url: None,
+            proxy: None,
+            vault: None,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(addr, traffic_id))?;
@@ -713,7 +716,8 @@ mod tests {
             store: &store,
             blobs: None,
             repo_root: None,
-            proxy_url: None,
+            proxy: None,
+            vault: None,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(addr, traffic_id))?;
@@ -745,7 +749,8 @@ mod tests {
             store: &store,
             blobs: None,
             repo_root: None,
-            proxy_url: None,
+            proxy: None,
+            vault: None,
             now_ms: 5,
         };
         let parsed = parse_submission(&args(addr, 4_242))?;
@@ -784,7 +789,8 @@ mod tests {
             store: &store,
             blobs: None,
             repo_root: None,
-            proxy_url: None,
+            proxy: None,
+            vault: None,
             now_ms: 5,
         };
         for blank in [json!(null), json!("   ")] {
@@ -818,7 +824,8 @@ mod tests {
             store: &store,
             blobs: None,
             repo_root: Some(&dir),
-            proxy_url: None,
+            proxy: None,
+            vault: None,
             now_ms: 5,
         };
         let mut a = args(addr, 0);
@@ -913,7 +920,8 @@ mod tests {
                 store: &self.store,
                 blobs: with_blobs.then_some(&self.blobs),
                 repo_root: None,
-                proxy_url: None,
+                proxy: None,
+                vault: None,
                 now_ms,
             }
         }

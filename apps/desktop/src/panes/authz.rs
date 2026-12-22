@@ -11,17 +11,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use agent::AuthRole;
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{
     BlobStore, EventKind, HeaderList, TrafficRecord, TrafficTool, WorkspaceEvent, WorkspaceStore,
 };
+use protect::{AgentVaultBroker, AuthRole};
 use proxy::authz::{
     AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant, AuthzVerdict,
     DEFAULT_SIMILARITY_THRESHOLD, check_authorization,
 };
 use proxy::intruder::{AttackContext, AttackControl};
-use proxy::{ReplayRequest, decode_body_for_text};
+use proxy::{ReplayError, ReplayRequest, decode_body_for_text};
 use serde::{Deserialize, Serialize};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Builtin, Color, ContextEvent, Cx, El, Proxy, Theme, col};
@@ -300,7 +300,8 @@ pub fn build_matrix_rows(results: &[AuthzResult], session_errors: &[MatrixRow]) 
                 verdict,
                 checked_at_ms: res.checked_at_ms,
                 error_detail: (verdict == MatrixVerdict::Error)
-                    .then(|| format!("Replay returned status {}", v.status)),
+                    .then(|| format!("Replay returned status {}", v.status))
+                    .or_else(|| v.note.clone()),
             });
         }
     }
@@ -854,33 +855,52 @@ fn run_records(
     Ok(out)
 }
 
-async fn resolve_identities(
-    vault: &tokio::sync::Mutex<agent::CredentialVault>,
+/// The identities a check replays as, with every header value replaced by its vault handle: the
+/// typed ones (saved in the workspace) are sealed here, the Vault roles already are.
+fn resolve_identities(
+    vault: &AgentVaultBroker,
     settings: &AuthzSettings,
-) -> Vec<AuthzIdentity> {
-    let guard = vault.lock().await;
+) -> Result<Vec<AuthzIdentity>, String> {
     let mut out = settings.config.identities.clone();
+    let mut typed = Vec::new();
+    for identity in &mut out {
+        for (name, value) in &mut identity.headers {
+            if !value.is_empty() {
+                typed.push((name.as_str(), value));
+            }
+        }
+    }
+    let credentials: Vec<(&str, &str)> = typed
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let handles = vault
+        .seal_identities(&credentials)
+        .map_err(|e| format!("A saved identity cannot be used: {e}"))?;
+    for ((_, value), handle) in typed.into_iter().zip(handles) {
+        *value = handle;
+    }
     for role in &settings.vault_roles {
-        if let Ok((name, value)) =
-            parse_auth_role(role).and_then(|r| guard.header_for_role(r).map_err(|e| e.to_string()))
+        if let Some((name, handle)) = parse_auth_role(role)
+            .ok()
+            .and_then(|r| vault.role_header(r))
         {
             out.push(AuthzIdentity {
                 name: role.clone(),
-                headers: BTreeMap::from([(name, value)]),
+                headers: BTreeMap::from([(name, handle)]),
             });
         }
     }
-    out
+    Ok(out)
 }
 
-fn list_stored_roles(vault: &agent::CredentialVault) -> Vec<String> {
+fn list_stored_roles(vault: &AgentVaultBroker) -> Vec<String> {
     VAULT_ROLES
         .iter()
-        .filter_map(|role_name| {
-            let role = parse_auth_role(role_name).ok()?;
-            vault.header_for_role(role).ok()?;
-            Some((*role_name).to_string())
+        .filter(|role_name| {
+            parse_auth_role(role_name).is_ok_and(|role| vault.role_header(role).is_some())
         })
+        .map(|role_name| (*role_name).to_string())
         .collect()
 }
 
@@ -889,16 +909,13 @@ fn list_stored_roles(vault: &agent::CredentialVault) -> Vec<String> {
 impl Host {
     pub(crate) fn load_authz(&self) -> impl Future<Output = AuthzLoaded> + Send + 'static {
         let store = self.store.clone();
-        let vault = Arc::clone(&self.vault);
+        let vault = self.vault.clone();
         let authz_live = Arc::clone(&self.authz_live);
         async move {
             let settings = load_settings(&store);
             authz_live.store(settings.live, Ordering::Relaxed);
             let results = load_results(&store);
-            let stored_roles = {
-                let guard = vault.lock().await;
-                list_stored_roles(&guard)
-            };
+            let stored_roles = list_stored_roles(&vault);
             AuthzLoaded {
                 settings,
                 results,
@@ -912,8 +929,11 @@ impl Host {
         settings: AuthzSettings,
     ) -> impl Future<Output = Result<AuthzSettings, String>> + Send + 'static {
         let store = self.store.clone();
+        let vault = self.vault.clone();
         let authz_live = Arc::clone(&self.authz_live);
         async move {
+            // Retires the handles of identities this save changes or removes.
+            resolve_identities(&vault, &settings)?;
             save_settings_kv(&store, &settings)?;
             authz_live.store(settings.live, Ordering::Relaxed);
             Ok(settings)
@@ -941,7 +961,7 @@ impl Host {
         header_name: String,
         secret_value: String,
     ) -> impl Future<Output = Result<Vec<String>, String>> + Send + 'static {
-        let vault = Arc::clone(&self.vault);
+        let vault = self.vault.clone();
         async move {
             let role = parse_auth_role(&role_str)?;
             let header = header_name.trim().to_string();
@@ -954,11 +974,10 @@ impl Host {
             if secret.is_empty() {
                 return Err("Enter a secret value to seal in the Vault.".to_string());
             }
-            let mut guard = vault.lock().await;
-            guard
-                .store_role_secret(format!("authz-{}", role.as_str()), role, header, &secret)
+            vault
+                .set_role_credential(role, &header, &secret)
                 .map_err(|e| e.to_string())?;
-            Ok(list_stored_roles(&guard))
+            Ok(list_stored_roles(&vault))
         }
     }
 
@@ -987,10 +1006,10 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let pacer = Arc::clone(&self.pacer);
-        let vault = Arc::clone(&self.vault);
+        let vault = self.vault.clone();
         async move {
             let settings = load_settings(&store);
-            let identities = resolve_identities(&vault, &settings).await;
+            let identities = resolve_identities(&vault, &settings)?;
             if identities.is_empty() && !settings.config.test_unauthenticated {
                 return Err(
                     "Add an identity, select a Vault role with a stored secret, or enable unauthenticated checks first."
@@ -1050,6 +1069,7 @@ impl Host {
                         traffic_id: Some(id),
                     },
                     &identities,
+                    Some(&vault.for_operator()),
                     &settings.config,
                     ctx,
                     &control,
@@ -1061,7 +1081,11 @@ impl Host {
                     Ok(None) if control.is_stopped() => None,
                     Ok(None) => Some("The replay failed or was skipped.".to_string()),
                     Err(err) => {
-                        summary.error = Some(err.to_string());
+                        // Only a sent but unrecorded exchange ends the run; a handle that
+                        // names nothing fails its own request.
+                        if matches!(err, ReplayError::Unrecorded { .. }) {
+                            summary.error = Some(err.to_string());
+                        }
                         Some(err.to_string())
                     }
                 };
@@ -1126,7 +1150,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let pacer = Arc::clone(&self.pacer);
-        let vault = Arc::clone(&self.vault);
+        let vault = self.vault.clone();
         let authz_live = Arc::clone(&self.authz_live);
         async move {
             if !authz_live.load(Ordering::Relaxed) {
@@ -1143,7 +1167,7 @@ impl Host {
                 return Ok(None);
             }
             let settings = load_settings(&store);
-            let identities = resolve_identities(&vault, &settings).await;
+            let identities = resolve_identities(&vault, &settings)?;
             if identities.is_empty() && !settings.config.test_unauthenticated {
                 return Ok(None);
             }
@@ -1165,6 +1189,7 @@ impl Host {
                     traffic_id: Some(id),
                 },
                 &identities,
+                Some(&vault.for_operator()),
                 &settings.config,
                 ctx,
                 &control,
@@ -1863,6 +1888,7 @@ mod tests {
                         similarity: 0.99,
                         verdict: AuthzVerdict::Bypassed,
                         traffic_id: 11,
+                        note: None,
                     },
                     AuthzVariant {
                         identity: "Unauthenticated".to_string(),
@@ -1871,6 +1897,7 @@ mod tests {
                         similarity: 0.05,
                         verdict: AuthzVerdict::Enforced,
                         traffic_id: 12,
+                        note: None,
                     },
                 ],
             },
@@ -1889,6 +1916,7 @@ mod tests {
                         similarity: 0.45,
                         verdict: AuthzVerdict::Uncertain,
                         traffic_id: 21,
+                        note: None,
                     },
                     AuthzVariant {
                         identity: "anon".to_string(),
@@ -1897,6 +1925,7 @@ mod tests {
                         similarity: 0.0,
                         verdict: AuthzVerdict::Uncertain,
                         traffic_id: 22,
+                        note: None,
                     },
                 ],
             },
@@ -1937,6 +1966,252 @@ mod tests {
         assert!(by_host[0].url.contains("a.test"));
     }
 
+    /// Identities saved by an earlier version (plain header values in the workspace) still
+    /// check, and go through the vault: the server gets the real value, history a handle.
+    #[tokio::test]
+    async fn saved_identities_replay_through_broker_handles() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const TOKEN: &str = "Bearer savedIdentity7Qm2";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let dir = temp_workspace("saved-identity");
+        let settings = AuthzSettings {
+            config: AuthzConfig {
+                identities: vec![AuthzIdentity {
+                    name: "bob".to_string(),
+                    headers: BTreeMap::from([("Authorization".to_string(), TOKEN.to_string())]),
+                }],
+                ..AuthzConfig::default()
+            },
+            live: true,
+            ..AuthzSettings::default()
+        };
+        let host = open_host(&dir).await;
+        host.save_authz_settings(settings.clone()).await.unwrap();
+        // The saved form is the one earlier versions wrote, and it loads unchanged.
+        assert_eq!(host.load_authz().await.settings, settings);
+        host.authz_live.store(true, Ordering::Relaxed);
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        let id = host
+            .store
+            .record_traffic(&TrafficRecord {
+                id: 0,
+                timestamp_ms: 1,
+                method: "GET".into(),
+                host: addr.to_string(),
+                path: "/orders/1".into(),
+                status_code: 200,
+                request_blob_hash: None,
+                response_blob_hash: None,
+                request_headers_json: "{}".into(),
+                response_headers_json: "{}".into(),
+                scheme: TrafficScheme::Http,
+                tool: TrafficTool::Proxy,
+                http_version: String::new(),
+                state: domain::TrafficState::Complete,
+                state_reason: String::new(),
+            })
+            .unwrap();
+
+        host.check_authz_live_exchange(id)
+            .await
+            .unwrap()
+            .expect("the exchange is checked");
+
+        let mut sent = String::new();
+        while let Ok(request) = wire.try_recv() {
+            sent.push_str(&request);
+        }
+        assert!(sent.contains(TOKEN), "{sent}");
+        let replayed = host
+            .store
+            .list_traffic(10)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.tool == TrafficTool::Authz && r.request_headers_json.contains("{{vault:"))
+            .expect("the replay is recorded with a handle");
+        assert!(!replayed.request_headers_json.contains("savedIdentity7Qm2"));
+        // The host owns a runtime, which cannot be dropped from async code.
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row recorded with a handle is resent as the credential it named, or not at all.
+    #[tokio::test]
+    async fn retest_and_repeater_resend_a_recorded_handle_or_refuse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const TOKEN: &str = "Bearer recordedRole7Qm2";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let status = if request.contains(TOKEN) {
+                    "200 OK"
+                } else {
+                    "401 Unauthorized"
+                };
+                let _ = tx.send(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        let dir = temp_workspace("recorded-handle");
+        let host = open_host(&dir).await;
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        host.vault
+            .set_role_credential(AuthRole::UserB, "Authorization", TOKEN)
+            .unwrap();
+        let (header, handle) = host.vault.role_header(AuthRole::UserB).unwrap();
+        let mut headers = domain::HeaderList::new();
+        headers.push(header, handle);
+        let traffic_id = host
+            .store
+            .record_traffic(&TrafficRecord {
+                id: 0,
+                timestamp_ms: 1,
+                method: "GET".into(),
+                host: addr.to_string(),
+                path: "/orders/1".into(),
+                status_code: 200,
+                request_blob_hash: None,
+                response_blob_hash: None,
+                request_headers_json: headers.to_json(),
+                response_headers_json: "{}".into(),
+                scheme: TrafficScheme::Http,
+                tool: TrafficTool::Agent,
+                http_version: String::new(),
+                state: domain::TrafficState::Complete,
+                state_reason: String::new(),
+            })
+            .unwrap();
+        host.store
+            .upsert_finding(&domain::store::FindingRecord {
+                id: "F-handle".into(),
+                title: "IDOR".into(),
+                severity: "high".into(),
+                vuln_class: "idor".into(),
+                status: "open".into(),
+                asset_id: None,
+                traffic_id: Some(traffic_id),
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let request = proxy::ReplayRequest {
+            method: "GET".into(),
+            url: format!("http://{addr}/orders/1"),
+            headers,
+            body: Vec::new(),
+        };
+
+        let retest = host.findings_retest("F-handle".into()).await.unwrap();
+        assert_eq!(retest.status_code, Some(200), "{retest:?}");
+        assert_ne!(retest.verdict, "fixed");
+        assert!(wire.try_recv().unwrap().contains(TOKEN));
+        host.replay(request.clone(), None, Default::default())
+            .await
+            .unwrap();
+        assert!(wire.try_recv().unwrap().contains(TOKEN));
+
+        // Once the role's credential changes, the handle names nothing any more.
+        host.vault
+            .set_role_credential(AuthRole::UserB, "Authorization", "Bearer other7Qm2Lx")
+            .unwrap();
+        let refused = host.findings_retest("F-handle".into()).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("vault")),
+            "{refused:?}"
+        );
+        let refused = host.replay(request, None, Default::default()).await;
+        assert!(refused.is_err_and(|e| e.contains("vault")));
+        assert!(wire.try_recv().is_err(), "a handle reached the server");
+        assert_eq!(
+            host.store
+                .list_finding_retests(Some("F-handle"))
+                .unwrap()
+                .len(),
+            1
+        );
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn removing_a_saved_identity_revokes_its_handle() {
+        let dir = temp_workspace("revoked-identity");
+        let host = open_host(&dir).await;
+        let settings = AuthzSettings {
+            config: AuthzConfig {
+                identities: vec![AuthzIdentity {
+                    name: "bob".to_string(),
+                    headers: BTreeMap::from([(
+                        "Cookie".to_string(),
+                        "sid=removedIdentity7Qm2".to_string(),
+                    )]),
+                }],
+                ..AuthzConfig::default()
+            },
+            ..AuthzSettings::default()
+        };
+        host.save_authz_settings(settings.clone()).await.unwrap();
+        let handle =
+            resolve_identities(&host.vault, &settings).unwrap()[0].headers["Cookie"].clone();
+        let policy = policy::ScopePolicy::new(vec!["127.0.0.1:1".to_string()], vec![], true);
+        let expands = || {
+            let headers: domain::HeaderList = [("Cookie", handle.as_str())].into_iter().collect();
+            host.vault
+                .for_operator()
+                .inject_http_request(
+                    "operator",
+                    "GET",
+                    "http://127.0.0.1:1/",
+                    &headers,
+                    b"",
+                    &policy,
+                    None,
+                )
+                .is_ok()
+        };
+        assert!(expands());
+        host.save_authz_settings(AuthzSettings::default())
+            .await
+            .unwrap();
+        assert!(!expands());
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn host_vault_secret_live_flag_and_run_records() {
         let dir = temp_workspace("host-flow");
@@ -1964,12 +2239,14 @@ mod tests {
         assert_eq!(loaded.settings, settings);
         assert_eq!(loaded.stored_roles, vec!["user_b"]);
 
-        let resolved = resolve_identities(&host.vault, &loaded.settings).await;
+        let resolved = resolve_identities(&host.vault, &loaded.settings).unwrap();
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].name, "user_b");
         assert_eq!(
-            resolved[0].headers.get("Authorization").map(String::as_str),
-            Some("Bearer secret_b")
+            resolved[0].headers.get("Authorization").cloned(),
+            host.vault
+                .role_header(AuthRole::UserB)
+                .map(|(_, handle)| handle)
         );
 
         // Verify run_records filters 2xx proxied non-static GETs by default.

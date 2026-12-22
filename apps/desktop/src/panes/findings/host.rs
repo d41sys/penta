@@ -11,7 +11,7 @@ use domain::{
     HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme,
 };
 use protect::SecretScanner;
-use proxy::{ReplayRequest, replay_request};
+use proxy::{ReplayError, ReplayRequest, replay_request_with_vault};
 
 use super::model::{
     ExportFormat, IssueRow, RedactedExport, TRIAGE_STATES, bind_evidence_in_store,
@@ -217,6 +217,7 @@ impl Host {
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
+        let vault = self.vault.for_operator();
         async move {
             let finding = store
                 .list_findings()
@@ -280,7 +281,17 @@ impl Host {
             };
             let ts = now_ms();
             let (verdict, status_code, mut summary, evidence_bytes) =
-                match replay_request(&req, &policy, &store, Some(&blobs), Some(&bus)).await {
+                match replay_request_with_vault(
+                    &req,
+                    &policy,
+                    &store,
+                    Some(&blobs),
+                    Some(&bus),
+                    Some(&vault),
+                    "operator",
+                )
+                .await
+                {
                     Ok(resp) => {
                         let (verdict_str, summary_str) = classify_retest_status(
                             resp.status_code,
@@ -294,6 +305,8 @@ impl Host {
                             Some(build_retest_evidence_blob(&resp)),
                         )
                     }
+                    // Nothing was tested, so there is no verdict to record.
+                    Err(err @ ReplayError::Vault(_)) => return Err(err.to_string()),
                     Err(err) => (
                         "inconclusive".to_string(),
                         None,
@@ -430,7 +443,7 @@ pub(super) fn report_content_to_write(
     path: &std::path::Path,
     content: &str,
 ) -> Result<String, String> {
-    let (safe_content, found) = SecretScanner::new().redact_text_for_export(content);
+    let (safe_content, found) = SecretScanner::new().redact_http_text(content);
     if found > 0 && path.extension().is_some_and(|e| e == "pdf") {
         return Err(
             "The PDF still holds secret-like text after redaction; export it again.".to_string(),

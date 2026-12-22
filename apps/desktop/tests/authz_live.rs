@@ -107,17 +107,29 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
     (runtime, (lab, alone), port, folder)
 }
 
+/// The node keyed `key` in a tree dump.
+fn find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+        return Some(v);
+    }
+    v.get("children")?
+        .as_array()?
+        .iter()
+        .find_map(|c| find(c, key))
+}
+
+/// Whether `node` or anything under it shows exactly `words`.
+fn says(node: &serde_json::Value, words: &str) -> bool {
+    match node {
+        serde_json::Value::String(s) => s == words,
+        serde_json::Value::Array(items) => items.iter().any(|item| says(item, words)),
+        serde_json::Value::Object(map) => map.values().any(|value| says(value, words)),
+        _ => false,
+    }
+}
+
 /// The box `(x, y, w, h)` of the element with `key` in a tree the script wrote (`tree <file>`).
 fn bounds(folder: &std::path::Path, tree: &str, key: &str) -> (f64, f64, f64, f64) {
-    fn find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-        if v.get("key").and_then(|k| k.as_str()) == Some(key) {
-            return Some(v);
-        }
-        v.get("children")?
-            .as_array()?
-            .iter()
-            .find_map(|c| find(c, key))
-    }
     let raw = std::fs::read_to_string(folder.join(tree)).unwrap();
     let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let node = find(&json, key).unwrap_or_else(|| panic!("{key} is in {tree}"));
@@ -144,7 +156,8 @@ fn two_identities_one_bypassed_and_one_enforced() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Each replay went out with its own identity's token and is in History.
+    // Each replay went out with its own identity's token (the lab's answer shows which) and is
+    // in History with the handle of that token, not the token.
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let replays: Vec<TrafficRecord> = store
         .list_traffic(500)
@@ -152,34 +165,30 @@ fn two_identities_one_bypassed_and_one_enforced() {
         .into_iter()
         .filter(|r| r.tool != TrafficTool::Proxy && r.host == format!("127.0.0.1:{port}"))
         .collect();
-    let sent = |path: &str, token: &str| {
-        replays.iter().filter(|r| r.path == path).any(|r| {
-            HeaderList::from_json(&r.request_headers_json)
-                .unwrap()
-                .get_joined("authorization")
-                .as_deref()
-                == Some(token)
-        })
+    let token_of = |r: &TrafficRecord| {
+        HeaderList::from_json(&r.request_headers_json)
+            .unwrap()
+            .get_joined("authorization")
     };
-    for (path, token, status) in [
-        ("/api/invoices/101", "Bearer demo-token-bob", 200),
-        ("/api/invoices/101", "Bearer revoked", 401),
-        ("/api/admin/flag", "Bearer demo-token-bob", 401),
-        ("/api/admin/flag", "Bearer revoked", 401),
-    ] {
-        assert!(sent(path, token), "{path} was replayed with {token}");
-        let got = replays
+    let answered = |path: &str, status: u16| {
+        replays
             .iter()
-            .find(|r| {
-                r.path == path
-                    && HeaderList::from_json(&r.request_headers_json)
-                        .unwrap()
-                        .get_joined("authorization")
-                        .as_deref()
-                        == Some(token)
-            })
-            .unwrap();
-        assert_eq!(got.status_code, status, "{path} as {token}");
+            .find(|r| r.path == path && r.status_code == status)
+            .and_then(token_of)
+            .unwrap_or_else(|| panic!("a replay of {path} answered {status}"))
+    };
+    // The lab lets Bob at the invoice and refuses Mallory, so the answers name the handles.
+    let bob = answered("/api/invoices/101", 200);
+    let mallory = answered("/api/invoices/101", 401);
+    assert_ne!(bob, mallory);
+    for token in [bob, mallory] {
+        assert!(token.starts_with("{{vault:identity/"), "{token}");
+        assert!(
+            replays.iter().any(|r| r.path == "/api/admin/flag"
+                && r.status_code == 401
+                && token_of(r).as_deref() == Some(&token)),
+            "the admin flag refused {token}"
+        );
     }
     drop(runtime);
 }
@@ -225,7 +234,8 @@ fn the_tenth_identity_column_can_be_scrolled_to_and_chosen() {
          scroll authz-matrix-rows -100000\ntick 200\nsettle\n\
          press authz-cell-5-9\ntick 300\nsettle\n\
          expect authz-chosen w > 100\n\
-         expect authz-request-t2 text = Authorization: Bearer t9\n"
+         tree {dir}/chosen.json\n\
+         expect authz-request-t2 text contains Authorization: {{{{vault:identity/\n"
     ));
     let file = folder.join("wide.weft");
     std::fs::write(&file, script).unwrap();
@@ -239,6 +249,12 @@ fn the_tenth_identity_column_can_be_scrolled_to_and_chosen() {
         "wide.weft failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // The strip under the matrix names the identity of the chosen cell: the tenth.
+    let raw = std::fs::read_to_string(folder.join("chosen.json")).unwrap();
+    let chosen: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let strip = find(&chosen, "authz-chosen").expect("the chosen cell's strip");
+    assert!(says(strip, "User 9"), "{strip:#}");
 
     // At rest the tenth identity is beyond the scroll area, the first inside it.
     let cols = bounds(&folder, "rest.json", "authz-matrix-cols");

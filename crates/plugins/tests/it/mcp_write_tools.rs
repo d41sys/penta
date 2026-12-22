@@ -1027,3 +1027,88 @@ async fn each_followed_redirect_hop_is_checked_and_audited() -> TestResult {
     assert_eq!(h2.store.list_approval_history(50)?.len(), sent);
     Ok(())
 }
+
+/// A known token format, and the padding that puts a cut of `limit` bytes ten bytes into it:
+/// too few for the token to be recognised once it is cut.
+fn token_across_the_cut(limit: usize) -> String {
+    format!(
+        "{} ghp_Qm7xZp2Lk9Vw4Rt6BnQm7xZp2Lk9Vw4Rt6Bn",
+        "a".repeat(limit - 11)
+    )
+}
+
+#[tokio::test]
+async fn a_cut_response_body_keeps_no_part_of_a_token() -> TestResult {
+    let h = Harness::new("cut-body")?;
+    let body = token_across_the_cut(16 * 1024);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (port, _seen) = scripted_target(response.leak()).await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "url": format!("http://127.0.0.1:{port}/") }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert!(!out.to_string().contains("ghp_"), "{out}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cut_source_read_keeps_no_part_of_a_token() -> TestResult {
+    let h = Harness::new("cut-source")?;
+    std::fs::write(h.source.join("big.txt"), token_across_the_cut(64 * 1024))?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let (err, out) = call(&ctx, "source_read", json!({ "path": "big.txt" })).await;
+    assert!(!err, "{out}");
+    assert!(!out.to_string().contains("ghp_"), "the token is shown");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cut_plugin_output_keeps_no_part_of_a_token() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new("cut-plugin")?;
+    let dir = h.workspace.join("plugins/boxed");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("plugin.yaml"),
+        "apiVersion: penta/v1\nid: boxed\nname: Boxed tool\nversion: 1.0.0\nsummary: A container tool used by the tests.\nlicense: MIT\nrisk: passive\nguide: GUIDE.md\nruntime:\n  tier: 2\n  network: none\n  container:\n    image: ghcr.io/example/tool@sha256:0000000000000000000000000000000000000000000000000000000000000000\nactions:\n  - name: scan\n    description: Scan.\n    risk: passive\n    args_template: []\n",
+    )?;
+    std::fs::write(
+        dir.join("GUIDE.md"),
+        "# Boxed tool\nUsed by the tests only.\n",
+    )?;
+    let client_dir = temp_dir("docker-cut")?;
+    let output = client_dir.join("output");
+    std::fs::write(&output, token_across_the_cut(16 * 1024))?;
+    let fake = client_dir.join("fake-docker");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\n/bin/cat '{}'\n", output.display()),
+    )?;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))?;
+    let mut ctx = h.ctx(lab_scope(), None)?;
+    ctx.docker = Some(plugins::DockerClient {
+        program: fake.display().to_string(),
+        client_dir,
+        host: None,
+    });
+    h.allow("run_plugin_action")?;
+    let (err, out) = call(
+        &ctx,
+        "run_plugin_action",
+        json!({ "plugin": "boxed", "action": "scan" }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    let stdout = out["stdout"].as_str().unwrap_or("");
+    assert!(stdout.contains("aaaa"), "{stdout}");
+    assert!(!stdout.contains("ghp_"), "the token is shown");
+    Ok(())
+}

@@ -16,9 +16,9 @@ use crate::race::run_last_byte_race;
 use crate::raw_http::{RawConn, RawReadError, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
     FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
-    RedirectStop, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse, asks_to_close,
-    follow_redirects_from, is_redirect_status, next_hop, replay_following_redirects,
-    replay_with_options,
+    RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
+    asks_to_close, follow_redirects_from, is_redirect_status, next_hop, replay_following_redirects,
+    replay_with_options, vault_refusal,
 };
 
 /// How a group's requests go out.
@@ -132,21 +132,20 @@ impl GroupSendOutcome {
 /// How long one response of a group may take.
 const GROUP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Why a handle is not sent when there is nothing to fill it in with.
+pub(crate) const NO_VAULT: &str =
+    "this request holds a {{vault:…}} handle and this send has no vault to fill it in";
+
 /// Whether `text` holds a `{{vault:…}}` placeholder.
-#[must_use]
-pub fn text_has_vault_placeholders(text: &str) -> bool {
+fn text_has_vault_placeholders(text: &str) -> bool {
     !protect::extract_vault_handles(text).is_empty()
 }
 
-/// Whether the request's URL, headers or body hold a `{{vault:…}}` placeholder.
-#[must_use]
-pub fn has_vault_placeholders(req: &ReplayRequest) -> bool {
-    text_has_vault_placeholders(&req.url)
-        || req
-            .headers
-            .iter()
-            .any(|(_, v)| text_has_vault_placeholders(v))
-        || text_has_vault_placeholders(&String::from_utf8_lossy(&req.body))
+/// Whether a URL, headers or body hold a `{{vault:…}}` placeholder.
+pub(crate) fn holds_handle(url: &str, headers: &HeaderList, body: &[u8]) -> bool {
+    text_has_vault_placeholders(url)
+        || headers.iter().any(|(_, v)| text_has_vault_placeholders(v))
+        || text_has_vault_placeholders(&String::from_utf8_lossy(body))
 }
 
 fn risk_of(req: &ReplayRequest) -> ActionRisk {
@@ -170,7 +169,9 @@ pub async fn send_group(
 ) -> Vec<GroupSendOutcome> {
     if mode != GroupSendMode::SingleConnection
         && options.vault_broker.is_some()
-        && requests.iter().any(|r| has_vault_placeholders(&r.request))
+        && requests
+            .iter()
+            .any(|r| holds_handle(&r.request.url, &r.request.headers, &r.request.body))
     {
         // Each of these sends is redacted with its own secrets only, so a secret echoed in
         // another request's response would be recorded.
@@ -258,6 +259,7 @@ pub async fn send_group(
                     duration_ms: o.response_ms,
                     http_version: HttpVersion::Http11,
                     connection_reused: false,
+                    withheld: None,
                 };
                 out.push(
                     follow_raced(o.index, req, first, policy, store, &options)
@@ -353,8 +355,13 @@ async fn exchange(
         }
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut withheld = String::new();
     for redactor in redactors {
-        crate::redact_response_with_vault(redactor, &mut resp.headers, &mut resp.body);
+        if let Some(reason) =
+            crate::redact_response_with_vault(redactor, &mut resp.headers, &mut resp.body)
+        {
+            withheld = reason;
+        }
     }
     if let Some(pipeline) = options.pipeline {
         pipeline.record_egress_status(
@@ -379,6 +386,7 @@ async fn exchange(
         &p.record,
         &resp,
         duration_ms,
+        withheld,
     )
     .map(|traffic_id| {
         (
@@ -670,6 +678,9 @@ fn prepare(
         return Err(reason);
     }
     let Some(broker) = options.vault_broker else {
+        if holds_handle(&out.url, &out.headers, &out.body) {
+            return Err(ReplayError::Vault(NO_VAULT.into()).to_string());
+        }
         return Ok(Prepared {
             wire: out.clone(),
             record: out,
@@ -686,7 +697,10 @@ fn prepare(
             policy,
             options.bus,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match vault_refusal(e) {
+            ReplayError::PolicyDenied(reason) => reason,
+            other => other.to_string(),
+        })?;
     let wire_origin = Url::parse(&injected.url).ok().map(|u| u.origin());
     if wire_origin.as_ref() != Some(&origin) {
         return Err(

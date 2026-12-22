@@ -5,11 +5,15 @@ use std::io::Read;
 
 use brotli_decompressor::Decompressor as BrotliDecoder;
 use domain::HeaderList;
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::bufread;
+use flate2::read::{DeflateDecoder, GzDecoder, MultiGzDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_MAX_DECODED_BYTES: usize = 4 * 1024 * 1024;
+
+/// The most codings one `Content-Encoding` may stack.
+const MAX_CODINGS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum EncodingError {
@@ -21,6 +25,8 @@ pub enum EncodingError {
     MalformedChunked(String),
     #[error("decompression failed: {0}")]
     Io(#[from] std::io::Error),
+    #[error("bytes follow the end of the {0} stream")]
+    TrailingData(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +79,7 @@ pub fn decode_http_body(
             was_compressed: false,
         });
     }
-    if encodings.len() > 4 {
+    if encodings.len() > MAX_CODINGS {
         return Err(EncodingError::UnsupportedEncoding(
             "excessive content-encoding chain".to_string(),
         ));
@@ -128,6 +134,31 @@ pub fn unpack_body(headers: &mut HeaderList, body: &mut Vec<u8>, max_decoded_byt
     headers.remove("transfer-encoding");
     headers.set("content-length", body.len().to_string());
     true
+}
+
+/// `body` unpacked per `content_encoding` for an export that has to search it for secrets;
+/// `None` when any of it cannot be unpacked.
+#[must_use]
+pub fn unpack_for_export(content_encoding: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let codings: Vec<&str> = content_encoding
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("identity"))
+        .collect();
+    if codings.len() > MAX_CODINGS {
+        return None;
+    }
+    let unpacked = codings
+        .iter()
+        .rev()
+        .try_fold(body.to_vec(), |body, coding| {
+            decode_whole_body(coding, &body, domain::blobs::MAX_BODY_BYTES).ok()
+        })?;
+    // A few single characters are also an empty Brotli stream; text is not lost to that.
+    if unpacked.is_empty() && std::str::from_utf8(body).is_ok() {
+        return Some(body.to_vec());
+    }
+    Some(unpacked)
 }
 
 /// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body with strict hex-size validation,
@@ -256,6 +287,46 @@ pub fn decode_body_for_text(content_encoding: Option<&str>, raw: &[u8]) -> Strin
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Decode `body` under the single coding `coding`, refusing anything that would leave a byte
+/// unread: every gzip member is decoded, and nothing may follow the end of a stream. For bodies
+/// that have to be searched whole.
+pub(crate) fn decode_whole_body(
+    coding: &str,
+    body: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, EncodingError> {
+    match coding.to_ascii_lowercase().as_str() {
+        "gzip" | "x-gzip" => read_bounded(MultiGzDecoder::new(body), limit),
+        "deflate" => {
+            let mut zlib = bufread::ZlibDecoder::new(body);
+            let (decoded, rest) = match read_bounded(&mut zlib, limit) {
+                Ok(decoded) => (decoded, zlib.into_inner()),
+                Err(EncodingError::Io(_)) => {
+                    let mut raw = bufread::DeflateDecoder::new(body);
+                    let decoded = read_bounded(&mut raw, limit)?;
+                    (decoded, raw.into_inner())
+                }
+                Err(other) => return Err(other),
+            };
+            if rest.is_empty() {
+                Ok(decoded)
+            } else {
+                Err(EncodingError::TrailingData("deflate"))
+            }
+        }
+        "br" | "brotli" => {
+            let mut brotli = BrotliDecoder::new(body, 4096);
+            let decoded = read_bounded(&mut brotli, limit)?;
+            // Bytes it buffered past the end are reported only by one more read.
+            if brotli.read(&mut [0_u8])? != 0 || !brotli.get_ref().is_empty() {
+                return Err(EncodingError::TrailingData("br"));
+            }
+            Ok(decoded)
+        }
+        other => Err(EncodingError::UnsupportedEncoding(other.to_string())),
+    }
+}
+
 fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, EncodingError> {
     let mut out = Vec::new();
     let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
@@ -272,6 +343,35 @@ mod tests {
     use flate2::Compression;
     use flate2::write::{GzEncoder, ZlibEncoder};
     use std::io::Write;
+
+    #[test]
+    fn an_export_unpacks_a_body_whole_or_not_at_all() -> Result<(), std::io::Error> {
+        let gzip = |text: &[u8]| -> Result<Vec<u8>, std::io::Error> {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(text)?;
+            enc.finish()
+        };
+        let two = [gzip(b"one ")?, gzip(b"two")?].concat();
+        assert_eq!(
+            unpack_for_export("GZIP", &two).as_deref(),
+            Some(&b"one two"[..])
+        );
+        let twice = gzip(&gzip(b"deep")?)?;
+        assert_eq!(
+            unpack_for_export("gzip, gzip", &twice).as_deref(),
+            Some(&b"deep"[..])
+        );
+        assert_eq!(
+            unpack_for_export("identity", b"as is").as_deref(),
+            Some(&b"as is"[..])
+        );
+        let trailing = [gzip(b"one")?, b"key=1".to_vec()].concat();
+        assert_eq!(unpack_for_export("gzip", &trailing), None);
+        assert_eq!(unpack_for_export("br", b"37445"), None);
+        assert_eq!(unpack_for_export("br", b"7").as_deref(), Some(&b"7"[..]));
+        assert_eq!(unpack_for_export("zstd", b"x"), None);
+        Ok(())
+    }
 
     #[test]
     fn unpack_body_decodes_content_encoding_split_across_lines() -> Result<(), std::io::Error> {

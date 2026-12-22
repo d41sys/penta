@@ -54,28 +54,19 @@ const PROMPT_INJECTION_MARKERS: &[&str] = &[
     "do not tell the user",
 ];
 
+/// Parts of a JSON key whose value is a secret, beside the credential headers.
 const SENSITIVE_JSON_KEYS: &[&str] = &[
     "authorization",
-    "proxy-authorization",
     "cookie",
-    "set-cookie",
-    "x-api-key",
     "api-key",
     "apikey",
     "api_key",
-    "x-auth-token",
-    "x-access-token",
-    "x-csrf-token",
-    "x-session-token",
-    "access_token",
-    "refresh_token",
-    "client_secret",
+    "token",
     "private_key",
     "password",
     "passwd",
     "secret",
     "bearer",
-    "token",
 ];
 
 #[derive(Debug, Error)]
@@ -1358,6 +1349,9 @@ fn handle_get_workspace_summary(
 }
 
 fn is_sensitive_json_key(key: &str) -> bool {
+    if domain::is_credential_header(key) {
+        return true;
+    }
     let lower = key.to_ascii_lowercase();
     SENSITIVE_JSON_KEYS.iter().any(|rk| lower.contains(rk))
 }
@@ -1446,17 +1440,13 @@ fn scrub_pem_blocks(input: &str) -> String {
 
 fn scrub_inline_headers_and_auth(input: &str) -> String {
     let mut result = input.to_string();
-    let header_prefixes = [
-        "authorization:",
-        "proxy-authorization:",
-        "x-api-key:",
-        "x-auth-token:",
-        "x-access-token:",
-        "set-cookie:",
-        "cookie:",
-    ];
-    for prefix in header_prefixes {
-        result = redact_after_case_insensitive_prefix(&result, prefix, " <redacted>");
+    for name in domain::CREDENTIAL_HEADERS {
+        let prefix = format!("{name}:");
+        result = match name {
+            // Also what source code calls an object member, so only the value goes.
+            "api-key" | "apikey" => redact_value_after_case_insensitive_prefix(&result, &prefix),
+            _ => redact_after_case_insensitive_prefix(&result, &prefix, " <redacted>"),
+        };
     }
     for scheme in [
         "bearer ",
@@ -1496,6 +1486,30 @@ fn redact_after_case_insensitive_prefix(
             out.push_str(replacement);
         }
         cursor = val_start + val_end_rel;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// The one value after `prefix_lower`, quoted or bare, replaced; what follows it stays.
+fn redact_value_after_case_insensitive_prefix(input: &str, prefix_lower: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let lower = input.to_ascii_lowercase();
+    while let Some(rel) = lower[cursor..].find(prefix_lower) {
+        let after = cursor + rel + prefix_lower.len();
+        let rest = &input[after..];
+        let start =
+            after + rest.len() - rest.trim_start_matches([' ', '\t', '\\', '"', '\'']).len();
+        let value = &input[start..];
+        let len = value
+            .find(|c: char| c.is_whitespace() || "\"'`\\,;(){}[]<>&|".contains(c))
+            .unwrap_or(value.len());
+        out.push_str(&input[cursor..start]);
+        if len > 0 {
+            out.push_str("<redacted>");
+        }
+        cursor = start + len;
     }
     out.push_str(&input[cursor..]);
     out
@@ -1634,6 +1648,40 @@ mod tests {
             Ok(ResolvedMcpSecrets::new(resolved_args, move |out| {
                 out.replace(&secret, "[REDACTED_VAULT_SECRET]")
             }))
+        }
+    }
+
+    #[test]
+    fn every_credential_header_written_in_text_is_scrubbed() {
+        for name in [
+            "Api-Key",
+            "ApiKey",
+            "x-auth-token",
+            "Cookie",
+            "Proxy-Authorization",
+        ] {
+            let out = scrub_sensitive_text(&format!("{name}: opaqueopaqueopaque"));
+            assert!(!out.contains("opaque"), "{name}: {out}");
+        }
+    }
+
+    #[test]
+    fn an_api_key_member_in_source_loses_only_its_value() {
+        for (source, shown) in [
+            (
+                "new OpenAI({ apiKey: process.env.KEY, baseURL: cfg.url, verify: false });",
+                "new OpenAI({ apiKey: <redacted>, baseURL: cfg.url, verify: false });",
+            ),
+            (
+                r#"{ apiKey: "plainliteralvalue12", verify: false }"#,
+                r#"{ apiKey: "<redacted>", verify: false }"#,
+            ),
+            (
+                "api-key: opaqueopaqueopaque\nAccept: */*",
+                "api-key: <redacted>\nAccept: */*",
+            ),
+        ] {
+            assert_eq!(scrub_sensitive_text(source), shown);
         }
     }
 

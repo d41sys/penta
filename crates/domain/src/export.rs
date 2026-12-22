@@ -1949,7 +1949,7 @@ impl ExportRedactor for ExportRedactionGate {
             }
         }
 
-        let (s, c) = redact_pem_private_keys(&out);
+        let (s, c) = crate::private_key::redact_private_keys(&out);
         out = s;
         count += c;
 
@@ -2134,57 +2134,6 @@ fn is_placeholder_token(val: &str) -> bool {
         || low.contains("changeme")
         || low.contains("redacted")
         || low.contains("{{vault:")
-}
-
-fn redact_pem_private_keys(input: &str) -> (String, usize) {
-    const BEGIN: &str = "-----BEGIN ";
-    const END: &str = "-----END ";
-    const PRIV_SUFFIX: &str = "PRIVATE KEY-----";
-
-    let mut out = String::with_capacity(input.len());
-    let mut count = 0usize;
-    let mut pos = 0;
-    while let Some(rel) = input[pos..].find(BEGIN) {
-        let start = pos + rel;
-        let after_begin = &input[start + BEGIN.len()..];
-        let Some(hdr_end_rel) = after_begin.find(PRIV_SUFFIX) else {
-            out.push_str(&input[pos..start + BEGIN.len()]);
-            pos = start + BEGIN.len();
-            continue;
-        };
-        let label = &after_begin[..hdr_end_rel];
-        if label.len() > 32
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
-        {
-            out.push_str(&input[pos..start + BEGIN.len()]);
-            pos = start + BEGIN.len();
-            continue;
-        }
-        let header_end = start + BEGIN.len() + hdr_end_rel + PRIV_SUFFIX.len();
-        let mut search_limit = (header_end + 16_384).min(input.len());
-        while search_limit > header_end && !input.is_char_boundary(search_limit) {
-            search_limit -= 1;
-        }
-        let tail = &input[header_end..search_limit];
-        let block_end = if let Some(end_rel) = tail.find(END) {
-            let after_end = &tail[end_rel + END.len()..];
-            if let Some(foot_rel) = after_end.find(PRIV_SUFFIX) {
-                header_end + end_rel + END.len() + foot_rel + PRIV_SUFFIX.len()
-            } else {
-                header_end
-            }
-        } else {
-            header_end
-        };
-        out.push_str(&input[pos..start]);
-        out.push_str("[REDACTED:SEC-PRIVATE-KEY]");
-        count += 1;
-        pos = block_end;
-    }
-    out.push_str(&input[pos..]);
-    (out, count)
 }
 
 fn redact_aws_keys(input: &str) -> (String, usize) {

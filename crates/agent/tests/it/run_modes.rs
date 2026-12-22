@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use agent::{
     AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    CredentialVault, LlmBackend, LlmError, LlmProviderKind, LlmTurnResponse, ModelLimits, RunMode,
-    TokenUsage, ToolCall, ToolSchema, estimate_request_tokens, preview_request, request_body,
+    LlmBackend, LlmError, LlmProviderKind, LlmTurnResponse, ModelLimits, RunMode, TokenUsage,
+    ToolCall, ToolSchema, estimate_request_tokens, preview_request, request_body,
     run_autonomous_loop_with_options,
 };
 use domain::{EventBus, WorkspaceStore};
 use policy::ScopePolicy;
+use protect::AgentVaultBroker;
 use serde_json::json;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -77,15 +78,14 @@ async fn run(
     let policy = ScopePolicy::new(vec![], vec![], true);
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
         policy: &policy,
         store: &store,
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
     let sink = Arc::clone(events);
     let options = AutonomousRunOptions {
@@ -168,7 +168,7 @@ async fn the_request_a_run_sends_is_the_one_the_preview_counted() -> TestResult 
             mode,
             ..AutonomousRunOptions::default()
         };
-        let preview = preview_request(&config, "Why does IDOR matter?", &store, &options);
+        let preview = preview_request(&config, "Why does IDOR matter?", &store, &options, None);
         let counted = estimate_request_tokens(&request_body(
             LlmProviderKind::OpenAiCompatible,
             "m",

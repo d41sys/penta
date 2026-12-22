@@ -16,7 +16,7 @@ use hyper::Request;
 use hyper::client::conn::http1;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
-use protect::AgentVaultBroker;
+use protect::{AgentVaultBroker, AgentVaultError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
@@ -28,6 +28,7 @@ use crate::egress::{
     self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls,
 };
+use crate::group_send::{NO_VAULT, holds_handle};
 use crate::raw_http::RawIo;
 use crate::routing::{ListenerRouting, UpstreamProxy};
 use crate::suite::{HttpExchange, ToolSource};
@@ -55,6 +56,22 @@ pub enum ReplayError {
         traffic_id: Option<i64>,
         reason: String,
     },
+    /// A `{{vault:…}}` handle could not be filled in with the credential it names.
+    #[error(
+        "{0}; nothing was sent. A {{{{vault:…}}}} handle stands for a credential this running app \
+         holds (to send the text itself, URL-encode a brace)"
+    )]
+    Vault(String),
+}
+
+/// How a send reports the vault's refusal.
+pub(crate) fn vault_refusal(err: AgentVaultError) -> ReplayError {
+    match err {
+        AgentVaultError::SecretNotFound(_) | AgentVaultError::SecretRevoked(_) => {
+            ReplayError::Vault(err.to_string())
+        }
+        _ => ReplayError::PolicyDenied(err.to_string()),
+    }
 }
 
 impl ReplayError {
@@ -92,6 +109,9 @@ pub struct ReplayResponse {
     /// kept open, rather than a new one.
     #[serde(default)]
     pub connection_reused: bool,
+    /// Why the body is a placeholder: it could not be scrubbed of an injected secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
 }
 
 /// Protocol a response came back over.
@@ -128,6 +148,9 @@ pub struct RoleDiffResult {
     pub potential_auth_bypass: bool,
     pub baseline_traffic_id: i64,
     pub test_traffic_id: i64,
+    /// Why the responses could not be compared, when they could not be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertain_reason: Option<String>,
 }
 
 /// Optional execution context for [`replay_with_options`].
@@ -368,8 +391,11 @@ pub(crate) async fn replay_once(
                     policy,
                     options.bus,
                 )
-                .map_err(|e| ReplayError::PolicyDenied(e.to_string()))?,
+                .map_err(vault_refusal)?,
         ),
+        None if holds_handle(&working_url, &working_headers, &working_body) => {
+            return Err(ReplayError::Vault(NO_VAULT.to_string()));
+        }
         None => None,
     };
 
@@ -402,13 +428,22 @@ pub(crate) async fn replay_once(
         Some(q) => format!("{}?{q}", parsed.path()),
         None => parsed.path().to_string(),
     };
-    let stored_path_and_query = Url::parse(&working_url).ok().map_or_else(
+    let mut stored_path_and_query = Url::parse(&working_url).ok().map_or_else(
         || path_and_query.clone(),
         |u| match u.query() {
             Some(q) => format!("{}?{q}", u.path()),
             None => u.path().to_string(),
         },
     );
+    // `Url` encodes the braces of a handle in a path; a resend of this row has to see them.
+    if injected
+        .as_ref()
+        .is_some_and(|i| !i.injected_handles.is_empty())
+    {
+        stored_path_and_query = stored_path_and_query
+            .replace("%7B%7Bvault:", "{{vault:")
+            .replace("%7D%7D", "}}");
+    }
 
     let risk = match working_method.to_ascii_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
@@ -522,7 +557,7 @@ pub(crate) async fn replay_once(
             cert_error,
             injected
                 .as_ref()
-                .map_or(&[][..], |inj| inj.injected_handles.as_slice()),
+                .map_or(&[][..], |inj| inj.verified_tls_handles.as_slice()),
             &host_port,
             options.bus,
         )
@@ -693,11 +728,9 @@ pub(crate) async fn replay_once(
 
     // Zero-Leak boundary redaction: scrub echoed injected secrets from headers (names + values),
     // compressed/decompressed payloads, binary-prefixed raw bytes, and UTF-8 body before hooks/storage/return.
-    if let Some(ref inj) = injected
-        && !inj.injected_handles.is_empty()
-    {
-        crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes);
-    }
+    let withheld = injected.as_ref().and_then(|inj| {
+        crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
+    });
 
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -751,7 +784,7 @@ pub(crate) async fn replay_once(
         }
         .to_string(),
         state: domain::TrafficState::Complete,
-        state_reason: String::new(),
+        state_reason: withheld.clone().unwrap_or_default(),
     };
     let (traffic_id, unstored) = record_sent(
         store,
@@ -850,6 +883,7 @@ pub(crate) async fn replay_once(
         duration_ms,
         http_version,
         connection_reused,
+        withheld,
     })
 }
 
@@ -1161,7 +1195,11 @@ pub(crate) fn record_sent(
     };
     record.request_blob_hash = put("request", request_body);
     record.response_blob_hash = put("response", response_body);
-    record.state_reason = unstored.notes.join("; ");
+    record.state_reason = std::iter::once(std::mem::take(&mut record.state_reason))
+        .filter(|note| !note.is_empty())
+        .chain(unstored.notes.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("; ");
     let failed = (!unstored.failed.is_empty()).then(|| unstored.failed.join("; "));
     if failed.is_some() {
         record.state = domain::TrafficState::Failed;
@@ -1602,7 +1640,15 @@ pub async fn diff_role_replay(
     let resp_a = replay_with_options(&req_a, policy, store, options.clone()).await?;
     let resp_b = replay_with_options(&req_b, policy, store, options).await?;
 
-    let similarity = token_jaccard_similarity(&resp_a.body_utf8, &resp_b.body_utf8);
+    // A withheld body is a placeholder: two of them match whatever the server sent.
+    let uncertain_reason = (crate::is_withheld_body(&resp_a.body)
+        || crate::is_withheld_body(&resp_b.body))
+    .then(|| "a response body was withheld, so the two cannot be compared".to_string());
+    let similarity = if uncertain_reason.is_some() {
+        0.0
+    } else {
+        token_jaccard_similarity(&resp_a.body_utf8, &resp_b.body_utf8)
+    };
     let status_match = resp_a.status_code == resp_b.status_code;
     // Flag potential IDOR/auth bypass when the lower-privileged / alternate role also gets HTTP 2xx
     // and receives a substantively similar payload.
@@ -1621,6 +1667,7 @@ pub async fn diff_role_replay(
         potential_auth_bypass,
         baseline_traffic_id: resp_a.traffic_id,
         test_traffic_id: resp_b.traffic_id,
+        uncertain_reason,
     })
 }
 

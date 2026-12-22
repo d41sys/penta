@@ -25,6 +25,7 @@ pub mod js_deobf;
 pub mod monitor;
 pub mod notify;
 pub mod privacy_export;
+mod private_key;
 pub mod project_search;
 pub mod protocols;
 pub mod re;
@@ -134,7 +135,7 @@ pub use grc::{
 pub use har::{
     HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
 };
-pub use headers::HeaderList;
+pub use headers::{CREDENTIAL_HEADERS, HeaderList, is_credential_header};
 pub use hosts::{
     DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
     HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,
@@ -163,6 +164,7 @@ pub use privacy_export::{
     build_regulatory_control_mappings, export_dpia_markdown, export_privacy_pack_html,
     export_regulatory_evidence_pack_json, export_ropa_markdown, redact_privacy_text,
 };
+pub use private_key::redact_private_keys;
 pub use protocols::{
     CaptureFormat, MAX_CAPTURE_BYTES, MAX_PACKETS, ProtocolCaptureReport, ProtocolError,
     ProtocolFinding, dissect_capture,

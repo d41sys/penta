@@ -989,3 +989,55 @@ fn the_queue_lists_one_class_and_names_each() {
     assert_eq!(class_cell("CWE-79"), "A03 Injection");
     assert_eq!(class_cell("no-such-class"), "Other");
 }
+
+#[test]
+fn every_report_export_masks_an_opaque_credential_header() {
+    const HEADER: &str = "Authorization: Bearer opaquecredentialvalue";
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    store
+        .upsert_finding(&FindingRecord {
+            id: "F-1".to_string(),
+            title: "Token accepted".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-287".to_string(),
+            status: "verified".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: format!("Replayed with {HEADER}"),
+            poc_script: None,
+            created_at_ms: 1,
+        })
+        .unwrap();
+    let mut written: Vec<String> = [
+        ExportFormat::Html,
+        ExportFormat::Markdown,
+        ExportFormat::Json,
+        ExportFormat::Csv,
+        ExportFormat::Sarif,
+        ExportFormat::Pdf,
+        ExportFormat::Attestation,
+    ]
+    .into_iter()
+    .map(|format| {
+        render_redacted_export(&store, "lab", &[HEADER.to_string()], format)
+            .unwrap()
+            .content
+    })
+    .collect();
+    written.push(super::host::report_content_to_write(Path::new("report.md"), HEADER).unwrap());
+    let blob = super::model::build_retest_evidence_blob(&proxy::ReplayResponse {
+        traffic_id: 1,
+        status_code: 200,
+        headers: HeaderList::default(),
+        body: Vec::new(),
+        body_utf8: HEADER.to_string(),
+        duration_ms: 1,
+        http_version: Default::default(),
+        connection_reused: false,
+        withheld: None,
+    });
+    written.push(String::from_utf8(blob).unwrap());
+    for copy in written {
+        assert!(!copy.contains("opaquecredential"), "{copy}");
+    }
+}

@@ -296,6 +296,53 @@ fn export_and_redact_out_refuse_symlinks_and_set_private_permissions()
 }
 
 #[test]
+fn export_and_protect_redact_mask_an_opaque_credential_header()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws_dir = unique_temp_dir("header-export");
+    let ws = path_str(&ws_dir);
+    let init = run_penta(&["init", &ws, "--scope", "127.0.0.1"])?;
+    assert!(init.status.success(), "{}", stderr_str(&init));
+    let header = "Authorization: Bearer opaquecredentialvalue";
+    let db = domain::WorkspaceLayout::from_root(&ws_dir).db_file;
+    domain::WorkspaceStore::open(&db)?.upsert_finding(&domain::FindingRecord {
+        id: "F-1".to_string(),
+        title: "Token accepted".to_string(),
+        severity: "high".to_string(),
+        vuln_class: "CWE-287".to_string(),
+        status: "verified".to_string(),
+        asset_id: None,
+        traffic_id: None,
+        summary: format!("Replayed with {header}"),
+        poc_script: None,
+        created_at_ms: 1,
+    })?;
+    let input = ws_dir.join("raw.txt");
+    fs::write(&input, header)?;
+    let report = ws_dir.join("report.md");
+    let redacted = ws_dir.join("redacted.txt");
+    for args in [
+        vec!["export", "--workspace", &ws, "--format", "md", "--out"],
+        vec!["protect", "redact", input.to_str().ok_or("path")?, "--out"],
+    ] {
+        let out = if args[0] == "export" {
+            &report
+        } else {
+            &redacted
+        };
+        let out = path_str(out);
+        let mut args = args;
+        args.push(&out);
+        let run = run_penta(&args)?;
+        assert!(run.status.success(), "{}", stderr_str(&run));
+        let written = fs::read_to_string(&out)?;
+        assert!(written.contains("Bearer [REDACTED]"), "{written}");
+        assert!(!written.contains("opaquecredential"), "{written}");
+    }
+    let _ = fs::remove_dir_all(&ws_dir);
+    Ok(())
+}
+
+#[test]
 fn bounded_cli_reads_reject_oversized_audit_and_workflow_files()
 -> Result<(), Box<dyn std::error::Error>> {
     let ws_dir = unique_temp_dir("bounded-reads");

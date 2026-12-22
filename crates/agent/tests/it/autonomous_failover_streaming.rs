@@ -13,12 +13,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
     AgentMessage, AgentStreamChunk, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    BreakerRegistry, CANONICAL_COVERAGE_OUTCOMES, CredentialVault, LlmBackend, LlmPool,
-    LlmPoolEntry, LlmProviderKind, StagnationDetector, answer_side_question_with_pool,
+    BreakerRegistry, CANONICAL_COVERAGE_OUTCOMES, LlmBackend, LlmPool, LlmPoolEntry,
+    LlmProviderKind, StagnationDetector, answer_side_question_with_pool,
     run_autonomous_loop_with_options, save_playbook_skill,
 };
 use domain::{EventBus, TaskGoalRecord, WorkspaceStore};
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
+use protect::AgentVaultBroker;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -496,7 +497,7 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-stagnation").with_stagnation_threshold(4);
     let ctx = AutonomousContext {
         policy: &policy,
@@ -504,8 +505,7 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
 
     let summary = run_autonomous_loop_with_options(
@@ -731,7 +731,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-invariants");
     let ctx = AutonomousContext {
         policy: &policy,
@@ -739,8 +739,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
 
     let summary = run_autonomous_loop_with_options(
@@ -869,7 +868,7 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
     let shared_pacer = Arc::new(EgressPacer::from_profile(NoiseProfile::Quiet));
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-skills-goals");
     let ctx = AutonomousContext {
         policy: &policy,
@@ -877,8 +876,7 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
     let options = AutonomousRunOptions::new()
         .with_workspace_dir(&ws_dir)
@@ -998,6 +996,7 @@ async fn pooled_btw_side_question_fails_over_with_zero_tools_and_nonce_framing()
         &store,
         &scope,
         &pool,
+        None,
     )
     .await;
 

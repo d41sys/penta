@@ -740,7 +740,7 @@ pub(crate) struct Scan<'a, 'c> {
     pub(crate) sent: usize,
     pub(crate) exhausted: bool,
     /// Why an exchange that was sent is missing from History; nothing more is sent after it.
-    pub(crate) unrecorded: Option<String>,
+    pub(crate) halted: Option<String>,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -755,7 +755,7 @@ impl<'a, 'c> Scan<'a, 'c> {
             budget,
             sent: 0,
             exhausted: false,
-            unrecorded: None,
+            halted: None,
         }
     }
 }
@@ -763,11 +763,11 @@ impl<'a, 'c> Scan<'a, 'c> {
 impl Scan<'_, '_> {
     /// No further request goes out: the budget is spent or History is failing.
     pub(crate) const fn halted(&self) -> bool {
-        self.exhausted || self.unrecorded.is_some()
+        self.exhausted || self.halted.is_some()
     }
 
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
-        if self.unrecorded.is_some() {
+        if self.halted.is_some() {
             return None;
         }
         if self.sent >= self.budget {
@@ -805,8 +805,8 @@ impl Scan<'_, '_> {
         let resp =
             match replay_with_options(&replay, self.ctx.policy, self.ctx.store, options).await {
                 Ok(resp) => resp,
-                Err(err @ ReplayError::Unrecorded { .. }) => {
-                    self.unrecorded = Some(err.to_string());
+                Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+                    self.halted = Some(err.to_string());
                     return None;
                 }
                 Err(_) => return None,
@@ -1632,7 +1632,7 @@ pub async fn test_custom_check(
     let mut scan = Scan::new(ctx, control, 500);
     let Some(base) = scan.baseline(req).await else {
         report.error = Some(
-            scan.unrecorded
+            scan.halted
                 .unwrap_or_else(|| "The baseline request failed or is out of scope".into()),
         );
         return report;
@@ -1668,7 +1668,7 @@ pub async fn test_custom_check(
         }
     }
     report.requests_sent = scan.sent;
-    report.error = scan.unrecorded;
+    report.error = scan.halted;
     report
 }
 
@@ -1943,7 +1943,7 @@ where
     }
 
     report.requests_sent = scan.sent;
-    report.error = scan.unrecorded;
+    report.error = scan.halted;
     report.suppressed_issues = noise.total_suppressed();
     report.stopped = control.is_stopped();
     on_event(AuditEvent::Progress {

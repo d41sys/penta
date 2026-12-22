@@ -32,6 +32,7 @@ license = "Apache-2.0"
 repository = "https://github.com/d41sys/penta"
 
 [workspace.dependencies]
+aho-corasick = "1"
 # The GPU UI engine the desktop app and its UI crates are drawn with; one pin for all of them.
 weft = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d", features = ["kit", "md"] }
 weft-text = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d" }

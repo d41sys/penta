@@ -1,6 +1,7 @@
 //! Zero-bloat JIT plugin host: `plugin.yaml`, SHA-256 verification, Tier 0/1/2 runtimes,
 //! dual-direction MCP, and sandboxed Luau (`mlua`) scripting.
 
+pub mod actions;
 pub mod conformance;
 pub mod custom_tool;
 pub mod dynamic_re;

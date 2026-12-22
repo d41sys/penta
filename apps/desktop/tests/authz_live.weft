@@ -58,7 +58,8 @@ expect authz-cell-6-1-words text = 401 Enforced
 # Nothing is chosen yet, so there is no pair.
 expect-missing authz-hide
 
-# Bob's replay of the invoice: the pair shows the request Bob sent and what came back.
+# Bob's replay of the invoice: the pair shows the request Bob sent and what came back. His token
+# was sealed in the vault, so the stored request holds its handle.
 press authz-cell-5-0
 tick 300
 settle
@@ -66,7 +67,7 @@ expect authz-hide w > 10
 expect authz-request-t0 text = GET /api/invoices/101 HTTP/1.1
 expect authz-response-status label contains 200
 expect authz-chosen w > 100
-expect authz-request-t2 text = Authorization: Bearer demo-token-bob
+expect authz-request-t2 text contains Authorization: {{vault:identity/
 
 # The owner's own exchange for the same request is one press away.
 press authz-pair-source:1
@@ -83,7 +84,7 @@ settle
 press authz-pair-source:0
 tick 300
 settle
-expect authz-request-t2 text = Authorization: Bearer revoked
+expect authz-request-t2 text contains Authorization: {{vault:identity/
 expect authz-response-status label contains 401
 
 # The admin flag as Bob: his token, refused.
@@ -91,7 +92,7 @@ press authz-cell-6-0
 tick 300
 settle
 expect authz-request-t0 text = GET /api/admin/flag HTTP/1.1
-expect authz-request-t2 text = Authorization: Bearer demo-token-bob
+expect authz-request-t2 text contains Authorization: {{vault:identity/
 expect authz-response-status label contains 401
 
 # Hide closes the pair and chooses nothing.

@@ -167,6 +167,29 @@ async fn tls_passthrough_host_is_tunneled_without_interception() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_listener_says_whether_it_forwards_to_an_upstream_proxy() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    let running = start(
+        "chains-upstream",
+        &store,
+        vec!["localhost".to_string()],
+        ListenerRouting::default(),
+    )
+    .await?;
+    assert!(!running.chains_upstream());
+    running.update_routing(ListenerRouting {
+        upstream_rules: vec![rule(
+            "localhost",
+            UpstreamHop::Proxy(UpstreamProxy::new(UpstreamProxyKind::Http, "127.0.0.1", 9)?),
+        )?],
+        ..ListenerRouting::default()
+    });
+    assert!(running.chains_upstream());
+    running.shutdown();
+    Ok(())
+}
+
 /// HTTP proxy that answers every request itself, echoing the request line and credentials.
 async fn spawn_http_upstream() -> Result<SocketAddr, std::io::Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;

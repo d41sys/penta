@@ -42,8 +42,13 @@ pub fn count(host: &Host, plan: &RunPlan, target: &Target) -> Meter {
     let goal_mode = plan.goal.is_some() && plan.setup.mode.acts();
     let config = run_config(host, "meter".to_string(), goal_mode);
     let options = plan.options(&host.workspace_dir);
-    let RequestPreview { messages, tools } =
-        preview_request(&config, &plan.objective, &host.store, &options);
+    let RequestPreview { messages, tools } = preview_request(
+        &config,
+        &plan.objective,
+        &host.store,
+        &options,
+        Some(&host.vault),
+    );
     let weigh = |messages: &[AgentMessage], tools: &[agent::ToolSchema]| {
         estimate_request_tokens(&request_body(
             target.kind,

@@ -619,7 +619,7 @@ pub async fn run_param_miner(
         report.items_done += 1;
     }
     report.requests_sent = scan.sent;
-    report.error = scan.unrecorded;
+    report.error = scan.halted;
     report.stopped = control.is_stopped();
     report
 }

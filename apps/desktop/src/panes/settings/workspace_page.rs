@@ -5,9 +5,9 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use agent::AuthRole;
 use domain::{ApprovalRuleRecord, export_workspace_archive};
 use policy::{AssessmentIdentity, EgressPacer, NoiseProfile};
+use protect::AuthRole;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, row};
 
@@ -324,12 +324,9 @@ fn store_vault_secret(app: &mut App) {
     app.scope.workspace_page.vault_busy = true;
     app.spawn(
         async move {
-            {
-                let mut vault = host.vault.lock().await;
-                vault
-                    .store_role_secret(id.clone(), role, header.clone(), &secret)
-                    .map_err(|e| e.to_string())?;
-            }
+            host.vault
+                .set_role_credential(role, &header, &secret)
+                .map_err(|e| e.to_string())?;
             let summary = VaultRoleSummary {
                 id,
                 role: role.as_str().to_string(),

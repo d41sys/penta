@@ -387,7 +387,9 @@ pub async fn enrich_asset_target(
             Err(ReplayError::PolicyDenied(reason)) => {
                 return Err(format!("policy denied enrichment probe: {reason}"));
             }
-            Err(err @ ReplayError::Unrecorded { .. }) => return Err(err.to_string()),
+            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+                return Err(err.to_string());
+            }
             Err(_) => (None, None, None, Vec::new()),
         };
 

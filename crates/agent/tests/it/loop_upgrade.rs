@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent::{
-    AgentLoopError, AgentMessage, AgentRunEvent, AuthRole, AutonomousConfig, AutonomousContext,
-    AutonomousRunOptions, BreakerRegistry, CredentialVault, FinishReason, HttpLlmBackend,
-    LlmBackend, LlmError, LlmPool, LlmPoolEntry, LlmProviderKind, LlmTurnResponse, ModelLimits,
-    ModelProfile, StopReason, TokenUsage, ToolCall, ToolSchema, request_body,
-    run_autonomous_loop_with_options,
+    AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
+    AutonomousRunOptions, BreakerRegistry, FinishReason, HttpLlmBackend, LlmBackend, LlmError,
+    LlmPool, LlmPoolEntry, LlmProviderKind, LlmTurnResponse, ModelLimits, ModelProfile, StopReason,
+    TokenUsage, ToolCall, ToolSchema, request_body, run_autonomous_loop_with_options,
 };
 use domain::{EventBus, EventKind, WorkspaceStore};
 use policy::ScopePolicy;
+use protect::{AgentVaultBroker, AuthRole};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -201,7 +201,7 @@ struct Env {
     policy: ScopePolicy,
     store: WorkspaceStore,
     bus: EventBus,
-    vault: CredentialVault,
+    vault: AgentVaultBroker,
 }
 
 impl Env {
@@ -214,7 +214,7 @@ impl Env {
             policy: ScopePolicy::new(vec![scope.to_string()], vec![], true),
             store,
             bus: EventBus::new(),
-            vault: CredentialVault::generate_ephemeral(),
+            vault: AgentVaultBroker::ephemeral(),
         })
     }
 
@@ -225,8 +225,7 @@ impl Env {
             blobs: None,
             bus: &self.bus,
             vault: &self.vault,
-            vault_broker: None,
-            proxy_url: None,
+            proxy: None,
         }
     }
 }
@@ -240,9 +239,9 @@ fn traffic_id_of(result: &str) -> Option<String> {
 async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResult {
     const SECRET: &str = "Bearer sekret-token-xyz-123";
     let addr = echo_target().await?;
-    let mut env = Env::new(&addr.to_string())?;
+    let env = Env::new(&addr.to_string())?;
     env.vault
-        .store_role_secret("alice", AuthRole::UserA, "Authorization", SECRET)?;
+        .set_role_credential(AuthRole::UserA, "Authorization", SECRET)?;
 
     let first_id: Arc<Mutex<Option<String>>> = Arc::default();
     let first_result_had_secret = Arc::new(AtomicBool::new(false));
@@ -316,8 +315,8 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
         .ok_or("no traffic id in the first result")?;
     assert!(!id.is_empty());
     assert!(
-        first_result_had_secret.load(Ordering::Relaxed),
-        "the target must echo the credential or the redaction check proves nothing"
+        !first_result_had_secret.load(Ordering::Relaxed),
+        "the echoed credential must never reach the model"
     );
 
     let compactions: Vec<_> = events

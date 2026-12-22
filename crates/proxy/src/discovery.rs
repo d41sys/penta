@@ -296,7 +296,9 @@ async fn fetch(ctx: AttackContext<'_>, url: &str) -> Result<Option<Reply>, Strin
     };
     let resp = match replay_with_options(&req, ctx.policy, ctx.store, options).await {
         Ok(resp) => resp,
-        Err(err @ ReplayError::Unrecorded { .. }) => return Err(err.to_string()),
+        Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+            return Err(err.to_string());
+        }
         Err(_) => return Ok(None),
     };
     ctx.pacer

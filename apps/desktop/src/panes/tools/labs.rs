@@ -1,9 +1,9 @@
 //! The Practice labs sub-tab: start the local vulnerable lab, and the starter labs to try on it.
 
-use agent::AuthRole;
 use domain::{Actor, EventKind};
 use lab::{STARTER_LABS, start_practice_lab};
 use policy::ScopePolicy;
+use protect::AuthRole;
 use serde_json::json;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
@@ -67,20 +67,12 @@ pub(super) fn start_lab_action(app: &mut App) {
             host.update_scope(allow, deny, allow_loopback).await?;
 
             // Seed demo vault roles (user_a, user_b) in AES-256-GCM vault & vault_roles summary.
-            {
-                let mut vault = host.vault.lock().await;
-                let _ = vault.store_role_secret(
-                    "role-user_a",
-                    AuthRole::UserA,
-                    "Authorization",
-                    "Bearer demo-token-alice",
-                );
-                let _ = vault.store_role_secret(
-                    "role-user_b",
-                    AuthRole::UserB,
-                    "Authorization",
-                    "Bearer demo-token-bob",
-                );
+            for (role, token) in [
+                (AuthRole::UserA, "Bearer demo-token-alice"),
+                (AuthRole::UserB, "Bearer demo-token-bob"),
+            ] {
+                // Fixed, valid values: sealing them cannot fail.
+                let _ = host.vault.set_role_credential(role, "Authorization", token);
             }
             {
                 let mut roles = host.vault_roles.lock().await;

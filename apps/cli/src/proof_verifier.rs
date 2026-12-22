@@ -1,7 +1,9 @@
 //! The proof gate behind `verify_poc` in `penta mcp serve`: the same submission the agent loop
 //! sends, decided by the same gate.
 
-use agent::{GateContext, GateError, parse_submission, submit_finding, verify_poc_input_schema};
+use agent::{
+    GateContext, GateError, ProxyRoute, parse_submission, submit_finding, verify_poc_input_schema,
+};
 use plugins::{PocFuture, PocSubmission, PocVerifier};
 use serde_json::Value;
 
@@ -28,7 +30,8 @@ impl PocVerifier for ProofGateVerifier {
                 store: submission.store,
                 blobs: submission.blobs,
                 repo_root: submission.repo_root,
-                proxy_url: submission.proxy_url,
+                proxy: submission.proxy_url.map(ProxyRoute::External),
+                vault: None,
                 now_ms: now_ms(),
             };
             submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence)

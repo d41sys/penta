@@ -55,16 +55,25 @@ const REDACTED_KEYS: &[&str] = &[
     "private_key",
 ];
 
-/// Recursively redact credential fields AND scrub secret patterns inside all JSON string leaves
-/// (including benign keys such as `text`, `stdout`, `output`, `command`, `content`) before
-/// persisting or forwarding ACP traffic logs.
+/// Redact credential fields, and recognised tokens inside every string leaf, of what an operator
+/// approves and the approval audit records. Nothing beyond a token is changed, so the whole of a
+/// command is read.
 #[must_use]
 pub fn redact_acp_payload(value: &Value) -> Value {
     let scanner = SecretScanner::new();
-    redact_acp_payload_with_scanner(value, &scanner)
+    redact_values(value, &|s| scanner.redact_text_for_export(s).0)
 }
 
-fn redact_acp_payload_with_scanner(value: &Value, scanner: &SecretScanner) -> Value {
+/// [`redact_acp_payload`] for a session update, which carries tool and response text: written
+/// credential headers are masked too, inside benign keys such as `text`, `stdout`, `output` and
+/// `content`.
+#[must_use]
+pub fn redact_acp_update(value: &Value) -> Value {
+    let scanner = SecretScanner::new();
+    redact_values(value, &|s| scanner.redact_http_text(s).0)
+}
+
+fn redact_values(value: &Value, scrub: &dyn Fn(&str) -> String) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
@@ -73,7 +82,7 @@ fn redact_acp_payload_with_scanner(value: &Value, scanner: &SecretScanner) -> Va
                 if REDACTED_KEYS.iter().any(|rk| lower.contains(rk)) {
                     out.insert(k.clone(), Value::String("<redacted>".to_string()));
                 } else {
-                    out.insert(k.clone(), redact_acp_payload_with_scanner(v, scanner));
+                    out.insert(k.clone(), redact_values(v, scrub));
                 }
             }
             Value::Object(out)
@@ -81,13 +90,10 @@ fn redact_acp_payload_with_scanner(value: &Value, scanner: &SecretScanner) -> Va
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| redact_acp_payload_with_scanner(item, scanner))
+                .map(|item| redact_values(item, scrub))
                 .collect(),
         ),
-        Value::String(s) => {
-            let (scrubbed, _) = scanner.redact_text_for_export(s);
-            Value::String(scrubbed)
-        }
+        Value::String(s) => Value::String(scrub(s)),
         other => other.clone(),
     }
 }
@@ -351,6 +357,16 @@ mod tests {
         assert!(!serialized.contains(gh_token));
         assert!(!serialized.contains(openai_key));
         assert_eq!(redacted["output"], "safe output line");
+    }
+
+    #[test]
+    fn a_session_update_masks_an_opaque_credential_and_an_approval_payload_does_not() {
+        let payload = json!({
+            "rawOutput": "HTTP/1.1 200 OK\r\nAuthorization: Bearer opaquecredentialvalue\r\n"
+        });
+        let update = redact_acp_update(&payload).to_string();
+        assert!(!update.contains("opaquecredential"), "{update}");
+        assert_eq!(redact_acp_payload(&payload), payload);
     }
 
     #[test]

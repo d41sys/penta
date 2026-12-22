@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AutonomousConfig, CredentialVault, HttpLlmBackend, LlmProviderKind, ModelProfile,
-    ReplayLlmBackend, ScanFormat, ingest_scan_output, run_autonomous_loop,
+    AutonomousConfig, HttpLlmBackend, LlmProviderKind, ModelProfile, ReplayLlmBackend, ScanFormat,
+    ingest_scan_output, run_autonomous_loop,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
@@ -43,7 +43,7 @@ use plugins::{
 use policy::ScopePolicy;
 use protect::keychain::EncryptedFileKeySealer;
 use protect::{
-    AccessBundle, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
+    AccessBundle, AgentVaultBroker, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
     ProtectionAuditEntry, SecretScanner, SecretVault, map_secret_blast_radius,
     verify_audit_entries,
 };
@@ -868,7 +868,7 @@ impl CliExportRedactor {
 impl ExportRedactor for CliExportRedactor {
     fn redact(&self, input: &str) -> (String, usize) {
         let (step1, c1) = self.gate.redact(input);
-        let (step2, c2) = self.scanner.redact_text_for_export(&step1);
+        let (step2, c2) = self.scanner.redact_http_text(&step1);
         (step2, c1 + c2)
     }
 
@@ -880,7 +880,7 @@ impl ExportRedactor for CliExportRedactor {
         let (step1, c1) = self.gate.redact_bytes(input);
         // Also run scanner over UTF-8 fallback only if bytes became valid UTF-8
         if let Ok(text) = std::str::from_utf8(&step1) {
-            let (step2, c2) = self.scanner.redact_text_for_export(text);
+            let (step2, c2) = self.scanner.redact_http_text(text);
             return (step2.into_bytes(), c1 + c2);
         }
         (step1, c1)
@@ -2513,7 +2513,12 @@ fn render_workspace_export(
             let (har, count) = if no_redact {
                 (export_traffic_har(&traffic, blobs.as_ref()), 0)
             } else {
-                export_traffic_har_redacted(&traffic, blobs.as_ref(), &redactor)
+                export_traffic_har_redacted(
+                    &traffic,
+                    blobs.as_ref(),
+                    &redactor,
+                    proxy::unpack_for_export,
+                )
             };
             let rendered = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
             Ok((rendered, count))
@@ -3037,7 +3042,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let vault = CredentialVault::generate_ephemeral();
+            let vault = AgentVaultBroker::ephemeral();
             let policy = scope_policy_from_manifest(&manifest);
             let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
             let mut cfg = AutonomousConfig::new(sid);
@@ -3138,7 +3143,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
             ProtectCommands::Redact { file, out } => {
                 let raw = read_bounded_utf8_file(&file, MAX_REDACT_FILE_BYTES)?;
-                let (redacted, count) = SecretScanner::new().redact_text_for_export(&raw);
+                let (redacted, count) = SecretScanner::new().redact_http_text(&raw);
                 if let Some(out_path) = out {
                     write_private_no_symlink(&out_path, redacted.as_bytes())?;
                     println!(
@@ -3257,7 +3262,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
-                let vault = CredentialVault::generate_ephemeral();
+                let vault = AgentVaultBroker::ephemeral();
                 let policy = scope_policy_from_manifest(&manifest);
                 let prior_state = if let Some(ref run_id) = resume {
                     let prior = load_workflow_checkpoint(&store, run_id)

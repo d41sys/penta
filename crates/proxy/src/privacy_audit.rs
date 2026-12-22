@@ -900,6 +900,7 @@ fn map_replay_error(err: ReplayError) -> PrivacyAuditError {
         ReplayError::Transport(reason) => PrivacyAuditError::Transport(reason),
         ReplayError::Store(reason) => PrivacyAuditError::Store(reason),
         err @ ReplayError::Unrecorded { .. } => PrivacyAuditError::Store(err.to_string()),
+        err @ ReplayError::Vault(_) => PrivacyAuditError::PolicyDenied(err.to_string()),
     }
 }
 

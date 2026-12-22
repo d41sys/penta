@@ -26,11 +26,10 @@ pub mod tabletop;
 #[cfg(test)]
 mod test_support;
 mod tool_args;
-pub mod vault;
 pub mod verifier;
 pub mod workbench_settings;
 
-pub use acp::{evaluate_acp_permission, redact_acp_payload};
+pub use acp::{evaluate_acp_permission, redact_acp_payload, redact_acp_update};
 pub use acp_client::{
     AcpClient, AcpError, AcpEvent, AcpLaunch, AcpMcpServer, AcpModel, AcpPermissionOption,
     AcpPermissionRequest, AcpSessionInfo, evaluate_acp_tool_call, penta_mcp_server, penta_mcp_tool,
@@ -52,8 +51,7 @@ pub use autonomous::{
     ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
     compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
     preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
-    run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
-    verify_poc_input_schema,
+    run_autonomous_loop_with_options, tool_reaches_target, verify_poc_input_schema,
 };
 pub use compaction::CompactionReport;
 pub use cti_refresh::{
@@ -125,10 +123,9 @@ pub use tabletop::{
     TabletopInject, TabletopInjectEvaluation, TabletopScenario, TabletopSession,
     builtin_tabletop_scenarios,
 };
-pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{
     DismissalReason, FindingStage, Observation, Oracle, PocProof, PocRequest, ProofLevel,
-    ProofReport, VerifyError, run_proof, send_once, verify_fix,
+    ProofReport, ProxyRoute, VerifyError, run_proof, send_once, verify_fix,
 };
 pub use workbench_settings::{
     AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
@@ -142,6 +139,7 @@ mod tests {
     use domain::{Actor, EventBus, EventKind, WorkspaceStore};
     use lab::start_practice_lab;
     use policy::{ActionRisk, PolicyDecision, ScopePolicy};
+    use protect::{AgentVaultBroker, AuthRole};
     use serde_json::json;
 
     /// The exchange the autonomous test's finding cites as evidence.
@@ -163,22 +161,6 @@ mod tests {
             state: domain::TrafficState::default(),
             state_reason: String::new(),
         })?)
-    }
-
-    #[test]
-    fn credential_vault_enforces_aes_gcm_per_row_aad() -> Result<(), Box<dyn std::error::Error>> {
-        let mut vault = CredentialVault::generate_ephemeral();
-        let mut sealed =
-            vault.store_role_secret("cred-1", AuthRole::UserA, "Authorization", "Bearer alice")?;
-        assert_eq!(vault.unseal_record(&sealed)?, "Bearer alice");
-
-        // Moving ciphertext to another role must fail AAD authentication
-        sealed.role = AuthRole::Admin;
-        assert!(matches!(
-            vault.unseal_record(&sealed),
-            Err(VaultError::DecryptFailed)
-        ));
-        Ok(())
     }
 
     #[test]
@@ -345,19 +327,9 @@ mod tests {
         let store = WorkspaceStore::open_in_memory()?;
         assert_eq!(seed_traffic(&store)?, 1);
         let bus = EventBus::new();
-        let mut vault = CredentialVault::generate_ephemeral();
-        vault.store_role_secret(
-            "alice",
-            AuthRole::UserA,
-            "Authorization",
-            "Bearer demo-token-alice",
-        )?;
-        vault.store_role_secret(
-            "bob",
-            AuthRole::UserB,
-            "Authorization",
-            "Bearer demo-token-bob",
-        )?;
+        let vault = AgentVaultBroker::ephemeral();
+        vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
+        vault.set_role_credential(AuthRole::UserB, "Authorization", "Bearer demo-token-bob")?;
 
         let backend = HttpLlmBackend::new(
             ModelProfile {

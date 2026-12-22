@@ -35,6 +35,7 @@ use url::Url;
 
 use crate::audit_config::validate_custom_header_name;
 use crate::egress::validate_request_target_path;
+use crate::group_send::{NO_VAULT, holds_handle};
 use crate::websocket::{
     ParsedWsFrame, WsDecodeError, WsFrameDecoder, WsFrameOwner, record_ws_frame,
 };
@@ -163,6 +164,8 @@ pub enum WsWorkbenchError {
     InvalidAcceptKey { expected: String, actual: String },
     #[error("WebSocket protocol error: {0}")]
     ProtocolError(String),
+    #[error("{0}; nothing was sent")]
+    VaultHandle(&'static str),
 }
 
 /// Direction of a captured or replayed WebSocket frame.
@@ -1164,6 +1167,10 @@ async fn dial_ws_upgrade(
     let sanitized_url = sanitize_url_for_display(target.raw_url);
     if contains_crlf_or_nul(target.raw_url) {
         return Err(WsWorkbenchError::ForbiddenControlChars);
+    }
+    let origin = target.origin.unwrap_or_default().as_bytes();
+    if holds_handle(target.raw_url, target.headers, origin) {
+        return Err(WsWorkbenchError::VaultHandle(NO_VAULT));
     }
 
     let parsed = Url::parse(target.raw_url).map_err(|e| WsWorkbenchError::InvalidUrl {

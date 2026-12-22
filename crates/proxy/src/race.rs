@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Barrier;
 use url::Url;
 
+use crate::group_send::{NO_VAULT, holds_handle};
 use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
 use crate::replay::{ReplayError, ReplayRequest, replay_request};
 use crate::routing::ListenerRouting;
@@ -373,6 +374,9 @@ pub async fn run_last_byte_race(
     }
     let mut prepared = Vec::with_capacity(requests.len());
     for req in requests {
+        if holds_handle(&req.url, &req.headers, &req.body) {
+            return Err(ReplayError::Vault(NO_VAULT.to_string()));
+        }
         match policy.evaluate_url(&req.url, ActionRisk::Active) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
@@ -440,6 +444,7 @@ pub async fn run_last_byte_race(
                     req,
                     &resp,
                     response_ms,
+                    String::new(),
                 );
                 let (traffic_id, error) = match recorded {
                     Ok(id) => (Some(id), None),

@@ -1,0 +1,287 @@
+//! The plugins installed in a workspace, as the agent loop offers them: the model reads a
+//! plugin's guide, runs one of its actions in the sandbox, and is refused when the passive lock
+//! is on. Without installed plugins the tools are not offered at all.
+
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use agent::{
+    AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
+    LlmBackend, LlmError, LlmTurnResponse, RunMode, TokenUsage, ToolApprover, ToolCall,
+    ToolDecision, ToolSchema, run_autonomous_loop_with_options,
+};
+use domain::{EventBus, WorkspaceStore};
+use policy::ScopePolicy;
+use protect::AgentVaultBroker;
+use serde_json::json;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct Scripted {
+    turns: Mutex<Vec<LlmTurnResponse>>,
+    tools: Mutex<Vec<Vec<String>>>,
+}
+
+impl Scripted {
+    fn new(mut turns: Vec<LlmTurnResponse>) -> Self {
+        turns.reverse();
+        Self {
+            turns: Mutex::new(turns),
+            tools: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl LlmBackend for Scripted {
+    fn provider_label(&self) -> String {
+        "scripted".into()
+    }
+
+    fn model_label(&self) -> String {
+        "scripted".into()
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _messages: &'a [AgentMessage],
+        tools: &'a [ToolSchema],
+    ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Ok(mut seen) = self.tools.lock() {
+                seen.push(tools.iter().map(|t| t.name.clone()).collect());
+            }
+            self.turns
+                .lock()
+                .ok()
+                .and_then(|mut t| t.pop())
+                .ok_or_else(|| LlmError::InvalidResponse("script exhausted".into()))
+        })
+    }
+}
+
+fn turn(calls: Vec<ToolCall>) -> LlmTurnResponse {
+    LlmTurnResponse {
+        content: if calls.is_empty() {
+            "Done.".into()
+        } else {
+            String::new()
+        },
+        tool_calls: calls,
+        usage: TokenUsage::default(),
+        finish: agent::FinishReason::Stop,
+    }
+}
+
+fn call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    }
+}
+
+/// A workspace with the tier 3 plugin `echo`, whose `scan` prints `scanned`.
+fn workspace(label: &str, with_plugin: bool) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let ws = std::env::temp_dir().join(format!(
+        "penta-agent-plugins-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&ws)?;
+    if with_plugin {
+        let dir = ws.join("plugins/echo");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("plugin.yaml"),
+            "apiVersion: penta/v1\nid: echo\nname: Echo tool\nversion: 1.0.0\nsummary: Prints what it scanned.\nlicense: MIT\nrisk: passive\nguide: GUIDE.md\nruntime:\n  tier: 3\n  network: none\n  host:\n    command: [\"{{plugin_dir}}/work\"]\nactions:\n  - name: scan\n    description: Report a scan.\n    risk: passive\n    args_template: []\n  - name: wipe\n    description: Overwrite data.\n    risk: intrusive\n    args_template: []\n",
+        )?;
+        std::fs::write(
+            dir.join("GUIDE.md"),
+            format!(
+                "# Echo tool\nRun scan to hear back.\n{}",
+                "padding\n".repeat(4096)
+            ),
+        )?;
+        let work = dir.join("work");
+        std::fs::write(&work, "#!/bin/sh\necho scanned\n")?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(std::fs::canonicalize(ws)?)
+}
+
+/// Run `backend` in Act mode over `ws`; the tool results, in order.
+async fn run(
+    backend: &Scripted,
+    ws: PathBuf,
+    policy: ScopePolicy,
+    approver: Option<ToolApprover>,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let bus = EventBus::new();
+    let vault = AgentVaultBroker::ephemeral();
+    let ctx = AutonomousContext {
+        policy: &policy,
+        store: &store,
+        blobs: None,
+        bus: &bus,
+        vault: &vault,
+        proxy: None,
+    };
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let options = AutonomousRunOptions {
+        mode: RunMode::Act,
+        workspace_dir: Some(ws),
+        approver,
+        on_event: Some(Arc::new(move |e| {
+            if let AgentRunEvent::ToolResult { result, .. } = e
+                && let Ok(mut all) = sink.lock()
+            {
+                all.push(result);
+            }
+        })),
+        ..AutonomousRunOptions::default()
+    };
+    run_autonomous_loop_with_options(
+        backend,
+        &AutonomousConfig::new("plugins"),
+        "Scan with the installed tool.",
+        &ctx,
+        &options,
+    )
+    .await?;
+    let results = events.lock().map_err(|e| e.to_string())?.clone();
+    Ok(results)
+}
+
+fn lab() -> ScopePolicy {
+    ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+}
+
+/// Allows every call without asking, as Auto approval does.
+fn auto() -> Option<ToolApprover> {
+    Some(Arc::new(|_| Box::pin(async { ToolDecision::Allow })))
+}
+
+#[tokio::test]
+async fn the_agent_reads_a_plugins_guide_and_runs_its_action() -> TestResult {
+    let backend = Scripted::new(vec![
+        turn(vec![
+            call("c1", "describe_plugin", json!({ "plugin": "echo" })),
+            call(
+                "c2",
+                "run_plugin_action",
+                json!({ "plugin": "echo", "action": "scan" }),
+            ),
+        ]),
+        turn(vec![]),
+    ]);
+    let results = run(&backend, workspace("run", true)?, lab(), auto()).await?;
+
+    let tools = backend.tools.lock().map_err(|e| e.to_string())?;
+    for name in ["list_plugins", "describe_plugin", "run_plugin_action"] {
+        assert!(tools[0].iter().any(|t| t == name), "{name} not offered");
+    }
+    assert!(
+        results[0].contains("Run scan to hear back."),
+        "{}",
+        results[0]
+    );
+    assert!(results[0].contains("- scan ["), "{}", results[0]);
+    assert!(
+        results[1].contains("exit_code=0") && results[1].contains("scanned"),
+        "{}",
+        results[1]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_passive_lock_refuses_a_plugin_run() -> TestResult {
+    let backend = Scripted::new(vec![
+        turn(vec![call(
+            "c1",
+            "run_plugin_action",
+            json!({ "plugin": "echo", "action": "scan" }),
+        )]),
+        turn(vec![]),
+    ]);
+    let results = run(
+        &backend,
+        workspace("locked", true)?,
+        lab().with_passive_only_lock(true),
+        auto(),
+    )
+    .await?;
+    assert!(
+        results[0].starts_with("refused:") && results[0].contains("passive_only_lock"),
+        "{}",
+        results[0]
+    );
+    assert!(!results[0].contains("scanned"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_plugin_tools_without_installed_plugins() -> TestResult {
+    let backend = Scripted::new(vec![turn(vec![])]);
+    run(&backend, workspace("none", false)?, lab(), auto()).await?;
+    let tools = backend.tools.lock().map_err(|e| e.to_string())?;
+    assert!(
+        !tools[0].iter().any(|t| t.contains("plugin")),
+        "{:?}",
+        tools[0]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_intrusive_action_is_refused_even_when_every_call_is_allowed() -> TestResult {
+    let backend = Scripted::new(vec![
+        turn(vec![
+            call("c1", "describe_plugin", json!({ "plugin": "echo" })),
+            call(
+                "c2",
+                "run_plugin_action",
+                json!({ "plugin": "echo", "action": "wipe" }),
+            ),
+        ]),
+        turn(vec![]),
+    ]);
+    let results = run(&backend, workspace("intrusive", true)?, lab(), auto()).await?;
+    // The 32 KiB guide reaches the model cut.
+    assert!(results[0].contains("[guide cut]"), "guide was not cut");
+    assert!(results[0].len() < 24 * 1024, "{}", results[0].len());
+    assert!(
+        results[1].starts_with("refused:") && results[1].contains("intrusive"),
+        "{}",
+        results[1]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_an_approver_no_plugin_runs() -> TestResult {
+    let backend = Scripted::new(vec![
+        turn(vec![call(
+            "c1",
+            "run_plugin_action",
+            json!({ "plugin": "echo", "action": "scan" }),
+        )]),
+        turn(vec![]),
+    ]);
+    let results = run(&backend, workspace("unattended", true)?, lab(), None).await?;
+    let tools = backend.tools.lock().map_err(|e| e.to_string())?;
+    assert!(tools[0].iter().any(|t| t == "describe_plugin"));
+    assert!(!tools[0].iter().any(|t| t == "run_plugin_action"));
+    assert!(
+        results[0].starts_with("refused:") && !results[0].contains("scanned"),
+        "{}",
+        results[0]
+    );
+    Ok(())
+}

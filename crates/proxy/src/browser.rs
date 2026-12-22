@@ -353,6 +353,326 @@ impl Browser {
     }
 }
 
+/// A response already received, to load as a page.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordedPage<'a> {
+    /// The address the page is shown at; it decides the page's origin.
+    pub url: &'a str,
+    pub status: u16,
+    pub headers: &'a [(String, String)],
+    /// The body as received, not compressed.
+    pub body: &'a [u8],
+}
+
+/// How long a loaded page may keep running scripts after its load event.
+const OFFLINE_SETTLE: Duration = Duration::from_secs(1);
+
+/// A headless browser that reaches no network: it loads a [`RecordedPage`] from memory and says
+/// whether the page's scripts called a function the caller named.
+///
+/// Every request the page makes is refused at the DevTools layer, and under it the browser has
+/// a dead proxy, no DNS and no UDP outside a proxy, so a WebSocket or WebRTC peer reaches nothing
+/// either. Only the response's own HTML runs: scripts the page would load from elsewhere are not
+/// fetched.
+pub struct OfflineRenderer {
+    browser: Browser,
+    profile: PathBuf,
+}
+
+impl std::fmt::Debug for OfflineRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineRenderer").finish_non_exhaustive()
+    }
+}
+
+/// Remove a profile directory a browser used, retrying while its helper processes, which outlive
+/// the main one briefly, may still write into it.
+fn remove_profile(profile: &Path) {
+    for _ in 0..10 {
+        match std::fs::remove_dir_all(profile) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
+
+impl Drop for OfflineRenderer {
+    /// The fallback when [`OfflineRenderer::close`] was not awaited: kill the browser and clear
+    /// its profile off the async runtime.
+    fn drop(&mut self) {
+        let _ = self.browser._child.start_kill();
+        let profile = std::mem::take(&mut self.profile);
+        if !profile.as_os_str().is_empty() {
+            std::thread::spawn(move || remove_profile(&profile));
+        }
+    }
+}
+
+/// Whether a browser shown `page` might run its HTML. Only answers known to run nothing are
+/// skipped: a redirect, an empty answer, a download, and a few inert types. Anything unsure is
+/// loaded, so a skip can never hide script that runs.
+fn may_run_script(page: &RecordedPage<'_>) -> bool {
+    // The last of repeated headers is the one a browser keeps.
+    let header = |name: &str| {
+        page.headers
+            .iter()
+            .rfind(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+    };
+    let redirects = (300..=399).contains(&page.status) && header("location").is_some();
+    if redirects || matches!(page.status, 100..=199 | 204 | 205 | 304) {
+        return false;
+    }
+    if header("content-disposition").is_some_and(|v| v.starts_with("attachment")) {
+        return false;
+    }
+    let Some(kind) = header("content-type") else {
+        return true;
+    };
+    if kind.contains(',') {
+        return true;
+    }
+    let essence = kind.split(';').next().unwrap_or_default().trim();
+    let inert = matches!(
+        essence,
+        "application/json"
+            | "text/json"
+            | "text/plain"
+            | "text/css"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/octet-stream"
+            | "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+    ) || essence.ends_with("+json")
+        || ["audio/", "video/", "font/"]
+            .iter()
+            .any(|p| essence.starts_with(p));
+    !inert
+}
+
+impl OfflineRenderer {
+    /// Start `executable` headless with a fresh profile and no network.
+    pub async fn launch(executable: &Path) -> Result<Self, BrowserError> {
+        let profile = std::env::temp_dir().join(format!("penta-render-{:032x}", nonce()));
+        let args = [
+            "--proxy-server=http://127.0.0.1:9",
+            "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-features=DnsOverHttps",
+        ]
+        .map(str::to_string);
+        match Browser::launch(executable, &profile, &args).await {
+            Ok(browser) => Ok(Self { browser, profile }),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&profile);
+                Err(e)
+            }
+        }
+    }
+
+    /// Close the browser, wait for it to exit and remove its profile.
+    pub async fn close(mut self) {
+        let _ = self
+            .browser
+            .cdp
+            .call(None, "Browser.close", json!({}))
+            .await;
+        let child = &mut self.browser._child;
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let profile = std::mem::take(&mut self.profile);
+        let _ = tokio::task::spawn_blocking(move || remove_profile(&profile)).await;
+    }
+
+    /// Load `page` in a new tab and report whether script running in the page's own origin
+    /// called the global function `function` (a JavaScript identifier) with no arguments. A
+    /// call with arguments is how a page hands data to a callback it was told the name of, not
+    /// injected script. `false` needs the page to have loaded and run for a second after; a page
+    /// that has not before `timeout` is an error, not a `false`. A response known to run nothing
+    /// (a redirect, 204, download or inert type) is `false` without loading. Dialogs are
+    /// accepted so they do not hold the page.
+    pub async fn page_calls(
+        &self,
+        page: RecordedPage<'_>,
+        function: &str,
+        timeout: Duration,
+    ) -> Result<bool, BrowserError> {
+        let identifier = function
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && function
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !identifier {
+            return Err(BrowserError::Protocol(format!(
+                "'{function}' is not a function name"
+            )));
+        }
+        if !may_run_script(&page) {
+            return Ok(false);
+        }
+        let cdp = &self.browser.cdp;
+        let target = cdp
+            .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+            .await?;
+        let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
+        let result = self.load(&target_id, page, function, timeout).await;
+        let _ = cdp
+            .call(None, "Target.closeTarget", json!({ "targetId": target_id }))
+            .await;
+        result
+    }
+
+    async fn load(
+        &self,
+        target_id: &str,
+        page: RecordedPage<'_>,
+        function: &str,
+        timeout: Duration,
+    ) -> Result<bool, BrowserError> {
+        let cdp = &self.browser.cdp;
+        let deadline = Instant::now() + timeout;
+        let attached = cdp
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("no session id".into()))?;
+        let origin = url::Url::parse(page.url)
+            .map_err(|e| BrowserError::Protocol(format!("bad page address: {e}")))?
+            .origin()
+            .ascii_serialization();
+        // A DevTools binding throws unless called with exactly one string, so the page gets
+        // `function` as a wrapper that reports the caller's origin: script in an opaque origin
+        // (a data: frame, a sandboxed response) is not script in the site. The origin and the
+        // binding are captured before any page script runs, so the page cannot change them.
+        let binding = format!("{function}_seen");
+        let wrapper = format!(
+            "(() => {{ const origin = String(self.origin), seen = window.{binding}; \
+             window.{function} = function () {{ if (arguments.length === 0) seen(origin); }}; }})();"
+        );
+        for (method, params) in [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            ("Runtime.addBinding", json!({ "name": binding })),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": wrapper }),
+            ),
+            (
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*" }] }),
+            ),
+        ] {
+            cdp.call(Some(session), method, params).await?;
+        }
+        let headers: Vec<Value> = page
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "content-length" | "content-encoding" | "transfer-encoding" | "connection"
+                )
+            })
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect();
+        let body = base64::engine::general_purpose::STANDARD.encode(page.body);
+        // The navigation's answer and the page's events are awaited together: the browser
+        // pauses the document request until it is fulfilled below.
+        let navigate = cdp.call(Some(session), "Page.navigate", json!({ "url": page.url }));
+        tokio::pin!(navigate);
+        let mut navigated = false;
+        let mut served = false;
+        let mut loaded_at: Option<Instant> = None;
+        loop {
+            let until = loaded_at.map_or(deadline, |t| (t + OFFLINE_SETTLE).min(deadline));
+            let event = tokio::select! {
+                answer = &mut navigate, if !navigated => {
+                    navigated = true;
+                    if let Some(err) = answer?["errorText"].as_str().filter(|e| !e.is_empty()) {
+                        return Err(BrowserError::Protocol(format!("the page did not load: {err}")));
+                    }
+                    continue;
+                }
+                event = cdp.next_event(until) => event,
+            };
+            let Some(event) = event else {
+                let now = Instant::now();
+                return match loaded_at {
+                    Some(t) if now >= t + OFFLINE_SETTLE => Ok(false),
+                    _ if now < until => Err(BrowserError::Protocol("the browser went away".into())),
+                    _ => Err(BrowserError::Protocol(format!(
+                        "the page did not finish loading and running in {}s",
+                        timeout.as_secs()
+                    ))),
+                };
+            };
+            if event.session_id.as_deref() != Some(session) {
+                continue;
+            }
+            let p = &event.params;
+            match event.method.as_str() {
+                "Fetch.requestPaused" => {
+                    let id = p["requestId"].as_str().unwrap_or_default();
+                    if !served && p["resourceType"] == "Document" {
+                        served = true;
+                        cdp.call(
+                            Some(session),
+                            "Fetch.fulfillRequest",
+                            json!({
+                                "requestId": id,
+                                "responseCode": page.status,
+                                "responseHeaders": headers,
+                                "body": body,
+                            }),
+                        )
+                        .await?;
+                    } else {
+                        cdp.call(
+                            Some(session),
+                            "Fetch.failRequest",
+                            json!({ "requestId": id, "errorReason": "BlockedByClient" }),
+                        )
+                        .await?;
+                    }
+                }
+                "Runtime.bindingCalled"
+                    if p["name"] == binding.as_str() && p["payload"] == origin.as_str() =>
+                {
+                    return Ok(true);
+                }
+                "Page.javascriptDialogOpening" => {
+                    cdp.call(
+                        Some(session),
+                        "Page.handleJavaScriptDialog",
+                        json!({ "accept": true }),
+                    )
+                    .await?;
+                }
+                "Page.loadEventFired" => {
+                    loaded_at.get_or_insert_with(Instant::now);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BrowserCrawlConfig {

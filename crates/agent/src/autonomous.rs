@@ -17,15 +17,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
-    HypothesisRecord, LlmTurnRecord, WorkspaceStore,
+    HypothesisRecord, LlmTurnRecord, TrafficSearchHit, WorkspaceStore,
 };
 use plugins::mcp_http::RemoteMcpServerConfig;
 use policy::{
     ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision, ScopePolicy,
-    frame_untrusted_output, generate_run_nonce,
+    StreamedOutcome, frame_untrusted_output, generate_run_nonce,
 };
-use protect::AgentVaultBroker;
-use proxy::{ReplayOptions, ReplayRequest, ToolSource, diff_role_replay, replay_with_options};
+use protect::{AgentVaultBroker, AuthRole, ModelVisibleScrubber};
+use proxy::{
+    ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, diff_role_replay,
+    replay_with_options,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,7 +48,7 @@ use crate::pool::{AgentStreamChunk, PoolTurnTelemetry, StreamCallback, stream_ht
 use crate::proof_gate::{GateContext, GateError, GateOutcome, parse_submission, submit_finding};
 use crate::skills::list_playbook_skills;
 use crate::tool_args;
-use crate::vault::{AuthRole, CredentialVault};
+use crate::verifier::ProxyRoute;
 
 const MAX_SKILLS_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_TASK_GOALS_PROMPT_BYTES: usize = 4 * 1024;
@@ -545,9 +548,10 @@ pub struct AutonomousContext<'a> {
     pub store: &'a WorkspaceStore,
     pub blobs: Option<&'a BlobStore>,
     pub bus: &'a EventBus,
-    pub vault: &'a CredentialVault,
-    pub vault_broker: Option<&'a AgentVaultBroker>,
-    pub proxy_url: Option<&'a str>,
+    /// Role credentials and vault secrets: tools put `{{vault:...}}` handles into requests, the
+    /// broker fills them in at the wire, and no secret of it reaches the model.
+    pub vault: &'a AgentVaultBroker,
+    pub proxy: Option<ProxyRoute<'a>>,
 }
 
 /// Optional additive runtime hooks for `run_autonomous_loop_with_options` (workspace directory
@@ -592,7 +596,19 @@ pub enum RunMode {
 }
 
 /// The tools `Ask` and `Plan` keep: the ones that only read the workspace.
-const READ_ONLY_TOOLS: &[&str] = &["search_traffic", "list_assets", "knowledge_lookup"];
+const READ_ONLY_TOOLS: &[&str] = &[
+    "search_traffic",
+    "list_assets",
+    "knowledge_lookup",
+    LIST_PLUGINS_TOOL,
+    DESCRIBE_PLUGIN_TOOL,
+];
+
+const LIST_PLUGINS_TOOL: &str = "list_plugins";
+const DESCRIBE_PLUGIN_TOOL: &str = "describe_plugin";
+const RUN_PLUGIN_ACTION_TOOL: &str = "run_plugin_action";
+/// Most bytes of a plugin's guide, and of each output stream of a run, a tool result carries.
+const MAX_PLUGIN_TEXT_BYTES: usize = 16 * 1024;
 
 impl RunMode {
     fn role_prompt(self) -> &'static str {
@@ -685,6 +701,8 @@ const WORKSPACE_ONLY_TOOLS: &[&str] = &[
     "knowledge_lookup",
     "upsert_hypothesis",
     "record_coverage",
+    LIST_PLUGINS_TOOL,
+    DESCRIBE_PLUGIN_TOOL,
     FINISH_GOAL_TOOL,
 ];
 
@@ -801,6 +819,7 @@ fn build_selected_skills_block(
     workspace_dir: Option<&Path>,
     ids: &[String],
     run_nonce: &str,
+    scrubber: &ModelVisibleScrubber<'_>,
 ) -> String {
     if ids.is_empty() {
         return String::new();
@@ -810,7 +829,9 @@ fn build_selected_skills_block(
         .into_iter()
         .filter(|s| ids.contains(&s.id))
     {
-        let body = truncate_utf8_bytes(skill.markdown.trim(), MAX_SELECTED_SKILL_BYTES);
+        // Scrubbed before it is cut, here and below: a cut can leave half of a secret.
+        let markdown = scrubber.scrub(skill.markdown.trim());
+        let body = truncate_utf8_bytes(&markdown, MAX_SELECTED_SKILL_BYTES);
         let text = format!("## {} ({})\n{body}", skill.name, skill.id);
         if skill.builtin {
             out.push_str(&format!("\n{text}\n"));
@@ -826,7 +847,11 @@ fn build_selected_skills_block(
     )
 }
 
-fn build_documents_block(documents: &[ContextDocument], run_nonce: &str) -> String {
+fn build_documents_block(
+    documents: &[ContextDocument],
+    run_nonce: &str,
+    scrubber: &ModelVisibleScrubber<'_>,
+) -> String {
     let mut remaining = MAX_DOCUMENTS_PROMPT_BYTES;
     let mut out = String::new();
     for doc in documents {
@@ -834,9 +859,10 @@ fn build_documents_block(documents: &[ContextDocument], run_nonce: &str) -> Stri
         if limit == 0 {
             break;
         }
-        let body = truncate_utf8_bytes(&doc.text, limit);
+        let text = scrubber.scrub(&doc.text);
+        let body = truncate_utf8_bytes(&text, limit);
         remaining -= body.len();
-        let note = if body.len() < doc.text.len() {
+        let note = if body.len() < text.len() {
             " (truncated)"
         } else {
             ""
@@ -890,8 +916,8 @@ pub fn verify_poc_input_schema() -> Value {
             },
             "oracle": {
                 "type": "object",
-                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | all {oracles}",
-                "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "all"] } },
+                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | script_executed (for XSS: the attack's payload calls {{xss_marker}}() with no arguments where its script runs, every {{xss_marker}} written as that call, e.g. <img src=x onerror={{xss_marker}}()>; each response is loaded in an offline browser and must call it; only the response's own HTML runs) | all {oracles}",
+                "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "script_executed", "all"] } },
                 "required": ["type"]
             },
             "evidence": {
@@ -940,7 +966,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
     vec![
         ToolSchema {
             name: "http_request".to_string(),
-            description: "Send a scoped, DNS-pinned HTTP/HTTPS request and inspect status/headers/body. Optionally attach a stored CredentialVault role.".to_string(),
+            description: "Send a scoped, DNS-pinned HTTP/HTTPS request and inspect status/headers/body. Optionally attach a stored role credential.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1039,6 +1065,39 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
     ]
 }
 
+/// The tools over the plugins installed in the workspace, offered when there is one.
+fn plugin_tool_schemas() -> Vec<ToolSchema> {
+    vec![
+        ToolSchema {
+            name: LIST_PLUGINS_TOOL.to_string(),
+            description: "List the plugins installed in this workspace: id, summary, actions, and whether they run here.".to_string(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        },
+        ToolSchema {
+            name: DESCRIBE_PLUGIN_TOOL.to_string(),
+            description: "Read one installed plugin's guide and its actions with their parameters and risk. Read it before running an action of that plugin.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "plugin": { "type": "string", "description": "Plugin id." } },
+                "required": ["plugin"]
+            }),
+        },
+        ToolSchema {
+            name: RUN_PLUGIN_ACTION_TOOL.to_string(),
+            description: "Run one action of an installed plugin inside its sandbox (container and host plugins only). Its targets are scope-checked; an intrusive action, or one the passive lock forbids, is refused.".to_string(),
+            parameters: plugins::actions::run_action_schema(),
+        },
+    ]
+}
+
+fn has_installed_plugins(workspace_dir: Option<&Path>) -> bool {
+    workspace_dir.is_some_and(|ws| {
+        plugins::installer::list_installed_plugins(ws)
+            .iter()
+            .any(Result::is_ok)
+    })
+}
+
 /// Run a multi-turn autonomous security assessment loop with strict policy enforcement,
 /// nonce framing, egress pacing, context compaction, and SQLite turn recording.
 #[allow(clippy::too_many_arguments)]
@@ -1050,29 +1109,8 @@ pub async fn run_autonomous_loop(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     bus: &EventBus,
-    vault: &CredentialVault,
-    proxy_url: Option<&str>,
-) -> Result<AutonomousRunSummary, AgentLoopError> {
-    run_autonomous_loop_with_vault(
-        backend, config, objective, policy, store, blobs, bus, vault, None, proxy_url,
-    )
-    .await
-}
-
-/// Run the multi-turn autonomous security assessment loop with optional Zero-Leak `AgentVaultBroker`
-/// credential injection & echo redaction on every `http_request` tool call.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_autonomous_loop_with_vault(
-    backend: &dyn LlmBackend,
-    config: &AutonomousConfig,
-    objective: &str,
-    policy: &ScopePolicy,
-    store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-    bus: &EventBus,
-    vault: &CredentialVault,
-    vault_broker: Option<&AgentVaultBroker>,
-    proxy_url: Option<&str>,
+    vault: &AgentVaultBroker,
+    proxy: Option<ProxyRoute<'_>>,
 ) -> Result<AutonomousRunSummary, AgentLoopError> {
     let ctx = AutonomousContext {
         policy,
@@ -1080,8 +1118,7 @@ pub async fn run_autonomous_loop_with_vault(
         blobs,
         bus,
         vault,
-        vault_broker,
-        proxy_url,
+        proxy,
     };
     let options = AutonomousRunOptions::default();
     run_autonomous_loop_with_options(backend, config, objective, &ctx, &options).await
@@ -1122,18 +1159,28 @@ fn prepare_request(
     store: &WorkspaceStore,
     options: &AutonomousRunOptions,
     run_nonce: &str,
+    scrubber: &ModelVisibleScrubber<'_>,
 ) -> PreparedRequest {
     let workspace_dir = options
         .workspace_dir
         .as_deref()
         .or(config.workspace_dir.as_deref());
     let mut tools = match options.mode {
-        RunMode::Act => agent_tool_schemas(),
-        RunMode::Ask | RunMode::Plan => agent_tool_schemas()
-            .into_iter()
-            .filter(|t| READ_ONLY_TOOLS.contains(&t.name.as_str()))
-            .collect(),
         RunMode::Mentor => Vec::new(),
+        mode => {
+            let mut all = agent_tool_schemas();
+            if has_installed_plugins(workspace_dir) {
+                all.extend(plugin_tool_schemas());
+                // Nobody can say no to a run without an approver, so none is offered.
+                if options.approver.is_none() {
+                    all.retain(|t| t.name != RUN_PLUGIN_ACTION_TOOL);
+                }
+            }
+            if mode != RunMode::Act {
+                all.retain(|t| READ_ONLY_TOOLS.contains(&t.name.as_str()));
+            }
+            all
+        }
     };
     if options.mode == RunMode::Act
         && let Some(remote_mcp) = options.remote_mcp.as_deref()
@@ -1147,11 +1194,11 @@ fn prepare_request(
 
     let noise_guidance = config.noise_profile.spec().prompt_guidance;
     let skills_block = if config.inject_skills {
-        build_skills_prompt_block(workspace_dir, run_nonce)
+        build_skills_prompt_block(workspace_dir, run_nonce, scrubber)
     } else {
         String::new()
     };
-    let goals_block = build_task_goals_prompt_block(store, run_nonce);
+    let goals_block = build_task_goals_prompt_block(store, run_nonce, scrubber);
     let rsi_block = store
         .list_rsi_lessons()
         .ok()
@@ -1179,8 +1226,8 @@ fn prepare_request(
     };
 
     let selected_block =
-        build_selected_skills_block(workspace_dir, &options.selected_skills, run_nonce);
-    let documents_block = build_documents_block(&options.context_documents, run_nonce);
+        build_selected_skills_block(workspace_dir, &options.selected_skills, run_nonce, scrubber);
+    let documents_block = build_documents_block(&options.context_documents, run_nonce, scrubber);
     let system_prompt = if options.mode == RunMode::Act {
         format!(
             "You are Penta's autonomous security assessment agent operating strictly within authorized scope.\n\
@@ -1203,16 +1250,18 @@ fn prepare_request(
         )
     };
 
+    // The one way into the model for the operator's data and the target's traffic in there.
     let mut messages = vec![AgentMessage::System {
-        content: system_prompt,
+        content: scrubber.scrub(&system_prompt),
     }];
     messages.extend(
         options
             .history
             .iter()
             .filter(|m| !matches!(m, AgentMessage::System { .. }))
-            .cloned(),
+            .map(|m| scrub_message(m, scrubber)),
     );
+    let objective = &scrubber.scrub(objective);
     // A run that stopped right after a nudge ends on a user message; merge so roles alternate.
     let mut objective_idx = messages.len();
     if let Some(AgentMessage::User { content }) = messages.last_mut()
@@ -1250,13 +1299,21 @@ pub fn preview_request(
     objective: &str,
     store: &WorkspaceStore,
     options: &AutonomousRunOptions,
+    vault: Option<&AgentVaultBroker>,
 ) -> RequestPreview {
     let run_nonce = generate_run_nonce();
     let PreparedRequest {
         mut messages,
         tools,
         mut objective_idx,
-    } = prepare_request(config, objective, store, options, &run_nonce);
+    } = prepare_request(
+        config,
+        objective,
+        store,
+        options,
+        &run_nonce,
+        &ModelVisibleScrubber::new(vault),
+    );
     drop_prior_turns(&mut messages, &mut objective_idx, history_cap(config, true));
     compact_history(&mut messages, history_cap(config, true));
     RequestPreview { messages, tools }
@@ -1303,6 +1360,8 @@ pub async fn run_autonomous_loop_with_options(
     options: &AutonomousRunOptions,
 ) -> Result<AutonomousRunSummary, AgentLoopError> {
     let run_nonce = generate_run_nonce();
+    // Everything that enters a prompt from here on passes through this.
+    let mut scrubber = ModelVisibleScrubber::new(Some(ctx.vault));
     let pacer = options
         .pacer
         .clone()
@@ -1316,7 +1375,11 @@ pub async fn run_autonomous_loop_with_options(
         mut messages,
         tools,
         mut objective_idx,
-    } = prepare_request(config, objective, ctx.store, options, &run_nonce);
+    } = prepare_request(config, objective, ctx.store, options, &run_nonce, &scrubber);
+    let workspace_dir = options
+        .workspace_dir
+        .as_deref()
+        .or(config.workspace_dir.as_deref());
     let goal = effective_goal(options);
     let cancel = options.cancel.as_deref();
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -1329,7 +1392,6 @@ pub async fn run_autonomous_loop_with_options(
     let limits = backend.limits();
     let keep_tail = (config.max_history_messages / 3).clamp(6, 16);
     let count_cap = history_cap(config, backend.supports_summary());
-    let secrets = ctx.vault.secret_values();
     let mut next_summary_at = 0_usize;
     let mut total_prompt = 0_u64;
     let mut total_completion = 0_u64;
@@ -1354,7 +1416,7 @@ pub async fn run_autonomous_loop_with_options(
                     tools: &tools,
                     objective_idx,
                     keep_tail,
-                    secrets: &secrets,
+                    scrubber: &scrubber,
                     token_room: config
                         .max_total_tokens
                         .saturating_sub(total_prompt.saturating_add(total_completion)),
@@ -1398,7 +1460,7 @@ pub async fn run_autonomous_loop_with_options(
                                 tools: &tools,
                                 objective_idx,
                                 keep_tail,
-                                secrets: &secrets,
+                                scrubber: &scrubber,
                                 token_room: config
                                     .max_total_tokens
                                     .saturating_sub(total_prompt.saturating_add(total_completion)),
@@ -1516,7 +1578,10 @@ pub async fn run_autonomous_loop_with_options(
         let mut finished_goal = None;
         let reply_cut_off = response.finish == FinishReason::Length;
         for call in &response.tool_calls {
-            let skip = |messages: &mut Vec<AgentMessage>, result: String| {
+            let skip = |messages: &mut Vec<AgentMessage>,
+                        scrubber: &ModelVisibleScrubber<'_>,
+                        result: String| {
+                let result = scrubber.scrub(&result);
                 emit(AgentRunEvent::ToolResult {
                     call_id: call.id.clone(),
                     result: result.clone(),
@@ -1529,13 +1594,14 @@ pub async fn run_autonomous_loop_with_options(
                 });
             };
             if is_cancelled() {
-                skip(&mut messages, CANCELLED_NOT_RUN.into());
+                skip(&mut messages, &scrubber, CANCELLED_NOT_RUN.into());
                 continue;
             }
             emit(AgentRunEvent::ToolCall { call: call.clone() });
             if reply_cut_off {
                 skip(
                     &mut messages,
+                    &scrubber,
                     "Not run: the reply was cut off at the output limit, so the arguments of this call may be incomplete. Send a shorter call.".into(),
                 );
                 continue;
@@ -1543,6 +1609,7 @@ pub async fn run_autonomous_loop_with_options(
             if options.mode != RunMode::Act && !tools.iter().any(|t| t.name == call.name) {
                 skip(
                     &mut messages,
+                    &scrubber,
                     format!(
                         "The tool `{}` is not available in this mode; the tool did not run.",
                         call.name
@@ -1553,7 +1620,7 @@ pub async fn run_autonomous_loop_with_options(
             if let Some(schema) = tools.iter().find(|t| t.name == call.name)
                 && let Err(message) = tool_args::validate_arguments(schema, &call.arguments)
             {
-                skip(&mut messages, format!("Not run: {message}"));
+                skip(&mut messages, &scrubber, format!("Not run: {message}"));
                 continue;
             }
             if goal.is_some() && call.name == FINISH_GOAL_TOOL {
@@ -1601,7 +1668,7 @@ pub async fn run_autonomous_loop_with_options(
                             None => "The operator rejected this call; the tool did not run. Choose a different approach.".to_string(),
                         }
                     };
-                    skip(&mut messages, result);
+                    skip(&mut messages, &scrubber, result);
                     continue;
                 }
             }
@@ -1617,12 +1684,12 @@ pub async fn run_autonomous_loop_with_options(
             let outcome = tokio::select! {
                 outcome = execute_agent_tool(
                     call,
-                    &run_nonce,
                     pacer.as_ref(),
                     ctx,
-                    options.remote_mcp.as_deref(),
-                    options.repo_root.as_deref(),
+                    options,
+                    workspace_dir,
                     &mut store_fault,
+                    &mut scrubber,
                 ) => Some(outcome),
                 () = cancellation(cancel) => None,
             };
@@ -1634,15 +1701,17 @@ pub async fn run_autonomous_loop_with_options(
                     &fault,
                 ));
             }
-            let Some((mut result_text, maybe_finding)) = outcome else {
-                skip(&mut messages, CANCELLED_NOT_RUN.into());
+            let Some((output, maybe_finding)) = outcome else {
+                skip(&mut messages, &scrubber, CANCELLED_NOT_RUN.into());
                 continue;
             };
+
+            let mut result_text = output.into_prompt(&scrubber, &run_nonce);
 
             let canonical_args = serde_json::to_string(&call.arguments).unwrap_or_default();
             if let Some(nudge) = anti_poll.observe(&call.name, &canonical_args, &result_text) {
                 result_text.push_str("\n\n[GUARDRAIL] ");
-                result_text.push_str(&nudge);
+                result_text.push_str(&scrubber.scrub(&nudge));
             }
 
             if let Some(finding) = maybe_finding {
@@ -1695,22 +1764,170 @@ pub async fn run_autonomous_loop_with_options(
     })
 }
 
+/// What a tool returned, before it is made safe for a prompt.
+struct ToolOutput {
+    /// Text of the harness's own, shown outside the frame.
+    head: String,
+    /// Target-derived text and where it came from; framed as untrusted data.
+    framed: Option<(&'static str, String)>,
+    /// Built-in reference text that no target data reaches.
+    trusted: bool,
+}
+
+impl ToolOutput {
+    fn plain(head: String) -> Self {
+        Self {
+            head,
+            framed: None,
+            trusted: false,
+        }
+    }
+
+    fn trusted(head: String) -> Self {
+        Self {
+            trusted: true,
+            ..Self::plain(head)
+        }
+    }
+
+    fn framed(source: &'static str, content: String) -> Self {
+        Self {
+            framed: Some((source, content)),
+            ..Self::plain(String::new())
+        }
+    }
+
+    /// The text to append as the tool result: scrubbed, then framed.
+    fn into_prompt(self, scrubber: &ModelVisibleScrubber<'_>, run_nonce: &str) -> String {
+        if self.trusted {
+            return self.head;
+        }
+        let mut out = scrubber.scrub(&self.head);
+        if let Some((source, content)) = self.framed {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&frame_untrusted_output(
+                run_nonce,
+                source,
+                &scrubber.scrub(&content),
+            ));
+        }
+        out
+    }
+}
+
+/// `message` from an earlier conversation, scrubbed.
+fn scrub_message(message: &AgentMessage, scrubber: &ModelVisibleScrubber<'_>) -> AgentMessage {
+    let mut message = message.clone();
+    match &mut message {
+        AgentMessage::System { content }
+        | AgentMessage::User { content }
+        | AgentMessage::ToolResult { content, .. } => *content = scrubber.scrub(content),
+        AgentMessage::Assistant {
+            content,
+            tool_calls,
+        } => {
+            *content = scrubber.scrub(content);
+            for call in tool_calls {
+                call.arguments = serde_json::from_str(&scrubber.scrub(&call.arguments.to_string()))
+                    .unwrap_or_else(|_| json!({}));
+            }
+        }
+    }
+    message
+}
+
+/// The longest stretch of a stored body a search excerpt is cut from.
+const EXCERPT_BODY_CHARS: usize = 192 * 1024;
+const EXCERPT_CONTEXT_CHARS: usize = 120;
+
+/// A search hit as the model may read it: credential headers masked, everything else scrubbed,
+/// and the excerpt cut from the scrubbed exchange instead of the store's index of the raw one.
+fn model_visible_hit(
+    mut hit: TrafficSearchHit,
+    query: &str,
+    blobs: Option<&BlobStore>,
+    scrubber: &mut ModelVisibleScrubber<'_>,
+) -> TrafficSearchHit {
+    let request = HeaderList::from_json(&hit.record.request_headers_json).unwrap_or_default();
+    let response = HeaderList::from_json(&hit.record.response_headers_json).unwrap_or_default();
+    scrubber.learn_headers(&request);
+    scrubber.learn_headers(&response);
+    let body = |hash: &Option<String>, headers: &HeaderList| {
+        let bytes = blobs
+            .zip(hash.as_deref())
+            .and_then(|(b, h)| b.get(h).ok())?;
+        let text = decode_body_for_text(headers.get_joined("content-encoding").as_deref(), &bytes);
+        Some(
+            scrubber
+                .scrub(&text)
+                .chars()
+                .take(EXCERPT_BODY_CHARS)
+                .collect::<String>(),
+        )
+    };
+    let request_body = body(&hit.record.request_blob_hash, &request);
+    let response_body = body(&hit.record.response_blob_hash, &response);
+    let request = scrubber.scrub_headers(&request);
+    let response = scrubber.scrub_headers(&response);
+    hit.record.path = scrubber.scrub(&hit.record.path);
+    hit.record.request_headers_json = request.to_json();
+    hit.record.response_headers_json = response.to_json();
+    hit.matched_excerpt = excerpt(
+        &[
+            Some(hit.record.path.as_str()),
+            Some(hit.record.request_headers_json.as_str()),
+            request_body.as_deref(),
+            Some(hit.record.response_headers_json.as_str()),
+            response_body.as_deref(),
+        ],
+        query,
+    );
+    hit
+}
+
+/// The text around the first term of the full-text `query` found in `parts`; "" when none is.
+fn excerpt(parts: &[Option<&str>], query: &str) -> String {
+    let terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2 && !matches!(*t, "AND" | "OR" | "NOT" | "NEAR"))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for part in parts.iter().flatten() {
+        // ASCII lowering keeps byte offsets, so a position in `lower` is one in `part`.
+        let lower = part.to_ascii_lowercase();
+        let Some(at) = terms.iter().filter_map(|term| lower.find(term)).min() else {
+            continue;
+        };
+        let start = part[..at]
+            .char_indices()
+            .rev()
+            .nth(EXCERPT_CONTEXT_CHARS - 1)
+            .map_or(0, |(i, _)| i);
+        return part[start..]
+            .chars()
+            .take(2 * EXCERPT_CONTEXT_CHARS)
+            .collect();
+    }
+    String::new()
+}
+
 async fn execute_agent_tool(
     call: &ToolCall,
-    run_nonce: &str,
     pacer: &EgressPacer,
     ctx: &AutonomousContext<'_>,
-    remote_mcp: Option<&RemoteMcpRegistry>,
-    repo_root: Option<&Path>,
+    options: &AutonomousRunOptions,
+    workspace_dir: Option<&Path>,
     store_fault: &mut Option<String>,
-) -> (String, Option<FindingRecord>) {
+    scrubber: &mut ModelVisibleScrubber<'_>,
+) -> (ToolOutput, Option<FindingRecord>) {
     let policy = ctx.policy;
     let store = ctx.store;
     let blobs = ctx.blobs;
     let bus = ctx.bus;
     let vault = ctx.vault;
-    let vault_broker = ctx.vault_broker;
-    let proxy_url = ctx.proxy_url;
+    let proxy = ctx.proxy;
     match call.name.as_str() {
         "http_request" => {
             let method = call.arguments["method"]
@@ -1718,7 +1935,10 @@ async fn execute_agent_tool(
                 .unwrap_or("GET")
                 .to_string();
             let Some(url) = call.arguments["url"].as_str() else {
-                return ("error: missing required 'url'".to_string(), None);
+                return (
+                    ToolOutput::plain("error: missing required 'url'".to_string()),
+                    None,
+                );
             };
             let parsed_host = reqwest::Url::parse(url)
                 .ok()
@@ -1733,7 +1953,7 @@ async fn execute_agent_tool(
                 .unwrap_or_default();
             if let Some(role_str) = call.arguments["role"].as_str()
                 && let Some(role) = parse_role(role_str)
-                && let Ok((hk, hv)) = vault.header_for_role(role)
+                && let Some((hk, hv)) = vault.role_header(role)
             {
                 headers.set(&hk, hv);
             }
@@ -1755,7 +1975,7 @@ async fn execute_agent_tool(
                 ReplayOptions {
                     blobs,
                     bus: Some(bus),
-                    vault_broker,
+                    vault_broker: Some(vault),
                     actor_label: "autonomous-agent",
                     tool_source: ToolSource::Agent,
                     ..ReplayOptions::default()
@@ -1771,17 +1991,27 @@ async fn execute_agent_tool(
                             resp.headers.get("retry-after"),
                         );
                     }
-                    let snippet: String = resp.body_utf8.chars().take(4096).collect();
-                    let framed = frame_untrusted_output(run_nonce, "http_response", &snippet);
+                    scrubber.learn_headers(&req.headers);
+                    scrubber.learn_headers(&resp.headers);
+                    // Scrub before cutting, so the cut cannot leave half of a secret behind.
+                    let snippet: String =
+                        scrubber.scrub(&resp.body_utf8).chars().take(4096).collect();
                     (
-                        format!(
-                            "traffic_id={} status={} duration_ms={}\n{framed}",
-                            resp.traffic_id, resp.status_code, resp.duration_ms
-                        ),
+                        ToolOutput {
+                            head: format!(
+                                "traffic_id={} status={} duration_ms={}",
+                                resp.traffic_id, resp.status_code, resp.duration_ms
+                            ),
+                            framed: Some(("http_response", snippet)),
+                            trusted: false,
+                        },
                         None,
                     )
                 }
-                Err(e) => (format!("http_request error: {e}"), None),
+                Err(e) => (
+                    ToolOutput::framed("tool_error", format!("http_request error: {e}")),
+                    None,
+                ),
             }
         }
         "diff_auth_roles" => {
@@ -1790,12 +2020,12 @@ async fn execute_agent_tool(
                 .unwrap_or("GET")
                 .to_string();
             let Some(url) = call.arguments["url"].as_str() else {
-                return ("error: missing 'url'".to_string(), None);
+                return (ToolOutput::plain("error: missing 'url'".to_string()), None);
             };
             let base_role_str = call.arguments["baseline_role"].as_str().unwrap_or("user_b");
             let test_role_str = call.arguments["test_role"].as_str().unwrap_or("user_a");
-            let base_hdr = parse_role(base_role_str).and_then(|r| vault.header_for_role(r).ok());
-            let test_hdr = parse_role(test_role_str).and_then(|r| vault.header_for_role(r).ok());
+            let base_hdr = parse_role(base_role_str).and_then(|r| vault.role_header(r));
+            let test_hdr = parse_role(test_role_str).and_then(|r| vault.role_header(r));
 
             let req = ReplayRequest {
                 method,
@@ -1814,7 +2044,7 @@ async fn execute_agent_tool(
                 ReplayOptions {
                     blobs,
                     bus: Some(bus),
-                    vault_broker,
+                    vault_broker: Some(vault),
                     actor_label: "autonomous-agent",
                     tool_source: ToolSource::Agent,
                     ..ReplayOptions::default()
@@ -1825,12 +2055,12 @@ async fn execute_agent_tool(
                 Ok(diff) => {
                     let raw =
                         serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".to_string());
-                    (
-                        frame_untrusted_output(run_nonce, "diff_auth_roles", &raw),
-                        None,
-                    )
+                    (ToolOutput::framed("diff_auth_roles", raw), None)
                 }
-                Err(e) => (format!("diff_auth_roles error: {e}"), None),
+                Err(e) => (
+                    ToolOutput::framed("tool_error", format!("diff_auth_roles error: {e}")),
+                    None,
+                ),
             }
         }
         "search_traffic" => {
@@ -1841,24 +2071,39 @@ async fn execute_agent_tool(
                 .unwrap_or(10);
             match store.search_traffic_fts(query, limit) {
                 Ok(hits) => {
+                    let hits: Vec<TrafficSearchHit> = hits
+                        .into_iter()
+                        .map(|hit| model_visible_hit(hit, query, blobs, scrubber))
+                        .collect();
                     let raw = serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string());
-                    (frame_untrusted_output(run_nonce, "traffic_fts", &raw), None)
+                    (ToolOutput::framed("traffic_fts", raw), None)
                 }
-                Err(e) => (format!("search_traffic error: {e}"), None),
+                Err(e) => (
+                    ToolOutput::framed("tool_error", format!("search_traffic error: {e}")),
+                    None,
+                ),
             }
         }
         "list_assets" => match store.load_asset_graph() {
             Ok(g) => {
                 let raw = serde_json::to_string(&g.export_snapshot())
                     .unwrap_or_else(|_| "{}".to_string());
-                (frame_untrusted_output(run_nonce, "asset_graph", &raw), None)
+                (ToolOutput::framed("asset_graph", raw), None)
             }
-            Err(e) => (format!("list_assets error: {e}"), None),
+            Err(e) => (
+                ToolOutput::framed("tool_error", format!("list_assets error: {e}")),
+                None,
+            ),
         },
         "verify_poc" => {
             let mut parsed = match parse_submission(&call.arguments) {
                 Ok(p) => p,
-                Err(e) => return (format!("verify_poc error: {e}"), None),
+                Err(e) => {
+                    return (
+                        ToolOutput::framed("tool_error", format!("verify_poc error: {e}")),
+                        None,
+                    );
+                }
             };
             for (req, role) in [
                 (&mut parsed.proof.attack, parsed.attack_role.as_deref()),
@@ -1866,45 +2111,59 @@ async fn execute_agent_tool(
             ] {
                 if let Some(role_str) = role {
                     let Some(role) = parse_role(role_str) else {
-                        return (format!("verify_poc error: unknown role '{role_str}'"), None);
+                        return (
+                            ToolOutput::plain(format!(
+                                "verify_poc error: unknown role '{role_str}'"
+                            )),
+                            None,
+                        );
                     };
-                    match vault.header_for_role(role) {
-                        Ok((hk, hv)) => {
-                            req.headers.insert(hk, hv);
-                        }
-                        Err(e) => return (format!("verify_poc error: {e}"), None),
-                    }
+                    let Some((hk, hv)) = vault.role_header(role) else {
+                        return (
+                            ToolOutput::plain(format!(
+                                "verify_poc error: no credential is stored for role '{role_str}'"
+                            )),
+                            None,
+                        );
+                    };
+                    req.headers.insert(hk, hv);
                 }
             }
             let ctx = GateContext {
                 policy,
                 store,
                 blobs,
-                repo_root,
-                proxy_url,
+                repo_root: options.repo_root.as_deref(),
+                proxy,
+                vault: Some(vault),
                 now_ms: now_ms(),
             };
             match submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await {
                 Ok(GateOutcome::Verified { finding, report }) => {
                     bus.publish(Actor::Agent, EventKind::FindingVerified, &finding.title);
                     (
-                        format!(
+                        ToolOutput::plain(format!(
                             "VERIFIED {}: attack HTTP {}, control HTTP {} did not satisfy the oracle, replay held. curl={}",
                             report.level.as_str(),
                             report.attack.status,
                             report.control.as_ref().map_or(0, |c| c.status),
                             report.curl_command
-                        ),
+                        )),
                         Some(finding),
                     )
                 }
-                Ok(GateOutcome::Dismissed { reason, .. }) => {
-                    (format!("DISMISSED: {}", reason.note()), None)
-                }
-                Err(e @ (GateError::Store(_) | GateError::Blob(_) | GateError::Serde(_))) => {
-                    (store_failed(store_fault, "the finding", &e), None)
-                }
-                Err(e) => (format!("verify_poc error: {e}"), None),
+                Ok(GateOutcome::Dismissed { reason, .. }) => (
+                    ToolOutput::plain(format!("DISMISSED: {}", reason.note())),
+                    None,
+                ),
+                Err(e @ (GateError::Store(_) | GateError::Blob(_) | GateError::Serde(_))) => (
+                    ToolOutput::plain(store_failed(store_fault, "the finding", &e)),
+                    None,
+                ),
+                Err(e) => (
+                    ToolOutput::framed("tool_error", format!("verify_poc error: {e}")),
+                    None,
+                ),
             }
         }
         "knowledge_lookup" => {
@@ -1917,7 +2176,9 @@ async fn execute_agent_tool(
                 .map_or(5, |n| n.min(20));
             let hits = search_knowledge(query, None, limit);
             (
-                serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_string()),
+                ToolOutput::trusted(
+                    serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_string()),
+                ),
                 None,
             )
         }
@@ -1935,7 +2196,9 @@ async fn execute_agent_tool(
                 .to_string();
             if hypothesis.is_empty() {
                 return (
-                    "upsert_hypothesis error: 'hypothesis' must not be empty.".to_string(),
+                    ToolOutput::plain(
+                        "upsert_hypothesis error: 'hypothesis' must not be empty.".to_string(),
+                    ),
                     None,
                 );
             }
@@ -1950,9 +2213,9 @@ async fn execute_agent_tool(
                 .to_ascii_lowercase();
             if !matches!(status.as_str(), "open" | "closed" | "refuted" | "confirmed") {
                 return (
-                    format!(
+                    ToolOutput::plain(format!(
                         "upsert_hypothesis error: invalid status '{status}'. Must be one of: open, closed, refuted, confirmed."
-                    ),
+                    )),
                     None,
                 );
             }
@@ -1974,9 +2237,9 @@ async fn execute_agent_tool(
 
             if is_closed_hypothesis_status(&status) && close_reason.is_empty() {
                 return (
-                    format!(
+                    ToolOutput::plain(format!(
                         "upsert_hypothesis error: closing hypothesis '{id}' with status '{status}' requires a non-empty 'close_reason'."
-                    ),
+                    )),
                     None,
                 );
             }
@@ -1988,7 +2251,9 @@ async fn execute_agent_tool(
                     .is_some_and(|h| is_closed_hypothesis_status(&h.status)),
                 Err(e) => {
                     return (
-                        format!("upsert_hypothesis error: failed to read existing hypotheses: {e}"),
+                        ToolOutput::plain(format!(
+                            "upsert_hypothesis error: failed to read existing hypotheses: {e}"
+                        )),
                         None,
                     );
                 }
@@ -1998,9 +2263,9 @@ async fn execute_agent_tool(
                 && (new_evidence.is_empty() || reopen_reason.is_empty())
             {
                 return (
-                    format!(
+                    ToolOutput::plain(format!(
                         "upsert_hypothesis error: reopening previously closed hypothesis '{id}' requires both non-empty 'new_evidence' and non-empty 'reopen_reason'."
-                    ),
+                    )),
                     None,
                 );
             }
@@ -2016,8 +2281,11 @@ async fn execute_agent_tool(
                 updated_at_ms: now_ms(),
             };
             match store.upsert_hypothesis(&rec) {
-                Ok(()) => (format!("Saved hypothesis '{id}'"), None),
-                Err(e) => (store_failed(store_fault, "the hypothesis", &e), None),
+                Ok(()) => (ToolOutput::plain(format!("Saved hypothesis '{id}'")), None),
+                Err(e) => (
+                    ToolOutput::plain(store_failed(store_fault, "the hypothesis", &e)),
+                    None,
+                ),
             }
         }
         "record_coverage" => {
@@ -2028,7 +2296,9 @@ async fn execute_agent_tool(
                 .to_string();
             if surface.is_empty() {
                 return (
-                    "record_coverage error: 'surface' must not be empty.".to_string(),
+                    ToolOutput::plain(
+                        "record_coverage error: 'surface' must not be empty.".to_string(),
+                    ),
                     None,
                 );
             }
@@ -2041,10 +2311,10 @@ async fn execute_agent_tool(
             let raw_outcome = call.arguments["outcome"].as_str().unwrap_or("").trim();
             let Some(canonical_outcome) = CoverageOutcome::parse(raw_outcome) else {
                 return (
-                    format!(
+                    ToolOutput::plain(format!(
                         "record_coverage error: invalid outcome '{raw_outcome}'. Must be one of: {}.",
                         CANONICAL_COVERAGE_OUTCOMES.join(", ")
-                    ),
+                    )),
                     None,
                 );
             };
@@ -2071,30 +2341,219 @@ async fn execute_agent_tool(
             };
             match store.upsert_coverage_entry(&rec) {
                 Ok(()) => (
-                    format!(
+                    ToolOutput::plain(format!(
                         "Recorded coverage '{id}' with outcome '{}'",
                         canonical_outcome.as_str()
-                    ),
+                    )),
                     None,
                 ),
-                Err(e) => (store_failed(store_fault, "the coverage entry", &e), None),
+                Err(e) => (
+                    ToolOutput::plain(store_failed(store_fault, "the coverage entry", &e)),
+                    None,
+                ),
             }
         }
+        LIST_PLUGINS_TOOL => (list_plugins(workspace_dir), None),
+        DESCRIBE_PLUGIN_TOOL => (describe_plugin(workspace_dir, &call.arguments), None),
+        RUN_PLUGIN_ACTION_TOOL if options.approver.is_none() => (
+            ToolOutput::plain(
+                "refused: plugin actions run only where an operator approves tool calls"
+                    .to_string(),
+            ),
+            None,
+        ),
+        RUN_PLUGIN_ACTION_TOOL => (
+            run_plugin_action(workspace_dir, &call.arguments, policy, proxy).await,
+            None,
+        ),
         other => {
-            if let Some(registry) = remote_mcp
+            if let Some(registry) = options.remote_mcp.as_deref()
                 && registry.contains_tool(other)
             {
                 match registry
                     .invoke_remote_mcp_tool_guarded(other, &call.arguments, policy)
                     .await
                 {
-                    Ok(invoked) => (invoked.framed_output, None),
-                    Err(err) => (format!("remote_mcp tool '{other}' error: {err}"), None),
+                    Ok(invoked) => (ToolOutput::plain(invoked.framed_output), None),
+                    Err(err) => (
+                        ToolOutput::framed(
+                            "tool_error",
+                            format!("remote_mcp tool '{other}' error: {err}"),
+                        ),
+                        None,
+                    ),
                 }
             } else {
-                (format!("unknown tool '{other}'"), None)
+                (ToolOutput::plain(format!("unknown tool '{other}'")), None)
             }
         }
+    }
+}
+
+const NO_WORKSPACE: &str = "error: this run has no workspace folder, so it has no plugins";
+
+fn clip_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn list_plugins(workspace_dir: Option<&Path>) -> ToolOutput {
+    let Some(ws) = workspace_dir else {
+        return ToolOutput::plain(NO_WORKSPACE.to_string());
+    };
+    let lines: Vec<String> = plugins::installer::list_installed_plugins(ws)
+        .into_iter()
+        .map(|entry| match entry {
+            Ok((m, _)) => {
+                let actions: Vec<&str> = m.actions.iter().map(|a| a.name.as_str()).collect();
+                let runs = if plugins::actions::runs_headless(&m) {
+                    "runs here"
+                } else {
+                    "desktop app only"
+                };
+                format!(
+                    "{}: {} ({runs}; actions: {})",
+                    m.id,
+                    m.summary,
+                    actions.join(", ")
+                )
+            }
+            Err((name, e)) => format!("{name}: does not load ({e})"),
+        })
+        .collect();
+    if lines.is_empty() {
+        return ToolOutput::plain("No plugin is installed in this workspace.".to_string());
+    }
+    ToolOutput::framed("plugin_list", lines.join("\n"))
+}
+
+fn describe_plugin(workspace_dir: Option<&Path>, args: &Value) -> ToolOutput {
+    let Some(ws) = workspace_dir else {
+        return ToolOutput::plain(NO_WORKSPACE.to_string());
+    };
+    let plugin = args["plugin"].as_str().unwrap_or_default();
+    let (manifest, guide) = match plugins::actions::load_installed(ws, plugin) {
+        Ok(loaded) => loaded,
+        Err(e) => return ToolOutput::plain(format!("error: {e}")),
+    };
+    let mut text = format!(
+        "{} {} (tier {}, {})\n{}\n\nActions:\n",
+        manifest.name,
+        manifest.version,
+        manifest.runtime.tier,
+        if plugins::actions::runs_headless(&manifest) {
+            "runs here"
+        } else {
+            "desktop app only"
+        },
+        manifest.summary
+    );
+    for action in &manifest.actions {
+        text.push_str(&format!(
+            "- {} [{:?}]: {}\n",
+            action.name, action.risk, action.description
+        ));
+        for (name, param) in &action.params {
+            text.push_str(&format!(
+                "  - {name}: {}{}{}{}\n",
+                param.param_type,
+                if param.required { ", required" } else { "" },
+                if param.values.is_empty() {
+                    String::new()
+                } else {
+                    format!(", one of {}", param.values.join("|"))
+                },
+                param
+                    .description
+                    .as_deref()
+                    .map(|d| format!(" - {d}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    text.push_str("\nGuide:\n");
+    text.push_str(clip_bytes(&guide, MAX_PLUGIN_TEXT_BYTES));
+    if guide.len() > MAX_PLUGIN_TEXT_BYTES {
+        text.push_str("\n[guide cut]");
+    }
+    ToolOutput::framed("plugin_guide", text)
+}
+
+async fn run_plugin_action(
+    workspace_dir: Option<&Path>,
+    args: &Value,
+    policy: &ScopePolicy,
+    proxy: Option<ProxyRoute<'_>>,
+) -> ToolOutput {
+    let Some(ws) = workspace_dir else {
+        return ToolOutput::plain(NO_WORKSPACE.to_string());
+    };
+    let plugin = args["plugin"].as_str().unwrap_or_default();
+    let action = args["action"].as_str().unwrap_or_default();
+    let manifest = match plugins::actions::load_installed(ws, plugin) {
+        Ok((manifest, _)) => manifest,
+        Err(e) => return ToolOutput::plain(format!("error: {e}")),
+    };
+    let risk = match plugins::actions::action_risk(&manifest, action) {
+        Ok(risk) => risk,
+        Err(e) => return ToolOutput::plain(format!("error: {e}")),
+    };
+    match policy.evaluate_action_risk(risk, &format!("plugin {plugin} {action}")) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::Deny { reason } => return ToolOutput::plain(format!("refused: {reason}")),
+        PolicyDecision::RequireApproval { reason } => {
+            return ToolOutput::plain(format!(
+                "refused: {reason}; the agent cannot give that approval, the operator runs it from Tools"
+            ));
+        }
+    }
+    let proxy_url = proxy.map(|route| match route {
+        ProxyRoute::Listener { url, .. } | ProxyRoute::External(url) => url,
+    });
+    let started = plugins::actions::start_action(plugins::actions::ActionRequest {
+        caller: "agent",
+        workspace: ws,
+        manifest: &manifest,
+        action,
+        args: args.get("args"),
+        policy,
+        proxy_url,
+        docker: None,
+    });
+    let finished = match started {
+        Ok(run) => run.finish().await,
+        Err(e) => Err(e),
+    };
+    match finished {
+        Ok((command, StreamedOutcome::Exited(o))) => {
+            let mut output = format!("stdout:\n{}", clip_bytes(&o.stdout, MAX_PLUGIN_TEXT_BYTES));
+            if !o.stderr.trim().is_empty() {
+                output.push_str("\nstderr:\n");
+                output.push_str(clip_bytes(&o.stderr, MAX_PLUGIN_TEXT_BYTES));
+            }
+            ToolOutput {
+                head: format!(
+                    "command={command} exit_code={} duration_ms={} output_truncated={}",
+                    o.exit_code,
+                    o.duration_ms,
+                    o.truncated
+                        || o.stdout.len() > MAX_PLUGIN_TEXT_BYTES
+                        || o.stderr.len() > MAX_PLUGIN_TEXT_BYTES
+                ),
+                framed: Some(("plugin_output", output)),
+                trusted: false,
+            }
+        }
+        Ok((command, StreamedOutcome::Cancelled { duration_ms })) => ToolOutput::plain(format!(
+            "command={command} cancelled after {duration_ms} ms"
+        )),
+        Err(e) => ToolOutput::framed("tool_error", format!("run_plugin_action error: {e}")),
     }
 }
 
@@ -2217,7 +2676,11 @@ pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
     &input[..end]
 }
 
-fn build_skills_prompt_block(workspace_dir: Option<&Path>, run_nonce: &str) -> String {
+fn build_skills_prompt_block(
+    workspace_dir: Option<&Path>,
+    run_nonce: &str,
+    scrubber: &ModelVisibleScrubber<'_>,
+) -> String {
     let list = list_playbook_skills(workspace_dir);
     if list.is_empty() {
         return String::new();
@@ -2239,7 +2702,8 @@ fn build_skills_prompt_block(workspace_dir: Option<&Path>, run_nonce: &str) -> S
         custom_buf.push_str(&header);
         remaining = remaining.saturating_sub(header.len());
 
-        let body_slice = truncate_utf8_bytes(skill.markdown.trim(), remaining.saturating_sub(2));
+        let markdown = scrubber.scrub(skill.markdown.trim());
+        let body_slice = truncate_utf8_bytes(&markdown, remaining.saturating_sub(2));
         if !body_slice.is_empty() {
             custom_buf.push_str(body_slice);
             custom_buf.push_str("\n\n");
@@ -2269,7 +2733,11 @@ fn build_skills_prompt_block(workspace_dir: Option<&Path>, run_nonce: &str) -> S
     out
 }
 
-fn build_task_goals_prompt_block(store: &WorkspaceStore, run_nonce: &str) -> String {
+fn build_task_goals_prompt_block(
+    store: &WorkspaceStore,
+    run_nonce: &str,
+    scrubber: &ModelVisibleScrubber<'_>,
+) -> String {
     let Ok(goals) = store.list_task_goals() else {
         return String::new();
     };
@@ -2297,6 +2765,7 @@ fn build_task_goals_prompt_block(store: &WorkspaceStore, run_nonce: &str) -> Str
                 goal.status, goal.id, goal.title, goal.constraint_rule
             )
         };
+        let line = scrubber.scrub(&line);
         if line.len() > remaining {
             let clipped = truncate_utf8_bytes(&line, remaining);
             if !clipped.is_empty() {
@@ -3821,6 +4290,57 @@ mod tests {
     use lab::start_practice_lab;
 
     #[test]
+    fn a_search_excerpt_is_cut_after_its_bodies_are_scrubbed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("penta-excerpt-{}", std::process::id()));
+        let blobs = BlobStore::open(&dir)?;
+        let token = "Zq7".repeat(700);
+        // Scrubbing shrinks the echoes before the marker, so the token that straddles the
+        // end of the window moves up to where the excerpt is.
+        let mut body = format!("{token}\n").repeat(124);
+        let window = EXCERPT_BODY_CHARS + 64 * 1024;
+        body.push_str(&" ".repeat(window - 600 - body.len()));
+        body.push_str(&format!("tailmark {token}"));
+        let pin = domain::blobs::pin();
+        let mut request = HeaderList::new();
+        request.push("Cookie", format!("sid={token}"));
+        let hit = TrafficSearchHit {
+            record: domain::TrafficRecord {
+                id: 1,
+                timestamp_ms: 1,
+                method: "GET".into(),
+                host: "127.0.0.1:1".into(),
+                path: "/long".into(),
+                status_code: 200,
+                request_blob_hash: None,
+                response_blob_hash: Some(blobs.put(body.as_bytes(), &pin)?),
+                request_headers_json: request.to_json(),
+                response_headers_json: "{}".into(),
+                scheme: domain::TrafficScheme::Http,
+                tool: domain::TrafficTool::Proxy,
+                http_version: String::new(),
+                state: domain::TrafficState::Complete,
+                state_reason: String::new(),
+            },
+            matched_excerpt: String::new(),
+        };
+        let shown = model_visible_hit(
+            hit,
+            "tailmark",
+            Some(&blobs),
+            &mut ModelVisibleScrubber::new(None),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(shown.matched_excerpt.contains("tailmark"), "{shown:?}");
+        assert!(
+            !shown.matched_excerpt.contains("Zq7Zq7"),
+            "{}",
+            shown.matched_excerpt
+        );
+        Ok(())
+    }
+
+    #[test]
     fn compact_history_preserves_tool_adjacency_and_avoids_consecutive_users() {
         let mut messages = vec![
             AgentMessage::System {
@@ -3978,19 +4498,9 @@ mod tests {
         let pacer = EgressPacer::from_profile(NoiseProfile::Balanced);
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let mut vault = CredentialVault::generate_ephemeral();
-        vault.store_role_secret(
-            "alice",
-            AuthRole::UserA,
-            "Authorization",
-            "Bearer demo-token-alice",
-        )?;
-        vault.store_role_secret(
-            "bob",
-            AuthRole::UserB,
-            "Authorization",
-            "Bearer demo-token-bob",
-        )?;
+        let vault = AgentVaultBroker::ephemeral();
+        vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
+        vault.set_role_credential(AuthRole::UserB, "Authorization", "Bearer demo-token-bob")?;
 
         store.upsert_asset(
             &AssetNode {
@@ -4009,8 +4519,7 @@ mod tests {
             blobs: None,
             bus: &bus,
             vault: &vault,
-            vault_broker: None,
-            proxy_url: None,
+            proxy: None,
         };
 
         let diff_call = ToolCall {
@@ -4023,8 +4532,17 @@ mod tests {
                 "test_role": "user_a",
             }),
         };
-        let (diff_out, _) =
-            execute_agent_tool(&diff_call, nonce, &pacer, &ctx, None, None, &mut None).await;
+        let (diff_out, _) = execute_agent_tool(
+            &diff_call,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            None,
+            &mut None,
+            &mut ModelVisibleScrubber::new(Some(&vault)),
+        )
+        .await;
+        let diff_out = diff_out.into_prompt(&ModelVisibleScrubber::new(Some(&vault)), nonce);
         assert!(diff_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(diff_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -4033,8 +4551,17 @@ mod tests {
             name: "list_assets".to_string(),
             arguments: json!({}),
         };
-        let (assets_out, _) =
-            execute_agent_tool(&assets_call, nonce, &pacer, &ctx, None, None, &mut None).await;
+        let (assets_out, _) = execute_agent_tool(
+            &assets_call,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            None,
+            &mut None,
+            &mut ModelVisibleScrubber::new(Some(&vault)),
+        )
+        .await;
+        let assets_out = assets_out.into_prompt(&ModelVisibleScrubber::new(Some(&vault)), nonce);
         assert!(assets_out.contains(&format!("<untrusted_data nonce=\"{nonce}\"")));
         assert!(assets_out.contains(&format!("</untrusted_data nonce=\"{nonce}\">")));
 
@@ -4048,7 +4575,16 @@ mod tests {
                     "outcome": "no_issue_found",
                 }),
             };
-            let _ = execute_agent_tool(&cov_call, nonce, &pacer, &ctx, None, None, &mut None).await;
+            let _ = execute_agent_tool(
+                &cov_call,
+                &pacer,
+                &ctx,
+                &AutonomousRunOptions::default(),
+                None,
+                &mut None,
+                &mut ModelVisibleScrubber::new(Some(&vault)),
+            )
+            .await;
         }
         assert_eq!(store.list_coverage_entries()?.len(), 5);
 
@@ -4061,7 +4597,16 @@ mod tests {
                 "outcome": "needs_followup",
             }),
         };
-        let _ = execute_agent_tool(&recheck, nonce, &pacer, &ctx, None, None, &mut None).await;
+        let _ = execute_agent_tool(
+            &recheck,
+            &pacer,
+            &ctx,
+            &AutonomousRunOptions::default(),
+            None,
+            &mut None,
+            &mut ModelVisibleScrubber::new(Some(&vault)),
+        )
+        .await;
         let cov = store.list_coverage_entries()?;
         assert_eq!(
             cov.len(),

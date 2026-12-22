@@ -184,12 +184,12 @@ struct Sender<'a, 'c> {
     control: &'c AttackControl,
     sent: usize,
     not_sent: usize,
-    unrecorded: Option<String>,
+    halted: Option<String>,
 }
 
 impl Sender<'_, '_> {
     async fn send(&mut self, req: &AuditRequest) -> Option<ReplayResponse> {
-        if self.unrecorded.is_some() || !self.control.proceed().await {
+        if self.halted.is_some() || !self.control.proceed().await {
             return None;
         }
         let risk = action_risk_for_method(&req.method);
@@ -222,8 +222,8 @@ impl Sender<'_, '_> {
         let resp =
             match replay_with_options(&replay, self.ctx.policy, self.ctx.store, options).await {
                 Ok(resp) => resp,
-                Err(err @ ReplayError::Unrecorded { .. }) => {
-                    self.unrecorded = Some(err.to_string());
+                Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+                    self.halted = Some(err.to_string());
                     return None;
                 }
                 Err(_) => {
@@ -287,14 +287,14 @@ where
         control,
         sent: 0,
         not_sent: 0,
-        unrecorded: None,
+        halted: None,
     };
     let mut report = ApiScanReport::default();
     let mut cors_targets: BTreeMap<String, &AuditRequest> = BTreeMap::new();
     let mut graphql_targets: BTreeSet<String> = BTreeSet::new();
     let limits = GraphQlAuditLimits::default();
     for (index, req) in requests.iter().enumerate() {
-        if control.is_stopped() || sender.unrecorded.is_some() {
+        if control.is_stopped() || sender.halted.is_some() {
             break;
         }
         on_event(ApiScanEvent::Item {
@@ -408,7 +408,7 @@ where
     }
     report.requests_sent = sender.sent;
     report.not_sent = sender.not_sent;
-    report.error = sender.unrecorded;
+    report.error = sender.halted;
     on_event(ApiScanEvent::Progress {
         requests_sent: sender.sent,
     });

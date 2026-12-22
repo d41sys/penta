@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
     AutonomousContext, AutonomousRunOptions, ContextDocument, LlmPool, LlmPoolEntry,
-    LlmProviderKind, PlaybookSkill, StopReason, ToolApprover, ToolCall, ToolDecision,
+    LlmProviderKind, PlaybookSkill, ProxyRoute, StopReason, ToolApprover, ToolCall, ToolDecision,
     list_playbook_skills, run_autonomous_loop_with_options, tool_reaches_target,
 };
 use policy::{NoiseProfile, PolicyDecision};
@@ -619,6 +619,8 @@ fn send_turn(app: &mut App, raw: String, show: bool) -> bool {
         } else {
             raw.trim().to_string()
         };
+        // An external agent's model gets the words too: credentials stay out of them.
+        let words = protect::ModelVisibleScrubber::new(Some(&host.vault)).scrub(&words);
         acp::send_chat_message(app, chat_id, agent_id, words);
         return true;
     }
@@ -655,7 +657,13 @@ fn build_approver(
         let registry = Arc::clone(&registry);
         let ui = ui.clone();
         Box::pin(async move {
-            let ruled = gate_tool_call(&host.store, &call.name, &call.arguments, "agent");
+            let ruled = gate_tool_call(
+                &host.store,
+                &host.vault,
+                &call.name,
+                &call.arguments,
+                "agent",
+            );
             let rx = {
                 let mut guard = registry.lock();
                 let Some(task) = guard.get_mut(&chat_id) else {
@@ -787,14 +795,11 @@ async fn run_autonomous_task(req: RunRequest) {
         cancel,
     } = req;
     let policy = host.scope.lock().await.for_operator();
-    let vault = host.vault.lock().await.clone();
     let pacer = Arc::new(host.pacer.lock().await.clone());
-    let proxy_url = host
-        .proxy
-        .lock()
-        .await
-        .as_ref()
-        .map(|p| format!("http://{}", client_proxy_addr(p.addr)));
+    let listener = host.proxy.lock().await.as_ref().map(|p| {
+        let url = format!("http://{}", client_proxy_addr(p.addr));
+        (url, p.chains_upstream())
+    });
 
     let resolved = tokio::task::spawn_blocking({
         let host = Arc::clone(&host);
@@ -916,9 +921,18 @@ async fn run_autonomous_task(req: RunRequest) {
         store: &host.store,
         blobs: Some(&host.blobs),
         bus: &host.bus,
-        vault: &vault,
-        vault_broker: None,
-        proxy_url: proxy_url.as_deref(),
+        vault: &host.vault,
+        proxy: listener.as_ref().map(|(url, chained)| {
+            if *chained {
+                ProxyRoute::External(url)
+            } else {
+                ProxyRoute::Listener {
+                    url,
+                    store: &host.store,
+                    blobs: Some(&host.blobs),
+                }
+            }
+        }),
     };
 
     let outcome =
@@ -1145,7 +1159,8 @@ mod tests {
             .expect("rule");
 
         let args = json!({ "method": "DELETE", "url": "http://127.0.0.1:3000/api/items/1" });
-        let ruled = gate_tool_call(&store, "http_request", &args, "agent");
+        let vault = protect::AgentVaultBroker::ephemeral();
+        let ruled = gate_tool_call(&store, &vault, "http_request", &args, "agent");
         assert!(matches!(
             evaluate_tool_gate(ruled, ApprovalMode::Auto, &BTreeSet::new(), "http_request"),
             ToolGateOutcome::Deny(_)

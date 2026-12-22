@@ -164,7 +164,7 @@ pub use egress::{
 };
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
-    decode_chunked_body, decode_http_body, is_likely_binary, unpack_body,
+    decode_chunked_body, decode_http_body, is_likely_binary, unpack_body, unpack_for_export,
 };
 pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
 pub use intercept::{
@@ -455,6 +455,20 @@ pub struct RunningProxy {
 }
 
 impl RunningProxy {
+    /// Whether some traffic leaves through an upstream proxy rather than straight to its target.
+    #[must_use]
+    pub fn chains_upstream(&self) -> bool {
+        let routing = self
+            .routing
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pipeline = self
+            .pipeline
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        routing.uses_upstream_proxy() || pipeline.upstream_proxies.is_some()
+    }
+
     /// Replace the scope for new requests without restarting the listener.
     /// Requests resumed from interception revalidate against the current scope.
     pub fn update_scope(&self, policy: ScopePolicy) {
@@ -1333,7 +1347,7 @@ async fn forward_http_exchange(
             upstream_cert_error.as_deref(),
             vault_injected
                 .as_ref()
-                .map_or(&[][..], |inj| inj.injected_handles.as_slice()),
+                .map_or(&[][..], |inj| inj.verified_tls_handles.as_slice()),
             &host_port,
             Some(&state.bus),
         ) {
@@ -1495,11 +1509,9 @@ async fn forward_http_exchange(
     }
 
     // 2c. Zero-Leak response echo redaction before hooks/rewrite/intercept/storage/client return
-    if let Some(ref inj) = vault_injected
-        && !inj.injected_handles.is_empty()
-    {
-        redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes);
-    }
+    let withheld = vault_injected.as_ref().and_then(|inj| {
+        redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
+    });
 
     // 2d. Pipeline response controls: response hooks and Set-Cookie ingestion into SessionJar
     let ts_ms = now_ms();
@@ -1623,6 +1635,7 @@ async fn forward_http_exchange(
     };
     let state_reason = dropped
         .into_iter()
+        .chain(withheld)
         .chain(unstored.notes.iter().cloned())
         .collect::<Vec<_>>()
         .join("; ");
@@ -2277,26 +2290,75 @@ fn emit_rewrite_trace(bus: &EventBus, host: &str, path: &str, trace: &[RewriteTr
     );
 }
 
-pub(crate) fn redact_response_with_vault(
+/// Stored in place of a response body that could not be decoded, and so could not be searched
+/// for the secrets sent with its request.
+const WITHHELD_BODY: &str =
+    "[REDACTED: response body withheld, it could not be decoded after a vault secret was sent]";
+
+/// Whether `body` is the placeholder for a body nobody could read. Two of them say nothing about
+/// whether the responses were alike.
+#[must_use]
+pub fn is_withheld_body(body: &[u8]) -> bool {
+    body == WITHHELD_BODY.as_bytes()
+}
+
+/// Scrub echoes of injected secrets from a response. Fails closed: when the body cannot be
+/// decoded to its last byte it is replaced by a placeholder, and the reason is returned for the
+/// history row.
+pub fn redact_response_with_vault(
     redactor: &protect::ResponseRedactor,
     resp_headers: &mut HeaderList,
     resp_bytes: &mut Vec<u8>,
-) {
+) -> Option<String> {
+    if redactor.is_empty() {
+        return None;
+    }
     *resp_headers = redactor.redact_headers(resp_headers);
-    let candidate = match encoding::decode_http_body(
-        resp_headers.get_joined("content-encoding").as_deref(),
-        resp_bytes,
-        encoding::DEFAULT_MAX_DECODED_BYTES,
-    ) {
-        Ok(decoded) => decoded.bytes,
-        Err(_) => resp_bytes.clone(),
+    // Every coding the body is under, in the order applied; chunking is already undone.
+    let codings: Vec<String> = ["content-encoding", "transfer-encoding"]
+        .iter()
+        .filter_map(|name| resp_headers.get_joined(name))
+        .flat_map(|value| {
+            value
+                .split(',')
+                .map(|part| part.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .filter(|part| !matches!(part.as_str(), "" | "identity" | "chunked"))
+        .collect();
+    let decoded = match codings.as_slice() {
+        [] => Ok(None),
+        // Nothing to decode: HEAD, 204 and 304 name a coding for a body they do not send.
+        _ if resp_bytes.is_empty() => Ok(None),
+        [coding] => {
+            encoding::decode_whole_body(coding, resp_bytes, domain::blobs::MAX_BODY_BYTES).map(Some)
+        }
+        stacked => Err(encoding::EncodingError::UnsupportedEncoding(
+            stacked.join(", "),
+        )),
     };
-    let (redacted_bytes, modified) = redactor.redact_bytes(&candidate);
+    let decoded = match decoded {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            *resp_bytes = WITHHELD_BODY.as_bytes().to_vec();
+            resp_headers.remove("content-encoding");
+            resp_headers.set("content-length", resp_bytes.len().to_string());
+            return Some(format!("response body withheld: {err}"));
+        }
+    };
+    let (mut redacted, mut modified) =
+        redactor.redact_bytes(decoded.as_deref().unwrap_or(resp_bytes));
+    // A compressed body can also carry text beside its content (gzip names and comments).
+    if !modified && decoded.is_some() && redactor.redact_bytes(resp_bytes).1 {
+        redacted = decoded.unwrap_or_default();
+        modified = true;
+    }
     if modified {
         resp_headers.remove("content-encoding");
-        *resp_bytes = redacted_bytes;
+        *resp_bytes = redacted;
         resp_headers.set("content-length", resp_bytes.len().to_string());
     }
+    None
 }
 
 /// Header Penta's browser crawler adds to its requests; the proxy strips it, records the

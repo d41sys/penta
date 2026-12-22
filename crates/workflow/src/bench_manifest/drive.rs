@@ -21,13 +21,14 @@ use super::{
 };
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
-    AutonomousRunOptions, ContextDocument, CredentialVault, FINISH_GOAL_TOOL, HttpLlmBackend,
-    LlmBackend, LlmError, LlmTurnResponse, RunMode, StopReason, TokenUsage, ToolApprover, ToolCall,
-    ToolDecision, ToolSchema, run_autonomous_loop_with_options, tool_reaches_target,
+    AutonomousRunOptions, ContextDocument, FINISH_GOAL_TOOL, HttpLlmBackend, LlmBackend, LlmError,
+    LlmTurnResponse, RunMode, StopReason, TokenUsage, ToolApprover, ToolCall, ToolDecision,
+    ToolSchema, run_autonomous_loop_with_options, tool_reaches_target,
 };
 use domain::code_review::ConfinedRepo;
 use domain::{EventBus, WorkspaceStore};
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
+use protect::AgentVaultBroker;
 
 /// The most the conversation of one attempt keeps, as text.
 const MAX_TRANSCRIPT_BYTES: usize = 8 * 1024;
@@ -727,7 +728,7 @@ async fn run_attempt(
         Err(e) => return Attempt::not_run(index, AttemptStop::Error, format!("No store: {e}")),
     };
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let scope = case_scope(target);
     let cfg = &job.config;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -807,8 +808,7 @@ async fn run_attempt(
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
 
     let started = Instant::now();

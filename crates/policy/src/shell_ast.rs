@@ -6,8 +6,9 @@
 use std::io::Cursor;
 
 use brush_parser::ast::{
-    AndOr, AssignmentValue, Command, CommandPrefixOrSuffixItem, CompoundCommand, CompoundList,
-    IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Pipeline, Program, SimpleCommand,
+    AndOr, AssignmentValue, BinaryPredicate, Command, CommandPrefixOrSuffixItem, CompoundCommand,
+    CompoundList, CompoundListItem, ExtendedTestExpr, IoFileRedirectKind, IoFileRedirectTarget,
+    IoRedirect, Pipeline, Program, SimpleCommand, UnaryPredicate,
 };
 use brush_parser::{Parser, ParserOptions};
 
@@ -30,6 +31,25 @@ const DENIED_BINARIES: &[&str] = &[
 
 const SHELL_INTERPRETERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "eval", "source", ".",
+];
+
+/// Builtins of bash, zsh or ksh that take a variable name, whose array index the shell evaluates;
+/// `set` is here because `$(($1))` evaluates its arguments.
+const NAME_BUILTINS: &[&str] = &[
+    "declare",
+    "typeset",
+    "local",
+    "export",
+    "readonly",
+    "integer",
+    "float",
+    "read",
+    "mapfile",
+    "readarray",
+    "getopts",
+    "unset",
+    "wait",
+    "set",
 ];
 
 const INTRUSIVE_BINARIES: &[&str] = &[
@@ -925,9 +945,61 @@ fn parse_shell_ast_into(input: &str, ctx: &mut ParsedShellAst, depth: usize) -> 
     if depth > MAX_AST_RECURSION_DEPTH {
         return Err("shell AST nesting depth limit exceeded".to_string());
     }
+    // A comment can end at a line continuation, or one can stand between the brackets.
+    if has_command_in_arithmetic_comment(input)
+        || has_command_in_arithmetic_comment(&input.replace("\\\n", ""))
+    {
+        return Err("a command after a '#' in arithmetic cannot be checked".to_string());
+    }
     let mut parser = Parser::new(Cursor::new(input.as_bytes()), &ParserOptions::default());
     let program = parser.parse_program().map_err(|e| e.to_string())?;
     visit_program(&program, ctx, depth)
+}
+
+/// Whether arithmetic holds a `#` with something to expand, or its own end, behind it. The parser
+/// drops that text as a comment (`$((1 # $(cmd)` and a newline), and the shell reads it.
+fn has_command_in_arithmetic_comment(input: &str) -> bool {
+    let comments: Vec<(usize, &str)> = input
+        .match_indices('#')
+        .filter(|(at, _)| {
+            input[..*at].ends_with(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(c, '(' | '[' | ')' | ';' | '|' | '&' | '<' | '>')
+            })
+        })
+        .filter_map(|(at, _)| Some((at, &input[at..at + input[at..].find('\n')?])))
+        .filter(|(_, line)| line.contains(['$', '`', '\\', '(', ')', '[', ']']))
+        .collect();
+    if comments.is_empty() {
+        return false;
+    }
+    let has_comment = |start: usize, end: Option<usize>, hides: &dyn Fn(&str) -> bool| {
+        let end = end.unwrap_or(input.len());
+        let first = comments.partition_point(|(at, _)| *at < start);
+        comments[first..]
+            .iter()
+            .take_while(|(at, _)| *at < end)
+            .any(|(_, line)| hides(line))
+    };
+    let in_brackets = input
+        .match_indices("$[")
+        .any(|(at, _)| has_comment(at, expansion_end(input, at).ok(), &|_| true));
+    in_brackets
+        || input.match_indices("((").any(|(at, _)| {
+            if input[..at].ends_with('\\') {
+                return false;
+            }
+            let end = scan_balanced_paren(input, at + 1).ok().map(|(_, end)| end);
+            if input[..at].ends_with('$') {
+                return has_comment(at, end, &|_| true);
+            }
+            // `((` also stands in other languages (a here-document), so more is asked of it.
+            has_comment(at, end, &|line| {
+                ["`", "\\", "$(", "${", "$[", "$'", "$\"", "))"]
+                    .iter()
+                    .any(|hidden| line.contains(hidden))
+            })
+        })
 }
 
 fn visit_program(program: &Program, ctx: &mut ParsedShellAst, depth: usize) -> Result<(), String> {
@@ -1006,9 +1078,33 @@ fn visit_compound(
 ) -> Result<(), String> {
     match compound {
         CompoundCommand::BraceGroup(g) => visit_compound_list(&g.list, ctx, depth),
-        CompoundCommand::Subshell(s) => visit_compound_list(&s.list, ctx, depth),
-        CompoundCommand::ForClause(f) => visit_compound_list(&f.body.list, ctx, depth),
-        CompoundCommand::ArithmeticForClause(f) => visit_compound_list(&f.body.list, ctx, depth),
+        CompoundCommand::Subshell(s) => {
+            // `(( '$(cmd)'; ))` is arithmetic to the shell, with an error in it, and two subshells
+            // to the parser.
+            if let [CompoundListItem(only, _)] = s.list.0.as_slice()
+                && only.additional.is_empty()
+                && let [Command::Compound(CompoundCommand::Subshell(inner), None)] =
+                    only.first.seq.as_slice()
+            {
+                visit_arithmetic(&inner.list.to_string(), ctx, depth)?;
+            }
+            visit_compound_list(&s.list, ctx, depth)
+        }
+        CompoundCommand::ForClause(f) => {
+            for value in f.values.iter().flatten() {
+                visit_operand(&value.value, ctx, depth)?;
+            }
+            visit_compound_list(&f.body.list, ctx, depth)
+        }
+        CompoundCommand::ArithmeticForClause(f) => {
+            for expr in [&f.initializer, &f.condition, &f.updater]
+                .into_iter()
+                .flatten()
+            {
+                visit_arithmetic(&expr.value, ctx, depth)?;
+            }
+            visit_compound_list(&f.body.list, ctx, depth)
+        }
         CompoundCommand::WhileClause(w) | CompoundCommand::UntilClause(w) => {
             visit_compound_list(&w.0, ctx, depth)?;
             visit_compound_list(&w.1.list, ctx, depth)
@@ -1027,7 +1123,11 @@ fn visit_compound(
             Ok(())
         }
         CompoundCommand::CaseClause(c) => {
+            visit_text(&c.value.value, ctx, depth)?;
             for case in &c.cases {
+                for pattern in &case.patterns {
+                    visit_text(&pattern.value, ctx, depth)?;
+                }
                 if let Some(body) = &case.cmd {
                     visit_compound_list(body, ctx, depth)?;
                 }
@@ -1035,7 +1135,47 @@ fn visit_compound(
             Ok(())
         }
         CompoundCommand::Coprocess(c) => visit_command(&c.body, ctx, depth),
-        CompoundCommand::Arithmetic(_) | CompoundCommand::ExtendedTest(_) => Ok(()),
+        CompoundCommand::Arithmetic(a) => visit_arithmetic(&a.expr.value, ctx, depth),
+        CompoundCommand::ExtendedTest(t) => visit_test(&t.expr, ctx, depth),
+    }
+}
+
+/// The commands substituted in a `[[ … ]]` test. Its words are only compared, or their files
+/// looked up, so they are not operands.
+fn visit_test(
+    expr: &ExtendedTestExpr,
+    ctx: &mut ParsedShellAst,
+    depth: usize,
+) -> Result<(), String> {
+    match expr {
+        ExtendedTestExpr::And(a, b) | ExtendedTestExpr::Or(a, b) => {
+            visit_test(a, ctx, depth)?;
+            visit_test(b, ctx, depth)
+        }
+        ExtendedTestExpr::Not(inner) | ExtendedTestExpr::Parenthesized(inner) => {
+            visit_test(inner, ctx, depth)
+        }
+        ExtendedTestExpr::UnaryTest(UnaryPredicate::ShellVariableIsSetAndAssigned, word) => {
+            visit_arithmetic(&word.value, ctx, depth)
+        }
+        ExtendedTestExpr::UnaryTest(_, word) => visit_text(&word.value, ctx, depth),
+        ExtendedTestExpr::BinaryTest(
+            BinaryPredicate::ArithmeticEqualTo
+            | BinaryPredicate::ArithmeticNotEqualTo
+            | BinaryPredicate::ArithmeticLessThan
+            | BinaryPredicate::ArithmeticLessThanOrEqualTo
+            | BinaryPredicate::ArithmeticGreaterThan
+            | BinaryPredicate::ArithmeticGreaterThanOrEqualTo,
+            left,
+            right,
+        ) => {
+            visit_arithmetic(&left.value, ctx, depth)?;
+            visit_arithmetic(&right.value, ctx, depth)
+        }
+        ExtendedTestExpr::BinaryTest(_, left, right) => {
+            visit_text(&left.value, ctx, depth)?;
+            visit_text(&right.value, ctx, depth)
+        }
     }
 }
 
@@ -1062,10 +1202,117 @@ fn visit_simple(
     if words.is_empty() {
         return Ok(());
     }
+    visit_evaluated_arguments(simple, &words, ctx, depth)?;
     if depth == 0 {
         ctx.written_words.extend(words.iter().cloned());
     }
     unwrap_and_push(&words, ctx, depth)
+}
+
+/// The words evaluated as arithmetic: every argument of `let`, and an array index in a variable
+/// name (`unset 'a[…]'`, `exec {a[…]}>f`, `a[i + 1]=2`). Read as written: a decoded word has lost
+/// the quotes inside its substitutions.
+fn visit_evaluated_arguments(
+    simple: &SimpleCommand,
+    words: &[String],
+    ctx: &mut ParsedShellAst,
+    depth: usize,
+) -> Result<(), String> {
+    visit_split_index(simple, ctx, depth)?;
+    let builtin = words
+        .iter()
+        .find(|w| !matches!(w.as_str(), "builtin" | "command" | "noglob") && !w.starts_with('-'))
+        .map_or("", String::as_str);
+    let takes_names = match builtin {
+        // Only `-v` takes a name; the rest is text.
+        "printf" | "test" | "[" => words.iter().any(|w| w.starts_with("-v")),
+        _ => NAME_BUILTINS.contains(&builtin),
+    };
+    // These also read a quoted `x=(…)` again.
+    let declares = matches!(
+        builtin,
+        "declare" | "typeset" | "local" | "export" | "readonly"
+    );
+    let prefix = simple.prefix.iter().flat_map(|prefix| &prefix.0);
+    for item in prefix.chain(simple.suffix.iter().flat_map(|suffix| &suffix.0)) {
+        if let CommandPrefixOrSuffixItem::Word(w)
+        | CommandPrefixOrSuffixItem::AssignmentWord(_, w) = item
+        {
+            let decoded = decode_bash_word(&w.value).replace("\\\n", "");
+            let is_array = declares
+                && decoded
+                    .split_once('=')
+                    .is_some_and(|(_, value)| value.starts_with('('));
+            if is_array && (decoded.contains("<(") || decoded.contains(">(")) {
+                return Err("a process substitution in a quoted array cannot be checked".into());
+            }
+            if builtin == "let"
+                || is_array
+                || ((takes_names || w.value.starts_with('{')) && has_array_index(&decoded))
+            {
+                visit_arithmetic(&w.value, ctx, depth)?;
+            }
+        }
+        // The body becomes the variable's value, as with `read x <<<'a[…]'`.
+        if matches!(builtin, "read" | "mapfile" | "readarray")
+            && let CommandPrefixOrSuffixItem::IoRedirect(IoRedirect::HereDocument(_, doc)) = item
+            && has_array_index(&doc.doc.value)
+        {
+            visit_arithmetic(&doc.doc.value, ctx, depth)?;
+        }
+    }
+    Ok(())
+}
+
+/// `a[i + 1]=2`: one word to the shell, several to the parser. An operator, a comment or a
+/// newline in the index ends the parser's command altogether, so a word that does not go on to its
+/// `=` is refused.
+fn visit_split_index(
+    simple: &SimpleCommand,
+    ctx: &mut ParsedShellAst,
+    depth: usize,
+) -> Result<(), String> {
+    let Some(name) = &simple.word_or_name else {
+        return Ok(());
+    };
+    let mut whole = name.value.replace("\\\n", "");
+    let Some(open) = whole.find('[').filter(|open| *open > 0) else {
+        return Ok(());
+    };
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if !whole.as_bytes()[..open].iter().all(|b| is_name(*b)) {
+        return Ok(());
+    }
+    let mut end = closing_bracket(&whole, open - 1, true, true)?;
+    for item in simple.suffix.iter().flat_map(|suffix| &suffix.0) {
+        let (
+            None,
+            CommandPrefixOrSuffixItem::Word(w) | CommandPrefixOrSuffixItem::AssignmentWord(_, w),
+        ) = (end, item)
+        else {
+            break;
+        };
+        whole.push(' ');
+        whole.push_str(&w.value);
+        end = closing_bracket(&whole, open - 1, true, true)?;
+    }
+    let assigns = end.is_some_and(|end| {
+        let rest = &whole[end + 1..];
+        // `argv[0]` alone is a command name; without quotes there is no doubt where it ends.
+        let is_plain_name = rest.is_empty() && !whole.contains(['\'', '"', '\\', '$', '`']);
+        rest.starts_with('=') || rest.starts_with("+=") || is_plain_name
+    });
+    if !assigns {
+        return Err("an array index that is not closed cannot be checked".to_string());
+    }
+    visit_arithmetic(&whole, ctx, depth)
+}
+
+/// Whether a decoded word holds `name[`, the start of an array index.
+fn has_array_index(word: &str) -> bool {
+    word.as_bytes()
+        .windows(2)
+        .any(|pair| pair[1] == b'[' && (pair[0].is_ascii_alphanumeric() || pair[0] == b'_'))
 }
 
 /// An operand outside the command words (an assignment, a redirect target, a here-document):
@@ -1075,6 +1322,93 @@ fn push_operand(ctx: &mut ParsedShellAst, depth: usize, operand: String) {
         ctx.written_words.push(operand.clone());
     }
     ctx.inspected_operands.push(operand);
+}
+
+/// A word the shell expands outside a simple command: recorded like any operand, and the
+/// commands substituted in it are checked. It can become a variable's value (`for x in 'a[…]'`,
+/// `read x <<<'a[…]'`), so an array index in it counts as one that is evaluated.
+fn visit_operand(raw: &str, ctx: &mut ParsedShellAst, depth: usize) -> Result<(), String> {
+    let decoded = decode_bash_word(raw);
+    if has_array_index(&decoded) {
+        visit_arithmetic(raw, ctx, depth)?;
+    }
+    push_operand(ctx, depth, decoded);
+    inspect_embedded_substitutions(raw, ctx, depth)
+}
+
+/// A word that is only compared: no operand, but the commands substituted in it are checked, and
+/// at the top level recorded for the lock backstop.
+fn visit_text(raw: &str, ctx: &mut ParsedShellAst, depth: usize) -> Result<(), String> {
+    if depth == 0 {
+        record_substitutions(raw, ctx);
+    }
+    inspect_embedded_substitutions(raw, ctx, depth)
+}
+
+/// An arithmetic expression. The shell expands it once more after taking its quotes and escapes
+/// away, so neither hides a command in it. An index in an index loses them once more again.
+fn visit_arithmetic(raw: &str, ctx: &mut ParsedShellAst, depth: usize) -> Result<(), String> {
+    if depth == 0 {
+        record_substitutions(raw, ctx);
+    }
+    scan_substitutions(raw, false, ctx, depth)?;
+    // What a quote or escape was hiding; the substitutions checked above keep their own quotes.
+    let outside = without_substitutions(raw)?;
+    let decoded = decode_bash_word(&outside);
+    if decoded == outside {
+        return Ok(());
+    }
+    record_substitutions(&decoded, ctx);
+    visit_arithmetic(&without_lone_backtick(decoded), ctx, depth + 1)
+}
+
+/// One unescaped backtick alone substitutes nothing (`"${x//\`/}"`), and the scan would call it
+/// unterminated.
+fn without_lone_backtick(text: String) -> String {
+    let mut escaped = false;
+    let mut ticks = text.char_indices().filter_map(|(at, c)| {
+        let is_tick = c == '`' && !escaped;
+        escaped = c == '\\' && !escaped;
+        is_tick.then_some(at)
+    });
+    match (ticks.next(), ticks.next()) {
+        (Some(at), None) => format!("{}{}", &text[..at], &text[at + 1..]),
+        _ => text,
+    }
+}
+
+/// `raw` with every command substitution that is not escaped replaced by `0`.
+fn without_substitutions(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let (mut kept, mut i) = (0, 0);
+    while i < bytes.len() {
+        let next = match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => scan_balanced_dollar_paren(raw, i)?.1,
+            b'`' => scan_backtick(raw, i, false)?.1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&raw[kept..i]);
+        out.push('0');
+        kept = next;
+        i = next;
+    }
+    out.push_str(&raw[kept..]);
+    Ok(out)
+}
+
+/// Record `raw` from its first command substitution on for the lock backstop.
+fn record_substitutions(raw: &str, ctx: &mut ParsedShellAst) {
+    if let Some(at) = [raw.find("$("), raw.find('`')].into_iter().flatten().min() {
+        ctx.written_words.push(raw[at..].to_string());
+    }
 }
 
 /// One word around a simple command. `in_suffix`: after the command name, where `a=b` is an
@@ -1113,6 +1447,10 @@ fn visit_prefix_or_suffix_item(
             } else {
                 push_operand(ctx, depth, raw);
             }
+            // The index in `a[…]=1` is evaluated now, one in a value (`x='a[…]'`) when `$((x))` is.
+            if has_array_index(&decode_bash_word(&raw_word.value)) {
+                visit_arithmetic(&raw_word.value, ctx, depth)?;
+            }
             match &assignment.value {
                 AssignmentValue::Scalar(w) => {
                     ctx.inspected_operands.push(decode_bash_word(&w.value));
@@ -1122,7 +1460,7 @@ fn visit_prefix_or_suffix_item(
                     for (k, v) in elems {
                         if let Some(kw) = k {
                             ctx.inspected_operands.push(decode_bash_word(&kw.value));
-                            inspect_embedded_substitutions(&kw.value, ctx, depth)?;
+                            visit_arithmetic(&kw.value, ctx, depth)?;
                         }
                         ctx.inspected_operands.push(decode_bash_word(&v.value));
                         inspect_embedded_substitutions(&v.value, ctx, depth)?;
@@ -1153,8 +1491,7 @@ fn visit_io_redirect(
                     ctx.written_files
                         .insert(normal_path(&decode_bash_word(&w.value)));
                 }
-                push_operand(ctx, depth, decode_bash_word(&w.value));
-                inspect_embedded_substitutions(&w.value, ctx, depth)?;
+                visit_operand(&w.value, ctx, depth)?;
             }
             IoFileRedirectTarget::ProcessSubstitution(_, subshell) => {
                 visit_compound_list(&subshell.list, ctx, depth)?;
@@ -1164,17 +1501,15 @@ fn visit_io_redirect(
         IoRedirect::OutputAndError(w, _) => {
             ctx.written_files
                 .insert(normal_path(&decode_bash_word(&w.value)));
-            push_operand(ctx, depth, decode_bash_word(&w.value));
-            inspect_embedded_substitutions(&w.value, ctx, depth)?;
+            visit_operand(&w.value, ctx, depth)?;
         }
         IoRedirect::HereString(_, w) => {
-            push_operand(ctx, depth, decode_bash_word(&w.value));
-            inspect_embedded_substitutions(&w.value, ctx, depth)?;
+            visit_operand(&w.value, ctx, depth)?;
         }
         IoRedirect::HereDocument(_, doc) => {
             push_operand(ctx, depth, decode_bash_word(&doc.doc.value));
             if doc.requires_expansion {
-                inspect_embedded_substitutions(&doc.doc.value, ctx, depth)?;
+                scan_substitutions(&doc.doc.value, false, ctx, depth)?;
             }
         }
     }
@@ -1184,6 +1519,17 @@ fn visit_io_redirect(
 /// Balanced scanner for ALL `$(...)` and backtick `` `...` `` command substitutions inside a word.
 fn inspect_embedded_substitutions(
     raw: &str,
+    ctx: &mut ParsedShellAst,
+    depth: usize,
+) -> Result<(), String> {
+    scan_substitutions(raw, true, ctx, depth)
+}
+
+/// `single_quotes`: whether they hide what stands in them. In arithmetic and in the body of a
+/// here-document they do not: the shell substitutes there all the same.
+fn scan_substitutions(
+    raw: &str,
+    single_quotes: bool,
     ctx: &mut ParsedShellAst,
     depth: usize,
 ) -> Result<(), String> {
@@ -1204,7 +1550,7 @@ fn inspect_embedded_substitutions(
             i += 1;
             continue;
         }
-        if !in_double && b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+        if single_quotes && !in_double && b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
             // Skip ANSI-C quoted literal $'...' (no command substitution inside)
             i += 2;
             while i < bytes.len() {
@@ -1229,21 +1575,45 @@ fn inspect_embedded_substitutions(
             i += 1;
             continue;
         }
-        if !in_double && b == b'\'' {
+        if single_quotes && !in_double && b == b'\'' {
             in_single = true;
             i += 1;
             continue;
         }
         if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
             let (inner, next_idx) = scan_balanced_dollar_paren(raw, i)?;
-            let is_arithmetic =
-                raw[i..].starts_with("$((") && inner.starts_with('(') && inner.ends_with(')');
+            // `$((cmd); (cmd))` runs commands: only a `((` closed by the last `))` is arithmetic.
+            let is_arithmetic = inner.starts_with('(')
+                && inner.ends_with(')')
+                && scan_balanced_dollar_paren(raw, i + 1).is_ok_and(|(_, end)| end + 1 == next_idx);
             if is_arithmetic {
-                inspect_embedded_substitutions(&inner[1..inner.len() - 1], ctx, depth + 1)?;
+                visit_arithmetic(&inner[1..inner.len() - 1], ctx, depth + 1)?;
             } else if !inner.trim().is_empty() {
                 parse_shell_ast_into(inner, ctx, depth + 1)?;
             }
             i = next_idx;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'[') {
+            let end = expansion_end(raw, i)?;
+            visit_arithmetic(&raw[i + 2..end], ctx, depth + 1)?;
+            i = end;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            let rest = &raw[i + 2..];
+            if rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '|') {
+                return Err("a command in '${ …; }' cannot be checked: use '$(…)'".to_string());
+            }
+            // Within double quotes or a here-document, bash decodes any `${…}` again: quotes in
+            // it hide nothing.
+            if in_double || !single_quotes || evaluates_arithmetic(rest) {
+                let end = expansion_end(raw, i)?;
+                visit_arithmetic(&raw[i + 2..end], ctx, depth + 1)?;
+                i = end;
+            } else {
+                i += 2;
+            }
             continue;
         }
         if b == b'`' {
@@ -1259,9 +1629,131 @@ fn inspect_embedded_substitutions(
     Ok(())
 }
 
-fn scan_balanced_dollar_paren(raw: &str, start: usize) -> Result<(&str, usize), String> {
+/// Whether the `${…}` that goes on with `inner` holds an array index or a substring offset, which
+/// the shell evaluates as arithmetic, or assigns a value that may be (`${x:='a[…]'}`). An operator
+/// Penta does not know counts as one.
+fn evaluates_arithmetic(inner: &str) -> bool {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // An offset into what `$#` or `$?` names.
+    if inner.starts_with("!#:") || inner.starts_with("!?:") {
+        return true;
+    }
+    // `${#x…}` and `${!x…}`, but not the parameters `$#` and `$!` themselves.
+    let inner = inner
+        .strip_prefix(['#', '!'])
+        .filter(|rest| rest.starts_with(|c: char| is_name(c) || matches!(c, '@' | '*')))
+        .unwrap_or(inner);
+    let operator = if inner.starts_with(is_name) {
+        inner.trim_start_matches(is_name)
+    } else {
+        let mut chars = inner.chars();
+        chars.next();
+        chars.as_str()
+    };
+    match operator.strip_prefix(':') {
+        Some(rest) => !rest.starts_with(['-', '+', '?']),
+        None => {
+            !operator.is_empty()
+                && !operator.starts_with(['}', '-', '+', '?', '#', '%', '/', '^', ',', '@'])
+        }
+    }
+}
+
+/// Where the `${…}` or `$[…]` at `start` ends: the index of its closing bracket, or the end of
+/// `raw` when it has none. A `}` in quotes or in an array index does not close it, unless that
+/// leaves it open (`"${x:-it's}"`, `"${x#[}"`).
+fn expansion_end(raw: &str, start: usize) -> Result<usize, String> {
+    for (quotes, indexes) in [(true, true), (true, false), (false, false)] {
+        if let Some(end) = closing_bracket(raw, start, quotes, indexes)? {
+            return Ok(end);
+        }
+    }
+    Ok(raw.len())
+}
+
+fn closing_bracket(
+    raw: &str,
+    start: usize,
+    quotes: bool,
+    indexes: bool,
+) -> Result<Option<usize>, String> {
     let bytes = raw.as_bytes();
+    let close = if bytes[start + 1] == b'{' { b'}' } else { b']' };
+    let mut braces: usize = 0;
+    let mut squares: usize = 0;
     let mut i = start + 2;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                i = scan_balanced_dollar_paren(raw, i)?.1;
+                continue;
+            }
+            b'`' => {
+                i = scan_backtick(raw, i, false)?.1;
+                continue;
+            }
+            quote @ (b'\'' | b'"') if quotes => {
+                if quote == b'"' {
+                    i = closing_quote(raw, i)?;
+                } else {
+                    let escapes = bytes[i - 1] == b'$';
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += if escapes && bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+            }
+            b if b == close && braces == 0 && squares == 0 => return Ok(Some(i)),
+            // A lone `{` is text; only `${` opens another expansion.
+            b'{' if bytes[i - 1] == b'$' => braces += 1,
+            b'}' if squares == 0 => braces = braces.saturating_sub(1),
+            b'[' if indexes || close == b']' => squares += 1,
+            b']' => squares = squares.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+/// The index of the `"` that closes the one at `start`. The quotes in a substitution or a `${…}`
+/// between them are its own.
+fn closing_quote(raw: &str, start: usize) -> Result<usize, String> {
+    let bytes = raw.as_bytes();
+    let mut braces: usize = 0;
+    let mut nested = false;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                i = scan_balanced_dollar_paren(raw, i)?.1;
+                continue;
+            }
+            b'`' => {
+                i = scan_backtick(raw, i, true)?.1;
+                continue;
+            }
+            b'{' if bytes[i - 1] == b'$' => braces += 1,
+            b'}' if !nested => braces = braces.saturating_sub(1),
+            b'"' if braces == 0 => break,
+            b'"' => nested = !nested,
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(i)
+}
+
+fn scan_balanced_dollar_paren(raw: &str, start: usize) -> Result<(&str, usize), String> {
+    scan_balanced_paren(raw, start + 2)
+}
+
+/// The text from `start`, just after a `(`, to the `)` that closes it, and where that ends.
+fn scan_balanced_paren(raw: &str, start: usize) -> Result<(&str, usize), String> {
+    let bytes = raw.as_bytes();
+    let mut i = start;
     let mut paren_depth: usize = 1;
     let mut inner_single = false;
     let mut inner_double = false;
@@ -1295,7 +1787,7 @@ fn scan_balanced_dollar_paren(raw: &str, start: usize) -> Result<(&str, usize), 
             } else if b == b')' {
                 paren_depth -= 1;
                 if paren_depth == 0 {
-                    return Ok((&raw[start + 2..i], i + 1));
+                    return Ok((&raw[start..i], i + 1));
                 }
             }
         }

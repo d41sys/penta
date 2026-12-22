@@ -15,6 +15,7 @@ use tokio::net::TcpStream;
 use url::Url;
 
 use crate::egress::ProxyPipelineControls;
+use crate::group_send::{NO_VAULT, holds_handle};
 use crate::replay::{HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse};
 use crate::routing::{ListenerRouting, PinnedProxy};
 use crate::suite::ToolSource;
@@ -444,6 +445,7 @@ pub(crate) fn record_exchange(
     req: &ReplayRequest,
     resp: &RawResponse,
     duration_ms: u64,
+    state_reason: String,
 ) -> Result<i64, ReplayError> {
     let path = Url::parse(&req.url).map_or_else(
         |_| "/".to_string(),
@@ -472,7 +474,7 @@ pub(crate) fn record_exchange(
         tool: tool.traffic_tool(),
         http_version: String::new(),
         state: domain::TrafficState::Complete,
-        state_reason: String::new(),
+        state_reason,
     };
     let (id, unstored) = crate::replay::record_sent(
         store,
@@ -585,6 +587,10 @@ pub(crate) async fn send_verbatim(
     store: &WorkspaceStore,
     options: &ReplayOptions<'_>,
 ) -> Result<(ReplayRequest, ReplayResponse), ReplayError> {
+    // Verbatim bytes are never rewritten, so a handle in them would be sent as text.
+    if holds_handle(url, &HeaderList::new(), raw) {
+        return Err(ReplayError::Vault(NO_VAULT.to_string()));
+    }
     let req = parse_verbatim(url, raw)?;
     let risk = match req.method.to_ascii_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
@@ -659,6 +665,7 @@ pub(crate) async fn send_verbatim(
         &req,
         &resp,
         duration_ms,
+        String::new(),
     )?;
     let body_utf8 = crate::encoding::decode_body_for_text(
         resp.headers.get_joined("content-encoding").as_deref(),
@@ -675,6 +682,7 @@ pub(crate) async fn send_verbatim(
             duration_ms,
             http_version: HttpVersion::Http11,
             connection_reused: false,
+            withheld: None,
         },
     ))
 }

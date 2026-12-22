@@ -780,3 +780,58 @@ fn compliance_matrix_html_enforces_strict_escaping_offline_zero_external_urls_an
 
     Ok(())
 }
+
+#[test]
+fn a_redacted_har_holds_no_session_header_value() {
+    // The redactor finds nothing by pattern: the header's name alone has to do it.
+    let keep = |text: &str| text.to_string();
+    let record = domain::TrafficRecord {
+        id: 1,
+        timestamp_ms: 1,
+        method: "GET".into(),
+        host: "shop.test".into(),
+        path: "/".into(),
+        status_code: 200,
+        request_blob_hash: None,
+        response_blob_hash: None,
+        request_headers_json: r#"{"Cookie":"sid=plain-req-7Qm2","Accept":"text/html"}"#.into(),
+        response_headers_json: r#"{"Set-Cookie":"sid=plain-resp-7Qm2; Path=/"}"#.into(),
+        scheme: domain::TrafficScheme::Https,
+        tool: domain::TrafficTool::Proxy,
+        http_version: String::new(),
+        state: domain::TrafficState::Complete,
+        state_reason: String::new(),
+    };
+    let (har, _) = domain::export_traffic_har_redacted(&[record], None, &keep, |_, _| None);
+    let text = har.to_string();
+    assert!(!text.contains("plain-req-7Qm2"), "{text}");
+    assert!(!text.contains("plain-resp-7Qm2"), "{text}");
+    assert!(text.contains("text/html"), "{text}");
+}
+
+#[test]
+fn a_redacted_har_masks_every_header_that_carries_a_credential() {
+    let keep = |text: &str| text.to_string();
+    let record = domain::TrafficRecord {
+        id: 1,
+        timestamp_ms: 1,
+        method: "GET".into(),
+        host: "shop.test".into(),
+        path: "/".into(),
+        status_code: 200,
+        request_blob_hash: None,
+        response_blob_hash: None,
+        request_headers_json: r#"{"apikey":"opaque-a-7Qm2","X-Access-Token":"opaque-b-7Qm2"}"#
+            .into(),
+        response_headers_json: "{}".into(),
+        scheme: domain::TrafficScheme::Https,
+        tool: domain::TrafficTool::Proxy,
+        http_version: String::new(),
+        state: domain::TrafficState::Complete,
+        state_reason: String::new(),
+    };
+    let (har, _) = domain::export_traffic_har_redacted(&[record], None, &keep, |_, _| None);
+    let text = har.to_string();
+    assert!(!text.contains("opaque-a-7Qm2"), "{text}");
+    assert!(!text.contains("opaque-b-7Qm2"), "{text}");
+}

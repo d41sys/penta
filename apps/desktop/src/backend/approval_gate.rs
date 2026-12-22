@@ -9,6 +9,7 @@ use policy::{
     evaluate_approval_rules, evaluate_shell_command, evaluate_tool_call_rules, parse_approval_rule,
     score_command_risk,
 };
+use protect::AgentVaultBroker;
 use serde_json::Value;
 
 use crate::host::now_ms;
@@ -125,14 +126,21 @@ pub fn gate_command(store: &WorkspaceStore, command: &str, actor: &str) -> Polic
     decision
 }
 
-/// Decide an ACP `execute` shell command without the built-in fallback.
+/// Decide an ACP `execute` shell command without the built-in fallback. The rules see the
+/// command as it is; the audit gets it with the secrets of `vault` masked.
 pub fn gate_agent_command(
     store: &WorkspaceStore,
+    vault: &AgentVaultBroker,
     command: &str,
     actor: &str,
 ) -> Option<PolicyDecision> {
     let decision = command_rule_decision(store, command, &evaluate_shell_command(command));
-    audit(store, command.to_string(), decision.as_ref(), actor);
+    audit(
+        store,
+        vault.redact_tracked(command),
+        decision.as_ref(),
+        actor,
+    );
     decision
 }
 
@@ -156,6 +164,7 @@ pub fn decide_tool_call(
 /// [`decide_tool_call`], recorded in the command audit with credential fields redacted.
 pub fn gate_tool_call(
     store: &WorkspaceStore,
+    vault: &AgentVaultBroker,
     tool_name: &str,
     arguments: &Value,
     actor: &str,
@@ -163,7 +172,10 @@ pub fn gate_tool_call(
     let decision = decide_tool_call(store, tool_name, &arguments.to_string());
     audit(
         store,
-        tool_call_subject(tool_name, &redact_acp_payload(arguments).to_string()),
+        vault.redact_tracked(&tool_call_subject(
+            tool_name,
+            &redact_acp_payload(arguments).to_string(),
+        )),
         decision.as_ref(),
         actor,
     );
@@ -177,7 +189,7 @@ mod tests {
     use policy::PolicyDecision;
     use serde_json::json;
 
-    use super::{gate_command, gate_tool_call, save_rule as save_validated};
+    use super::{AgentVaultBroker, gate_command, gate_tool_call, save_rule as save_validated};
 
     fn save_rule(store: &WorkspaceStore, id: &str, kind: &str, pattern: &str, action: &str) {
         store
@@ -196,17 +208,27 @@ mod tests {
     #[test]
     fn saved_rules_decide_agent_tool_calls_and_terminal_commands_and_fill_the_audit() {
         let store = WorkspaceStore::open_in_memory().expect("store");
+        let vault = AgentVaultBroker::ephemeral();
         let args = json!({ "method": "DELETE", "url": "http://127.0.0.1:3000/api/users/1" });
-        assert_eq!(gate_tool_call(&store, "http_request", &args, "agent"), None);
+        assert_eq!(
+            gate_tool_call(&store, &vault, "http_request", &args, "agent"),
+            None
+        );
 
         save_rule(&store, "no-delete", "string", "\"DELETE\"", "deny");
         save_rule(&store, "ask-http", "string", "http_request", "ask");
         assert!(matches!(
-            gate_tool_call(&store, "http_request", &args, "agent"),
+            gate_tool_call(&store, &vault, "http_request", &args, "agent"),
             Some(PolicyDecision::Deny { .. })
         ));
         assert!(matches!(
-            gate_tool_call(&store, "http_request", &json!({ "method": "GET" }), "agent"),
+            gate_tool_call(
+                &store,
+                &vault,
+                "http_request",
+                &json!({ "method": "GET" }),
+                "agent"
+            ),
             Some(PolicyDecision::RequireApproval { .. })
         ));
 

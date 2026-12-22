@@ -1,5 +1,7 @@
 //! The crate's integration tests build into this one binary: one link, not one per file.
 
+#[cfg(unix)]
+mod actions;
 mod blue_crypto_plugins;
 mod dynamic_re_plugins;
 mod external_tools;

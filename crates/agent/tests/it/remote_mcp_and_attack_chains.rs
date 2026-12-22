@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use agent::{
     AgentMessage, AttackChainConfig, AutonomousAgent, AutonomousConfig, AutonomousContext,
-    CredentialVault, LlmBackend, LlmError, LlmTurnResponse, MAX_CHAIN_DEPTH, MAX_CHAIN_RESULTS,
+    LlmBackend, LlmError, LlmTurnResponse, MAX_CHAIN_DEPTH, MAX_CHAIN_RESULTS,
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS, PlaneSignal,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpToolPin, SignalPlane, SignalSeverity,
     TokenUsage, ToolCall, ToolSchema, build_attack_path_chains, compute_remote_mcp_tool_pin_sha256,
@@ -16,6 +16,7 @@ use agent::{
 };
 use domain::{EventBus, WorkspaceStore};
 use policy::ScopePolicy;
+use protect::AgentVaultBroker;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -409,15 +410,14 @@ async fn remote_mcp_discovery_pinning_guarded_execution_and_nonce_framing()
     };
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
         policy: &policy,
         store: &store,
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
     let summary = agent
         .run(&backend, "Look up CVE-2026-1337 via remote MCP.", &ctx)

@@ -14,10 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use agent::{
-    AutonomousConfig, CredentialVault, LlmBackend, list_playbook_skills,
-    run_autonomous_loop_with_vault,
-};
+use agent::{AutonomousConfig, LlmBackend, ProxyRoute, list_playbook_skills, run_autonomous_loop};
 use domain::{
     Actor, AssetKind, AssetNode, BlobStore, EventBus, EventKind, ExplorationKind, ExplorationNode,
     ExplorationStatus, WorkflowRunRow, WorkspaceStore,
@@ -148,9 +145,8 @@ pub struct WorkflowRuntime<'a> {
     pub store: &'a WorkspaceStore,
     pub blobs: Option<&'a BlobStore>,
     pub bus: &'a EventBus,
-    pub vault: &'a CredentialVault,
+    pub vault: &'a AgentVaultBroker,
     pub llm_backend: Option<&'a dyn LlmBackend>,
-    pub vault_broker: Option<&'a AgentVaultBroker>,
     pub registry: Option<&'a PluginRegistry>,
     pub cleanup_hook: Option<WorkflowCleanupHook>,
 }
@@ -161,7 +157,6 @@ impl std::fmt::Debug for WorkflowRuntime<'_> {
             .field("policy", &self.policy)
             .field("has_blobs", &self.blobs.is_some())
             .field("has_llm_backend", &self.llm_backend.is_some())
-            .field("has_vault_broker", &self.vault_broker.is_some())
             .field("has_registry", &self.registry.is_some())
             .field("cleanup_hook", &self.cleanup_hook)
             .finish_non_exhaustive()
@@ -253,7 +248,7 @@ pub async fn run_workflow(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     bus: &EventBus,
-    vault: &CredentialVault,
+    vault: &AgentVaultBroker,
     registry: Option<&PluginRegistry>,
     prior_state: Option<WorkflowRunState>,
 ) -> Result<WorkflowRunState, WorkflowEngineError> {
@@ -264,7 +259,6 @@ pub async fn run_workflow(
         bus,
         vault,
         llm_backend: None,
-        vault_broker: None,
         registry,
         cleanup_hook: None,
     };
@@ -281,9 +275,8 @@ pub async fn run_workflow_with_runtime(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     bus: &EventBus,
-    vault: &CredentialVault,
+    vault: &AgentVaultBroker,
     llm_backend: Option<&dyn LlmBackend>,
-    vault_broker: Option<&AgentVaultBroker>,
     registry: Option<&PluginRegistry>,
     prior_state: Option<WorkflowRunState>,
 ) -> Result<WorkflowRunState, WorkflowEngineError> {
@@ -294,7 +287,6 @@ pub async fn run_workflow_with_runtime(
         bus,
         vault,
         llm_backend,
-        vault_broker,
         registry,
         cleanup_hook: None,
     };
@@ -685,7 +677,7 @@ pub async fn run_workflow_with_hooks(
                     );
                     match tokio::time::timeout(
                         remaining,
-                        run_autonomous_loop_with_vault(
+                        run_autonomous_loop(
                             backend,
                             &cfg,
                             &objective,
@@ -694,8 +686,7 @@ pub async fn run_workflow_with_hooks(
                             runtime.blobs,
                             runtime.bus,
                             runtime.vault,
-                            runtime.vault_broker,
-                            ctx.proxy_url.as_deref(),
+                            ctx.proxy_url.as_deref().map(ProxyRoute::External),
                         ),
                     )
                     .await
@@ -791,7 +782,7 @@ pub async fn run_workflow_with_hooks(
                         f.summary
                     ));
                 }
-                let (redacted_md, scrubbed) = SecretScanner::new().redact_text_for_export(&md);
+                let (redacted_md, scrubbed) = SecretScanner::new().redact_http_text(&md);
                 guard.state.redacted_report_markdown = Some(redacted_md);
                 Ok(format!(
                     "Generated redacted Markdown report ({scrubbed} secret/PII item(s) scrubbed)"
@@ -1119,7 +1110,7 @@ mod tests {
 
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
         // First run pauses at ApprovalGate
@@ -1194,7 +1185,7 @@ mod tests {
 
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
         let state = run_workflow(
@@ -1261,7 +1252,7 @@ mod tests {
 
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
         let paused = run_workflow(
@@ -1336,7 +1327,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
         // 1. WorkflowMode::PassiveOnly auto-enforces passive_only_lock even if safety.passive_only_lock == false
@@ -1516,7 +1507,7 @@ mod tests {
 
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
-        let vault = CredentialVault::generate_ephemeral();
+        let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
         let cleanup_calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = Arc::clone(&cleanup_calls);
@@ -1527,7 +1518,6 @@ mod tests {
             bus: &bus,
             vault: &vault,
             llm_backend: None,
-            vault_broker: None,
             registry: None,
             cleanup_hook: Some(WorkflowCleanupHook::new(move |st| {
                 assert!(st.cleanup_executed);

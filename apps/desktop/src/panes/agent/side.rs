@@ -125,10 +125,16 @@ fn ask(app: &mut App, question: String) -> bool {
             .map_err(|e| e.to_string())??;
             let (entries, name, kind, base_url) = resolved;
             let pool = LlmPool::new(entries, host.llm_breakers.clone());
-            let answer =
-                answer_side_question_with_pool(&question, &history, &host.store, &scope, &pool)
-                    .await
-                    .response;
+            let answer = answer_side_question_with_pool(
+                &question,
+                &history,
+                &host.store,
+                &scope,
+                &pool,
+                Some(&host.vault),
+            )
+            .await
+            .response;
             Ok::<_, String>((answer, name, kind, base_url))
         },
         move |app, _, result| {

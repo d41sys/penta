@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::backend::workspace_catalog::desktop_config_path;
-use agent::{BreakerRegistry, CredentialVault, MentorLens};
+use agent::{BreakerRegistry, MentorLens};
 use domain::store::{
     TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
 };
@@ -22,6 +22,7 @@ use domain::{
 };
 use lab::RunningLab;
 use policy::{EgressPacer, NoiseProfile, ScopePolicy, ScopeRule, WorkspaceWriter};
+use protect::AgentVaultBroker;
 use proxy::oast_dns::RunningDnsCatcher;
 use proxy::oast_smtp::RunningSmtpCatcher;
 use proxy::replay::{
@@ -66,7 +67,7 @@ pub struct Host {
     pub(crate) bus: EventBus,
     pub(crate) scope: Arc<Mutex<ScopePolicy>>,
     pub(crate) pacer: Arc<Mutex<EgressPacer>>,
-    pub(crate) vault: Arc<Mutex<CredentialVault>>,
+    pub(crate) vault: AgentVaultBroker,
     pub(crate) vault_roles: Arc<Mutex<Vec<VaultRoleSummary>>>,
     pub(crate) mentor: Arc<Mutex<MentorLens>>,
     pub(crate) llm_breakers: BreakerRegistry,
@@ -202,7 +203,7 @@ impl Host {
             bus: EventBus::new(),
             scope: Arc::new(Mutex::new(scope)),
             pacer: Arc::new(Mutex::new(EgressPacer::from_profile(noise))),
-            vault: Arc::new(Mutex::new(CredentialVault::generate_ephemeral())),
+            vault: AgentVaultBroker::ephemeral(),
             vault_roles: Arc::new(Mutex::new(Vec::new())),
             mentor: Arc::new(Mutex::new(MentorLens::new())),
             llm_breakers,
@@ -535,12 +536,9 @@ impl Host {
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
+        let vault = self.vault.for_operator();
         async move {
             let mut request = request;
-            crate::panes::repeater::host::refuse_vault_placeholders(
-                std::slice::from_ref(&request),
-                raw.as_deref(),
-            )?;
             let unapplied = unapplied_routing(&store)?;
             if !unapplied.is_empty() {
                 return Err(format!(
@@ -557,10 +555,6 @@ impl Host {
                 })
                 .await
                 .map_err(|e| e.to_string())??;
-                crate::panes::repeater::host::refuse_vault_placeholders(
-                    std::slice::from_ref(&request),
-                    None,
-                )?;
             }
             let policy = scope.lock().await.for_operator();
             replay_following_redirects(
@@ -579,6 +573,8 @@ impl Host {
                     http2: settings.http2,
                     redirect_cookies: settings.redirect_cookies,
                     connection: settings.connection.as_deref(),
+                    // A recorded row names credentials by handle.
+                    vault_broker: Some(&vault),
                     ..ReplayOptions::default()
                 },
                 settings.redirect,

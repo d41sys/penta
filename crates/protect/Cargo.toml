@@ -12,6 +12,7 @@ os-keychain = ["dep:keyring"]
 
 [dependencies]
 aes-gcm.workspace = true
+aho-corasick.workspace = true
 base64.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true

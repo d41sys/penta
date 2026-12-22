@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
-use domain::{BlobStore, FindingRecord, HeaderList, TrafficRecord, WorkspaceStore};
+use domain::{
+    BlobStore, FindingRecord, HeaderList, TrafficRecord, WorkspaceStore, is_credential_header,
+};
+use protect::ModelVisibleScrubber;
 use weft::kit::Tone;
 
 use super::autonomous::update_setup;
@@ -17,15 +20,6 @@ use crate::panes::notes::{list_confined_workspace_files, read_confined_workspace
 const MAX_DOC_BYTES: usize = 32 * 1024;
 /// The most rows a picker lists.
 const MAX_ROWS: usize = 200;
-/// Headers that carry a credential: the document keeps their names and not their values.
-const SECRET_HEADERS: [&str; 6] = [
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "x-api-key",
-    "x-auth-token",
-];
 
 /// What a picker lists: loading, the rows, or why there are none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,7 +39,9 @@ pub struct Item {
     pub detail: String,
 }
 
-fn cut(text: &str) -> String {
+/// `text` with its secrets masked, then cut to fit: the other order can leave half a secret.
+fn cut(text: &str, scrubber: &ModelVisibleScrubber<'_>) -> String {
+    let text = scrubber.scrub(text);
     if text.len() <= MAX_DOC_BYTES {
         return text.to_string();
     }
@@ -177,7 +173,7 @@ fn header_lines(json: &str) -> String {
     };
     list.iter()
         .map(|(name, value)| {
-            if SECRET_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+            if is_credential_header(name) {
                 format!("{name}: [left out]")
             } else {
                 format!("{name}: {value}")
@@ -187,28 +183,28 @@ fn header_lines(json: &str) -> String {
         .join("\n")
 }
 
-fn body_text(blobs: &BlobStore, hash: Option<&str>) -> String {
+fn body_text(blobs: &BlobStore, hash: Option<&str>, scrubber: &ModelVisibleScrubber<'_>) -> String {
     let Some(hash) = hash else {
         return String::new();
     };
     match blobs.get(hash) {
-        Ok(bytes) => {
-            let head = &bytes[..bytes.len().min(MAX_DOC_BYTES)];
-            let mut text = String::from_utf8_lossy(head).into_owned();
-            if bytes.len() > MAX_DOC_BYTES {
-                text.push_str(&format!(
-                    "\n[… {} more bytes left out]",
-                    bytes.len() - MAX_DOC_BYTES
-                ));
-            }
-            text
-        }
+        Ok(bytes) => cut(&String::from_utf8_lossy(&bytes), scrubber),
         Err(_) => "[body could not be read]".to_string(),
     }
 }
 
 /// A recorded exchange as a document: its request and response, credentials left out.
-pub fn request_document(r: &TrafficRecord, blobs: &BlobStore) -> Doc {
+pub fn request_document(
+    r: &TrafficRecord,
+    blobs: &BlobStore,
+    scrubber: &mut ModelVisibleScrubber<'_>,
+) -> Doc {
+    // The bodies may echo what the headers that are left out carried.
+    for json in [&r.request_headers_json, &r.response_headers_json] {
+        if let Ok(headers) = HeaderList::from_json(json) {
+            scrubber.learn_headers(&headers);
+        }
+    }
     let label = format!("{} {}{}", r.method, r.host, r.path);
     let text = format!(
         "{} {} (status {})\n\nRequest headers:\n{}\n\nRequest body:\n{}\n\nResponse headers:\n{}\n\nResponse body:\n{}",
@@ -216,9 +212,9 @@ pub fn request_document(r: &TrafficRecord, blobs: &BlobStore) -> Doc {
         format_args!("{}{}", r.host, r.path),
         r.status_code,
         header_lines(&r.request_headers_json),
-        body_text(blobs, r.request_blob_hash.as_deref()),
+        body_text(blobs, r.request_blob_hash.as_deref(), scrubber),
         header_lines(&r.response_headers_json),
-        body_text(blobs, r.response_blob_hash.as_deref()),
+        body_text(blobs, r.response_blob_hash.as_deref(), scrubber),
     );
     Doc {
         kind: DocKind::Request,
@@ -228,7 +224,7 @@ pub fn request_document(r: &TrafficRecord, blobs: &BlobStore) -> Doc {
     }
 }
 
-pub fn finding_document(f: &FindingRecord) -> Doc {
+pub fn finding_document(f: &FindingRecord, scrubber: &ModelVisibleScrubber<'_>) -> Doc {
     let mut text = format!(
         "{}\nSeverity: {}\nClass: {}\nStatus: {}\n\n{}",
         f.title, f.severity, f.vuln_class, f.status, f.summary
@@ -237,7 +233,7 @@ pub fn finding_document(f: &FindingRecord) -> Doc {
         text.push_str(&format!("\n\nFound in request #{id}."));
     }
     if let Some(poc) = &f.poc_script {
-        text.push_str(&format!("\n\nProof of concept:\n{}", cut(poc)));
+        text.push_str(&format!("\n\nProof of concept:\n{}", cut(poc, scrubber)));
     }
     Doc {
         kind: DocKind::Finding,
@@ -248,6 +244,7 @@ pub fn finding_document(f: &FindingRecord) -> Doc {
 }
 
 fn read_document(host: &crate::host::Host, kind: DocKind, source: &str) -> Result<Doc, String> {
+    let mut scrubber = ModelVisibleScrubber::new(Some(&host.vault));
     match kind {
         DocKind::File => {
             let text = read_confined_workspace_file(&host.workspace_dir, source)?
@@ -256,7 +253,7 @@ fn read_document(host: &crate::host::Host, kind: DocKind, source: &str) -> Resul
                 kind,
                 label: source.to_string(),
                 source: source.to_string(),
-                text: cut(&text),
+                text: cut(&text, &scrubber),
             })
         }
         DocKind::Request => {
@@ -269,7 +266,7 @@ fn read_document(host: &crate::host::Host, kind: DocKind, source: &str) -> Resul
                 .get_traffic_by_id(id)
                 .map_err(|e| e.to_string())?
                 .ok_or("That request is no longer in History.")?;
-            Ok(request_document(&record, &host.blobs))
+            Ok(request_document(&record, &host.blobs, &mut scrubber))
         }
         DocKind::Finding => {
             let id = source.strip_prefix("finding:").unwrap_or(source);
@@ -280,7 +277,7 @@ fn read_document(host: &crate::host::Host, kind: DocKind, source: &str) -> Resul
                 .into_iter()
                 .find(|f| f.id == id)
                 .ok_or("That finding no longer exists.")?;
-            Ok(finding_document(&finding))
+            Ok(finding_document(&finding, &scrubber))
         }
     }
 }
@@ -357,7 +354,7 @@ mod tests {
             state: TrafficState::Complete,
             state_reason: String::new(),
         };
-        let doc = request_document(&record, &blobs);
+        let doc = request_document(&record, &blobs, &mut ModelVisibleScrubber::new(None));
         assert!(doc.text.contains("Host: shop.example"));
         assert!(doc.text.contains("Authorization: [left out]"));
         assert!(doc.text.contains("Cookie: [left out]"));
@@ -369,8 +366,9 @@ mod tests {
     #[test]
     fn a_long_file_is_cut_with_a_note_of_how_much() {
         let long = "x".repeat(MAX_DOC_BYTES + 10);
-        let cut = cut(&long);
+        let scrubber = ModelVisibleScrubber::new(None);
+        let cut = cut(&long, &scrubber);
         assert!(cut.ends_with("[… 10 more bytes left out]"));
-        assert_eq!(super::cut("short"), "short");
+        assert_eq!(super::cut("short", &scrubber), "short");
     }
 }

@@ -716,7 +716,7 @@ async fn read_agent_messages<R>(
     let reason = if tail.is_empty() {
         ended
     } else {
-        let (scrubbed, _) = SecretScanner::new().redact_text_for_export(&tail);
+        let (scrubbed, _) = SecretScanner::new().redact_http_text(&tail);
         format!("{ended}. Agent output: {scrubbed}")
     };
     let waiting: Vec<_> = lock_pending(&pending).drain().collect();
@@ -971,7 +971,8 @@ done
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = AcpClient::spawn(
             sh_launch(
-                "read -r _; echo 'Not logged in. Run login first.' >&2; exit 3",
+                "read -r _; echo 'Not logged in. Run login first.' >&2; \
+                 echo 'Authorization: Bearer opaquecredentialvalue' >&2; exit 3",
                 &[],
             ),
             tx,
@@ -981,9 +982,12 @@ done
             matches!(&result, Err(AcpError::Exited(reason)) if reason.contains("Not logged in")),
             "{result:?}"
         );
-        assert!(
-            matches!(next_event(&mut rx).await?, AcpEvent::Closed { reason } if reason.contains("Not logged in"))
-        );
+        let AcpEvent::Closed { reason } = next_event(&mut rx).await? else {
+            return Err("the agent is closed".into());
+        };
+        assert!(reason.contains("Not logged in"), "{reason}");
+        assert!(reason.contains("Bearer [REDACTED]"), "{reason}");
+        assert!(!reason.contains("opaquecredential"), "{reason}");
         Ok(())
     }
 

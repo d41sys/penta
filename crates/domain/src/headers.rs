@@ -10,6 +10,27 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Headers whose whole value is a credential.
+pub const CREDENTIAL_HEADERS: [&str; 9] = [
+    "cookie",
+    "set-cookie",
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "apikey",
+    "x-auth-token",
+    "x-access-token",
+];
+
+/// Whether the value of the header `name` is a credential, whatever it looks like.
+#[must_use]
+pub fn is_credential_header(name: &str) -> bool {
+    CREDENTIAL_HEADERS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// Ordered header lines. Name lookups ignore ASCII case; names keep the case they arrived in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderList(Vec<(String, String)>);

@@ -4,7 +4,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent::{AuthRole, CredentialVault, VaultError, evaluate_acp_permission, redact_acp_payload};
+use agent::{evaluate_acp_permission, redact_acp_payload};
 use domain::{HeaderList, WorkspaceStore};
 use lab::start_practice_lab;
 use plugins::{LuauError, RegistryError, run_sandboxed_parser, sha256_hex, verify_sha256};
@@ -12,6 +12,7 @@ use policy::{
     ActionRisk, FsConfinementError, PinnedResolver, PolicyDecision, ScopePolicy, WorkspaceRoot,
     evaluate_shell_command, frame_untrusted_output, generate_run_nonce,
 };
+use protect::{AgentVaultBroker, AgentVaultError, AuthRole};
 use serde_json::json;
 
 #[test]
@@ -124,15 +125,23 @@ fn adversarial_prompt_injection_luau_escape_tampered_sha256_and_vault_aad()
     ));
     assert!(run_sandboxed_parser("function parse(x) return os.execute('id') end", "a").is_err());
 
-    // 4. Vault rejects cross-role AAD swap
-    let mut vault = CredentialVault::generate_ephemeral();
-    let mut sealed =
-        vault.store_role_secret("k1", AuthRole::UserB, "Authorization", "Bearer bob")?;
-    sealed.role = AuthRole::Admin;
-    assert!(matches!(
-        vault.unseal_record(&sealed),
-        Err(VaultError::DecryptFailed)
-    ));
+    // 4. A role handle smuggled out of its header is not expanded
+    let vault = AgentVaultBroker::ephemeral();
+    vault.set_role_credential(AuthRole::UserB, "Authorization", "Bearer bob")?;
+    let (_, handle) = vault
+        .role_header(AuthRole::UserB)
+        .ok_or("role not stored")?;
+    let scope = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+    let smuggled = vault.inject_http_request(
+        "agent",
+        "POST",
+        "http://127.0.0.1:3000/echo",
+        &HeaderList::new(),
+        handle.as_bytes(),
+        &scope,
+        None,
+    );
+    assert!(matches!(smuggled, Err(AgentVaultError::BindingDenied(..))));
 
     // 5. ACP redacts secrets & blocks dangerous commands
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);

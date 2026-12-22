@@ -502,7 +502,7 @@ pub async fn run_jwt_attack(
             .await,
     ) else {
         report.error = Some(
-            scan.unrecorded
+            scan.halted
                 .unwrap_or_else(|| "The baseline request failed or is out of scope".into()),
         );
         return report;
@@ -517,7 +517,7 @@ pub async fn run_jwt_attack(
         let probe = scan
             .send(&replace_token(request, token, &variant.token))
             .await;
-        if scan.unrecorded.is_some() {
+        if scan.halted.is_some() {
             break;
         }
         let accepted = !report.inconclusive
@@ -562,7 +562,7 @@ pub async fn run_jwt_attack(
             accepted,
         });
     }
-    report.error = scan.unrecorded;
+    report.error = scan.halted;
     report
 }
 

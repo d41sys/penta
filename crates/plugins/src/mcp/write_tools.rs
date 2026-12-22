@@ -30,15 +30,10 @@ use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_op
 use proxy::suite::ToolSource;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
-use tokio::sync::watch;
 
 use super::{scrub_mcp_export_value, scrub_sensitive_text};
-use crate::manifest::PluginManifest;
-use crate::runner::{
-    DockerClient, ParamValue, RunDirs, RunLimits, build_tier2_run_argv, container_name_for,
-    plan_host_action, render_and_gate_action_args, resolve_plugin_env, run_host_plan,
-    run_tier2_job,
-};
+use crate::actions::{ActionRequest, action_risk, load_installed, run_action_schema, start_action};
+use crate::runner::DockerClient;
 
 /// A boxed future of one tool call; `Err` is a refusal or failure the caller can read.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>;
@@ -64,8 +59,6 @@ const MAX_TITLE_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 4_000;
 const MAX_COUNTEREVIDENCE_CHARS: usize = 2_000;
 const MAX_EVIDENCE_ITEMS: usize = 20;
-const PLUGIN_RUN_TIMEOUT_SECS: u64 = 120;
-const PLUGIN_RUN_OUTPUT_BYTES: usize = 256 * 1024;
 const AUDIT_SUMMARY_CHARS: usize = 300;
 const AUDIT_ACTOR: &str = "mcp";
 
@@ -180,7 +173,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         name: "run_plugin_action",
         description: "Run one action of a plugin installed in this workspace inside its sandbox. \
                       Targets are scope-checked and the run needs an approval rule.",
-        schema: run_plugin_action_schema,
+        schema: run_action_schema,
         mutating: true,
         needs_verifier: false,
         intent: run_plugin_action_intent,
@@ -750,8 +743,10 @@ fn headers_object(headers: &HeaderList) -> Value {
 }
 
 fn framed_excerpt(source: &str, text: &str) -> (String, bool) {
-    let (cut, truncated) = truncate_bytes(text, MAX_BODY_EXCERPT_BYTES);
-    let framed = frame_untrusted_output(&generate_run_nonce(), source, &scrub_sensitive_text(cut));
+    // Scrubbed before the cut, here and below: a cut can leave half of a secret.
+    let text = scrub_sensitive_text(text);
+    let (cut, truncated) = truncate_bytes(&text, MAX_BODY_EXCERPT_BYTES);
+    let framed = frame_untrusted_output(&generate_run_nonce(), source, cut);
     (framed, truncated)
 }
 
@@ -917,88 +912,12 @@ async fn repeat_request(
 // run_plugin_action
 // ---------------------------------------------------------------------------
 
-fn run_plugin_action_schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["plugin", "action"],
-        "properties": {
-            "plugin": { "type": "string", "description": "Plugin id, as installed in the workspace." },
-            "action": { "type": "string" },
-            "args": {
-                "type": "object",
-                "description": "Parameter values of the action: text, number, boolean or list of text.",
-                "additionalProperties": true
-            }
-        }
-    })
-}
-
-fn load_installed_manifest(
-    ctx: &McpWriteContext<'_>,
-    plugin: &str,
-) -> Result<PluginManifest, String> {
-    let valid = !plugin.is_empty()
-        && plugin.len() <= 96
-        && plugin
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !plugin.starts_with('-');
-    if !valid {
-        return Err(format!("'{plugin}' is not a plugin id"));
-    }
-    let dir = ctx.workspace.join("plugins").join(plugin);
-    let (manifest, _) = PluginManifest::load_from_dir(&dir)
-        .map_err(|e| format!("plugin '{plugin}' is not installed in this workspace ({e})"))?;
-    if manifest.id != plugin {
-        return Err(format!(
-            "plugin folder '{plugin}' holds the manifest of '{}'",
-            manifest.id
-        ));
-    }
-    Ok(manifest)
-}
-
-fn param_values(args: &Value) -> Result<BTreeMap<String, ParamValue>, String> {
-    let Some(raw) = args.get("args").filter(|v| !v.is_null()) else {
-        return Ok(BTreeMap::new());
-    };
-    let map = raw.as_object().ok_or("'args' must be an object")?;
-    map.iter()
-        .map(|(k, v)| {
-            let value = match v {
-                Value::Bool(b) => ParamValue::Bool(*b),
-                Value::String(s) => ParamValue::Text(s.clone()),
-                Value::Number(n) => ParamValue::Text(n.to_string()),
-                Value::Array(items) => ParamValue::List(
-                    items
-                        .iter()
-                        .map(|i| {
-                            i.as_str()
-                                .map(str::to_string)
-                                .ok_or_else(|| format!("'{k}' must be a list of text"))
-                        })
-                        .collect::<Result<_, _>>()?,
-                ),
-                _ => return Err(format!("argument '{k}' has an unsupported type")),
-            };
-            Ok((k.clone(), value))
-        })
-        .collect()
-}
-
 fn run_plugin_action_intent(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
     let plugin = str_arg(args, "plugin")?;
     let action = str_arg(args, "action")?;
-    let manifest = load_installed_manifest(ctx, plugin)?;
-    let declared = manifest
-        .actions
-        .iter()
-        .find(|a| a.name == action)
-        .ok_or_else(|| format!("plugin '{plugin}' has no action '{action}'"))?;
-    // A plugin starts a process or a container, so it is never a passive action.
+    let (manifest, _) = load_installed(&ctx.workspace, plugin)?;
     Ok(Intent {
-        risk: declared.risk.max(ActionRisk::Active),
+        risk: action_risk(&manifest, action)?,
         url: None,
         subject: format!("plugin {plugin} {action}"),
     })
@@ -1011,92 +930,36 @@ async fn run_plugin_action(
 ) -> Result<Value, String> {
     let plugin = str_arg(args, "plugin")?;
     let action = str_arg(args, "action")?;
-    let manifest = load_installed_manifest(ctx, plugin)?;
-    let values = param_values(args)?;
-    let text_values: BTreeMap<String, String> = values
-        .iter()
-        .map(|(k, v)| {
-            let text = match v {
-                ParamValue::Text(t) => t.clone(),
-                ParamValue::Bool(b) => b.to_string(),
-                ParamValue::List(items) => items.first().cloned().unwrap_or_default(),
-            };
-            (k.clone(), text)
-        })
-        .collect();
-    let limits = RunLimits {
-        timeout_secs: PLUGIN_RUN_TIMEOUT_SECS,
-        max_output_bytes: PLUGIN_RUN_OUTPUT_BYTES,
-    };
-    let noop: policy::OutputCallback = std::sync::Arc::new(|_, _| {});
-    // Nothing cancels a run from here; the time limit stops it.
-    let (_keep_open, cancel) = watch::channel(false);
-    let refuse = |e: crate::runner::RunnerError| e.to_string();
-    let result = match manifest.runtime.tier {
-        3 => {
-            let run_name = format!("mcp-{}", now_ms());
-            let dirs = RunDirs::prepare(&ctx.workspace, &manifest, &run_name).map_err(refuse)?;
-            let plan = plan_host_action(&manifest, action, &values, &dirs, policy, false)
-                .map_err(refuse)?;
-            let env = resolve_plugin_env(&manifest, &BTreeMap::new()).map_err(refuse)?;
-            let proxy = (plan.network == "proxy_required")
-                .then(|| ctx.proxy_url.clone())
-                .flatten();
-            let outcome = run_host_plan(&plan, env, proxy.as_deref(), limits, noop, cancel)
-                .await
-                .map_err(refuse)?;
-            outcome_json(&plan.command_line(), outcome)
-        }
-        2 => {
-            let run_name = format!("mcp-{}", now_ms());
-            let dirs = RunDirs::prepare(&ctx.workspace, &manifest, &run_name).map_err(refuse)?;
-            let rendered =
-                render_and_gate_action_args(&manifest, action, &text_values, policy, false)
-                    .map_err(refuse)?;
-            let name = container_name_for(&manifest.id, &run_name);
-            let argv =
-                build_tier2_run_argv(&manifest, &rendered, &ctx.workspace, &dirs.run_dir, &name)
-                    .map_err(refuse)?;
-            let client = match &ctx.docker {
-                Some(client) => client.clone(),
-                None => DockerClient::prepare().await.map_err(refuse)?,
-            };
-            let outcome = run_tier2_job(
-                &argv,
-                &name,
-                &client,
-                &BTreeMap::new(),
-                &dirs.run_dir,
-                limits,
-                noop,
-                cancel,
-            )
-            .await
-            .map_err(refuse)?;
-            outcome_json(&format!("container {name}"), outcome)
-        }
-        tier => {
-            return Err(format!(
-                "tier {tier} plugins run from the desktop app only; this server runs tier 2 and 3 plugins"
-            ));
-        }
-    };
-    Ok(result)
+    let (manifest, _) = load_installed(&ctx.workspace, plugin)?;
+    let run = start_action(ActionRequest {
+        caller: "mcp",
+        workspace: &ctx.workspace,
+        manifest: &manifest,
+        action,
+        args: args.get("args"),
+        policy,
+        proxy_url: ctx.proxy_url.as_deref(),
+        docker: ctx.docker.as_ref(),
+    })?;
+    let (command, outcome) = run.finish().await?;
+    Ok(outcome_json(&command, outcome))
 }
 
 fn outcome_json(command: &str, outcome: StreamedOutcome) -> Value {
     match outcome {
         StreamedOutcome::Exited(o) => {
-            let (stdout, _) = truncate_bytes(&o.stdout, MAX_BODY_EXCERPT_BYTES);
-            let (stderr, _) = truncate_bytes(&o.stderr, MAX_BODY_EXCERPT_BYTES);
+            let stdout = scrub_sensitive_text(&o.stdout);
+            let stderr = scrub_sensitive_text(&o.stderr);
+            let (stdout, _) = truncate_bytes(&stdout, MAX_BODY_EXCERPT_BYTES);
+            let (stderr, _) = truncate_bytes(&stderr, MAX_BODY_EXCERPT_BYTES);
             let nonce = generate_run_nonce();
             json!({
                 "command": command,
                 "exit_code": o.exit_code,
                 "duration_ms": o.duration_ms,
                 "output_truncated": o.truncated,
-                "stdout": frame_untrusted_output(&nonce, "plugin_stdout", &scrub_sensitive_text(stdout)),
-                "stderr": frame_untrusted_output(&nonce, "plugin_stderr", &scrub_sensitive_text(stderr)),
+                "stdout": frame_untrusted_output(&nonce, "plugin_stdout", stdout),
+                "stderr": frame_untrusted_output(&nonce, "plugin_stderr", stderr),
             })
         }
         StreamedOutcome::Cancelled { duration_ms } => {
@@ -1184,7 +1047,7 @@ fn source_read(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
         return Err("'start_line' is after 'end_line'".to_string());
     }
     let slice: Vec<&str> = text.lines().skip(start - 1).take(end - start + 1).collect();
-    let joined = slice.join("\n");
+    let joined = scrub_sensitive_text(&slice.join("\n"));
     let (cut, truncated) = truncate_bytes(&joined, MAX_SOURCE_READ_BYTES);
     Ok(json!({
         "path": path,
@@ -1192,7 +1055,7 @@ fn source_read(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
         "end_line": start + slice.len().saturating_sub(1),
         "total_lines": total,
         "truncated": truncated,
-        "text": scrub_sensitive_text(cut),
+        "text": cut,
     }))
 }
 
@@ -1277,7 +1140,7 @@ fn source_grep(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
                 hits.push(format!(
                     "{file}:{}:{}",
                     idx + 1,
-                    scrub_sensitive_text(&truncate_chars(line.trim(), MAX_GREP_LINE_CHARS))
+                    truncate_chars(&scrub_sensitive_text(line.trim()), MAX_GREP_LINE_CHARS)
                 ));
             }
         }
@@ -1489,7 +1352,7 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                 poe_level: "claimed".to_string(),
                 note: scrub_sensitive_text(&format!(
                     "reported by an agent: {} | counterevidence: {counter}",
-                    truncate_chars(summary, 400)
+                    truncate_chars(&scrub_sensitive_text(summary), 400)
                 )),
                 created_at_ms: now_ms(),
             })

@@ -26,7 +26,7 @@ pub(super) fn scan_for_secrets(app: &mut App) {
 }
 
 pub(super) fn redact_for_export(app: &mut App) {
-    let (redacted, count) = SecretScanner::new().redact_text_for_export(&app.protect.scan_input);
+    let (redacted, count) = SecretScanner::new().redact_http_text(&app.protect.scan_input);
     app.protect.redacted_output = Some(redacted);
     app.protect.secrets_view = SecretsView::Redacted;
     app.protect.redacted_count = count;

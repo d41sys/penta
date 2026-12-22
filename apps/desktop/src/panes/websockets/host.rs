@@ -272,7 +272,7 @@ impl Host {
                     Some(text) => (
                         format!("ws-frame-{frame_id}.txt"),
                         protect::SecretScanner::new()
-                            .redact_text_for_export(text)
+                            .redact_http_text(text)
                             .0
                             .into_bytes(),
                     ),
@@ -699,6 +699,36 @@ mod tests {
             let detail = host.ws_frame_detail(empty).await.unwrap();
             assert_eq!(detail.payload.unwrap().text.as_deref(), Some(""));
         });
+    }
+
+    #[test]
+    fn a_saved_frame_masks_an_opaque_credential_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(dir.path()).unwrap();
+        let text = "GET / HTTP/1.1\r\nAuthorization: Bearer opaquecredentialvalue\r\n";
+        let hash = host
+            .blobs
+            .put(text.as_bytes(), &domain::blobs::pin())
+            .unwrap();
+        let id = host
+            .store
+            .record_ws_frame(&domain::WebSocketFrameRecord {
+                id: 0,
+                traffic_id: None,
+                timestamp_ms: 1,
+                direction: "client_to_server".to_string(),
+                opcode: "text".to_string(),
+                payload_preview: String::new(),
+                payload_blob_hash: Some(hash),
+                connection_id: None,
+                payload_len: Some(text.len() as i64),
+                edited: false,
+            })
+            .unwrap();
+        let path = host.runtime().block_on(host.save_ws_frame(id)).unwrap();
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains("Bearer [REDACTED]"), "{saved}");
+        assert!(!saved.contains("opaquecredential"), "{saved}");
     }
 
     /// The lab's order ticker and chat, through the proxy: what the WebSockets tab reads from the

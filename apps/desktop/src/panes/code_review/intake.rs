@@ -1,6 +1,7 @@
 //! Intake section: bug-bounty reports ranked by KEV, EPSS and SLA.
 
 use super::*;
+use protect::SecretScanner;
 
 pub(super) const TRIAGE_SOURCE_OPTIONS: [&str; 4] =
     ["Auto-Detect", "HackerOne", "Bugcrowd", "SARIF 2.1.0"];
@@ -171,6 +172,18 @@ pub(super) fn load_triage_sample(app: &mut App, sample: &str) {
     run_triage_queue_action(app);
 }
 
+/// The queue as it is copied out, as Markdown and as CSV. Reports are imported text, so written
+/// credential headers are masked.
+fn queue_copies(queue: &[TriageQueueEntry]) -> (String, String) {
+    let scanner = SecretScanner::new();
+    (
+        scanner
+            .redact_http_text(&export_triage_queue_markdown(queue))
+            .0,
+        scanner.redact_http_text(&export_triage_queue_csv(queue)).0,
+    )
+}
+
 pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
     let st = &app.code_review;
     let source = ui::select("code-review-triage-source", "Intake format")
@@ -180,8 +193,7 @@ pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .on_open(|s: &mut App, open| s.code_review.triage_source_open = open)
         .on_choose(|s, idx| s.code_review.triage_source_idx = idx)
         .build(cx);
-    let markdown = export_triage_queue_markdown(&st.triage_queue);
-    let csv = export_triage_queue_csv(&st.triage_queue);
+    let (markdown, csv) = queue_copies(&st.triage_queue);
     ui::toolbar("code-review-toolbar", pane_w)
         .start(Item::new(source, 160.0))
         .more(
@@ -419,3 +431,23 @@ pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
 }
 
 // ---- Threat model (W14) -------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_copied_queue_masks_a_credential_header_written_in_a_report() {
+        let findings = parse_intake_json(None, SAMPLE_HACKERONE_JSON).unwrap();
+        let mut queue =
+            build_triage_queue(findings, now_ms() / 1000, &SlaPolicy::default()).unwrap();
+        queue[0].finding.title = "Authorization: Bearer opaquecredentialvalue".to_string();
+        let (markdown, csv) = queue_copies(&queue);
+        for copy in [markdown, csv] {
+            assert!(copy.contains("Bearer [REDACTED]"), "{copy}");
+            assert!(!copy.contains("opaquecredential"), "{copy}");
+        }
+    }
+}

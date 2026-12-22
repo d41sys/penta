@@ -410,6 +410,7 @@ async fn authorization_check_says_history_failed() -> TestResult {
             name: "bob".into(),
             headers: [("Cookie".to_string(), "sid=bob".to_string())].into(),
         }],
+        None,
         &AuthzConfig::default(),
         lab.ctx(),
         &AttackControl::default(),

@@ -851,6 +851,7 @@ fn start_capture(app: &mut App) {
                         ReplayError::InvalidUrl(..)
                             | ReplayError::PolicyDenied(_)
                             | ReplayError::Unrecorded { .. }
+                            | ReplayError::Vault(_)
                     ) || consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS;
                     err_msg = Some(err.to_string());
                 }

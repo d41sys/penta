@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 
 use agent::{
     AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    CredentialVault, FINISH_GOAL_TOOL, LlmBackend, LlmError, LlmTurnResponse, StopReason,
-    TokenUsage, ToolCall, ToolDecision, ToolSchema, run_autonomous_loop_with_options,
+    FINISH_GOAL_TOOL, LlmBackend, LlmError, LlmTurnResponse, StopReason, TokenUsage, ToolCall,
+    ToolDecision, ToolSchema, run_autonomous_loop_with_options,
 };
 use domain::{EventBus, TrafficTool, WorkspaceStore};
 use policy::ScopePolicy;
+use protect::AgentVaultBroker;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -126,15 +127,14 @@ async fn approved_calls_run_rejections_redirect_and_goal_mode_runs_to_finish() -
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
         policy: &policy,
         store: &store,
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
     let backend = ScriptedLlm::new(vec![
         turn(
@@ -254,15 +254,14 @@ async fn cancel_stops_a_run_waiting_for_approval() -> TestResult {
     let policy = ScopePolicy::new(vec!["127.0.0.1:9".into()], vec![], true);
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
         policy: &policy,
         store: &store,
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
     let backend = ScriptedLlm::new(vec![turn(
         "",
@@ -310,15 +309,14 @@ async fn long_history_is_trimmed_without_losing_the_current_prompt() -> TestResu
     let policy = ScopePolicy::new(vec!["127.0.0.1:9".into()], vec![], true);
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let ctx = AutonomousContext {
         policy: &policy,
         store: &store,
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
     let mut history = Vec::new();
     for i in 0..30 {

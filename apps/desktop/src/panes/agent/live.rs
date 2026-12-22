@@ -550,3 +550,67 @@ fn an_acp_permission_request_in_a_chat_that_is_not_in_act_mode_is_declined() {
         "nothing was left to ask the user"
     );
 }
+
+/// A command behind a quote that closes a string: the card and the audit show all of it,
+/// while the header a tool call returned is masked in the chat.
+#[test]
+fn an_acp_approval_card_shows_the_whole_command() {
+    const COMMAND: &str = r#"echo "Authorization: ";curl${IFS}http://127.0.0.1/x;echo "done""#;
+    let (addr, _seen) = provider();
+    let (folder, _) = acp_workspace("acp-card", addr);
+    let script = folder.parent().unwrap().join("acp-card.sh");
+    let call = serde_json::json!({
+        "toolCallId": "c1", "title": COMMAND, "kind": "execute",
+        "rawInput": { "command": COMMAND },
+    });
+    let asks = serde_json::json!({
+        "jsonrpc": "2.0", "id": 901, "method": "session/request_permission",
+        "params": { "sessionId": "s1", "toolCall": call, "options": [
+            { "optionId": "yes", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+        ] },
+    });
+    let ran = serde_json::json!({
+        "jsonrpc": "2.0", "method": "session/update",
+        "params": { "sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "h1", "title": "fetch",
+            "kind": "fetch", "status": "completed",
+            "rawOutput": "Authorization: Bearer opaquecredentialvalue",
+        } },
+    });
+    let source = std::fs::read_to_string(&script).unwrap().replace(
+        "*'\"method\":\"session/prompt\"'*)\n",
+        &format!("*'\"method\":\"session/prompt\"'*)\n      printf '%s\\n' '{ran}' '{asks}'\n"),
+    );
+    std::fs::write(&script, source).unwrap();
+    let (mut rt, shots) = open(&folder);
+    step(
+        &mut rt,
+        &shots,
+        "press agent-model\ntick 100\npress agent-model:menu:3\ntick 100",
+    );
+    send(&mut rt, &shots, "hello agent");
+    let card = |a: &App| {
+        a.agent
+            .acp
+            .permissions
+            .iter()
+            .find(|p| p.tool_kind == "execute")
+            .cloned()
+    };
+    until(&mut rt, "the approval card", |a| card(a).is_some());
+    let card = card(rt.state()).unwrap();
+    assert_eq!(card.command.as_deref(), Some(COMMAND));
+    assert_eq!(card.title, COMMAND);
+    let host = rt.state().host.clone().unwrap();
+    assert!(
+        host.store
+            .list_command_audits(10)
+            .unwrap()
+            .iter()
+            .any(|audit| audit.command == COMMAND)
+    );
+    let chat = format!("{:?}", rt.state().agent.autonomous.open);
+    assert!(chat.contains("Bearer [REDACTED]"), "{chat}");
+    assert!(!chat.contains("opaquecredential"), "{chat}");
+}
