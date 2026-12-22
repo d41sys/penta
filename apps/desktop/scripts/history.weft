@@ -280,7 +280,7 @@ settle
 press history-search-row-more
 tick 100
 settle
-press history-search-row-more:menu:3
+press history-search-row-more:menu:4
 tick 100
 settle
 press history-purge-confirm-dismiss
@@ -290,7 +290,7 @@ expect history-count text = 48 exchanges
 press history-search-row-more
 tick 100
 settle
-press history-search-row-more:menu:2
+press history-search-row-more:menu:3
 tick 100
 settle
 focus history-purge-host:input
@@ -332,7 +332,7 @@ size 1280 800
 settle
 size 900 600
 settle
-# The compact pane has one row above the grid: Export HAR and the purges are in "More", the
+# The compact pane has one row above the grid: HAR export, import and the purges are in "More", the
 # filters in the Filter panel. The grid and the detail share the
 # room, each well over its least (160 and 140).
 expect history-toolbar h = 48
@@ -357,8 +357,8 @@ settle
 press history-search-row-more
 tick 100
 settle
-# Export HAR, a separator, then the purges.
-press history-search-row-more:menu:3
+# Export HAR, Import, a separator, then the purges.
+press history-search-row-more:menu:4
 tick 100
 settle
 press history-purge-confirm-dismiss

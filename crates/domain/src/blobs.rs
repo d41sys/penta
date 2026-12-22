@@ -159,8 +159,8 @@ pub struct BlobGcReport {
     pub bytes_retained: u64,
 }
 
-/// The largest body Penta takes in: a request or response it sends or captures, and the file a
-/// HAR import reads. The blob store takes that much, so an accepted body can be stored.
+/// The largest body Penta takes in: a request or response it sends, captures or imports. The
+/// blob store takes that much, so an accepted body can be stored.
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]

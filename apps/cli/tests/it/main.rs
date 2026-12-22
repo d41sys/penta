@@ -4,6 +4,7 @@ mod adversarial_security;
 mod bench_asr_gate;
 mod cli_security_boundaries;
 mod doctor_and_ci_gate;
+mod import_cli;
 mod ingest_capture_cli;
 mod live_e2e_pipeline;
 mod live_r3_gate_e2e;

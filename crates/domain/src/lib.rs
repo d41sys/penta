@@ -21,6 +21,7 @@ pub mod grc;
 pub mod har;
 pub mod headers;
 pub mod hosts;
+pub mod import;
 pub mod js_deobf;
 pub mod monitor;
 pub mod notify;
@@ -132,14 +133,16 @@ pub use grc::{
     render_grc_board_report_html, render_retest_attestation_html,
     render_retest_attestation_markdown,
 };
-pub use har::{
-    HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
-};
+pub use har::{export_traffic_har, export_traffic_har_redacted, redact_har_value};
 pub use headers::{CREDENTIAL_HEADERS, HeaderList, is_credential_header};
 pub use hosts::{
     DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
     HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,
     PINNED_HOST_KEYS_KV, PinnedHostKey, REMOTE_HOSTS_KV, RemoteHostProfile, parse_ssh_config,
+};
+pub use import::{
+    ImportError, ImportLimits, ImportProblem, ImportReport, import_burp_items, import_traffic_har,
+    is_xml_file, open_import_file,
 };
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
@@ -321,6 +324,7 @@ mod tests {
                 "0026_blob_removal_queue",
                 "0027_review_findings",
                 "0029_finding_priority",
+                "0030_import_identity",
             ]
         );
 
@@ -444,8 +448,13 @@ mod tests {
             "https://127.0.0.1:3000/api/invoices/102"
         );
         let store2 = WorkspaceStore::open_in_memory()?;
-        let count = import_traffic_har(&serde_json::to_string(&har)?, &store2, Some(&blobs))?;
-        assert_eq!(count, 1);
+        let report = import_traffic_har(
+            serde_json::to_string(&har)?.as_bytes(),
+            &store2,
+            &blobs,
+            &ImportLimits::default(),
+        )?;
+        assert_eq!(report.imported, 1);
         let hits = store2.search_traffic_fts("bob", 10)?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].record.scheme, TrafficScheme::Https);

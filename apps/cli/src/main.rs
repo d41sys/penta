@@ -29,18 +29,21 @@ use domain::crash_triage::{MAX_CRASH_TRACE_BYTES, parse_crash_trace, promote_cra
 use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
-    FindingRecord, FindingRetestInput, HeaderList, WorkspaceLayout, WorkspaceManifest,
-    WorkspaceStore, enrich_findings_with_retests, export_executive_report_html,
+    FindingRecord, FindingRetestInput, HeaderList, ImportLimits, WorkspaceLayout,
+    WorkspaceManifest, WorkspaceStore, enrich_findings_with_retests, export_executive_report_html,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_traffic_har,
-    load_manifest, redact_enriched_findings, restore_workspace_archive, sha256_hex,
+    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_burp_items,
+    import_traffic_har, is_xml_file, load_manifest, open_import_file, redact_enriched_findings,
+    restore_workspace_archive, sha256_hex,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
     JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginRegistry, ReSession,
     handle_mcp_server_request_with_ctx,
 };
-use policy::ScopePolicy;
+use policy::{
+    MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind, parse_burp_scope,
+};
 use protect::keychain::EncryptedFileKeySealer;
 use protect::{
     AccessBundle, AgentVaultBroker, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
@@ -62,7 +65,6 @@ use zeroize::Zeroizing;
 const MCP_MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_AUDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WORKFLOW_FILE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_HAR_FILE_BYTES: u64 = domain::blobs::MAX_BODY_BYTES as u64;
 const MAX_REDACT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_INGEST_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -171,6 +173,23 @@ enum Commands {
         workspace: PathBuf,
         #[arg(long)]
         file: PathBuf,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Import a Burp Suite "Save items" XML export, or the target scope of a Burp options JSON file.
+    ImportBurp {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        /// Save a scope file's rules in the workspace; without it they are only shown. Include rules
+        /// take effect in the desktop app; the CLI follows penta.yaml.
+        #[arg(long, default_value_t = false)]
+        apply_scope: bool,
+        /// Emit machine-readable JSON output (exchange import only).
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Verify BLAKE3 content integrity of all traffic blobs referenced by the workspace ledger.
     VerifyIntegrity {
@@ -222,7 +241,7 @@ enum Commands {
         #[command(subcommand)]
         action: ArchiveCommands,
     },
-    /// Deterministically ingest external scanner output (`nmap`, `nuclei`, `httpx`, `ffuf`) into the workspace ledger.
+    /// Deterministically ingest external scanner output (`nmap`, `nuclei`, `httpx`, `ffuf`, `capa`, `floss`, `trivy`, `sarif`) into the workspace ledger.
     Ingest {
         #[arg(long)]
         workspace: PathBuf,
@@ -793,6 +812,10 @@ enum IngestFormat {
     Nuclei,
     Httpx,
     Ffuf,
+    Capa,
+    Floss,
+    Trivy,
+    Sarif,
 }
 
 impl From<IngestFormat> for ScanFormat {
@@ -802,6 +825,10 @@ impl From<IngestFormat> for ScanFormat {
             IngestFormat::Nuclei => Self::NucleiJsonl,
             IngestFormat::Httpx => Self::HttpxJson,
             IngestFormat::Ffuf => Self::FfufJson,
+            IngestFormat::Capa => Self::CapaJson,
+            IngestFormat::Floss => Self::FlossJson,
+            IngestFormat::Trivy => Self::TrivyJson,
+            IngestFormat::Sarif => Self::Sarif,
         }
     }
 }
@@ -2300,6 +2327,157 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Source {
+    Har,
+    Burp,
+}
+
+/// Import a HAR file or a Burp items export and say what happened; an error when something in
+/// the file was not imported.
+fn execute_import_cmd(
+    workspace: &Path,
+    file: &Path,
+    as_json: bool,
+    source: Source,
+) -> Result<(), String> {
+    let layout = WorkspaceLayout::from_root(workspace);
+    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
+    let limits = ImportLimits::default();
+    let reader = open_import_file(file, &limits)
+        .map_err(|e| format!("cannot import '{}': {e}", file.display()))?;
+    let report = match source {
+        Source::Har => import_traffic_har(reader, &store, &blobs, &limits),
+        Source::Burp => import_burp_items(reader, &store, &blobs, &limits),
+    }
+    .map_err(|e| format!("cannot import '{}': {e}", file.display()))?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        println!(
+            "{} into {}: {}",
+            file.display(),
+            layout.root.display(),
+            printable(&report.to_string())
+        );
+        for note in &report.notes {
+            println!("  note: {}", printable(note));
+        }
+        for problem in &report.problems {
+            println!("  entry {}: {}", problem.entry, printable(&problem.reason));
+        }
+    }
+    if report.is_partial() {
+        return Err("not everything in the file was imported".to_string());
+    }
+    Ok(())
+}
+
+fn execute_import_burp_cmd(
+    workspace: &Path,
+    file: &Path,
+    apply_scope: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    // An options file is a JSON object; an items export is XML.
+    if is_xml_file(file, &ImportLimits::default())
+        .map_err(|e| format!("cannot import '{}': {e}", file.display()))?
+    {
+        if apply_scope {
+            return Err("--apply-scope is for a Burp options JSON file with a target scope".into());
+        }
+        return execute_import_cmd(workspace, file, as_json, Source::Burp);
+    }
+
+    let raw = read_bounded_utf8_file(file, MAX_BURP_SCOPE_BYTES)?;
+    let found = parse_burp_scope(&raw).map_err(|e| e.to_string())?;
+    println!("{} scope rule(s) in {}:", found.rules.len(), file.display());
+    for warning in &found.warnings {
+        println!("  note: {}", printable(warning));
+    }
+    for rule in &found.rules {
+        println!("  {}", printable(&rule.spec().to_string()));
+    }
+    for note in &found.notes {
+        println!("  note: {}", printable(note));
+    }
+    if !apply_scope {
+        println!(
+            "Nothing changed. Run again with --apply-scope to add these rules to the workspace scope."
+        );
+        return Ok(());
+    }
+    let layout = WorkspaceLayout::from_root(workspace);
+    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    // With nothing saved yet only the rules are: penta.yaml stays the source of the hosts.
+    let mut scope = saved_scope(&store)?.unwrap_or_default();
+    let added = scope.add_rules(&found.rules);
+    let raw = serde_json::to_string(&scope).map_err(|e| e.to_string())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    store
+        .set_kv(SAVED_SCOPE_KEY, &raw, now)
+        .map_err(|e| e.to_string())?;
+    println!("Added {added} scope rule(s) to the workspace scope.");
+    println!(
+        "Include rules take effect in the desktop app. The CLI and MCP follow penta.yaml, \
+         narrowed by the saved exclude rules and denied hosts."
+    );
+    Ok(())
+}
+
+/// The scope saved in the workspace, if any.
+fn saved_scope(store: &WorkspaceStore) -> Result<Option<SavedScope>, String> {
+    store
+        .get_kv(SAVED_SCOPE_KEY)
+        .map_err(|e| e.to_string())?
+        .map(|raw| {
+            serde_json::from_str(&raw).map_err(|e| format!("the saved scope cannot be read: {e}"))
+        })
+        .transpose()
+}
+
+/// The text with control and direction characters spelled out, so that what a file holds cannot
+/// forge or hide a line of output.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The scope a command runs under: `penta.yaml`, narrowed by the denied hosts and exclude rules
+/// saved in the workspace (from the desktop app or `import-burp`). Nothing saved widens it.
+fn scope_policy(
+    manifest: &WorkspaceManifest,
+    store: &WorkspaceStore,
+) -> Result<ScopePolicy, String> {
+    let Some(saved) = saved_scope(store)? else {
+        return Ok(scope_policy_from_manifest(manifest));
+    };
+    let mut narrowed = manifest.clone();
+    narrowed
+        .scope
+        .deny
+        .extend(saved.hosts.into_iter().flat_map(|h| h.deny));
+    let excludes = saved
+        .rules
+        .into_iter()
+        .filter(|r| r.spec().kind == ScopeRuleKind::Exclude)
+        .collect();
+    Ok(scope_policy_from_manifest(&narrowed).with_rules(excludes))
+}
+
 fn execute_ingest_cmd(
     workspace: &Path,
     format: IngestFormat,
@@ -2621,6 +2799,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Retest { workspace, .. }
         | Commands::Replay { workspace, .. }
         | Commands::ImportHar { workspace, .. }
+        | Commands::ImportBurp { workspace, .. }
         | Commands::Agent { workspace, .. }
         | Commands::Ingest { workspace, .. } => Some(Existing(workspace)),
         Commands::Mcp {
@@ -2786,7 +2965,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = scope_policy_from_manifest(&manifest);
+            let policy = scope_policy(&manifest, &store)?;
             let running = start_proxy(
                 ProxyConfig {
                     listen_addr: listen_addr.to_string(),
@@ -2971,7 +3150,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let policy = scope_policy_from_manifest(&manifest);
+            let policy = scope_policy(&manifest, &store)?;
             let req = ReplayRequest {
                 method,
                 url,
@@ -2993,19 +3172,17 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
             Ok(())
         }
-        Commands::ImportHar { workspace, file } => {
-            let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
-            let raw = read_bounded_utf8_file(&file, MAX_HAR_FILE_BYTES)?;
-            let imported =
-                import_traffic_har(&raw, &store, Some(&blobs)).map_err(|e| e.to_string())?;
-            println!(
-                "Imported {imported} HAR 1.2 exchange(s) into {}",
-                layout.root.display()
-            );
-            Ok(())
-        }
+        Commands::ImportHar {
+            workspace,
+            file,
+            json,
+        } => execute_import_cmd(&workspace, &file, json, Source::Har),
+        Commands::ImportBurp {
+            workspace,
+            file,
+            apply_scope,
+            json,
+        } => execute_import_burp_cmd(&workspace, &file, apply_scope, json),
         Commands::VerifyIntegrity { workspace } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = open_reader(&layout)?;
@@ -3043,7 +3220,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let vault = AgentVaultBroker::ephemeral();
-            let policy = scope_policy_from_manifest(&manifest);
+            let policy = scope_policy(&manifest, &store)?;
             let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
             let mut cfg = AutonomousConfig::new(sid);
 
@@ -3263,7 +3440,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
                 let vault = AgentVaultBroker::ephemeral();
-                let policy = scope_policy_from_manifest(&manifest);
+                let policy = scope_policy(&manifest, &store)?;
                 let prior_state = if let Some(ref run_id) = resume {
                     let prior = load_workflow_checkpoint(&store, run_id)
                         .map_err(|e| format!("failed to load workflow checkpoint '{run_id}': {e}"))?
@@ -3347,7 +3524,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
-                let policy = scope_policy_from_manifest(&manifest);
+                let policy = scope_policy(&manifest, &store)?;
                 let hdr_map = parse_cli_headers(&headers)?;
                 let req = ReplayRequest {
                     method,
@@ -3381,7 +3558,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             } => {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-                let policy = scope_policy_from_manifest(&manifest);
+                let policy = scope_policy(&manifest, &open_reader(&layout)?)?;
                 let inspection = probe_tls_endpoint_cbom(&host, port, &policy)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -3887,11 +4064,11 @@ async fn serve_mcp_stdio(
     let verifier = proof_verifier::ProofGateVerifier;
     // The scope is read again on every call, so a change made in the desktop app applies at once.
     let scope_layout = layout.clone();
+    let scope_store = store.clone();
     let ctx = McpWriteContext {
         scope: Box::new(move || {
-            load_manifest(&scope_layout)
-                .map(|m| scope_policy_from_manifest(&m))
-                .map_err(|e| e.to_string())
+            let manifest = load_manifest(&scope_layout).map_err(|e| e.to_string())?;
+            scope_policy(&manifest, &scope_store)
         }),
         store: &store,
         blobs: blobs.as_ref(),

@@ -312,7 +312,8 @@ pub struct ScopeRuleSpec {
     #[serde(default)]
     pub protocol: ScopeProtocol,
     /// Exact host (a leading `*.` also matches subdomains), or with `host_regex` a regex that
-    /// must match the whole host, case-insensitively.
+    /// must match the whole host, case-insensitively. An exclude's regex also sees the host
+    /// with its root dot, or an IPv6 address in brackets.
     pub host: String,
     #[serde(default)]
     pub host_regex: bool,
@@ -345,6 +346,37 @@ pub enum ScopeRuleError {
 enum HostMatcher {
     Exact(String),
     Pattern(Regex),
+}
+
+impl std::fmt::Display for ScopeRuleSpec {
+    /// The rule as one line: `include https shop.example port 8443 path /api`, a regex host
+    /// between slashes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.kind {
+            ScopeRuleKind::Include => "include ",
+            ScopeRuleKind::Exclude => "exclude ",
+        })?;
+        f.write_str(match self.protocol {
+            ScopeProtocol::Any => "",
+            ScopeProtocol::Http => "http ",
+            ScopeProtocol::Https => "https ",
+        })?;
+        if self.host_regex {
+            write!(f, "/{}/", self.host)?;
+        } else {
+            f.write_str(&self.host)?;
+        }
+        if let Some(port) = self.port {
+            write!(f, " port {port}")?;
+        }
+        if !self.path.is_empty() {
+            write!(f, " path {}", self.path)?;
+        }
+        if !self.enabled {
+            f.write_str(" (off)")?;
+        }
+        Ok(())
+    }
 }
 
 /// A validated [`ScopeRuleSpec`] with its regexes compiled. (De)serializes as the spec.
@@ -403,7 +435,7 @@ impl ScopeRule {
     /// Whether the rule applies to `target`. Unknown URL parts (host-only checks such as a
     /// proxy CONNECT) let an include match, since some URL on that origin may be in scope,
     /// but never let an exclude match, since some URL may not be excluded.
-    fn matches(&self, target: &RuleTarget<'_>) -> bool {
+    pub(crate) fn matches(&self, target: &RuleTarget<'_>) -> bool {
         if !self.spec.enabled {
             return false;
         }
@@ -415,7 +447,17 @@ impl ScopeRule {
         let port_ok = self.spec.port.is_none_or(|want| target.port == Some(want));
         let host_ok = match &self.host {
             HostMatcher::Exact(rule) => host_matches(target.host, rule),
-            HostMatcher::Pattern(re) => re.is_match(target.host),
+            // An exclude covers every spelling of the host: a name with its root dot, an IPv6
+            // address in brackets.
+            HostMatcher::Pattern(re) => {
+                re.is_match(target.host)
+                    || (!include
+                        && re.is_match(&if target.host.contains(':') {
+                            format!("[{}]", target.host)
+                        } else {
+                            format!("{}.", target.host)
+                        }))
+            }
         };
         let path_ok = match (&self.path, target.path) {
             (None, _) => true,
@@ -435,11 +477,11 @@ fn compile_rule_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, St
 }
 
 /// The URL parts an advanced rule inspects; `None` means the caller only knows the host.
-struct RuleTarget<'a> {
-    scheme: Option<&'a str>,
-    host: &'a str,
-    port: Option<u16>,
-    path: Option<&'a str>,
+pub(crate) struct RuleTarget<'a> {
+    pub(crate) scheme: Option<&'a str>,
+    pub(crate) host: &'a str,
+    pub(crate) port: Option<u16>,
+    pub(crate) path: Option<&'a str>,
 }
 
 /// Scheme, effective port and path of a parsed URL under evaluation.
@@ -489,6 +531,54 @@ pub enum PolicyDecision {
     Allow,
     RequireApproval { reason: String },
     Deny { reason: String },
+}
+
+/// The workspace store key of the scope saved in the workspace ([`SavedScope`]).
+pub const SAVED_SCOPE_KEY: &str = "desktop_scope";
+
+/// The scope as the workspace store holds it. In the desktop app its hosts stand in for
+/// `penta.yaml`'s; the advanced rules exist only here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedScope {
+    /// Absent when only rules were saved: `penta.yaml`'s hosts stay in effect.
+    #[serde(flatten)]
+    pub hosts: Option<SavedHosts>,
+    #[serde(default)]
+    pub rules: Vec<ScopeRule>,
+}
+
+/// The host lists and lab switch of a [`SavedScope`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedHosts {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub allow_loopback_lab: bool,
+}
+
+impl SavedScope {
+    /// What a save of `policy` stores.
+    #[must_use]
+    pub fn of(policy: &ScopePolicy) -> Self {
+        Self {
+            hosts: Some(SavedHosts {
+                allow: policy.allow_hosts().to_vec(),
+                deny: policy.deny_hosts().to_vec(),
+                allow_loopback_lab: policy.allow_loopback_lab(),
+            }),
+            rules: policy.rules().to_vec(),
+        }
+    }
+
+    /// Append the rules not already there, keeping order. Returns how many were added.
+    pub fn add_rules(&mut self, rules: &[ScopeRule]) -> usize {
+        let before = self.rules.len();
+        for rule in rules {
+            if !self.rules.iter().any(|known| known.spec() == rule.spec()) {
+                self.rules.push(rule.clone());
+            }
+        }
+        self.rules.len() - before
+    }
 }
 
 /// Fail-closed target scope: host allowlist/denylist plus ordered advanced include/exclude rules.

@@ -14,6 +14,7 @@ mod filter;
 mod filter_panel;
 mod grid;
 pub(crate) mod host;
+mod import;
 mod toolbar;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -31,6 +32,7 @@ pub use filter::tool_name;
 use filter::{FilterPreset, HistoryFilter, SavedExpression};
 use grid::{GridRow, Rows};
 pub use host::HistoryDetail;
+pub use import::on_file_choice;
 
 use crate::App;
 use crate::panes::Pane;
@@ -237,6 +239,10 @@ pub struct State {
     split_ratio: ui::SplitState,
     purge_host: String,
     confirm_purge_all: bool,
+    /// A file is being imported.
+    importing: bool,
+    /// The last import that did not take everything, shown until closed.
+    import_report: Option<import::Imported>,
     /// The exchanges a Delete of more than one waits on confirmation for.
     confirm_delete: Vec<i64>,
     /// The filter as it was when the Filter panel opened, for Revert changes.
@@ -299,6 +305,8 @@ impl State {
             split_ratio: ui::SplitState::new(0.44),
             purge_host: String::new(),
             confirm_purge_all: false,
+            importing: false,
+            import_report: None,
             confirm_delete: Vec::new(),
             filter_opened: None,
             settings_loaded: false,

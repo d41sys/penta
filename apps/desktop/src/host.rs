@@ -21,7 +21,9 @@ use domain::{
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
 use lab::RunningLab;
-use policy::{EgressPacer, NoiseProfile, ScopePolicy, ScopeRule, WorkspaceWriter};
+use policy::{
+    EgressPacer, NoiseProfile, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, WorkspaceWriter,
+};
 use protect::AgentVaultBroker;
 use proxy::oast_dns::RunningDnsCatcher;
 use proxy::oast_smtp::RunningSmtpCatcher;
@@ -39,7 +41,6 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
-const DESKTOP_SCOPE_KV: &str = "desktop_scope";
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
 const LISTENER_KV: &str = "proxy_listener_json";
 const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
@@ -698,44 +699,35 @@ fn load_startup_scope_policy(workspace_dir: &Path) -> ScopePolicy {
     .with_passive_only_lock(passive_lock)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredScope {
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-    #[serde(default)]
-    rules: Vec<ScopeRule>,
-}
-
 /// Scope saved from Settings wins over `penta.yaml`; the yaml's passive-only lock is kept.
 fn load_desktop_scope(workspace_dir: &Path, store: &WorkspaceStore) -> ScopePolicy {
     let base = load_startup_scope_policy(workspace_dir);
     match store
-        .get_kv(DESKTOP_SCOPE_KV)
+        .get_kv(SAVED_SCOPE_KEY)
         .ok()
         .flatten()
-        .and_then(|raw| serde_json::from_str::<StoredScope>(&raw).ok())
+        .and_then(|raw| serde_json::from_str::<SavedScope>(&raw).ok())
     {
-        Some(saved) => rebuild_scope_preserving_safety(
-            &base.with_rules(saved.rules),
-            saved.allow,
-            saved.deny,
-            saved.allow_loopback_lab,
-        ),
+        Some(saved) => {
+            let base = base.with_rules(saved.rules);
+            match saved.hosts {
+                Some(hosts) => rebuild_scope_preserving_safety(
+                    &base,
+                    hosts.allow,
+                    hosts.deny,
+                    hosts.allow_loopback_lab,
+                ),
+                None => base,
+            }
+        }
         None => base,
     }
 }
 
 fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
-    let saved = StoredScope {
-        allow: scope.allow_hosts().to_vec(),
-        deny: scope.deny_hosts().to_vec(),
-        allow_loopback_lab: scope.allow_loopback_lab(),
-        rules: scope.rules().to_vec(),
-    };
-    let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+    let raw = serde_json::to_string(&SavedScope::of(scope)).map_err(|e| e.to_string())?;
     store
-        .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
+        .set_kv(SAVED_SCOPE_KEY, &raw, now_ms())
         .map_err(|e| e.to_string())
 }
 
@@ -1285,5 +1277,29 @@ mod unapplied_tests {
         let first = Host::open(folder.path()).unwrap();
         let again = Host::open(folder.path()).unwrap();
         drop((first, again));
+    }
+}
+
+#[cfg(test)]
+mod saved_scope_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn rules_saved_without_hosts_leave_penta_yaml_in_effect() {
+        let temp = tempfile::tempdir().unwrap();
+        domain::init_workspace(temp.path(), "W", &["yaml.test".to_string()]).unwrap();
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        // What `penta import-burp --apply-scope` stores when nothing was saved before.
+        store
+            .set_kv(
+                SAVED_SCOPE_KEY,
+                r#"{"rules":[{"kind":"include","host":"rule.test"}]}"#,
+                1,
+            )
+            .unwrap();
+        let scope = load_desktop_scope(temp.path(), &store);
+        assert!(scope.url_in_scope("https://yaml.test/"));
+        assert!(scope.url_in_scope("https://rule.test/"));
     }
 }

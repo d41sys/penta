@@ -1,31 +1,16 @@
-//! W3C HAR 1.2 export and import for captured HTTP traffic exchanges.
+//! W3C HAR 1.2 export for captured HTTP traffic exchanges (import is [`crate::import`]).
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use thiserror::Error;
 
-use crate::blobs::{BlobError, BlobStore};
+use crate::blobs::BlobStore;
 use crate::export::ExportRedactor;
 use crate::headers::HeaderList;
-use crate::store::{StoreError, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceStore};
+use crate::store::TrafficRecord;
 
 /// The HAR `comment` of a message whose body was left out of a redacted export.
 const BODY_LEFT_OUT: &str = "Body left out: it is compressed in a way Penta cannot unpack, so it was not checked for secrets.";
-
-#[derive(Debug, Error)]
-pub enum HarError {
-    #[error("invalid HAR JSON: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("missing HAR field: {0}")]
-    MissingField(&'static str),
-    #[error("store error during HAR import: {0}")]
-    Store(#[from] StoreError),
-    #[error(
-        "HAR import stopped after {imported} exchange(s): a body could not be stored: {source}"
-    )]
-    Blob { imported: usize, source: BlobError },
-}
 
 /// Export recorded traffic exchanges (and optional BLAKE3 request/response bodies) into HAR 1.2 JSON.
 #[must_use]
@@ -304,133 +289,6 @@ fn redact_har_header_array<R: ExportRedactor + ?Sized>(
     total
 }
 
-/// Import a W3C HAR 1.2 document into a workspace SQLite ledger, BLAKE3 blob store, and FTS5 index.
-pub fn import_traffic_har(
-    har_json: &str,
-    store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-) -> Result<usize, HarError> {
-    let root: Value = serde_json::from_str(har_json)?;
-    let entries = root
-        .get("log")
-        .and_then(|l| l.get("entries"))
-        .and_then(Value::as_array)
-        .ok_or(HarError::MissingField("log.entries"))?;
-
-    let mut imported = 0;
-    for entry in entries {
-        let Some(req) = entry.get("request") else {
-            continue;
-        };
-        let Some(resp) = entry.get("response") else {
-            continue;
-        };
-        let method = req
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("GET")
-            .to_string();
-        let raw_url = req.get("url").and_then(Value::as_str).unwrap_or("/");
-        let (scheme, host, path) = split_traffic_url(raw_url);
-        let status_code = resp
-            .get("status")
-            .and_then(Value::as_u64)
-            .and_then(|s| u16::try_from(s).ok())
-            .unwrap_or(0);
-
-        let req_headers = har_header_list(req.get("headers"));
-        let resp_headers = har_header_list(resp.get("headers"));
-
-        let req_body_text = req
-            .get("postData")
-            .and_then(|p| p.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let resp_content = resp.get("content");
-        let resp_encoding = resp_content
-            .and_then(|c| c.get("encoding"))
-            .and_then(Value::as_str);
-        let resp_raw_text = resp_content
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let resp_bytes = if resp_encoding == Some("base64") {
-            STANDARD
-                .decode(resp_raw_text)
-                .unwrap_or_else(|_| resp_raw_text.as_bytes().to_vec())
-        } else {
-            resp_raw_text.as_bytes().to_vec()
-        };
-
-        // Held until the row naming the bodies is stored.
-        let pin = crate::blobs::pin();
-        let mut unstored = Vec::new();
-        let mut put = |which: &str, body: &[u8]| {
-            put_body(blobs, which, body, &pin, &mut unstored)
-                .map_err(|source| HarError::Blob { imported, source })
-        };
-        let request_blob_hash = put("request", req_body_text.as_bytes())?;
-        let response_blob_hash = put("response", &resp_bytes)?;
-
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-            .unwrap_or(0);
-
-        let record = TrafficRecord {
-            id: 0,
-            timestamp_ms: ts_ms,
-            method,
-            host,
-            path,
-            status_code,
-            request_blob_hash,
-            response_blob_hash,
-            request_headers_json: req_headers.to_json(),
-            response_headers_json: resp_headers.to_json(),
-            scheme,
-            tool: TrafficTool::Import,
-            http_version: har_http_version(
-                resp.get("httpVersion").or_else(|| req.get("httpVersion")),
-            ),
-            state: crate::TrafficState::Complete,
-            state_reason: unstored.join("; "),
-        };
-        let id = store.record_traffic_with_fts(
-            &record,
-            req_body_text,
-            &String::from_utf8_lossy(&resp_bytes),
-        )?;
-        drop(pin);
-        if id > 0 {
-            imported += 1;
-        }
-    }
-    Ok(imported)
-}
-
-/// Store one body of an entry; `None` when it is empty, without a blob store, or too large
-/// for it, which `unstored` then says.
-fn put_body(
-    blobs: Option<&BlobStore>,
-    which: &str,
-    body: &[u8],
-    pin: &crate::blobs::BlobPin,
-    unstored: &mut Vec<String>,
-) -> Result<Option<String>, BlobError> {
-    let Some(blobs) = blobs.filter(|_| !body.is_empty()) else {
-        return Ok(None);
-    };
-    match blobs.put(body, pin) {
-        Ok(hash) => Ok(Some(hash)),
-        Err(err @ BlobError::TooLarge { .. }) => {
-            unstored.push(format!("{which} body not stored: {err}"));
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
-}
-
 fn json_map_to_har_headers(headers_json: &str) -> Vec<Value> {
     HeaderList::from_json(headers_json)
         .unwrap_or_default()
@@ -439,61 +297,11 @@ fn json_map_to_har_headers(headers_json: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Normalise a HAR `httpVersion` ("HTTP/1.1", "h2", "HTTP/2.0", ...) to the History form;
-/// "" when absent or unrecognised.
-fn har_http_version(val: Option<&Value>) -> String {
-    let raw = val.and_then(Value::as_str).unwrap_or("").trim();
-    let version = if raw.eq_ignore_ascii_case("h2")
-        || raw.eq_ignore_ascii_case("http/2")
-        || raw.eq_ignore_ascii_case("http/2.0")
-    {
-        "HTTP/2"
-    } else if raw.eq_ignore_ascii_case("http/1.1") {
-        "HTTP/1.1"
-    } else if raw.eq_ignore_ascii_case("http/1.0") {
-        "HTTP/1.0"
-    } else {
-        ""
-    };
-    version.to_string()
-}
-
-fn har_header_list(val: Option<&Value>) -> HeaderList {
-    val.and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            Some((
-                item.get("name").and_then(Value::as_str)?,
-                item.get("value").and_then(Value::as_str)?,
-            ))
-        })
-        .collect()
-}
-
 fn header_value(headers_json: &str, wanted: &str) -> Option<String> {
     HeaderList::from_json(headers_json)
         .ok()?
         .get(wanted)
         .map(str::to_string)
-}
-
-fn split_traffic_url(raw: &str) -> (TrafficScheme, String, String) {
-    let (prefix, rest) = raw.split_once("://").unwrap_or(("", raw));
-    let scheme = TrafficScheme::from_scheme(prefix);
-    let without_scheme = if scheme == TrafficScheme::Unknown {
-        raw
-    } else {
-        rest
-    };
-    match without_scheme.find('/') {
-        Some(idx) => (
-            scheme,
-            without_scheme[..idx].to_string(),
-            without_scheme[idx..].to_string(),
-        ),
-        None => (scheme, without_scheme.to_string(), "/".to_string()),
-    }
 }
 
 /// Pure-Rust UTC ISO-8601 formatter (zero external date crates needed).

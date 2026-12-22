@@ -9,12 +9,17 @@ use weft::kit::Dialog;
 use weft::{Act, Cx, El, col};
 
 use super::controls::{Kind, button_row};
+use super::scroll::{FadeScroll, Surface};
+
 use super::tokens::Tokens;
 
 type Press<S> = Rc<dyn Fn(&mut S, &mut Act)>;
 
 /// The width of a small dialog unless told otherwise.
 const WIDTH: f32 = 420.0;
+
+/// The height of the window a scrolling dialog leaves to its title, buttons and edges.
+const CHROME: f32 = 200.0;
 
 /// A small dialog being built: see [`dialog`].
 pub struct SmallDialog<S> {
@@ -28,6 +33,7 @@ pub struct SmallDialog<S> {
     danger: bool,
     dismiss: Option<Press<S>>,
     close_only: Option<String>,
+    scroll: bool,
 }
 
 /// A dialog keyed `key` named `title`; its Cancel is `<key>-dismiss` and its primary action
@@ -44,6 +50,7 @@ pub fn dialog<S: 'static>(key: impl Into<String>, title: impl Into<String>) -> S
         danger: false,
         dismiss: None,
         close_only: None,
+        scroll: false,
     }
 }
 
@@ -57,6 +64,13 @@ impl<S: 'static> SmallDialog<S> {
     /// A field or a block of the dialog's body (see [`super::form::field`]).
     pub fn field(mut self, field: El<S>) -> Self {
         self.fields.push(field);
+        self
+    }
+
+    /// The fields scroll (key `<key>-list`) when they are taller than the window allows, and
+    /// the buttons stay in view: for a dialog whose length is the data's.
+    pub fn scroll_fields(mut self) -> Self {
+        self.scroll = true;
         self
     }
 
@@ -135,11 +149,17 @@ impl<S: 'static> SmallDialog<S> {
                 },
             );
         }
+        let mut fields = col().w_full().gap(tk.block).children(self.fields);
+        if self.scroll {
+            fields = fields
+                .max_h((cx.size().1 - CHROME).max(tk.control_h))
+                .fade_scroll_y(cx, &format!("{}-list", self.key), Surface::Raised);
+        }
         let body = col()
             .key(format!("{}-fields", self.key))
             .w_full()
             .gap(tk.block)
-            .children(self.fields)
+            .child(fields)
             .child(actions.build(cx));
         let mut d = Dialog::new(self.key.as_str(), self.title)
             .size(self.width)

@@ -1418,7 +1418,7 @@ async fn organizer_stashes_a_repeater_exchange() -> TestResult {
 #[tokio::test]
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn har_export_round_trips_through_import() -> TestResult {
-    use domain::{export_traffic_har, import_traffic_har};
+    use domain::{ImportLimits, export_traffic_har, import_traffic_har};
     let base = juice_or_skip!();
     let ws = Workspace::new(&base, "har")?;
     ws.send(&get(ws.url("/rest/products/search?q=apple"), &[]))
@@ -1430,10 +1430,13 @@ async fn har_export_round_trips_through_import() -> TestResult {
     let json = serde_json::to_string(&har)?;
 
     let target = Workspace::new(&base, "har-import")?;
-    assert_eq!(
-        import_traffic_har(&json, &target.store, Some(&target.blobs))?,
-        2
-    );
+    let report = import_traffic_har(
+        json.as_bytes(),
+        &target.store,
+        &target.blobs,
+        &ImportLimits::default(),
+    )?;
+    assert_eq!(report.imported, 2, "{report:?}");
     let imported = target.traffic()?;
     assert_eq!(imported.len(), 2);
     for orig in &records {

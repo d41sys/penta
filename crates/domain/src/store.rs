@@ -38,6 +38,7 @@ pub use organizer::{
 };
 mod code_review;
 mod finding_priority;
+mod imports;
 mod issues;
 mod review;
 pub use code_review::{
@@ -702,6 +703,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_NAME,
         finding_priority::MIGRATION_0029_SQL,
     ),
+    (imports::MIGRATION_0030_NAME, imports::MIGRATION_0030_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1501,59 +1503,12 @@ impl WorkspaceStore {
         resp_body_text: &str,
         duration_ms: Option<u64>,
     ) -> Result<i64, StoreError> {
-        let request_headers = normalized_headers_json(&record.request_headers_json);
-        let response_headers = normalized_headers_json(&record.response_headers_json);
-        let derived = traffic_query::derive_traffic_metadata(
-            &record.path,
-            record.status_code,
-            &response_headers,
-            Some(resp_body_text),
-        );
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO traffic_exchanges
-                (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                 request_headers_json, response_headers_json, scheme, tool,
-                 response_length, mime_type, page_title, duration_ms, extension,
-                 http_version, state, state_reason, param_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-            params![
-                record.timestamp_ms,
-                record.method,
-                record.host,
-                record.path,
-                i64::from(record.status_code),
-                record.request_blob_hash,
-                record.response_blob_hash,
-                request_headers,
-                response_headers,
-                record.scheme.as_http_str().unwrap_or_default(),
-                record.tool.as_db_str(),
-                derived.response_length,
-                derived.mime_db_str(),
-                derived.page_title,
-                duration_ms.and_then(|d| i64::try_from(d).ok()),
-                derived.extension,
-                record.http_version,
-                record.state.as_db_str(),
-                record.state_reason,
-                traffic_query::param_count(&record.path, &request_headers, req_body_text),
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        insert_traffic_fts(
-            &tx,
-            id,
-            record,
-            &request_headers,
-            &response_headers,
-            req_body_text,
-            resp_body_text,
-        )?;
+        let id = insert_exchange(&tx, record, req_body_text, resp_body_text, duration_ms)?;
         tx.commit()?;
         Ok(id)
     }
@@ -5984,6 +5939,65 @@ fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
         state: row.get("state")?,
         state_reason: row.get("state_reason")?,
     })
+}
+
+/// Insert one exchange row and its FTS row inside the caller's transaction.
+fn insert_exchange(
+    tx: &rusqlite::Transaction<'_>,
+    record: &TrafficRecord,
+    req_body_text: &str,
+    resp_body_text: &str,
+    duration_ms: Option<u64>,
+) -> Result<i64, StoreError> {
+    let request_headers = normalized_headers_json(&record.request_headers_json);
+    let response_headers = normalized_headers_json(&record.response_headers_json);
+    let derived = traffic_query::derive_traffic_metadata(
+        &record.path,
+        record.status_code,
+        &response_headers,
+        Some(resp_body_text),
+    );
+    tx.execute(
+        "INSERT INTO traffic_exchanges
+            (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+             request_headers_json, response_headers_json, scheme, tool,
+             response_length, mime_type, page_title, duration_ms, extension,
+             http_version, state, state_reason, param_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        params![
+            record.timestamp_ms,
+            record.method,
+            record.host,
+            record.path,
+            i64::from(record.status_code),
+            record.request_blob_hash,
+            record.response_blob_hash,
+            request_headers,
+            response_headers,
+            record.scheme.as_http_str().unwrap_or_default(),
+            record.tool.as_db_str(),
+            derived.response_length,
+            derived.mime_db_str(),
+            derived.page_title,
+            duration_ms.and_then(|d| i64::try_from(d).ok()),
+            derived.extension,
+            record.http_version,
+            record.state.as_db_str(),
+            record.state_reason,
+            traffic_query::param_count(&record.path, &request_headers, req_body_text),
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    insert_traffic_fts(
+        tx,
+        id,
+        record,
+        &request_headers,
+        &response_headers,
+        req_body_text,
+        resp_body_text,
+    )?;
+    Ok(id)
 }
 
 fn insert_traffic_fts(

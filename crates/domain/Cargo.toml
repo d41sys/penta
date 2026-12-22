@@ -9,6 +9,7 @@ description = "Core workspace runtime, SQLite WAL ledger, BLAKE3 blobs, event bu
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+brotli-decompressor.workspace = true
 cap-std.workspace = true
 cvss.workspace = true
 flate2.workspace = true
@@ -16,6 +17,7 @@ iced-x86.workspace = true
 yaxpeax-arm.workspace = true
 yaxpeax-arch.workspace = true
 petgraph.workspace = true
+quick-xml.workspace = true
 rusqlite.workspace = true
 regex.workspace = true
 tree-sitter.workspace = true
@@ -23,11 +25,15 @@ tree-sitter-javascript.workspace = true
 tree-sitter-typescript.workspace = true
 tree-sitter-python.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml_ng.workspace = true
 tar.workspace = true
 thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
 tokio.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [features]
 # Builders for small ELF, Mach-O and PE executables, for other crates' tests.

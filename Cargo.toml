@@ -87,6 +87,8 @@ cvss = { version = "3.0", features = ["v4", "serde"] }
 keyring = "4.2"
 time = "0.3"
 x509-parser = "0.18"
+# Streaming reader for the Burp Suite XML import; it never reads a DTD or expands an entity (MIT).
+quick-xml = "0.41"
 # Sigma rule parsing and evaluation for the Crypto and Blue Ops detection tests (MIT or Apache-2.0).
 sigma-rust = "0.7"
 proptest = "1"

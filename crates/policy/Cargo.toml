@@ -16,6 +16,7 @@ hickory-resolver.workspace = true
 rand.workspace = true
 regex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 shell-words.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["parsing"] }
@@ -29,6 +30,5 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

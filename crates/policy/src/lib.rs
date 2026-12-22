@@ -1,6 +1,7 @@
 //! Unified policy choke point for Penta (`SECURITY.md`).
 
 pub mod approval_rules;
+pub mod burp_scope;
 pub mod dns_pin;
 pub mod fs_root;
 pub mod host_policy;
@@ -20,6 +21,7 @@ pub use approval_rules::{
     ApprovalRuleError, ApprovalRuleMatch, evaluate_approval_rules, evaluate_tool_call_rules,
     is_always_allow_denylisted, parse_approval_rule, validate_always_allow_prefix,
 };
+pub use burp_scope::{BurpScope, BurpScopeError, MAX_BURP_SCOPE_BYTES, parse_burp_scope};
 pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{
     DirEntry, EntryKind, FsConfinementError, PickedFileError, WorkspaceLock, WorkspaceRoot,
@@ -49,8 +51,8 @@ pub use sandbox::{
 };
 pub use scope::{
     ActionRisk, CanonicalPath, MAX_SCOPE_PATH_BYTES, PathNormalizationError, PolicyDecision,
-    ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError, ScopeRuleKind, ScopeRuleSpec,
-    normalize_url_path,
+    SAVED_SCOPE_KEY, SavedHosts, SavedScope, ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError,
+    ScopeRuleKind, ScopeRuleSpec, normalize_url_path,
 };
 pub use shell_ast::{
     ExtractedCommand, evaluate_argv_with_policy, evaluate_shell_command,

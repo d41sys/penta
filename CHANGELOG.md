@@ -14,6 +14,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - `FEATURES.md` lists what Penta does, with a pointer to the code for each claim.
 - `just` is the entry point for builds and checks. `just` lists the recipes, `just live` runs the tests that need real shells, agents and sockets, and `just shots [pane]` writes a picture of every pane's pages to `target/shots`.
 - CI has a `just live` job beside `just check`.
+- History imports HAR 1.2 files and Burp Suite XML exports ("Import HAR or Burp XML…" in its More menu), and the CLI has `penta import-burp`. Entries that are refused are listed, and importing a file again adds nothing.
+- A Burp export is taken with the DTD Burp writes at its top. The DTD is skipped, not interpreted; a file whose DTD does more than declare elements and attributes (an entity, an external file) is refused whole.
+- Burp Suite scope rules can be imported on the Scope page or with `penta import-burp --apply-scope`. They are shown first and added only when confirmed.
+- `penta ingest` reads capa, FLOSS, Trivy and SARIF output too.
 - A workspace can limit the space its captured bodies take: `storage.max_blob_bytes` in `penta.yaml`. At the limit a new body is refused and reported; nothing is deleted to make room. A helper process (`penta mcp serve`, which an agent session starts) counts separately, so the limit can be overshot while one runs.
 
 ### Fixed
@@ -41,6 +45,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Changed
 
+- The CLI, including `penta mcp serve`, also refuses what the workspace's saved exclude rules and denied hosts refuse. Saved include rules and allowed hosts do not widen `penta.yaml` there.
+- HAR import reads the file as a stream and limits it: 512 MiB, 100,000 entries, 32 MiB a body, 10,000 headers or parameters a message. An entry without `startedDateTime` is refused. `import-har` exits with an error when part of a file was not imported.
 - **Build tools.** `just` and `cargo-nextest` replace the Makefile. Install them with `brew install just cargo-nextest`. `just check` runs `fmt`, `lint`, `test` and `spec`, and `just test` runs every test except the live ones, then the doctests.
 - **Test layout.** Each crate has one integration test binary, `tests/it/main.rs`, instead of one binary per file (92 became 7). `cargo xtask layers` rejects a crate with more than one. The unused `cargo xtask check` is removed.
 - **Dev and test builds.** Third-party crates are built optimized and without debug info. Workspace crates stay unoptimized and keep file and line in backtraces. For a debugger session, set `CARGO_PROFILE_DEV_DEBUG=full`.

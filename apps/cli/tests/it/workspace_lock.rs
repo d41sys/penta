@@ -49,7 +49,7 @@ fn workspace(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     assert!(out.status.success());
     std::fs::write(
         dir.join("in.har"),
-        r#"{"log":{"entries":[{"request":{"method":"GET","url":"http://a.test/"},
+        r#"{"log":{"entries":[{"startedDateTime":"2024-01-02T03:04:05Z","request":{"method":"GET","url":"http://a.test/"},
             "response":{"status":200,"content":{"text":"hello"}}}]}}"#,
     )?;
     Ok(dir)

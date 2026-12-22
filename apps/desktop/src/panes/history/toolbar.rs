@@ -10,7 +10,7 @@ use weft::{
 };
 
 use super::actions::{self as a, set_filter};
-use super::{Log, Open, Panel, Paused, grid};
+use super::{Log, Open, Panel, Paused, grid, import};
 use crate::App;
 use ui::{self, Item, Kind, Tokens};
 
@@ -124,7 +124,7 @@ fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32, String) {
     (el, w, words)
 }
 
-/// The "More" entries: export HAR and the purges. Copy as code and the rest of what acts on
+/// The "More" entries: HAR export, the import of a file, and the purges. Copy as code and the rest of what acts on
 /// one exchange are in the message menu.
 fn more_entries(app: &App, log: Log) -> Vec<MenuOption<App>> {
     let total = log.of(app).total > 0;
@@ -133,6 +133,10 @@ fn more_entries(app: &App, log: Log) -> Vec<MenuOption<App>> {
             .icon(Builtin::Download)
             .disabled(!total)
             .on_press(move |s: &mut App, _| a::export_har(s, log)),
+        MenuOption::new("Import HAR or Burp XML…")
+            .icon(Builtin::Plus)
+            .disabled(app.host.is_none() || log.of(app).importing)
+            .on_press(move |_: &mut App, act: &mut Act| import::choose(act, log)),
     ];
     if log == Log::Logger {
         entries.push(
@@ -256,7 +260,8 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
         .key(log.key("toolbar"))
         .w_full()
         .shrink(0.0)
-        .child(bar.build(app, cx));
+        .child(bar.build(app, cx))
+        .children(import::report_dialog(app, cx, log));
     if h.panel == Panel::Purge {
         out = out.child(purge_panel(app, cx, log));
     }

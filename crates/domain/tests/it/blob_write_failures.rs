@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use domain::{
-    AssetKind, AssetNode, BlobError, BlobStore, WorkspaceStore, import_traffic_har, init_workspace,
+    AssetKind, AssetNode, BlobError, BlobStore, ImportError, ImportLimits, WorkspaceStore,
+    import_traffic_har, init_workspace,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -26,9 +27,9 @@ fn har_import_reports_a_body_it_cannot_store() -> TestResult {
     let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
     let blobs = BlobStore::open(dir.join("blobs"))?;
     fs::set_permissions(dir.join("blobs"), fs::Permissions::from_mode(0o500))?;
-    let har = r#"{"log":{"entries":[{"request":{"method":"GET","url":"http://a.test/"},
+    let har = r#"{"log":{"entries":[{"startedDateTime":"2024-05-01T00:00:00Z","request":{"method":"GET","url":"http://a.test/"},
         "response":{"status":200,"content":{"text":"hello"}}}]}}"#;
-    let result = import_traffic_har(har, &store, Some(&blobs));
+    let result = import(har, &store, &blobs);
     fs::set_permissions(dir.join("blobs"), fs::Permissions::from_mode(0o700))?;
     let err = result
         .err()
@@ -182,12 +183,17 @@ fn room_another_process_made_is_seen_before_a_body_is_refused() -> TestResult {
     Ok(())
 }
 
+fn import(har: &str, store: &WorkspaceStore, blobs: &BlobStore) -> Result<usize, ImportError> {
+    let report = import_traffic_har(har.as_bytes(), store, blobs, &ImportLimits::default())?;
+    Ok(report.imported)
+}
+
 /// A HAR 1.2 document whose first entry's response body is `size` bytes, followed by a
 /// second entry.
 fn har_of(size: usize) -> String {
     let entry = |path: &str, text: &str| {
         format!(
-            r#"{{"request":{{"method":"GET","url":"http://a.test{path}"}},"response":{{"status":200,"content":{{"text":"{text}"}}}}}}"#
+            r#"{{"startedDateTime":"2024-05-01T00:00:00Z","request":{{"method":"GET","url":"http://a.test{path}"}},"response":{{"status":200,"content":{{"text":"{text}"}}}}}}"#
         )
     };
     format!(
@@ -203,7 +209,7 @@ fn har_import_stores_a_body_over_16_mib() -> TestResult {
     let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
     let blobs = BlobStore::open(dir.join("blobs"))?;
     let size = 17 * 1024 * 1024;
-    assert_eq!(import_traffic_har(&har_of(size), &store, Some(&blobs))?, 2);
+    assert_eq!(import(&har_of(size), &store, &blobs)?, 2);
     let rows = store.list_traffic(10)?;
     let big = rows
         .iter()
@@ -220,7 +226,7 @@ fn har_import_goes_on_past_a_body_too_large_to_store() -> TestResult {
     let dir = dir("harover")?;
     let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
     let blobs = BlobStore::open(dir.join("blobs"))?.with_max_bytes(16);
-    assert_eq!(import_traffic_har(&har_of(64), &store, Some(&blobs))?, 2);
+    assert_eq!(import(&har_of(64), &store, &blobs)?, 2);
     let rows = store.list_traffic(10)?;
     let big = rows
         .iter()
