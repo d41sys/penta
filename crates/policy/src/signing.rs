@@ -72,6 +72,17 @@ impl SigningKeyPair {
         Self { signing }
     }
 
+    /// The keypair of a 32-byte hex seed, as the owner of a signing key keeps it.
+    pub fn from_seed_hex(seed_hex: &str) -> Result<Self, SignatureError> {
+        let mut seed = ScrubbingSeed([0_u8; 32]);
+        // The decoder's error names a character and its place: that is part of the seed.
+        hex::decode_to_slice(seed_hex.trim(), &mut seed.0)
+            .map_err(|_| SignatureError::InvalidKey("expected 64 hex characters".to_string()))?;
+        Ok(Self {
+            signing: SigningKey::from_bytes(&seed.0),
+        })
+    }
+
     #[must_use]
     pub fn public_key_hex(&self) -> String {
         hex::encode(self.signing.verifying_key().to_bytes())
@@ -597,5 +608,16 @@ mod tests {
             Err(SignatureError::InvalidScopeSpec(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn a_malformed_seed_is_not_echoed_by_its_error() {
+        for seed in [format!("{}Z", "1".repeat(63)), "Z".repeat(3)] {
+            let Err(e) = SigningKeyPair::from_seed_hex(&seed) else {
+                panic!("a malformed seed was accepted");
+            };
+            let words = e.to_string();
+            assert!(!words.contains('Z') && !words.contains("63"), "{words}");
+        }
     }
 }

@@ -175,6 +175,17 @@ pub(super) fn render(
         }
     }
     let program = action.command.first().map_or("", String::as_str);
+    // The values are checked above; the manifest's own words are not, and `quote_command`
+    // would write such a character out, so the line would name something else.
+    if let Some(c) = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .find_map(unprintable)
+    {
+        return Err(format!(
+            "This tool's command holds an invisible character (U+{:04X}), so it cannot be run as written.",
+            u32::from(c)
+        ));
+    }
     Ok(quote_command(program, &args))
 }
 
@@ -247,6 +258,31 @@ mod tests {
             ),
             Ok("ffuf -u http://127.0.0.1:3000/FUZZ -w w.txt".to_string())
         );
+    }
+
+    #[test]
+    fn a_command_the_quoting_would_alter_is_refused() {
+        // Every character `quote_command` would write as `\u{..}` instead of passing it on,
+        // and the emoji selector, which the Terminal's paste does not take.
+        let altered = (1..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_control() || policy::is_invisible_format_char(*c));
+        let base = values(&[("target_url", "http://h"), ("wordlist", "w.txt")]);
+        for c in altered {
+            let mut in_template = fuzz();
+            in_template.args_template.push(format!("\u{2714}{c}.log"));
+            let mut in_program = fuzz();
+            in_program.command = vec![format!("ffuf{c}")];
+            for action in [in_template, in_program] {
+                let why = render(&action, &base);
+                assert!(
+                    why.as_ref()
+                        .is_err_and(|w| w.contains(&format!("U+{:04X}", u32::from(c)))),
+                    "U+{:04X}: {why:?}",
+                    u32::from(c)
+                );
+            }
+        }
     }
 
     #[test]

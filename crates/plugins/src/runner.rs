@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use policy::dns_pin::PinnedResolver;
 use policy::{
-    ActionRisk, OutputCallback, PolicyDecision, SandboxBackend, SandboxError, SandboxProfile,
-    ScopePolicy, StreamedOutcome, WorkspaceRoot, detect_sandbox_backend, evaluate_argv_with_policy,
-    evaluate_shell_command_with_policy, proxy_only_enforced, run_sandboxed_command,
-    run_sandboxed_command_streaming, validate_upstream_proxy_url,
+    ActionRisk, ConfinementCapability, OutputCallback, PolicyDecision, SandboxBackend,
+    SandboxError, SandboxProfile, ScopePolicy, StreamedOutcome, WorkspaceRoot,
+    detect_sandbox_backend, evaluate_argv_with_policy, evaluate_shell_command_with_policy,
+    proxy_only_enforced, run_sandboxed_command, run_sandboxed_command_streaming,
+    validate_upstream_proxy_url,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1454,9 +1455,11 @@ impl HostPlan {
     }
 }
 
-/// `program` and `args` as one line for display, each argument quoted the way a POSIX shell
-/// reads it, so argument boundaries are visible. Control, bidi and zero-width characters are
-/// shown as `\u{…}` so they cannot reorder or hide text.
+/// `program` and `args` as one line, each argument quoted the way a POSIX shell reads it, so
+/// argument boundaries are visible. An emoji's presentation selector is part of its word and is
+/// kept. Other control, bidi and zero-width characters are shown as `\u{…}` so they cannot
+/// reorder or hide text: such a line names something else than `args`, so a caller whose line
+/// is run must refuse those arguments first.
 #[must_use]
 pub fn quote_command(program: &str, args: &[String]) -> String {
     std::iter::once(program)
@@ -1484,14 +1487,19 @@ fn display_quote(arg: &str) -> String {
     }
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('\'');
-    for c in arg.chars() {
+    let mut chars = arg.chars().peekable();
+    let mut prev = None;
+    while let Some(c) = chars.next() {
+        let hides = policy::is_invisible_format_char(c)
+            && !policy::is_presentation_selector(prev, c, chars.peek().copied());
         match c {
             '\'' => out.push_str(r"'\''"),
-            c if c.is_control() || policy::is_invisible_format_char(c) => {
+            c if c.is_control() || hides => {
                 out.push_str(&format!("\\u{{{:04x}}}", u32::from(c)));
             }
             c => out.push(c),
         }
+        prev = Some(c);
     }
     out.push('\'');
     out
@@ -1580,8 +1588,9 @@ pub fn plan_host_action(
     Ok(plan)
 }
 
-/// The sandbox-dependent half of [`plan_host_action`]: `network: none` is refused when no OS
-/// sandbox can enforce it, instead of being promised.
+/// The sandbox-dependent half of [`plan_host_action`]: a host tool needs an OS sandbox, except
+/// one that declares it needs Docker and so runs unsandboxed with the operator told; and
+/// `network: none` is refused when nothing can enforce it, instead of being promised.
 fn finish_host_plan(
     manifest: &PluginManifest,
     action_name: &str,
@@ -1591,8 +1600,8 @@ fn finish_host_plan(
     sandbox: SandboxBackend,
     needs_docker: bool,
 ) -> Result<HostPlan, RunnerError> {
-    let os_sandbox = sandbox != SandboxBackend::RestrictedSubprocess;
-    if manifest.runtime.network == "none" && !os_sandbox {
+    let os_sandbox = sandbox.enforces(ConfinementCapability::WriteConfinement);
+    if manifest.runtime.network == "none" && !sandbox.enforces(ConfinementCapability::NetworkDeny) {
         return Err(RunnerError::PolicyDenied(if needs_docker {
             "network 'none' cannot be enforced for a tool that needs Docker (no OS sandbox)"
                 .to_string()
@@ -1600,6 +1609,12 @@ fn finish_host_plan(
             "network 'none' cannot be enforced: this machine has no OS sandbox (sandbox-exec or bwrap)"
                 .to_string()
         }));
+    }
+    if !os_sandbox && !needs_docker {
+        return Err(RunnerError::PolicyDenied(
+            "this tool must be confined and this machine has no OS sandbox (sandbox-exec or bwrap); use its container (tier 2) form"
+                .to_string(),
+        ));
     }
     Ok(HostPlan {
         plugin_id: manifest.id.clone(),
@@ -2527,9 +2542,11 @@ actions:
         );
         let mut direct = m.clone();
         direct.runtime.network = "proxy_required".to_string();
-        let open = plan(&direct, SandboxBackend::RestrictedSubprocess)?;
-        assert!(!open.os_sandbox);
-        assert!(!open.proxy_enforced);
+        let open = plan(&direct, SandboxBackend::RestrictedSubprocess);
+        assert!(
+            matches!(&open, Err(RunnerError::PolicyDenied(r)) if r.contains("must be confined")),
+            "{open:?}"
+        );
         let bwrap = plan(&direct, SandboxBackend::LinuxBubblewrap)?;
         assert!(bwrap.os_sandbox && !bwrap.proxy_enforced);
         let seatbelt = plan(&direct, SandboxBackend::MacOsSeatbelt)?;

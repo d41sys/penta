@@ -1,9 +1,12 @@
 //! Methodology playbook skills.
 
+use std::collections::BTreeMap;
+
 use agent::{
-    ImportedSkillPackage, SkillPackage, import_skill_package, list_skill_packages,
-    remove_skill_package, set_skill_package_enabled,
+    ImportedSkillPackage, ScreenedSkill, SkillPackage, admission_records, import_skill_package,
+    list_skill_packages, remove_skill_package, screen_playbook_skills, set_skill_package_enabled,
 };
+use plugins::AdmissionError;
 use weft::kit::{Banner, MenuOption};
 
 use super::*;
@@ -12,7 +15,7 @@ pub(super) fn refresh_playbook_skills(app: &mut App) {
     let ws = app.host.as_ref().map(|h| h.workspace_dir.clone());
     let load = move |ws: Option<PathBuf>| {
         let packages = ws.as_deref().map(list_skill_packages).unwrap_or_default();
-        (list_playbook_skills(ws.as_deref()), packages)
+        (screen_playbook_skills(ws.as_deref()), packages)
     };
     if app.host.is_some() && app.ui.is_some() {
         app.spawn(
@@ -31,20 +34,126 @@ pub(super) fn refresh_playbook_skills(app: &mut App) {
     }
 }
 
-pub(super) fn apply_loaded_skills(app: &mut App, skills: Vec<PlaybookSkill>) {
-    let keep = app
-        .notes
-        .selected_skill_id
-        .as_ref()
-        .is_some_and(|id| skills.iter().any(|s| &s.id == id));
+/// Show every playbook, the blocked ones marked. The editor follows the saved text unless it
+/// holds edits, so what is shown is what "Allow" covers.
+fn apply_loaded_skills(app: &mut App, screened: Vec<ScreenedSkill>) {
+    let st = &mut app.notes;
+    let selected = st.selected_skill_id.as_deref();
+    let keep = selected.is_some_and(|id| screened.iter().any(|s| s.skill.id == id));
+    let unedited = selected
+        .and_then(|id| st.skills.iter().find(|s| s.id == id))
+        .is_some_and(|s| is_saved(st, s));
+    st.blocked.reasons.clear();
+    st.skills = screened
+        .into_iter()
+        .map(|s| {
+            if let Some(reason) = s.blocked {
+                st.blocked.reasons.insert(s.skill.id.clone(), reason);
+            }
+            s.skill
+        })
+        .collect();
     if !keep {
-        app.notes.selected_skill_id = skills.first().map(|s| s.id.clone());
-        if let Some(first) = skills.first() {
-            app.notes.skill_draft = ui::text::sanitize_display(first.markdown.as_str());
-            app.notes.skill_md.set(&app.notes.skill_draft);
-        }
+        st.selected_skill_id = st.skills.first().map(|s| s.id.clone());
     }
-    app.notes.skills = skills;
+    if (!keep || unedited)
+        && let Some(skill) = st
+            .skills
+            .iter()
+            .find(|s| Some(s.id.as_str()) == st.selected_skill_id.as_deref())
+    {
+        st.skill_draft = ui::text::sanitize_display(skill.markdown.as_str());
+        st.skill_md.set(&st.skill_draft);
+    }
+}
+
+/// Whether the editor holds `skill` as it is saved.
+fn is_saved(st: &State, skill: &PlaybookSkill) -> bool {
+    st.skill_draft == ui::text::sanitize_display(skill.markdown.as_str())
+}
+
+/// Why screening refused each blocked playbook, and the one awaiting a confirmed override.
+#[derive(Default)]
+pub(super) struct Blocked {
+    reasons: BTreeMap<String, AdmissionError>,
+    /// The name and the refusal shown in the dialog: an override covers that exact text.
+    confirm: Option<(String, AdmissionError)>,
+}
+
+fn findings(reason: &AdmissionError) -> String {
+    let AdmissionError::Blocked { findings, .. } = reason;
+    findings.join("; ")
+}
+
+/// Record the confirmed override of one blocked playbook.
+fn run_allow(app: &mut App) {
+    let Some((name, reason)) = app.notes.blocked.confirm.take() else {
+        return;
+    };
+    let Some(host) = app.host.clone() else {
+        app.toast(Tone::Danger, "Workspace directory unavailable.");
+        return;
+    };
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                admission_records()
+                    .ok_or("no home folder to keep the override in")?
+                    .allow_blocked(&host.workspace_dir, &host.store, &reason)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res: Result<_, String>| {
+            match res {
+                Ok(_) => app.toast(
+                    Tone::Warning,
+                    format!("Allowed the blocked playbook '{name}'."),
+                ),
+                Err(e) => app.toast(Tone::Danger, format!("Override not saved: {e}")),
+            }
+            refresh_playbook_skills(app);
+        },
+    );
+}
+
+/// What screening found in the chosen playbook, and the override.
+fn blocked_row(app: &App, cx: &Cx, skill: &PlaybookSkill) -> Option<El<App>> {
+    let st = &app.notes;
+    let reason = st.blocked.reasons.get(&skill.id)?;
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let saved = is_saved(st, skill);
+    let words = format!("Blocked: the agent does not load it. {}", findings(reason));
+    let confirm = (skill.name.clone(), reason.clone());
+    let allow = ui::button(cx, "notes-skill-allow", "Allow playbook", Kind::Quiet)
+        .disabled(!saved)
+        .on_press(move |s: &mut App, _| s.notes.blocked.confirm = Some(confirm.clone()))
+        .build(cx);
+    Some(
+        row()
+            .key("notes-skill-blocked")
+            .w_full()
+            .pad_xy(tk.inset, tk.gap)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                ui::text::body(t, words.clone())
+                    .color(t.colors.danger)
+                    .max_lines(3)
+                    .wrap(true)
+                    .tooltip(words)
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(if saved {
+                allow
+            } else {
+                allow.tooltip("Save first: allowing covers the saved text")
+            }),
+    )
 }
 
 pub(super) fn create_new_playbook_skill(app: &mut App) {
@@ -296,7 +405,7 @@ fn run_remove(app: &mut App) {
     );
 }
 
-/// The import and remove dialogs, when one is open.
+/// The import, remove and allow dialogs, when one is open.
 pub(super) fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.notes;
     if st.tab != NotesTab::PlaybookSkills {
@@ -365,6 +474,24 @@ pub(super) fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
             .danger(true)
             .primary("Remove package", |s: &mut App, _| run_remove(s))
             .on_dismiss(|s: &mut App, _| s.notes.packages.confirm_remove = None)
+            .build(cx);
+    }
+    if let Some((name, reason)) = &st.blocked.confirm {
+        return ui::dialog("notes-skill-allow-dialog", format!("Allow {name}?"))
+            .field(
+                ui::text::body(
+                    cx.theme(),
+                    format!(
+                        "The agent will load this text despite: {}. A change to it is screened again. Your decision goes to the audit trail.",
+                        findings(reason)
+                    ),
+                )
+                .key("notes-skill-allow-text")
+                .wrap(true),
+            )
+            .danger(true)
+            .primary("Allow playbook", |s: &mut App, _| run_allow(s))
+            .on_dismiss(|s: &mut App, _| s.notes.blocked.confirm = None)
             .build(cx);
     }
     Vec::new()
@@ -438,6 +565,7 @@ fn skill_row(app: &App, cx: &Cx, skill: &PlaybookSkill, chosen: bool) -> El<App>
     let tk = Tokens::of(t);
     let sid = skill.id.clone();
     let md_src = skill.markdown.clone();
+    let blocked = app.notes.blocked.reasons.contains_key(&skill.id);
     let kind = if skill.builtin {
         "Built in"
     } else if let Some(pkg) = package_of(&app.notes, &skill.id) {
@@ -468,11 +596,16 @@ fn skill_row(app: &App, cx: &Cx, skill: &PlaybookSkill, chosen: bool) -> El<App>
                     .tooltip(skill.name.clone())
                     .min_w(0.0),
             )
-            .child(
+            .child(if blocked {
+                ui::text::caption(t, format!("Blocked, {kind}"))
+                    .key(format!("notes-skill-item-blocked-{}", skill.id))
+                    .color(t.colors.danger)
+                    .min_w(0.0)
+            } else {
                 ui::text::caption(t, format!("{}, {kind}", skill.category))
                     .tooltip(skill.summary.clone())
-                    .min_w(0.0),
-            ),
+                    .min_w(0.0)
+            }),
     )
 }
 
@@ -732,5 +865,6 @@ pub(super) fn view_playbook_skills(app: &App, cx: &Cx, size: Size) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
+        .children(active_skill.and_then(|s| blocked_row(app, cx, s)))
         .child(split)
 }

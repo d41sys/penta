@@ -499,6 +499,12 @@ pub(super) fn tool_descriptors() -> Vec<Value> {
 }
 
 /// Run the `re_*` tool `name`, or `None` when `name` is not one.
+/// The `re_*` tools that change what the server holds or the workspace saves; they run only
+/// after the authorize step.
+pub(super) fn is_gated_tool(name: &str) -> bool {
+    matches!(name, "re_load" | "re_rename" | "re_comment")
+}
+
 pub(super) fn call(
     session: Option<&mut ReSession>,
     name: &str,
@@ -786,10 +792,12 @@ fn re_edit(s: &mut ReSession, args: Option<&Value>, rename: bool) -> ToolResult 
 #[cfg(test)]
 mod tests {
     use super::super::{
-        JsonRpcRequest, handle_mcp_server_request_with_re, screen_mcp_tool_metadata,
+        JsonRpcRequest, McpWriteContext, handle_mcp_server_request_with_ctx,
+        handle_mcp_server_request_with_re, screen_mcp_tool_metadata,
     };
     use super::*;
     use domain::WorkspaceStore;
+    use policy::ScopePolicy;
     use std::time::Duration;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -886,6 +894,7 @@ mod tests {
         session: ReSession,
         dir: PathBuf,
         id: u64,
+        runtime: tokio::runtime::Runtime,
     }
 
     impl Harness {
@@ -893,8 +902,24 @@ mod tests {
             let dir = tmp_workspace(label)?;
             std::fs::create_dir_all(dir.join("bin"))?;
             std::fs::write(dir.join("bin/tiny"), tiny_elf())?;
+            let store = WorkspaceStore::open_in_memory()?;
+            // Renames and comments are writes: the operator's approval rules allow them here.
+            for pattern in ["re_rename", "re_comment"] {
+                store.upsert_approval_rule(&domain::ApprovalRuleRecord {
+                    id: pattern.to_string(),
+                    name: pattern.to_string(),
+                    enabled: true,
+                    match_kind: "string".to_string(),
+                    pattern: pattern.to_string(),
+                    action: "allow".to_string(),
+                    created_at_ms: 0,
+                })?;
+            }
             Ok(Self {
-                store: WorkspaceStore::open_in_memory()?,
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+                store,
                 session: ReSession::new(&dir),
                 dir,
                 id: 0,
@@ -909,7 +934,21 @@ mod tests {
                 method: method.to_string(),
                 params,
             };
-            handle_mcp_server_request_with_re(&req, &self.store, None, Some(&mut self.session))
+            let ctx = McpWriteContext {
+                scope: Box::new(|| Ok(ScopePolicy::default())),
+                store: &self.store,
+                blobs: None,
+                repo: None,
+                workspace: self.dir.clone(),
+                proxy_url: None,
+                verifier: None,
+                docker: None,
+            };
+            self.runtime.block_on(handle_mcp_server_request_with_ctx(
+                &req,
+                Some(&mut self.session),
+                &ctx,
+            ))
         }
 
         /// Call a tool and parse its text content; `Err` holds the JSON-RPC error message.

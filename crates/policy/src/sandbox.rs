@@ -133,6 +133,11 @@ pub enum SandboxError {
     InvalidWorkingDir(PathBuf),
     #[error("forbidden loader/shell-injection environment variable in allowlist: '{0}'")]
     ForbiddenEnvVar(String),
+    #[error(
+        "this command must be confined by an OS sandbox and this machine has none \
+         (sandbox-exec on macOS, bwrap on Linux); run it in a container instead"
+    )]
+    ConfinementUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +146,42 @@ pub enum SandboxBackend {
     MacOsSeatbelt,
     LinuxBubblewrap,
     RestrictedSubprocess,
+}
+
+/// What an OS sandbox can hold a process to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinementCapability {
+    /// Writes only inside the working directory and temporary folders.
+    WriteConfinement,
+    /// Credential files and Penta's own data cannot be read.
+    ReadDenial,
+    /// No network at all.
+    NetworkDeny,
+    /// No network but one loopback proxy port.
+    ProxyOnlyNetwork,
+}
+
+impl SandboxBackend {
+    /// The platform confinement matrix:
+    ///
+    /// | capability        | macOS Seatbelt | Linux bwrap | restricted subprocess |
+    /// |-------------------|----------------|-------------|-----------------------|
+    /// | write confinement | yes            | yes         | no                    |
+    /// | read denial       | yes            | yes         | no                    |
+    /// | network deny      | yes            | yes         | no                    |
+    /// | proxy-only        | yes            | no          | no                    |
+    ///
+    /// A restricted subprocess (Windows, or Linux without bwrap) has a cleared environment
+    /// and nothing else, so a command that asks for the OS sandbox is refused there
+    /// ([`SandboxError::ConfinementUnavailable`]). Containers are the isolated alternative.
+    #[must_use]
+    pub const fn enforces(self, capability: ConfinementCapability) -> bool {
+        match self {
+            Self::MacOsSeatbelt => true,
+            Self::LinuxBubblewrap => !matches!(capability, ConfinementCapability::ProxyOnlyNetwork),
+            Self::RestrictedSubprocess => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,7 +213,7 @@ pub struct SandboxProfile {
 /// is set. Only Seatbelt can; bubblewrap can only cut the network off entirely.
 #[must_use]
 pub fn proxy_only_enforced(backend: SandboxBackend) -> bool {
-    backend == SandboxBackend::MacOsSeatbelt
+    backend.enforces(ConfinementCapability::ProxyOnlyNetwork)
 }
 
 /// The port of a loopback proxy URL (`http://127.0.0.1:8788`, `http://localhost:8788`,
@@ -972,6 +1013,7 @@ pub fn clean_stream_line(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    let mut prev = None;
     while let Some(c) = chars.next() {
         if c == '\u{1b}' && chars.peek() == Some(&'[') {
             chars.next();
@@ -982,26 +1024,67 @@ pub fn clean_stream_line(bytes: &[u8]) -> String {
             }
             continue;
         }
-        if (c.is_control() && c != '\t') || is_invisible_format_char(c) {
+        let hides = is_invisible_format_char(c)
+            && !is_presentation_selector(prev, c, chars.peek().copied());
+        if (c.is_control() && c != '\t') || hides {
             out.push('\u{fffd}');
         } else {
             out.push(c);
         }
+        prev = Some(c);
     }
     out
 }
 
-/// Bidi controls and zero-width characters: not `is_control`, yet they reorder or hide text.
+/// A character that is not drawn, or that reorders what is: every Unicode
+/// `Default_Ignorable_Code_Point` and `Bidi_Control`, and the interlinear annotation controls.
+/// Not `is_control`, yet each can hide text or carry it.
 #[must_use]
-pub fn is_invisible_format_char(c: char) -> bool {
+pub const fn is_invisible_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{200b}'..='\u{200f}'
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
-            | '\u{061c}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
     )
+}
+
+/// Whether `c`, between `prev` and `next`, is the invisible selector saying how the emoji,
+/// symbol or keycap before it is drawn: the one invisible character ordinary output holds.
+#[must_use]
+pub const fn is_presentation_selector(prev: Option<char>, c: char, next: Option<char>) -> bool {
+    matches!(c, '\u{fe0e}' | '\u{fe0f}')
+        && match prev {
+            Some('0'..='9' | '#' | '*') => matches!(next, Some('\u{20e3}')),
+            Some(p) => matches!(
+                p,
+                '\u{a9}'
+                    | '\u{ae}'
+                    | '\u{203c}'
+                    | '\u{2049}'
+                    | '\u{2100}'..='\u{2bff}'
+                    | '\u{3030}'
+                    | '\u{303d}'
+                    | '\u{3297}'
+                    | '\u{3299}'
+                    | '\u{1f000}'..='\u{1faff}'
+            ),
+            None => false,
+        }
 }
 
 /// The one place a sandboxed process is configured: env cleared, backend wrapper, working dir,
@@ -1013,6 +1096,20 @@ fn build_sandboxed_command(
     profile: &SandboxProfile,
     own_group: bool,
 ) -> Result<(Command, SandboxBackend), SandboxError> {
+    let backend = detect_sandbox_backend(profile.use_os_sandbox);
+    build_command_on(backend, program, args, profile, own_group)
+}
+
+fn build_command_on(
+    backend: SandboxBackend,
+    program: &str,
+    args: &[String],
+    profile: &SandboxProfile,
+    own_group: bool,
+) -> Result<(Command, SandboxBackend), SandboxError> {
+    if profile.use_os_sandbox && backend == SandboxBackend::RestrictedSubprocess {
+        return Err(SandboxError::ConfinementUnavailable);
+    }
     if !profile.working_dir.exists() {
         return Err(SandboxError::InvalidWorkingDir(profile.working_dir.clone()));
     }
@@ -1023,7 +1120,6 @@ fn build_sandboxed_command(
     }
     let canonical_wd =
         std::fs::canonicalize(&profile.working_dir).unwrap_or_else(|_| profile.working_dir.clone());
-    let backend = detect_sandbox_backend(profile.use_os_sandbox);
 
     let mut cmd = match backend {
         SandboxBackend::MacOsSeatbelt => {
@@ -1183,6 +1279,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_command_needing_confinement_is_refused_without_an_os_sandbox() {
+        let profile = SandboxProfile::for_workspace(std::env::temp_dir(), None);
+        assert!(profile.use_os_sandbox);
+        let restricted = SandboxBackend::RestrictedSubprocess;
+        assert!(matches!(
+            build_command_on(restricted, "true", &[], &profile, false),
+            Err(SandboxError::ConfinementUnavailable)
+        ));
+        for backend in [
+            SandboxBackend::MacOsSeatbelt,
+            SandboxBackend::LinuxBubblewrap,
+        ] {
+            assert!(build_command_on(backend, "true", &[], &profile, false).is_ok());
+        }
+    }
+
+    #[test]
     fn forbidden_env_keys_blocks_loader_and_shell_injection_vars() {
         for bad in [
             "LD_PRELOAD",
@@ -1290,6 +1403,33 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
+        }
+
+        #[test]
+        fn the_invisible_set_is_unicodes_default_ignorables_and_bidi_controls()
+        -> Result<(), regex::Error> {
+            let unicode = regex::Regex::new(r"[\p{Default_Ignorable_Code_Point}\p{Bidi_Control}]")?;
+            let mut buf = [0; 4];
+            for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+                let expected = unicode.is_match(c.encode_utf8(&mut buf))
+                    // Interlinear annotation controls: not drawn either.
+                    || ('\u{fff9}'..='\u{fffb}').contains(&c);
+                assert_eq!(
+                    is_invisible_format_char(c),
+                    expected,
+                    "U+{:04X}",
+                    u32::from(c)
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn output_keeps_emoji_presentation_and_nothing_else_invisible() {
+            let kept = "\u{26a0}\u{fe0f} 1\u{fe0f}\u{20e3}";
+            assert_eq!(clean_stream_line(kept.as_bytes()), kept);
+            let line = clean_stream_line("a\u{fe0f}b\u{e0101}\u{26a0}\u{fe0f}\u{fe0f}".as_bytes());
+            assert_eq!(line, "a\u{fffd}b\u{fffd}\u{26a0}\u{fe0f}\u{fffd}");
         }
 
         #[test]

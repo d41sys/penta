@@ -38,11 +38,13 @@ use domain::{
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
-    JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginRegistry, ReSession,
-    handle_mcp_server_request_with_ctx,
+    JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginManifest, PluginRegistry,
+    ProvenanceCheck, ReSession, TrustRoots, Unsigned, handle_mcp_server_request_with_ctx,
+    installer,
 };
 use policy::{
-    MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind, parse_burp_scope,
+    MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind, SigningKeyPair,
+    parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::{
@@ -108,6 +110,11 @@ enum Commands {
     Plugin {
         #[command(subcommand)]
         action: PluginCommands,
+    },
+    /// Playbook skills and plugins that screening blocked, and the audited override.
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommands,
     },
     /// Serve Penta's scoped workspace tools over stdio MCP (Model Context Protocol).
     Mcp {
@@ -486,6 +493,22 @@ enum LabCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum SkillCommands {
+    /// List the playbooks and installed plugins that screening keeps from a model, and why.
+    Blocked {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    /// Allow a blocked playbook, or a blocked plugin (`plugin:<id>`), as it is now; a later
+    /// change to it is screened again.
+    Allow {
+        id: String,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum PluginCommands {
     /// List available plugins in the registry.
     List {
@@ -504,6 +527,31 @@ enum PluginCommands {
         /// Optional output file path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Install a plugin bundle folder into a workspace. The bundle must be signed by a key
+    /// this release trusts.
+    Install {
+        /// Folder holding `plugin.yaml` and its guide.
+        bundle: PathBuf,
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Install a bundle that carries no signature. A wrong or revoked signature is
+        /// refused either way.
+        #[arg(long)]
+        allow_unsigned_local: bool,
+        /// Replace an installed plugin of the same id.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Sign a plugin bundle folder, writing `penta.sig` into it.
+    Sign {
+        bundle: PathBuf,
+        /// The id users' trust roots know this key by.
+        #[arg(long)]
+        key_id: String,
+        /// File holding the 32-byte Ed25519 seed as hex; keep it private.
+        #[arg(long)]
+        key_file: PathBuf,
     },
 }
 
@@ -2801,7 +2849,13 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::ImportHar { workspace, .. }
         | Commands::ImportBurp { workspace, .. }
         | Commands::Agent { workspace, .. }
-        | Commands::Ingest { workspace, .. } => Some(Existing(workspace)),
+        | Commands::Ingest { workspace, .. }
+        | Commands::Plugin {
+            action: PluginCommands::Install { workspace, .. },
+        }
+        | Commands::Skill {
+            action: SkillCommands::Allow { workspace, .. },
+        } => Some(Existing(workspace)),
         Commands::Mcp {
             action: McpCommands::Serve { workspace, .. },
         } => Some(Existing(workspace)),
@@ -2849,6 +2903,7 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         },
         Commands::Lab { .. }
         | Commands::Plugin { .. }
+        | Commands::Skill { .. }
         | Commands::Export { .. }
         | Commands::Search { .. }
         | Commands::VerifyIntegrity { .. }
@@ -2864,6 +2919,138 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Ctl { .. }
         | Commands::Docs { .. } => None,
     }
+}
+
+/// `penta plugin install`: stage the bundle, pass it through the provenance gate, publish it
+/// into `plugins/<id>` and copy its skill folder.
+async fn install_plugin_bundle(
+    bundle: &Path,
+    workspace: &Path,
+    allow_unsigned_local: bool,
+    replace: bool,
+) -> Result<(), String> {
+    let layout = WorkspaceLayout::from_root(workspace);
+    let policy = scope_policy_from_manifest(&load_manifest(&layout).map_err(|e| e.to_string())?);
+    let (manifest, _) = PluginManifest::load_from_dir(bundle).map_err(|e| e.to_string())?;
+    if manifest.runtime.skill.is_some() && agent::is_builtin_skill_id(&manifest.id) {
+        return Err(format!(
+            "'{}' is a built-in playbook; an installed skill cannot replace it",
+            manifest.id
+        ));
+    }
+    if let Some(source) = &manifest.source
+        && plugins::git_host_is_private(&source.git)
+        && !policy.url_in_scope(&source.git)
+    {
+        return Err(format!(
+            "{} is on this computer or a private network. Add its host to the workspace scope \
+             to fetch from it.",
+            source.git
+        ));
+    }
+    let trust = TrustRoots::bundled().map_err(|e| e.to_string())?;
+    let check = ProvenanceCheck {
+        trust: &trust,
+        unsigned: if allow_unsigned_local {
+            Unsigned::Allow
+        } else {
+            Unsigned::Refuse
+        },
+    };
+    let mut incoming = installer::stage_install(workspace).map_err(|e| e.to_string())?;
+    let published = async {
+        installer::stage_bundle_files(&incoming, bundle).map_err(|e| e.to_string())?;
+        if let Some(source) = &manifest.source {
+            installer::clone_git_source(&mut incoming, source)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        installer::finalize_install(workspace, &incoming, &manifest, replace, check)
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    let dir = published.inspect_err(|_| installer::discard_incoming(workspace, &incoming))?;
+    match manifest.skill_folder(&dir) {
+        Some(folder) => agent::install_skill_folder(workspace, &manifest.id, &folder).map(drop),
+        None if replace => agent::remove_skill_folder(workspace, &manifest.id),
+        None => Ok(()),
+    }
+    .map_err(|e| {
+        format!(
+            "{} is installed, but its skill folder was not set up: {e}",
+            manifest.id
+        )
+    })?;
+    println!(
+        "Installed {} {} into {}",
+        manifest.id,
+        manifest.version,
+        dir.display()
+    );
+    Ok(())
+}
+
+/// The playbooks and installed plugins screening refused, each with why. A plugin is named
+/// `plugin:<id>`, which no playbook id can be.
+fn blocked_skills(workspace: &Path) -> Vec<(String, plugins::AdmissionError)> {
+    agent::screen_playbook_skills(Some(workspace))
+        .into_iter()
+        .filter_map(|s| s.blocked.map(|reason| (s.skill.id, reason)))
+        .chain(
+            plugins::actions::blocked_installed(workspace)
+                .into_iter()
+                .map(|(id, reason)| (format!("plugin:{id}"), reason)),
+        )
+        .collect()
+}
+
+/// `penta skill blocked`.
+fn list_blocked_skills(workspace: &Path) -> Result<(), String> {
+    load_manifest(&WorkspaceLayout::from_root(workspace)).map_err(|e| e.to_string())?;
+    let blocked = blocked_skills(workspace);
+    if blocked.is_empty() {
+        println!("No playbook or plugin is blocked.");
+    }
+    for (id, reason) in blocked {
+        println!("{id}: {reason}");
+    }
+    Ok(())
+}
+
+/// `penta skill allow`: record the operator's override of one blocked playbook.
+fn allow_blocked_skill(id: &str, workspace: &Path) -> Result<(), String> {
+    let layout = WorkspaceLayout::from_root(workspace);
+    load_manifest(&layout).map_err(|e| e.to_string())?;
+    let (_, reason) = blocked_skills(workspace)
+        .into_iter()
+        .find(|(skill, _)| skill == id)
+        .ok_or_else(|| format!("no blocked playbook or plugin '{id}'"))?;
+    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    agent::admission_records()
+        .ok_or("no home folder to keep the override in")?
+        .allow_blocked(workspace, &store, &reason)
+        .map_err(|e| e.to_string())?;
+    println!("Allowed despite: {reason}");
+    Ok(())
+}
+
+/// `penta plugin sign`: write `penta.sig` for the files an install of `bundle` publishes.
+fn sign_plugin_bundle(bundle: &Path, key_id: &str, key_file: &Path) -> Result<(), String> {
+    let (manifest, _) = PluginManifest::load_from_dir(bundle).map_err(|e| e.to_string())?;
+    let seed = Zeroizing::new(
+        fs::read_to_string(key_file)
+            .map_err(|e| format!("cannot read {}: {e}", key_file.display()))?,
+    );
+    let key = SigningKeyPair::from_seed_hex(&seed)
+        .map_err(|e| format!("{} is not a 32-byte hex seed: {e}", key_file.display()))?;
+    plugins::provenance::sign_bundle(bundle, &manifest, key_id, &key).map_err(|e| e.to_string())?;
+    println!(
+        "Signed {} {} as '{key_id}' (public key {})",
+        manifest.id,
+        manifest.version,
+        key.public_key_hex()
+    );
+    Ok(())
 }
 
 /// Become the writer of the workspace in `dir` (see [`policy::lock_workspace_writer`]).
@@ -3025,6 +3212,21 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 }
                 Ok(())
             }
+            PluginCommands::Install {
+                bundle,
+                workspace,
+                allow_unsigned_local,
+                replace,
+            } => install_plugin_bundle(&bundle, &workspace, allow_unsigned_local, replace).await,
+            PluginCommands::Sign {
+                bundle,
+                key_id,
+                key_file,
+            } => sign_plugin_bundle(&bundle, &key_id, &key_file),
+        },
+        Commands::Skill { action } => match action {
+            SkillCommands::Blocked { workspace } => list_blocked_skills(&workspace),
+            SkillCommands::Allow { id, workspace } => allow_blocked_skill(&id, &workspace),
         },
         Commands::Mcp { action } => match action {
             McpCommands::Serve {

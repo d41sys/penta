@@ -17,7 +17,7 @@ use domain::{
 };
 use lab::start_practice_lab;
 use plugins::mcp::evaluate_mcp_tool_policy;
-use plugins::mcp_http::{McpHttpError, RemoteMcpServerConfig, call_remote_mcp_tool_with_policy};
+use plugins::mcp_http::{McpHttpError, RemoteMcpServerConfig, call_remote_mcp_tool};
 use plugins::{
     CustomToolTemplate, PluginManifest, PluginRegistry, RunnerError, dry_run_custom_tool,
     render_and_gate_action_args,
@@ -338,12 +338,17 @@ async fn nist_sp_800_82_ot_ics_passive_only_lock_fails_closed_across_all_surface
         enabled: true,
     };
     assert!(matches!(
-        call_remote_mcp_tool_with_policy(
+        call_remote_mcp_tool(
             &remote_cfg,
             &locked_policy,
-            "run_active_probe",
-            ActionRisk::Active,
-            &json!({})
+            &plugins::Admissions::default(),
+            plugins::RemoteMcpCall {
+                tool_name: "run_active_probe",
+                risk: ActionRisk::Active,
+                arguments: &json!({}),
+                nonce: None,
+                secret_broker: None,
+            },
         )
         .await,
         Err(McpHttpError::BlockedByPolicy(_))

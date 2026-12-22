@@ -6,6 +6,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Added
 
+- `penta plugin install` installs a local bundle and `penta plugin sign` signs one. Without a trusted signature, install needs `--allow-unsigned-local`.
+- `penta skill blocked` lists playbooks that screening blocked; `penta skill allow <id>` loads one anyway and records the decision. In the desktop, a blocked playbook stays listed and editable, and "Allow playbook" does the same after you confirm.
 - Settings › General has a Language setting: System, English or Tiếng Việt. It applies at once, and the shell and Settings are translated to Vietnamese; other panes stay in English for now.
 - Settings search finds a row by words it does not show. "dark mode" finds Theme, and "shortcut" finds the Keyboard section. Each section has its own hidden words.
 - In Settings, Cmd+[ and Cmd+] step to the previous and next section, and Up and Down move between the search field, the sections and the rows' controls.
@@ -47,6 +49,10 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 - The CLI, including `penta mcp serve`, also refuses what the workspace's saved exclude rules and denied hosts refuse. Saved include rules and allowed hosts do not widen `penta.yaml` there.
 - HAR import reads the file as a stream and limits it: 512 MiB, 100,000 entries, 32 MiB a body, 10,000 headers or parameters a message. An entry without `startedDateTime` is refused. `import-har` exits with an error when part of a file was not imported.
+- **Plugins are checked for a signature before they are published.** This release ships no trusted key, so every bundle is unsigned: the desktop shows that and asks for "Install unsigned". A wrong, unknown or revoked signature is always refused.
+- **MCP tools need approval.** The desktop shows each tool's description before you approve, with invisible characters written out. A tool is called only on a server you approved and only while its definition matches what you approved, across restarts too. Approve again after a server or tool changes. `re_load`, `re_rename` and `re_comment` over MCP now need the same authorization as other writes.
+- **MCP tool descriptions and `SKILL.md` files with hidden instructions, invisible characters or reads of credential environment variables are blocked** until you allow them; in the desktop "Allow this tool" asks you to confirm. An installed plugin whose manifest (the command it runs included) or guide fails the same check is not shown to or run by the agent or `penta mcp serve`; `penta skill allow plugin:<id>` allows that exact plugin until it changes. Single invisible characters that emoji and right-to-left, Indic, Southeast Asian and CJK writing use are let through, up to what such text needs.
+- **Without an OS sandbox (Windows, or Linux without `bwrap`), commands that need one are refused** instead of running unconfined: Git plugin installs, custom command tools, Tier 1 binaries, host plugins and Code Review's Opengrep scan. Containers still run, including bench lifecycle steps. A host plugin that declares it needs Docker runs without an OS sandbox on every platform.
 - **Build tools.** `just` and `cargo-nextest` replace the Makefile. Install them with `brew install just cargo-nextest`. `just check` runs `fmt`, `lint`, `test` and `spec`, and `just test` runs every test except the live ones, then the doctests.
 - **Test layout.** Each crate has one integration test binary, `tests/it/main.rs`, instead of one binary per file (92 became 7). `cargo xtask layers` rejects a crate with more than one. The unused `cargo xtask check` is removed.
 - **Dev and test builds.** Third-party crates are built optimized and without debug info. Workspace crates stay unoptimized and keep file and line in backtraces. For a debugger session, set `CARGO_PROFILE_DEV_DEBUG=full`.

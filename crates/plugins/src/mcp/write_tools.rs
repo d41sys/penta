@@ -262,13 +262,51 @@ pub fn write_tool_descriptors(ctx: &McpWriteContext<'_>) -> Vec<Value> {
 /// server's own authorize step decides either way; this only drives the prompt.
 #[must_use]
 pub fn is_write_tool(name: &str) -> bool {
-    WRITE_TOOLS.iter().any(|t| {
-        t.mutating
-            && (name == t.name
+    WRITE_TOOLS
+        .iter()
+        .filter(|t| t.mutating)
+        .map(|t| t.name)
+        .chain(["re_rename", "re_comment"])
+        .any(|tool| {
+            name == tool
                 || name
-                    .strip_suffix(t.name)
-                    .is_some_and(|prefix| prefix.ends_with("__")))
-    })
+                    .strip_suffix(tool)
+                    .is_some_and(|prefix| prefix.ends_with("__"))
+        })
+}
+
+/// The authorize step of `re_load` (reads a workspace file) and of `re_rename` and
+/// `re_comment` (write the binary's project file). `Err` is the refusal as a tool result.
+pub(super) fn authorize_re(
+    ctx: &McpWriteContext<'_>,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Result<(), Value> {
+    let arg = |key: &str| {
+        arguments
+            .and_then(|a| a.get(key))
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+            .unwrap_or_default()
+    };
+    let intent = Intent {
+        risk: if name == "re_load" {
+            ActionRisk::Passive
+        } else {
+            ActionRisk::Active
+        },
+        url: None,
+        subject: match name {
+            "re_load" => format!("re_load {}", truncate_chars(&arg("path"), 120)),
+            _ => format!(
+                "{name} {} at {}",
+                truncate_chars(&arg("handle"), 16),
+                truncate_chars(&arg("address"), 20)
+            ),
+        },
+    };
+    authorize(ctx, name, &intent)
+        .map(drop)
+        .map_err(|reason| text_result(&Value::String(scrub_sensitive_text(&reason)), true))
 }
 
 /// The read-only tools of `penta mcp serve` that live outside this module.
@@ -325,7 +363,7 @@ async fn run(ctx: &McpWriteContext<'_>, tool: &WriteTool, args: &Value) -> Resul
         return Err(format!("{}: arguments must be an object", tool.name));
     }
     let intent = (tool.intent)(ctx, args).map_err(|e| format!("{}: {e}", tool.name))?;
-    let policy = authorize(ctx, tool, &intent)?;
+    let policy = authorize(ctx, tool.name, &intent)?;
     (tool.call)(ctx, args, &policy)
         .await
         .map_err(|e| format!("{}: {e}", tool.name))
@@ -366,7 +404,7 @@ fn load_rules(store: &WorkspaceStore) -> Result<Vec<ApprovalRule>, String> {
 /// the call is refused. The decision is written to the audit trail before anything runs.
 fn authorize(
     ctx: &McpWriteContext<'_>,
-    tool: &WriteTool,
+    tool: &str,
     intent: &Intent,
 ) -> Result<ScopePolicy, String> {
     authorize_phase(ctx, tool, intent, "")
@@ -376,12 +414,12 @@ fn authorize(
 /// the audit row, while scope and approval rules see the request's own subject.
 fn authorize_phase(
     ctx: &McpWriteContext<'_>,
-    tool: &WriteTool,
+    tool: &str,
     intent: &Intent,
     phase: &str,
 ) -> Result<ScopePolicy, String> {
-    let policy = (ctx.scope)()
-        .map_err(|e| format!("{}: scope policy unavailable ({e}); refused", tool.name))?;
+    let policy =
+        (ctx.scope)().map_err(|e| format!("{tool}: scope policy unavailable ({e}); refused"))?;
     let scope = match &intent.url {
         Some(url) => policy.evaluate_url(url, intent.risk),
         None => policy.evaluate_action_risk(intent.risk, &intent.subject),
@@ -403,7 +441,7 @@ fn authorize_phase(
                     format!("approval rules could not be read ({e}); refused"),
                 ));
             }
-            Ok(rules) => match evaluate_tool_call_rules(tool.name, &intent.subject, &rules) {
+            Ok(rules) => match evaluate_tool_call_rules(tool, &intent.subject, &rules) {
                 Some(m) if m.action == ApprovalRuleAction::Deny => {
                     verdict = Err(("deny", m.reason));
                 }
@@ -438,11 +476,10 @@ fn authorize_phase(
     } else {
         format!(" [{phase}]")
     };
-    let summary: String =
-        scrub_sensitive_text(&format!("mcp {}{phase}: {}", tool.name, intent.subject))
-            .chars()
-            .take(AUDIT_SUMMARY_CHARS)
-            .collect();
+    let summary: String = scrub_sensitive_text(&format!("mcp {tool}{phase}: {}", intent.subject))
+        .chars()
+        .take(AUDIT_SUMMARY_CHARS)
+        .collect();
     ctx.store
         .record_approval(
             now_ms(),
@@ -451,7 +488,7 @@ fn authorize_phase(
             decision,
             AUDIT_ACTOR,
         )
-        .map_err(|e| format!("{}: audit trail write failed ({e}); refused", tool.name))?;
+        .map_err(|e| format!("{tool}: audit trail write failed ({e}); refused"))?;
     match verdict {
         Ok(()) => Ok(policy),
         Err((_, reason)) => Err(format!("refused: {reason}")),
@@ -688,7 +725,7 @@ async fn send_recorded(
             subject: http_subject(&next.method, &next.url),
             url: Some(next.url.clone()),
         };
-        if authorize(ctx, tool, &intent).is_err() {
+        if authorize(ctx, tool.name, &intent).is_err() {
             break;
         }
         last = replay_with_options(&next, policy, ctx.store, options())
@@ -931,6 +968,8 @@ async fn run_plugin_action(
     let plugin = str_arg(args, "plugin")?;
     let action = str_arg(args, "action")?;
     let (manifest, _) = load_installed(&ctx.workspace, plugin)?;
+    // A refusal or failure can quote the plugin's command, so it is framed like the command.
+    let framed_error = |e: String| framed_excerpt("plugin_error", &e).0;
     let run = start_action(ActionRequest {
         caller: "mcp",
         workspace: &ctx.workspace,
@@ -940,12 +979,14 @@ async fn run_plugin_action(
         policy,
         proxy_url: ctx.proxy_url.as_deref(),
         docker: ctx.docker.as_ref(),
-    })?;
-    let (command, outcome) = run.finish().await?;
+    })
+    .map_err(framed_error)?;
+    let (command, outcome) = run.finish().await.map_err(framed_error)?;
     Ok(outcome_json(&command, outcome))
 }
 
 fn outcome_json(command: &str, outcome: StreamedOutcome) -> Value {
+    let (command, _) = framed_excerpt("plugin_command", command);
     match outcome {
         StreamedOutcome::Exited(o) => {
             let stdout = scrub_sensitive_text(&o.stdout);
@@ -1442,8 +1483,8 @@ async fn verify_poc(
         .iter()
         .find(|t| t.name == "verify_poc")
         .ok_or("verify_poc is not in the tool table")?;
-    authorize_phase(ctx, tool, &poc_intent(&control, risk), "control")?;
-    authorize_phase(ctx, tool, &poc_intent(&attack, risk), "replay")?;
+    authorize_phase(ctx, tool.name, &poc_intent(&control, risk), "control")?;
+    authorize_phase(ctx, tool.name, &poc_intent(&attack, risk), "replay")?;
     // The gate sends the URLs the rules just checked, not the caller's spelling of them.
     let mut canonical = args.clone();
     for (key, step) in [("attack", &attack), ("control", &control)] {

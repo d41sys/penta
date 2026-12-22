@@ -48,10 +48,10 @@ pub use autonomous::{
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
     RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
-    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
-    compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
-    preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
-    run_autonomous_loop_with_options, tool_reaches_target, verify_poc_input_schema,
+    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas, estimate_request_tokens,
+    frame_untrusted_mcp_output, preview_request, qualified_remote_mcp_tool_name, request_body,
+    run_autonomous_loop, run_autonomous_loop_with_options, tool_reaches_target,
+    verify_poc_input_schema,
 };
 pub use compaction::CompactionReport;
 pub use cti_refresh::{
@@ -113,9 +113,9 @@ pub use skill_packages::{
     remove_skill_package, set_skill_package_enabled,
 };
 pub use skills::{
-    InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,
-    list_playbook_skills, list_skill_files, read_skill_companion, remove_skill_folder,
-    save_playbook_skill,
+    InstalledSkillFolder, PlaybookSkill, ScreenedSkill, admission_records, install_skill_folder,
+    is_builtin_skill_id, list_playbook_skills, list_skill_files, read_skill_companion,
+    remove_skill_folder, save_playbook_skill, screen_playbook_skills,
 };
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,

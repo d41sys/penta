@@ -1112,3 +1112,87 @@ async fn a_cut_plugin_output_keeps_no_part_of_a_token() -> TestResult {
     assert!(!stdout.contains("ghp_"), "the token is shown");
     Ok(())
 }
+
+/// `re_load`, `re_rename` and `re_comment` pass the same authorize step as the other writes.
+#[tokio::test]
+async fn re_writes_fail_closed_without_policy_authorization() -> TestResult {
+    let h = Harness::new("re-auth")?;
+    let mut session = plugins::ReSession::new(&h.workspace);
+    let ctx = h.ctx(lab_scope(), None)?;
+    let rename = json!({
+        "name": "re_rename",
+        "arguments": { "handle": "h1", "address": "0x1000", "name": "main" }
+    });
+    let request = |params: Value| JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(1),
+        method: "tools/call".to_string(),
+        params,
+    };
+    let text = |resp: &plugins::JsonRpcResponse| {
+        resp.result
+            .as_ref()
+            .and_then(|r| r["content"][0]["text"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    for name in ["re_rename", "re_comment"] {
+        let mut params = rename.clone();
+        params["name"] = json!(name);
+        let resp =
+            handle_mcp_server_request_with_ctx(&request(params), Some(&mut session), &ctx).await;
+        assert!(
+            text(&resp).contains("requires operator approval"),
+            "{resp:?}"
+        );
+        assert!(is_write_tool(name));
+    }
+    assert_eq!(h.store.list_approval_history(10)?.len(), 2, "audited");
+
+    // Without a write context there is no way to authorize: refused.
+    let bare = plugins::handle_mcp_server_request_with_re(
+        &request(rename.clone()),
+        &h.store,
+        None,
+        Some(&mut session),
+    );
+    assert!(bare.error.is_some_and(|e| {
+        e["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("needs policy authorization"))
+    }),);
+
+    // `re_load` only reads, so policy lets it through, but on the record; without a write
+    // context it is refused too.
+    let load = json!({ "name": "re_load", "arguments": { "path": "bin/tiny" } });
+    let bare = plugins::handle_mcp_server_request_with_re(
+        &request(load.clone()),
+        &h.store,
+        None,
+        Some(&mut session),
+    );
+    assert!(bare.error.is_some_and(|e| {
+        e["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("needs policy authorization"))
+    }),);
+    handle_mcp_server_request_with_ctx(&request(load), Some(&mut session), &ctx).await;
+    let history = h.store.list_approval_history(10)?;
+    assert_eq!(history.len(), 3);
+    assert!(
+        history
+            .iter()
+            .any(|a| a.action_summary.contains("re_load bin/tiny")),
+        "{history:?}"
+    );
+
+    // An approval rule lets the call reach the tool, which rejects the unknown handle.
+    h.allow("re_rename")?;
+    let resp = handle_mcp_server_request_with_ctx(&request(rename), Some(&mut session), &ctx).await;
+    assert!(
+        !text(&resp).contains("requires operator approval"),
+        "{resp:?}"
+    );
+    Ok(())
+}

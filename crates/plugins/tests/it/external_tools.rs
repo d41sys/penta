@@ -596,7 +596,16 @@ fn bare_skill_repositories_get_a_synthesised_manifest_and_install() -> TestResul
     assert_eq!(manifest.runtime.tier, 3);
     let skill = manifest.runtime.skill.as_ref().ok_or("no skill")?;
     assert_eq!(skill.dir, "skills/security-audit");
-    let dir = installer::finalize_install(&ws, &incoming, &manifest, false)?;
+    let dir = installer::finalize_install(
+        &ws,
+        &incoming,
+        &manifest,
+        false,
+        plugins::ProvenanceCheck {
+            trust: &plugins::TrustRoots::default(),
+            unsigned: plugins::Unsigned::Allow,
+        },
+    )?;
     assert_eq!(dir, ws.join("plugins/security-audit"));
     assert!(dir.join("src/skills/security-audit/SKILL.md").is_file());
     let installed = installer::list_installed_plugins(&ws);

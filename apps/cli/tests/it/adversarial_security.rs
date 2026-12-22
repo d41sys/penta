@@ -15,6 +15,20 @@ use policy::{
 use protect::{AgentVaultBroker, AgentVaultError, AuthRole};
 use serde_json::json;
 
+/// No trusted keys and unsigned content allowed: these tests are about the archive checks.
+fn unsigned(sha256: &str) -> plugins::ExpectedArtifact<'_> {
+    static NO_KEYS: std::sync::LazyLock<plugins::TrustRoots> =
+        std::sync::LazyLock::new(plugins::TrustRoots::default);
+    plugins::ExpectedArtifact {
+        sha256,
+        signature: None,
+        check: plugins::ProvenanceCheck {
+            trust: &NO_KEYS,
+            unsigned: plugins::Unsigned::Allow,
+        },
+    }
+}
+
 #[test]
 fn adversarial_ssrf_variants_are_blocked() {
     let policy = ScopePolicy::new(vec!["*.target.example".to_string()], vec![], false);
@@ -560,7 +574,7 @@ async fn adversarial_archive_bombs_and_backslash_zip_slip_blocked()
     assert!(matches!(
         install_artifact_from_url(
             "http://untrusted.example/tool.tar.gz",
-            "0000000000000000000000000000000000000000000000000000000000000000",
+            unsigned("0000000000000000000000000000000000000000000000000000000000000000"),
             &dir.join("dl"),
             "tool"
         )

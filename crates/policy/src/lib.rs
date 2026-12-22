@@ -44,10 +44,10 @@ pub use risk::{
     score_command_risk,
 };
 pub use sandbox::{
-    OutputCallback, OutputStream, SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile,
-    StreamedOutcome, clean_stream_line, detect_sandbox_backend, is_invisible_format_char,
-    loopback_proxy_port, proxy_only_enforced, render_macos_seatbelt_profile, run_sandboxed_command,
-    run_sandboxed_command_streaming,
+    ConfinementCapability, OutputCallback, OutputStream, SandboxBackend, SandboxError,
+    SandboxOutcome, SandboxProfile, StreamedOutcome, clean_stream_line, detect_sandbox_backend,
+    is_invisible_format_char, is_presentation_selector, loopback_proxy_port, proxy_only_enforced,
+    render_macos_seatbelt_profile, run_sandboxed_command, run_sandboxed_command_streaming,
 };
 pub use scope::{
     ActionRisk, CanonicalPath, MAX_SCOPE_PATH_BYTES, PathNormalizationError, PolicyDecision,

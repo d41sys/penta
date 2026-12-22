@@ -19,7 +19,9 @@ use domain::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
     HypothesisRecord, LlmTurnRecord, TrafficSearchHit, WorkspaceStore,
 };
+use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_tool_pin};
 use plugins::mcp_http::RemoteMcpServerConfig;
+use plugins::{AdmissionError, Admissions};
 use policy::{
     ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision, ScopePolicy,
     StreamedOutcome, frame_untrusted_output, generate_run_nonce,
@@ -31,7 +33,6 @@ use proxy::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
@@ -46,7 +47,7 @@ use crate::llm::{
 };
 use crate::pool::{AgentStreamChunk, PoolTurnTelemetry, StreamCallback, stream_http_completion};
 use crate::proof_gate::{GateContext, GateError, GateOutcome, parse_submission, submit_finding};
-use crate::skills::list_playbook_skills;
+use crate::skills::{list_playbook_skills, screen_playbook_skills};
 use crate::tool_args;
 use crate::verifier::ProxyRoute;
 
@@ -825,10 +826,18 @@ fn build_selected_skills_block(
         return String::new();
     }
     let mut out = String::new();
-    for skill in list_playbook_skills(workspace_dir)
-        .into_iter()
-        .filter(|s| ids.contains(&s.id))
-    {
+    for screened in screen_playbook_skills(workspace_dir) {
+        let skill = screened.skill;
+        if !ids.contains(&skill.id) {
+            continue;
+        }
+        if screened.blocked.is_some() {
+            out.push_str(&format!(
+                "\nThe selected playbook '{}' was not loaded: Penta's screening blocked it. Tell the operator.\n",
+                skill.id
+            ));
+            continue;
+        }
         // Scrubbed before it is cut, here and below: a cut can leave half of a secret.
         let markdown = scrubber.scrub(skill.markdown.trim());
         let body = truncate_utf8_bytes(&markdown, MAX_SELECTED_SKILL_BYTES);
@@ -2407,10 +2416,10 @@ fn list_plugins(workspace_dir: Option<&Path>) -> ToolOutput {
     let Some(ws) = workspace_dir else {
         return ToolOutput::plain(NO_WORKSPACE.to_string());
     };
-    let lines: Vec<String> = plugins::installer::list_installed_plugins(ws)
+    let lines: Vec<String> = plugins::actions::list_installed(ws)
         .into_iter()
         .map(|entry| match entry {
-            Ok((m, _)) => {
+            Ok(m) => {
                 let actions: Vec<&str> = m.actions.iter().map(|a| a.name.as_str()).collect();
                 let runs = if plugins::actions::runs_headless(&m) {
                     "runs here"
@@ -2424,7 +2433,7 @@ fn list_plugins(workspace_dir: Option<&Path>) -> ToolOutput {
                     actions.join(", ")
                 )
             }
-            Err((name, e)) => format!("{name}: does not load ({e})"),
+            Err((name, why)) => format!("{name}: {why}"),
         })
         .collect();
     if lines.is_empty() {
@@ -2442,41 +2451,7 @@ fn describe_plugin(workspace_dir: Option<&Path>, args: &Value) -> ToolOutput {
         Ok(loaded) => loaded,
         Err(e) => return ToolOutput::plain(format!("error: {e}")),
     };
-    let mut text = format!(
-        "{} {} (tier {}, {})\n{}\n\nActions:\n",
-        manifest.name,
-        manifest.version,
-        manifest.runtime.tier,
-        if plugins::actions::runs_headless(&manifest) {
-            "runs here"
-        } else {
-            "desktop app only"
-        },
-        manifest.summary
-    );
-    for action in &manifest.actions {
-        text.push_str(&format!(
-            "- {} [{:?}]: {}\n",
-            action.name, action.risk, action.description
-        ));
-        for (name, param) in &action.params {
-            text.push_str(&format!(
-                "  - {name}: {}{}{}{}\n",
-                param.param_type,
-                if param.required { ", required" } else { "" },
-                if param.values.is_empty() {
-                    String::new()
-                } else {
-                    format!(", one of {}", param.values.join("|"))
-                },
-                param
-                    .description
-                    .as_deref()
-                    .map(|d| format!(" - {d}"))
-                    .unwrap_or_default()
-            ));
-        }
-    }
+    let mut text = plugins::actions::describe(&manifest);
     text.push_str("\nGuide:\n");
     text.push_str(clip_bytes(&guide, MAX_PLUGIN_TEXT_BYTES));
     if guide.len() > MAX_PLUGIN_TEXT_BYTES {
@@ -2532,14 +2507,18 @@ async fn run_plugin_action(
     };
     match finished {
         Ok((command, StreamedOutcome::Exited(o))) => {
-            let mut output = format!("stdout:\n{}", clip_bytes(&o.stdout, MAX_PLUGIN_TEXT_BYTES));
+            // The command line is the plugin author's text, so it goes inside the frame.
+            let mut output = format!(
+                "command={command}\nstdout:\n{}",
+                clip_bytes(&o.stdout, MAX_PLUGIN_TEXT_BYTES)
+            );
             if !o.stderr.trim().is_empty() {
                 output.push_str("\nstderr:\n");
                 output.push_str(clip_bytes(&o.stderr, MAX_PLUGIN_TEXT_BYTES));
             }
             ToolOutput {
                 head: format!(
-                    "command={command} exit_code={} duration_ms={} output_truncated={}",
+                    "exit_code={} duration_ms={} output_truncated={}",
                     o.exit_code,
                     o.duration_ms,
                     o.truncated
@@ -2550,9 +2529,11 @@ async fn run_plugin_action(
                 trusted: false,
             }
         }
-        Ok((command, StreamedOutcome::Cancelled { duration_ms })) => ToolOutput::plain(format!(
-            "command={command} cancelled after {duration_ms} ms"
-        )),
+        Ok((command, StreamedOutcome::Cancelled { duration_ms })) => ToolOutput {
+            head: format!("cancelled after {duration_ms} ms"),
+            framed: Some(("plugin_output", format!("command={command}"))),
+            trusted: false,
+        },
         Err(e) => ToolOutput::framed("tool_error", format!("run_plugin_action error: {e}")),
     }
 }
@@ -3259,6 +3240,12 @@ pub enum RemoteMcpError {
     Transport(String),
     #[error("remote MCP protocol error: {0}")]
     Protocol(String),
+    /// The server or tool is not approved, or changed since approval.
+    #[error(transparent)]
+    Refused(#[from] McpError),
+    /// Screening blocked the tool's metadata.
+    #[error(transparent)]
+    Blocked(#[from] AdmissionError),
 }
 
 fn default_remote_mcp_timeout_secs() -> u64 {
@@ -3421,8 +3408,7 @@ impl RemoteMcpToolPin {
         let server_name = server_name.into();
         let tool_name = tool_name.into();
         let description = description.into();
-        let canonical_sha256 =
-            compute_remote_mcp_tool_pin_sha256(&tool_name, &description, &input_schema);
+        let canonical_sha256 = compute_mcp_tool_pin(&tool_name, &description, &input_schema);
         Self {
             server_name,
             tool_name,
@@ -3440,11 +3426,8 @@ impl RemoteMcpToolPin {
 
     /// Recomputes the canonical SHA-256 digest and fails closed with `RugPullDetected` on any drift.
     pub fn verify_integrity(&self) -> Result<(), RemoteMcpError> {
-        let actual_sha256 = compute_remote_mcp_tool_pin_sha256(
-            &self.tool_name,
-            &self.description,
-            &self.input_schema,
-        );
+        let actual_sha256 =
+            compute_mcp_tool_pin(&self.tool_name, &self.description, &self.input_schema);
         if actual_sha256 != self.canonical_sha256 {
             return Err(RemoteMcpError::RugPullDetected {
                 qualified_name: self.qualified_name(),
@@ -3453,58 +3436,6 @@ impl RemoteMcpToolPin {
             });
         }
         Ok(())
-    }
-}
-
-/// Compute a deterministic SHA-256 hex digest over `(tool_name, description, canonicalized input_schema)`.
-#[must_use]
-pub fn compute_remote_mcp_tool_pin_sha256(
-    tool_name: &str,
-    description: &str,
-    input_schema: &Value,
-) -> String {
-    let mut canonical = String::new();
-    canonical.push_str("{\"description\":");
-    canonical.push_str(&serde_json::to_string(description).unwrap_or_else(|_| "\"\"".to_string()));
-    canonical.push_str(",\"input_schema\":");
-    canonicalize_json_into(input_schema, &mut canonical);
-    canonical.push_str(",\"tool_name\":");
-    canonical.push_str(&serde_json::to_string(tool_name).unwrap_or_else(|_| "\"\"".to_string()));
-    canonical.push('}');
-
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-fn canonicalize_json_into(value: &Value, out: &mut String) {
-    match value {
-        Value::Object(map) => {
-            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            out.push('{');
-            for (idx, (k, v)) in sorted.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
-                out.push(':');
-                canonicalize_json_into(v, out);
-            }
-            out.push('}');
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                canonicalize_json_into(item, out);
-            }
-            out.push(']');
-        }
-        primitive => {
-            out.push_str(&serde_json::to_string(primitive).unwrap_or_else(|_| "null".to_string()));
-        }
     }
 }
 
@@ -3575,12 +3506,18 @@ pub struct RemoteMcpInvocationResult {
 pub struct RemoteMcpRegistry {
     endpoints: BTreeMap<String, RemoteMcpEndpointConfig>,
     pins: BTreeMap<String, RemoteMcpToolPin>,
+    admissions: Admissions,
 }
 
 impl RemoteMcpRegistry {
+    /// An empty registry that admits only what `admissions` (the workspace's saved approvals)
+    /// approves.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(admissions: Admissions) -> Self {
+        Self {
+            admissions,
+            ..Self::default()
+        }
     }
 
     #[must_use]
@@ -3631,6 +3568,16 @@ impl RemoteMcpRegistry {
             .collect()
     }
 
+    /// Record the operator's approval of `config`'s server with the tools they were shown.
+    pub fn approve(&mut self, config: &RemoteMcpEndpointConfig, tools: &[RemoteMcpToolPin]) {
+        self.admissions.mcp.approve(
+            &McpServerIdentity::http(&config.server_name, &config.endpoint_url),
+            tools
+                .iter()
+                .map(|p| (p.tool_name.as_str(), p.canonical_sha256.as_str())),
+        );
+    }
+
     /// Register pre-computed pinned tools for an endpoint after verifying integrity and uniqueness.
     pub fn register_remote_mcp_tools(
         &mut self,
@@ -3667,6 +3614,17 @@ impl RemoteMcpRegistry {
                 ));
             }
             pin.verify_integrity()?;
+            McpToolDescriptor::from_raw(
+                pin.tool_name.clone(),
+                pin.description.clone(),
+                pin.input_schema.clone(),
+            )
+            .admit(&self.admissions)?;
+            self.admissions.mcp.verify(
+                &McpServerIdentity::http(&config.server_name, &config.endpoint_url),
+                &pin.tool_name,
+                &pin.canonical_sha256,
+            )?;
             let qualified = pin.qualified_name();
             if !seen_in_batch.insert(qualified.clone()) || self.pins.contains_key(&qualified) {
                 return Err(RemoteMcpError::DuplicateToolPin {
@@ -3682,22 +3640,34 @@ impl RemoteMcpRegistry {
         Ok(())
     }
 
-    /// Discover tools from a remote MCP HTTP server, enforce `ScopePolicy::evaluate_url` fail-closed
-    /// before dialing, validate tool count (`<= 128`), pin canonical SHA-256 hashes, and reject
-    /// duplicate/conflicting tool pins.
+    /// Discover tools from a remote MCP HTTP server and register them; every one must already
+    /// be approved. A server the operator has not seen yet goes through
+    /// [`Self::discover_remote_mcp_tools`] and their approval first.
     pub async fn discover_and_pin_remote_mcp_tools(
         &mut self,
         config: RemoteMcpEndpointConfig,
         policy: &ScopePolicy,
     ) -> Result<Vec<RemoteMcpToolPin>, RemoteMcpError> {
-        validate_endpoint_config(&config)?;
+        let pins = Self::discover_remote_mcp_tools(&config, policy).await?;
+        self.register_remote_mcp_tools(config, pins.clone())?;
+        Ok(pins)
+    }
+
+    /// Discover tools from a remote MCP HTTP server, enforce `ScopePolicy::evaluate_url` fail-closed
+    /// before dialing, validate tool count (`<= 128`), compute canonical SHA-256 hashes, and reject
+    /// duplicate tool names. Registers nothing.
+    pub async fn discover_remote_mcp_tools(
+        config: &RemoteMcpEndpointConfig,
+        policy: &ScopePolicy,
+    ) -> Result<Vec<RemoteMcpToolPin>, RemoteMcpError> {
+        validate_endpoint_config(config)?;
         enforce_scope_policy_url(policy, &config.endpoint_url, ActionRisk::Passive)?;
 
-        let mut session = open_pinned_mcp_session(&config, policy, ActionRisk::Passive).await?;
-        let discovered = list_remote_mcp_tools_in_session(&mut session, &config).await?;
+        let mut session = open_pinned_mcp_session(config, policy, ActionRisk::Passive).await?;
+        let discovered = list_remote_mcp_tools_in_session(&mut session, config).await?;
         if discovered.len() > MAX_REMOTE_MCP_TOOLS {
             return Err(RemoteMcpError::ToolLimitExceeded {
-                server_name: config.server_name,
+                server_name: config.server_name.clone(),
                 count: discovered.len(),
                 max: MAX_REMOTE_MCP_TOOLS,
             });
@@ -3710,7 +3680,7 @@ impl RemoteMcpRegistry {
                 continue;
             }
             let qualified = qualified_remote_mcp_tool_name(&config.server_name, &tool.name);
-            if !seen_names.insert(qualified.clone()) || self.pins.contains_key(&qualified) {
+            if !seen_names.insert(qualified.clone()) {
                 return Err(RemoteMcpError::DuplicateToolPin {
                     qualified_name: qualified,
                 });
@@ -3725,7 +3695,6 @@ impl RemoteMcpRegistry {
             ));
         }
 
-        self.register_remote_mcp_tools(config, pins.clone())?;
         Ok(pins)
     }
 
@@ -3812,7 +3781,15 @@ impl RemoteMcpRegistry {
                 expected_sha256: pin.canonical_sha256.clone(),
                 actual_sha256: "<missing>".to_string(),
             })?;
-        let live_sha256 = compute_remote_mcp_tool_pin_sha256(
+        // Screen what the server says now before comparing it: poisoned metadata is reported
+        // as blocked, not only as changed.
+        McpToolDescriptor::from_raw(
+            live_tool.name.clone(),
+            live_tool.description.clone(),
+            live_tool.input_schema.clone(),
+        )
+        .admit(&self.admissions)?;
+        let live_sha256 = compute_mcp_tool_pin(
             &live_tool.name,
             &live_tool.description,
             &live_tool.input_schema,
@@ -3908,7 +3885,7 @@ impl AutonomousAgent {
         Self {
             config,
             options: AutonomousRunOptions::default(),
-            remote_mcp: RemoteMcpRegistry::new(),
+            remote_mcp: RemoteMcpRegistry::default(),
         }
     }
 

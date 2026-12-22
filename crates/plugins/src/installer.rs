@@ -22,6 +22,9 @@ use url::{Host, Url};
 
 use crate::luau::run_sandboxed_parser;
 use crate::manifest::PluginManifest;
+use crate::provenance::{
+    self, Content, PluginSignature, Provenance, ProvenanceCheck, ProvenanceError, TrustRoots,
+};
 use crate::registry::{PluginRegistry, RegistryError, verify_sha256};
 use crate::runner::{RunnerError, render_and_gate_action_args};
 
@@ -167,6 +170,16 @@ pub enum InstallError {
     AlreadyInstalled(String),
     #[error("'{0}' is not a plugin id")]
     InvalidPluginId(String),
+    #[error(transparent)]
+    Provenance(#[from] ProvenanceError),
+}
+
+/// What a downloaded artifact has to be: these bytes, from a signer the gate accepts.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedArtifact<'a> {
+    pub sha256: &'a str,
+    pub signature: Option<&'a PluginSignature>,
+    pub check: ProvenanceCheck<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,13 +269,13 @@ impl ArtifactDownloadPolicy {
 /// before SHA-256 verification and bounded archive extraction.
 pub async fn install_artifact_from_url(
     url: &str,
-    expected_sha256: &str,
+    expected: ExpectedArtifact<'_>,
     dest_dir: &Path,
     entrypoint_name: &str,
 ) -> Result<InstalledArtifact, InstallError> {
     install_artifact_from_url_with_policy(
         url,
-        expected_sha256,
+        expected,
         dest_dir,
         entrypoint_name,
         ArtifactDownloadPolicy::strict(),
@@ -276,7 +289,7 @@ pub async fn install_artifact_from_url(
 /// is intended only for local test harnesses.
 pub async fn install_artifact_from_url_with_policy(
     url: &str,
-    expected_sha256: &str,
+    expected: ExpectedArtifact<'_>,
     dest_dir: &Path,
     entrypoint_name: &str,
     download_policy: ArtifactDownloadPolicy,
@@ -284,7 +297,7 @@ pub async fn install_artifact_from_url_with_policy(
     install_artifact_from_url_with_progress(
         entrypoint_name,
         url,
-        expected_sha256,
+        expected,
         dest_dir,
         entrypoint_name,
         download_policy,
@@ -298,7 +311,7 @@ pub async fn install_artifact_from_url_with_policy(
 pub async fn install_artifact_from_url_with_progress(
     plugin_id: &str,
     url: &str,
-    expected_sha256: &str,
+    expected: ExpectedArtifact<'_>,
     dest_dir: &Path,
     entrypoint_name: &str,
     download_policy: ArtifactDownloadPolicy,
@@ -324,7 +337,7 @@ pub async fn install_artifact_from_url_with_progress(
         plugin_id,
         &source_name,
         &bytes,
-        expected_sha256,
+        expected,
         dest_dir,
         entrypoint_name,
         bus,
@@ -704,7 +717,20 @@ fn ensure_no_symlinks_in_existing_tree(root: &Path) -> Result<(), InstallError> 
     Ok(())
 }
 
-fn commit_staging_tree(staging_root: &Path, dest_dir: &Path) -> Result<(), InstallError> {
+/// Publish the unpacked artifact into `dest_dir`. The provenance gate runs first: nothing is
+/// created when it refuses.
+fn commit_staging_tree(
+    staging_root: &Path,
+    dest_dir: &Path,
+    expected: ExpectedArtifact<'_>,
+) -> Result<(), InstallError> {
+    let found = provenance::inspect(
+        Content::Artifact,
+        &expected.sha256.trim().to_ascii_lowercase(),
+        expected.signature,
+        expected.check.trust,
+    )?;
+    provenance::require(found, expected.check.unsigned)?;
     fs::create_dir_all(dest_dir)?;
     let mut stack = vec![PathBuf::new()];
     while let Some(rel_dir) = stack.pop() {
@@ -744,7 +770,7 @@ fn commit_staging_tree(staging_root: &Path, dest_dir: &Path) -> Result<(), Insta
 pub fn install_artifact_bytes(
     source_name: &str,
     bytes: &[u8],
-    expected_sha256: &str,
+    expected: ExpectedArtifact<'_>,
     dest_dir: &Path,
     entrypoint_name: &str,
 ) -> Result<InstalledArtifact, InstallError> {
@@ -752,7 +778,7 @@ pub fn install_artifact_bytes(
         entrypoint_name,
         source_name,
         bytes,
-        expected_sha256,
+        expected,
         dest_dir,
         entrypoint_name,
         None,
@@ -766,14 +792,14 @@ pub fn install_artifact_bytes_with_progress(
     plugin_id: &str,
     source_name: &str,
     bytes: &[u8],
-    expected_sha256: &str,
+    expected: ExpectedArtifact<'_>,
     dest_dir: &Path,
     entrypoint_name: &str,
     bus: Option<&EventBus>,
 ) -> Result<InstalledArtifact, InstallError> {
     emit_install_progress(bus, plugin_id, InstallProgressStage::VerifyingSha256);
 
-    if let Err(err) = verify_sha256(bytes, expected_sha256) {
+    if let Err(err) = verify_sha256(bytes, expected.sha256) {
         let install_err = InstallError::Checksum(err);
         emit_install_progress(
             bus,
@@ -789,7 +815,7 @@ pub fn install_artifact_bytes_with_progress(
         plugin_id,
         source_name,
         bytes,
-        expected_sha256,
+        expected,
         dest_dir,
         entrypoint_name,
         bus,
@@ -810,7 +836,7 @@ fn install_verified_bytes_staged(
     plugin_id: &str,
     source_name: &str,
     bytes: &[u8],
-    expected_sha256: &str,
+    expected: ExpectedArtifact<'_>,
     dest_dir: &Path,
     entrypoint_name: &str,
     bus: Option<&EventBus>,
@@ -841,7 +867,7 @@ fn install_verified_bytes_staged(
 
     let _staged_entrypoint = find_entrypoint(staging.path(), entrypoint_name)?;
 
-    commit_staging_tree(staging.path(), dest_dir)?;
+    commit_staging_tree(staging.path(), dest_dir, expected)?;
     drop(staging);
 
     let entrypoint_path = find_entrypoint(dest_dir, entrypoint_name)?;
@@ -851,7 +877,7 @@ fn install_verified_bytes_staged(
 
     Ok(InstalledArtifact {
         entrypoint_path,
-        sha256: expected_sha256.trim().to_ascii_lowercase(),
+        sha256: expected.sha256.trim().to_ascii_lowercase(),
         bytes_downloaded: bytes.len(),
     })
 }
@@ -861,6 +887,7 @@ pub async fn install_plugin_from_manifest(
     manifest: &PluginManifest,
     dest_dir: &Path,
     bus: Option<&EventBus>,
+    check: ProvenanceCheck<'_>,
 ) -> Result<InstalledArtifact, InstallError> {
     let bin = manifest
         .runtime
@@ -876,7 +903,11 @@ pub async fn install_plugin_from_manifest(
     let installed = install_artifact_from_url_with_progress(
         &manifest.id,
         &artifact.url,
-        &artifact.sha256,
+        ExpectedArtifact {
+            sha256: &artifact.sha256,
+            signature: artifact.signature.as_ref(),
+            check,
+        },
         dest_dir,
         &bin.entrypoint,
         ArtifactDownloadPolicy::strict(),
@@ -1212,6 +1243,15 @@ pub struct IncomingInstall {
     pub rel: String,
     /// Canonical absolute path.
     pub dir: PathBuf,
+    /// What [`clone_git_source`] checked out into `src/`.
+    pub checkout: Option<Checkout>,
+}
+
+/// A pinned Git checkout as it was fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkout {
+    pub commit: String,
+    pub tree_sha256: String,
 }
 
 /// Create an empty staging directory in the workspace plugin area.
@@ -1224,11 +1264,15 @@ pub fn stage_install(workspace: &Path) -> Result<IncomingInstall, InstallError> 
         .unwrap_or(0);
     let seq = INCOMING_COUNTER.fetch_add(1, Ordering::Relaxed);
     let rel = format!("plugins/.incoming-{}-{seq}-{nanos}", std::process::id());
-    root.write_bytes(format!("{rel}/.penta-incoming"), b"")
+    root.write_bytes(format!("{rel}/{}", provenance::STAGING_MARKER), b"")
         .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
     let dir = crate::runner::confine_dir(workspace, &workspace.join(&rel))
         .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
-    Ok(IncomingInstall { rel, dir })
+    Ok(IncomingInstall {
+        rel,
+        dir,
+        checkout: None,
+    })
 }
 
 /// Most entries [`plugin_tree_digest`] walks before it gives up on a plugin folder.
@@ -1340,7 +1384,7 @@ pub fn discard_incoming(workspace: &Path, incoming: &IncomingInstall) {
     }
 }
 
-/// Copy a plugin bundle's `plugin.yaml` and guide into the staging directory.
+/// Copy a plugin bundle's `plugin.yaml`, guide and signature into the staging directory.
 pub fn stage_bundle_files(
     incoming: &IncomingInstall,
     bundle_dir: &Path,
@@ -1354,6 +1398,11 @@ pub fn stage_bundle_files(
         fs::create_dir_all(parent)?;
     }
     write_new_file(&guide_path, guide.as_bytes())?;
+    if let Some(signature) = provenance::read_signature(bundle_dir)? {
+        let json = serde_json::to_vec_pretty(&signature)
+            .map_err(|e| InstallError::Archive(e.to_string()))?;
+        write_new_file(&incoming.dir.join(provenance::SIGNATURE_FILE), &json)?;
+    }
     Ok(manifest)
 }
 
@@ -1435,7 +1484,7 @@ fn git_failure_words(step: &[String], exit_code: i32, detail: &str) -> String {
 /// env cleared, writes confined to the checkout, no hooks, symlinks checked out as plain files.
 /// The checked-out commit must equal the pinned one; `.git` is removed afterwards.
 pub async fn clone_git_source(
-    incoming: &IncomingInstall,
+    incoming: &mut IncomingInstall,
     source: &crate::manifest::GitSource,
 ) -> Result<String, InstallError> {
     crate::manifest::validate_git_source(source).map_err(InstallError::InsecureUrl)?;
@@ -1484,6 +1533,10 @@ pub async fn clone_git_source(
         fs::remove_dir_all(&git_dir)?;
     }
     ensure_no_symlinks_in_existing_tree(&src)?;
+    incoming.checkout = Some(Checkout {
+        commit: head.clone(),
+        tree_sha256: provenance::tree_digest(&src, None)?,
+    });
     Ok(head)
 }
 
@@ -1706,30 +1759,74 @@ fn synthesize_skill_manifest(
     Ok(manifest)
 }
 
-/// Write `manifest` as the staged `plugin.yaml` and move the staging directory to
-/// `plugins/<id>`. An earlier install of the same id is refused with
-/// [`InstallError::AlreadyInstalled`] unless `replace` (the operator confirmed); it is then
-/// swapped out and kept until the new one is in place, so a failed move loses nothing.
-/// Returns the plugin directory.
+/// Who signed the staged install, as the install dialog shows before [`finalize_install`].
+/// The signed files are everything staged; a checkout that is still as fetched, at the commit
+/// `manifest` names, is held by that commit instead.
+pub fn inspect_staged(
+    incoming: &IncomingInstall,
+    manifest: &PluginManifest,
+    trust: &TrustRoots,
+) -> Result<Provenance, ProvenanceError> {
+    let pinned = match (&incoming.checkout, &manifest.source) {
+        (Some(checkout), Some(source)) if checkout.commit == source.commit => {
+            provenance::tree_digest(&incoming.dir.join("src"), None)? == checkout.tree_sha256
+        }
+        _ => false,
+    };
+    let digest = provenance::tree_digest(&incoming.dir, pinned.then_some("src"))?;
+    let signature = provenance::read_signature(&incoming.dir)?;
+    let found = provenance::inspect(Content::Bundle, &digest, signature.as_ref(), trust)?;
+    // A signed install keeps its own `plugin.yaml`: it must say what the operator was shown.
+    if matches!(found, Provenance::Signed { .. }) {
+        let (staged, _) = PluginManifest::load_from_dir(&incoming.dir)
+            .map_err(|e| ProvenanceError::Malformed(e.to_string()))?;
+        if staged.digest() != manifest.digest() {
+            return Err(ProvenanceError::DigestMismatch {
+                expected: staged.digest(),
+                actual: manifest.digest(),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Move the staging directory to `plugins/<id>`. The provenance gate runs first, and a staged
+/// install it refuses is removed. An unsigned install gets `manifest` written as its
+/// `plugin.yaml`; a signed one keeps the file that was signed. An earlier install of the same
+/// id is refused with [`InstallError::AlreadyInstalled`] unless `replace` (the operator
+/// confirmed); it is then swapped out and kept until the new one is in place, so a failed move
+/// loses nothing. Returns the plugin directory.
 pub fn finalize_install(
     workspace: &Path,
     incoming: &IncomingInstall,
     manifest: &PluginManifest,
     replace: bool,
+    check: ProvenanceCheck<'_>,
 ) -> Result<PathBuf, InstallError> {
     manifest
         .validate()
         .map_err(|e| InstallError::Archive(e.to_string()))?;
-    let yaml =
-        serde_yaml_ng::to_string(manifest).map_err(|e| InstallError::Archive(e.to_string()))?;
     let staged = crate::runner::confine_dir(workspace, &incoming.dir)
         .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
-    let yaml_path = staged.join("plugin.yaml");
-    if fs::symlink_metadata(&yaml_path).is_ok() {
-        fs::remove_file(&yaml_path)?;
+    let found = inspect_staged(incoming, manifest, check.trust)
+        .and_then(|found| provenance::require(found, check.unsigned));
+    let found = match found {
+        Ok(found) => found,
+        Err(e) => {
+            discard_incoming(workspace, incoming);
+            return Err(e.into());
+        }
+    };
+    if found == Provenance::Unsigned {
+        let yaml =
+            serde_yaml_ng::to_string(manifest).map_err(|e| InstallError::Archive(e.to_string()))?;
+        let yaml_path = staged.join("plugin.yaml");
+        if fs::symlink_metadata(&yaml_path).is_ok() {
+            fs::remove_file(&yaml_path)?;
+        }
+        write_new_file(&yaml_path, yaml.as_bytes())?;
     }
-    write_new_file(&yaml_path, yaml.as_bytes())?;
-    let _ = fs::remove_file(staged.join(".penta-incoming"));
+    let _ = fs::remove_file(staged.join(provenance::STAGING_MARKER));
     let plugins = crate::runner::confine_dir(workspace, &workspace.join("plugins"))
         .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
     let target = plugins.join(&manifest.id);
@@ -1807,7 +1904,7 @@ pub fn remove_installed(workspace: &Path, id: &str) -> Result<(), InstallError> 
 }
 
 /// Every plugin installed in the workspace (`plugins/<id>/plugin.yaml`), with its guide. A
-/// directory whose manifest does not load is reported with the reason.
+/// directory whose manifest does not load, or names another id, is reported with the reason.
 #[must_use]
 pub fn list_installed_plugins(
     workspace: &Path,
@@ -1828,9 +1925,16 @@ pub fn list_installed_plugins(
     names
         .into_iter()
         .take(512)
-        .map(|name| {
-            PluginManifest::load_from_dir(plugins.join(&name)).map_err(|e| (name, e.to_string()))
-        })
+        .map(
+            |name| match PluginManifest::load_from_dir(plugins.join(&name)) {
+                Ok((manifest, guide)) if manifest.id == name => Ok((manifest, guide)),
+                Ok((manifest, _)) => {
+                    let why = format!("the folder holds the manifest of '{}'", manifest.id);
+                    Err((name, why))
+                }
+                Err(e) => Err((name, e.to_string())),
+            },
+        )
         .collect()
 }
 

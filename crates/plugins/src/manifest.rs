@@ -132,6 +132,10 @@ pub struct SuggestTriggers {
 pub struct BinaryArtifact {
     pub url: String,
     pub sha256: String,
+    /// Who signed the bytes at `url`; an artifact without one is installed only when the
+    /// caller allows unsigned content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<crate::provenance::PluginSignature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,6 +1088,22 @@ fn validate_output_glob(glob: &str) -> Result<(), String> {
 }
 
 impl PluginManifest {
+    /// Where this plugin's skill is inside its installed folder `plugin_dir`, if it has one.
+    #[must_use]
+    pub fn skill_folder(&self, plugin_dir: &Path) -> Option<std::path::PathBuf> {
+        let skill = self.runtime.skill.as_ref()?;
+        let base = if self.source.is_some() {
+            plugin_dir.join("src")
+        } else {
+            plugin_dir.to_path_buf()
+        };
+        Some(if skill.dir == "." {
+            base
+        } else {
+            base.join(&skill.dir)
+        })
+    }
+
     /// SHA-256 (hex) of the whole manifest as parsed, `source` commit included. An approval
     /// is bound to it, so any change to what runs (command, requirements, cwd, env values,
     /// parameters, outputs, risk, source) asks again.

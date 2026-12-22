@@ -1,6 +1,10 @@
-//! One action of a plugin installed in a workspace, run for a caller without a run dialog:
+//! The plugins installed in a workspace, as callers without a run dialog see and run them:
 //! `penta mcp serve` and the agent loop. Tier 2 (container) and tier 3 (host) plugins run here;
 //! tier 0 and tier 1 run from the desktop app.
+//!
+//! What a plugin's author wrote reaches a model only through [`load_installed`] and
+//! [`list_installed`], which screen it like a `SKILL.md`: a blocked plugin is neither shown nor
+//! run until the operator allows that exact text.
 //!
 //! The caller decides first whether the action may run at all (scope, passive lock, approval);
 //! [`start_action`] then checks the action's targets against scope and starts it. The run lives
@@ -8,15 +12,20 @@
 //! running: dropping the [`ActionRun`] cancels it, which stops the process or kills the
 //! container.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use policy::{ActionRisk, ScopePolicy, StreamedOutcome};
+use policy::{
+    ActionRisk, ScopePolicy, StreamedOutcome, frame_untrusted_output, generate_run_nonce,
+};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::admission::{AdmissionError, AdmissionRecords, ScreenFinding, admit, screen_text};
+use crate::installer::list_installed_plugins;
 use crate::manifest::PluginManifest;
 use crate::runner::{
     DockerClient, ParamValue, RunDirs, RunLimits, RunnerError, build_tier2_run_argv,
@@ -46,7 +55,8 @@ pub fn run_action_schema() -> Value {
     })
 }
 
-/// The manifest and guide of the plugin installed as `plugins/<plugin>` in `workspace`.
+/// The manifest and guide of the plugin installed as `plugins/<plugin>` in `workspace`,
+/// refused when screening blocks its text.
 pub fn load_installed(workspace: &Path, plugin: &str) -> Result<(PluginManifest, String), String> {
     let valid = !plugin.is_empty()
         && plugin.len() <= 96
@@ -58,15 +68,174 @@ pub fn load_installed(workspace: &Path, plugin: &str) -> Result<(PluginManifest,
         return Err(format!("'{plugin}' is not a plugin id"));
     }
     let dir = workspace.join("plugins").join(plugin);
-    let (manifest, guide) = PluginManifest::load_from_dir(&dir)
-        .map_err(|e| format!("plugin '{plugin}' is not installed in this workspace ({e})"))?;
+    let (manifest, guide) = PluginManifest::load_from_dir(&dir).map_err(|e| {
+        // The reason can quote the manifest, its command included, so it is framed.
+        format!(
+            "plugin '{plugin}' is not installed in this workspace\n{}",
+            frame_untrusted_output(
+                &generate_run_nonce(),
+                "plugin_error",
+                &screened_error(&e.to_string())
+            )
+        )
+    })?;
     if manifest.id != plugin {
         return Err(format!(
             "plugin folder '{plugin}' holds the manifest of '{}'",
-            manifest.id
+            screened_error(&manifest.id)
         ));
     }
+    admit_text(workspace, &manifest, &guide).map_err(|e| blocked_message(plugin, &e))?;
     Ok((manifest, guide))
+}
+
+/// Every plugin installed in `workspace`: its manifest, or its folder name and why a model is
+/// not shown it.
+#[must_use]
+pub fn list_installed(workspace: &Path) -> Vec<Result<PluginManifest, (String, String)>> {
+    list_installed_plugins(workspace)
+        .into_iter()
+        .map(|entry| match entry {
+            Ok((manifest, guide)) => match admit_text(workspace, &manifest, &guide) {
+                Ok(()) => Ok(manifest),
+                Err(e) => {
+                    let why = blocked_message(&manifest.id, &e);
+                    Err((manifest.id, why))
+                }
+            },
+            Err((name, e)) => Err((
+                screened_error(&name),
+                format!("does not load ({})", screened_error(&e)),
+            )),
+        })
+        .collect()
+}
+
+/// The installed plugins screening refuses, for the operator to review and allow.
+#[must_use]
+pub fn blocked_installed(workspace: &Path) -> Vec<(String, AdmissionError)> {
+    list_installed_plugins(workspace)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter_map(|(manifest, guide)| {
+            let blocked = admit_text(workspace, &manifest, &guide).err()?;
+            Some((manifest.id, blocked))
+        })
+        .collect()
+}
+
+/// What a model reads about a plugin before its guide.
+#[must_use]
+pub fn describe(manifest: &PluginManifest) -> String {
+    let mut text = format!(
+        "{} {} (tier {}, {})\n{}\n\nActions:\n",
+        manifest.name,
+        manifest.version,
+        manifest.runtime.tier,
+        if runs_headless(manifest) {
+            "runs here"
+        } else {
+            "desktop app only"
+        },
+        manifest.summary
+    );
+    for action in &manifest.actions {
+        text.push_str(&format!(
+            "- {} [{:?}]: {}\n",
+            action.name, action.risk, action.description
+        ));
+        for (name, param) in &action.params {
+            text.push_str(&format!(
+                "  - {name}: {}{}{}{}\n",
+                param.param_type,
+                if param.required { ", required" } else { "" },
+                if param.values.is_empty() {
+                    String::new()
+                } else {
+                    format!(", one of {}", param.values.join("|"))
+                },
+                param
+                    .description
+                    .as_deref()
+                    .map(|d| format!(" - {d}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    text
+}
+
+/// Screen everything of a plugin a model may read or that runs: the text it is described with,
+/// each command line as shown, every string of the manifest, and the guide. An override is
+/// bound to the whole manifest and the guide, so any change asks again. An unreadable override
+/// file allows nothing.
+fn admit_text(
+    workspace: &Path,
+    manifest: &PluginManifest,
+    guide: &str,
+) -> Result<(), AdmissionError> {
+    let mut findings = screen_text("plugin.yaml", &describe(manifest));
+    for action in &manifest.actions {
+        // A phrase split over several arguments reads whole in the command line.
+        let line: Vec<&str> = manifest
+            .host_command(action)
+            .unwrap_or_default()
+            .iter()
+            .chain(&action.args_template)
+            .map(String::as_str)
+            .collect();
+        findings.extend(screen_text("plugin.yaml", &line.join(" ")));
+    }
+    // Walked as data rather than field by field, so a field added later is screened too.
+    let fields = serde_json::to_value(manifest).unwrap_or_default();
+    screen_strings(&fields, &mut findings);
+    findings.extend(screen_text("GUIDE.md", guide));
+    let mut seen = BTreeSet::new();
+    findings.retain(|f| seen.insert(f.message.clone()));
+    let mut hasher = Sha256::new();
+    hasher.update(manifest.digest().as_bytes());
+    hasher.update([0]);
+    hasher.update(guide.as_bytes());
+    let digest = format!("plugin:{}", hex::encode(hasher.finalize()));
+    let subject = format!("plugin '{}'", manifest.id);
+    admit(&subject, &digest, &findings, &BTreeSet::new()).or_else(|_| {
+        let allowed = AdmissionRecords::for_user()
+            .and_then(|r| r.load(workspace))
+            .map(|a| a.allowed)
+            .unwrap_or_default();
+        admit(&subject, &digest, &findings, &allowed)
+    })
+}
+
+fn screen_strings(value: &Value, findings: &mut Vec<ScreenFinding>) {
+    match value {
+        Value::String(text) => findings.extend(screen_text("plugin.yaml", text)),
+        Value::Array(items) => {
+            for item in items {
+                screen_strings(item, findings);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                findings.extend(screen_text("plugin.yaml", key));
+                screen_strings(item, findings);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn blocked_message(plugin: &str, blocked: &AdmissionError) -> String {
+    format!("{blocked}; the operator can allow it with `penta skill allow plugin:{plugin}`")
+}
+
+/// An error can quote the file that caused it, so it is screened too.
+fn screened_error(text: &str) -> String {
+    let findings = screen_text("error", text);
+    match admit("", "", &findings, &BTreeSet::new()) {
+        Ok(()) => text.to_string(),
+        Err(_) => "details withheld by screening".to_string(),
+    }
 }
 
 /// Whether [`start_action`] runs this plugin's actions.

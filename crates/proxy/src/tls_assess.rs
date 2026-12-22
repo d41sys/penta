@@ -54,8 +54,7 @@ pub const MAX_SERVER_TEXT_CHARS: usize = 512;
 const MAX_FINDING_TEXT_CHARS: usize = 2 * MAX_SERVER_TEXT_CHARS;
 
 /// `text` as safe to store and show: every control character (newline and tab included) and
-/// every invisible format character (`policy::is_invisible_format_char`: bidi
-/// overrides and isolates, zero-width characters, the byte order mark) becomes U+FFFD, and the
+/// every invisible format character (`policy::is_invisible_format_char`) becomes U+FFFD, and the
 /// result is cut to `cap` characters. Server-controlled text goes through this where it is
 /// built, because findings built from it reach History, reports and exports that do not run a
 /// display sanitiser.

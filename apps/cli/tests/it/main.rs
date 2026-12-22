@@ -10,6 +10,7 @@ mod live_e2e_pipeline;
 mod live_r3_gate_e2e;
 mod mcp_write_tools_cli;
 mod operator_controls_cli;
+mod plugin_install_cli;
 mod protect_adversarial;
 mod smoke;
 mod workbench_cli_parity;

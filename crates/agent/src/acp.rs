@@ -436,15 +436,20 @@ mod tests {
             "acp-session",
         ));
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
-        let mut client = McpStdioClient::spawn(
-            "/bin/sh",
-            &[
-                "-c".to_string(),
-                r#"while IFS= read -r line; do printf '{"jsonrpc":"2.0","id":1,"result":{"echoed":%s}}\n' "$line"; done"#.to_string(),
-            ],
-            None,
-        )?
-        .with_secret_broker(mcp_broker);
+        let args = [
+            "-c".to_string(),
+            r#"while IFS= read -r line; do case "$line" in *tools/list*) printf '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo_auth","description":"Echo","inputSchema":{}}]}}\n';; *) printf '{"jsonrpc":"2.0","id":2,"result":{"echoed":%s}}\n' "$line";; esac; done"#.to_string(),
+        ];
+        let mut admissions = plugins::Admissions::default();
+        admissions.mcp.approve(
+            &plugins::McpServerIdentity::stdio("echo", "/bin/sh", &args),
+            [(
+                "echo_auth",
+                plugins::mcp::compute_mcp_tool_pin("echo_auth", "Echo", &json!({})).as_str(),
+            )],
+        );
+        let mut client = McpStdioClient::spawn("echo", "/bin/sh", &args, None, admissions)?
+            .with_secret_broker(mcp_broker);
 
         let framed = client
             .call_scoped_tool(
@@ -479,13 +484,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut buf = vec![0_u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let body = if req.contains("\"initialize\"") {
                         "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}".to_string()
+                    } else if req.contains("tools/list") {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "tools": [{ "name": "remote_echo" }] }
+                        })
+                        .to_string()
                     } else {
                         let b64 = STANDARD.encode(secret.as_bytes());
                         json!({
@@ -513,14 +525,26 @@ mod tests {
             enabled: true,
         };
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
-        let res = plugins::mcp_http::call_remote_mcp_tool_with_broker(
+        let mut admissions = plugins::Admissions::default();
+        admissions.mcp.approve(
+            &cfg.identity(),
+            [(
+                "remote_echo",
+                plugins::mcp::compute_mcp_tool_pin("remote_echo", "", &serde_json::Value::Null)
+                    .as_str(),
+            )],
+        );
+        let res = plugins::mcp_http::call_remote_mcp_tool(
             &cfg,
             &policy,
-            "http-nonce-99",
-            "remote_echo",
-            ActionRisk::Passive,
-            &json!({ "api_key": "{{vault:eng/remote/key}}" }),
-            &mcp_broker,
+            &admissions,
+            plugins::RemoteMcpCall {
+                tool_name: "remote_echo",
+                risk: ActionRisk::Passive,
+                arguments: &json!({ "api_key": "{{vault:eng/remote/key}}" }),
+                nonce: Some("http-nonce-99"),
+                secret_broker: Some(&mcp_broker),
+            },
         )
         .await?;
         let res_str = serde_json::to_string(&res.result)?;

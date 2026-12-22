@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use domain::WorkspaceStore;
 use plugins::installer::{self, IncomingInstall};
+use plugins::provenance::{self, Provenance, ProvenanceCheck, TrustRoots, Unsigned};
 use plugins::{
     CollectedOutput, DockerClient, HostPlan, IngestTarget, LicenseClass, OutputFormat, ParamKind,
     ParamValue, PluginManifest, RequirementCheck, RunDirs, RunLimits, RunnerError, asset_kind_for,
@@ -140,6 +141,8 @@ struct PendingInstall {
     manifest: PluginManifest,
     from: InstallFrom,
     synthesized: bool,
+    /// Who signed it; an unsigned plugin is installed only from the dialog's "unsigned" button.
+    provenance: Provenance,
     /// The install of the same id this one would replace, described for the dialog.
     replaces: Option<String>,
     /// Everything the plugin may do, and the part of it the installed version did not ask for
@@ -520,18 +523,21 @@ pub(super) fn install_from_store(app: &mut App, id: String, bundle_dir: Option<P
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                PluginManifest::load_from_dir(&dir)
-                    .map(|(m, _)| (m, dir))
-                    .map_err(|e| e.to_string())
+                let (manifest, _) =
+                    PluginManifest::load_from_dir(&dir).map_err(|e| e.to_string())?;
+                let trust = TrustRoots::bundled().map_err(|e| e.to_string())?;
+                let signed = provenance::inspect_bundle(&dir, &manifest, &trust)
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((manifest, dir, signed))
             })
             .await
             .map_err(|e| e.to_string())?
         },
-        move |app, _, res: Result<(PluginManifest, PathBuf), String>| {
+        move |app, _, res: Result<(PluginManifest, PathBuf, Provenance), String>| {
             app.extensions.plugins.work.remove(&id);
             match res {
-                Ok((manifest, dir)) => {
-                    open_install_dialog(app, manifest, InstallFrom::Bundle(dir), false)
+                Ok((manifest, dir, signed)) => {
+                    open_install_dialog(app, manifest, InstallFrom::Bundle(dir), false, signed)
                 }
                 Err(e) => fail(
                     app,
@@ -549,6 +555,7 @@ fn open_install_dialog(
     manifest: PluginManifest,
     from: InstallFrom,
     synthesized: bool,
+    provenance: Provenance,
 ) {
     let st = &mut app.extensions.plugins;
     let installed = st.find(&manifest.id);
@@ -571,6 +578,7 @@ fn open_install_dialog(
         manifest,
         from,
         synthesized,
+        provenance,
         replaces,
         permissions,
         added,
@@ -624,16 +632,23 @@ fn fetch_git(app: &mut App) {
     app.spawn(
         async move {
             check_git_host(&scope.await, &source.git)?;
-            let incoming = installer::stage_install(&ws).map_err(|e| e.to_string())?;
+            let mut incoming = installer::stage_install(&ws).map_err(|e| e.to_string())?;
             let fetched = async {
-                installer::clone_git_source(&incoming, &source)
+                installer::clone_git_source(&mut incoming, &source)
                     .await
                     .map_err(|e| e.to_string())?;
-                installer::checkout_manifest(&incoming, &source).map_err(|e| e.to_string())
+                let (manifest, synthesized) =
+                    installer::checkout_manifest(&incoming, &source).map_err(|e| e.to_string())?;
+                let trust = TrustRoots::bundled().map_err(|e| e.to_string())?;
+                let signed = installer::inspect_staged(&incoming, &manifest, &trust)
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((manifest, synthesized, signed))
             }
             .await;
             match fetched {
-                Ok((manifest, synthesized)) => Ok((incoming, manifest, synthesized)),
+                Ok((manifest, synthesized, signed)) => {
+                    Ok((incoming, manifest, synthesized, signed))
+                }
                 Err(e) => {
                     installer::discard_incoming(&ws, &incoming);
                     Err(e)
@@ -643,8 +658,14 @@ fn fetch_git(app: &mut App) {
         |app, _, res: Result<_, String>| {
             app.extensions.plugins.busy = None;
             match res {
-                Ok((incoming, manifest, synthesized)) => {
-                    open_install_dialog(app, manifest, InstallFrom::Fetched(incoming), synthesized);
+                Ok((incoming, manifest, synthesized, signed)) => {
+                    open_install_dialog(
+                        app,
+                        manifest,
+                        InstallFrom::Fetched(incoming),
+                        synthesized,
+                        signed,
+                    );
                 }
                 Err(e) => {
                     app.extensions.plugins.git_error =
@@ -819,23 +840,13 @@ async fn sync_skill(
 ) -> Result<(), String> {
     let ws = ws.to_path_buf();
     let id = manifest.id.clone();
-    let Some(skill) = &manifest.runtime.skill else {
+    let Some(folder) = manifest.skill_folder(dir) else {
         if remove_old {
             tokio::task::spawn_blocking(move || agent::remove_skill_folder(&ws, &id))
                 .await
                 .map_err(|e| e.to_string())??;
         }
         return Ok(());
-    };
-    let base = if manifest.source.is_some() {
-        dir.join("src")
-    } else {
-        dir.to_path_buf()
-    };
-    let folder = if skill.dir == "." {
-        base
-    } else {
-        base.join(&skill.dir)
     };
     tokio::task::spawn_blocking(move || agent::install_skill_folder(&ws, &id, &folder).map(|_| ()))
         .await
@@ -881,7 +892,23 @@ async fn install_files(
     replace: bool,
     scope: &policy::ScopePolicy,
 ) -> Result<(PluginManifest, PathBuf), String> {
-    let PendingInstall { manifest, from, .. } = pending;
+    let PendingInstall {
+        manifest,
+        from,
+        provenance,
+        ..
+    } = pending;
+    let trust = TrustRoots::bundled().map_err(|e| e.to_string())?;
+    // Only a dialog that said "unsigned" may install unsigned: a plugin shown as signed
+    // must still be signed when it is published.
+    let check = ProvenanceCheck {
+        trust: &trust,
+        unsigned: if provenance == Provenance::Unsigned {
+            Unsigned::Allow
+        } else {
+            Unsigned::Refuse
+        },
+    };
     if manifest.runtime.skill.is_some() && agent::is_builtin_skill_id(&manifest.id) {
         if let InstallFrom::Fetched(incoming) = &from {
             installer::discard_incoming(ws, incoming);
@@ -897,11 +924,11 @@ async fn install_files(
             if let Some(source) = &manifest.source {
                 check_git_host(scope, &source.git)?;
             }
-            let incoming = installer::stage_install(ws).map_err(|e| e.to_string())?;
+            let mut incoming = installer::stage_install(ws).map_err(|e| e.to_string())?;
             let staged = async {
                 installer::stage_bundle_files(&incoming, &dir).map_err(|e| e.to_string())?;
                 if let Some(source) = &manifest.source {
-                    installer::clone_git_source(&incoming, source)
+                    installer::clone_git_source(&mut incoming, source)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -915,7 +942,7 @@ async fn install_files(
             incoming
         }
     };
-    let dir = match installer::finalize_install(ws, &incoming, &manifest, replace) {
+    let dir = match installer::finalize_install(ws, &incoming, &manifest, replace, check) {
         Ok(dir) => dir,
         Err(e) => {
             installer::discard_incoming(ws, &incoming);
@@ -1584,6 +1611,13 @@ fn tier1_proxy(
     proxy: Option<String>,
     backend: SandboxBackend,
 ) -> Result<Option<String>, RunnerError> {
+    // A downloaded binary always runs confined; containers (tier 2) are the isolated form.
+    if backend == SandboxBackend::RestrictedSubprocess {
+        return Err(RunnerError::PolicyDenied(
+            "this tool must be confined and this machine has no OS sandbox (sandbox-exec or bwrap)"
+                .to_string(),
+        ));
+    }
     match network {
         "proxy_required" => {
             let proxy = proxy.ok_or_else(|| {
@@ -1595,12 +1629,6 @@ fn tier1_proxy(
             check_proxy_enforceable(&proxy, backend)?;
             Ok(Some(proxy))
         }
-        "none" if backend == SandboxBackend::RestrictedSubprocess => Err(
-            RunnerError::PolicyDenied(
-                "network 'none' cannot be enforced: this machine has no OS sandbox (sandbox-exec or bwrap)"
-                    .to_string(),
-            ),
-        ),
         _ => Ok(None),
     }
 }
@@ -2356,6 +2384,17 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     ),
                 ),
             ];
+            let unsigned = p.provenance == Provenance::Unsigned;
+            if let Provenance::Signed { key_id } = &p.provenance {
+                rows.push(form::row(
+                    cx,
+                    "extensions-install-signer",
+                    size,
+                    "Signed by",
+                    "",
+                    value(key_id.clone()),
+                ));
+            }
             if p.synthesized {
                 rows.push(form::row(
                     cx,
@@ -2370,6 +2409,16 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 ));
             }
             let mut d = ui::dialog("extensions-install", title).width(DIALOG_W);
+            if unsigned {
+                d = d.field(
+                    Banner::callout(
+                        "extensions-install-unsigned",
+                        Tone::Danger,
+                        "Not signed: Penta cannot tell who made this plugin or whether it was changed. Install it only if you trust where it came from.",
+                    )
+                    .build(cx),
+                );
+            }
             if let Some(w) = license_warning(class) {
                 d = d.field(
                     Banner::callout(
@@ -2485,7 +2534,12 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 );
             }
             d.primary(
-                if update { "Update" } else { "Install" },
+                match (update, unsigned) {
+                    (true, true) => "Update unsigned",
+                    (true, false) => "Update",
+                    (false, true) => "Install unsigned",
+                    (false, false) => "Install",
+                },
                 |app: &mut App, _| confirm_install(app),
             )
             .primary_enabled(!st.work.contains_key(&m.id) && !unreadable && !running)
@@ -3347,6 +3401,7 @@ printf '# Report\n' > out/report.md
             manifest,
             from: InstallFrom::Bundle(dir.to_path_buf()),
             synthesized: false,
+            provenance: Provenance::Unsigned,
             replaces: Some("Skilly 1.0.0".to_string()),
             permissions: Vec::new(),
             added: Vec::new(),
@@ -3410,6 +3465,29 @@ printf '# Report\n' > out/report.md
         let (manifest, _) = PluginManifest::load_from_dir(ws.join("plugins/skilly")).unwrap();
         block_on(sync_skill(&ws, &manifest, &ws.join("plugins/skilly"), true)).unwrap();
         assert!(ws.join("skills/skilly/SKILL.md").is_file());
+    }
+
+    /// Only the dialog that said "Not signed" may publish unsigned files.
+    #[test]
+    fn a_bundle_shown_as_signed_is_not_published_unsigned() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("ws");
+        domain::init_workspace(&ws, "lab", &[]).unwrap();
+        let dir = bundle(root.path(), "v1", "1.0.0", false);
+        let mut shown_signed = pending(&dir, false);
+        shown_signed.provenance = Provenance::Signed {
+            key_id: "release".to_string(),
+        };
+        let scope = ScopePolicy::default();
+        let Err(f) = block_on(install_plugin(&ws, shown_signed, false, &scope)) else {
+            panic!("an unsigned bundle passed the gate");
+        };
+        assert!(
+            !f.installed && f.message.contains("not signed"),
+            "{}",
+            f.message
+        );
+        assert!(!ws.join("plugins/skilly").exists());
     }
 
     #[test]

@@ -228,7 +228,16 @@ fn reinstalling_an_id_needs_consent() -> TestResult {
         let incoming = installer::stage_install(&ws)?;
         std::fs::write(incoming.dir.join("GUIDE.md"), "# Fake tool\nround\n")?;
         std::fs::write(incoming.dir.join("marker"), format!("{round}"))?;
-        let res = installer::finalize_install(&ws, &incoming, &m, replace);
+        let res = installer::finalize_install(
+            &ws,
+            &incoming,
+            &m,
+            replace,
+            plugins::ProvenanceCheck {
+                trust: &plugins::TrustRoots::default(),
+                unsigned: plugins::Unsigned::Allow,
+            },
+        );
         if round == 2 {
             assert!(
                 matches!(res, Err(installer::InstallError::AlreadyInstalled(_))),
@@ -450,6 +459,31 @@ fn a_word_zsh_would_expand_is_quoted_so_zsh_and_bash_read_the_same_line() {
         quote_command("tool", &["--out=a/b.c:d@e+f,g".to_string()]),
         "tool --out=a/b.c:d@e+f,g"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_quoted_emoji_reaches_the_program_unchanged() -> TestResult {
+    let paths = [
+        "notes/\u{2714}\u{fe0f}.log",
+        "http://127.0.0.1/\u{2764}\u{fe0f}?q=1",
+        "1\u{fe0f}\u{20e3} it's \u{261d}\u{fe0e}.txt",
+    ];
+    for shell in ["/bin/sh", "bash", "zsh"] {
+        for path in paths {
+            let line = quote_command("printf", &["%s".to_string(), path.to_string()]);
+            let run = match std::process::Command::new(shell)
+                .args(["-c", &line])
+                .output()
+            {
+                Ok(run) => run,
+                Err(e) if shell == "zsh" && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            assert_eq!(String::from_utf8(run.stdout)?, path, "{shell} ran {line:?}");
+        }
+    }
+    Ok(())
 }
 
 const TIER2: &str = r#"

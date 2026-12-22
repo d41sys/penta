@@ -201,6 +201,7 @@ pub struct State {
     skill_saving: bool,
     new_skill_id: String,
     packages: skills::Packages,
+    blocked: skills::Blocked,
 }
 
 impl Default for State {
@@ -231,6 +232,7 @@ impl Default for State {
             skill_saving: false,
             new_skill_id: String::new(),
             packages: skills::Packages::default(),
+            blocked: skills::Blocked::default(),
         }
     }
 }

@@ -535,6 +535,7 @@ mod tests {
             artifacts: [(
                 "linux-amd64".to_string(),
                 plugins::manifest::BinaryArtifact {
+                    signature: None,
                     url: url.to_string(),
                     sha256: "0".repeat(64),
                 },

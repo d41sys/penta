@@ -2,10 +2,12 @@
 //! dual-direction MCP, and sandboxed Luau (`mlua`) scripting.
 
 pub mod actions;
+pub mod admission;
 pub mod conformance;
 pub mod custom_tool;
 pub mod dynamic_re;
 pub mod installer;
+mod invisible;
 pub mod lenses;
 pub mod luau;
 pub mod luau_runtime;
@@ -13,9 +15,14 @@ pub mod manifest;
 pub mod mcp;
 pub mod mcp_http;
 pub mod mobile_wizard;
+pub mod provenance;
 pub mod registry;
 pub mod runner;
 
+pub use admission::{
+    AdmissionError, AdmissionRecords, AdmissionStoreError, Admissions, ScreenFinding, Severity,
+    admit, record_decision, screen_skill_markdown, screen_text, skill_digest,
+};
 pub use conformance::{
     CollectionConformanceReport, ConformanceIssue, ConformanceSeverity, MAX_BUNDLE_DEPTH,
     MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_FILES, MAX_COLLECTION_PLUGINS, PluginConformanceReport,
@@ -33,12 +40,13 @@ pub use dynamic_re::{
     validate_symbol_identifier,
 };
 pub use installer::{
-    ArtifactDownloadPolicy, INSTALL_PROGRESS_EVENT_TYPE, InstallError, InstallProgressEvent,
-    InstallProgressStage, InstalledArtifact, PluginExecutionReport, current_platform_key,
-    emit_install_progress, execute_tier1_plugin_action, extract_tar_gz_safe, extract_zip_safe,
-    install_artifact_bytes, install_artifact_bytes_with_progress, install_artifact_from_url,
-    install_artifact_from_url_with_policy, install_artifact_from_url_with_progress,
-    install_plugin_from_manifest, verify_and_load_signed_registry,
+    ArtifactDownloadPolicy, Checkout, ExpectedArtifact, INSTALL_PROGRESS_EVENT_TYPE, InstallError,
+    InstallProgressEvent, InstallProgressStage, InstalledArtifact, PluginExecutionReport,
+    current_platform_key, emit_install_progress, execute_tier1_plugin_action, extract_tar_gz_safe,
+    extract_zip_safe, install_artifact_bytes, install_artifact_bytes_with_progress,
+    install_artifact_from_url, install_artifact_from_url_with_policy,
+    install_artifact_from_url_with_progress, install_plugin_from_manifest,
+    verify_and_load_signed_registry,
 };
 pub use luau::{LuauError, run_luau_http_hook, run_sandboxed_parser, validate_luau_http_hook};
 pub use manifest::{
@@ -48,20 +56,24 @@ pub use manifest::{
     classify_license, git_host_is_private, is_valid_plugin_id,
 };
 pub use mcp::{
-    JsonRpcRequest, JsonRpcResponse, McpError, McpStdioClient, McpWriteContext, PocFuture,
-    PocSubmission, PocVerifier, ReEdit, ReProjectError, ReSession, handle_mcp_server_request,
+    JsonRpcRequest, JsonRpcResponse, McpError, McpPinStore, McpServerIdentity, McpStdioClient,
+    McpToolDescriptor, McpWriteContext, PocFuture, PocSubmission, PocVerifier, ReEdit,
+    ReProjectError, ReSession, ServerApproval, handle_mcp_server_request,
     handle_mcp_server_request_with_ctx, handle_mcp_server_request_with_re, is_read_tool,
     is_write_tool, load_re_project, save_re_edit,
 };
 pub use mcp_http::{
-    McpHttpError, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,
-    RemoteMcpToolInfo, call_remote_mcp_tool, probe_remote_mcp_tools,
+    McpHttpError, RemoteMcpCall, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,
+    call_remote_mcp_tool, probe_remote_mcp_tools,
 };
 pub use mobile_wizard::{
     AndroidSetupGuide, ExportedCaBundle, IosSetupGuide, MAX_CA_DER_BYTES, MAX_CA_PEM_BYTES,
     MAX_WORKSPACE_NAME_CHARS, MobileInterceptWizard, MobileWizardConfig, MobileWizardError,
     PlaywrightLaunchConfig, ProxyEndpoint, WorkspaceCaSummary, build_playwright_launch_args,
     escape_xml, export_mobile_ca_bundle, generate_mobile_intercept_wizard,
+};
+pub use provenance::{
+    PluginSignature, Provenance, ProvenanceCheck, ProvenanceError, TrustRoots, TrustedKey, Unsigned,
 };
 pub use registry::{
     DataPackEntry, DomainSuiteMeta, PluginRegistry, REGISTRY_SIGNING_DOMAIN, RegistryEntry,
@@ -427,7 +439,14 @@ guide: GUIDE.md
         let installed = install_artifact_bytes(
             "mock-tool.tar.gz",
             &tar_gz_bytes,
-            &digest,
+            ExpectedArtifact {
+                sha256: &digest,
+                signature: None,
+                check: ProvenanceCheck {
+                    trust: &TrustRoots::default(),
+                    unsigned: Unsigned::Allow,
+                },
+            },
             dest.path(),
             "mock-tool",
         )?;

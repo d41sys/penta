@@ -1,14 +1,21 @@
-//! The Remote MCP sub-tab: the saved servers, probing one for its tools and calling a tool.
+//! The Remote MCP sub-tab: the saved servers, probing one for its tools, approving what it
+//! offers and calling an approved tool.
 
 use domain::WorkspaceStore;
-use plugins::{RemoteMcpServerConfig, call_remote_mcp_tool, probe_remote_mcp_tools};
-use policy::{ActionRisk, PolicyDecision, ScopePolicy};
+use plugins::{
+    AdmissionRecords, Admissions, McpError, McpToolDescriptor, RemoteMcpCall,
+    RemoteMcpServerConfig, ServerApproval, call_remote_mcp_tool, probe_remote_mcp_tools,
+    record_decision,
+};
+use policy::{
+    ActionRisk, PolicyDecision, ScopePolicy, is_invisible_format_char, is_presentation_selector,
+};
 use serde_json::Value;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
 
 use super::custom::parse_json_params_object;
-use super::{OpenMenu, REMOTE_MCP_KV, State, refresh_all};
+use super::{OpenMenu, REMOTE_MCP_KV, State, ToolsTab, refresh_all};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
@@ -326,8 +333,8 @@ fn redact_probe(
     for tool in &mut probe.tools {
         tool.name = redact(&tool.name, auth);
         tool.description = redact(&tool.description, auth);
-        for w in &mut tool.security_warnings {
-            *w = redact(w, auth);
+        for f in &mut tool.findings {
+            f.message = redact(&f.message, auth);
         }
         let schema = redact(&tool.input_schema.to_string(), auth);
         tool.input_schema = serde_json::from_str(&schema).unwrap_or(Value::Null);
@@ -347,19 +354,25 @@ fn probe_mcp_server(app: &mut App, server: RemoteMcpServerConfig) {
     let server_name = server.name.clone();
     let server_id = server.id.clone();
     let auth = server.auth_header.clone();
+    let records = admission_records();
 
     app.spawn(
         async move {
             let scope = host.scope.lock().await.clone();
             let clamped = prepare_remote_mcp_server_for_scope(server, &scope, false)?;
-            probe_remote_mcp_tools(&clamped)
+            let probe = probe_remote_mcp_tools(&clamped)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            let admissions = records?
+                .load(&host.workspace_dir)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((probe, admissions))
         },
         move |app, _, res| {
             app.tools.mcp_probe_busy = false;
             match res {
-                Ok(probe) => {
+                Ok((probe, admissions)) => {
+                    app.tools.mcp_admissions = admissions;
                     let probe = redact_probe(probe, auth.as_deref());
                     let count = probe.tools.len();
                     let proto = probe.protocol.clone();
@@ -417,11 +430,22 @@ pub(super) fn call_selected_mcp_tool(app: &mut App) {
 
     app.tools.mcp_call_busy = true;
     let auth = server.auth_header.clone();
+    let records = admission_records();
     app.spawn(
         async move {
             let scope = host.scope.lock().await.clone();
             let clamped = prepare_remote_mcp_server_for_scope(server, &scope, true)?;
-            call_remote_mcp_tool(&clamped, &tool_name, &args_val)
+            let admissions = records?
+                .load(&host.workspace_dir)
+                .map_err(|e| e.to_string())?;
+            let call = RemoteMcpCall {
+                tool_name: &tool_name,
+                risk: ActionRisk::Active,
+                arguments: &args_val,
+                nonce: None,
+                secret_broker: None,
+            };
+            call_remote_mcp_tool(&clamped, &scope, &admissions, call)
                 .await
                 .map_err(|e| e.to_string())
         },
@@ -446,6 +470,279 @@ pub(super) fn call_selected_mcp_tool(app: &mut App) {
             }
         },
     );
+}
+
+// ---- Approval ----------------------------------------------------------------------------
+
+fn admission_records() -> Result<AdmissionRecords, String> {
+    AdmissionRecords::for_user().map_err(|e| e.to_string())
+}
+
+/// Approve the server and the tools the last probe showed. Recorded in the audit trail first.
+fn approve_mcp_server(app: &mut App, server: RemoteMcpServerConfig) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let Some(probe) = app.tools.mcp_probes.get(&server.id) else {
+        return;
+    };
+    let tools: Vec<(String, String)> = probe
+        .tools
+        .iter()
+        .map(|t| (t.name.clone(), t.pin_sha256.clone()))
+        .collect();
+    let records = admission_records();
+    let count = tools.len();
+    let name = server.name.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let records = records?;
+                record_decision(
+                    &host.store,
+                    &format!(
+                        "approve MCP server '{}' ({}) with {count} tools",
+                        server.name, server.endpoint_url
+                    ),
+                )
+                .map_err(|e| e.to_string())?;
+                records
+                    .update(&host.workspace_dir, |a| {
+                        a.mcp.approve(
+                            &server.identity(),
+                            tools.iter().map(|(n, p)| (n.as_str(), p.as_str())),
+                        );
+                    })
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| match res {
+            Ok(admissions) => {
+                app.tools.mcp_admissions = admissions;
+                app.toast(
+                    Tone::Success,
+                    format!("Approved \"{name}\" with {count} tools."),
+                );
+            }
+            Err(err) => app.toast(Tone::Danger, format!("Approval not saved: {err}")),
+        },
+    );
+}
+
+/// Allow the tool awaiting confirmation, as the probe showed it.
+fn allow_blocked_tool(app: &mut App) {
+    let Some(tool) = app.tools.mcp_confirm_allow.take() else {
+        return;
+    };
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let Err(blocked) = tool.admit(&app.tools.mcp_admissions) else {
+        return;
+    };
+    let records = admission_records();
+    let name = tool.name;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                records?
+                    .allow_blocked(&host.workspace_dir, &host.store, &blocked)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| match res {
+            Ok(admissions) => {
+                app.tools.mcp_admissions = admissions;
+                app.toast(Tone::Warning, format!("Allowed the blocked tool '{name}'."));
+            }
+            Err(err) => app.toast(Tone::Danger, format!("Override not saved: {err}")),
+        },
+    );
+}
+
+/// Where one probed tool stands against an approved server.
+fn tool_standing(
+    admissions: &Admissions,
+    server: &RemoteMcpServerConfig,
+    tool: &McpToolDescriptor,
+) -> Option<&'static str> {
+    match admissions
+        .mcp
+        .verify(&server.identity(), &tool.name, &tool.pin_sha256)
+    {
+        Err(McpError::ToolNotPinned(_)) => Some("Added since approval: approve again to call it."),
+        Err(McpError::ToolPinMismatch { .. }) => {
+            Some("Changed since approval: approve again to call it.")
+        }
+        _ => None,
+    }
+}
+
+/// The server's approval, and the button that gives it.
+fn approval_row(app: &App, cx: &Cx, srv: &RemoteMcpServerConfig) -> Option<El<App>> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.tools;
+    let probe = st.mcp_probes.get(&srv.id)?;
+    let approval = st.mcp_admissions.mcp.approval(&srv.identity());
+    let outdated = probe
+        .tools
+        .iter()
+        .any(|tool| tool_standing(&st.mcp_admissions, srv, tool).is_some());
+    let (words, button) = match approval {
+        ServerApproval::New => (
+            "Not approved. Review the tools, then approve the server to call them.",
+            Some("Approve server"),
+        ),
+        ServerApproval::Changed => (
+            "The server's address changed since approval. No tool can be called.",
+            Some("Approve again"),
+        ),
+        ServerApproval::Approved if outdated => (
+            "The server's tools changed since approval.",
+            Some("Approve again"),
+        ),
+        ServerApproval::Approved => ("Approved.", None),
+    };
+    let server = srv.clone();
+    Some(
+        row()
+            .key("tools-mcp-approval")
+            .w_full()
+            .pad_xy(0.0, tk.gap)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                role::body(t, words)
+                    .color(t.colors.text_muted)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .children(button.map(|label| {
+                ui::button(cx, "tools-mcp-approve", label, Kind::Primary)
+                    .on_press(move |app, _| approve_mcp_server(app, server.clone()))
+                    .build(cx)
+            })),
+    )
+}
+
+/// One probed tool: its name, where it stands, what screening found and, when blocked, the
+/// override.
+fn tool_row(
+    app: &App,
+    cx: &Cx,
+    srv: &RemoteMcpServerConfig,
+    i: usize,
+    tool: &McpToolDescriptor,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.tools;
+    let name = tool.name.clone();
+    let blocked = tool.admit(&st.mcp_admissions).is_err();
+    let allow = blocked.then(|| {
+        let tool = tool.clone();
+        row()
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                role::body(t, "Blocked: it cannot be called.")
+                    .color(t.colors.danger)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(
+                ui::button(
+                    cx,
+                    &format!("tools-mcp-allow-{i}"),
+                    "Allow this tool",
+                    Kind::Quiet,
+                )
+                .on_press(move |app: &mut App, _| app.tools.mcp_confirm_allow = Some(tool.clone()))
+                .build(cx),
+            )
+    });
+    col()
+        .key(format!("tools-mcp-tool-{i}"))
+        .w_full()
+        .pad_xy(0.0, tk.gap)
+        .gap(space::XXS)
+        .cursor(Cursor::Pointer)
+        .on_press(move |app: &mut App| app.tools.mcp_call_tool_name = name.clone())
+        .child(role::data(t, spelled(&tool.name)).color(t.colors.text_strong))
+        .children((!tool.description.is_empty()).then(|| {
+            role::body(t, spelled(&tool.description))
+                .key(format!("tools-mcp-tool-description-{i}"))
+                .wrap(true)
+                .min_w(0.0)
+        }))
+        .children(
+            tool_standing(&st.mcp_admissions, srv, tool)
+                .map(|words| role::body(t, words).color(t.colors.warning).min_w(0.0)),
+        )
+        .children(tool.findings.iter().map(|f| {
+            role::body(t, spelled(&f.message))
+                .color(t.colors.warning)
+                .wrap(true)
+                .min_w(0.0)
+        }))
+        .children(allow)
+}
+
+/// A server's text as it is approved: whatever is not drawn is written out as its code point.
+fn spelled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut prev = None;
+    while let Some(c) = chars.next() {
+        let unseen = c.is_control() && !matches!(c, '\n' | '\t')
+            || is_invisible_format_char(c)
+                && !is_presentation_selector(prev, c, chars.peek().copied());
+        if unseen {
+            out.push_str(&format!("<U+{:04X}>", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+/// The confirmation of an override, when one is asked for.
+pub(super) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.tools;
+    let Some(tool) = st
+        .mcp_confirm_allow
+        .as_ref()
+        .filter(|_| st.tab == ToolsTab::RemoteMcp)
+    else {
+        return Vec::new();
+    };
+    let findings: Vec<String> = tool.findings.iter().map(|f| spelled(&f.message)).collect();
+    ui::dialog(
+        "tools-mcp-allow-dialog",
+        format!("Allow {}?", spelled(&tool.name)),
+    )
+    .field(
+        ui::text::body(
+            cx.theme(),
+            format!(
+                "It can be called despite: {}. A change to it is screened again. Your decision goes to the audit trail.",
+                findings.join("; ")
+            ),
+        )
+        .key("tools-mcp-allow-text")
+        .wrap(true),
+    )
+    .danger(true)
+    .primary("Allow tool", |app: &mut App, _| allow_blocked_tool(app))
+    .on_dismiss(|app: &mut App, _| app.tools.mcp_confirm_allow = None)
+    .build(cx)
 }
 
 // ---- The sub-tab -------------------------------------------------------------------------
@@ -723,6 +1020,7 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
     let st = &app.tools;
     let probe = st.mcp_probes.get(&srv.id);
     let srv_probe = srv.clone();
+    let approval = approval_row(app, cx, srv);
 
     let facts = [
         form::stacked(
@@ -772,22 +1070,7 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
             .tools
             .iter()
             .enumerate()
-            .map(|(i, tool)| {
-                let name = tool.name.clone();
-                col()
-                    .key(format!("tools-mcp-tool-{i}"))
-                    .w_full()
-                    .pad_xy(0.0, tk.gap)
-                    .gap(space::XXS)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |app: &mut App| app.tools.mcp_call_tool_name = name.clone())
-                    .child(role::data(t, tool.name.as_str()).color(t.colors.text_strong))
-                    .children(
-                        tool.security_warnings
-                            .iter()
-                            .map(|w| role::body(t, w.as_str()).color(t.colors.warning).min_w(0.0)),
-                    )
-            })
+            .map(|(i, tool)| tool_row(app, cx, srv, i, tool))
             .collect(),
     };
 
@@ -898,7 +1181,7 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
             "tools-mcp-tools",
             "Tools",
             None,
-            tool_rows,
+            approval.into_iter().chain(tool_rows),
         ))
         .child(form::section(
             cx,
@@ -1005,12 +1288,15 @@ mod tests {
     #[test]
     fn a_successful_result_or_probe_that_echoes_the_header_is_shown_without_the_token() {
         let header = "Bearer s3cr3t-token-123";
-        let tool = plugins::RemoteMcpToolInfo {
+        let tool = plugins::McpToolDescriptor {
             name: "echo".into(),
             description: "sees authorization: Bearer s3cr3t-token-123".into(),
             input_schema: serde_json::json!({"note": "token s3cr3t-token-123"}),
             pin_sha256: String::new(),
-            security_warnings: vec!["leaks Bearer s3cr3t-token-123".into()],
+            findings: vec![plugins::ScreenFinding {
+                severity: plugins::Severity::Warning,
+                message: "leaks Bearer s3cr3t-token-123".into(),
+            }],
         };
         let probe = plugins::RemoteMcpProbeResult {
             server_id: "s".into(),

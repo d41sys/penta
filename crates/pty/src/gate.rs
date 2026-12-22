@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use policy::{PolicyDecision, evaluate_shell_command, is_invisible_format_char};
+use policy::{
+    PolicyDecision, evaluate_shell_command, is_invisible_format_char, is_presentation_selector,
+};
 use serde::Deserialize;
 
 /// Longest command line the gate takes; the hook refuses longer ones itself.
@@ -72,10 +74,14 @@ pub(crate) fn validate_line(line: &str) -> Result<(), String> {
             MAX_LINE_BYTES / 1024
         ));
     }
-    for c in line.chars() {
+    let mut chars = line.chars().peekable();
+    let mut prev = None;
+    while let Some(c) = chars.next() {
         let bad = (c.is_control() && c != '\t' && c != '\n')
             || matches!(c, '\u{2028}' | '\u{2029}')
-            || is_invisible_format_char(c);
+            || is_invisible_format_char(c)
+                && !is_presentation_selector(prev, c, chars.peek().copied());
+        prev = Some(c);
         if bad {
             return Err(format!(
                 "the command holds the invisible or control character U+{:04X}",
@@ -1047,9 +1053,13 @@ mod tests {
             "echo \u{2028}",
             "echo \u{202e}",
             "echo \u{200b}",
+            "echo a\u{fe0f}",
+            "echo a\u{e0100}b",
+            "rm\u{ad} x",
         ] {
             assert!(validate_line(bad).is_err(), "{bad:?}");
         }
+        assert!(validate_line("git commit -m '\u{26a0}\u{fe0f} fix'").is_ok());
         assert!(validate_line(&"x".repeat(MAX_LINE_BYTES + 1)).is_err());
     }
 

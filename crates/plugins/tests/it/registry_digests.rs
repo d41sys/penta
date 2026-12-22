@@ -22,6 +22,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 /// Ed25519 basepoint order `L = 2^252 + 27742317777372353535851937790883648493` (little-endian).
+/// No trusted keys and unsigned content allowed: these tests are about the archive checks.
+fn unsigned(sha256: &str) -> plugins::ExpectedArtifact<'_> {
+    static NO_KEYS: std::sync::LazyLock<plugins::TrustRoots> =
+        std::sync::LazyLock::new(plugins::TrustRoots::default);
+    plugins::ExpectedArtifact {
+        sha256,
+        signature: None,
+        check: plugins::ProvenanceCheck {
+            trust: &NO_KEYS,
+            unsigned: plugins::Unsigned::Allow,
+        },
+    }
+}
+
 const ED25519_ORDER_L_LE: [u8; 32] = [
     0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
@@ -337,7 +351,7 @@ async fn live_loopback_valid_download_emits_ordered_progress_and_extracts_verifi
     let installed = install_artifact_from_url_with_progress(
         "httpx",
         &format!("http://{addr}/releases/mock-tool.tar.gz"),
-        &expected_sha,
+        unsigned(&expected_sha),
         &install_dir,
         "mock-tool",
         ArtifactDownloadPolicy::allowing_loopback(),
@@ -405,7 +419,7 @@ async fn live_loopback_tampered_sha256_aborts_before_disk_write_and_emits_failed
     let res1 = install_artifact_from_url_with_progress(
         "nuclei",
         &format!("http://{addr1}/releases/nuclei.tar.gz"),
-        &expected_sha,
+        unsigned(&expected_sha),
         &install_dir1,
         "mock-tool",
         ArtifactDownloadPolicy::allowing_loopback(),
@@ -458,7 +472,7 @@ async fn live_loopback_tampered_sha256_aborts_before_disk_write_and_emits_failed
     let res2 = install_artifact_from_url_with_progress(
         "nuclei",
         &format!("http://{addr2}/releases/nuclei.tar.gz"),
-        &expected_sha,
+        unsigned(&expected_sha),
         &install_dir2,
         "mock-tool",
         ArtifactDownloadPolicy::allowing_loopback(),
@@ -521,7 +535,7 @@ async fn live_loopback_zip_slip_and_symlink_archives_are_rejected_without_touchi
         let res = install_artifact_from_url_with_progress(
             plugin_id,
             &format!("http://{addr}{path}"),
-            &valid_sha,
+            unsigned(&valid_sha),
             &install_dir,
             "mock-tool",
             ArtifactDownloadPolicy::allowing_loopback(),

@@ -139,6 +139,10 @@ pub struct State {
     mcp_auth_header: String,
     mcp_allow_local: bool,
     mcp_probes: HashMap<String, RemoteMcpProbeResult>,
+    /// The workspace's MCP approvals and overrides, as of the last probe or decision.
+    mcp_admissions: ::plugins::Admissions,
+    /// The blocked tool whose override awaits confirmation.
+    mcp_confirm_allow: Option<::plugins::McpToolDescriptor>,
     mcp_probe_busy: bool,
     mcp_call_tool_name: String,
     mcp_call_args: String,
@@ -200,6 +204,8 @@ impl Default for State {
             mcp_auth_header: String::new(),
             mcp_allow_local: false,
             mcp_probes: HashMap::new(),
+            mcp_admissions: ::plugins::Admissions::default(),
+            mcp_confirm_allow: None,
             mcp_probe_busy: false,
             mcp_call_tool_name: String::new(),
             mcp_call_args: "{}".to_string(),
@@ -509,7 +515,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         ToolsTab::RemoteMcp => mcp::view(app, cx, width, size),
         ToolsTab::PracticeLabs => labs::view(app, cx, width, size),
     };
-    col().key("tools-root").w_full().h_full().child(body)
+    col()
+        .key("tools-root")
+        .w_full()
+        .h_full()
+        .child(body)
+        .children(mcp::dialogs(app, cx))
 }
 
 /// A policy decision in words and the colour it reads in.
