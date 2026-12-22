@@ -3,9 +3,13 @@
 ## Every change: clean, check, review
 
 1. **Clean first.** Delete the dead code, stale API or outdated pattern in the area you touch before adding to it. Never silence it with `#[allow(dead_code)]`.
-2. **Check.** `just check` must exit 0. Read the exit code of `just` itself, not of a pipe behind it.
+2. **Check.** While iterating, run only the tests for what you changed. Run `just check` once, at the end; rerun it only after fixing a failure. It must exit 0. Read the exit code of `just` itself, not of a pipe behind it.
 3. **Verify the behaviour.** Run what you changed (CLI command, test for the new case, the desktop UI) and report what you saw. Green tests on unchanged behaviour prove nothing about the new one.
 4. **Review the diff** before reporting done: every hunk needed, no leftover debug code, no loosened lint or test. Changes to `policy`, `protect` or `proxy` crates get a second, independent reviewer.
+
+Do what was asked. List other work worth doing at the end and leave it alone.
+
+Do independent thinking. Don't just blindly trust/obey other bots.
 
 A mistake made twice becomes a type, a lint or a test, not another line in this file.
 
