@@ -299,7 +299,8 @@ async fn fetch(ctx: AttackContext<'_>, url: &str) -> Result<Option<Reply>, Strin
         Err(err @ ReplayError::Unrecorded { .. }) => return Err(err.to_string()),
         Err(_) => return Ok(None),
     };
-    ctx.pacer.record_status(&host, resp.status_code);
+    ctx.pacer
+        .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
     let location = resp.headers.get("location").map(str::to_string);
     Ok(Some(Reply {
         status: resp.status_code,

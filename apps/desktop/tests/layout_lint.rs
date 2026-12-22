@@ -274,8 +274,6 @@ fn run(
         std::fs::remove_dir_all(&dir).unwrap();
     }
     std::fs::create_dir_all(&dir).unwrap();
-    let home = folder.parent().unwrap().join("home");
-    std::fs::create_dir_all(&home).unwrap();
     let shots = std::env::var_os("LAYOUT_LINT_SHOTS").map(PathBuf::from);
     if let Some(s) = &shots {
         std::fs::create_dir_all(s).unwrap();
@@ -322,7 +320,6 @@ fn run(
     let path = dir.join(format!("{case}.weft"));
     std::fs::write(&path, script).unwrap();
     let mut command = app(&folder);
-    command.env("HOME", &home);
     if slot.starts_with("pane-terminal") {
         // The terminal's pages replay recorded sessions: a shell's speed is no part of a layout.
         command.env(

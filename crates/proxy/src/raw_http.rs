@@ -14,8 +14,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
 
+use crate::egress::ProxyPipelineControls;
 use crate::replay::{HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse};
-use crate::routing::{ListenerRouting, UpstreamProxy};
+use crate::routing::{ListenerRouting, PinnedProxy};
 use crate::suite::ToolSource;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -35,7 +36,7 @@ pub(crate) struct RawTarget {
     pub host_port: String,
     pub addr: SocketAddr,
     /// Upstream proxy the connection tunnels through (CONNECT or SOCKS5), if any.
-    pub via: Option<UpstreamProxy>,
+    pub via: Option<PinnedProxy>,
 }
 
 impl RawTarget {
@@ -88,19 +89,33 @@ impl RawTarget {
     }
 
     /// Tunnel through the upstream proxy `routing` picks for this origin, as the listener does.
-    pub(crate) fn routed(mut self, routing: Option<&ListenerRouting>) -> Self {
-        self.via = routing
-            .and_then(|r| r.upstream_for(&self.host, self.addr.port()))
-            .cloned();
-        self
+    /// The proxy's own address is pinned here, under `policy` and the pipeline's asset rules.
+    pub(crate) async fn routed(
+        mut self,
+        policy: &ScopePolicy,
+        routing: Option<&ListenerRouting>,
+        pipeline: Option<&ProxyPipelineControls>,
+    ) -> Result<Self, ReplayError> {
+        if let Some(proxy) = routing.and_then(|r| r.upstream_for(&self.host, self.addr.port())) {
+            let resolver =
+                PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
+            let pinned = pipeline
+                .unwrap_or(&ProxyPipelineControls::default())
+                .pin_routed_proxy(&resolver, policy, proxy)
+                .await
+                .map_err(ReplayError::PolicyDenied)?;
+            self.via = Some(pinned);
+        }
+        Ok(self)
     }
 
     pub(crate) async fn connect(&self) -> Result<RawConn, ReplayError> {
         let tcp = match &self.via {
-            Some(proxy) => proxy
+            Some(pinned) => pinned
                 .dial(&self.host, self.addr.port(), true)
                 .await
                 .map_err(|e| {
+                    let proxy = pinned.proxy();
                     ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}"))
                 })?,
             None => tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
@@ -611,7 +626,8 @@ pub(crate) async fn send_verbatim(
     }
     let target = RawTarget::resolve(url, policy, risk)
         .await?
-        .routed(options.routing);
+        .routed(policy, options.routing, options.pipeline)
+        .await?;
     if let Some(pipeline) = options.pipeline {
         pipeline
             .check_asset_intercept(&target.host_port, Some(target.addr.ip()))

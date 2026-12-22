@@ -38,7 +38,8 @@ pub use pace::{
 };
 pub use risk::{
     AssetInterceptAction, AssetInterceptRule, AssetMatchKind, LeaseSnapshot, RiskAssessment,
-    StatefulLeaseRegistry, evaluate_asset_intercept_rules, score_command_risk,
+    StatefulLeaseRegistry, check_asset_intercept_rules, evaluate_asset_intercept_rules,
+    score_command_risk,
 };
 pub use sandbox::{
     OutputCallback, OutputStream, SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile,
@@ -349,7 +350,7 @@ mod tests {
         let pacer = EgressPacer::from_profile(NoiseProfile::Quiet);
         assert_eq!(pacer.profile(), NoiseProfile::Quiet);
         assert!(pacer.try_acquire("lab.local"));
-        pacer.record_status("lab.local", 429);
+        pacer.record_status("lab.local", 429, None);
         // Backoff immediately blocks further acquisition
         assert!(!pacer.try_acquire("lab.local"));
         let stats = pacer.host_stats();

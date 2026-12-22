@@ -12,6 +12,7 @@ pub mod audit_config;
 pub mod authz;
 pub mod browser;
 pub mod ca;
+mod ca_store;
 pub mod codegen;
 pub mod comparer;
 pub mod crawler;
@@ -577,10 +578,19 @@ pub async fn start_proxy_with_options(
 ) -> Result<RunningProxy, ProxyError> {
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let addr = listener.local_addr()?;
-    let ca = match &options.ca_dir {
-        Some(dir) => WorkspaceCa::load_or_generate(dir, workspace_name)?,
+    // Off the async threads: the CA folder's lock may be held by another run for a while.
+    let ca = match options.ca_dir.clone() {
+        Some(dir) => {
+            let name = workspace_name.to_string();
+            tokio::task::spawn_blocking(move || WorkspaceCa::load_or_generate(&dir, &name))
+                .await
+                .map_err(std::io::Error::other)??
+        }
         None => WorkspaceCa::generate(workspace_name)?,
     };
+    if let Some(why) = ca.recovery() {
+        bus.publish(Actor::System, EventKind::AssetUpdated, why);
+    }
     let ca_pem = ca.ca_cert_pem().to_string();
     let ca_spki_sha256 = ca.spki_sha256_base64();
     let resolver = PinnedResolver::from_system().map_err(|e| ProxyError::Policy(e.to_string()))?;
@@ -1211,7 +1221,14 @@ async fn forward_http_exchange(
 
     let started = Instant::now();
     let (stream, wire_uri, proxy_auth_hdr) = if let Some(routed) = &routed_proxy {
-        let stream = match routed.dial(&host, port, upstream_tls).await {
+        let pinned = match pipeline
+            .pin_routed_proxy(&state.resolver, &policy, routed)
+            .await
+        {
+            Ok(pinned) => pinned,
+            Err(err) => return denied_response(&err),
+        };
+        let stream = match pinned.dial(&host, port, upstream_tls).await {
             Ok(s) => s,
             Err(err) => {
                 return error_response(
@@ -1439,7 +1456,7 @@ async fn forward_http_exchange(
         out
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
-    pipeline.record_egress_status(&host_port, status_code);
+    pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
 
     // Unpack a compressed body the operator will read (response breakpoint) or a body rule will
     // edit, so hold, rules, recording and client all see the same plain bytes.
@@ -1777,7 +1794,17 @@ async fn handle_websocket_upgrade(
         .upstream_for(host, target_addr.port())
         .cloned();
     let connected = match routed {
-        Some(proxy) => proxy.dial(host, target_addr.port(), true).await,
+        Some(proxy) => {
+            let policy = state.scope_snapshot();
+            match state
+                .pipeline_snapshot()
+                .pin_routed_proxy(&state.resolver, &policy, &proxy)
+                .await
+            {
+                Ok(pinned) => pinned.dial(host, target_addr.port(), true).await,
+                Err(err) => return denied_response(&err),
+            }
+        }
         None => TcpStream::connect(target_addr).await,
     };
     let tcp = match connected {
@@ -1898,6 +1925,12 @@ where
             resp_headers.push(key, val);
         }
     }
+
+    state.pipeline_snapshot().record_egress_status(
+        host_port,
+        status_num,
+        resp_headers.get("retry-after"),
+    );
 
     let ws_scheme = if scheme == TrafficScheme::Https {
         "wss"
@@ -2096,9 +2129,10 @@ async fn serve_mitm<S>(
         .await;
 }
 
-/// Dial an out-of-scope target for passthrough. Out of scope is not a licence to bypass the
-/// operator's explicit blocks: denylist and asset-intercept rules still refuse, and with an
-/// upstream/Tor proxy configured a direct dial would leak the real address, so it refuses too.
+/// Dial a target whose bytes are relayed untouched: a host outside the scope, or a TLS
+/// pass-through host. The denylist and asset-intercept rules always refuse. Out of scope, a
+/// configured upstream proxy also refuses (a direct dial would leak the real address), and
+/// the address rules of authorized browsing apply.
 async fn connect_passthrough(
     state: &ProxyState,
     policy: &ScopePolicy,
@@ -2115,32 +2149,58 @@ async fn connect_passthrough(
     pipeline
         .check_asset_intercept(host_port, None)
         .map_err(Refusal::Denied)?;
-    if let Some(proxy) = state.routing_snapshot().upstream_for(host, port) {
-        return proxy.dial(host, port, true).await.map_err(|err| {
+    let routing = state.routing_snapshot();
+    let pooled = pipeline
+        .upstream_proxies
+        .as_ref()
+        .is_some_and(|pool| !pool.is_empty());
+    let out_of_scope = !policy.in_scope(host_port);
+    let behind_proxy = || {
+        Refusal::Denied(format!(
+            "'{host_port}' is not relayed: out-of-scope and unrouted pass-through are off while an upstream proxy is configured"
+        ))
+    };
+    if out_of_scope && (pooled || routing.uses_upstream_proxy()) {
+        return Err(behind_proxy());
+    }
+    if let Some(proxy) = routing.upstream_for(host, port) {
+        // The proxy resolves the name itself; a denied or forbidden address is refused first.
+        state
+            .resolver
+            .resolve_and_pin(policy, host, port, ActionRisk::Passive)
+            .await
+            .map_err(|e| Refusal::Denied(e.to_string()))?;
+        let pinned = pipeline
+            .pin_routed_proxy(&state.resolver, policy, proxy)
+            .await
+            .map_err(Refusal::Denied)?;
+        return pinned.dial(host, port, true).await.map_err(|err| {
             Refusal::Failed(
                 StatusCode::BAD_GATEWAY,
                 format!("upstream proxy {proxy} failed: {err}"),
             )
         });
     }
-    if pipeline
-        .upstream_proxies
-        .as_ref()
-        .is_some_and(|pool| !pool.is_empty())
-    {
-        return Err(Refusal::Denied(format!(
-            "'{host_port}' is out of scope; out-of-scope passthrough is off while an upstream proxy is configured"
-        )));
+    if pooled {
+        return Err(behind_proxy());
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
-        .await
-        .map_err(|err| {
-            Refusal::Failed(
-                StatusCode::BAD_GATEWAY,
-                format!("DNS resolution failed for '{host}': {err}"),
-            )
-        })?
-        .collect();
+    let resolved = if out_of_scope {
+        state
+            .resolver
+            .resolve_for_authorized_browsing(policy, &pipeline.intercept_rules, host, port)
+            .await
+    } else {
+        state
+            .resolver
+            .resolve_and_pin(policy, host, port, ActionRisk::Passive)
+            .await
+    };
+    let addrs = resolved.map_err(|err| match err {
+        DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. } => {
+            Refusal::Failed(StatusCode::BAD_GATEWAY, err.to_string())
+        }
+        _ => Refusal::Denied(err.to_string()),
+    })?;
     for addr in &addrs {
         pipeline
             .check_asset_intercept(host_port, Some(addr.ip()))

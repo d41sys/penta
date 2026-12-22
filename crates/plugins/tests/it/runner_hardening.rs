@@ -578,3 +578,15 @@ fn custom_tool_rejects_unknown_kind_bad_methods_userinfo_injection_and_second_or
         );
     }
 }
+
+#[tokio::test]
+async fn tier0_http_probe_refuses_a_private_proxy() {
+    let policy = ScopePolicy::new(vec!["93.184.216.34".to_string()], vec![], false);
+    let got = run_tier0_http_probe(
+        &policy,
+        "http://93.184.216.34/",
+        Some("http://10.255.255.1:3128"),
+    )
+    .await;
+    assert!(matches!(got, Err(RunnerError::PolicyDenied(_))), "{got:?}");
+}

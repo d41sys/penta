@@ -20,13 +20,14 @@ use hyper::Method;
 use hyper::body::Body;
 use hyper::header::{HeaderName, HeaderValue};
 use policy::{
-    ActionRisk, AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, EgressPacer,
-    PinnedResolver, PolicyDecision, ScopePolicy, StatefulLeaseRegistry,
-    evaluate_asset_intercept_rules, validate_upstream_proxy_url,
+    ActionRisk, AssessmentIdentity, AssetInterceptRule, EgressPacer, PinnedResolver,
+    PolicyDecision, ScopePolicy, StatefulLeaseRegistry, check_asset_intercept_rules,
+    validate_upstream_proxy_url,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::routing::{PinnedProxy, UpstreamProxy};
 use crate::session::{build_cookie_header_for_url, parse_set_cookie};
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
 
@@ -828,18 +829,7 @@ impl ProxyPipelineControls {
         host: &str,
         resolved_ip: Option<IpAddr>,
     ) -> Result<(), String> {
-        if self.intercept_rules.is_empty() {
-            return Ok(());
-        }
-        match evaluate_asset_intercept_rules(&self.intercept_rules, host, resolved_ip) {
-            Some((AssetInterceptAction::Block, name)) => {
-                Err(format!("blocked by asset intercept rule '{name}'"))
-            }
-            Some((AssetInterceptAction::Ask, name)) => Err(format!(
-                "approval required by asset intercept rule '{name}' (fail-closed)"
-            )),
-            Some((AssetInterceptAction::Allow, _)) | None => Ok(()),
-        }
+        check_asset_intercept_rules(&self.intercept_rules, host, resolved_ip)
     }
 
     /// Acquire a per-host RAII lease if `leases` is attached.
@@ -873,10 +863,16 @@ impl ProxyPipelineControls {
         }
     }
 
-    /// Record an upstream HTTP status code into the pacer (triggering 429/503 backoff).
-    pub fn record_egress_status(&self, host_key: &str, status_code: u16) {
+    /// Record an upstream HTTP response into the pacer: its status (429/503 backoff) and its
+    /// `Retry-After` header.
+    pub fn record_egress_status(
+        &self,
+        host_key: &str,
+        status_code: u16,
+        retry_after: Option<&str>,
+    ) {
         if let Some(ref pacer) = self.pacer {
-            pacer.record_status(host_key, status_code);
+            pacer.record_status(host_key, status_code, retry_after);
         }
     }
 
@@ -960,36 +956,48 @@ impl ProxyPipelineControls {
         entry: &UpstreamProxyEntry,
     ) -> Result<SocketAddr, String> {
         let (host, port) = entry.dial_target()?;
-        self.check_asset_intercept(&host, None)?;
+        let shown = entry.masked_display();
+        let pinned = self
+            .pin_proxy_host(resolver, policy, &host, port, shown)
+            .await?;
+        pinned
+            .first()
+            .copied()
+            .ok_or_else(|| format!("no pinned address resolved for upstream proxy '{shown}'"))
+    }
 
-        let mut allow_hosts = vec![host.clone(), format!("{host}:{port}")];
-        if host.contains(':') {
-            allow_hosts.push(format!("[{host}]:{port}"));
-        }
-        let proxy_policy = ScopePolicy::new(
-            allow_hosts,
-            policy.deny_hosts().to_vec(),
-            policy.allow_loopback_lab(),
-        );
+    /// [`Self::resolve_and_pin_upstream_proxy`] for a proxy of the listener's routing rules,
+    /// returning the handle that dials it.
+    pub(crate) async fn pin_routed_proxy(
+        &self,
+        resolver: &PinnedResolver,
+        policy: &ScopePolicy,
+        proxy: &UpstreamProxy,
+    ) -> Result<PinnedProxy, String> {
+        let (host, port) = proxy.endpoint();
+        let addrs = self
+            .pin_proxy_host(resolver, policy, host, port, &proxy.to_string())
+            .await?;
+        Ok(PinnedProxy::new(proxy.clone(), addrs))
+    }
+
+    async fn pin_proxy_host(
+        &self,
+        resolver: &PinnedResolver,
+        policy: &ScopePolicy,
+        host: &str,
+        port: u16,
+        shown: &str,
+    ) -> Result<Vec<SocketAddr>, String> {
+        self.check_asset_intercept(host, None)?;
         let pinned = resolver
-            .resolve_and_pin(&proxy_policy, &host, port, ActionRisk::Passive)
+            .resolve_and_pin_proxy(policy, host, port)
             .await
-            .map_err(|e| {
-                format!(
-                    "upstream proxy SSRF/DNS policy denied '{}': {e}",
-                    entry.masked_display()
-                )
-            })?;
-
+            .map_err(|e| format!("upstream proxy SSRF/DNS policy denied '{shown}': {e}"))?;
         for addr in &pinned {
-            self.check_asset_intercept(&host, Some(addr.ip()))?;
+            self.check_asset_intercept(host, Some(addr.ip()))?;
         }
-        pinned.first().copied().ok_or_else(|| {
-            format!(
-                "no pinned address resolved for upstream proxy '{}'",
-                entry.masked_display()
-            )
-        })
+        Ok(pinned)
     }
 
     /// Select an upstream proxy entry when `upstream_proxies` is configured and non-empty.

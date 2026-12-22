@@ -232,7 +232,9 @@ impl Sender<'_, '_> {
                 }
             };
         if let Some(host) = &host {
-            self.ctx.pacer.record_status(host, resp.status_code);
+            self.ctx
+                .pacer
+                .record_status(host, resp.status_code, resp.headers.get("retry-after"));
         }
         Some(resp)
     }

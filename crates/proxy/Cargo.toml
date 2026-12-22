@@ -46,6 +46,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 lab = { path = "../lab" }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

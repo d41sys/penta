@@ -154,20 +154,35 @@ pub async fn run_tier0_http_probe(
         .port_or_known_default()
         .ok_or_else(|| RunnerError::Invalid("probe URL missing port".to_string()))?;
 
+    // The target is resolved and checked whether or not a proxy carries the request.
+    let resolver =
+        PinnedResolver::from_system().map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
+    let pinned = resolver
+        .resolve_and_pin(policy, host, port, ActionRisk::Passive)
+        .await
+        .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
+
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .user_agent("Penta/0.1 (Authorized Security Testing)");
     if let Some(proxy) = proxy_url {
         let validated_proxy = validate_proxy_url(proxy)?;
-        builder = builder.proxy(reqwest::Proxy::all(validated_proxy)?);
-    } else {
-        let resolver =
-            PinnedResolver::from_system().map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
-        let pinned = resolver
-            .resolve_and_pin(policy, host, port, ActionRisk::Passive)
+        let endpoint = Url::parse(validated_proxy)
+            .map_err(|e| RunnerError::Invalid(format!("invalid proxy URL: {e}")))?;
+        let (Some(proxy_host), Some(proxy_port)) = (endpoint.host_str(), endpoint.port()) else {
+            return Err(RunnerError::Invalid(
+                "the proxy URL needs a host and a port".to_string(),
+            ));
+        };
+        let addrs = resolver
+            .resolve_and_pin_client_proxy(policy, proxy_host, proxy_port)
             .await
             .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
+        builder = builder
+            .proxy(reqwest::Proxy::all(validated_proxy)?)
+            .resolve_to_addrs(proxy_host, &addrs);
+    } else {
         builder = builder.no_proxy().resolve_to_addrs(host, &pinned);
     }
     let client = builder.build()?;

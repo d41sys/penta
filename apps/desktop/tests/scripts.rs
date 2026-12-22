@@ -171,8 +171,7 @@ fn history() {
     run_over(&seed_history("history"), "history");
 }
 
-/// Intercept's controls: the seeded workspace with its proxy on a free loopback port, and a home
-/// of the test's own for the shared CA the proxy loads.
+/// Intercept's controls: the seeded workspace with its proxy on a free loopback port.
 #[test]
 fn intercept() {
     let folder = seed("intercept");
@@ -182,13 +181,7 @@ fn intercept() {
     let listener = format!(r#"{{"bind_address":"127.0.0.1","port":{port}}}"#);
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
     drop(store);
-    let home = folder.parent().unwrap().join("home");
-    if home.exists() {
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-    std::fs::create_dir_all(&home).unwrap();
     let out = script_app(&folder)
-        .env("HOME", &home)
         .args(["--script", "scripts/intercept.weft"])
         .output()
         .expect("the app starts");
@@ -196,6 +189,14 @@ fn intercept() {
         out.status.success(),
         "scripts/intercept.weft failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        folder
+            .parent()
+            .unwrap()
+            .join("home/.penta/proxy-ca/penta-proxy-ca.pem")
+            .is_file(),
+        "the proxy's CA is in the test's own home"
     );
 }
 
@@ -316,14 +317,7 @@ fn scope() {
     store.set_kv("proxy_listener_json", listener, T0).unwrap();
     drop(store);
 
-    // The shared CA lives in `$HOME/.penta/proxy-ca`: give the app a home of the test's own.
-    let home = folder.parent().unwrap().join("home");
-    if home.exists() {
-        std::fs::remove_dir_all(&home).unwrap();
-    }
-    std::fs::create_dir_all(&home).unwrap();
     let out = script_app(&folder)
-        .env("HOME", &home)
         .args(["--script", "scripts/scope.weft"])
         .output()
         .expect("the app starts");

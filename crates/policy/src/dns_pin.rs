@@ -7,6 +7,8 @@ use hickory_resolver::TokioResolver;
 use thiserror::Error;
 use url::Url;
 
+use crate::host_policy::is_denied_metadata_hostname;
+use crate::risk::{AssetInterceptRule, check_asset_intercept_rules};
 use crate::scope::{ActionRisk, PolicyDecision, ScopePolicy};
 
 /// Hard upper bound on HTTP redirect hops enforced by `validate_redirect_hop`.
@@ -64,14 +66,127 @@ impl PinnedResolver {
             });
         }
 
-        let bare_host = host.trim_matches(['[', ']']);
-        if let Ok(ip) = bare_host.parse::<IpAddr>() {
-            if !policy.is_dial_ip_allowed(ip) {
+        self.pin(policy, host, port, |ip| {
+            if policy.is_dial_ip_allowed(ip) {
+                Ok(())
+            } else {
+                Err(DnsPinError::ForbiddenIp {
+                    host: host.to_string(),
+                    ip,
+                })
+            }
+        })
+        .await
+    }
+
+    /// Resolve a destination a person's own browser asks for outside the scope, relayed
+    /// untouched by the proxy. No allowlist membership is needed, but the denylist and the
+    /// asset rules apply to the name and every address, and private, link-local, metadata and
+    /// (without the loopback lab) loopback addresses are refused even for an operator policy.
+    ///
+    /// # Errors
+    /// The refusal, or [`DnsPinError::ResolveFailed`] when the name does not resolve.
+    pub async fn resolve_for_authorized_browsing(
+        &self,
+        policy: &ScopePolicy,
+        asset_rules: &[AssetInterceptRule],
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, DnsPinError> {
+        let host_port = format_host_port(host, port);
+        let denied = |reason: String| DnsPinError::ScopeDenied {
+            host: host_port.clone(),
+            reason,
+        };
+        if policy.denies(&host_port) {
+            return Err(denied(format!(
+                "target '{host_port}' matches workspace denylist"
+            )));
+        }
+        if is_denied_metadata_hostname(host) {
+            return Err(denied(format!("'{host}' is a cloud metadata hostname")));
+        }
+        check_asset_intercept_rules(asset_rules, &host_port, None).map_err(denied)?;
+        self.pin(policy, host, port, |ip| {
+            if !policy.is_public_or_lab_ip(ip) {
                 return Err(DnsPinError::ForbiddenIp {
                     host: host.to_string(),
                     ip,
                 });
             }
+            check_asset_intercept_rules(asset_rules, &host_port, Some(ip)).map_err(denied)
+        })
+        .await
+    }
+
+    /// Resolve an upstream proxy the traffic is routed through. Its host needs no allowlist
+    /// entry, but the denylist applies, and private, link-local, metadata and (without the
+    /// loopback lab) loopback addresses are refused, whoever the policy is for.
+    ///
+    /// # Errors
+    /// The refusal, or [`DnsPinError::ResolveFailed`] when the name does not resolve.
+    pub async fn resolve_and_pin_proxy(
+        &self,
+        policy: &ScopePolicy,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, DnsPinError> {
+        self.pin_proxy(policy, policy.allow_loopback_lab(), host, port)
+            .await
+    }
+
+    /// [`Self::resolve_and_pin_proxy`] for the proxy a client of Penta is told to send through,
+    /// which is normally Penta's own loopback listener: loopback is allowed.
+    ///
+    /// # Errors
+    /// As [`Self::resolve_and_pin_proxy`].
+    pub async fn resolve_and_pin_client_proxy(
+        &self,
+        policy: &ScopePolicy,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, DnsPinError> {
+        self.pin_proxy(policy, true, host, port).await
+    }
+
+    async fn pin_proxy(
+        &self,
+        policy: &ScopePolicy,
+        allow_loopback: bool,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, DnsPinError> {
+        let bare_host = host.trim_matches(['[', ']']);
+        let hop = ScopePolicy::new(
+            vec![bare_host.to_string()],
+            policy.deny_hosts().to_vec(),
+            allow_loopback,
+        );
+        self.resolve_and_pin(&hop, host, port, ActionRisk::Passive)
+            .await
+    }
+
+    /// Every address of `host`, each off the denylist and accepted by `check`; one refusal
+    /// rejects the whole answer (prevents split-answer rebinding).
+    async fn pin(
+        &self,
+        policy: &ScopePolicy,
+        host: &str,
+        port: u16,
+        check: impl Fn(IpAddr) -> Result<(), DnsPinError>,
+    ) -> Result<Vec<SocketAddr>, DnsPinError> {
+        let bare_host = host.trim_matches(['[', ']']);
+        let check = |ip: IpAddr| {
+            if policy.denies(&format_host_port(&ip.to_string(), port)) {
+                return Err(DnsPinError::ScopeDenied {
+                    host: format_host_port(host, port),
+                    reason: format!("address {ip} matches workspace denylist"),
+                });
+            }
+            check(ip)
+        };
+        if let Ok(ip) = bare_host.parse::<IpAddr>() {
+            check(ip)?;
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
 
@@ -86,12 +201,7 @@ impl PinnedResolver {
 
         let mut addrs = Vec::new();
         for ip in lookup.iter() {
-            if !policy.is_dial_ip_allowed(ip) {
-                return Err(DnsPinError::ForbiddenIp {
-                    host: host.to_string(),
-                    ip,
-                });
-            }
+            check(ip)?;
             addrs.push(SocketAddr::new(ip, port));
         }
         if addrs.is_empty() {

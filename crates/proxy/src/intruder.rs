@@ -1410,7 +1410,11 @@ async fn follow_redirects(
         match replay_with_options(&next, ctx.policy, ctx.store, options).await {
             Ok(answer) => {
                 if !host.is_empty() {
-                    ctx.pacer.record_status(&host, answer.status_code);
+                    ctx.pacer.record_status(
+                        &host,
+                        answer.status_code,
+                        answer.headers.get("retry-after"),
+                    );
                 }
                 current = next;
                 response = answer;
@@ -1487,7 +1491,8 @@ async fn send_one_keeping(
         }
     };
     if !host.is_empty() {
-        ctx.pacer.record_status(&host, resp.status_code);
+        ctx.pacer
+            .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
     }
     // Only the first request is retried: a retry would send the whole chain again.
     let (resp, chain_note) = if shared.pool.redirects == RedirectMode::Never {

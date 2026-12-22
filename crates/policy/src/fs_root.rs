@@ -22,6 +22,59 @@ pub enum FsConfinementError {
     Io(#[from] io::Error),
 }
 
+/// Create the folder `dir` (and its parents) and make it readable by its owner only.
+///
+/// # Errors
+/// The folder cannot be created or its permissions set.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    restrict_to_owner(dir)
+}
+
+/// Let only the owner use `path`: `0o700` for a folder and `0o600` for a file on Unix. On
+/// Windows the access list is replaced by one full-control entry for the current user, which a
+/// folder passes on to what is created in it.
+///
+/// # Errors
+/// The permissions cannot be set.
+#[cfg(unix)]
+pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path)?;
+    let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+    if meta.permissions().mode() & 0o7777 == mode {
+        return Ok(());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(windows)]
+pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    let var = |name: &str| std::env::var(name).map_err(io::Error::other);
+    let user = format!("{}\\{}", var("USERDOMAIN")?, var("USERNAME")?);
+    let rights = if std::fs::metadata(path)?.is_dir() {
+        "(OI)(CI)F"
+    } else {
+        "F"
+    };
+    // By full path: a same-named program on PATH or in the working folder is not run.
+    let icacls = Path::new(&var("SystemRoot")?).join("System32\\icacls.exe");
+    let out = std::process::Command::new(icacls)
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:{rights}"))
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "icacls could not restrict '{}': {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        )))
+    }
+}
+
 /// Why [`read_picked_file`] refused a file the user picked.
 #[derive(Debug, Error)]
 pub enum PickedFileError {

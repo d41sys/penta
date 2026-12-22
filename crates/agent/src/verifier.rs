@@ -461,29 +461,45 @@ pub async fn send_limited(
         }
     }
 
+    // The target is resolved and checked whether or not a proxy carries the request: a proxy
+    // must not be asked to reach what Penta may not.
+    let resolver =
+        PinnedResolver::from_system().map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+    let pinned = resolver
+        .resolve_and_pin(policy, host, port, risk)
+        .await
+        .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(REQUEST_TIMEOUT);
 
-    if let Some(proxy) = proxy_url {
+    // The one name the client resolves itself: the proxy's when there is one, else the target.
+    let (dialed_host, addrs) = if let Some(proxy) = proxy_url {
         validate_upstream_proxy_url(proxy).map_err(VerifyError::ProxyInvalid)?;
-        builder = builder.proxy(reqwest::Proxy::all(proxy.trim())?);
-    } else {
-        let resolver =
-            PinnedResolver::from_system().map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
-        let pinned = resolver
-            .resolve_and_pin(policy, host, port, risk)
+        let proxy = proxy.trim();
+        let endpoint = Url::parse(proxy).map_err(|e| VerifyError::ProxyInvalid(e.to_string()))?;
+        let (Some(proxy_host), Some(proxy_port)) = (endpoint.host_str(), endpoint.port()) else {
+            return Err(VerifyError::ProxyInvalid(
+                "the proxy URL needs a host and a port".to_string(),
+            ));
+        };
+        let addrs = resolver
+            .resolve_and_pin_client_proxy(policy, proxy_host, proxy_port)
             .await
             .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
-        if pinned.is_empty() {
-            return Err(VerifyError::PolicyDenied(
-                "DNS pinning returned no allowed addresses".to_string(),
-            ));
-        }
+        builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+        (proxy_host.to_string(), addrs)
+    } else {
         builder = builder.no_proxy();
-        if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
-            builder = builder.resolve_to_addrs(host, &pinned);
-        }
+        (host.to_string(), pinned)
+    };
+    if dialed_host
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_err()
+    {
+        builder = builder.resolve_to_addrs(&dialed_host, &addrs);
     }
 
     let client = builder.build()?;

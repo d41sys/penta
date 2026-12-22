@@ -89,12 +89,11 @@ const EXCHANGES: [Exchange; 6] = [
 /// A fresh folder named `acme-shop` (the workspace name the title bar shows) under the test's
 /// temp dir, holding [`EXCHANGES`] the way the proxy records them.
 pub fn seed(test: &str) -> PathBuf {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("penta-weft-{test}"))
-        .join("acme-shop");
-    if folder.exists() {
-        std::fs::remove_dir_all(&folder).unwrap();
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("penta-weft-{test}"));
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
     }
+    let folder = root.join("acme-shop");
     let data = folder.join(".penta").join("workspace");
     let layout = init_workspace(&data, "acme-shop", &[]).unwrap();
     // A small arm64 Mach-O for Reverse Engineering to open from the workspace folder.
@@ -154,6 +153,12 @@ pub fn seed(test: &str) -> PathBuf {
 pub fn app(folder: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_penta"));
     cmd.env("PENTA_WEFT_WORKSPACE", folder);
+    // The app keeps settings, shell hooks, history and the proxy CA under `HOME` and `PENTA_HOME`:
+    // give each test its own home beside its workspace, so none touches the developer's.
+    let home = folder.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    cmd.env("PENTA_HOME", home.join(".penta"));
+    cmd.env("HOME", home);
     // Which tools the Tools pane lists as installed: a fixed table, not this machine's PATH.
     cmd.env("PENTA_TOOLS_ON_PATH", "httpx,nmap,lldb,sample,log");
     cmd

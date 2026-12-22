@@ -533,7 +533,8 @@ async fn execute_custom_tool_on_host(
         }
 
         let pacer = host.pacer.lock().await.clone();
-        if let Some(host_part) = extract_host_from_url(&dry_run.rendered_target) {
+        let paced_host = extract_host_from_url(&dry_run.rendered_target);
+        if let Some(host_part) = paced_host {
             pacer.acquire(host_part).await;
         }
         let started = Instant::now();
@@ -557,6 +558,13 @@ async fn execute_custom_tool_on_host(
         .await
         {
             Ok(resp) => {
+                if let Some(host_part) = paced_host {
+                    pacer.record_status(
+                        host_part,
+                        resp.status_code,
+                        resp.headers.get("retry-after"),
+                    );
+                }
                 let raw_stdout = format!("HTTP {}\n{}", resp.status_code, resp.body_utf8);
                 let (stdout, truncated) =
                     cap_output_utf8(&raw_stdout, MAX_CUSTOM_TOOL_OUTPUT_BYTES);

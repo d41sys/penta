@@ -1765,7 +1765,11 @@ async fn execute_agent_tool(
             {
                 Ok(resp) => {
                     if let Some(host) = &parsed_host {
-                        pacer.record_status(host, resp.status_code);
+                        pacer.record_status(
+                            host,
+                            resp.status_code,
+                            resp.headers.get("retry-after"),
+                        );
                     }
                     let snippet: String = resp.body_utf8.chars().take(4096).collect();
                     let framed = frame_untrusted_output(run_nonce, "http_response", &snippet);

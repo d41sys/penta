@@ -1,7 +1,7 @@
 //! Listener routing: hosts whose TLS is relayed untouched, and ordered upstream proxy rules.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -214,40 +214,9 @@ impl UpstreamProxy {
         proxy.with_credentials(parsed.username(), parsed.password().unwrap_or_default())
     }
 
-    /// Connect to the proxy and, when `tunnel` is set or the proxy is SOCKS5, open a tunnel to
-    /// `host:port`. The destination name is handed to the proxy, which resolves it.
-    pub(crate) async fn dial(
-        &self,
-        host: &str,
-        port: u16,
-        tunnel: bool,
-    ) -> std::io::Result<TcpStream> {
-        tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, async {
-            let stream = TcpStream::connect((self.host.as_str(), self.port)).await?;
-            self.handshake(stream, host, port, tunnel).await
-        })
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy timed out")
-        })?
-    }
-
-    /// [`Self::dial`] over a socket already connected to the proxy (e.g. a pinned address).
-    pub(crate) async fn dial_on(
-        &self,
-        stream: TcpStream,
-        host: &str,
-        port: u16,
-        tunnel: bool,
-    ) -> std::io::Result<TcpStream> {
-        tokio::time::timeout(
-            UPSTREAM_DIAL_TIMEOUT,
-            self.handshake(stream, host, port, tunnel),
-        )
-        .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy timed out")
-        })?
+    /// The proxy's own host (unbracketed) and port, to be resolved and pinned before a dial.
+    pub(crate) fn endpoint(&self) -> (&str, u16) {
+        (&self.host, self.port)
     }
 
     async fn handshake(
@@ -391,6 +360,43 @@ impl UpstreamProxy {
     }
 }
 
+/// An upstream proxy whose own address was resolved and passed the SSRF rules; the only way
+/// to dial one. Built by `ProxyPipelineControls::pin_routed_proxy`.
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedProxy {
+    proxy: UpstreamProxy,
+    addrs: Vec<SocketAddr>,
+}
+
+impl PinnedProxy {
+    pub(crate) const fn new(proxy: UpstreamProxy, addrs: Vec<SocketAddr>) -> Self {
+        Self { proxy, addrs }
+    }
+
+    pub(crate) const fn proxy(&self) -> &UpstreamProxy {
+        &self.proxy
+    }
+
+    /// Connect to the proxy's pinned address and, when `tunnel` is set or the proxy is SOCKS5,
+    /// open a tunnel to `host:port`. The destination name is handed to the proxy, which
+    /// resolves it.
+    pub(crate) async fn dial(
+        &self,
+        host: &str,
+        port: u16,
+        tunnel: bool,
+    ) -> std::io::Result<TcpStream> {
+        tokio::time::timeout(UPSTREAM_DIAL_TIMEOUT, async {
+            let stream = TcpStream::connect(self.addrs.as_slice()).await?;
+            self.proxy.handshake(stream, host, port, tunnel).await
+        })
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy timed out")
+        })?
+    }
+}
+
 fn proxy_error(msg: &str) -> std::io::Error {
     std::io::Error::other(msg.to_string())
 }
@@ -438,6 +444,14 @@ impl ListenerRouting {
     #[must_use]
     pub fn is_tls_passthrough(&self, host: &str, port: u16) -> bool {
         self.tls_passthrough.iter().any(|p| p.matches(host, port))
+    }
+
+    /// Whether any rule sends traffic through an upstream proxy.
+    #[must_use]
+    pub fn uses_upstream_proxy(&self) -> bool {
+        self.upstream_rules
+            .iter()
+            .any(|rule| matches!(rule.hop, UpstreamHop::Proxy(_)))
     }
 
     /// The upstream proxy for `host:port`, or `None` to connect directly.

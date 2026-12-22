@@ -262,7 +262,8 @@ pub async fn check_authorization(
             Err(_) => continue,
         };
         if let Some(host) = &host {
-            ctx.pacer.record_status(host, resp.status_code);
+            ctx.pacer
+                .record_status(host, resp.status_code, resp.headers.get("retry-after"));
         }
         let (verdict, similarity) = classify(
             original.status,

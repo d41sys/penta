@@ -856,7 +856,7 @@ impl<'a> CrawlState<'a> {
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         self.consecutive_timeouts.insert(host_key.clone(), 0);
         if let Some(ref pacer) = self.options.pacer {
-            pacer.record_status(&host_key, status_code);
+            pacer.record_status(&host_key, status_code, resp_headers.get("retry-after"));
         }
 
         let exchange = HttpExchange {

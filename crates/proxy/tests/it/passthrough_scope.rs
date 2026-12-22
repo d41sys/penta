@@ -4,7 +4,10 @@ use std::error::Error;
 
 use domain::{BlobStore, EventBus, WorkspaceStore};
 use policy::ScopePolicy;
-use proxy::{ProxyConfig, ProxyStartOptions, start_proxy_with_options};
+use proxy::{
+    HostPattern, ListenerRouting, ProxyConfig, ProxyStartOptions, UpstreamHop, UpstreamProxy,
+    UpstreamProxyKind, UpstreamRule, start_proxy_with_options,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -41,7 +44,8 @@ async fn out_of_scope_http_and_connect_pass_through_unrecorded() -> Result<(), B
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
-        ScopePolicy::new(vec!["in-scope.test".to_string()], vec![], false).for_operator(),
+        // The lab switch lets the loopback upstream stand in for a public host.
+        ScopePolicy::new(vec!["in-scope.test".to_string()], vec![], true).for_operator(),
         store.clone(),
         BlobStore::open(dir.join("blobs"))?,
         EventBus::new(),
@@ -195,6 +199,91 @@ async fn path_rules_decide_recording_on_in_scope_hosts() -> Result<(), Box<dyn E
     assert!(body_path("SAW GET /api/users HTTP/1.1").exists());
     assert!(!body_path("SAW GET /static/app.js HTTP/1.1").exists());
     assert!(store.queued_blob_removals()?.is_empty());
+    running.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn out_of_scope_browsing_never_reaches_loopback_private_or_metadata()
+-> Result<(), Box<dyn Error>> {
+    let upstream = spawn_echo_upstream().await?;
+    let port = upstream.port();
+    let dir = std::env::temp_dir().join(format!("penta-passthrough-ssrf-{}", std::process::id()));
+    let store = WorkspaceStore::open_in_memory()?;
+    let running = start_proxy_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec!["in-scope.test".to_string()], vec![], false).for_operator(),
+        store.clone(),
+        BlobStore::open(dir.join("blobs"))?,
+        EventBus::new(),
+        "passthrough",
+        ProxyStartOptions::default().with_passthrough_out_of_scope(true),
+    )
+    .await?;
+    for authority in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        "169.254.169.254:80".to_string(),
+        "10.0.0.1:80".to_string(),
+        "metadata.google.internal:80".to_string(),
+    ] {
+        for request in [
+            format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+            format!("GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+        ] {
+            let mut client = TcpStream::connect(running.addr).await?;
+            client.write_all(request.as_bytes()).await?;
+            let mut head = [0_u8; 256];
+            let n = client.read(&mut head).await?;
+            let head = String::from_utf8_lossy(&head[..n]).into_owned();
+            assert!(head.starts_with("HTTP/1.1 403"), "{request}: {head}");
+        }
+    }
+    running.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn any_configured_upstream_proxy_refuses_out_of_scope_traffic() -> Result<(), Box<dyn Error>>
+{
+    let upstream = spawn_echo_upstream().await?;
+    let dir = std::env::temp_dir().join(format!("penta-passthrough-routed-{}", std::process::id()));
+    // The rule is for another host: out-of-scope traffic is still not sent around it.
+    let routing = ListenerRouting {
+        upstream_rules: vec![UpstreamRule {
+            destination: HostPattern::parse("*.corp.test")?,
+            hop: UpstreamHop::Proxy(UpstreamProxy::new(UpstreamProxyKind::Http, "127.0.0.1", 9)?),
+        }],
+        ..ListenerRouting::default()
+    };
+    let running = start_proxy_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec!["in-scope.test".to_string()], vec![], true).for_operator(),
+        WorkspaceStore::open_in_memory()?,
+        BlobStore::open(dir.join("blobs"))?,
+        EventBus::new(),
+        "passthrough",
+        ProxyStartOptions::default()
+            .with_passthrough_out_of_scope(true)
+            .with_routing(routing),
+    )
+    .await?;
+    let mut client = TcpStream::connect(running.addr).await?;
+    client
+        .write_all(format!("CONNECT {upstream} HTTP/1.1\r\nHost: {upstream}\r\n\r\n").as_bytes())
+        .await?;
+    let mut head = [0_u8; 512];
+    let n = client.read(&mut head).await?;
+    let head = String::from_utf8_lossy(&head[..n]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
     running.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

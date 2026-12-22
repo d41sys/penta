@@ -357,7 +357,11 @@ async fn exchange(
         crate::redact_response_with_vault(redactor, &mut resp.headers, &mut resp.body);
     }
     if let Some(pipeline) = options.pipeline {
-        pipeline.record_egress_status(&target.host_port, resp.status);
+        pipeline.record_egress_status(
+            &target.host_port,
+            resp.status,
+            resp.headers.get("retry-after"),
+        );
     }
     // A body cut at the cap leaves its rest in the stream: anything read after it, a
     // response or a redirect's `Location`, would be made of those bytes.
@@ -439,7 +443,11 @@ async fn single_connection(
         ActionRisk::Passive
     };
     let target = match RawTarget::resolve(&first.url, policy, risk).await {
-        Ok(t) => t.routed(options.routing),
+        Ok(t) => t.routed(policy, options.routing, options.pipeline).await,
+        Err(e) => Err(e),
+    };
+    let target = match target {
+        Ok(t) => t,
         Err(e) => return all_failed(e.to_string()),
     };
     if let Some(pipeline) = options.pipeline

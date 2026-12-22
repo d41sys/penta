@@ -815,7 +815,9 @@ impl Scan<'_, '_> {
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
         {
-            self.ctx.pacer.record_status(&host, resp.status_code);
+            self.ctx
+                .pacer
+                .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
         }
         let mut body = resp.body_utf8;
         if body.len() > MAX_BODY_FOR_ANALYSIS {

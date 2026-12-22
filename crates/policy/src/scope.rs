@@ -558,11 +558,15 @@ impl ScopePolicy {
         }
     }
 
-    /// Whether `host` (optionally `host:port`) matches the denylist.
+    /// Whether `host` (optionally `host:port`) matches the denylist. An IPv6 address that
+    /// carries an IPv4 one (mapped, NAT64, 6to4, ...) is that IPv4 address here.
     #[must_use]
     pub fn denies(&self, host: &str) -> bool {
-        let normalized = normalize_host_rule(host);
-        self.deny_hosts.iter().any(|d| host_matches(&normalized, d))
+        self.denylisted(&normalize_host_rule(host))
+    }
+
+    fn denylisted(&self, normalized: &str) -> bool {
+        self.deny_hosts.iter().any(|d| deny_matches(normalized, d))
     }
 
     /// Whether `host` (optionally `host:port`) is inside the workspace scope, ignoring action risk.
@@ -654,7 +658,7 @@ impl ScopePolicy {
 
     /// Classify a normalized `host[:port]`; `url` carries the rest of the URL when known.
     fn classify(&self, normalized: &str, url: Option<&UrlParts<'_>>) -> Membership {
-        if self.deny_hosts.iter().any(|d| host_matches(normalized, d)) {
+        if self.denylisted(normalized) {
             return Membership::Denylisted;
         }
         let target = RuleTarget {
@@ -976,6 +980,13 @@ impl ScopePolicy {
         if self.operator {
             return !ip.is_unspecified();
         }
+        self.is_public_or_lab_ip(ip)
+    }
+
+    /// The IP-class rules alone, which [`Self::for_operator`] does not switch off: private,
+    /// link-local, metadata and reserved ranges are refused, and loopback unless the loopback
+    /// lab is on.
+    pub(crate) fn is_public_or_lab_ip(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => self.is_ipv4_allowed(v4),
             IpAddr::V6(v6) => self.is_ipv6_allowed(v6),
@@ -1009,49 +1020,13 @@ impl ScopePolicy {
         if ip.is_unspecified() {
             return false;
         }
-        if let Some(mapped) = ip.to_ipv4_mapped() {
-            return self.is_ipv4_allowed(mapped);
+        if let Some(embedded) = embedded_ipv4(ip) {
+            return self.is_ipv4_allowed(embedded);
         }
         let segs = ip.segments();
-        // Deprecated IPv4-compatible IPv6 ::a.b.c.d (first 96 bits zero; :: and ::1 handled above)
-        if segs[0..6] == [0, 0, 0, 0, 0, 0] {
-            let embedded = Ipv4Addr::new(
-                (segs[6] >> 8) as u8,
-                (segs[6] & 0xff) as u8,
-                (segs[7] >> 8) as u8,
-                (segs[7] & 0xff) as u8,
-            );
-            return self.is_ipv4_allowed(embedded);
-        }
-        // NAT64 well-known prefix 64:ff9b::/96 -> embedded IPv4 in low 32 bits
-        if segs[0] == 0x0064
-            && segs[1] == 0xff9b
-            && segs[2] == 0
-            && segs[3] == 0
-            && segs[4] == 0
-            && segs[5] == 0
-        {
-            let embedded = Ipv4Addr::new(
-                (segs[6] >> 8) as u8,
-                (segs[6] & 0xff) as u8,
-                (segs[7] >> 8) as u8,
-                (segs[7] & 0xff) as u8,
-            );
-            return self.is_ipv4_allowed(embedded);
-        }
         // NAT64 local-use prefix 64:ff9b:1::/48 -> block completely as private translation range
         if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
             return false;
-        }
-        // 6to4 prefix 2002::/16 -> embedded IPv4 in bits 16..48
-        if segs[0] == 0x2002 {
-            let embedded = Ipv4Addr::new(
-                (segs[1] >> 8) as u8,
-                (segs[1] & 0xff) as u8,
-                (segs[2] >> 8) as u8,
-                (segs[2] & 0xff) as u8,
-            );
-            return self.is_ipv4_allowed(embedded);
         }
         // Teredo 2001:0000::/32
         if segs[0] == 0x2001 && segs[1] == 0x0000 {
@@ -1116,6 +1091,39 @@ fn host_matches(host: &str, rule: &str) -> bool {
         host == rule
     } else {
         strip_port(host) == strip_port(rule)
+    }
+}
+
+/// [`host_matches`], and two IP literals naming the same destination however spelled.
+fn deny_matches(host: &str, rule: &str) -> bool {
+    if host_matches(host, rule) {
+        return true;
+    }
+    let address = |text: &str| strip_port(text).parse().ok().map(unembed_ipv4);
+    address(rule).is_some_and(|denied| address(host) == Some(denied))
+        && (!rule_has_port(rule) || port_of(host) == port_of(rule))
+}
+
+/// The IPv4 address an IPv6 address stands for: IPv4-mapped, IPv4-translated, NAT64
+/// well-known prefix, 6to4 and the deprecated IPv4-compatible form (not `::` or `::1`).
+fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = ip.octets();
+    let low = Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    match ip.segments() {
+        [0x2002, ..] => Some(Ipv4Addr::new(o[2], o[3], o[4], o[5])),
+        [0, 0, 0, 0, 0, 0, ..] => (!ip.is_unspecified() && !ip.is_loopback()).then_some(low),
+        [0, 0, 0, 0, 0, 0xffff, ..]
+        | [0, 0, 0, 0, 0xffff, 0, ..]
+        | [0x64, 0xff9b, 0, 0, 0, 0, ..] => Some(low),
+        _ => None,
+    }
+}
+
+/// `ip`, or the IPv4 address it stands for ([`embedded_ipv4`]).
+pub(crate) fn unembed_ipv4(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => embedded_ipv4(v6).map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
     }
 }
 

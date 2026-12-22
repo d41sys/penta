@@ -425,6 +425,7 @@ impl Host {
         let store = self.store.clone();
         let proxy = Arc::clone(&self.proxy);
         let ca_dir = proxy_ca_dir(&self.workspace_dir);
+        let bus = self.bus.clone();
         async move {
             let running_spki = proxy
                 .lock()
@@ -435,6 +436,9 @@ impl Host {
                 let listener = load_listener(&store)?;
                 let ca = proxy::WorkspaceCa::load_or_generate(&ca_dir, CA_NAME)
                     .map_err(|e| e.to_string())?;
+                if let Some(why) = ca.recovery() {
+                    bus.publish(Actor::System, EventKind::AssetUpdated, why);
+                }
                 Ok(ProxySettings {
                     bind_address: listener.bind_address,
                     port: listener.port,

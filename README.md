@@ -22,9 +22,24 @@ cargo run -p penta --bin penta
 3. Turn **Intercept** on. Each paused request shows as raw HTTP. Edit the method, path, headers, or body, then choose **Forward**, **Drop**, or **Send to Repeater**.
 4. In **Repeater**, edit the raw request and choose **Send** (Cmd+Enter). Every header, including cookies, is sent.
 
-Scope (Settings) decides what Penta records and intercepts. Out-of-scope traffic passes through unchanged. An empty allowlist records everything. Hosts on the denylist and hosts blocked by asset rules are refused. If an upstream proxy is configured, out-of-scope traffic is refused instead of passed through. Scanners and other automated tools only send requests to in-scope hosts.
+Scope (Settings) decides what Penta records and intercepts. Out-of-scope traffic passes through unchanged. An empty allowlist records everything. Hosts on the denylist and hosts blocked by asset rules are refused. Out-of-scope traffic is also refused when it would reach a private, loopback, link-local or cloud-metadata address (loopback is allowed when the loopback lab is on), so add an intranet or local target to the scope to browse it. If an upstream proxy or routing proxy rule is configured, out-of-scope traffic is refused instead of passed through. Scanners and other automated tools only send requests to in-scope hosts.
 
-To use a different browser, set its HTTP proxy to `127.0.0.1:8788`. Then choose **CA certificate** and import that file as a trusted root. The certificate stays the same across restarts and workspaces. It is stored in `~/.penta/proxy-ca/`. Treat its private key as a credential.
+To use a different browser, set its HTTP proxy to `127.0.0.1:8788`. Then choose **CA certificate** and import that file as a trusted root. The certificate stays the same across restarts and workspaces. It is stored in `~/.penta/proxy-ca/`, which only your account can read. Treat its private key as a credential. If the stored files are damaged, Penta keeps them with a `.broken` suffix, creates a new CA and says so; you then have to trust the new certificate.
+
+### Operating systems and browsers
+
+| Operating system | Release builds | Tested in CI | Browsers that **Open browser** finds |
+| --- | --- | --- | --- |
+| macOS 13 or later, arm64 | Desktop app and CLI | Yes | Chrome for Testing, Chromium, Google Chrome, Chrome Canary, Microsoft Edge, Brave |
+| Linux, x86_64 | Desktop app and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave (on `PATH`) |
+| Windows, x86_64 | Desktop app and CLI | No | Chrome for Testing, Chromium, Google Chrome, Microsoft Edge, Brave |
+
+| Browser | Setup |
+| --- | --- |
+| The Chromium-based browsers above | None with **Open browser**: the proxy is set and the Penta CA is pinned for that launch |
+| Firefox, Safari and others | By hand: set the HTTP proxy and import the CA certificate. Not tested |
+
+Chrome for Testing is found in the Playwright and Puppeteer download folders.
 
 ## Review a security posture snapshot
 

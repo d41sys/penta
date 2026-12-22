@@ -381,7 +381,8 @@ pub async fn run_last_byte_race(
         }
         let target = RawTarget::resolve(&req.url, policy, ActionRisk::Active)
             .await?
-            .routed(routing);
+            .routed(policy, routing, None)
+            .await?;
         let bytes = serialize_request(req, &target)?;
         prepared.push((target, bytes));
     }

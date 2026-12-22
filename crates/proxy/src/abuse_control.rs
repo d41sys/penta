@@ -366,6 +366,11 @@ pub async fn run_abuse_control_test_with_pacer(
             }
         };
         pacer.record_outcome(&validated.host_port, resp.status_code, resp.duration_ms);
+        pacer.honor_retry_after(
+            &validated.host_port,
+            resp.status_code,
+            resp.headers.get("retry-after"),
+        );
 
         let block_indicator =
             detect_block_indicator(&resp, &config.block_statuses, &validated.normalized_markers);

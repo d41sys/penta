@@ -829,7 +829,7 @@ fn start_capture(app: &mut App) {
             match outcome {
                 Ok(resp) => {
                     if let Some(h) = &target_host {
-                        pacer.record_status(h, resp.status_code);
+                        pacer.record_status(h, resp.status_code, resp.headers.get("retry-after"));
                     }
                     consecutive_errors = 0;
                     extracted = extractor.extract(&resp.headers, &resp.body_utf8);

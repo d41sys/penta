@@ -418,6 +418,9 @@ impl Prober<'_, '_> {
         resp: &RawResponse,
         duration_ms: u64,
     ) {
+        self.ctx
+            .pacer
+            .record_status(&target.host, resp.status, resp.headers.get("retry-after"));
         let scheme = if target.https { "https" } else { "http" };
         let req = ReplayRequest {
             method: method.into(),

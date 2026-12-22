@@ -533,28 +533,21 @@ pub(crate) async fn replay_once(
     // done for https.
     let dial = async || -> Result<Dialed, ReplayError> {
         let tcp = if let Some(proxy) = &routed {
-            proxy.dial(&host, port, https).await.map_err(|e| {
+            let pinned = options
+                .pipeline
+                .unwrap_or(&ProxyPipelineControls::default())
+                .pin_routed_proxy(&resolver, policy, proxy)
+                .await
+                .map_err(ReplayError::PolicyDenied)?;
+            pinned.dial(&host, port, https).await.map_err(|e| {
                 ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}"))
             })?
         } else if let (Some((pipeline, entry)), Some(proxy)) = (&pooled, &via) {
-            let pinned_proxy_addr = pipeline
-                .resolve_and_pin_upstream_proxy(&resolver, policy, entry)
+            let pinned = pipeline
+                .pin_routed_proxy(&resolver, policy, proxy)
                 .await
                 .map_err(ReplayError::PolicyDenied)?;
-            let connected = match tokio::time::timeout(
-                REPLAY_CONNECT_TIMEOUT,
-                TcpStream::connect(pinned_proxy_addr),
-            )
-            .await
-            {
-                Ok(Ok(tcp)) => proxy.dial_on(tcp, &host, port, https).await,
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "connect timed out",
-                )),
-            };
-            connected.map_err(|e| {
+            pinned.dial(&host, port, https).await.map_err(|e| {
                 if let Some(sel) = &pipeline.upstream_proxies {
                     sel.mark_healthy(entry.id(), false);
                 }
@@ -695,7 +688,7 @@ pub(crate) async fn replay_once(
         slot.keep(key, conn);
     }
     if let Some(pipeline) = options.pipeline {
-        pipeline.record_egress_status(&host_port, status_code);
+        pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
     }
 
     // Zero-Leak boundary redaction: scrub echoed injected secrets from headers (names + values),
