@@ -4381,6 +4381,7 @@ version = "0.1.0"
 dependencies = [
  "agent",
  "base64 0.22.1",
+ "blake3",
  "cpp_demangle",
  "domain",
  "host",
@@ -4389,6 +4390,7 @@ dependencies = [
  "os",
  "plugins",
  "policy",
+ "proptest",
  "protect",
  "protocol",
  "proxy",
@@ -4634,6 +4636,7 @@ dependencies = [
 name = "policy"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "brush-parser",
  "cap-primitives",
  "cap-std",

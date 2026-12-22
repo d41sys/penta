@@ -477,11 +477,18 @@ fn save_approvals(store: &WorkspaceStore, map: &BTreeMap<String, String>) -> Res
 }
 
 /// What an approval covers: the whole manifest as parsed (command, requirements, cwd, env
-/// values, parameters, outputs, risk and the pinned source commit), the action, and the
+/// values, parameters, outputs, risk and the pinned source commit), the action, the
 /// fingerprint of every file in the plugin folder ([`installer::plugin_tree_digest`]), so a
-/// rewritten script asks again too.
-fn approval_signature(manifest: &PluginManifest, action: &str, tree: &str) -> String {
-    format!("{}@{tree}", approval_prefix(manifest, action))
+/// rewritten script asks again too, and the values the command was filled with, so another
+/// target asks again.
+fn approval_signature(
+    manifest: &PluginManifest,
+    action: &str,
+    tree: &str,
+    values: &BTreeMap<String, ParamValue>,
+) -> String {
+    let values = blake3::hash(format!("{values:?}").as_bytes()).to_hex();
+    format!("{}@{tree}@{values}", approval_prefix(manifest, action))
 }
 
 /// The part of [`approval_signature`] that does not depend on the plugin's files.
@@ -1118,8 +1125,11 @@ pub(super) fn request_run(app: &mut App, plugin_id: &str) {
                     let stored = app.extensions.plugins.approvals.get(&key);
                     let known = stored == Some(&p.signature);
                     let prefix = format!("{}@", approval_prefix(&p.manifest, &p.action));
+                    let files = p.signature.rsplit_once('@').map_or("", |(files, _)| files);
+                    let files_changed =
+                        stored.is_some_and(|s| s.starts_with(&prefix) && !s.starts_with(files));
                     let mut p = p;
-                    if !known && stored.is_some_and(|s| s.starts_with(&prefix)) {
+                    if files_changed {
                         p.notes.push(
                             "Files in its plugin folder changed since you approved this action; check them before you run it again."
                                 .to_string(),
@@ -1175,7 +1185,7 @@ async fn plan_run(
     }
     let dirs =
         RunDirs::prepare(ws, &manifest, &run_name(action, seq)).map_err(|e| e.to_string())?;
-    let signature = approval_signature(&manifest, action, &tree);
+    let signature = approval_signature(&manifest, action, &tree, values);
     match plan_in(
         &manifest, action, values, scope, proxy, &dirs, ws, notes, signature,
     )
@@ -3160,7 +3170,7 @@ printf '# Report\n' > out/report.md
     }
 
     #[test]
-    fn approval_covers_the_command_shape_not_the_values() {
+    fn approval_covers_the_command_that_was_shown() {
         let dir = std::env::temp_dir().join(format!(
             "penta-ext-sig-{}",
             std::time::SystemTime::now()
@@ -3177,22 +3187,31 @@ printf '# Report\n' > out/report.md
         .unwrap();
         let m = PluginManifest::load_from_dir(&dir).unwrap().0;
         let _ = std::fs::remove_dir_all(&dir);
-        let a = approval_signature(&m, "scan", "tree-1");
+        let target =
+            |url: &str| BTreeMap::from([("target".to_string(), ParamValue::Text(url.to_string()))]);
+        let shown = target("http://a.test");
+        let sign = |m: &PluginManifest, tree: &str| approval_signature(m, "scan", tree, &shown);
+        let a = sign(&m, "tree-1");
+        // Another target is another command.
+        assert_ne!(
+            a,
+            approval_signature(&m, "scan", "tree-1", &target("http://b.test"))
+        );
         let mut changed = m.clone();
         changed.actions[0].args_template.push("--all".to_string());
-        assert_ne!(a, approval_signature(&changed, "scan", "tree-1"));
+        assert_ne!(a, sign(&changed, "tree-1"));
         let mut network = m.clone();
         network.runtime.network = "direct".to_string();
-        assert_ne!(a, approval_signature(&network, "scan", "tree-1"));
+        assert_ne!(a, sign(&network, "tree-1"));
         // A rewritten script in the plugin folder (another fingerprint) asks again.
-        assert_ne!(a, approval_signature(&m, "scan", "tree-2"));
+        assert_ne!(a, sign(&m, "tree-2"));
         assert!(a.starts_with(&approval_prefix(&m, "scan")));
         // A plugin that adds `docker` (which turns the OS sandbox off) asks again.
         let mut docker = m.clone();
         if let Some(h) = docker.runtime.host.as_mut() {
             h.requires.push("docker".to_string());
         }
-        assert_ne!(a, approval_signature(&docker, "scan", "tree-1"));
+        assert_ne!(a, sign(&docker, "tree-1"));
     }
 
     #[test]

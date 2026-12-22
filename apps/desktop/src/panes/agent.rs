@@ -10,6 +10,7 @@ mod backend;
 mod chat;
 mod chats;
 mod composer;
+mod grants;
 pub(crate) mod limits;
 mod list;
 #[cfg(test)]

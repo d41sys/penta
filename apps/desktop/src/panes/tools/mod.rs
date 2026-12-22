@@ -463,7 +463,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .tooltip("Dry run: render the request and check policy"),
             ui::chrome_button("tools-ct-exec", "Execute", Builtin::Play)
                 .disabled(st.ct_exec_busy)
-                .on_press(|app: &mut App, _| custom::execute_custom_tool_action(app, false))
+                .on_press(|app: &mut App, _| custom::execute_custom_tool_action(app, None))
                 .build(cx)
                 .tooltip(if st.ct_exec_busy {
                     "Running…"

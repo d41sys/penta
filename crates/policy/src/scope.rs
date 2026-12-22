@@ -533,6 +533,24 @@ pub enum PolicyDecision {
     Deny { reason: String },
 }
 
+impl PolicyDecision {
+    /// The stricter of two decisions: `Deny` over `RequireApproval` over `Allow`; `self` when
+    /// they are as strict as each other.
+    #[must_use]
+    pub fn strictest(self, other: Self) -> Self {
+        let rank = |d: &Self| match d {
+            Self::Allow => 0,
+            Self::RequireApproval { .. } => 1,
+            Self::Deny { .. } => 2,
+        };
+        if rank(&other) > rank(&self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// The workspace store key of the scope saved in the workspace ([`SavedScope`]).
 pub const SAVED_SCOPE_KEY: &str = "desktop_scope";
 

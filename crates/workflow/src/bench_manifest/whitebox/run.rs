@@ -191,10 +191,7 @@ async fn run_one(
     let denied = if run.denied.is_empty() {
         String::new()
     } else {
-        format!(
-            "; {} request(s) outside the folder were denied",
-            run.denied.len()
-        )
+        format!("; {} permission request(s) were denied", run.denied.len())
     };
     match parsed {
         Ok(f) => {

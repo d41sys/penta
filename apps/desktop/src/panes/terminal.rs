@@ -788,16 +788,6 @@ fn spawned(app: &mut App, host: &Arc<Host>, sid: &str, res: Result<Started, Stri
     }
 }
 
-fn stricter(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
-    match (&a, &b) {
-        (PolicyDecision::Deny { .. }, _) => a,
-        (_, PolicyDecision::Deny { .. }) => b,
-        (PolicyDecision::RequireApproval { .. }, _) => a,
-        (_, PolicyDecision::RequireApproval { .. }) => b,
-        _ => a,
-    }
-}
-
 /// The decision on the command line `cmd`: the scope's passive-only lock (as agents' commands
 /// get it) and the saved rules with the built-in policy (`approval_gate::decide_command`), the
 /// stricter of the two, so the lock is never loosened by a saved allow rule. The decision lands
@@ -810,7 +800,7 @@ fn decide_command(
 ) -> PolicyDecision {
     let gate = approval_gate::decide_command(store, cmd);
     let decision = if scope.passive_only_lock() {
-        stricter(evaluate_shell_command_with_policy(cmd, scope), gate)
+        evaluate_shell_command_with_policy(cmd, scope).strictest(gate)
     } else {
         gate
     };

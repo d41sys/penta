@@ -11,6 +11,7 @@ name = "penta"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 weft.workspace = true
 ui = { path = "../../crates/ui" }
 settings_ui = { path = "../../crates/settings_ui" }
@@ -58,6 +59,8 @@ domain = { path = "../../crates/domain", features = ["samples"] }
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 tokio-rustls = "0.26"
+# Calls with something added to them, against the grant of the plain one.
+proptest.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -61,6 +61,8 @@ pub(super) struct CustomToolRunOutput {
 pub(super) struct PendingCustomApproval {
     tool_name: String,
     reason: String,
+    /// What the operator was asked about; "Approve and run" runs this and nothing else.
+    runs: String,
 }
 
 /// Strictly parse a JSON parameters string into a JSON object (`{}` when blank).
@@ -164,16 +166,6 @@ pub fn render_validated_custom_command(
     subject_parts.push(cmd.program.clone());
     subject_parts.extend(rendered_args.iter().cloned());
     Ok((cmd.program.clone(), rendered_args, subject_parts.join(" ")))
-}
-
-fn stricter_decision(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
-    match (&a, &b) {
-        (PolicyDecision::Deny { .. }, _) => a,
-        (_, PolicyDecision::Deny { .. }) => b,
-        (PolicyDecision::RequireApproval { .. }, _) => a,
-        (_, PolicyDecision::RequireApproval { .. }) => b,
-        _ => PolicyDecision::Allow,
-    }
 }
 
 fn bound_display_text(text: &str) -> String {
@@ -355,7 +347,8 @@ pub(super) fn run_custom_tool_dry_run(app: &mut App) {
     );
 }
 
-pub(super) fn execute_custom_tool_action(app: &mut App, approved: bool) {
+/// Runs the tool in the editor. `approved` is what the operator was shown and allowed, if asked.
+pub(super) fn execute_custom_tool_action(app: &mut App, approved: Option<String>) {
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, "Workspace is not open.");
         return;
@@ -420,11 +413,15 @@ pub(super) fn execute_custom_tool_action(app: &mut App, approved: bool) {
                     dry_run,
                     tool_name,
                     reason,
+                    runs,
                 } => {
                     if still_open {
                         app.tools.ct_dry_run = Some(dry_run);
-                        app.tools.ct_pending_approval =
-                            Some(PendingCustomApproval { tool_name, reason });
+                        app.tools.ct_pending_approval = Some(PendingCustomApproval {
+                            tool_name,
+                            reason,
+                            runs,
+                        });
                     }
                 }
                 CustomExecOutcome::Failed(err) => {
@@ -442,7 +439,7 @@ struct CustomToolExecArgs {
     template: CustomToolTemplate,
     params_val: Value,
     params_map: BTreeMap<String, Value>,
-    approved: bool,
+    approved: Option<String>,
 }
 
 enum CustomExecOutcome {
@@ -454,6 +451,7 @@ enum CustomExecOutcome {
         dry_run: CustomToolDryRunResult,
         tool_name: String,
         reason: String,
+        runs: String,
     },
     Failed(String),
 }
@@ -522,16 +520,21 @@ async fn execute_custom_tool_on_host(
             "operator",
         )
         .unwrap_or(PolicyDecision::Allow);
-        let combined = stricter_decision(dry_decision, rule_decision);
+        let combined = dry_decision.strictest(rule_decision);
+        let runs = format!(
+            "{} {}\n{}",
+            template.method, dry_run.rendered_target, dry_run.rendered_body
+        );
         match combined {
             PolicyDecision::Deny { reason } => {
                 return CustomExecOutcome::Failed(format!("Blocked by policy: {reason}"));
             }
-            PolicyDecision::RequireApproval { reason } if !approved => {
+            PolicyDecision::RequireApproval { reason } if approved.as_ref() != Some(&runs) => {
                 return CustomExecOutcome::NeedsApproval {
                     dry_run,
                     tool_name,
                     reason,
+                    runs,
                 };
             }
             _ => {}
@@ -597,16 +600,18 @@ async fn execute_custom_tool_on_host(
                 Err(err) => return CustomExecOutcome::Failed(err),
             };
         let gate_decision = approval_gate::gate_command(&host.store, &policy_subject, "operator");
-        let combined = stricter_decision(dry_decision, gate_decision);
+        let combined = dry_decision.strictest(gate_decision);
+        let runs = format!("{program:?} {args:?}");
         match combined {
             PolicyDecision::Deny { reason } => {
                 return CustomExecOutcome::Failed(format!("Blocked by policy: {reason}"));
             }
-            PolicyDecision::RequireApproval { reason } if !approved => {
+            PolicyDecision::RequireApproval { reason } if approved.as_ref() != Some(&runs) => {
                 return CustomExecOutcome::NeedsApproval {
                     dry_run,
                     tool_name,
                     reason,
+                    runs,
                 };
             }
             _ => {}
@@ -916,6 +921,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     );
 
     let approval = st.ct_pending_approval.as_ref().map(|approval| {
+        let runs = approval.runs.clone();
         col().key("tools-ct-approval").w_full().child(
             row()
                 .w_full()
@@ -944,7 +950,9 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                             "Approve and run",
                             Kind::Primary,
                             |b| {
-                                b.on_press(|app: &mut App, _| execute_custom_tool_action(app, true))
+                                b.on_press(move |app: &mut App, _| {
+                                    execute_custom_tool_action(app, Some(runs.clone()));
+                                })
                             },
                         )
                         .build(cx),
@@ -1172,6 +1180,126 @@ mod tests {
         assert!(st.ct_dry_run.is_none(), "ct-2 does not show ct-1's run");
         apply_dry_run(&mut st, Some("ct-2".into()), dry("http://b"));
         assert_eq!(st.ct_dry_run.unwrap().rendered_target, "http://b");
+    }
+
+    #[test]
+    fn an_approval_runs_only_the_command_that_was_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        domain::init_workspace(&dir.path().join(".penta/workspace"), "lab", &[]).unwrap();
+        let folder = dir.path().to_path_buf();
+        // The host outlives the runtime the calls run on: it has one of its own.
+        let host = Arc::new(Host::open(&folder).unwrap());
+        approval_gate::save_rule(
+            &host.store,
+            "ask-echo".into(),
+            "Ask echo".into(),
+            true,
+            "argv_prefix",
+            "echo".into(),
+            "ask",
+        )
+        .unwrap();
+        let run = |word: &str, approved: Option<String>| {
+            let params = BTreeMap::from([("word".to_string(), json!(word))]);
+            execute_custom_tool_on_host(
+                Arc::clone(&host),
+                CustomToolExecArgs {
+                    tool_name: "say".into(),
+                    description: String::new(),
+                    kind: "command".into(),
+                    template: CustomToolTemplate {
+                        method: "GET".into(),
+                        target: "echo {{word}}".into(),
+                        body: String::new(),
+                    },
+                    params_val: json!({ "word": word }),
+                    params_map: params,
+                    approved,
+                },
+            )
+        };
+        let calls = async {
+            let CustomExecOutcome::NeedsApproval { runs, .. } = run("shown", None).await else {
+                panic!("the rule asks");
+            };
+            assert!(matches!(
+                run("changed", Some(runs.clone())).await,
+                CustomExecOutcome::NeedsApproval { .. }
+            ));
+            assert!(matches!(
+                run("shown", Some(runs)).await,
+                CustomExecOutcome::Finished { .. }
+            ));
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(calls);
+    }
+
+    #[test]
+    fn an_approval_sends_only_the_request_that_was_shown() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for conn in server.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let _ = conn.read(&mut [0_u8; 4096]);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let target = format!("{addr}");
+        domain::init_workspace(
+            &dir.path().join(".penta/workspace"),
+            "lab",
+            &["127.0.0.1".to_string()],
+        )
+        .unwrap();
+        let folder = dir.path().to_path_buf();
+        let host = Arc::new(Host::open(&folder).unwrap());
+        approval_gate::save_rule(
+            &host.store,
+            "ask-get".into(),
+            "Ask".into(),
+            true,
+            "string",
+            "127.0.0.1".into(),
+            "ask",
+        )
+        .unwrap();
+        let run = |path: &str, approved: Option<String>| {
+            execute_custom_tool_on_host(
+                Arc::clone(&host),
+                CustomToolExecArgs {
+                    tool_name: "look".into(),
+                    description: String::new(),
+                    kind: "http".into(),
+                    template: CustomToolTemplate {
+                        method: "GET".into(),
+                        target: format!("http://{target}/{{{{path}}}}"),
+                        body: String::new(),
+                    },
+                    params_val: json!({ "path": path }),
+                    params_map: BTreeMap::from([("path".to_string(), json!(path))]),
+                    approved,
+                },
+            )
+        };
+        let calls = async {
+            let CustomExecOutcome::NeedsApproval { runs, .. } = run("shown", None).await else {
+                panic!("the rule asks");
+            };
+            assert!(matches!(
+                run("changed", Some(runs.clone())).await,
+                CustomExecOutcome::NeedsApproval { .. }
+            ));
+            assert!(matches!(
+                run("shown", Some(runs)).await,
+                CustomExecOutcome::Finished { .. }
+            ));
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(calls);
     }
 
     #[test]

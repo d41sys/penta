@@ -6,8 +6,8 @@ use agent::redact_acp_payload;
 use domain::{ApprovalRuleRecord, CommandAuditRecord, WorkspaceStore};
 use policy::{
     ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, ApprovalRuleMatch, PolicyDecision,
-    evaluate_approval_rules, evaluate_shell_command, evaluate_tool_call_rules, parse_approval_rule,
-    score_command_risk,
+    command_risk_decision, evaluate_approval_rules, evaluate_shell_command,
+    evaluate_tool_call_rules, parse_approval_rule, score_command_risk,
 };
 use protect::AgentVaultBroker;
 use serde_json::Value;
@@ -99,6 +99,8 @@ pub fn audit(
     });
 }
 
+/// The saved rules' answer on a shell command, never weaker than its risk; `None` when no rule
+/// matched and the command is not high-risk.
 fn command_rule_decision(
     store: &WorkspaceStore,
     command: &str,
@@ -107,13 +109,19 @@ fn command_rule_decision(
     if matches!(base, PolicyDecision::Deny { .. }) {
         return Some(base.clone());
     }
-    match load_rules(store) {
+    let ruled = match load_rules(store) {
         Ok(rules) => evaluate_approval_rules(command, &rules).map(rule_decision),
         Err(e) => Some(rules_unreadable(&e)),
+    };
+    let risk = command_risk_decision(command);
+    match ruled {
+        Some(ruled) => Some(ruled.strictest(risk)),
+        None => (risk != PolicyDecision::Allow).then_some(risk),
     }
 }
 
 /// Decide a shell command: built-in shell policy denies first, then saved rules, else built-in.
+/// `Deny` > `Ask` > `Allow`: a high-risk command asks even where a rule allows it.
 pub fn decide_command(store: &WorkspaceStore, command: &str) -> PolicyDecision {
     let base = evaluate_shell_command(command);
     command_rule_decision(store, command, &base).unwrap_or(base)
@@ -258,6 +266,38 @@ mod tests {
                 ("agent", "no rule"),
             ]
         );
+    }
+
+    #[test]
+    fn a_high_risk_command_asks_whatever_a_saved_allow_rule_says() {
+        let store = WorkspaceStore::open_in_memory().expect("store");
+        let vault = AgentVaultBroker::ephemeral();
+        save_rule(
+            &store,
+            "allow-systemctl",
+            "argv_prefix",
+            "systemctl",
+            "allow",
+        );
+        let risky = "systemctl disable --root=/etc/ sshd";
+        assert!(matches!(
+            gate_command(&store, "systemctl status sshd", "operator"),
+            PolicyDecision::Allow
+        ));
+        for decision in [
+            gate_command(&store, risky, "operator"),
+            super::gate_agent_command(&store, &vault, risky, "acp").expect("decided"),
+        ] {
+            assert!(
+                matches!(&decision, PolicyDecision::RequireApproval { reason } if reason.contains("risk")),
+                "{decision:?}"
+            );
+        }
+        save_rule(&store, "no-systemctl", "string", "systemctl", "deny");
+        assert!(matches!(
+            gate_command(&store, risky, "operator"),
+            PolicyDecision::Deny { .. }
+        ));
     }
 
     #[test]

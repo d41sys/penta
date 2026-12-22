@@ -28,7 +28,7 @@ pub struct AcpWhiteboxAgent {
 }
 
 impl AcpWhiteboxAgent {
-    fn launch(&self, cwd: PathBuf) -> AcpLaunch {
+    fn launch(&self, cwd: PathBuf, prompt_timeout: Duration) -> AcpLaunch {
         AcpLaunch {
             command: self.command.clone(),
             env: self.env.clone(),
@@ -36,6 +36,7 @@ impl AcpWhiteboxAgent {
             search_path: self.search_path.clone(),
             proxy_url: None,
             ca_cert_path: None,
+            prompt_timeout,
         }
     }
 }
@@ -65,7 +66,7 @@ impl WhiteboxAgent for AcpWhiteboxAgent {
     ) -> BoxFut<'a, AgentRun> {
         Box::pin(async move {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let client = match AcpClient::spawn(self.launch(workspace.to_path_buf()), tx) {
+            let client = match AcpClient::spawn(self.launch(workspace.to_path_buf(), timeout), tx) {
                 Ok(c) => c,
                 Err(e) => return failed(e.to_string()),
             };
@@ -105,9 +106,17 @@ impl WhiteboxAgent for AcpWhiteboxAgent {
                         AcpEvent::PermissionRequest(req) => {
                             let verdict = judge_permission(&req.tool_call, workspace);
                             let choice = match &verdict {
-                                Ok(()) => ["allow_once", "allow_always"]
-                                    .iter()
-                                    .find_map(|k| req.option_of_kind(k).map(str::to_string)),
+                                // Never `allow_always`: the calls it lets through are
+                                // not judged.
+                                Ok(()) => {
+                                    let once = req.option_of_kind("allow_once");
+                                    if once.is_none() {
+                                        out.denied.push(
+                                            "the agent offered no one-time allow".to_string(),
+                                        );
+                                    }
+                                    once.map(str::to_string)
+                                }
                                 Err(why) => {
                                     out.denied.push(why.clone());
                                     ["reject_once", "reject_always"]

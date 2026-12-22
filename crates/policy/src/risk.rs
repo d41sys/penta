@@ -12,6 +12,31 @@ use serde::{Deserialize, Serialize};
 use crate::scope::{PolicyDecision, unembed_ipv4};
 use crate::shell_ast::{evaluate_shell_command, parse_shell_commands};
 
+/// Scores from which a command is `medium`, `high` and `critical` risk. From [`HIGH_RISK_SCORE`]
+/// the operator is asked, whatever a saved rule or grant says.
+const MEDIUM_RISK_SCORE: u8 = 25;
+const HIGH_RISK_SCORE: u8 = 55;
+const CRITICAL_RISK_SCORE: u8 = 80;
+
+/// What the risk of `command` alone calls for: a saved `Allow` never weighs less than this.
+#[must_use]
+pub fn command_risk_decision(command: &str) -> PolicyDecision {
+    let risk = score_command_risk(command);
+    let reason = || {
+        format!(
+            "{} risk ({}/100): {}",
+            risk.tier,
+            risk.score,
+            risk.reasons.join("; ")
+        )
+    };
+    match risk.recommended_decision.as_str() {
+        "allow" => PolicyDecision::Allow,
+        "deny" => PolicyDecision::Deny { reason: reason() },
+        _ => PolicyDecision::RequireApproval { reason: reason() },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskAssessment {
     pub score: u8,
@@ -82,11 +107,11 @@ pub fn score_command_risk(command: &str) -> RiskAssessment {
     }
 
     let final_score = u8::try_from(score.min(100)).unwrap_or(100);
-    let tier = if final_score >= 80 {
+    let tier = if final_score >= CRITICAL_RISK_SCORE {
         "critical"
-    } else if final_score >= 55 {
+    } else if final_score >= HIGH_RISK_SCORE {
         "high"
-    } else if final_score >= 25 {
+    } else if final_score >= MEDIUM_RISK_SCORE {
         "medium"
     } else {
         "low"
@@ -96,7 +121,7 @@ pub fn score_command_risk(command: &str) -> RiskAssessment {
     let recommended_decision = match ast_decision {
         PolicyDecision::Deny { .. } => "deny",
         PolicyDecision::RequireApproval { .. } => "ask",
-        PolicyDecision::Allow if final_score >= 55 => "ask",
+        PolicyDecision::Allow if final_score >= HIGH_RISK_SCORE => "ask",
         PolicyDecision::Allow => "allow",
     }
     .to_string();

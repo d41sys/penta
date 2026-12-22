@@ -1,6 +1,7 @@
 //! Unified policy choke point for Penta (`SECURITY.md`).
 
 pub mod approval_rules;
+pub mod approval_scope;
 pub mod burp_scope;
 pub mod dns_pin;
 pub mod fs_root;
@@ -21,6 +22,10 @@ pub use approval_rules::{
     ApprovalRuleError, ApprovalRuleMatch, evaluate_approval_rules, evaluate_tool_call_rules,
     is_always_allow_denylisted, parse_approval_rule, validate_always_allow_prefix,
 };
+pub use approval_scope::{
+    Action, ApprovalScope, FileAccess, Grantee, Lifetime, MethodClass, ReWriteKind, Resource,
+    holds_vault_handle,
+};
 pub use burp_scope::{BurpScope, BurpScopeError, MAX_BURP_SCOPE_BYTES, parse_burp_scope};
 pub use dns_pin::{DnsPinError, PinnedResolver};
 pub use fs_root::{
@@ -40,8 +45,8 @@ pub use pace::{
 };
 pub use risk::{
     AssetInterceptAction, AssetInterceptRule, AssetMatchKind, LeaseSnapshot, RiskAssessment,
-    StatefulLeaseRegistry, check_asset_intercept_rules, evaluate_asset_intercept_rules,
-    score_command_risk,
+    StatefulLeaseRegistry, check_asset_intercept_rules, command_risk_decision,
+    evaluate_asset_intercept_rules, score_command_risk,
 };
 pub use sandbox::{
     ConfinementCapability, OutputCallback, OutputStream, SandboxBackend, SandboxError,

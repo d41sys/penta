@@ -5,7 +5,7 @@
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
-use super::acp::{PendingPermissionView, respond_permission};
+use super::acp::{PendingPermissionView, always_allow_permission, respond_permission};
 use super::autonomous::{ToolCallDecision, resolve_tool_call, retry_last};
 use super::chat;
 use super::chats::ChatView;
@@ -186,7 +186,8 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     },
                 ));
                 if *status == ToolStatus::PendingApproval {
-                    out.push(approval_row(app, cx, id, idx, call_id));
+                    let offer = view.offers.get(call_id);
+                    out.push(approval_row(app, cx, id, idx, call_id, offer));
                 }
             }
             AgentEntry::Plan { steps, .. } => out.push(plan_view(cx, idx, steps)),
@@ -300,9 +301,25 @@ fn plan_view(cx: &Cx, idx: usize, steps: &[super::model::PlanStep]) -> El<App> {
     list
 }
 
-/// Allow, Allow always or Deny for a tool call that waits, with a note for the agent when it
-/// is denied.
-fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) -> El<App> {
+/// What "Always allow" covers, in the words shown under the buttons.
+fn offer_line(cx: &Cx, key: &str, offer: &str) -> El<App> {
+    text::caption(
+        cx.theme(),
+        format!("Always allow in this chat covers {offer}"),
+    )
+    .key(key)
+}
+
+/// Allow, Allow always (where the call has a scope to save) or Deny for a tool call that waits,
+/// with a note for the agent when it is denied.
+fn approval_row(
+    app: &App,
+    cx: &Cx,
+    chat_id: ChatId,
+    idx: usize,
+    call_id: &str,
+    offer: Option<&String>,
+) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let decide = |decision: ToolCallDecision| {
         let id = call_id.to_string();
@@ -323,33 +340,32 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
         .get(call_id)
         .cloned()
         .unwrap_or_default();
-    wrap_row()
+    let mut actions = ui::button_row(&format!("agent-gate-{idx}-actions")).button(
+        &format!("agent-reject-{idx}"),
+        "Deny",
+        Kind::Danger,
+        move |b| b.on_press(reject),
+    );
+    if offer.is_some() {
+        actions = actions.button(
+            &format!("agent-always-{idx}"),
+            "Always allow",
+            Kind::Quiet,
+            move |b| b.on_press(always),
+        );
+    }
+    let actions = actions.button(
+        &format!("agent-approve-{idx}"),
+        "Allow",
+        Kind::Primary,
+        move |b| b.on_press(approve),
+    );
+    let gate = wrap_row()
         .key(format!("agent-gate-{idx}"))
         .w_full()
         .gap(tk.gap)
         .align(Align::Center)
-        .child(
-            ui::button_row(&format!("agent-gate-{idx}-actions"))
-                .button(
-                    &format!("agent-reject-{idx}"),
-                    "Deny",
-                    Kind::Danger,
-                    move |b| b.on_press(reject),
-                )
-                .button(
-                    &format!("agent-always-{idx}"),
-                    "Always allow",
-                    Kind::Quiet,
-                    move |b| b.on_press(always),
-                )
-                .button(
-                    &format!("agent-approve-{idx}"),
-                    "Allow",
-                    Kind::Primary,
-                    move |b| b.on_press(approve),
-                )
-                .build(cx),
-        )
+        .child(actions.build(cx))
         .child(
             ui::field(
                 cx,
@@ -367,7 +383,12 @@ fn approval_row(app: &App, cx: &Cx, chat_id: ChatId, idx: usize, call_id: &str) 
             .build(cx)
             .grow(1.0)
             .min_w(200.0),
-        )
+        );
+    let block = col().w_full().gap(space::SM).child(gate);
+    match offer {
+        Some(offer) => block.child(offer_line(cx, &format!("agent-gate-{idx}-offer"), offer)),
+        None => block,
+    }
 }
 
 /// What an ACP agent asks to run, with the options it offers and Deny.
@@ -375,6 +396,15 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let mut group = ui::button_row("agent-acp-perm-actions");
+    if perm.offer.is_some() {
+        let key = perm.key.clone();
+        group = group.button(
+            "agent-acp-perm-always",
+            "Always allow",
+            Kind::Quiet,
+            move |b| b.on_press(move |app: &mut App, _| always_allow_permission(app, key.clone())),
+        );
+    }
     let mut primary_taken = false;
     for (idx, opt) in perm.options.iter().enumerate() {
         let key = perm.key.clone();
@@ -453,5 +483,29 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
             .build(cx),
         );
     }
-    block.child(actions)
+    if perm.command_is_title {
+        block = block.child(
+            text::caption(
+                t,
+                "Penta was sent no command: this is the agent's own title for the call.",
+            )
+            .key("agent-acp-perm-titled"),
+        );
+    }
+    if let Some(input) = &perm.input {
+        block = block.child(
+            ui::code_view(
+                format!("agent-acp-perm-input-{}", perm.key),
+                input.clone(),
+                ui::text_version(input),
+            )
+            .max_height(160.0)
+            .build(cx),
+        );
+    }
+    block = block.child(actions);
+    match &perm.offer {
+        Some(offer) => block.child(offer_line(cx, "agent-acp-perm-offer", &offer.to_string())),
+        None => block,
+    }
 }

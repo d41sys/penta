@@ -3,7 +3,7 @@
 //! approval gate (`crate::backend::approval_gate::gate_tool_call` and a oneshot), streaming,
 //! and saving the chat when a turn ends.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -21,11 +21,11 @@ use weft::Proxy;
 use weft::kit::Tone;
 
 use super::backend::provider_error_words;
-use super::chats::{ChatRow, ChatView, TaskRegistry};
+use super::chats::{ChatRow, ChatView, PendingCall, TaskRegistry};
 use super::limits::RunLimits;
 use super::model::{AgentEntry, ApprovalMode, Backend, ChatId, FinishReason, Setup, ToolStatus};
 use super::settings::{self, LlmKind};
-use super::{acp, chat, composer, list, mentor, meter, side};
+use super::{acp, chat, composer, grants, list, mentor, meter, side};
 use crate::App;
 use crate::backend::approval_gate::gate_tool_call;
 use crate::host::{Host, now_ms};
@@ -58,8 +58,8 @@ pub enum ToolGateOutcome {
 pub fn evaluate_tool_gate(
     ruled: Option<PolicyDecision>,
     approval_mode: ApprovalMode,
-    always_allowed: &BTreeSet<String>,
     tool_name: &str,
+    granted: bool,
 ) -> ToolGateOutcome {
     match ruled {
         Some(PolicyDecision::Deny { reason }) => ToolGateOutcome::Deny(format!(
@@ -72,7 +72,7 @@ pub fn evaluate_tool_gate(
                 ApprovalMode::AskAll => true,
                 ApprovalMode::AskTargets => tool_reaches_target(tool_name),
             };
-            if needs_prompt && !always_allowed.contains(tool_name) {
+            if needs_prompt && !granted {
                 ToolGateOutcome::Ask
             } else {
                 ToolGateOutcome::Allow
@@ -664,24 +664,32 @@ fn build_approver(
                 &call.arguments,
                 "agent",
             );
+            let scope = grants::tool_scope(
+                grants::grantee(&host.workspace_dir, chat_id, None),
+                &call.name,
+                &call.arguments,
+            );
             let rx = {
                 let mut guard = registry.lock();
                 let Some(task) = guard.get_mut(&chat_id) else {
                     return ToolDecision::Reject { message: None };
                 };
-                match evaluate_tool_gate(
-                    ruled,
-                    task.setup.approval,
-                    &task.always_allowed,
-                    &call.name,
-                ) {
+                let approval = task.setup.approval;
+                let granted = scope.as_ref().is_some_and(|s| task.granted(s));
+                match evaluate_tool_gate(ruled.clone(), approval, &call.name, granted) {
                     ToolGateOutcome::Allow => return ToolDecision::Allow,
                     ToolGateOutcome::Deny(msg) => {
                         return ToolDecision::Reject { message: Some(msg) };
                     }
                     ToolGateOutcome::Ask => {
                         let (tx, rx) = oneshot::channel();
-                        task.pending.insert(call.id.clone(), tx);
+                        // Offered only where the answer would be enough next time.
+                        let offer = scope.filter(|_| {
+                            evaluate_tool_gate(ruled, approval, &call.name, true)
+                                == ToolGateOutcome::Allow
+                        });
+                        task.pending
+                            .insert(call.id.clone(), PendingCall { tx, offer });
                         task.set_tool(&call.id, ToolStatus::PendingApproval, None);
                         rx
                     }
@@ -1031,7 +1039,7 @@ pub fn retry_last(app: &mut App, id: ChatId) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use domain::{ApprovalRuleRecord, WorkspaceStore};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -1077,47 +1085,44 @@ mod tests {
 
     #[test]
     fn approval_mode_and_saved_rules_gate_tool_calls() {
-        let empty = BTreeSet::new();
-        let allowed_set = BTreeSet::from(["http_request".to_string()]);
-
         // Auto allows target-reaching tools unless saved rule tightens.
         assert_eq!(
-            evaluate_tool_gate(None, ApprovalMode::Auto, &empty, "http_request"),
+            evaluate_tool_gate(None, ApprovalMode::Auto, "http_request", false),
             ToolGateOutcome::Allow
         );
 
         // AskTargets prompts for target-reaching tools, allows workspace-only tools.
         assert_eq!(
-            evaluate_tool_gate(None, ApprovalMode::AskTargets, &empty, "http_request"),
+            evaluate_tool_gate(None, ApprovalMode::AskTargets, "http_request", false),
             ToolGateOutcome::Ask
         );
         assert_eq!(
-            evaluate_tool_gate(None, ApprovalMode::AskTargets, &empty, "search_traffic"),
+            evaluate_tool_gate(None, ApprovalMode::AskTargets, "search_traffic", false),
             ToolGateOutcome::Allow
         );
 
-        // ApproveAlways skips prompting for that tool when no rule tightens it.
+        // A covering grant skips prompting when no rule tightens it.
         assert_eq!(
-            evaluate_tool_gate(None, ApprovalMode::AskTargets, &allowed_set, "http_request"),
+            evaluate_tool_gate(None, ApprovalMode::AskTargets, "http_request", true),
             ToolGateOutcome::Allow
         );
 
         // AskAll prompts even for workspace-only tools.
         assert_eq!(
-            evaluate_tool_gate(None, ApprovalMode::AskAll, &empty, "search_traffic"),
+            evaluate_tool_gate(None, ApprovalMode::AskAll, "search_traffic", false),
             ToolGateOutcome::Ask
         );
 
         // Saved rules can only tighten: Deny always blocks, Ask always prompts (even in Auto
-        // or always_allowed), and Allow never overrides AskTargets/AskAll.
+        // or with a grant), and Allow never overrides AskTargets/AskAll.
         assert!(matches!(
             evaluate_tool_gate(
                 Some(PolicyDecision::Deny {
                     reason: "no deletes".into()
                 }),
                 ApprovalMode::Auto,
-                &allowed_set,
                 "http_request",
+                true,
             ),
             ToolGateOutcome::Deny(_)
         ));
@@ -1127,8 +1132,8 @@ mod tests {
                     reason: "confirm".into()
                 }),
                 ApprovalMode::Auto,
-                &allowed_set,
                 "http_request",
+                true,
             ),
             ToolGateOutcome::Ask
         );
@@ -1136,11 +1141,192 @@ mod tests {
             evaluate_tool_gate(
                 Some(PolicyDecision::Allow),
                 ApprovalMode::AskAll,
-                &empty,
                 "http_request",
+                false,
             ),
             ToolGateOutcome::Ask
         );
+    }
+
+    /// "Always allow" given for one request is asked again for another method, another host
+    /// and another credential.
+    #[test]
+    fn always_allow_covers_the_request_shown_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        domain::init_workspace(&dir.path().join(".penta/workspace"), "lab", &[]).unwrap();
+        let folder = dir.path().to_path_buf();
+        // The host outlives the runtime the calls run on: it has one of its own.
+        let host = Arc::new(Host::open(&folder).unwrap());
+        let registry = Arc::new(TaskRegistry::default());
+        let chat = registry.create("c", Setup::default()).unwrap();
+        registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::AskTargets;
+        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
+        // Whether the call was put to the operator; "Always allow" is the answer then.
+        let asked = async |args: Value| {
+            let call = ToolCall {
+                id: "call".into(),
+                name: "http_request".into(),
+                arguments: args,
+            };
+            let decision = tokio::spawn(approver(call));
+            while !decision.is_finished() {
+                if registry.lock()[&chat].pending.contains_key("call") {
+                    registry
+                        .resolve_tool(chat, "call", ToolCallDecision::ApproveAlways, None)
+                        .unwrap();
+                    assert_eq!(decision.await.unwrap(), ToolDecision::Allow);
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(decision.await.unwrap(), ToolDecision::Allow);
+            false
+        };
+        let calls = async {
+            let get = "http://api.example.test/users";
+            assert!(asked(json!({ "method": "GET", "url": get })).await);
+            assert!(!asked(json!({ "method": "GET", "url": "http://api.example.test/x" })).await);
+            assert!(asked(json!({ "method": "DELETE", "url": get })).await);
+            assert!(asked(json!({ "method": "GET", "url": "http://other.example.test/" })).await);
+            assert!(asked(json!({ "method": "GET", "url": get, "role": "admin" })).await);
+            // The anon role can hold a stored credential too.
+            assert!(asked(json!({ "method": "GET", "url": get, "role": "anon" })).await);
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(calls);
+    }
+
+    /// A grant shown as "with no stored credential" must not send one the model names by the
+    /// vault handle it can read in the traffic log.
+    #[test]
+    fn a_grant_given_without_a_credential_sends_none_named_by_its_handle() {
+        const SECRET: &str = "probe-secret-123456";
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", server.local_addr().unwrap());
+        let wire = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = Arc::clone(&wire);
+        std::thread::spawn(move || {
+            for conn in server.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let mut chunk = [0_u8; 4096];
+                let n = std::io::Read::read(&mut conn, &mut chunk).unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&chunk[..n]));
+                let _ = std::io::Write::write_all(
+                    &mut conn,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        domain::init_workspace(
+            &dir.path().join(".penta/workspace"),
+            "lab",
+            &["127.0.0.1".to_string()],
+        )
+        .unwrap();
+        let folder = dir.path().to_path_buf();
+        let host = Arc::new(Host::open(&folder).unwrap());
+        host.vault
+            .set_role_credential(
+                protect::AuthRole::Admin,
+                "Authorization",
+                &format!("Bearer {SECRET}"),
+            )
+            .unwrap();
+        let (_, handle) = host.vault.role_header(protect::AuthRole::Admin).unwrap();
+        let registry = Arc::new(TaskRegistry::default());
+        let chat = registry.create("c", Setup::default()).unwrap();
+        registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::AskTargets;
+        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let policy = host.scope.lock().await.clone();
+            // Sends the call as `http_request` does, after "Always allow" when it is asked
+            // about; says whether it was.
+            let run = async |headers: domain::HeaderList, answer: ToolCallDecision| {
+                let decision = tokio::spawn(approver(ToolCall {
+                    id: "call".into(),
+                    name: "http_request".into(),
+                    arguments: json!({ "url": url, "headers": headers }),
+                }));
+                let mut asked = false;
+                while !decision.is_finished() {
+                    if registry.lock()[&chat].pending.contains_key("call") {
+                        registry.resolve_tool(chat, "call", answer, None).unwrap();
+                        asked = true;
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                if decision.await.unwrap() == ToolDecision::Allow {
+                    let request = proxy::ReplayRequest {
+                        method: "GET".into(),
+                        url: url.clone(),
+                        headers,
+                        body: Vec::new(),
+                    };
+                    let options = proxy::ReplayOptions {
+                        vault_broker: Some(&host.vault),
+                        ..proxy::ReplayOptions::default()
+                    };
+                    proxy::replay_with_options(&request, &policy, &host.store, options)
+                        .await
+                        .unwrap();
+                }
+                asked
+            };
+            assert!(run(Default::default(), ToolCallDecision::ApproveAlways).await);
+            assert!(!run(Default::default(), ToolCallDecision::Reject).await);
+            let named = [("Authorization".to_string(), handle.clone())];
+            let named = named.into_iter().collect();
+            assert!(run(named, ToolCallDecision::Reject).await);
+        });
+        let wire = wire.lock().unwrap();
+        assert!(!wire.contains(SECRET), "{wire}");
+    }
+
+    #[test]
+    fn a_call_that_would_be_asked_about_again_is_not_offered_always_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        domain::init_workspace(&dir.path().join(".penta/workspace"), "lab", &[]).unwrap();
+        let folder = dir.path().to_path_buf();
+        let host = Arc::new(Host::open(&folder).unwrap());
+        let registry = Arc::new(TaskRegistry::default());
+        let chat = registry.create("c", Setup::default()).unwrap();
+        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
+        registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::AskTargets;
+        let offered = async || {
+            let decision = tokio::spawn(approver(ToolCall {
+                id: "call".into(),
+                name: "http_request".into(),
+                arguments: json!({ "url": "http://api.example.test/" }),
+            }));
+            while !registry.lock()[&chat].pending.contains_key("call") {
+                tokio::task::yield_now().await;
+            }
+            let offered = registry.lock()[&chat].pending["call"].offer.is_some();
+            registry
+                .resolve_tool(chat, "call", ToolCallDecision::Reject, None)
+                .unwrap();
+            decision.await.unwrap();
+            offered
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            assert!(offered().await);
+            // A rule that asks would ask again.
+            host.store
+                .upsert_approval_rule(&ApprovalRuleRecord {
+                    id: "ask-api".into(),
+                    name: "Ask".into(),
+                    enabled: true,
+                    match_kind: "string".into(),
+                    pattern: "api.example.test".into(),
+                    action: "ask".into(),
+                    created_at_ms: 1,
+                })
+                .unwrap();
+            assert!(!offered().await);
+        });
     }
 
     #[test]
@@ -1162,7 +1348,7 @@ mod tests {
         let vault = protect::AgentVaultBroker::ephemeral();
         let ruled = gate_tool_call(&store, &vault, "http_request", &args, "agent");
         assert!(matches!(
-            evaluate_tool_gate(ruled, ApprovalMode::Auto, &BTreeSet::new(), "http_request"),
+            evaluate_tool_gate(ruled, ApprovalMode::Auto, "http_request", false),
             ToolGateOutcome::Deny(_)
         ));
     }

@@ -1126,7 +1126,7 @@ fn the_lock_is_never_loosened_by_a_saved_rule_and_the_stricter_decision_wins() {
         (deny(), Allow, "deny"),
         (Allow, deny(), "deny"),
     ] {
-        let got = match super::stricter(a, b) {
+        let got = match a.strictest(b) {
             Allow => "allow",
             RequireApproval { .. } => "approval",
             Deny { .. } => "deny",

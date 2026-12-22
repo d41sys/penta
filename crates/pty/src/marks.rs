@@ -32,9 +32,6 @@ pub enum Integration {
 pub enum ShellKind {
     Zsh,
     Bash,
-    Fish,
-    Nushell,
-    PowerShell,
 }
 
 /// What the shell reported before a prompt (`OSC 6973;prompt`).
@@ -459,9 +456,6 @@ fn parse_6973(rest: &str) -> Option<Event> {
                 match kv.split_once('=')? {
                     ("shell", "zsh") => shell = Some(ShellKind::Zsh),
                     ("shell", "bash") => shell = Some(ShellKind::Bash),
-                    ("shell", "fish") => shell = Some(ShellKind::Fish),
-                    ("shell", "nu" | "nushell") => shell = Some(ShellKind::Nushell),
-                    ("shell", "pwsh" | "powershell") => shell = Some(ShellKind::PowerShell),
                     ("bp", v) => bracketed_paste = v == "1",
                     _ => {}
                 }

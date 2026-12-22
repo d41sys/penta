@@ -6,7 +6,7 @@
 //! shell), runs with a sanitized environment, and every tool call it asks to run can be gated with
 //! [`evaluate_acp_tool_call`].
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,14 +22,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::acp::evaluate_acp_permission;
 
 /// ACP protocol version this client speaks.
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
-/// How long `initialize`, `session/new` and model switches may take (agents may install or log
-/// in first). A prompt has no limit: a turn lasts as long as the agent works.
+/// How long `initialize`, `session/new`, `session/load` and model switches may take (agents may
+/// install or log in first).
 const ACP_SETUP_TIMEOUT: Duration = Duration::from_secs(90);
+/// The [`AcpLaunch::prompt_timeout`] of a chat with an operator.
+pub const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Bytes of agent stderr kept to explain an agent that exits.
 const STDERR_TAIL_BYTES: usize = 4096;
 /// Host variables an agent needs beyond the sanitized subprocess set: who the user is (keychain
@@ -81,6 +84,10 @@ pub struct AcpLaunch {
     /// The proxy's CA certificate (PEM), trusted through `NODE_EXTRA_CA_CERTS`, which adds to
     /// the system roots. `SSL_CERT_FILE` would replace them and break the tunneled model API.
     pub ca_cert_path: Option<PathBuf>,
+    /// How long a `session/prompt` turn may go without a word from the agent before it is
+    /// cancelled. A turn that keeps reporting lasts as long as the agent works, and the time a
+    /// permission request waits for its answer does not count.
+    pub prompt_timeout: Duration,
 }
 
 /// What the agent tells the client while it runs.
@@ -359,6 +366,20 @@ pub fn tool_call_command(tool_call: &Value) -> Option<String> {
     }
 }
 
+/// Whether `rawInput.command` says something [`tool_call_command`] does not read in full: it is
+/// neither a string nor a list of strings.
+#[must_use]
+pub fn has_unread_command(tool_call: &Value) -> bool {
+    match tool_call
+        .get("rawInput")
+        .and_then(|input| input.get("command"))
+    {
+        None | Some(Value::Null | Value::String(_)) => false,
+        Some(Value::Array(parts)) => !parts.iter().all(Value::is_string),
+        Some(_) => true,
+    }
+}
+
 /// Gate an ACP tool call through `penta-policy`: its shell command, the URL it fetches and the
 /// risk its kind implies (reads are passive, edits and commands active). A fetch whose target
 /// cannot be read as an http(s) URL is never decided on risk alone: the operator is asked.
@@ -397,12 +418,38 @@ type Waiter = oneshot::Sender<Result<Value, AcpError>>;
 type Pending = Arc<Mutex<HashMap<u64, Waiter>>>;
 type SharedStdin = Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>;
 
+/// What the reader of the agent's messages and the callers share about the turn.
+#[derive(Debug)]
+struct Turn {
+    /// The id of the `session/load` request being answered, `0` for none: the updates before its
+    /// answer replay the conversation the client already has.
+    loading: AtomicU64,
+    heard: Mutex<Heard>,
+}
+
+#[derive(Debug)]
+struct Heard {
+    at: Instant,
+    /// Permission requests of the agent that have no answer yet.
+    asking: BTreeSet<String>,
+}
+
+impl Turn {
+    fn heard(&self) -> std::sync::MutexGuard<'_, Heard> {
+        self.heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// A running ACP agent.
 pub struct AcpClient {
     stdin: SharedStdin,
     pending: Pending,
     next_id: AtomicU64,
     child: tokio::sync::Mutex<tokio::process::Child>,
+    turn: Arc<Turn>,
+    prompt_timeout: Duration,
 }
 
 impl std::fmt::Debug for AcpClient {
@@ -482,10 +529,17 @@ impl AcpClient {
         let stderr_done = tokio::spawn(keep_stderr_tail(stderr, Arc::clone(&stderr_tail)));
 
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let turn = Arc::new(Turn {
+            loading: AtomicU64::new(0),
+            heard: Mutex::new(Heard {
+                at: Instant::now(),
+                asking: BTreeSet::new(),
+            }),
+        });
         tokio::spawn(read_agent_messages(
             tokio::io::BufReader::new(stdout),
             Arc::clone(&stdin),
-            Arc::clone(&pending),
+            (Arc::clone(&pending), Arc::clone(&turn)),
             (stderr_done, stderr_tail),
             events,
         ));
@@ -494,6 +548,8 @@ impl AcpClient {
             pending,
             next_id: AtomicU64::new(1),
             child: tokio::sync::Mutex::new(child),
+            turn,
+            prompt_timeout: launch.prompt_timeout,
         })
     }
 
@@ -505,13 +561,7 @@ impl AcpClient {
         timeout: Option<Duration>,
     ) -> Result<Value, AcpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        lock_pending(&self.pending).insert(id, tx);
-        let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(err) = write_message(&self.stdin, &frame).await {
-            lock_pending(&self.pending).remove(&id);
-            return Err(err);
-        }
+        let rx = self.send(id, method, params).await?;
         let answer = match timeout {
             Some(limit) => {
                 if let Ok(answer) = tokio::time::timeout(limit, rx).await {
@@ -526,7 +576,24 @@ impl AcpClient {
             }
             None => rx.await,
         };
-        answer.unwrap_or_else(|_| Err(AcpError::Exited("the agent stopped".to_string())))
+        answered(answer)
+    }
+
+    /// Write request `id`; its answer arrives on the returned channel.
+    async fn send(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<oneshot::Receiver<Result<Value, AcpError>>, AcpError> {
+        let (tx, rx) = oneshot::channel();
+        lock_pending(&self.pending).insert(id, tx);
+        let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(err) = write_message(&self.stdin, &frame).await {
+            lock_pending(&self.pending).remove(&id);
+            return Err(err);
+        }
+        Ok(rx)
     }
 
     /// `initialize`: Penta offers no file system or terminal to the agent, so the agent uses its
@@ -567,13 +634,45 @@ impl AcpClient {
             .and_then(Value::as_str)
             .ok_or_else(|| AcpError::Io("session/new returned no sessionId".to_string()))?
             .to_string();
-        let (models, current_model, model_control) = parse_session_models(&result);
-        Ok(AcpSessionInfo {
-            session_id,
-            models,
-            current_model,
-            model_control,
-        })
+        Ok(session_info(session_id, &result))
+    }
+
+    /// `session/load`: continue session `session_id`, for an agent that says it can
+    /// ([`supports_load_session`]). The conversation the agent replays is not forwarded.
+    pub async fn load_session(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: &[AcpMcpServer],
+    ) -> Result<AcpSessionInfo, AcpError> {
+        let servers: Vec<Value> = mcp_servers.iter().map(AcpMcpServer::to_acp).collect();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.turn.loading.store(id, Ordering::SeqCst);
+        let answer = async {
+            let rx = self
+                .send(
+                    id,
+                    "session/load",
+                    json!({
+                        "sessionId": session_id,
+                        "cwd": cwd.display().to_string(),
+                        "mcpServers": servers,
+                    }),
+                )
+                .await?;
+            if let Ok(answer) = tokio::time::timeout(ACP_SETUP_TIMEOUT, rx).await {
+                answered(answer)
+            } else {
+                lock_pending(&self.pending).remove(&id);
+                Err(AcpError::Timeout {
+                    method: "session/load".to_string(),
+                    secs: ACP_SETUP_TIMEOUT.as_secs(),
+                })
+            }
+        }
+        .await;
+        self.turn.loading.store(0, Ordering::SeqCst);
+        Ok(session_info(session_id.to_string(), &answer?))
     }
 
     /// Switch the session to `model_id`, the way the agent offered models.
@@ -604,14 +703,56 @@ impl AcpClient {
     }
 
     /// `session/prompt` with one text block; resolves with the stop reason when the turn ends.
+    /// A turn that goes silent for [`AcpLaunch::prompt_timeout`] is cancelled and fails with
+    /// [`AcpError::Timeout`].
     pub async fn prompt(&self, session_id: &str, text: &str) -> Result<String, AcpError> {
-        let result = self
-            .request(
+        let limit = self.prompt_timeout;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut heard = self.turn.heard();
+            heard.at = Instant::now();
+            // What an earlier turn left unanswered does not hold this one open.
+            heard.asking.clear();
+        }
+        let mut rx = self
+            .send(
+                id,
                 "session/prompt",
                 json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": text }] }),
-                None,
             )
             .await?;
+        let result = loop {
+            let deadline = {
+                let heard = self.turn.heard();
+                if heard.asking.is_empty() {
+                    heard.at + limit
+                } else {
+                    Instant::now() + limit
+                }
+            };
+            tokio::select! {
+                answer = &mut rx => break answered(answer)?,
+                () = tokio::time::sleep_until(deadline) => {
+                    let silent = {
+                        let heard = self.turn.heard();
+                        heard.asking.is_empty() && heard.at.elapsed() >= limit
+                    };
+                    if silent {
+                        lock_pending(&self.pending).remove(&id);
+                        // It may not be reading any more: the cancel must not hang the turn.
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            self.cancel(session_id),
+                        )
+                        .await;
+                        return Err(AcpError::Timeout {
+                            method: "session/prompt".to_string(),
+                            secs: limit.as_secs(),
+                        });
+                    }
+                }
+            }
+        };
         Ok(result
             .get("stopReason")
             .and_then(Value::as_str)
@@ -640,6 +781,11 @@ impl AcpClient {
             None => json!({ "outcome": "cancelled" }),
         };
         let frame = json!({ "jsonrpc": "2.0", "id": request_id, "result": { "outcome": outcome } });
+        {
+            let mut heard = self.turn.heard();
+            heard.asking.remove(&request_id.to_string());
+            heard.at = Instant::now();
+        }
         write_message(&self.stdin, &frame).await
     }
 
@@ -648,6 +794,29 @@ impl AcpClient {
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
     }
+}
+
+/// An answer as the caller gets it; a dropped channel is an agent that stopped.
+fn answered(
+    answer: Result<Result<Value, AcpError>, oneshot::error::RecvError>,
+) -> Result<Value, AcpError> {
+    answer.unwrap_or_else(|_| Err(AcpError::Exited("the agent stopped".to_string())))
+}
+
+fn session_info(session_id: String, result: &Value) -> AcpSessionInfo {
+    let (models, current_model, model_control) = parse_session_models(result);
+    AcpSessionInfo {
+        session_id,
+        models,
+        current_model,
+        model_control,
+    }
+}
+
+/// Whether the agent's `initialize` answer says it can continue an earlier session.
+#[must_use]
+pub fn supports_load_session(initialize: &Value) -> bool {
+    initialize.pointer("/agentCapabilities/loadSession") == Some(&Value::Bool(true))
 }
 
 fn lock_pending(pending: &Pending) -> std::sync::MutexGuard<'_, HashMap<u64, Waiter>> {
@@ -685,7 +854,7 @@ async fn keep_stderr_tail(mut stderr: tokio::process::ChildStderr, tail: Arc<Mut
 async fn read_agent_messages<R>(
     mut stdout: R,
     stdin: SharedStdin,
-    pending: Pending,
+    (pending, turn): (Pending, Arc<Turn>),
     (stderr_done, stderr_tail): (tokio::task::JoinHandle<()>, Arc<Mutex<VecDeque<u8>>>),
     events: mpsc::UnboundedSender<AcpEvent>,
 ) where
@@ -701,7 +870,7 @@ async fn read_agent_messages<R>(
         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        dispatch_agent_message(message, &stdin, &pending, &events).await;
+        dispatch_agent_message(message, &stdin, &pending, &turn, &events).await;
     };
     // The agent's last words on stderr explain why it stopped (not logged in, bad flag, ...).
     let _ = tokio::time::timeout(Duration::from_millis(500), stderr_done).await;
@@ -730,11 +899,18 @@ async fn dispatch_agent_message(
     message: Value,
     stdin: &SharedStdin,
     pending: &Pending,
+    turn: &Turn,
     events: &mpsc::UnboundedSender<AcpEvent>,
 ) {
+    turn.heard().at = Instant::now();
     let id = message.get("id").cloned().filter(|id| !id.is_null());
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         // A response to one of our requests.
+        if let Some(id) = id.as_ref().and_then(Value::as_u64) {
+            let _ = turn
+                .loading
+                .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
         let Some(waiter) = id
             .as_ref()
             .and_then(Value::as_u64)
@@ -764,7 +940,9 @@ async fn dispatch_agent_message(
         .to_string();
     match (method, id) {
         ("session/update", None) => {
-            if let Some(update) = params.get("update") {
+            if let Some(update) = params.get("update")
+                && turn.loading.load(Ordering::SeqCst) == 0
+            {
                 let _ = events.send(AcpEvent::Update {
                     session_id,
                     update: update.clone(),
@@ -777,6 +955,7 @@ async fn dispatch_agent_message(
                 .cloned()
                 .and_then(|o| serde_json::from_value(o).ok())
                 .unwrap_or_default();
+            turn.heard().asking.insert(request_id.to_string());
             let _ = events.send(AcpEvent::PermissionRequest(AcpPermissionRequest {
                 request_id,
                 session_id,
@@ -880,6 +1059,7 @@ done
             search_path: Some("/usr/bin:/bin".into()),
             proxy_url: None,
             ca_cert_path: None,
+            prompt_timeout: Duration::from_secs(10),
         }
     }
 
@@ -988,6 +1168,105 @@ done
         assert!(reason.contains("Not logged in"), "{reason}");
         assert!(reason.contains("Bearer [REDACTED]"), "{reason}");
         assert!(!reason.contains("opaquecredential"), "{reason}");
+        Ok(())
+    }
+
+    /// An agent that answers the handshake, says it can load sessions, replays one message on
+    /// `session/load`, and never answers a prompt; it echoes a `session/cancel` on stderr
+    /// by exiting. A prompt saying `ask` first asks for permission.
+    const SLOW_AGENT: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+    *'"method":"session/load"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"live"}}}}\n' ;;
+    *'"text":"ask"'*)
+      printf '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"old","toolCall":{},"options":[]}}\n' ;;
+    *'"text":"leave"'*)
+      printf '{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{"sessionId":"old","toolCall":{},"options":[]}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *'"method":"session/cancel"'*) echo cancelled >&2; exit 0 ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn a_silent_prompt_times_out_and_is_cancelled() -> TestResult {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut launch = sh_launch(SLOW_AGENT, &[]);
+        launch.prompt_timeout = Duration::from_millis(300);
+        let client = AcpClient::spawn(launch, tx)?;
+        client.initialize().await?;
+        let turn =
+            tokio::time::timeout(Duration::from_secs(5), client.prompt("old", "work")).await?;
+        assert!(
+            matches!(&turn, Err(AcpError::Timeout { method, .. }) if method == "session/prompt"),
+            "{turn:?}"
+        );
+        // The agent was told to stop.
+        let AcpEvent::Closed { reason } = next_event(&mut rx).await? else {
+            return Err("the agent stops on a cancel".into());
+        };
+        assert!(reason.contains("cancelled"), "{reason}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_operator_is_not_silence() -> TestResult {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut launch = sh_launch(SLOW_AGENT, &[]);
+        launch.prompt_timeout = Duration::from_millis(300);
+        let client = Arc::new(AcpClient::spawn(launch, tx)?);
+        client.initialize().await?;
+        let turn = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.prompt("old", "ask").await }
+        });
+        let AcpEvent::PermissionRequest(request) = next_event(&mut rx).await? else {
+            return Err("expected a permission request".into());
+        };
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(!turn.is_finished(), "the operator has not answered yet");
+        client.respond_permission(&request.request_id, None).await?;
+        let ended = tokio::time::timeout(Duration::from_secs(5), turn).await??;
+        assert!(matches!(ended, Err(AcpError::Timeout { .. })), "{ended:?}");
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_request_left_unanswered_does_not_stop_the_next_turn_timing_out() -> TestResult {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut launch = sh_launch(SLOW_AGENT, &[]);
+        launch.prompt_timeout = Duration::from_millis(300);
+        let client = AcpClient::spawn(launch, tx)?;
+        client.initialize().await?;
+        client.prompt("old", "leave").await?;
+        let turn =
+            tokio::time::timeout(Duration::from_secs(5), client.prompt("old", "work")).await?;
+        assert!(matches!(turn, Err(AcpError::Timeout { .. })), "{turn:?}");
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_loaded_session_does_not_repeat_the_conversation() -> TestResult {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = AcpClient::spawn(sh_launch(SLOW_AGENT, &[]), tx)?;
+        assert!(supports_load_session(&client.initialize().await?));
+        let session = client
+            .load_session("old", &std::env::temp_dir(), &[])
+            .await?;
+        assert_eq!(session.session_id, "old");
+        assert_eq!(
+            chunk_text(&next_event(&mut rx).await?).as_deref(),
+            Some("live")
+        );
+        client.shutdown().await;
         Ok(())
     }
 
