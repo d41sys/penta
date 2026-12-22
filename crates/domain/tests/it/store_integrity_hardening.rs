@@ -205,7 +205,8 @@ fn referenced_blob_hashes_propagates_sqlite_errors_instead_of_returning_empty()
         Some("hash_retest_1"),
     )?;
 
-    let hashes = store.referenced_blob_hashes()?;
+    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let hashes = store.referenced_blob_hashes(&blobs)?;
     assert_eq!(hashes.len(), 5);
     assert!(hashes.contains("hash_req_1"));
     assert!(hashes.contains("hash_resp_1"));
@@ -219,7 +220,7 @@ fn referenced_blob_hashes_propagates_sqlite_errors_instead_of_returning_empty()
         raw.execute_batch("DROP TABLE finding_retests;")?;
     }
 
-    let err = store.referenced_blob_hashes();
+    let err = store.referenced_blob_hashes(&blobs);
     assert!(
         matches!(err, Err(StoreError::Sqlite(_))),
         "referenced_blob_hashes must fail closed with StoreError::Sqlite on DB error, got: {err:?}"

@@ -20,7 +20,9 @@ use crate::api_audit::{
 use crate::api_import::build_repeater_seeds_from_spec;
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
+use crate::replay::{
+    ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options,
+};
 use crate::suite::ToolSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +84,8 @@ pub struct ApiScanReport {
     pub findings: usize,
     /// Requests the scope refused or that failed to send.
     pub not_sent: usize,
+    /// Why the scan ended early: a request was sent that History could not record.
+    pub error: Option<String>,
 }
 
 /// Requests for every endpoint in `spec` (`base_url` overrides the spec's servers when set),
@@ -180,11 +184,12 @@ struct Sender<'a, 'c> {
     control: &'c AttackControl,
     sent: usize,
     not_sent: usize,
+    unrecorded: Option<String>,
 }
 
 impl Sender<'_, '_> {
     async fn send(&mut self, req: &AuditRequest) -> Option<ReplayResponse> {
-        if !self.control.proceed().await {
+        if self.unrecorded.is_some() || !self.control.proceed().await {
             return None;
         }
         let risk = action_risk_for_method(&req.method);
@@ -214,11 +219,18 @@ impl Sender<'_, '_> {
             ..ReplayOptions::default()
         };
         self.sent += 1;
-        let Ok(resp) = replay_with_options(&replay, self.ctx.policy, self.ctx.store, options).await
-        else {
-            self.not_sent += 1;
-            return None;
-        };
+        let resp =
+            match replay_with_options(&replay, self.ctx.policy, self.ctx.store, options).await {
+                Ok(resp) => resp,
+                Err(err @ ReplayError::Unrecorded { .. }) => {
+                    self.unrecorded = Some(err.to_string());
+                    return None;
+                }
+                Err(_) => {
+                    self.not_sent += 1;
+                    return None;
+                }
+            };
         if let Some(host) = &host {
             self.ctx.pacer.record_status(host, resp.status_code);
         }
@@ -273,13 +285,14 @@ where
         control,
         sent: 0,
         not_sent: 0,
+        unrecorded: None,
     };
     let mut report = ApiScanReport::default();
     let mut cors_targets: BTreeMap<String, &AuditRequest> = BTreeMap::new();
     let mut graphql_targets: BTreeSet<String> = BTreeSet::new();
     let limits = GraphQlAuditLimits::default();
     for (index, req) in requests.iter().enumerate() {
-        if control.is_stopped() {
+        if control.is_stopped() || sender.unrecorded.is_some() {
             break;
         }
         on_event(ApiScanEvent::Item {
@@ -393,6 +406,7 @@ where
     }
     report.requests_sent = sender.sent;
     report.not_sent = sender.not_sent;
+    report.error = sender.unrecorded;
     on_event(ApiScanEvent::Progress {
         requests_sent: sender.sent,
     });

@@ -322,7 +322,7 @@ fn view_workflow_detail(app: &App, cx: &Cx, size: Size, wf: &WorkflowSpec) -> El
             cx,
             "workflows-set-cli",
             "Command",
-            "Runs this workflow from a terminal.",
+            "Close this workspace in the app first, then run this in a terminal.",
             ui::code_view("workflows-cli", cli.as_str(), ui::text_version(&cli))
                 .max_height(80.0)
                 .build(cx),

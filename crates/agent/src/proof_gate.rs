@@ -8,8 +8,8 @@ use std::path::Path;
 use domain::blobs::{BlobError, BlobStore};
 use domain::{
     CvssV4Metrics, FindingEvidenceRecord, FindingLane, FindingRecord, FindingTriageRecord,
-    PocReplayRecord, ProvenFinding, StoreError, WorkspaceStore, compute_finding_fingerprint,
-    severity_label,
+    PocReplayRecord, ProofManifest, ProvenFinding, StoreError, WorkspaceStore,
+    compute_finding_fingerprint, severity_label,
 };
 use policy::ScopePolicy;
 use serde_json::Value;
@@ -511,8 +511,13 @@ fn store_verified(
     let attack = put(&report.attack)?;
     let control = report.control.as_ref().map(put).transpose()?;
     let replay = report.replay.as_ref().map(put).transpose()?;
-    let manifest = serde_json::json!({ "attack": attack, "control": control, "replay": replay });
-    let manifest_hash = blobs.put(manifest.to_string().as_bytes(), &pin)?;
+    let manifest = serde_json::to_vec(&ProofManifest {
+        attack,
+        control,
+        replay,
+    })
+    .map_err(StoreError::from)?;
+    let manifest_hash = blobs.put(&manifest, &pin)?;
 
     let mut ids = claim.traffic_ids.clone();
     ids.sort_unstable();

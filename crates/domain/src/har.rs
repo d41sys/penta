@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::blobs::BlobStore;
+use crate::blobs::{BlobError, BlobStore};
 use crate::export::ExportRedactor;
 use crate::headers::HeaderList;
 use crate::store::{StoreError, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceStore};
@@ -18,6 +18,10 @@ pub enum HarError {
     MissingField(&'static str),
     #[error("store error during HAR import: {0}")]
     Store(#[from] StoreError),
+    #[error(
+        "HAR import stopped after {imported} exchange(s): a body could not be stored: {source}"
+    )]
+    Blob { imported: usize, source: BlobError },
 }
 
 /// Export recorded traffic exchanges (and optional BLAKE3 request/response bodies) into HAR 1.2 JSON.
@@ -313,16 +317,13 @@ pub fn import_traffic_har(
 
         // Held until the row naming the bodies is stored.
         let pin = crate::blobs::pin();
-        let request_blob_hash = if req_body_text.is_empty() {
-            None
-        } else {
-            blobs.and_then(|b| b.put(req_body_text.as_bytes(), &pin).ok())
+        let mut unstored = Vec::new();
+        let mut put = |which: &str, body: &[u8]| {
+            put_body(blobs, which, body, &pin, &mut unstored)
+                .map_err(|source| HarError::Blob { imported, source })
         };
-        let response_blob_hash = if resp_bytes.is_empty() {
-            None
-        } else {
-            blobs.and_then(|b| b.put(&resp_bytes, &pin).ok())
-        };
+        let request_blob_hash = put("request", req_body_text.as_bytes())?;
+        let response_blob_hash = put("response", &resp_bytes)?;
 
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -346,7 +347,7 @@ pub fn import_traffic_har(
                 resp.get("httpVersion").or_else(|| req.get("httpVersion")),
             ),
             state: crate::TrafficState::Complete,
-            state_reason: String::new(),
+            state_reason: unstored.join("; "),
         };
         let id = store.record_traffic_with_fts(
             &record,
@@ -359,6 +360,28 @@ pub fn import_traffic_har(
         }
     }
     Ok(imported)
+}
+
+/// Store one body of an entry; `None` when it is empty, without a blob store, or too large
+/// for it, which `unstored` then says.
+fn put_body(
+    blobs: Option<&BlobStore>,
+    which: &str,
+    body: &[u8],
+    pin: &crate::blobs::BlobPin,
+    unstored: &mut Vec<String>,
+) -> Result<Option<String>, BlobError> {
+    let Some(blobs) = blobs.filter(|_| !body.is_empty()) else {
+        return Ok(None);
+    };
+    match blobs.put(body, pin) {
+        Ok(hash) => Ok(Some(hash)),
+        Err(err @ BlobError::TooLarge { .. }) => {
+            unstored.push(format!("{which} body not stored: {err}"));
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn json_map_to_har_headers(headers_json: &str) -> Vec<Value> {

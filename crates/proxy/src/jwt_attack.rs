@@ -501,7 +501,10 @@ pub async fn run_jwt_attack(
         scan.send(&replace_token(request, token, &tampered(token)))
             .await,
     ) else {
-        report.error = Some("The baseline request failed or is out of scope".into());
+        report.error = Some(
+            scan.unrecorded
+                .unwrap_or_else(|| "The baseline request failed or is out of scope".into()),
+        );
         return report;
     };
     report.inconclusive = alike(&base, &ctrl);
@@ -514,6 +517,9 @@ pub async fn run_jwt_attack(
         let probe = scan
             .send(&replace_token(request, token, &variant.token))
             .await;
+        if scan.unrecorded.is_some() {
+            break;
+        }
         let accepted = !report.inconclusive
             && probe
                 .as_ref()
@@ -556,6 +562,7 @@ pub async fn run_jwt_attack(
             accepted,
         });
     }
+    report.error = scan.unrecorded;
     report
 }
 

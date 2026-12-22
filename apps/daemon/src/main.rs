@@ -1,7 +1,7 @@
 //! Persistent session daemon (`penta-daemon`) serving `penta-host` over `penta-os` IPC.
 //!
 //! Keeps workspace sessions, registered blocks, and control-plane endpoints alive across
-//! desktop window restarts. Binds strictly to loopback with constant-time token auth,
+//! desktop window restarts. It only reads the workspace, so it takes no writer lock. Binds strictly to loopback with constant-time token auth,
 //! bounded connection concurrency, read timeouts, and capped NDJSON frame reads.
 
 use std::path::PathBuf;

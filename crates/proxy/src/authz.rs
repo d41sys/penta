@@ -14,7 +14,9 @@ use url::Url;
 
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayOptions, ReplayRequest, replay_with_options, token_jaccard_similarity};
+use crate::replay::{
+    ReplayError, ReplayOptions, ReplayRequest, replay_with_options, token_jaccard_similarity,
+};
 use crate::suite::ToolSource;
 
 /// Session headers replaced or removed when no list is configured.
@@ -197,15 +199,19 @@ pub fn classify(
 /// Replay `original` once per identity (and once unauthenticated, if enabled) and classify each
 /// response. Returns `None` when the original is not a successful response, its method is not
 /// allowed, nothing is configured to test, or the run was stopped before any variant was sent.
+///
+/// # Errors
+/// [`ReplayError::Unrecorded`] when a variant was sent but History could not record it; the
+/// variants after it are not sent.
 pub async fn check_authorization(
     original: AuthzOriginal<'_>,
     identities: &[AuthzIdentity],
     config: &AuthzConfig,
     ctx: AttackContext<'_>,
     control: &AttackControl,
-) -> Option<AuthzResult> {
+) -> Result<Option<AuthzResult>, ReplayError> {
     if !(200..300).contains(&original.status) || !config.allows_method(&original.request.method) {
-        return None;
+        return Ok(None);
     }
     let session = config.session_headers();
     let mut runs: Vec<(String, ReplayRequest)> = identities
@@ -224,14 +230,14 @@ pub async fn check_authorization(
         ));
     }
     if runs.is_empty() {
-        return None;
+        return Ok(None);
     }
     let risk = action_risk_for_method(&original.request.method);
     if !matches!(
         ctx.policy.evaluate_url(&original.request.url, risk),
         PolicyDecision::Allow
     ) {
-        return None;
+        return Ok(None);
     }
     let host = Url::parse(&original.request.url)
         .ok()
@@ -250,8 +256,10 @@ pub async fn check_authorization(
             tool_source: ToolSource::Authz,
             ..ReplayOptions::default()
         };
-        let Ok(resp) = replay_with_options(&req, ctx.policy, ctx.store, options).await else {
-            continue;
+        let resp = match replay_with_options(&req, ctx.policy, ctx.store, options).await {
+            Ok(resp) => resp,
+            Err(err @ ReplayError::Unrecorded { .. }) => return Err(err),
+            Err(_) => continue,
         };
         if let Some(host) = &host {
             ctx.pacer.record_status(host, resp.status_code);
@@ -274,9 +282,9 @@ pub async fn check_authorization(
         });
     }
     if variants.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(AuthzResult {
+    Ok(Some(AuthzResult {
         original_traffic_id: original.traffic_id,
         method: original.request.method.clone(),
         url: original.request.url.clone(),
@@ -286,7 +294,7 @@ pub async fn check_authorization(
         checked_at_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
-    })
+    }))
 }
 
 #[cfg(test)]

@@ -899,6 +899,7 @@ fn map_replay_error(err: ReplayError) -> PrivacyAuditError {
         ReplayError::Dns(reason) => PrivacyAuditError::DnsBlocked(reason),
         ReplayError::Transport(reason) => PrivacyAuditError::Transport(reason),
         ReplayError::Store(reason) => PrivacyAuditError::Store(reason),
+        err @ ReplayError::Unrecorded { .. } => PrivacyAuditError::Store(err.to_string()),
     }
 }
 

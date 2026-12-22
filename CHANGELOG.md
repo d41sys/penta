@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to Penta are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Penta is at `0.1.0-alpha.1` and has no tagged release yet.
+All notable changes to Penta are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Penta is at `0.1.0` and has no tagged release yet.
 
 ## Unreleased
 
@@ -12,6 +12,17 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - `FEATURES.md` lists what Penta does, with a pointer to the code for each claim.
 - `just` is the entry point for builds and checks. `just` lists the recipes, `just live` runs the tests that need real shells, agents and sockets, and `just shots [pane]` writes a picture of every pane's pages to `target/shots`.
 - CI has a `just live` job beside `just check`.
+- A workspace can limit the space its captured bodies take: `storage.max_blob_bytes` in `penta.yaml`. At the limit a new body is refused and reported; nothing is deleted to make room. A helper process (`penta mcp serve`, which an agent session starts) counts separately, so the limit can be overshot while one runs.
+
+### Fixed
+
+- **One writer per workspace.** The desktop app and the CLI commands that change a workspace now lock it, and a second writer is refused with the name and process id of the first. Commands that only read (`search`, `export`, `verify-integrity`, `export-openapi`, `bench runs`, `gate`, `doctor`) still run beside it. A `penta mcp serve` that you start yourself is refused while the workspace is open elsewhere.
+- **Bodies that could not be stored are no longer dropped silently.** When the disk is full or the write fails, a captured or sent exchange stays in History, marked failed with the reason. Replay, scans, Intruder, races and a finding retest say the request was sent and could not be recorded; a scan stops there, and Intruder does not retry it. HAR import returns the error and says how many exchanges it had imported.
+- Every body Penta accepts can be stored: the blob store and the capture limit (was 8 MiB) take 32 MiB, as much as the proxy, a replay and HAR import accept. A body over a size limit leaves the exchange complete in History, with a note that it was not stored.
+- A damaged workspace database is refused when it is opened.
+- Storage cleanup and archives keep the request and response bodies that a proof names, and `verify-integrity` checks them. A proof manifest that is missing or damaged stops cleanup and export instead of losing those bodies.
+- `cargo xtask layers` also rejects a forbidden dependency between `policy`, `domain`, `protect`, `proxy`, `plugins`, `agent`, `workflow` and the apps.
+- The desktop app and the other crates share one version number, `0.1.0`.
 
 ### Changed
 

@@ -442,13 +442,6 @@ pub(crate) fn record_exchange(
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
     let encoding = resp.headers.get_joined("content-encoding");
     let body_text = crate::encoding::decode_body_for_text(encoding.as_deref(), &resp.body);
-    // Pinned from writing the bodies until the row names them (see `domain::blobs::pin`).
-    let blob_pin = domain::blobs::pin();
-    let put = |bytes: &[u8]| {
-        (!bytes.is_empty())
-            .then(|| blobs.and_then(|b| b.put(bytes, &blob_pin).ok()))
-            .flatten()
-    };
     let record = TrafficRecord {
         id: 0,
         timestamp_ms: ts_ms,
@@ -456,8 +449,8 @@ pub(crate) fn record_exchange(
         host: target.host_port.clone(),
         path: path.clone(),
         status_code: resp.status,
-        request_blob_hash: put(&req.body),
-        response_blob_hash: put(&resp.body),
+        request_blob_hash: None,
+        response_blob_hash: None,
         request_headers_json: req.headers.to_json(),
         response_headers_json: resp.headers.to_json(),
         scheme: TrafficScheme::from_scheme(if target.https { "https" } else { "http" }),
@@ -466,14 +459,15 @@ pub(crate) fn record_exchange(
         state: domain::TrafficState::Complete,
         state_reason: String::new(),
     };
-    let recorded = store.record_traffic_timed(
-        &record,
-        &String::from_utf8_lossy(&req.body),
+    let (id, unstored) = crate::replay::record_sent(
+        store,
+        blobs,
+        record,
+        &req.body,
+        &resp.body,
         &body_text,
-        Some(duration_ms),
-    );
-    drop(blob_pin);
-    let id = recorded.map_err(|e| ReplayError::Store(e.to_string()))?;
+        duration_ms,
+    )?;
     if let Some(err) = &resp.cert_error {
         crate::note_unverified_tls(store, id, err);
     }
@@ -496,7 +490,14 @@ pub(crate) fn record_exchange(
             }),
         );
     }
-    Ok(id)
+    match unstored {
+        None => Ok(id),
+        Some(reason) => Err(ReplayError::Unrecorded {
+            status_code: resp.status,
+            traffic_id: Some(id),
+            reason,
+        }),
+    }
 }
 
 /// How long a verbatim send waits for the complete response.

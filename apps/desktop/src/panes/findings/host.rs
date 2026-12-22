@@ -307,7 +307,10 @@ impl Host {
             }
             // Pinned from writing the evidence until the retest row names it.
             let pin = domain::blobs::pin();
-            let evidence_blob_hash = evidence_bytes.and_then(|bytes| blobs.put(&bytes, &pin).ok());
+            let evidence_blob_hash = evidence_bytes
+                .map(|bytes| blobs.put(&bytes, &pin))
+                .transpose()
+                .map_err(|e| format!("retest evidence not stored: {e}"))?;
             let recorded = store.record_finding_retest(
                 &finding_id,
                 ts,

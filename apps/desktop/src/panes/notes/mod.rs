@@ -475,6 +475,8 @@ mod tests {
             "sub/penta.yaml",
             ".penta-vault",
             ".penta-vault.enc",
+            ".penta-writer.lock",
+            ".penta-writer.holder",
             "workspace.db",
             "workspace.db-wal",
             "workspace.db-shm",

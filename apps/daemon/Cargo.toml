@@ -17,5 +17,8 @@ protocol = { path = "../../crates/protocol" }
 serde_json.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+policy = { path = "../../crates/policy" }
+
 [lints]
 workspace = true

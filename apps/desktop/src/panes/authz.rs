@@ -142,6 +142,8 @@ pub struct AuthzRunSummary {
     pub done: usize,
     pub tested: usize,
     pub errors: usize,
+    /// Why the run ended early: a request was sent that History could not record.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1013,6 +1015,7 @@ impl Host {
                 done: 0,
                 tested: 0,
                 errors: 0,
+                error: None,
             };
             if let Some(ref proxy) = ui {
                 let snap = summary.clone();
@@ -1023,7 +1026,7 @@ impl Host {
 
             let pacer_snap = pacer.lock().await.clone();
             for record in records {
-                if control.is_stopped() {
+                if control.is_stopped() || summary.error.is_some() {
                     break;
                 }
                 let rec_method = record.method.clone();
@@ -1053,8 +1056,17 @@ impl Host {
                 )
                 .await;
                 summary.done += 1;
+                let failed = match &outcome {
+                    Ok(Some(_)) => None,
+                    Ok(None) if control.is_stopped() => None,
+                    Ok(None) => Some("The replay failed or was skipped.".to_string()),
+                    Err(err) => {
+                        summary.error = Some(err.to_string());
+                        Some(err.to_string())
+                    }
+                };
                 match outcome {
-                    Some(result) => {
+                    Ok(Some(result)) => {
                         store_result(&store, &result);
                         summary.tested += 1;
                         if let Some(ref proxy) = ui {
@@ -1065,7 +1077,7 @@ impl Host {
                             });
                         }
                     }
-                    None if !control.is_stopped() => {
+                    _ if failed.is_some() => {
                         summary.errors += 1;
                         let err_row = MatrixRow {
                             row_key: format!("err:{}:{rec_id}:{rec_url}", now_ms()),
@@ -1081,7 +1093,7 @@ impl Host {
                             similarity: 0.0,
                             verdict: MatrixVerdict::Error,
                             checked_at_ms: now_ms(),
-                            error_detail: Some("The replay failed or was skipped.".to_string()),
+                            error_detail: failed,
                         };
                         if let Some(ref proxy) = ui {
                             let snap = summary.clone();
@@ -1092,11 +1104,11 @@ impl Host {
                             });
                         }
                     }
-                    None => {}
+                    _ => {}
                 }
             }
 
-            summary.state = if control.is_stopped() {
+            summary.state = if control.is_stopped() || summary.error.is_some() {
                 AuthzRunState::Stopped
             } else {
                 AuthzRunState::Finished
@@ -1108,7 +1120,7 @@ impl Host {
     pub(crate) fn check_authz_live_exchange(
         &self,
         traffic_id: i64,
-    ) -> impl Future<Output = Option<AuthzResult>> + Send + 'static {
+    ) -> impl Future<Output = Result<Option<AuthzResult>, String>> + Send + 'static {
         let store = self.store.clone();
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
@@ -1118,20 +1130,22 @@ impl Host {
         let authz_live = Arc::clone(&self.authz_live);
         async move {
             if !authz_live.load(Ordering::Relaxed) {
-                return None;
+                return Ok(None);
             }
-            let record = store.get_traffic_by_id(traffic_id).ok().flatten()?;
+            let Some(record) = store.get_traffic_by_id(traffic_id).ok().flatten() else {
+                return Ok(None);
+            };
             if record.tool != TrafficTool::Proxy || is_static(&record.path) {
-                return None;
+                return Ok(None);
             }
             let policy = scope.lock().await.for_operator();
             if !policy.url_in_scope(&record_url(&record)) {
-                return None;
+                return Ok(None);
             }
             let settings = load_settings(&store);
             let identities = resolve_identities(&vault, &settings).await;
             if identities.is_empty() && !settings.config.test_unauthenticated {
-                return None;
+                return Ok(None);
             }
             let (request, status, body, id) = build_original(&blobs, record);
             let pacer_snap = pacer.lock().await.clone();
@@ -1155,9 +1169,12 @@ impl Host {
                 ctx,
                 &control,
             )
-            .await?;
-            store_result(&store, &result);
-            Some(result)
+            .await
+            .map_err(|err| err.to_string())?;
+            if let Some(result) = &result {
+                store_result(&store, result);
+            }
+            Ok(result)
         }
     }
 }
@@ -1345,10 +1362,10 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     };
     app.spawn(
         host.check_authz_live_exchange(traffic_id),
-        |app, _, outcome| {
-            if let Some(result) = outcome {
-                app.authz.upsert_result(result);
-            }
+        |app, _, outcome| match outcome {
+            Ok(Some(result)) => app.authz.upsert_result(result),
+            Ok(None) => {}
+            Err(err) => app.toast(Tone::Danger, err),
         },
     );
 }
@@ -1486,7 +1503,12 @@ fn start_batch_check(app: &mut App) {
                 let tested = summary.tested;
                 let total = summary.total;
                 let stopped = summary.state == AuthzRunState::Stopped;
+                let failure = summary.error.clone();
                 app.authz.latest_run = Some(summary);
+                if let Some(err) = failure {
+                    app.toast(Tone::Danger, err);
+                    return;
+                }
                 let msg = if stopped {
                     format!("Authorization batch stopped ({tested}/{total} replayed).")
                 } else {

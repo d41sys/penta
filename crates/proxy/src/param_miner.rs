@@ -584,7 +584,7 @@ pub async fn run_param_miner(
             url: req.url.clone(),
         });
         for (location, existing) in locations(req, cfg) {
-            if control.is_stopped() || scan.exhausted {
+            if control.is_stopped() || scan.halted() {
                 break 'items;
             }
             let builtin: &[&str] = if location == ParamLocation::Header {
@@ -619,6 +619,7 @@ pub async fn run_param_miner(
         report.items_done += 1;
     }
     report.requests_sent = scan.sent;
+    report.error = scan.unrecorded;
     report.stopped = control.is_stopped();
     report
 }
@@ -674,7 +675,7 @@ async fn mine_location(
     let mut found = Vec::new();
     let mut stack: Vec<Vec<&str>> = words.chunks(batch).rev().map(<[&str]>::to_vec).collect();
     while let Some(group) = stack.pop() {
-        if scan.exhausted {
+        if scan.halted() {
             break;
         }
         let Some(probe_req) = with_params(req, location, &group, &value_of) else {

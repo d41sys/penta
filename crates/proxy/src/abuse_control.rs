@@ -630,6 +630,7 @@ fn map_replay_error(err: ReplayError) -> AceError {
         ReplayError::Dns(reason) => AceError::DnsBlocked(reason),
         ReplayError::Transport(reason) => AceError::Transport(reason),
         ReplayError::Store(reason) => AceError::Store(reason),
+        err @ ReplayError::Unrecorded { .. } => AceError::Store(err.to_string()),
     }
 }
 

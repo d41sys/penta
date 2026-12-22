@@ -62,7 +62,7 @@ use zeroize::Zeroizing;
 const MCP_MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_AUDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WORKFLOW_FILE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_HAR_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_HAR_FILE_BYTES: u64 = domain::blobs::MAX_BODY_BYTES as u64;
 const MAX_REDACT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_INGEST_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -2056,7 +2056,7 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
 
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let (gone, scope_label) = match scope {
                 Some(target_host) => {
                     let gone = store
@@ -2107,13 +2107,15 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             // Before the gate: it takes the gate itself.
             store
                 .finish_blob_removals(&blobs)
                 .map_err(|e| e.to_string())?;
             let gate = domain::blobs::removal_gate();
-            let referenced = store.referenced_blob_hashes().map_err(|e| e.to_string())?;
+            let referenced = store
+                .referenced_blob_hashes(&blobs)
+                .map_err(|e| e.to_string())?;
             let blob_gc = blobs
                 .gc_unreferenced(&referenced, gate.release())
                 .map_err(|e| e.to_string())?;
@@ -2269,6 +2271,7 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
         } => {
             ensure_archive_file_readable(&archive)?;
             ensure_not_symlink_restore_dest(&dest)?;
+            let _writer = writer(&dest, None)?;
             let summary = restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())?;
 
             if as_json {
@@ -2505,7 +2508,7 @@ fn render_workspace_export(
     let redactor = CliExportRedactor::new(known_secrets);
     match format {
         ExportFormat::Har => {
-            let blobs = BlobStore::open(&layout.blobs_dir).ok();
+            let blobs = BlobStore::for_workspace(layout).ok();
             let traffic = store.list_traffic(5000).map_err(|e| e.to_string())?;
             let (har, count) = if no_redact {
                 (export_traffic_har(&traffic, blobs.as_ref()), 0)
@@ -2595,7 +2598,128 @@ pub fn render_markdown_report(workspace_name: &str, findings: &[FindingRecord]) 
     out
 }
 
+/// The workspace a command writes.
+enum Writes<'a> {
+    /// One it creates when missing.
+    Creates(&'a Path),
+    Existing(&'a Path),
+}
+
+/// Which workspace a command writes, if any. A command that only reads takes no lock and opens
+/// the database read-only ([`open_reader`]). `archive restore` locks its destination itself,
+/// once it knows the destination is not a symlink.
+fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
+    use Writes::{Creates, Existing};
+    match command {
+        Commands::Init { dir, .. } => Some(Creates(dir)),
+        Commands::Proxy { workspace, .. }
+        | Commands::Retest { workspace, .. }
+        | Commands::Replay { workspace, .. }
+        | Commands::ImportHar { workspace, .. }
+        | Commands::Agent { workspace, .. }
+        | Commands::Ingest { workspace, .. } => Some(Existing(workspace)),
+        Commands::Mcp {
+            action: McpCommands::Serve { workspace, .. },
+        } => Some(Existing(workspace)),
+        Commands::IngestCapture {
+            workspace,
+            promote_findings,
+            ..
+        } => promote_findings.then_some(Existing(workspace)),
+        Commands::SearchFiles {
+            workspace, apply, ..
+        } => apply.then_some(Existing(workspace)),
+        // Opening a vault may create its key, so every vault command writes.
+        Commands::Protect {
+            action: ProtectCommands::Vault { action, .. },
+        } => match action {
+            VaultCommands::Put { workspace, .. }
+            | VaultCommands::Rotate { workspace, .. }
+            | VaultCommands::Rollback { workspace, .. }
+            | VaultCommands::Revoke { workspace, .. }
+            | VaultCommands::List { workspace, .. }
+            | VaultCommands::AuditVerify { workspace, .. } => Some(Existing(workspace)),
+        },
+        Commands::Workflow { action } => match action {
+            WorkflowCommands::Run { workspace, .. } | WorkflowCommands::Race { workspace, .. } => {
+                Some(Existing(workspace))
+            }
+            WorkflowCommands::List
+            | WorkflowCommands::Inspect { .. }
+            | WorkflowCommands::Bench
+            | WorkflowCommands::Cbom { .. }
+            | WorkflowCommands::CbomTls { .. } => None,
+        },
+        Commands::Storage { action } => match action {
+            StorageCommands::Purge { workspace, .. } | StorageCommands::Gc { workspace, .. } => {
+                Some(Existing(workspace))
+            }
+        },
+        Commands::Bench { action } => match action {
+            BenchCommands::Pentestbench(args) => args.workspace.as_deref().map(Existing),
+            BenchCommands::RunSuite(args) => Some(Existing(&args.workspace)),
+            BenchCommands::Run
+            | BenchCommands::Runs { .. }
+            | BenchCommands::CompareRuns { .. }
+            | BenchCommands::Compare { .. } => None,
+        },
+        Commands::Lab { .. }
+        | Commands::Plugin { .. }
+        | Commands::Export { .. }
+        | Commands::Search { .. }
+        | Commands::VerifyIntegrity { .. }
+        | Commands::Protect { .. }
+        | Commands::Suite { .. }
+        | Commands::Archive { .. }
+        | Commands::Doctor { .. }
+        | Commands::Gate { .. }
+        | Commands::Describe { .. }
+        | Commands::ReQuery { .. }
+        | Commands::ExportOpenapi { .. }
+        | Commands::Version
+        | Commands::Ctl { .. }
+        | Commands::Docs { .. } => None,
+    }
+}
+
+/// Become the writer of the workspace in `dir` (see [`policy::lock_workspace_writer`]).
+fn writer(dir: &Path, delegated: Option<&str>) -> Result<policy::WorkspaceWriter, String> {
+    policy::lock_workspace_writer(dir, "the penta command line", delegated)
+        .map_err(|e| e.to_string())
+}
+
+/// Open the database for a command that only reads, beside whoever writes it. One that is
+/// missing or needs an upgrade is first opened as the writer.
+fn open_reader(layout: &WorkspaceLayout) -> Result<WorkspaceStore, String> {
+    if layout.db_file.is_file() {
+        match WorkspaceStore::open_read_only(&layout.db_file) {
+            Err(domain::StoreError::NeedsUpgrade) => {}
+            opened => return opened.map_err(|e| e.to_string()),
+        }
+    } else if !layout.root.is_dir() {
+        return Err(format!(
+            "workspace directory '{}' does not exist",
+            layout.root.display()
+        ));
+    }
+    let _writer = writer(&layout.root, None)?;
+    drop(WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?);
+    WorkspaceStore::open_read_only(&layout.db_file).map_err(|e| e.to_string())
+}
+
 async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
+    // Held until the command ends: one process writes a workspace at a time.
+    let _writer = match writer_workspace(&cli.command) {
+        Some(Writes::Creates(dir)) => Some(writer(dir, None)?),
+        Some(Writes::Existing(dir)) if dir.is_dir() => {
+            let delegated = matches!(cli.command, Commands::Mcp { .. })
+                .then(|| std::env::var(policy::WRITER_OWNER_ENV).ok())
+                .flatten();
+            Some(writer(dir, delegated.as_deref())?)
+        }
+        // A folder that is not there is the command's own error.
+        Some(Writes::Existing(_)) | None => None,
+    };
     let result: Result<(), String> = match cli.command {
         Commands::Version => {
             println!("penta {}", env!("CARGO_PKG_VERSION"));
@@ -2655,7 +2779,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let policy = scope_policy_from_manifest(&manifest);
             let running = start_proxy(
@@ -2735,7 +2859,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             validate_workspace_and_sqlite(&workspace).map_err(|e| e.to_string())?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_reader(&layout)?;
             let (rendered, redacted_count) = render_workspace_export(
                 &layout,
                 &manifest.name,
@@ -2811,7 +2935,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             limit,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = open_reader(&layout)?;
             let hits = store
                 .search_traffic_fts(&query, limit)
                 .map_err(|e| e.to_string())?;
@@ -2840,7 +2964,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let policy = scope_policy_from_manifest(&manifest);
             let req = ReplayRequest {
@@ -2856,12 +2980,18 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 "HTTP {} ({}ms · recorded traffic #{})\n{}",
                 resp.status_code, resp.duration_ms, resp.traffic_id, resp.body_utf8
             );
+            let row = store
+                .get_traffic_by_id(resp.traffic_id)
+                .map_err(|e| e.to_string())?;
+            if let Some(note) = row.map(|r| r.state_reason).filter(|r| !r.is_empty()) {
+                eprintln!("note: {note}");
+            }
             Ok(())
         }
         Commands::ImportHar { workspace, file } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let raw = read_bounded_utf8_file(&file, MAX_HAR_FILE_BYTES)?;
             let imported =
                 import_traffic_har(&raw, &store, Some(&blobs)).map_err(|e| e.to_string())?;
@@ -2873,8 +3003,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         }
         Commands::VerifyIntegrity { workspace } => {
             let layout = WorkspaceLayout::from_root(&workspace);
-            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let store = open_reader(&layout)?;
+            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let report = store
                 .verify_workspace_integrity(&blobs)
                 .map_err(|e| e.to_string())?;
@@ -2905,7 +3035,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-            let blobs = BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?;
+            let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let vault = CredentialVault::generate_ephemeral();
             let policy = scope_policy_from_manifest(&manifest);
@@ -3125,7 +3255,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
                 let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-                let blobs = BlobStore::open(&layout.blobs_dir).ok();
+                let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
                 let vault = CredentialVault::generate_ephemeral();
                 let policy = scope_policy_from_manifest(&manifest);
@@ -3210,7 +3340,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
                 let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
-                let blobs = BlobStore::open(&layout.blobs_dir).ok();
+                let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
                 let policy = scope_policy_from_manifest(&manifest);
                 let hdr_map = parse_cli_headers(&headers)?;
@@ -3226,6 +3356,17 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
+                // An error beside a status: the request was answered but not recorded.
+                let unrecorded = report
+                    .attempts
+                    .iter()
+                    .filter(|a| a.error.is_some() && a.status_code != 0)
+                    .count();
+                if unrecorded > 0 {
+                    return Err(format!(
+                        "{unrecorded} request(s) were sent but History could not record them in full"
+                    ));
+                }
                 Ok(())
             }
             WorkflowCommands::CbomTls {
@@ -3729,7 +3870,7 @@ async fn serve_mcp_stdio(
                     layout.blobs_dir.display()
                 ));
             }
-            Some(BlobStore::open(&layout.blobs_dir).map_err(|e| e.to_string())?)
+            Some(BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(format!("failed to inspect blobs directory: {err}")),
@@ -3905,7 +4046,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("penta-cli-e2e-{nanos}"));
         let layout = init_workspace(&dir, "cli-e2e", &["127.0.0.1:3000".to_string()])?;
         let store = WorkspaceStore::open(&layout.db_file)?;
-        let blobs = BlobStore::open(&layout.blobs_dir)?;
+        let blobs = BlobStore::for_workspace(&layout)?;
 
         let vault_secret = "vlt_cli_secret/abc+def=123";
         let aws_key = format!("AKIA{}", "Z9Q2M8K7P4W1X6R3");

@@ -16,6 +16,7 @@ pub(super) fn is_reserved_workspace_segment(segment: &str, is_first: bool) -> bo
     }
     lower == "penta.yaml"
         || lower.starts_with(".penta-vault")
+        || lower.starts_with(".penta-writer")
         || lower.ends_with(".db")
         || lower.ends_with("-wal")
         || lower.ends_with("-shm")
@@ -27,7 +28,7 @@ pub(super) fn is_reserved_workspace_segment(segment: &str, is_first: bool) -> bo
 
 /// Strictly validate a user-supplied relative path inside the workspace.
 /// Blocks traversal, absolute paths, backslashes, drive prefixes, control characters,
-/// and reserved internal files (`blobs/`, `penta.yaml`, `.penta-vault*`, `*.db*`, `*.sqlite*`).
+/// and reserved internal files (`blobs/`, `penta.yaml`, `.penta-vault*`, `.penta-writer*`, `*.db*`, `*.sqlite*`).
 pub fn validate_workspace_user_rel_path(rel_path: &str) -> Result<PathBuf, String> {
     if rel_path.is_empty() {
         return Err("Refused empty workspace path.".to_string());

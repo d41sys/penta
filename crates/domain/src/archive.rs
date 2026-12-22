@@ -13,6 +13,8 @@ use flate2::{Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::blobs::BlobStore;
+
 /// Expected `manifest.json` schema identifier.
 pub const EXPECTED_ARCHIVE_SCHEMA: &str = "penta.archive.v1";
 
@@ -24,6 +26,8 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 
 /// Maximum decompressed byte size of a single archived file (64 MiB).
 pub const MAX_SINGLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+// Every blob the store takes can be restored from an archive.
+const _: () = assert!(MAX_SINGLE_FILE_BYTES >= crate::blobs::MAX_BODY_BYTES as u64);
 
 /// Maximum cumulative decompressed bytes across an entire archive (256 MiB).
 pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
@@ -148,6 +152,9 @@ pub fn export_workspace_archive(
     // tells which blobs are live, so all are.
     let mut referenced: Option<HashSet<String>> = None;
 
+    let blobs_dir = workspace_dir.join("blobs");
+    let blobs = BlobStore::at(&blobs_dir);
+
     for name in ["workspace.sqlite", "workspace.db", "notes.md", "penta.yaml"] {
         let full = workspace_dir.join(name);
         if is_regular_non_symlink_file(&full) {
@@ -158,7 +165,7 @@ pub fn export_workspace_archive(
                     let snapshot = snapshot_sqlite(&full, &mut snapshots)?;
                     referenced
                         .get_or_insert_with(HashSet::new)
-                        .extend(referenced_blobs(&snapshot)?);
+                        .extend(referenced_blobs(&snapshot, &blobs)?);
                     snapshot
                 } else {
                     full
@@ -169,7 +176,6 @@ pub fn export_workspace_archive(
         }
     }
 
-    let blobs_dir = workspace_dir.join("blobs");
     if is_real_non_symlink_dir(&blobs_dir) {
         for pref in fs::read_dir(&blobs_dir)?.flatten() {
             let p_path = pref.path();
@@ -345,14 +351,14 @@ fn snapshot_sqlite(db: &Path, snapshots: &mut Snapshots) -> Result<PathBuf, Arch
     Ok(snapshot)
 }
 
-/// The blob hashes the database at `db` names, read without changing it.
-fn referenced_blobs(db: &Path) -> Result<HashSet<String>, ArchiveError> {
+/// The blob hashes the database at `db` needs, read without changing it.
+fn referenced_blobs(db: &Path, blobs: &BlobStore) -> Result<HashSet<String>, ArchiveError> {
     let conn = rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| io::Error::other(format!("cannot read {}: {e}", db.display())))?;
-    crate::store::referenced_blob_hashes_in(&conn)
+    crate::store::referenced_blob_hashes_in(&conn, blobs)
         .map_err(|e| io::Error::other(format!("cannot read {}: {e}", db.display())).into())
 }
 

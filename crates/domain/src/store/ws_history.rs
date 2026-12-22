@@ -407,6 +407,8 @@ impl WorkspaceStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tx = conn.transaction()?;
+            // Before any row goes: what proofs keep must be known.
+            super::proof_observations(&tx, blobs)?;
             let mut deleted = 0;
             for &id in ids {
                 tx.execute(

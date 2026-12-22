@@ -57,6 +57,10 @@ impl InFlightSlot {
         let body = Bytes::copy_from_slice(start.body);
         // Pinned from writing the body until the pending row names it.
         let blob_pin = domain::blobs::pin();
+        let (request_blob_hash, unstored) = match maybe_store_blob(state, &body, &blob_pin) {
+            Ok(hash) => (hash, String::new()),
+            Err(err) => (None, format!("request body not stored: {err}")),
+        };
         let record = TrafficRecord {
             id: 0,
             timestamp_ms: now_ms(),
@@ -64,7 +68,7 @@ impl InFlightSlot {
             host: start.host_port.to_string(),
             path: start.path_and_query.to_string(),
             status_code: 0,
-            request_blob_hash: maybe_store_blob(state, &body, &blob_pin),
+            request_blob_hash,
             response_blob_hash: None,
             request_headers_json: start.headers.to_json(),
             response_headers_json: HeaderList::new().to_json(),
@@ -72,7 +76,7 @@ impl InFlightSlot {
             tool: start.tool,
             http_version: start.http_version.to_string(),
             state: TrafficState::Pending,
-            state_reason: String::new(),
+            state_reason: unstored.clone(),
         };
         let req_text = encoding::decode_body_for_text(
             start.headers.get_joined("content-encoding").as_deref(),
@@ -109,6 +113,7 @@ impl InFlightSlot {
             traffic_id,
             started: Instant::now(),
             finished: false,
+            unstored,
         });
     }
 
@@ -147,6 +152,8 @@ pub(crate) struct InFlight {
     traffic_id: i64,
     started: Instant,
     finished: bool,
+    /// Why the request body is missing from the pending row; empty when it is there.
+    unstored: String,
 }
 
 /// What became of a pending row the finished exchange was written to.
@@ -200,7 +207,9 @@ impl InFlight {
         } else {
             format!("request dropped at Intercept: {}", reason.trim())
         };
-        let Ok(Some(row)) = self.finish_row(TrafficState::Dropped, &reason) else {
+        let Ok(Some(row)) =
+            self.finish_row(TrafficState::Dropped, &self.reason_with_unstored(&reason))
+        else {
             return;
         };
         self.state.bus.publish_with_payload(
@@ -228,7 +237,17 @@ impl InFlight {
         self.fail_row(reason);
     }
 
+    /// `reason`, and that the row has no request body when it could not be stored.
+    fn reason_with_unstored(&self, reason: &str) -> String {
+        if self.unstored.is_empty() {
+            reason.to_string()
+        } else {
+            format!("{reason}; {}", self.unstored)
+        }
+    }
+
     fn fail_row(&self, reason: &str) {
+        let reason = &self.reason_with_unstored(reason);
         let Ok(Some(row)) = self.finish_row(TrafficState::Failed, reason) else {
             return;
         };

@@ -2,7 +2,7 @@
 
 Penta is a security workbench for macOS, Windows and Linux, written in Rust. It has a desktop app drawn with the Weft UI framework, a command line, a session daemon, and a scoped intercepting proxy at the center. Network, file and shell access go through one policy crate, `crates/policy`. It is licensed Apache-2.0 and meant for authorized security testing, research and teaching ([`LICENSE`](LICENSE)).
 
-This page lists what Penta does, with a pointer to the code that backs each claim. How to build and check the repo is in [`AGENTS.md`](AGENTS.md); crate boundaries are in [`CONTRIBUTING.md`](CONTRIBUTING.md). What changed on this branch is in [`CHANGELOG.md`](CHANGELOG.md). The version is `0.1.0-alpha.1`.
+This page lists what Penta does, with a pointer to the code that backs each claim. How to build and check the repo is in [`AGENTS.md`](AGENTS.md); crate boundaries are in [`CONTRIBUTING.md`](CONTRIBUTING.md). What changed on this branch is in [`CHANGELOG.md`](CHANGELOG.md). The version is `0.1.0`.
 
 ## Contents
 
@@ -213,6 +213,8 @@ The app is [`apps/desktop`](apps/desktop/src/main.rs), crate name `penta`. The d
 
 [`apps/cli/src/main.rs`](apps/cli/src/main.rs), run as `cargo run -p cli -- --help`. Subcommands:
 
+- **One writer.** The desktop app and the commands that change a workspace lock it; a second writer is refused and told who holds it. Reading commands open the database read-only, and the daemon, which does not write the workspace, runs beside the writer ([`crates/policy/src/workspace_writer.rs`](crates/policy/src/workspace_writer.rs), [`apps/cli/src/main.rs`](apps/cli/src/main.rs)).
+- **Storage safety.** A database that fails SQLite's quick check is not opened, bodies up to 32 MiB are kept, one that cannot be stored is reported, `storage.max_blob_bytes` in `penta.yaml` limits the blob store, and cleanup and archives keep the bodies a proof names ([`crates/domain/src/store.rs`](crates/domain/src/store.rs), [`crates/domain/src/blobs.rs`](crates/domain/src/blobs.rs)).
 - **Workspace.** `init` (with `--passive-only` to write the safety lock), `doctor`, `storage` (purge, gc), `archive` (export, verify, restore), `verify-integrity`, `search`, `search-files`.
 - **Traffic.** `proxy`, `replay`, `import-har`, `export-openapi`, `export` (md, sarif, html, json, csv, har), with a severity gate for CI.
 - **Findings.** `retest`, `ingest` (nmap, nuclei, httpx, ffuf), `ingest-capture` (pcap, BLE, CAN, Modbus, crash traces), `gate`.

@@ -371,12 +371,21 @@ fn with_frame(
     });
 }
 
-/// A frame's payload as text: its UTF-8, or its hex dump.
-fn payload_text(d: &WsFrameDetail) -> String {
-    d.payload
-        .as_ref()
-        .map(|p| p.text.clone().unwrap_or_else(|| p.dump.clone()))
-        .unwrap_or_default()
+/// A payload as text: its UTF-8, or its hex dump.
+fn payload_text(p: &WsPayload) -> String {
+    p.text.clone().unwrap_or_else(|| p.dump.clone())
+}
+
+/// Frame `d`'s payload as text given to `then`, or a toast when it is not stored.
+fn with_payload_text(app: &mut App, d: &WsFrameDetail, then: impl FnOnce(&mut App, String)) {
+    match &d.payload {
+        Some(p) => then(app, payload_text(p)),
+        None => app.toast(Tone::Danger, unstored(d.frame.id)),
+    }
+}
+
+fn unstored(id: i64) -> String {
+    format!("The payload of frame #{id} is not stored.")
 }
 
 /// Send frame `id`'s payload to Comparer or Decoder.
@@ -391,8 +400,10 @@ fn send_payload(app: &mut App, id: i64, to: Pane) {
         .map(|c| c.url.clone())
         .unwrap_or_default();
     with_frame(app, id, move |app, act, d| {
-        let msg = Message::from_raw(&url, payload_text(&d), None, SOURCE);
-        message::send(app, act, to, &msg, Part::Request);
+        with_payload_text(app, &d, |app, text| {
+            let msg = Message::from_raw(&url, text, None, SOURCE);
+            message::send(app, act, to, &msg, Part::Request);
+        });
     });
 }
 
@@ -482,8 +493,11 @@ fn frame_menu(app: &App) -> Vec<MenuOption<App>> {
             .on_press(move |s: &mut App, _| {
                 let Some(conn_id) = conn_id else { return };
                 with_frame(s, id, move |s, _, d| {
-                    let frame = d.payload.map(|p| (d.frame.opcode.clone(), p));
-                    resend(s, conn_id, frame);
+                    let Some(payload) = d.payload else {
+                        s.toast(Tone::Danger, unstored(id));
+                        return;
+                    };
+                    resend(s, conn_id, Some((d.frame.opcode, payload)));
                 });
             }),
         MenuOption::new("Send to Comparer")
@@ -510,7 +524,9 @@ fn frame_menu(app: &App) -> Vec<MenuOption<App>> {
         MenuOption::new("Highlight").submenu(colors),
         MenuOption::separator(),
         MenuOption::new("Copy").on_press(move |s: &mut App, _| {
-            with_frame(s, id, |_, act, d| act.copy(payload_text(&d)));
+            with_frame(s, id, |s, act, d| {
+                with_payload_text(s, &d, |_, text| act.copy(text));
+            });
         }),
         MenuOption::new("Copy URL")
             .disabled(url.is_none())
@@ -1043,7 +1059,7 @@ fn payload(app: &App, cx: &Cx) -> El<App> {
         return empty(
             "websockets-detail-missing",
             "Payload not stored",
-            "The payload of this frame is no longer stored.",
+            "The payload of this frame is not stored.",
             cx,
         );
     };
@@ -1202,8 +1218,8 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                 set_wrap(s, on);
             },
         ));
-        if let Some(detail) = &s.detail {
-            let text = payload_text(detail);
+        if let Some(payload) = s.detail.as_ref().and_then(|d| d.payload.as_deref()) {
+            let text = payload_text(payload);
             actions.push(
                 ui::icon_button(cx, "websockets-frame-copy", "Copy payload", Builtin::Copy)
                     .on_press(move |s: &mut App, act| {

@@ -240,8 +240,8 @@ pub async fn send_group(
             raced.sort_by_key(|o| o.index);
             let mut out = Vec::with_capacity(raced.len());
             for o in raced {
-                let (Some(req), Some(status_code), Some(traffic_id)) =
-                    (requests.get(o.index), o.status_code, o.traffic_id)
+                let (Some(req), Some(status_code), Some(traffic_id), None) =
+                    (requests.get(o.index), o.status_code, o.traffic_id, &o.error)
                 else {
                     out.push(GroupSendOutcome::failed(
                         o.index,

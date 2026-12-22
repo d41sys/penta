@@ -1907,7 +1907,7 @@ mod tests {
             .and_then(|f| f.set_modified(written))
             .expect("backdate orphan");
         let gate = domain::blobs::removal_gate();
-        let referenced = store.referenced_blob_hashes().expect("refs");
+        let referenced = store.referenced_blob_hashes(&blobs).expect("refs");
         let gc = blobs
             .gc_unreferenced(&referenced, gate.release())
             .expect("gc");

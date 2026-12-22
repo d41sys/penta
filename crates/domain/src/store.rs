@@ -734,6 +734,82 @@ const BLOB_REFERENCES: [(&str, &str); 7] = [
     ("organizer_items", "response_blob_hash"),
 ];
 
+/// Refuse a database whose pages or write-ahead log do not add up (`PRAGMA quick_check`).
+fn check_integrity(conn: &Connection) -> Result<(), StoreError> {
+    let verdict: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(|e| StoreError::Damaged(e.to_string()))?;
+    if verdict.eq_ignore_ascii_case("ok") {
+        Ok(())
+    } else {
+        Err(StoreError::Damaged(verdict))
+    }
+}
+
+/// The blob a verified finding's replay row names: the hashes of the observations that prove it.
+/// Those blobs are referenced for as long as the row names the manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofManifest {
+    pub attack: String,
+    pub control: Option<String>,
+    pub replay: Option<String>,
+}
+
+/// The observations the evidence blob `hash` names: none when it is not a proof manifest.
+fn manifest_children(
+    blobs: &crate::blobs::BlobStore,
+    hash: &str,
+) -> Result<impl Iterator<Item = String> + use<>, crate::blobs::BlobError> {
+    let manifest = match blobs.get(hash) {
+        Ok(bytes) => serde_json::from_slice::<ProofManifest>(&bytes).ok(),
+        // Not a blob name, so no blob.
+        Err(crate::blobs::BlobError::InvalidHash(_)) => None,
+        Err(err) => return Err(err),
+    };
+    Ok(manifest
+        .into_iter()
+        .flat_map(|m| [Some(m.attack), m.control, m.replay])
+        .flatten())
+}
+
+/// The observations named by the proof manifests among the replay rows. A manifest that cannot
+/// be read is an error: what reads this removes or drops what it misses. A deletion asks before
+/// it deletes a row, so that error leaves everything in place.
+fn proof_observations(
+    conn: &Connection,
+    blobs: &crate::blobs::BlobStore,
+) -> Result<Vec<String>, StoreError> {
+    let mut out = Vec::new();
+    for hash in evidence_hashes(conn)? {
+        match manifest_children(blobs, &hash) {
+            Ok(children) => out.extend(children),
+            Err(source) => {
+                let finding = conn.query_row(
+                    "SELECT finding_id FROM poc_replays WHERE evidence_blob_hash = ?1 LIMIT 1",
+                    [&hash],
+                    |row| row.get(0),
+                )?;
+                return Err(StoreError::ProofManifest {
+                    hash,
+                    finding,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The blobs the replay rows name.
+fn evidence_hashes(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(&blob_reference_query(("poc_replays", "evidence_blob_hash")))?;
+    let hashes = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(hashes)
+}
+
 /// The query listing every hash `table.column` names.
 fn blob_reference_query((table, column): (&str, &str)) -> String {
     format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL")
@@ -759,6 +835,23 @@ pub enum StoreError {
     InvalidInput(String),
     #[error("invalid hypothesis transition: {0}")]
     InvalidHypothesisTransition(String),
+    #[error(
+        "workspace database failed its integrity check: {0}. Restore the workspace from an \
+         archive, or run `penta doctor` for details"
+    )]
+    Damaged(String),
+    #[error("workspace database needs an upgrade: open it once with a command that writes")]
+    NeedsUpgrade,
+    #[error(
+        "proof manifest {hash} cannot be read, so the blobs it names are unknown and nothing was \
+         removed: {source}. Restore that file under blobs/ from a workspace archive, or delete \
+         the finding {finding} that holds it"
+    )]
+    ProofManifest {
+        hash: String,
+        finding: String,
+        source: crate::blobs::BlobError,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1129,6 +1222,45 @@ impl WorkspaceStore {
         Ok(store)
     }
 
+    /// Open an existing database without changing it, for a process that only reads beside the
+    /// workspace's writer.
+    ///
+    /// # Errors
+    /// [`StoreError::NeedsUpgrade`] when a migration is missing.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Self::read_only_connection(path)?;
+        check_integrity(&conn)?;
+        {
+            let mut applied = conn.prepare("SELECT 1 FROM schema_migrations WHERE name = ?1")?;
+            for (name, _) in MIGRATIONS {
+                if !applied.exists([name])? {
+                    return Err(StoreError::NeedsUpgrade);
+                }
+            }
+        }
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// One value of the workspace's key-value table, read without checking or changing the
+    /// database: for a glance at a workspace that is not being opened.
+    pub fn peek_kv(path: impl AsRef<Path>, key: &str) -> Result<Option<String>, StoreError> {
+        Self {
+            conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
+        }
+        .get_kv(key)
+    }
+
+    fn read_only_connection(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        Ok(conn)
+    }
+
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         Self::configure_and_migrate(conn)
@@ -1142,6 +1274,7 @@ impl WorkspaceStore {
              PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
+        check_integrity(&conn)?;
 
         conn.execute_batch(MIGRATION_LEDGER_SQL)?;
         for &(name, sql) in MIGRATIONS {
@@ -1800,6 +1933,16 @@ impl WorkspaceStore {
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
                 let hash = row?;
+                checked += 1;
+                if blobs.get(&hash).is_err() {
+                    missing_or_corrupt.push(hash);
+                }
+            }
+        }
+
+        for manifest in evidence_hashes(&conn)? {
+            // One that cannot be read is listed by the pass above.
+            for hash in manifest_children(blobs, &manifest).into_iter().flatten() {
                 checked += 1;
                 if blobs.get(&hash).is_err() {
                     missing_or_corrupt.push(hash);
@@ -3994,6 +4137,8 @@ impl WorkspaceStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tx = conn.transaction()?;
+            // Before any row goes: what proofs keep must be known.
+            proof_observations(&tx, blobs)?;
             ensure_deletion_tables(&tx)?;
             tx.execute("DELETE FROM temp.doomed_traffic", [])?;
             choose(&tx)?;
@@ -4077,7 +4222,7 @@ impl WorkspaceStore {
                 stmt.query_map([], |row| row.get(0))?
                     .collect::<Result<_, _>>()?
             };
-            let orphaned = orphaned_blobs(&tx)?;
+            let orphaned = orphaned_blobs(&tx, blobs)?;
             // A hash a row names again needs no removal; the others leave the queue only once
             // their file is gone (below), so a crash or a failed removal retries them.
             let mut settle = tx.prepare("DELETE FROM blob_removal_retries WHERE hash = ?1")?;
@@ -4181,12 +4326,17 @@ impl WorkspaceStore {
         Ok(changed > 0)
     }
 
-    pub fn referenced_blob_hashes(&self) -> Result<HashSet<String>, StoreError> {
+    /// Every blob the workspace still needs: those rows name and those their proof manifests
+    /// (read from `blobs`) name.
+    pub fn referenced_blob_hashes(
+        &self,
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<HashSet<String>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        referenced_blob_hashes_in(&conn)
+        referenced_blob_hashes_in(&conn, blobs)
     }
 
     pub fn compact_storage(&self) -> Result<(), StoreError> {
@@ -4223,10 +4373,14 @@ const KEPT_TRAFFIC_QUERIES: [(KeptReason, &str); 3] = [
     ),
 ];
 
-/// Every blob hash the database behind `conn` names. A referencing table that cannot be read
+/// Every blob hash the database behind `conn` names, directly or through a proof manifest in
+/// `blobs`. A referencing table that cannot be read
 /// is an error, never an empty answer: what reads this removes or drops what it misses.
-pub(crate) fn referenced_blob_hashes_in(conn: &Connection) -> Result<HashSet<String>, StoreError> {
-    let mut set = HashSet::new();
+pub(crate) fn referenced_blob_hashes_in(
+    conn: &Connection,
+    blobs: &crate::blobs::BlobStore,
+) -> Result<HashSet<String>, StoreError> {
+    let mut set: HashSet<String> = proof_observations(conn, blobs)?.into_iter().collect();
     for reference in BLOB_REFERENCES {
         let mut stmt = conn.prepare(&blob_reference_query(reference))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -4290,7 +4444,21 @@ fn remove_blobs(
 
 /// The hashes in `temp.held_blobs` that no stored row references any more, sorted, leaving
 /// the table empty: one indexed `EXISTS` pass per referencing column.
-fn orphaned_blobs(tx: &rusqlite::Transaction<'_>) -> Result<Vec<String>, StoreError> {
+fn orphaned_blobs(
+    tx: &rusqlite::Transaction<'_>,
+    blobs: &crate::blobs::BlobStore,
+) -> Result<Vec<String>, StoreError> {
+    let held: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM temp.held_blobs)", [], |r| {
+        r.get(0)
+    })?;
+    if !held {
+        return Ok(Vec::new());
+    }
+    let mut observed = tx.prepare("DELETE FROM temp.held_blobs WHERE h = ?1")?;
+    for hash in proof_observations(tx, blobs)? {
+        observed.execute([hash])?;
+    }
+    drop(observed);
     for (table, column) in BLOB_REFERENCES {
         tx.execute(
             &format!(

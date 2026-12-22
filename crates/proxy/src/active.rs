@@ -20,7 +20,7 @@ use crate::audit_config::{
     NoiseDecision,
 };
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
 use crate::suite::ToolSource;
 use crate::templates::{ActiveScope, AuditTemplate, evaluate_yaml_template};
 
@@ -739,6 +739,8 @@ pub(crate) struct Scan<'a, 'c> {
     budget: usize,
     pub(crate) sent: usize,
     pub(crate) exhausted: bool,
+    /// Why an exchange that was sent is missing from History; nothing more is sent after it.
+    pub(crate) unrecorded: Option<String>,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -753,12 +755,21 @@ impl<'a, 'c> Scan<'a, 'c> {
             budget,
             sent: 0,
             exhausted: false,
+            unrecorded: None,
         }
     }
 }
 
 impl Scan<'_, '_> {
+    /// No further request goes out: the budget is spent or History is failing.
+    pub(crate) const fn halted(&self) -> bool {
+        self.exhausted || self.unrecorded.is_some()
+    }
+
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
+        if self.unrecorded.is_some() {
+            return None;
+        }
         if self.sent >= self.budget {
             self.exhausted = true;
             return None;
@@ -791,9 +802,15 @@ impl Scan<'_, '_> {
             tool_source: ToolSource::Scanner,
             ..ReplayOptions::default()
         };
-        let resp = replay_with_options(&replay, self.ctx.policy, self.ctx.store, options)
-            .await
-            .ok()?;
+        let resp =
+            match replay_with_options(&replay, self.ctx.policy, self.ctx.store, options).await {
+                Ok(resp) => resp,
+                Err(err @ ReplayError::Unrecorded { .. }) => {
+                    self.unrecorded = Some(err.to_string());
+                    return None;
+                }
+                Err(_) => return None,
+            };
         if let Some(host) = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
@@ -1612,7 +1629,10 @@ pub async fn test_custom_check(
     }
     let mut scan = Scan::new(ctx, control, 500);
     let Some(base) = scan.baseline(req).await else {
-        report.error = Some("The baseline request failed or is out of scope".into());
+        report.error = Some(
+            scan.unrecorded
+                .unwrap_or_else(|| "The baseline request failed or is out of scope".into()),
+        );
         return report;
     };
     report.baseline_status = Some(base.probe.status);
@@ -1627,7 +1647,7 @@ pub async fn test_custom_check(
             .collect()
     };
     for point in points {
-        if control.is_stopped() || scan.exhausted {
+        if control.is_stopped() || scan.halted() {
             break;
         }
         if let Some((found, point)) = custom_check(
@@ -1646,6 +1666,7 @@ pub async fn test_custom_check(
         }
     }
     report.requests_sent = scan.sent;
+    report.error = scan.unrecorded;
     report
 }
 
@@ -1771,7 +1792,7 @@ where
     let mut seen_requests = std::collections::BTreeSet::new();
 
     'items: for (index, req) in requests.iter().enumerate() {
-        if control.is_stopped() || scan.exhausted {
+        if control.is_stopped() || scan.halted() {
             break;
         }
         // Identical method + URL + body is audited once.
@@ -1829,7 +1850,7 @@ where
         }
         for point in &points {
             for &check in &checks {
-                if control.is_stopped() || scan.exhausted {
+                if control.is_stopped() || scan.halted() {
                     break 'items;
                 }
                 if let Some(found) =
@@ -1849,7 +1870,7 @@ where
                 .iter()
                 .filter(|t| scope_of(t) == ActiveScope::InsertionPoint)
             {
-                if control.is_stopped() || scan.exhausted {
+                if control.is_stopped() || scan.halted() {
                     break 'items;
                 }
                 if let Some((found, point)) =
@@ -1920,6 +1941,7 @@ where
     }
 
     report.requests_sent = scan.sent;
+    report.error = scan.unrecorded;
     report.suppressed_issues = noise.total_suppressed();
     report.stopped = control.is_stopped();
     on_event(AuditEvent::Progress {

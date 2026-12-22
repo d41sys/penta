@@ -186,10 +186,14 @@ pub async fn run_race_burst_with_config(
                 },
                 Ok(Err(err)) => RaceAttemptOutcome {
                     index: idx,
-                    status_code: 0,
+                    // A request that was answered keeps its status and row.
+                    status_code: match &err {
+                        ReplayError::Unrecorded { status_code, .. } => *status_code,
+                        _ => 0,
+                    },
                     body_len: 0,
                     duration_ms: u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(0),
-                    traffic_id: 0,
+                    traffic_id: err.traffic_id().unwrap_or(0),
                     error: Some(err.to_string()),
                     timed_out: false,
                 },
@@ -232,7 +236,8 @@ pub async fn run_race_burst_with_config(
             if outcome.timed_out {
                 timeout_count += 1;
             }
-        } else {
+        }
+        if outcome.status_code != 0 {
             *histogram.entry(outcome.status_code).or_insert(0) += 1;
             if (200..300).contains(&outcome.status_code) {
                 success_2xx_count += 1;
@@ -425,7 +430,7 @@ pub async fn run_last_byte_race(
         let outcome = match resp {
             Ok(resp) => {
                 *status_histogram.entry(resp.status).or_default() += 1;
-                let traffic_id = record_exchange(
+                let recorded = record_exchange(
                     store,
                     blobs,
                     bus,
@@ -434,15 +439,18 @@ pub async fn run_last_byte_race(
                     req,
                     &resp,
                     response_ms,
-                )
-                .ok();
+                );
+                let (traffic_id, error) = match recorded {
+                    Ok(id) => (Some(id), None),
+                    Err(err) => (err.traffic_id(), Some(err.to_string())),
+                };
                 LastByteOutcome {
                     index,
                     status_code: Some(resp.status),
                     body_len: resp.body.len(),
                     traffic_id,
                     response_ms,
-                    error: None,
+                    error,
                 }
             }
             Err(err) => LastByteOutcome {

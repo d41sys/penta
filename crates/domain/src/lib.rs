@@ -53,7 +53,7 @@ pub use app_log::{
 };
 pub use archive::{
     ArchiveError, ArchiveManifest, ArchiveSummary, export_workspace_archive,
-    restore_workspace_archive,
+    restore_workspace_archive, verify_workspace_archive,
 };
 pub use binary_diff::{
     BinaryDiffReport, CorpusPivotIndex, DiffStatus, MAX_CORPUS_SAMPLES, MAX_DIFF_ITEMS,
@@ -202,7 +202,7 @@ pub use store::{
     LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
-    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,
+    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord, ProofManifest,
     ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, ProxyPoolRecord,
     RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
     SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
@@ -233,8 +233,8 @@ pub use wasm_re::{
     classify_wasm_import, read_sleb128_i32, read_sleb128_i64, read_uleb128_u32, read_uleb128_u64,
 };
 pub use workspace::{
-    WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
-    export_finding_markdown_redacted, init_workspace, load_manifest,
+    WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, WorkspaceStorageConfig,
+    export_finding_markdown, export_finding_markdown_redacted, init_workspace, load_manifest,
 };
 
 #[cfg(test)]

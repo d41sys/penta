@@ -705,7 +705,14 @@ fn session_mcp_servers(
         );
     };
     match penta_mcp_server(&cli, &host.workspace_dir, Some(&host.folder), proxy_url) {
-        Ok(server) => (vec![server], None),
+        Ok(mut server) => {
+            // It writes this workspace under the app's lock.
+            server.env.insert(
+                policy::WRITER_OWNER_ENV.to_string(),
+                host.writer.delegation_token().to_string(),
+            );
+            (vec![server], None)
+        }
         Err(why) => (Vec::new(), Some(why)),
     }
 }

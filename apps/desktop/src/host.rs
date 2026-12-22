@@ -21,7 +21,7 @@ use domain::{
     WorkspaceLayout, WorkspaceStore, init_workspace, load_manifest,
 };
 use lab::RunningLab;
-use policy::{EgressPacer, NoiseProfile, ScopePolicy, ScopeRule};
+use policy::{EgressPacer, NoiseProfile, ScopePolicy, ScopeRule, WorkspaceWriter};
 use proxy::oast_dns::RunningDnsCatcher;
 use proxy::oast_smtp::RunningSmtpCatcher;
 use proxy::replay::{
@@ -59,6 +59,8 @@ pub struct Host {
     pub(crate) name: String,
     pub(crate) folder: PathBuf,
     pub(crate) workspace_dir: PathBuf,
+    /// Held while this app may write the workspace: one process does at a time.
+    pub(crate) writer: WorkspaceWriter,
     pub(crate) store: WorkspaceStore,
     pub(crate) blobs: BlobStore,
     pub(crate) bus: EventBus,
@@ -158,6 +160,8 @@ impl Host {
     /// Open (creating its data if needed) the workspace of `folder`, as `DesktopWorkspace::open`.
     pub fn open(folder: &Path) -> Result<Host, String> {
         let (name, data_dir) = resolve_data_dir(folder)?;
+        let writer = policy::lock_workspace_writer(&data_dir, "the Penta desktop app", None)
+            .map_err(|e| e.to_string())?;
         let layout = WorkspaceLayout::from_root(&data_dir);
         let legacy_db = data_dir.join("workspace.db");
         let db_file = if legacy_db.exists() || !layout.config_file.exists() {
@@ -168,7 +172,7 @@ impl Host {
         let store = WorkspaceStore::open(db_file)
             .map_err(|err| format!("Cannot open workspace database: {err}"))?;
         let _ = store.interrupt_pending_traffic();
-        let blobs = BlobStore::open(&layout.blobs_dir)
+        let blobs = BlobStore::for_workspace(&layout)
             .map_err(|err| format!("Cannot open workspace blob store: {err}"))?;
         // Bodies deleted traffic left behind (kept while just written, or a removal the last
         // session did not finish) go now; one that fails stays for the next deletion or clean-up.
@@ -192,6 +196,7 @@ impl Host {
             name,
             folder: folder.to_path_buf(),
             workspace_dir: data_dir,
+            writer,
             store,
             blobs,
             bus: EventBus::new(),
@@ -1255,5 +1260,30 @@ mod unapplied_tests {
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workspace_another_process_writes_does_not_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let data = folder.path().join(".penta").join("workspace");
+        std::fs::create_dir_all(&data).unwrap();
+        // A lock taken on its own handle is another process's lock to this one.
+        let held = std::fs::File::create(data.join(".penta-writer.lock")).unwrap();
+        held.lock().unwrap();
+        std::fs::write(
+            data.join(".penta-writer.holder"),
+            "penta import-har\n41\nt\n",
+        )
+        .unwrap();
+        let refused = Host::open(folder.path()).err().unwrap_or_default();
+        assert!(
+            refused.contains("already open for writing by penta import-har (pid 41)"),
+            "{refused}"
+        );
+        drop(held);
+        // The same app may open its own workspace again, as when switching back to it.
+        let first = Host::open(folder.path()).unwrap();
+        let again = Host::open(folder.path()).unwrap();
+        drop((first, again));
     }
 }

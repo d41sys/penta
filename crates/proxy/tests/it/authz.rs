@@ -106,7 +106,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         ctx,
         &control,
     )
-    .await
+    .await?
     .ok_or("order check produced no result")?;
     let verdicts: Vec<_> = result
         .variants
@@ -135,7 +135,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         ctx,
         &control,
     )
-    .await
+    .await?
     .ok_or("stats check produced no result")?;
     assert_eq!(result.worst(), Some(AuthzVerdict::Enforced));
 
@@ -162,7 +162,7 @@ async fn idor_is_flagged_and_role_checks_count_as_enforced() -> TestResult {
         ctx,
         &control,
     )
-    .await;
+    .await?;
     assert!(skipped.is_none(), "unsafe methods are skipped by default");
     Ok(())
 }

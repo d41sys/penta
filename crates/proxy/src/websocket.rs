@@ -465,6 +465,7 @@ pub struct WsFrameOwner {
 pub(crate) fn record_ws_notice(
     store: &WorkspaceStore,
     blobs: &BlobStore,
+    bus: &EventBus,
     owner: WsFrameOwner,
     direction: &str,
     text: &str,
@@ -478,11 +479,38 @@ pub(crate) fn record_ws_notice(
         direction: direction.to_string(),
         opcode: WS_NOTICE_OPCODE.to_string(),
         payload_preview: text.chars().take(240).collect(),
-        payload_blob_hash: blobs.put(text.as_bytes(), &pin).ok(),
+        payload_blob_hash: put_ws_payload(blobs, bus, direction, text.as_bytes(), &pin),
         connection_id: owner.connection_id,
         payload_len: i64::try_from(text.len()).ok(),
         edited: false,
     });
+}
+
+/// Store a frame's payload; `None` when it is empty or could not be stored. The frame is then
+/// listed with its preview, and the log says why it has no payload.
+fn put_ws_payload(
+    blobs: &BlobStore,
+    bus: &EventBus,
+    direction: &str,
+    payload: &[u8],
+    pin: &domain::blobs::BlobPin,
+) -> Option<String> {
+    if payload.is_empty() {
+        return None;
+    }
+    blobs
+        .put(payload, pin)
+        .map_err(|err| {
+            bus.publish(
+                Actor::System,
+                EventKind::AssetUpdated,
+                format!(
+                    "WS {direction} payload of {} bytes not stored: {err}",
+                    payload.len()
+                ),
+            );
+        })
+        .ok()
 }
 
 /// Persist one WebSocket message into SQLite + BLAKE3 blobs and announce it on the `EventBus`.
@@ -500,11 +528,7 @@ pub fn record_ws_frame(
     let preview: String = String::from_utf8_lossy(payload).chars().take(240).collect();
     // Pinned from writing the payload until the row names it (see `domain::blobs::pin`).
     let blob_pin = domain::blobs::pin();
-    let blob_hash = if payload.is_empty() {
-        None
-    } else {
-        blobs.put(payload, &blob_pin).ok()
-    };
+    let blob_hash = put_ws_payload(blobs, bus, direction.as_str(), payload, &blob_pin);
     let label = opcode_label(opcode);
     let rec = WebSocketFrameRecord {
         id: 0,
@@ -1160,6 +1184,7 @@ impl PumpState {
             record_ws_notice(
                 &self.ctx.store,
                 &self.ctx.blobs,
+                &self.ctx.bus,
                 self.owner,
                 self.direction.as_str(),
                 &text,
@@ -1387,6 +1412,31 @@ mod tests {
             Err(WsDecodeError::MessageTooLarge { len: 11, limit: 10 })
         );
         assert!(bounded.is_poisoned());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_notice_whose_payload_cannot_be_stored_says_so() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("penta-wsnotice-{}", std::process::id()));
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        std::fs::set_permissions(dir.join("blobs"), std::fs::Permissions::from_mode(0o500))?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+        let owner = WsFrameOwner {
+            connection_id: None,
+            traffic_id: None,
+        };
+        record_ws_notice(&store, &blobs, &bus, owner, "client_to_server", "stopped");
+        std::fs::set_permissions(dir.join("blobs"), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::remove_dir_all(&dir)?;
+        let said = bus.snapshot();
+        assert!(
+            said.iter()
+                .any(|e| e.summary.contains("payload of 7 bytes not stored")),
+            "{said:?}"
+        );
         Ok(())
     }
 }

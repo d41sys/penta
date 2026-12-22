@@ -8,7 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use domain::{
-    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, WorkspaceStore,
+    Actor, BlobError, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme,
+    WorkspaceStore,
 };
 use http_body_util::Full;
 use hyper::Request;
@@ -44,6 +45,27 @@ pub enum ReplayError {
     Transport(String),
     #[error("workspace store error: {0}")]
     Store(String),
+    /// The request reached the server, so it must not be sent again, but History does not hold
+    /// the whole exchange. `traffic_id` is the row marked failed, when one could be written.
+    #[error(
+        "the request was sent (HTTP {status_code}), but History could not record it in full: {reason}"
+    )]
+    Unrecorded {
+        status_code: u16,
+        traffic_id: Option<i64>,
+        reason: String,
+    },
+}
+
+impl ReplayError {
+    /// The History row of a request that was sent, when this error left one.
+    #[must_use]
+    pub const fn traffic_id(&self) -> Option<i64> {
+        match self {
+            Self::Unrecorded { traffic_id, .. } => *traffic_id,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,7 +663,7 @@ pub(crate) async fn replay_once(
             crate::read_incoming_body_bounded(
                 &resp_parts.headers,
                 resp_body,
-                crate::MAX_PROXY_BODY_BYTES,
+                domain::blobs::MAX_BODY_BYTES,
             ),
         )
         .await
@@ -717,23 +739,6 @@ pub(crate) async fn replay_once(
     }
 
     // Store ONLY the un-injected (placeholder-preserving) request headers & body in blobs/SQLite
-    // Pinned from writing the bodies until the row names them (see `domain::blobs::pin`).
-    let blob_pin = domain::blobs::pin();
-    let req_hash = if working_body.is_empty() {
-        None
-    } else {
-        options
-            .blobs
-            .and_then(|b| b.put(&working_body, &blob_pin).ok())
-    };
-    let resp_hash = if resp_bytes.is_empty() {
-        None
-    } else {
-        options
-            .blobs
-            .and_then(|b| b.put(&resp_bytes, &blob_pin).ok())
-    };
-
     let record = TrafficRecord {
         id: 0,
         timestamp_ms: ts_ms,
@@ -741,8 +746,8 @@ pub(crate) async fn replay_once(
         host: host_port.clone(),
         path: stored_path_and_query.clone(),
         status_code,
-        request_blob_hash: req_hash,
-        response_blob_hash: resp_hash,
+        request_blob_hash: None,
+        response_blob_hash: None,
         request_headers_json: working_headers.to_json(),
         response_headers_json: resp_headers.to_json(),
         scheme: TrafficScheme::from_scheme(&scheme),
@@ -755,14 +760,15 @@ pub(crate) async fn replay_once(
         state: domain::TrafficState::Complete,
         state_reason: String::new(),
     };
-    let recorded = store.record_traffic_timed(
-        &record,
-        &String::from_utf8_lossy(&working_body),
+    let (traffic_id, unstored) = record_sent(
+        store,
+        options.blobs,
+        record,
+        &working_body,
+        &resp_bytes,
         &body_utf8,
-        Some(duration_ms),
-    );
-    drop(blob_pin);
-    let traffic_id = recorded.map_err(|e| ReplayError::Store(e.to_string()))?;
+        duration_ms,
+    )?;
     if let Some(err) = upstream_cert_error.as_deref() {
         crate::note_unverified_tls(store, traffic_id, err);
     }
@@ -832,6 +838,14 @@ pub(crate) async fn replay_once(
                 "vault_handles_injected": injected.as_ref().map_or(0, |i| i.injected_handles.len()),
             }),
         );
+    }
+
+    if let Some(reason) = unstored {
+        return Err(ReplayError::Unrecorded {
+            status_code,
+            traffic_id: Some(traffic_id),
+            reason,
+        });
     }
 
     Ok(ReplayResponse {
@@ -1103,6 +1117,77 @@ where
         .await
         .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
         .map_err(|e| ReplayError::Transport(format!("HTTP/2 request failed: {e}")))
+}
+
+/// The bodies of one exchange that did not go in the blob store.
+#[derive(Debug, Default)]
+pub(crate) struct Unstored {
+    /// What the History row says about each.
+    pub notes: Vec<String>,
+    /// Those the store could not take. A body over a size limit is only noted.
+    pub failed: Vec<String>,
+}
+
+impl Unstored {
+    pub(crate) fn add(&mut self, which: &str, err: &BlobError) {
+        let note = format!("{which} body not stored: {err}");
+        if !matches!(err, BlobError::TooLarge { .. }) {
+            self.failed.push(note.clone());
+        }
+        self.notes.push(note);
+    }
+}
+
+/// Put the bodies of an exchange that was sent in `blobs`, and its `record` in History. A row
+/// missing a body says why. One whose body the store could not take is marked failed, and the
+/// reason is returned with its id; a body over the size limit is not a failure.
+///
+/// # Errors
+/// [`ReplayError::Unrecorded`] when the row itself cannot be written.
+pub(crate) fn record_sent(
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    mut record: TrafficRecord,
+    request_body: &[u8],
+    response_body: &[u8],
+    response_text: &str,
+    duration_ms: u64,
+) -> Result<(i64, Option<String>), ReplayError> {
+    // Pinned from writing the bodies until the row names them (see `domain::blobs::pin`).
+    let blob_pin = domain::blobs::pin();
+    let mut unstored = Unstored::default();
+    let mut put = |which: &str, body: &[u8]| {
+        blobs
+            .filter(|_| !body.is_empty())
+            .map(|b| b.put(body, &blob_pin))
+            .transpose()
+            .unwrap_or_else(|err| {
+                unstored.add(which, &err);
+                None
+            })
+    };
+    record.request_blob_hash = put("request", request_body);
+    record.response_blob_hash = put("response", response_body);
+    record.state_reason = unstored.notes.join("; ");
+    let failed = (!unstored.failed.is_empty()).then(|| unstored.failed.join("; "));
+    if failed.is_some() {
+        record.state = domain::TrafficState::Failed;
+    }
+    let recorded = store.record_traffic_timed(
+        &record,
+        &String::from_utf8_lossy(request_body),
+        response_text,
+        Some(duration_ms),
+    );
+    drop(blob_pin);
+    match recorded {
+        Ok(traffic_id) => Ok((traffic_id, failed)),
+        Err(err) => Err(ReplayError::Unrecorded {
+            status_code: record.status_code,
+            traffic_id: None,
+            reason: err.to_string(),
+        }),
+    }
 }
 
 /// How [`replay_following_redirects`] treats a 3xx response that carries a `Location` header.

@@ -65,7 +65,8 @@ pub(crate) fn status_of(
     let note = match r.state {
         TrafficState::Pending => Some("pending: waiting for the response".to_string()),
         TrafficState::Complete if r.status_code == 0 => Some("no response".to_string()),
-        TrafficState::Complete => None,
+        // A complete exchange has a reason when a body was too large to store.
+        TrafficState::Complete => Some(r.state_reason.clone()).filter(|why| !why.is_empty()),
         s if r.state_reason.is_empty() => Some(s.as_db_str().to_string()),
         s => Some(format!("{}: {}", s.as_db_str(), r.state_reason)),
     };

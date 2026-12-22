@@ -8,6 +8,7 @@ mod api_scan;
 mod audit_cache_ssti;
 mod audit_strategy_and_macros;
 mod authz;
+mod blob_write_failures;
 mod body_and_oast_caps;
 mod browser_crawl;
 mod content_discovery;

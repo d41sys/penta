@@ -13,3 +13,4 @@ mod protect_adversarial;
 mod smoke;
 mod workbench_cli_parity;
 mod workflow_and_suites_integration;
+mod workspace_lock;

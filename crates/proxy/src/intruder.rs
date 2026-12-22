@@ -25,8 +25,8 @@ use crate::payloads::{
     RecursiveGrepRule, build_payload_lists, build_payloads, uses_base,
 };
 use crate::replay::{
-    FollowRules, MAX_REDIRECT_HOPS, NextHop, RedirectMode, RedirectStop, ReplayOptions,
-    ReplayRequest, ReplayResponse, next_hop, replay_with_options,
+    FollowRules, MAX_REDIRECT_HOPS, NextHop, RedirectMode, RedirectStop, ReplayError,
+    ReplayOptions, ReplayRequest, ReplayResponse, next_hop, replay_with_options,
 };
 use crate::suite::ToolSource;
 
@@ -1461,16 +1461,30 @@ async fn send_one_keeping(
         };
         match replay_with_options(&req, ctx.policy, ctx.store, options).await {
             Ok(resp) => break Ok(resp),
+            // Sent already: a retry would send it twice.
+            Err(err @ ReplayError::Unrecorded { .. }) => break Err(err),
             Err(_) if attempt < shared.pool.retries => {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
             }
-            Err(err) => break Err(err.to_string()),
+            Err(err) => break Err(err),
         }
     };
     let resp = match outcome {
         Ok(resp) => resp,
-        Err(reason) => return (IntruderRow::failed(index, payloads, url, reason), None),
+        Err(err) => {
+            let mut row = IntruderRow::failed(index, payloads, url, err.to_string());
+            if let ReplayError::Unrecorded {
+                status_code,
+                traffic_id,
+                ..
+            } = err
+            {
+                row.status_code = Some(status_code);
+                row.traffic_id = traffic_id;
+            }
+            return (row, None);
+        }
     };
     if !host.is_empty() {
         ctx.pacer.record_status(&host, resp.status_code);

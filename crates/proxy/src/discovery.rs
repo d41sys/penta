@@ -6,6 +6,7 @@
 //! and is recorded as Discovery traffic.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::StreamExt as _;
 use policy::{ActionRisk, PolicyDecision};
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
 use crate::suite::ToolSource;
 
 pub const MAX_DISCOVERY_REQUESTS: usize = 100_000;
@@ -192,6 +193,9 @@ pub struct DiscoveryReport {
     pub requests_sent: usize,
     pub stopped: bool,
     pub error: Option<String>,
+    /// `error` says History could not record a request that was sent: nothing more is to be
+    /// sent.
+    pub history_failed: bool,
 }
 
 struct Reply {
@@ -262,14 +266,21 @@ fn random_name() -> String {
     format!("pnt{nanos:08x}{n:04x}")
 }
 
-async fn fetch(ctx: AttackContext<'_>, url: &str) -> Option<Reply> {
+/// The reply to a GET of `url`, or `None` when there is none; the error says why a request
+/// that was sent is missing from History.
+async fn fetch(ctx: AttackContext<'_>, url: &str) -> Result<Option<Reply>, String> {
     if !matches!(
         ctx.policy.evaluate_url(url, ActionRisk::Active),
         PolicyDecision::Allow
     ) {
-        return None;
+        return Ok(None);
     }
-    let host = Url::parse(url).ok()?.host_str()?.to_string();
+    let Some(host) = Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+    else {
+        return Ok(None);
+    };
     ctx.pacer.acquire(&host).await;
     let req = ReplayRequest {
         method: "GET".into(),
@@ -283,17 +294,19 @@ async fn fetch(ctx: AttackContext<'_>, url: &str) -> Option<Reply> {
         tool_source: ToolSource::Discovery,
         ..ReplayOptions::default()
     };
-    let resp = replay_with_options(&req, ctx.policy, ctx.store, options)
-        .await
-        .ok()?;
+    let resp = match replay_with_options(&req, ctx.policy, ctx.store, options).await {
+        Ok(resp) => resp,
+        Err(err @ ReplayError::Unrecorded { .. }) => return Err(err.to_string()),
+        Err(_) => return Ok(None),
+    };
     ctx.pacer.record_status(&host, resp.status_code);
     let location = resp.headers.get("location").map(str::to_string);
-    Some(Reply {
+    Ok(Some(Reply {
         status: resp.status_code,
         body: resp.body_utf8,
         location,
         traffic_id: resp.traffic_id,
-    })
+    }))
 }
 
 fn directory_of(base: &str) -> Option<Url> {
@@ -365,7 +378,7 @@ where
     let mut visited = BTreeSet::new();
 
     while let Some((dir, depth)) = queue.pop_front() {
-        if control.is_stopped() || report.requests_sent >= budget {
+        if control.is_stopped() || report.history_failed || report.requests_sent >= budget {
             break;
         }
         if !visited.insert(dir.to_string()) {
@@ -381,13 +394,25 @@ where
         for probe in [random_name(), format!("{}.html", random_name())] {
             let Ok(url) = dir.join(&probe) else { continue };
             report.requests_sent += 1;
-            if let Some(reply) = fetch(ctx, url.as_str()).await {
-                let length = reply.body.len() - reply.body.matches(&probe).count() * probe.len();
-                not_found.push(NotFound {
-                    status: reply.status,
-                    length,
-                });
+            match fetch(ctx, url.as_str()).await {
+                Ok(Some(reply)) => {
+                    let length =
+                        reply.body.len() - reply.body.matches(&probe).count() * probe.len();
+                    not_found.push(NotFound {
+                        status: reply.status,
+                        length,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    report.error = Some(err);
+                    report.history_failed = true;
+                    break;
+                }
             }
+        }
+        if report.history_failed {
+            break;
         }
         let remaining = budget.saturating_sub(report.requests_sent);
         // Owned items: a closure over `&String` makes the future non-`Send` for spawners.
@@ -397,12 +422,18 @@ where
             .filter_map(|name| Some((name.clone(), dir.join(name).ok()?)))
             .collect();
         let not_found = &not_found;
+        // Set on the first unrecorded send: the requests not yet started stay unsent.
+        let halted = AtomicBool::new(false);
+        let halted = &halted;
         let mut in_flight = futures_util::stream::iter(batch.into_iter().map(
             |(name, url): (String, Url)| async move {
-                if !control.proceed().await {
+                if !control.proceed().await || halted.load(Ordering::Relaxed) {
                     return None;
                 }
                 let reply = fetch(ctx, url.as_str()).await;
+                if reply.is_err() {
+                    halted.store(true, Ordering::Relaxed);
+                }
                 Some((name, url, reply))
             },
         ))
@@ -412,7 +443,15 @@ where
                 continue;
             };
             report.requests_sent += 1;
-            let Some(reply) = reply else { continue };
+            let reply = match reply {
+                Ok(Some(reply)) => reply,
+                Ok(None) => continue,
+                Err(err) => {
+                    report.error.get_or_insert(err);
+                    report.history_failed = true;
+                    continue;
+                }
+            };
             if not_found.iter().any(|nf| nf.matches(&reply, &name)) {
                 continue;
             }

@@ -1219,6 +1219,7 @@ fn handle_query_binary_re(
             JSONRPC_SERVER_ERROR,
             format!("blob size {size} exceeds blob store safety cap ({limit} bytes)"),
         ),
+        err @ BlobError::StoreFull { .. } => (JSONRPC_SERVER_ERROR, err.to_string()),
         BlobError::IntegrityMismatch { .. } => (
             JSONRPC_SERVER_ERROR,
             "blob integrity verification failed".to_string(),

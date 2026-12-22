@@ -504,7 +504,7 @@ mod tests {
 
         let kept = found(store.organizer_item(item.id)?)?;
         assert_eq!(kept, item);
-        let referenced = store.referenced_blob_hashes()?;
+        let referenced = store.referenced_blob_hashes(&blobs)?;
         assert!(referenced.contains("req-hash") && referenced.contains("resp-hash"));
         let _ = std::fs::remove_dir_all(&blob_dir);
         Ok(())

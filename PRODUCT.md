@@ -36,7 +36,7 @@ A native, memory-safe Rust + GPU-rendered security workbench where every network
 - **Architecture:** 18 Rust crates under `crates/` and the apps under `apps/` (`cli`, `daemon`, `desktop`, `web`); `CONTRIBUTING.md` lists each crate and `cargo xtask layers` keeps their layers.
 - **Safety guarantees:** Workspace-level `unsafe_code = "forbid"`; fail-closed scope policy (denylist and asset rules refused; out-of-scope traffic never sent by automated tools; optional hard NIST SP 800-82 `--passive-only` lock).
 - **Plugins & suites:** 36 JIT plugins across 6 suites (App & Web, AppSec & Supply Chain, Infra/AD & Cloud, Client & Binary, Frontier Specialists, DFIR & Purple Team), each shipping `plugin.yaml` and a beginner `GUIDE.md`.
-- **Current version:** `0.1.0-alpha.1` (Apache-2.0).
+- **Current version:** `0.1.0` (Apache-2.0).
 - **Wave 1 whitelist fields:** email, target OS (macOS / Windows / Linux), and primary workflow.
 - **Explicitly undecided:** Exact Wave 1 seat count, release date, pricing (open-source Apache-2.0 core), and final production webhook/database target on `oursnerver.com`. Do not invent seat counts, release dates, user counts, or testimonials.
 

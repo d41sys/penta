@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "agent"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -1272,7 +1272,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "agent",
  "clap",
@@ -1623,10 +1623,11 @@ dependencies = [
 
 [[package]]
 name = "daemon"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "host",
  "os",
+ "policy",
  "protocol",
  "serde_json",
  "tokio",
@@ -1872,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2615,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "host"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "domain",
  "os",
@@ -3203,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "lab"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4237,7 +4238,7 @@ dependencies = [
 
 [[package]]
 name = "os"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "thiserror 2.0.21",
@@ -4584,7 +4585,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugins"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4625,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "policy"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "brush-parser",
  "cap-primitives",
@@ -4819,7 +4820,7 @@ dependencies = [
 
 [[package]]
 name = "protect"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -4848,7 +4849,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4857,7 +4858,7 @@ dependencies = [
 
 [[package]]
 name = "proxy"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4900,7 +4901,7 @@ dependencies = [
 
 [[package]]
 name = "pty"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "domain",
  "nix",
@@ -5158,7 +5159,7 @@ dependencies = [
 
 [[package]]
 name = "re"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "domain",
  "os",
@@ -5242,7 +5243,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remote"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "domain",
  "hex",
@@ -5781,7 +5782,7 @@ dependencies = [
 
 [[package]]
 name = "settings"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "jsonc-parser",
  "serde",
@@ -5790,7 +5791,7 @@ dependencies = [
 
 [[package]]
 name = "settings_ui"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ui",
  "weft",
@@ -6678,7 +6679,7 @@ dependencies = [
 
 [[package]]
 name = "ui"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "protocol",
  "serde",
@@ -8074,7 +8075,7 @@ dependencies = [
 
 [[package]]
 name = "workflow"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "agent",
  "base64 0.22.1",
@@ -8104,7 +8105,7 @@ dependencies = [
 
 [[package]]
 name = "workspace"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 
 [[package]]
 name = "writeable"
@@ -8242,7 +8243,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",

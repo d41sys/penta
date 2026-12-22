@@ -571,6 +571,69 @@ mod tests {
         (deps, dir)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scan_sends_nothing_more_once_history_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let blobs = dir.join("blobs");
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let reg = Arc::new(ScanRegistry::new());
+
+        let mut discovery = ScanTaskSpec::default_for(ScanKind::Discovery);
+        discovery.seeds = vec![format!("http://{addr}/a/"), format!("http://{addr}/b/")];
+        discovery.discovery.wordlist = vec!["admin".into()];
+        discovery.discovery.concurrency = 1;
+        let mut api = ScanTaskSpec::default_for(ScanKind::Api);
+        api.requests = vec![proxy::active::AuditRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}/api?q=1"),
+            headers: Default::default(),
+            body: String::new(),
+        }];
+        api.api.active_audit = true;
+
+        for spec in [discovery, api] {
+            let kind = spec.kind;
+            let before = hits.load(Ordering::SeqCst);
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            run_task_in_registry(
+                Arc::clone(&reg),
+                None,
+                deps.clone(),
+                id,
+                spec,
+                Vec::new(),
+                control,
+            )
+            .await;
+            assert_eq!(hits.load(Ordering::SeqCst) - before, 1, "{kind:?}");
+            assert_eq!(reg.get(id).unwrap().summary.state, ScanState::Failed);
+        }
+
+        server.abort();
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_stopped_or_failed_task_keeps_the_progress_it_reached() {
         use super::model::{ScanTaskSummary, progress_fraction};

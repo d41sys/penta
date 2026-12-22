@@ -64,6 +64,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use domain::blobs::MAX_BODY_BYTES as MAX_ACCEPTED_BODY_BYTES;
 use domain::store::TrafficProvenance;
 use domain::{
     Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState,
@@ -309,7 +310,7 @@ impl Default for ProxyConfig {
         Self {
             listen_addr: "127.0.0.1:8788".to_string(),
             record_bodies: true,
-            max_body_bytes: 8 * 1024 * 1024,
+            max_body_bytes: MAX_ACCEPTED_BODY_BYTES,
         }
     }
 }
@@ -954,7 +955,7 @@ async fn forward_http_exchange(
     req_headers.remove(CRAWLER_TOOL_HEADER);
     let (parts, body) = req.into_parts();
     let mut req_bytes =
-        match read_incoming_body_bounded(&parts.headers, body, MAX_PROXY_BODY_BYTES).await {
+        match read_incoming_body_bounded(&parts.headers, body, MAX_ACCEPTED_BODY_BYTES).await {
             Ok(bytes) => bytes,
             Err(BoundedBodyError::TooLarge { limit }) => {
                 return error_response(
@@ -1403,12 +1404,12 @@ async fn forward_http_exchange(
         if resp_headers.get_all("content-length").any(|v| {
             v.trim()
                 .parse::<u64>()
-                .is_ok_and(|n| n > MAX_PROXY_RESPONSE_BODY_BYTES as u64)
+                .is_ok_and(|n| n > MAX_ACCEPTED_BODY_BYTES as u64)
         }) {
             return error_response(
                 StatusCode::BAD_GATEWAY,
                 &format!(
-                    "upstream response body exceeded maximum allowed size of {MAX_PROXY_RESPONSE_BODY_BYTES} bytes"
+                    "upstream response body exceeded maximum allowed size of {MAX_ACCEPTED_BODY_BYTES} bytes"
                 ),
             );
         }
@@ -1418,11 +1419,11 @@ async fn forward_http_exchange(
             match frame_res {
                 Ok(frame) => {
                     if let Ok(data) = frame.into_data() {
-                        if out.len().saturating_add(data.len()) > MAX_PROXY_RESPONSE_BODY_BYTES {
+                        if out.len().saturating_add(data.len()) > MAX_ACCEPTED_BODY_BYTES {
                             return error_response(
                                 StatusCode::BAD_GATEWAY,
                                 &format!(
-                                    "upstream response body exceeded maximum allowed size of {MAX_PROXY_RESPONSE_BODY_BYTES} bytes"
+                                    "upstream response body exceeded maximum allowed size of {MAX_ACCEPTED_BODY_BYTES} bytes"
                                 ),
                             );
                         }
@@ -1473,11 +1474,7 @@ async fn forward_http_exchange(
                 rewrite_in_scope,
             ))
     {
-        encoding::unpack_body(
-            &mut resp_headers,
-            &mut resp_bytes,
-            MAX_PROXY_RESPONSE_BODY_BYTES,
-        );
+        encoding::unpack_body(&mut resp_headers, &mut resp_bytes, MAX_ACCEPTED_BODY_BYTES);
     }
 
     // 2c. Zero-Leak response echo redaction before hooks/rewrite/intercept/storage/client return
@@ -1577,14 +1574,41 @@ async fn forward_http_exchange(
     // Pinned from writing the bodies until the row names them: a History delete running
     // meanwhile cannot remove a body it found unreferenced a moment before.
     let blob_pin = domain::blobs::pin();
+    let mut unstored = replay::Unstored::default();
+    let mut store_body = |which: &str, body: &Bytes| {
+        maybe_store_blob(&state, body, &blob_pin).unwrap_or_else(|err| {
+            unstored.add(which, &err);
+            None
+        })
+    };
     let (req_hash, resp_hash) = if pending.is_some() {
         (
-            maybe_store_blob(&state, &req_bytes_obj, &blob_pin),
-            maybe_store_blob(&state, &resp_bytes_obj, &blob_pin),
+            store_body("request", &req_bytes_obj),
+            store_body("response", &resp_bytes_obj),
         )
     } else {
         (None, None)
     };
+    let dropped = dropped_reason.as_deref().map(|reason| {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            "response dropped at Intercept".to_string()
+        } else {
+            format!("response dropped at Intercept: {reason}")
+        }
+    });
+    // A row missing a body says why. It fails when the store could not take it, and stays
+    // complete when the body is over a size limit.
+    let exchange_state = match (&dropped, unstored.failed.is_empty()) {
+        (Some(_), _) => TrafficState::Dropped,
+        (None, false) => TrafficState::Failed,
+        (None, true) => TrafficState::Complete,
+    };
+    let state_reason = dropped
+        .into_iter()
+        .chain(unstored.notes.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("; ");
     let record = TrafficRecord {
         id: 0,
         timestamp_ms: ts_ms,
@@ -1599,21 +1623,8 @@ async fn forward_http_exchange(
         scheme: TrafficScheme::from_scheme(scheme_str),
         tool: traffic_tool,
         http_version: http_version.to_string(),
-        state: if dropped_reason.is_some() {
-            TrafficState::Dropped
-        } else {
-            TrafficState::Complete
-        },
-        state_reason: dropped_reason
-            .as_deref()
-            .map_or_else(String::new, |reason| {
-                let reason = reason.trim();
-                if reason.is_empty() {
-                    "response dropped at Intercept".to_string()
-                } else {
-                    format!("response dropped at Intercept: {reason}")
-                }
-            }),
+        state: exchange_state,
+        state_reason,
     };
     let req_text = encoding::decode_body_for_text(
         req_headers.get_joined("content-encoding").as_deref(),
@@ -1688,6 +1699,16 @@ async fn forward_http_exchange(
                 "state": record.state,
             }),
         );
+        if !unstored.notes.is_empty() {
+            state.bus.publish(
+                Actor::System,
+                EventKind::AssetUpdated,
+                format!(
+                    "{method_str} {host_port}{path_and_query}: {}",
+                    record.state_reason
+                ),
+            );
+        }
         Some(traffic_id)
     } else {
         None
@@ -2175,10 +2196,7 @@ async fn passthrough_http(
         }
     };
     let (parts, body) = resp.into_parts();
-    match Limited::new(body, MAX_PROXY_RESPONSE_BODY_BYTES)
-        .collect()
-        .await
-    {
+    match Limited::new(body, MAX_ACCEPTED_BODY_BYTES).collect().await {
         Ok(collected) => Response::from_parts(parts, Full::new(collected.to_bytes())),
         Err(err) => error_response(
             StatusCode::BAD_GATEWAY,
@@ -2281,11 +2299,17 @@ fn maybe_store_blob(
     state: &ProxyState,
     data: &Bytes,
     pin: &domain::blobs::BlobPin,
-) -> Option<String> {
-    if !state.config.record_bodies || data.is_empty() || data.len() > state.config.max_body_bytes {
-        return None;
+) -> Result<Option<String>, domain::BlobError> {
+    if !state.config.record_bodies || data.is_empty() {
+        return Ok(None);
     }
-    state.blobs.put(data, pin).ok()
+    if data.len() > state.config.max_body_bytes {
+        return Err(domain::BlobError::TooLarge {
+            size: data.len(),
+            limit: state.config.max_body_bytes,
+        });
+    }
+    state.blobs.put(data, pin).map(Some)
 }
 
 /// Every header line as hyper received it: one pair per entry, in iteration order (insertion
@@ -2523,9 +2547,6 @@ fn ca_download_response(ca: &WorkspaceCa, path_and_query: &str) -> Response<Full
         .body(Full::new(Bytes::from(download.body)))
         .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "CA download failed"))
 }
-
-pub(crate) const MAX_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PROXY_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum BoundedBodyError {

@@ -865,10 +865,15 @@ pub(crate) async fn run_task_in_registry(
                     e.summary.error = Some(err.clone());
                 }
             });
+            if report.history_failed {
+                break;
+            }
         }
     }
 
     let mut api_sent = 0usize;
+    // Set once History could not record a sent request: no later phase sends.
+    let mut history_failed = false;
     if spec.kind == ScanKind::Api {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_total = requests.len();
@@ -900,9 +905,14 @@ pub(crate) async fn run_task_in_registry(
         })
         .await;
         api_sent = report.requests_sent;
+        history_failed = report.error.is_some();
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
+            if let Some(err) = &report.error {
+                e.summary.error = Some(err.clone());
+                e.log("error", err.clone());
+            }
             if report.not_sent > 0 {
                 e.log(
                     "warn",
@@ -963,6 +973,10 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
+            if let Some(err) = &report.error {
+                e.summary.error = Some(err.clone());
+                e.log("error", err.clone());
+            }
         });
     }
 
@@ -1024,7 +1038,7 @@ pub(crate) async fn run_task_in_registry(
         });
     }
 
-    if spec.kind.uses_audit(spec.api.active_audit) && !control.is_stopped() {
+    if spec.kind.uses_audit(spec.api.active_audit) && !control.is_stopped() && !history_failed {
         let mut audit = spec.audit.clone();
         audit.custom_checks = enabled_active_checks(&deps.store);
         if spec.use_oast {
@@ -1098,8 +1112,8 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = api_sent + report.requests_sent;
-            e.summary.error.clone_from(&report.error);
             if let Some(err) = &report.error {
+                e.summary.error = Some(err.clone());
                 e.log("error", err.clone());
             }
             if report.suppressed_issues > 0 {

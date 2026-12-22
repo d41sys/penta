@@ -1661,6 +1661,7 @@ pub async fn open_ws_repeater(
         crate::websocket::record_ws_notice(
             &recorder.store,
             &recorder.blobs,
+            &recorder.bus,
             WsFrameOwner {
                 connection_id: Some(connection_id),
                 traffic_id: None,

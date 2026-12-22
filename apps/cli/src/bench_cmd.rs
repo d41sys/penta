@@ -116,12 +116,23 @@ pub async fn pentestbench(args: PentestbenchArgs) -> Result<(), String> {
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
             .collect();
-        let mcp_servers = match &args.mcp_workspace {
-            Some(ws) => {
+        // The agent's MCP server writes under this run's lock.
+        let mcp_writer = args
+            .mcp_workspace
+            .as_deref()
+            .map(|ws| crate::writer(ws, None))
+            .transpose()?;
+        let mcp_servers = match (&args.mcp_workspace, &mcp_writer) {
+            (Some(ws), Some(writer)) => {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                vec![agent::penta_mcp_server(&exe, ws, None, None)?]
+                let mut server = agent::penta_mcp_server(&exe, ws, None, None)?;
+                server.env.insert(
+                    policy::WRITER_OWNER_ENV.to_string(),
+                    writer.delegation_token().to_string(),
+                );
+                vec![server]
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         };
         let agent = AcpWhiteboxAgent {
             command,
@@ -383,7 +394,7 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
 }
 
 pub fn runs(workspace: &Path) -> Result<(), String> {
-    let store = open_store(workspace)?;
+    let store = crate::open_reader(&WorkspaceLayout::from_root(workspace))?;
     let loaded = load_runs(&store)?;
     let runs = loaded.map(|l| l.runs).unwrap_or_default();
     if runs.is_empty() {
@@ -410,7 +421,7 @@ pub fn runs(workspace: &Path) -> Result<(), String> {
 }
 
 pub fn compare(workspace: &Path, a: u64, b: u64) -> Result<(), String> {
-    let store = open_store(workspace)?;
+    let store = crate::open_reader(&WorkspaceLayout::from_root(workspace))?;
     let runs = load_runs(&store)?.map(|l| l.runs).unwrap_or_default();
     let find = |id: u64| {
         runs.iter()

@@ -79,8 +79,9 @@ pub(super) fn saved_tab_count(folder: &std::path::Path) -> Option<usize> {
     .into_iter()
     .find(|d| domain::WorkspaceLayout::from_root(d).db_file.is_file())?;
     let layout = domain::WorkspaceLayout::from_root(data);
-    let store = domain::WorkspaceStore::open(&layout.db_file).ok()?;
-    let raw = store.get_kv(super::host::TABS_KV).ok().flatten()?;
+    let raw = domain::WorkspaceStore::peek_kv(&layout.db_file, super::host::TABS_KV)
+        .ok()
+        .flatten()?;
     let saved: serde_json::Value = serde_json::from_str(&raw).ok()?;
     Some(saved.get("tabs")?.as_array()?.len()).filter(|n| *n > 0)
 }
@@ -492,4 +493,39 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::{Seek, SeekFrom, Write};
+
+    use super::saved_tab_count;
+
+    #[test]
+    fn counting_a_recent_workspaces_tabs_checks_no_integrity() {
+        let folder = tempfile::tempdir().unwrap();
+        let db = domain::WorkspaceLayout::from_root(folder.path()).db_file;
+        let store = domain::WorkspaceStore::open(&db).unwrap();
+        store
+            .set_kv(super::super::host::TABS_KV, r#"{"tabs":[1,2]}"#, 1)
+            .unwrap();
+        for n in 0..400 {
+            store
+                .set_kv(&format!("filler-{n}"), &"x".repeat(400), n)
+                .unwrap();
+        }
+        drop(store);
+        // Damage pages the tab row is not on: a full check sees them, one lookup does not.
+        let len = std::fs::metadata(&db).unwrap().len();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.seek(SeekFrom::Start(len / 2)).unwrap();
+        file.write_all(&vec![0x5a; 16 * 1024]).unwrap();
+        drop(file);
+        assert!(
+            domain::WorkspaceStore::open_read_only(&db).is_err(),
+            "opening still checks"
+        );
+        assert_eq!(saved_tab_count(folder.path()), Some(2));
+    }
 }

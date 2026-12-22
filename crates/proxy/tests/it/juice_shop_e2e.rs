@@ -1216,7 +1216,7 @@ async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
         ws.ctx(),
         &AttackControl::default(),
     )
-    .await
+    .await?
     .ok_or("no authz result")?;
     eprintln!("authz /api/Users: {:?}", result.variants);
     let v = verdicts(&result);
@@ -1242,7 +1242,7 @@ async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
         ws.ctx(),
         &AttackControl::default(),
     )
-    .await
+    .await?
     .ok_or("no authz result")?;
     eprintln!("authz whoami: {:?}", result.variants);
     let v = verdicts(&result);

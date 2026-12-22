@@ -2,6 +2,8 @@
 
 mod archive_verify_vault_refs;
 mod binary_diff_and_apk;
+mod blob_reachability;
+mod blob_write_failures;
 mod code_review_store;
 mod export_staleness_and_compliance;
 mod finding_priority;

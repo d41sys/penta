@@ -105,6 +105,8 @@ pub struct DesyncReport {
     pub requests_sent: usize,
     pub findings: usize,
     pub skipped: usize,
+    /// Why the scan ended early: a request was sent that History could not record.
+    pub error: Option<String>,
 }
 
 /// Probe every distinct origin+path in `requests` for request smuggling. Each probe is an
@@ -147,6 +149,7 @@ pub async fn run_desync_scan(
             timeout: Duration::from_millis(options.timeout_ms.max(1_000)),
             sent: 0,
             traffic_ids: Vec::new(),
+            unrecorded: None,
         };
         match prober.probe_all(options, control).await {
             Ok(found) => {
@@ -158,6 +161,7 @@ pub async fn run_desync_scan(
                     });
                 }
             }
+            Err(_) if prober.unrecorded.is_some() => {}
             Err(reason) => {
                 report.skipped += 1;
                 on_event(DesyncEvent::Skipped {
@@ -171,6 +175,10 @@ pub async fn run_desync_scan(
         on_event(DesyncEvent::Progress {
             requests_sent: report.requests_sent,
         });
+        if prober.unrecorded.is_some() {
+            report.error = prober.unrecorded;
+            break;
+        }
     }
     report
 }
@@ -181,6 +189,8 @@ struct Prober<'a, 'b> {
     timeout: Duration,
     sent: usize,
     traffic_ids: Vec<i64>,
+    /// Why an exchange that was sent is missing from History; nothing more is sent after it.
+    unrecorded: Option<String>,
 }
 
 /// How one raw exchange ended.
@@ -296,6 +306,9 @@ impl Prober<'_, '_> {
         );
         attack.extend_from_slice(&normal);
         for _ in 0..2 {
+            if self.unrecorded.is_some() {
+                return None;
+            }
             self.ctx.pacer.acquire(&target.host).await;
             let Ok(mut conn) = target.connect().await else {
                 return None;
@@ -365,6 +378,9 @@ impl Prober<'_, '_> {
 
     /// Send `raw` on a fresh connection and wait for one response.
     async fn exchange(&mut self, target: &RawTarget, raw: &[u8], body_text: &str) -> Probe {
+        if self.unrecorded.is_some() {
+            return Probe::Closed;
+        }
         self.ctx.pacer.acquire(&target.host).await;
         let Ok(mut conn): Result<RawConn, ReplayError> = target.connect().await else {
             return Probe::Closed;
@@ -409,7 +425,7 @@ impl Prober<'_, '_> {
             headers: HeaderList::new(),
             body: body.as_bytes().to_vec(),
         };
-        if let Ok(id) = record_exchange(
+        let recorded = record_exchange(
             self.ctx.store,
             self.ctx.blobs,
             self.ctx.bus,
@@ -418,8 +434,13 @@ impl Prober<'_, '_> {
             &req,
             resp,
             duration_ms,
-        ) {
-            self.traffic_ids.push(id);
+        );
+        match recorded {
+            Ok(id) => self.traffic_ids.push(id),
+            Err(err) => {
+                self.traffic_ids.extend(err.traffic_id());
+                self.unrecorded = Some(err.to_string());
+            }
         }
     }
 

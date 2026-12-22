@@ -433,7 +433,7 @@ fn compact_and_gc(app: &mut App) {
                 let gate = domain::blobs::removal_gate();
                 let referenced = host
                     .store
-                    .referenced_blob_hashes()
+                    .referenced_blob_hashes(&host.blobs)
                     .map_err(|e| e.to_string())?;
                 let gc = host
                     .blobs

@@ -164,7 +164,10 @@ impl Host {
                         .get(hash)
                         .ok()
                         .map(|b| Arc::new(WsPayload::from_bytes(&b))),
-                    None => Some(Arc::new(WsPayload::from_bytes(&[]))),
+                    // No blob: empty, or not stored.
+                    None => (frame.payload_len.unwrap_or(0) == 0
+                        && frame.payload_preview.is_empty())
+                    .then(|| Arc::new(WsPayload::from_bytes(&[]))),
                 };
                 Ok(WsFrameDetail { frame, payload })
             })
@@ -666,6 +669,36 @@ mod tests {
         })
         .await
         .expect("the condition was not reached")
+    }
+
+    /// A frame whose payload was not stored is not shown as an empty one.
+    #[test]
+    fn a_frame_whose_payload_was_not_stored_has_no_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(dir.path()).unwrap();
+        let frame = |len: i64| {
+            host.store
+                .record_ws_frame(&domain::WebSocketFrameRecord {
+                    id: 0,
+                    traffic_id: None,
+                    timestamp_ms: 1,
+                    direction: "client_to_server".to_string(),
+                    opcode: "text".to_string(),
+                    payload_preview: "hello"[..usize::try_from(len).unwrap()].to_string(),
+                    payload_blob_hash: None,
+                    connection_id: None,
+                    payload_len: Some(len),
+                    edited: false,
+                })
+                .unwrap()
+        };
+        let (unstored, empty) = (frame(5), frame(0));
+        host.runtime().block_on(async {
+            let detail = host.ws_frame_detail(unstored).await.unwrap();
+            assert!(detail.payload.is_none());
+            let detail = host.ws_frame_detail(empty).await.unwrap();
+            assert_eq!(detail.payload.unwrap().text.as_deref(), Some(""));
+        });
     }
 
     /// The lab's order ticker and chat, through the proxy: what the WebSockets tab reads from the
