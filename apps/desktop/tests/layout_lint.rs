@@ -214,6 +214,12 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         net::free_port()
     );
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
+    // A picture for the pages to attach, outside the workspace folder the Files pane lists.
+    std::fs::write(
+        attachable(&folder),
+        include_bytes!("fixtures/screenshot.png"),
+    )
+    .unwrap();
     store
         .set_kv(
             "weft_appearance",
@@ -222,6 +228,11 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         )
         .unwrap();
     folder
+}
+
+/// What `{attach}` in a page's steps names.
+fn attachable(folder: &Path) -> PathBuf {
+    folder.parent().unwrap().join("login-page.png")
 }
 
 /// Runs `setup` then each page's steps once, in the light theme, over a fresh seeded workspace
@@ -285,7 +296,9 @@ fn run(
     let mut script =
         format!("size {widest_w} {widest_h}\na11y on\n{locale}settle\n{setup}tick 100\nsettle\n");
     let mut wanted = Vec::new();
+    let attach = attachable(&folder).canonicalize().unwrap();
     for (page, steps) in pages {
+        let steps = steps.replace("{attach}", &attach.display().to_string());
         script.push_str(&format!(
             "dark off\nsize {widest_w} {widest_h}\nsettle\n{steps}tick 100\nsettle\n"
         ));

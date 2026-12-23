@@ -741,6 +741,8 @@ pub fn on_file_choice(app: &mut App, act: &mut Act, choice: &FileChoice) {
         protocols::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("history-import-") {
         history::on_file_choice(app, act, choice);
+    } else if choice.tag.starts_with("findings-") {
+        findings::on_file_choice(app, choice);
     } else if choice.tag.starts_with("scope-") {
         scope::on_file_choice(app, act, choice);
     } else if choice.tag.starts_with("grc-") {

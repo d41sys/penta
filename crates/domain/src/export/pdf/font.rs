@@ -316,12 +316,17 @@ fn stream(content: &str, entries: &str) -> String {
 pub(super) fn packed_stream(data: &[u8], entries: &str) -> Result<String, PdfError> {
     let mut zlib = ZlibEncoder::new(Vec::new(), Compression::best());
     zlib.write_all(data)?;
-    let mut text = ascii85(&zlib.finish()?);
+    Ok(deflated_stream(&zlib.finish()?, entries))
+}
+
+/// A stream of bytes already in the zlib format, kept ASCII like [`packed_stream`].
+pub(super) fn deflated_stream(zlib: &[u8], entries: &str) -> String {
+    let mut text = ascii85(zlib);
     text.push('\n');
-    Ok(stream(
+    stream(
         &text,
         &format!("/Filter [/ASCII85Decode /FlateDecode] {entries} "),
-    ))
+    )
 }
 
 /// `data` in the `ASCII85Decode` encoding, in lines of 75, with its end mark.

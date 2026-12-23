@@ -126,3 +126,76 @@ fn attestation_export_is_masked_unless_redaction_is_turned_off() {
     assert!(stderr.contains("--no-redact"), "{stderr}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A JPEG carrying EXIF and Photoshop segments, written by another program.
+const SHOT: &[u8] = include_bytes!("../../../../crates/protect/tests/fixtures/secret_a.jpg");
+
+#[test]
+fn reports_carry_screenshots_as_pixels_and_markdown_needs_a_file_to_link_from() {
+    let dir = workspace("shots");
+    let layout = domain::WorkspaceLayout::from_root(&dir);
+    let store = domain::WorkspaceStore::open(&layout.db_file).expect("store");
+    let blobs = domain::BlobStore::for_workspace(&layout).expect("blobs");
+    let shot = store
+        .add_finding_attachment(
+            domain::NewAttachment {
+                finding_id: "F-1",
+                file_name: "login.jpg",
+                bytes: SHOT,
+            },
+            &blobs,
+            &protect::screenshot::ScreenshotSanitizer,
+            1,
+        )
+        .expect("attached");
+    let holds = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+
+    let (html, _) = export(&dir, "html", &[]);
+    assert!(holds(&html, b"data:image/png;base64,"));
+    assert!(!holds(&html, b"penta-screenshot:") && !holds(&html, b"Photoshop"));
+
+    let (md, _) = export(&dir, "md", &[]);
+    let text = String::from_utf8_lossy(&md);
+    let link = text
+        .split("](")
+        .filter_map(|rest| rest.split(')').next())
+        .find(|link| link.starts_with(&format!("report.assets/{}", shot.id)))
+        .unwrap_or_else(|| panic!("no link to the picture: {text}"));
+    let asset = fs::read(dir.join(link)).expect("the linked file");
+    assert!(asset.starts_with(b"\x89PNG") && !holds(&asset, b"Photoshop"));
+
+    let (pdf, _) = export(&dir, "pdf", &[]);
+    assert!(holds(&pdf, b"/Subtype /Image") && !holds(&pdf, b"Photoshop"));
+
+    let ws = dir.to_string_lossy().into_owned();
+    let to_stdout = run_penta(&["export", "--workspace", &ws, "--format", "md"]);
+    assert!(!to_stdout.status.success());
+    assert!(String::from_utf8_lossy(&to_stdout.stderr).contains("--out"));
+
+    // A file that no longer decodes stops the export, naming the screenshot.
+    let path = layout
+        .blobs_dir
+        .join(&shot.blob_hash[..2])
+        .join(&shot.blob_hash);
+    fs::write(path, &SHOT[..200]).expect("damaged");
+    for format in ["html", "md", "pdf"] {
+        let out = dir.join(format!("damaged.{format}"));
+        let out_arg = out.to_string_lossy().into_owned();
+        let run = run_penta(&[
+            "export",
+            "--workspace",
+            &ws,
+            "--format",
+            format,
+            "--out",
+            &out_arg,
+        ]);
+        let said = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(!run.status.success(), "{format}");
+        assert!(
+            said.contains(&shot.id) && said.contains("login.jpg"),
+            "{said}"
+        );
+        assert!(!out.exists(), "{format} was written");
+    }
+}

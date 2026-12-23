@@ -35,6 +35,7 @@ pdf-extract.workspace = true
 flate2.workspace = true
 tar.workspace = true
 url.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

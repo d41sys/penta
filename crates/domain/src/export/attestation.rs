@@ -234,6 +234,7 @@ mod tests {
     #[test]
     fn attestation_lists_systems_window_methodology_and_fix_status() {
         let finding = EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-1".to_string(),
                 title: "IDOR | invoices".to_string(),

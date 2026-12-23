@@ -14,13 +14,15 @@ use agent::{
     owasp_top10_for_cwe, owasp_top10_for_vuln_class,
 };
 use domain::{
-    CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane, FindingRecord,
-    FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord, PdfReport, SlaPolicy,
-    WorkspaceStore, enrich_findings, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_workspace_attestation, export_workspace_pdf, finding_is_open, redact_enriched_findings,
+    BlobStore, CoverageEntryRecord, ExportRedactor, FindingAttachment, FindingEvidenceRecord,
+    FindingLane, FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, LinkedReport,
+    PassiveAlertRecord, PdfReport, Screenshots, SlaPolicy, WorkspaceStore, enrich_findings,
+    export_executive_report_html_linked, export_findings_csv, export_findings_json,
+    export_findings_markdown_linked, export_findings_sarif, export_workspace_attestation,
+    export_workspace_pdf, finding_is_open, redact_enriched_findings,
 };
 use protect::SecretScanner;
+use protect::screenshot::ScreenshotSanitizer;
 use proxy::ReplayResponse;
 use serde_json::json;
 
@@ -173,6 +175,8 @@ impl ExportFormat {
 pub enum ReportContent {
     Text(String),
     Pdf(PdfReport),
+    /// HTML or Markdown: its screenshots are put in when the file is written.
+    Linked(LinkedReport),
 }
 
 impl std::ops::Deref for ReportContent {
@@ -183,6 +187,7 @@ impl std::ops::Deref for ReportContent {
         match self {
             ReportContent::Text(text) => text,
             ReportContent::Pdf(report) => report.pdf(),
+            ReportContent::Linked(report) => report.text(),
         }
     }
 }
@@ -205,6 +210,7 @@ impl ReportContent {
         match self {
             ReportContent::Text(text) => text.clone(),
             ReportContent::Pdf(report) => report.text().to_string(),
+            ReportContent::Linked(report) => report.text().to_string(),
         }
     }
 }
@@ -223,6 +229,7 @@ pub struct RedactedExport {
 #[derive(Clone, Debug, PartialEq)]
 pub struct IssueRow {
     pub finding: FindingRecord,
+    pub screenshots: Vec<FindingAttachment>,
     pub triage_state: String,
     pub poe_level: String,
     pub verification_note: String,
@@ -568,6 +575,16 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             .or_default()
             .push(rt);
     }
+    let mut screenshots: HashMap<String, Vec<FindingAttachment>> = HashMap::new();
+    for shot in store
+        .list_finding_attachments(None)
+        .map_err(|e| e.to_string())?
+    {
+        screenshots
+            .entry(shot.finding_id.clone())
+            .or_default()
+            .push(shot);
+    }
     let cvss_map: HashMap<String, domain::export::CvssV4Score> = store
         .list_finding_cvss4_vectors()
         .map_err(|e| e.to_string())?
@@ -650,6 +667,7 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 .fold(finding.created_at_ms, i64::max);
             let (lane, closed_at_ms) = lifecycles.remove(&finding.id).unwrap_or_default();
             Ok(IssueRow {
+                screenshots: screenshots.remove(&finding.id).unwrap_or_default(),
                 lane,
                 closed_at_ms,
                 finding,
@@ -1194,6 +1212,7 @@ impl ExportRedactor for ScannerRedactor {
 /// workspace's in-scope hosts, which the attestation report lists.
 pub fn render_redacted_export(
     store: &WorkspaceStore,
+    blobs: &BlobStore,
     workspace_name: &str,
     scope: &[String],
     format: ExportFormat,
@@ -1206,7 +1225,16 @@ pub fn render_redacted_export(
     let cvss4 = store
         .list_finding_cvss4_vectors()
         .map_err(|e| e.to_string())?;
-    let enriched = enrich_findings(&findings, &triages, &evidence, &cvss4);
+    let mut enriched = enrich_findings(&findings, &triages, &evidence, &cvss4);
+    let screenshots = Screenshots {
+        blobs,
+        sanitizer: &ScreenshotSanitizer,
+    };
+    if matches!(format, ExportFormat::Html | ExportFormat::Markdown) {
+        screenshots
+            .add_to(store, &mut enriched)
+            .map_err(|e| e.to_string())?;
+    }
     let redactor = ScannerRedactor(SecretScanner::new());
     let (masked, mut secrets_redacted) = redact_enriched_findings(&enriched, &redactor);
     let content = match format {
@@ -1220,11 +1248,19 @@ pub fn render_redacted_export(
                 .map_err(|e| format!("list passive alerts: {e}"))?;
             let (name, in_name) = redactor.redact(workspace_name);
             secrets_redacted += in_name;
-            export_executive_report_html(&name, &masked, &coverage, &passive)
+            ReportContent::Linked(export_executive_report_html_linked(
+                &name, &masked, &coverage, &passive,
+            ))
         }
-        ExportFormat::Markdown | ExportFormat::Json | ExportFormat::Csv | ExportFormat::Sarif => {
+        ExportFormat::Markdown => {
+            ReportContent::Linked(export_findings_markdown_linked(&masked).map_text(|text| {
+                let (content, found) = redactor.redact(text);
+                secrets_redacted += found;
+                content
+            }))
+        }
+        ExportFormat::Json | ExportFormat::Csv | ExportFormat::Sarif => {
             let rendered = match format {
-                ExportFormat::Markdown => export_findings_markdown(&masked),
                 ExportFormat::Json => export_findings_json(&masked),
                 ExportFormat::Csv => export_findings_csv(&masked),
                 _ => export_findings_sarif(&masked),
@@ -1235,15 +1271,15 @@ pub fn render_redacted_export(
                 redactor.redact(&rendered)
             };
             secrets_redacted += found;
-            content
+            ReportContent::Text(content)
         }
         ExportFormat::Pdf | ExportFormat::Attestation => {
-            return render_laid_out(store, workspace_name, scope, format);
+            return render_laid_out(store, screenshots, workspace_name, scope, format);
         }
     };
     Ok(RedactedExport {
         format,
-        content: ReportContent::Text(content),
+        content,
         secrets_redacted,
         findings_count: findings.len(),
     })
@@ -1253,13 +1289,14 @@ pub fn render_redacted_export(
 /// and for the CLI).
 fn render_laid_out(
     store: &WorkspaceStore,
+    screenshots: Screenshots<'_>,
     workspace_name: &str,
     scope: &[String],
     format: ExportFormat,
 ) -> Result<RedactedExport, String> {
     let redactor = ScannerRedactor(SecretScanner::new());
     let (content, secrets_redacted, findings_count) = if format == ExportFormat::Pdf {
-        let report = export_workspace_pdf(store, workspace_name, &redactor, now_ms())
+        let report = export_workspace_pdf(store, workspace_name, &redactor, now_ms(), screenshots)
             .map_err(|e| e.to_string())?;
         let content = ReportContent::Pdf(report.content);
         (content, report.secrets_redacted, report.findings_count)

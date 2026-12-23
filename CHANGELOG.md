@@ -6,6 +6,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Added
 
+- A finding takes screenshots (PNG or JPEG). Draw masks over what must not leave, add a caption and a description, look at it fitted or at its own size, undo the last mask change, and the HTML, Markdown and PDF reports carry the picture with the masked areas painted black and all metadata removed. A Markdown report puts the pictures in `<name>.assets` beside it, so `penta export --format md` needs `--out` when there are screenshots. JSON, CSV, SARIF, HAR and the attestation report carry none, and agents and MCP clients cannot read them. The workspace and its archives keep the original, unmasked file.
 - `penta export --format pdf` and `--format attestation` write the PDF and attestation reports the desktop writes, with secrets redacted unless `--no-redact` is given, which now prints a warning for every format.
 - `penta plugin install` installs a local bundle and `penta plugin sign` signs one. Without a trusted signature, install needs `--allow-unsigned-local`.
 - `penta skill blocked` lists playbooks that screening blocked; `penta skill allow <id>` loads one anyway and records the decision. In the desktop, a blocked playbook stays listed and editable, and "Allow playbook" does the same after you confirm.

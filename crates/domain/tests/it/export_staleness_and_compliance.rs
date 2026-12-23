@@ -203,6 +203,7 @@ fn staleness_classification_covers_fresh_aging_stale_unverified_and_retest_prece
 fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> TestResult {
     let items = vec![
         EnrichedFinding {
+            screenshots: Vec::new(),
             finding: mk_finding(
                 "F-FRESH",
                 "Fresh SQL Injection",
@@ -223,6 +224,7 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
             )],
         },
         EnrichedFinding {
+            screenshots: Vec::new(),
             finding: mk_finding(
                 "F-AGING",
                 "Aging IDOR",
@@ -238,6 +240,7 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
             retests: Vec::new(),
         },
         EnrichedFinding {
+            screenshots: Vec::new(),
             finding: mk_finding(
                 "F-STALE",
                 "Stale SSRF",
@@ -258,6 +261,7 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
             )],
         },
         EnrichedFinding {
+            screenshots: Vec::new(),
             finding: mk_finding(
                 "F-UNV",
                 "Unverified XSS Candidate",

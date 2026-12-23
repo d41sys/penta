@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use domain::{
-    EnrichedFinding, FindingRecord, PdfBlock, WorkspaceStore, export_findings_pdf,
-    export_workspace_attestation, export_workspace_pdf, render_pdf,
+    BlobStore, EnrichedFinding, FindingRecord, ImageError, ImageSanitizer, MaskRect, PdfBlock,
+    Sanitized, Screenshots, WorkspaceStore, export_findings_pdf, export_workspace_attestation,
+    export_workspace_pdf, render_pdf,
 };
 use pdf_extract::content::Content;
 use pdf_extract::{
@@ -108,6 +109,7 @@ fn unmasked(text: &str) -> String {
 
 fn finding(title: &str, summary: &str, poc: &str) -> EnrichedFinding {
     EnrichedFinding {
+        screenshots: Vec::new(),
         finding: FindingRecord {
             id: "F-1".into(),
             title: title.into(),
@@ -476,11 +478,26 @@ fn store_with(summary: &str) -> WorkspaceStore {
     store
 }
 
+/// For workspaces with no screenshot: asked to read one, it fails.
+struct NoImages;
+
+impl ImageSanitizer for NoImages {
+    fn sanitize(&self, _: &[u8], _: &[MaskRect]) -> Result<Sanitized, ImageError> {
+        Err(ImageError::new("no screenshot expected"))
+    }
+}
+
 #[test]
 fn a_value_over_two_lines_is_masked_before_layout_in_fields_and_workspace_name() {
     let store = store_with("key first-half\nsecond-half end");
-    let out =
-        export_workspace_pdf(&store, "lab first-half\nsecond-half", &mask, 0).expect("written");
+    let blobs =
+        BlobStore::open(std::env::temp_dir().join("penta-pdf-report-blobs")).expect("blobs");
+    let screenshots = Screenshots {
+        blobs: &blobs,
+        sanitizer: &NoImages,
+    };
+    let out = export_workspace_pdf(&store, "lab first-half\nsecond-half", &mask, 0, screenshots)
+        .expect("written");
     let read = text(out.content.pdf());
     assert!(!read.contains("half"), "{read}");
     assert_eq!(out.secrets_redacted, 2);

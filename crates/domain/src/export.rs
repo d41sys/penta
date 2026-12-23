@@ -15,14 +15,19 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 mod attestation;
+mod linked;
 mod pdf;
 mod report;
 
 pub use attestation::{AttestationInput, export_attestation_markdown};
+pub use linked::{LinkedReport, ReportFormat, is_screenshot_asset};
 pub use pdf::{PdfBlock, PdfError, PdfReport, export_findings_pdf, render_pdf};
-pub use report::{Exported, ReportError, export_workspace_attestation, export_workspace_pdf};
+pub use report::{
+    Exported, ReportError, Screenshots, export_workspace_attestation, export_workspace_pdf,
+};
 
 use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
+use crate::screenshot::Screenshot;
 use crate::store::{
     CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingRecord,
     FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord,
@@ -170,6 +175,9 @@ pub struct EnrichedFinding {
     pub cvss4: Option<CvssV4Score>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retests: Vec<FindingRetestRecord>,
+    /// Sanitized screenshots, which only the HTML, Markdown and PDF reports carry.
+    #[serde(skip)]
+    pub screenshots: Vec<Screenshot>,
 }
 
 impl EnrichedFinding {
@@ -394,6 +402,7 @@ pub fn enrich_findings_with_retests(
             evidence: ev_map.remove(f.id.as_str()).unwrap_or_default(),
             cvss4: cvss_map.get(f.id.as_str()).cloned(),
             retests: retest_map.remove(f.id.as_str()).unwrap_or_default(),
+            screenshots: Vec::new(),
         })
         .collect()
 }
@@ -486,6 +495,11 @@ pub fn export_findings_markdown_with_staleness(
     now_ms: i64,
     stale_after_days: u64,
 ) -> String {
+    let marked = markdown_marked(items, now_ms, stale_after_days);
+    LinkedReport::new(ReportFormat::Markdown, marked, items).inline()
+}
+
+fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64) -> String {
     let deduped = deduplicate_enriched_findings(items);
     let mut out = String::from("# Penta Security Findings Report\n\n");
     out.push_str(&format!("Total findings: **{}**\n\n", deduped.len()));
@@ -555,6 +569,9 @@ pub fn export_findings_markdown_with_staleness(
         {
             out.push_str(&format!("### Proof of Concept\n\n```bash\n{poc}\n```\n\n"));
         }
+        item.screenshots
+            .iter()
+            .for_each(|shot| out.push_str(&linked::mark(shot)));
         out.push_str(&format!(
             "### Remediation ({})\n\n{}\n\n- **Verification:** {}\n- **Standards:** {}\n\n",
             rem.vuln_class,
@@ -589,6 +606,13 @@ pub fn export_findings_markdown_with_staleness(
 #[must_use]
 pub fn export_findings_markdown(items: &[EnrichedFinding]) -> String {
     export_findings_markdown_with_staleness(items, current_unix_ms(), DEFAULT_STALE_AFTER_DAYS)
+}
+
+/// [`export_findings_markdown`] with its screenshots still to be put in.
+#[must_use]
+pub fn export_findings_markdown_linked(items: &[EnrichedFinding]) -> LinkedReport {
+    let marked = markdown_marked(items, current_unix_ms(), DEFAULT_STALE_AFTER_DAYS);
+    LinkedReport::new(ReportFormat::Markdown, marked, items)
 }
 
 /// Build a strict OASIS SARIF 2.1.0 & GitHub Code Scanning-compatible JSON `Value` with explicit
@@ -1297,6 +1321,25 @@ pub fn export_executive_report_html_with_staleness(
     now_ms: i64,
     stale_after_days: u64,
 ) -> String {
+    let marked = html_marked(
+        workspace_name,
+        items,
+        coverage,
+        passive_alerts,
+        now_ms,
+        stale_after_days,
+    );
+    LinkedReport::new(ReportFormat::Html, marked, items).inline()
+}
+
+fn html_marked(
+    workspace_name: &str,
+    items: &[EnrichedFinding],
+    coverage: &[CoverageEntryRecord],
+    passive_alerts: &[PassiveAlertRecord],
+    now_ms: i64,
+    stale_after_days: u64,
+) -> String {
     let deduped = deduplicate_enriched_findings(items);
     let active_findings: Vec<&EnrichedFinding> = deduped
         .iter()
@@ -1378,6 +1421,7 @@ pub fn export_executive_report_html_with_staleness(
                 "<div class=\"retests\"><strong>Retest History</strong><ul>{entries}</ul></div>"
             )
         };
+        let shots: String = item.screenshots.iter().map(linked::mark).collect();
         finding_rows.push_str(&format!(
             "<article class=\"card\">
               <div class=\"meta\">
@@ -1396,6 +1440,7 @@ pub fn export_executive_report_html_with_staleness(
                 <strong>Remediation ({rem_class}):</strong> {rem_text}<br />
                 <span class=\"sub\"><strong>Verification:</strong> {rem_verify} &bull; <strong>Standards:</strong> {rem_refs}</span>
               </div>
+              {shots}
               {retest_block}
             </article>",
             sev_lc = html_escape(&f.severity.to_ascii_lowercase()),
@@ -1450,6 +1495,9 @@ pub fn export_executive_report_html_with_staleness(
   .remediation {{ margin-top: 10px; padding: 8px 10px; background: #f8fafc; border-left: 3px solid #2563eb; font-size: 13px; }}
   .retests {{ margin-top: 8px; font-size: 12px; }}
   .retests ul {{ margin: 4px 0 0 18px; padding: 0; }}
+  figure {{ margin: 10px 0 0; }}
+  figure img {{ max-width: 100%; height: auto; border: 1px solid #d9dde5; }}
+  figcaption {{ font-size: 12px; color: #5b6270; }}
   code {{ font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }}
   @media print {{ body {{ margin: 0; max-width: none; }} }}
 </style>
@@ -1511,6 +1559,25 @@ pub fn export_executive_report_html(
         current_unix_ms(),
         DEFAULT_STALE_AFTER_DAYS,
     )
+}
+
+/// [`export_executive_report_html`] with its screenshots still to be put in.
+#[must_use]
+pub fn export_executive_report_html_linked(
+    workspace_name: &str,
+    items: &[EnrichedFinding],
+    coverage: &[CoverageEntryRecord],
+    passive_alerts: &[PassiveAlertRecord],
+) -> LinkedReport {
+    let marked = html_marked(
+        workspace_name,
+        items,
+        coverage,
+        passive_alerts,
+        current_unix_ms(),
+        DEFAULT_STALE_AFTER_DAYS,
+    );
+    LinkedReport::new(ReportFormat::Html, marked, items)
 }
 
 /// Standardized entry from Penta's Living Findings & Remediation Library (SysReptor/Ghostwriter pattern).
@@ -1751,6 +1818,15 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
                         && r.summary == rt.summary
                 }) {
                     existing.retests.push(rt.clone());
+                }
+            }
+            for shot in &item.screenshots {
+                if !existing
+                    .screenshots
+                    .iter()
+                    .any(|s| s.attachment_id == shot.attachment_id)
+                {
+                    existing.screenshots.push(shot.clone());
                 }
             }
         } else {
@@ -2050,6 +2126,10 @@ pub fn redact_enriched_findings<R: ExportRedactor + ?Sized>(
             }
             for rt in &mut cloned.retests {
                 scrub(&mut rt.summary);
+            }
+            for shot in &mut cloned.screenshots {
+                scrub(&mut shot.caption);
+                scrub(&mut shot.alt_text);
             }
             cloned
         })
@@ -3432,6 +3512,7 @@ mod tests {
     #[test]
     fn deduplicates_cross_tool_findings_and_resolves_living_remediation() {
         let mk = |id: &str, sev: &str, traffic_id: i64| EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: id.to_string(),
                 title: "Duplicate IDOR".to_string(),
@@ -3478,6 +3559,7 @@ mod tests {
     fn deduplication_upgrades_poe_triage_notes_and_uses_canonical_fallback_across_all_exporters()
     -> Result<(), Box<dyn std::error::Error>> {
         let nuclei_candidate = EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "nuclei-sqli-1".to_string(),
                 title: "Generic SQLi".to_string(),
@@ -3511,6 +3593,7 @@ mod tests {
         };
 
         let penta_verified = EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "penta-sqli-1".to_string(),
                 title: "SQL Injection on Orders API".to_string(),
@@ -3647,6 +3730,7 @@ mod tests {
         );
 
         let enriched = vec![EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-LEAK".to_string(),
                 title: format!("Exposed token {aws_key}"),
@@ -3757,6 +3841,7 @@ mod tests {
 
         // Also verify `deduplicate_enriched_findings` with `asset_id: None` and em-dash title
         let finding_emdash = EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-UTF8".to_string(),
                 title: "IDOR — Invoice API".to_string(),
@@ -3793,6 +3878,7 @@ mod tests {
             created_at_ms: 1000,
         };
         let enriched = vec![EnrichedFinding {
+            screenshots: Vec::new(),
             finding,
             triage: Some(FindingTriageRecord {
                 finding_id: "f-1".to_string(),

@@ -12,10 +12,11 @@ mod font;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use self::font::{Faces, Glyph, Style, Used, packed_stream};
+use self::font::{Faces, Glyph, Style, Used, deflated_stream, packed_stream};
 use super::{
     EnrichedFinding, ExportRedactor, deduplicate_enriched_findings, lookup_living_remediation,
 };
+use crate::screenshot::CleanPng;
 use crate::store::FindingLane;
 
 /// Why a report could not be written: a fault in the bundled fonts or in compressing them.
@@ -79,6 +80,13 @@ const CELL_PAD: f32 = 4.0;
 const HEADING_KEEP: f32 = 112.0;
 const SUBHEADING_KEEP: f32 = 66.0;
 
+/// Points a screenshot's pixel is drawn at unless the page is too small: 96 pixels to the inch.
+const POINTS_PER_PIXEL: f32 = 0.75;
+/// The size, line height and space above of a screenshot's caption.
+const CAPTION_SIZE: f32 = 8.5;
+const CAPTION_LEAD: f32 = 11.0;
+const CAPTION_GAP: f32 = 2.0;
+
 /// One block of a report, laid out top to bottom.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PdfBlock {
@@ -88,6 +96,11 @@ pub enum PdfBlock {
     Paragraph(String),
     /// Monospaced text kept line for line (a PoC or a request).
     Mono(String),
+    /// A screenshot, shrunk to the page, with its caption (drawn when it has one) under it.
+    Image {
+        png: CleanPng,
+        caption: String,
+    },
     /// A table: column titles, each column's share of the text width, then the rows.
     Table {
         head: Vec<String>,
@@ -160,9 +173,11 @@ fn wrap(faces: &Faces, style: Style, size: f32, text: &str, width: f32) -> Vec<V
 }
 
 /// Pages being filled: each page's content-stream operators.
-struct Layout {
+struct Layout<'a> {
     faces: Faces,
     used: Used,
+    /// The screenshots drawn so far, named `Im0`, `Im1`, … in this order.
+    images: Vec<&'a CleanPng>,
     pages: Vec<String>,
     y: f32,
     /// What has been drawn, for [`PdfReport::paragraphs`].
@@ -171,11 +186,12 @@ struct Layout {
     text: Vec<String>,
 }
 
-impl Layout {
-    fn new() -> Result<Layout, PdfError> {
+impl<'a> Layout<'a> {
+    fn new() -> Result<Self, PdfError> {
         Ok(Layout {
             faces: Faces::load()?,
             used: Used::default(),
+            images: Vec::new(),
             pages: vec![String::new()],
             y: PAGE_H - MARGIN,
             paragraphs: Vec::new(),
@@ -241,6 +257,41 @@ impl Layout {
             self.y -= lead;
             let y = self.y + (lead - size) * 0.5;
             self.text(size, MARGIN, y, &line);
+        }
+    }
+
+    fn image(&mut self, png: &'a CleanPng, caption: &str) {
+        // Both sides are bounded far below f32's exact range.
+        let (w, h) = (png.width() as f32, png.height() as f32);
+        // The caption is kept whole with its picture: it is measured first.
+        let keep = if caption.is_empty() {
+            0.0
+        } else {
+            let lines = self.wrapped(Style::Regular, CAPTION_SIZE, caption, BODY_W);
+            // Counted in f32 only for layout.
+            CAPTION_GAP + lines.len() as f32 * CAPTION_LEAD
+        };
+        let tallest = PAGE_H - 2.0 * MARGIN - 6.0 - keep;
+        let scale = POINTS_PER_PIXEL.min(BODY_W / w).min(tallest / h);
+        let (w, h) = (w * scale, h * scale);
+        self.ensure(6.0 + h + keep);
+        self.y -= 6.0 + h;
+        let op = format!(
+            "q {w:.2} 0 0 {h:.2} {MARGIN:.2} {:.2} cm /Im{} Do Q\n",
+            self.y,
+            self.images.len()
+        );
+        self.page().push_str(&op);
+        self.images.push(png);
+        if !caption.is_empty() {
+            self.lines(
+                Style::Regular,
+                CAPTION_SIZE,
+                CAPTION_LEAD,
+                caption,
+                CAPTION_GAP,
+                0.0,
+            );
         }
     }
 
@@ -352,6 +403,7 @@ pub fn render_pdf(title: &str, blocks: &[PdfBlock]) -> Result<PdfReport, PdfErro
             PdfBlock::Subheading(s) => l.lines(Style::Bold, 10.5, 15.0, s, 8.0, SUBHEADING_KEEP),
             PdfBlock::Paragraph(s) => l.lines(Style::Regular, 9.5, 13.0, s, 3.0, 0.0),
             PdfBlock::Mono(s) => l.lines(Style::Mono, 8.0, 10.5, s, 3.0, 0.0),
+            PdfBlock::Image { png, caption } => l.image(png, caption),
             PdfBlock::Table { head, widths, rows } => l.table(head, widths, rows),
         }
     }
@@ -387,6 +439,23 @@ pub fn render_pdf(title: &str, blocks: &[PdfBlock]) -> Result<PdfReport, PdfErro
         format!("<< /Title <FEFF{title_hex}> /Producer (Penta) >>"),
     ];
     let fonts = l.used.embed(&mut objects)?;
+    let mut xobjects = String::new();
+    for (i, png) in l.images.iter().enumerate() {
+        let (width, height) = (png.width(), png.height());
+        // The PNG's own compressed rows, which `Predictor 15` reads: nothing is encoded twice.
+        objects.push(deflated_stream(
+            &png.pixel_stream(),
+            &format!(
+                "/Type /XObject /Subtype /Image /Width {width} /Height {height} \
+                 /ColorSpace /DeviceRGB /BitsPerComponent 8 /DecodeParms [null << /Predictor 15 \
+                 /Colors 3 /BitsPerComponent 8 /Columns {width} >>]"
+            ),
+        ));
+        let _ = write!(xobjects, "/Im{i} {} 0 R ", objects.len());
+    }
+    if !xobjects.is_empty() {
+        xobjects = format!("/XObject << {xobjects}>> ");
+    }
     let first_page = objects.len() + 1;
     let kids: Vec<String> = (0..total)
         .map(|i| format!("{} 0 R", first_page + 2 * i))
@@ -398,7 +467,7 @@ pub fn render_pdf(title: &str, blocks: &[PdfBlock]) -> Result<PdfReport, PdfErro
     for (i, content) in l.pages.iter().enumerate() {
         objects.push(format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W:.0} {PAGE_H:.0}] \
-             /Resources << /Font << {fonts}>> >> /Contents {} 0 R >>",
+             /Resources << /Font << {fonts}>> {xobjects}>> /Contents {} 0 R >>",
             first_page + 2 * i + 1
         ));
         objects.push(packed_stream(content.as_bytes(), "")?);
@@ -594,6 +663,13 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
                 refs.join(", ")
             )));
         }
+        if !item.screenshots.is_empty() {
+            blocks.push(PdfBlock::Subheading("Screenshots".to_string()));
+            blocks.extend(item.screenshots.iter().map(|shot| PdfBlock::Image {
+                png: shot.image.clone(),
+                caption: shot.caption.clone(),
+            }));
+        }
         let rem = lookup_living_remediation(&f.vuln_class);
         blocks.push(PdfBlock::Subheading("Remediation".to_string()));
         blocks.push(PdfBlock::Paragraph(rem.remediation.to_string()));
@@ -642,6 +718,7 @@ fn render_masked<R: ExportRedactor + ?Sized>(
             | PdfBlock::Paragraph(s)
             | PdfBlock::Mono(s) => settle(s),
             PdfBlock::Table { rows, .. } => rows.iter_mut().flatten().for_each(&settle),
+            PdfBlock::Image { caption, .. } => settle(caption),
         }
     }
     render_pdf("Penta findings report", &blocks)
@@ -727,6 +804,7 @@ mod tests {
             triage: None,
             evidence: Vec::new(),
             cvss4: None,
+            screenshots: Vec::new(),
             retests: vec![FindingRetestRecord {
                 id: 1,
                 finding_id: id.to_string(),

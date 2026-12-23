@@ -41,7 +41,34 @@ settle
 press findings-bind-dialog-primary
 tick 500
 settle
+== screenshot-none
+scroll findings-detail-scroll 250
+tick 100
+settle
+== screenshot-attached
+press findings-shot-attach
+tick 100
+panel-pick {attach}
+tick 600
+settle
+scroll findings-detail-scroll 250
+tick 100
+settle
+== screenshot-masked
+press findings-shot-add-mask
+tick 600
+settle
+== screenshot-actual-size
+press findings-shot-zoom:1
+tick 300
+settle
+== screenshot-remove-open
+press findings-shot-remove
+tick 100
+settle
 == second-issue
+press findings-shot-remove-dialog-dismiss
+tick 100
 press findings-new
 tick 100
 focus findings-edit-title:input

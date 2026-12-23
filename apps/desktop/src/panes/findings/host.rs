@@ -8,9 +8,11 @@ use std::sync::Arc;
 
 use domain::{
     CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord,
-    HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme,
+    HeaderList, LinkedReport, PassiveAlertRecord, ReportFormat, SlaPolicy, TrafficRecord,
+    TrafficScheme,
 };
 use protect::SecretScanner;
+use protect::screenshot::write_markdown_report;
 use proxy::{ReplayError, ReplayRequest, replay_request_with_vault};
 
 use super::model::{
@@ -385,10 +387,11 @@ impl Host {
         let store = self.store.clone();
         let workspace_name = self.name.clone();
         let scope = Arc::clone(&self.scope);
+        let blobs = self.blobs.clone();
         async move {
             let hosts = scope.lock().await.allow_hosts().to_vec();
             tokio::task::spawn_blocking(move || {
-                render_redacted_export(&store, &workspace_name, &hosts, format)
+                render_redacted_export(&store, &blobs, &workspace_name, &hosts, format)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -423,10 +426,23 @@ impl Host {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or_else(|| "invalid report filename".to_string())?;
-                let safe_content = report_content_to_write(&path, &content)?;
                 let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace root: {e}"))?;
                 let rel = std::path::Path::new("reports").join(clean_name);
+                // By what the report is, whatever the file is named.
+                if let ReportContent::Linked(report) = &content
+                    && report.format() == ReportFormat::Markdown
+                {
+                    let assets = std::path::Path::new("reports").join(asset_dir(&path));
+                    // Without screenshots there may still be files of an earlier save to remove.
+                    if report.screenshot_count() > 0 || workspace_dir.join(&assets).is_dir() {
+                        let judged = judged(&SecretScanner::new(), &path, report);
+                        write_markdown_report(&root, &rel, &assets, &judged)
+                            .map_err(|e| format!("write {}: {e}", path.display()))?;
+                        return Ok(path.display().to_string());
+                    }
+                }
+                let safe_content = report_content_to_write(&path, &content)?;
                 root.write_bytes(&rel, safe_content.as_bytes())
                     .map_err(|e| format!("write {}: {e}", path.display()))?;
                 Ok(path.display().to_string())
@@ -450,17 +466,49 @@ pub(super) fn report_content_to_write(
         ReportContent::Pdf(report) => {
             return Ok(report.checked(&ScannerRedactor(scanner))?.to_string());
         }
+        ReportContent::Linked(report) => {
+            let judged = judged(&scanner, path, report);
+            return Ok(if judged.format() == ReportFormat::Html {
+                judged.inline()
+            } else {
+                judged.linked(&asset_dir(path))
+            });
+        }
         ReportContent::Text(text) => text,
     };
-    let is = |wanted: &str| path.extension().is_some_and(|e| e == wanted);
+    Ok(gate(&scanner, path, content))
+}
+
+/// The gate over a report that is still to be given its pictures, as what it is written in.
+fn judged(scanner: &SecretScanner, path: &std::path::Path, report: &LinkedReport) -> LinkedReport {
+    let as_written = path.with_extension(if report.format() == ReportFormat::Html {
+        "html"
+    } else {
+        "md"
+    });
+    report
+        .clone()
+        .map_text(|text| gate(scanner, &as_written, text))
+}
+
+/// The directory beside a Markdown report that holds the screenshots it links.
+pub(super) fn asset_dir(path: &std::path::Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("report");
+    format!("{stem}.assets")
+}
+
+fn gate(scanner: &SecretScanner, path: &std::path::Path, content: &str) -> String {
     // The HTML report's fields were masked before it was rendered; each piece of text between
     // two angle brackets is judged alone, so that no mask takes the markup after it.
-    let (safe_content, _) = if is("html") {
+    let (safe_content, _) = if path.extension().is_some_and(|e| e == "html") {
         scanner.redact_safe_markup(content)
     } else {
         scanner.redact_safe_file(path, content)
     };
-    Ok(safe_content)
+    safe_content
 }
 
 /// Whether the report `file_name` is already saved under the workspace's `reports` folder.

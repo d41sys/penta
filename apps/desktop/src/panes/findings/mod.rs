@@ -24,6 +24,7 @@ mod live;
 mod model;
 mod passive;
 mod queue;
+mod screenshots;
 mod sla;
 #[cfg(test)]
 mod tests;
@@ -82,6 +83,8 @@ enum Panel {
     Bind,
     /// The dialog that asks whether a saved report is replaced.
     Overwrite,
+    /// The dialog that asks whether a screenshot is removed.
+    RemoveScreenshot,
 }
 
 /// What another pane asked to be shown, kept until the findings have loaded.
@@ -176,6 +179,8 @@ pub struct State {
     // Export state
     export_format: ExportFormat,
     export_preview: Option<RedactedExport>,
+    /// The screenshot editor of the chosen finding.
+    shots: screenshots::State,
     /// Each tab's list beside its detail, and the detail over its evidence.
     issues_split: ui::SplitState,
     issues_detail_split: ui::SplitState,
@@ -256,6 +261,7 @@ impl Default for State {
             cov_reason: String::new(),
             export_format: ExportFormat::Html,
             export_preview: None,
+            shots: screenshots::State::default(),
             issues_split: ui::SplitState::default(),
             issues_detail_split: ui::SplitState::default(),
             queue_split: ui::SplitState::default(),
@@ -490,6 +496,8 @@ fn read_again(app: &mut App) {
         reload(app);
     }
 }
+
+pub use screenshots::on_file_choice;
 
 pub fn reload(app: &mut App) {
     let Some(host) = app.host.clone() else {
@@ -1045,6 +1053,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .children(
             (app.findings.panel == Some(Panel::Bind))
                 .then(|| evidence::bind_dialog(app, cx))
+                .into_iter()
+                .flatten(),
+        )
+        .children(
+            (app.findings.panel == Some(Panel::RemoveScreenshot))
+                .then(|| screenshots::remove_dialog(app, cx))
                 .into_iter()
                 .flatten(),
         )

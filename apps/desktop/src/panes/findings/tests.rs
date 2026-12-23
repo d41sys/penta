@@ -54,6 +54,7 @@ fn a_save_whose_triage_failed_keeps_the_form_on_the_stored_finding() {
 
 pub(super) fn issue(id: &str, title: &str, severity: &str, state: &str) -> IssueRow {
     IssueRow {
+        screenshots: Vec::new(),
         finding: FindingRecord {
             id: id.to_string(),
             title: title.to_string(),
@@ -340,6 +341,11 @@ fn filter_issues_keeps_only_ticked_severities_and_states_matching_the_search() {
     assert!(filter_issues(&issues, &all, &all, &lanes, "zz-none").is_empty());
 }
 
+/// A blob store for workspaces with no screenshot.
+fn no_blobs() -> domain::BlobStore {
+    domain::BlobStore::open(std::env::temp_dir().join("penta-findings-no-blobs")).unwrap()
+}
+
 fn rendered(format: ExportFormat, content: &str) -> Result<RedactedExport, String> {
     Ok(RedactedExport {
         format,
@@ -508,7 +514,7 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
 
     for fmt in ExportFormat::ALL {
         let scope = ["api.example.test".to_string()];
-        let exported = render_redacted_export(&store, "demo-ws", &scope, fmt).unwrap();
+        let exported = render_redacted_export(&store, &no_blobs(), "demo-ws", &scope, fmt).unwrap();
         assert_eq!(exported.findings_count, 1);
         let shown = match fmt {
             ExportFormat::Pdf => drawn(&exported.content),
@@ -526,7 +532,8 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
         );
     }
 
-    let pdf = render_redacted_export(&store, "demo-ws", &[], ExportFormat::Pdf).unwrap();
+    let pdf =
+        render_redacted_export(&store, &no_blobs(), "demo-ws", &[], ExportFormat::Pdf).unwrap();
     assert!(
         pdf.content.starts_with("%PDF-1.") && drawn(&pdf.content).contains("ExposedGitHubToken")
     );
@@ -535,12 +542,27 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
     // The redacted PDF passes the save gate; the same layout with the secret is refused.
     let pdf_path = Path::new("/tmp/ws/reports/r.pdf");
     assert!(host::report_content_to_write(pdf_path, &pdf.content).is_ok());
-    let unmasked =
-        domain::export_workspace_pdf(&store, "demo-ws", &|t: &str| t.to_string(), 0).unwrap();
+    let unmasked = domain::export_workspace_pdf(
+        &store,
+        "demo-ws",
+        &|t: &str| t.to_string(),
+        0,
+        domain::Screenshots {
+            blobs: &no_blobs(),
+            sanitizer: &protect::screenshot::ScreenshotSanitizer,
+        },
+    )
+    .unwrap();
     let unmasked = ReportContent::Pdf(unmasked.content);
     assert!(host::report_content_to_write(pdf_path, &unmasked).is_err());
-    let attestation =
-        render_redacted_export(&store, "demo-ws", &[], ExportFormat::Attestation).unwrap();
+    let attestation = render_redacted_export(
+        &store,
+        &no_blobs(),
+        "demo-ws",
+        &[],
+        ExportFormat::Attestation,
+    )
+    .unwrap();
     assert!(attestation.content.contains("Exposed GitHub Token"));
 
     // Report path traversal guard
@@ -587,7 +609,7 @@ fn a_clean_pdf_report_is_saved_unchanged_by_the_secret_gate() {
             )
             .unwrap();
     }
-    let pdf = render_redacted_export(&store, "shop", &[], ExportFormat::Pdf).unwrap();
+    let pdf = render_redacted_export(&store, &no_blobs(), "shop", &[], ExportFormat::Pdf).unwrap();
     assert_eq!(pdf.secrets_redacted, 0);
     let saved = host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content)
         .expect("a clean PDF is not refused");
@@ -603,7 +625,7 @@ fn a_secret_like_workspace_name_is_masked_before_layout_and_does_not_stop_the_sa
         "lab password=Zq7Lm2Xa4Kp9".to_string(),
     ] {
         for format in [ExportFormat::Pdf, ExportFormat::Attestation] {
-            let out = render_redacted_export(&store, &name, &[], format).unwrap();
+            let out = render_redacted_export(&store, &no_blobs(), &name, &[], format).unwrap();
             let file = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
             host::report_content_to_write(&file, &out.content).unwrap();
             let shown = match format {
@@ -1055,7 +1077,7 @@ fn every_report_export_masks_an_opaque_credential_header() {
     ]
     .into_iter()
     .map(|format| {
-        render_redacted_export(&store, "lab", &[HEADER.to_string()], format)
+        render_redacted_export(&store, &no_blobs(), "lab", &[HEADER.to_string()], format)
             .unwrap()
             .content
             .to_string()
@@ -1110,7 +1132,7 @@ fn a_finding_ending_in_a_credential_name_leaves_every_export_readable() {
             .unwrap();
     }
     let export = |format| {
-        render_redacted_export(&store, "lab", &[], format)
+        render_redacted_export(&store, &no_blobs(), "lab", &[], format)
             .unwrap()
             .content
             .to_string()
@@ -1163,7 +1185,7 @@ fn an_apostrophe_before_a_password_leaves_none_of_it_in_csv_or_markdown() {
         })
         .unwrap();
     for format in [ExportFormat::Csv, ExportFormat::Markdown] {
-        let out = render_redacted_export(&store, "lab", &[], format)
+        let out = render_redacted_export(&store, &no_blobs(), "lab", &[], format)
             .unwrap()
             .content
             .to_string();
@@ -1292,7 +1314,7 @@ fn no_format_shows_a_credential_a_finding_quotes() {
             .unwrap();
     }
     for format in ExportFormat::ALL {
-        let out = render_redacted_export(&store, "lab", &[], format).unwrap();
+        let out = render_redacted_export(&store, &no_blobs(), "lab", &[], format).unwrap();
         let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
         let saved = host::report_content_to_write(&name, &out.content).unwrap();
         let text = if format == ExportFormat::Pdf {
@@ -1339,7 +1361,8 @@ fn a_masked_pdf_saves_wherever_its_lines_wrap() {
                     created_at_ms: 1,
                 })
                 .unwrap();
-            let pdf = render_redacted_export(&store, "lab", &[], ExportFormat::Pdf).unwrap();
+            let pdf =
+                render_redacted_export(&store, &no_blobs(), "lab", &[], ExportFormat::Pdf).unwrap();
             let saved =
                 host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content);
             assert!(saved.is_ok(), "{filler}: {phrase}");
@@ -1360,6 +1383,7 @@ fn a_pdf_that_was_not_masked_is_refused_however_its_lines_wrap() {
     for secret in secrets {
         for filler in 0..110 {
             let item = domain::EnrichedFinding {
+                screenshots: Vec::new(),
                 finding: FindingRecord {
                     id: "F-1".into(),
                     title: "Token".into(),
@@ -1493,7 +1517,7 @@ proptest! {
             .record_finding_retest("F-1", 2, "reproduced", Some(200), &retest, None)
             .unwrap();
         for format in ExportFormat::ALL {
-            let out = render_redacted_export(&store, &workspace, &[], format).unwrap();
+            let out = render_redacted_export(&store, &no_blobs(), &workspace, &[], format).unwrap();
             let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
             let saved = host::report_content_to_write(&name, &out.content);
             prop_assert!(saved.is_ok(), "{:?}: {:?}", format, out.content.readable());
@@ -1503,6 +1527,133 @@ proptest! {
                 saved.unwrap()
             };
             prop_assert!(!text.contains(CANARY), "{:?}\n{}", format, text);
+        }
+    }
+}
+
+/// What captions of security evidence are made of, and what breaks Markdown and HTML.
+const CAPTION_WORDS: &[&str] = &[
+    "password",
+    "password:",
+    "Password=",
+    "Cookie:",
+    "Session Cookie: sid=",
+    "x-api-key:",
+    "Authorization: Bearer ",
+    "token=",
+    "api_key=",
+    "-----BEGIN PRIVATE KEY-----",
+    "abc123def456ghi789",
+    "[",
+    "]",
+    "(",
+    ")",
+    "![",
+    "](",
+    "`",
+    "```",
+    "\n",
+    "\r\n",
+    "\"",
+    "'",
+    "<",
+    ">",
+    "*",
+    "|",
+    " ",
+    "Sign-in form, ",
+];
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(250))]
+
+    #[test]
+    fn a_screenshot_is_in_the_saved_report_whatever_its_texts_say(
+        caption in proptest::collection::vec(proptest::sample::select(CAPTION_WORDS), 0..8),
+        alt in proptest::collection::vec(proptest::sample::select(CAPTION_WORDS), 0..8),
+    ) {
+        const CANARY: &str = "Zq7Lm2Xa4Kp9";
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        store.upsert_finding(&issue("F-1", "IDOR", "high", "verified").finding).unwrap();
+        let dir = std::env::temp_dir().join("penta-findings-caption-blobs");
+        let blobs = domain::BlobStore::open(dir).unwrap();
+        let shot = store
+            .add_finding_attachment(
+                domain::NewAttachment {
+                    finding_id: "F-1",
+                    file_name: "s.png",
+                    bytes: include_bytes!("../../../tests/fixtures/screenshot.png"),
+                },
+                &blobs,
+                &::protect::screenshot::ScreenshotSanitizer,
+                1,
+            )
+            .unwrap();
+        store
+            .set_attachment_text(
+                &shot.id,
+                &format!("{} password: {CANARY}", caption.concat()),
+                &alt.concat(),
+            )
+            .unwrap();
+        for (format, link) in [
+            (ExportFormat::Markdown, format!("](r.assets/{}", shot.id)),
+            (ExportFormat::Html, "<img src=\"data:image/png;base64,".to_string()),
+        ] {
+            let out = render_redacted_export(&store, &blobs, "lab", &[], format).unwrap();
+            let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
+            let saved = host::report_content_to_write(&name, &out.content).unwrap();
+            prop_assert_eq!(saved.matches(&link).count(), 1, "{:?}: {}", format, saved);
+            prop_assert!(!saved.contains(CANARY), "{:?}: {}", format, saved);
+        }
+    }
+}
+
+#[test]
+fn a_report_saved_under_another_extension_still_writes_its_pictures() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let host = crate::host::Host::open(folder.path()).unwrap();
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    store
+        .upsert_finding(&issue("F-1", "IDOR", "high", "verified").finding)
+        .unwrap();
+    let blobs = domain::BlobStore::open(folder.path().join("blobs")).unwrap();
+    store
+        .add_finding_attachment(
+            domain::NewAttachment {
+                finding_id: "F-1",
+                file_name: "s.png",
+                bytes: include_bytes!("../../../tests/fixtures/screenshot.png"),
+            },
+            &blobs,
+            &::protect::screenshot::ScreenshotSanitizer,
+            1,
+        )
+        .unwrap();
+    for (format, name) in [
+        (ExportFormat::Markdown, "as-markdown.json"),
+        (ExportFormat::Html, "as-html.csv"),
+    ] {
+        let out = render_redacted_export(&store, &blobs, "lab", &[], format).unwrap();
+        let saved = runtime
+            .block_on(host.findings_save_report(name.to_string(), out.content))
+            .unwrap();
+        let saved = std::fs::read_to_string(saved).unwrap();
+        if format == ExportFormat::Markdown {
+            let link = saved
+                .split("](")
+                .filter_map(|rest| rest.split(')').next())
+                .find(|link| link.starts_with("as-markdown.assets/"))
+                .unwrap_or_else(|| panic!("no link to the picture: {saved}"));
+            let report = Path::new(name);
+            let reports = host.workspace_dir.join("reports");
+            assert!(reports.join(link).is_file(), "{link} beside {report:?}");
+        } else {
+            assert!(
+                saved.contains("<img src=\"data:image/png;base64,"),
+                "{saved}"
+            );
         }
     }
 }

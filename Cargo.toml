@@ -78,6 +78,11 @@ tree-sitter-typescript = "0.23"
 tree-sitter-python = "0.25"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
+# Reading and writing attached screenshots, the decoders Weft already draws pictures with: png
+# (MIT or Apache-2.0) and zune-jpeg (MIT, Apache-2.0 or Zlib).
+png = "0.18"
+zune-jpeg = "0.5"
+zune-core = "0.5"
 brotli-decompressor = "5"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }

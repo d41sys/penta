@@ -20,6 +20,11 @@ use crate::headers::HeaderList;
 use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
 
+mod attachments;
+pub use attachments::{
+    AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
+    NewAttachment,
+};
 mod ws_history;
 pub use ws_history::{
     NewWsConnection, WebSocketFrameRecord, WsConnectionRecord, WsFrameAnnotation,
@@ -704,6 +709,11 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_SQL,
     ),
     (imports::MIGRATION_0030_NAME, imports::MIGRATION_0030_SQL),
+    // 0031 is another slice's: the ledger goes by name, so both land in either order.
+    (
+        attachments::MIGRATION_0032_NAME,
+        attachments::MIGRATION_0032_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -726,7 +736,7 @@ pub const MAX_BINARY_TRIAGE_LIMIT: usize = 500;
 
 /// Every `(table, column)` that names a blob by hash; each column is indexed (migration
 /// 0025), so a deletion checks its blobs with one lookup per hash and column.
-const BLOB_REFERENCES: [(&str, &str); 7] = [
+const BLOB_REFERENCES: [(&str, &str); 8] = [
     ("traffic_exchanges", "request_blob_hash"),
     ("traffic_exchanges", "response_blob_hash"),
     ("poc_replays", "evidence_blob_hash"),
@@ -734,6 +744,7 @@ const BLOB_REFERENCES: [(&str, &str); 7] = [
     ("finding_retests", "evidence_blob_hash"),
     ("organizer_items", "request_blob_hash"),
     ("organizer_items", "response_blob_hash"),
+    ("finding_attachments", "blob_hash"),
 ];
 
 /// Refuse a database whose pages or write-ahead log do not add up (`PRAGMA quick_check`).
@@ -4337,6 +4348,11 @@ pub(crate) fn referenced_blob_hashes_in(
 ) -> Result<HashSet<String>, StoreError> {
     let mut set: HashSet<String> = proof_observations(conn, blobs)?.into_iter().collect();
     for reference in BLOB_REFERENCES {
+        // An archive or export reads a database an earlier version made as it is; a table that
+        // version did not have names no blob.
+        if reference.0 == "finding_attachments" && !table_exists(conn, reference.0)? {
+            continue;
+        }
         let mut stmt = conn.prepare(&blob_reference_query(reference))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for row in rows {
@@ -4344,6 +4360,14 @@ pub(crate) fn referenced_blob_hashes_in(
         }
     }
     Ok(set)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
 }
 
 /// Milliseconds since the epoch, for the blob removal queue.
@@ -6329,6 +6353,38 @@ mod hardening_unit_tests {
             "CREATE TABLE ok_tbl (id INTEGER PRIMARY KEY);",
         );
         assert!(matches!(lookup_err, Err(StoreError::Sqlite(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_migration_applies_to_a_database_that_holds_findings() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name != "0032_finding_attachments")
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO findings (id, title, severity, vuln_class, status, summary, created_at_ms)
+             VALUES ('F-old', 't', 'high', 'CWE-639', 'verified', 's', 1)",
+            [],
+        )?;
+        // An archive of such a workspace lists its blobs without upgrading it.
+        let dir = std::env::temp_dir().join("penta-older-db-blobs");
+        let Ok(blobs) = crate::blobs::BlobStore::open(dir) else {
+            panic!("a blob store in the temp directory");
+        };
+        assert!(referenced_blob_hashes_in(&conn, &blobs)?.is_empty());
+
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        assert!(store.list_finding_attachments(None)?.is_empty());
+        assert_eq!(store.list_findings()?.len(), 1);
         Ok(())
     }
 

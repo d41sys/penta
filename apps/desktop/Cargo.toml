@@ -53,6 +53,8 @@ rustc-demangle = "0.1.28"
 cpp_demangle = "0.6.0"
 
 [dev-dependencies]
+# Reads the screenshots of saved reports back.
+png.workspace = true
 # Reads exported PDF reports back.
 pdf-extract.workspace = true
 # Small ELF, Mach-O and PE executables assembled in code for the Reverse pane's tests.

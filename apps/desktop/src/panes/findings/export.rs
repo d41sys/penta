@@ -4,10 +4,12 @@
 use weft::kit::{CodeEditor, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 
-use super::model::{ExportFormat, FindingsTab};
+use super::host::asset_dir;
+use super::model::{ExportFormat, FindingsTab, ReportContent};
 use super::{OpenMenu, Panel};
 use crate::App;
 use crate::host::now_ms;
+use domain::ReportFormat;
 use ui::{self, Item, Kind, Size, Tokens, space, text as role, text_w};
 
 fn button_w(t: &weft::Theme, label: &str) -> f32 {
@@ -43,8 +45,21 @@ fn copy_export(app: &mut App, act: &mut Act) {
     let Some(preview) = app.findings.current_export() else {
         return;
     };
-    let copied = preview.content.readable();
-    let msg = format!("Copied redacted export ({} bytes).", copied.len());
+    let (copied, pictures) = match &preview.content {
+        ReportContent::Linked(report) if report.format() == ReportFormat::Html => {
+            (report.inline(), 0)
+        }
+        ReportContent::Linked(report) => {
+            let name = std::path::Path::new(app.findings.export_filename.trim());
+            (report.linked(&asset_dir(name)), report.screenshot_count())
+        }
+        ReportContent::Text(_) | ReportContent::Pdf(_) => (preview.content.readable(), 0),
+    };
+    let msg = if pictures > 0 {
+        "Copied. Save to reports to write the screenshot files it links.".to_string()
+    } else {
+        format!("Copied redacted export ({} bytes).", copied.len())
+    };
     act.copy(copied);
     app.toast(Tone::Success, msg);
 }
@@ -233,11 +248,20 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     }
     let (count, status) = match f.current_export() {
         Some(p) => (
-            Some(format!(
-                "{}, {} bytes",
-                ui::count_label(p.findings_count, "finding", "findings"),
-                p.content.len()
-            )),
+            Some(match &p.content {
+                ReportContent::Linked(report) if report.screenshot_count() > 0 => format!(
+                    "{}, {}",
+                    ui::count_label(p.findings_count, "finding", "findings"),
+                    ui::count_label(report.screenshot_count(), "screenshot", "screenshots"),
+                ),
+                ReportContent::Linked(_) | ReportContent::Text(_) | ReportContent::Pdf(_) => {
+                    format!(
+                        "{}, {} bytes",
+                        ui::count_label(p.findings_count, "finding", "findings"),
+                        p.content.len()
+                    )
+                }
+            }),
             (p.secrets_redacted > 0).then(|| {
                 (
                     ui::count_label(p.secrets_redacted, "secret redacted", "secrets redacted"),

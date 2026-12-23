@@ -29,13 +29,13 @@ use domain::crash_triage::{MAX_CRASH_TRACE_BYTES, parse_crash_trace, promote_cra
 use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
-    FindingRecord, FindingRetestInput, HeaderList, ImportLimits, WorkspaceLayout,
-    WorkspaceManifest, WorkspaceStore, enrich_findings_with_retests, export_executive_report_html,
-    export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_traffic_har_redacted, export_workspace_archive,
-    export_workspace_attestation, export_workspace_pdf, import_burp_items, import_traffic_har,
-    is_xml_file, load_manifest, open_import_file, redact_enriched_findings,
-    restore_workspace_archive, sha256_hex,
+    FindingRecord, FindingRetestInput, HeaderList, ImportLimits, LinkedReport, ReportFormat,
+    Screenshots, WorkspaceLayout, WorkspaceManifest, WorkspaceStore, enrich_findings_with_retests,
+    export_executive_report_html_linked, export_findings_csv, export_findings_json,
+    export_findings_markdown_linked, export_findings_sarif, export_traffic_har,
+    export_traffic_har_redacted, export_workspace_archive, export_workspace_attestation,
+    export_workspace_pdf, import_burp_items, import_traffic_har, is_xml_file, load_manifest,
+    open_import_file, redact_enriched_findings, restore_workspace_archive, sha256_hex,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
@@ -45,9 +45,10 @@ use plugins::{
 };
 use policy::{
     MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind, SigningKeyPair,
-    parse_burp_scope,
+    WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
+use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
 use protect::{
     AccessBundle, AgentVaultBroker, CertTemplate, HoneytokenKind, HoneytokenRegistry, PrivatePkiCa,
     ProtectionAuditEntry, SecretScanner, SecretVault, map_secret_blast_radius,
@@ -1087,7 +1088,8 @@ const fn unix_o_nofollow_flag() -> i32 {
     }
 }
 
-fn write_private_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Refuse to write over a symbolic link or a directory.
+fn refuse_unwritable(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1111,6 +1113,11 @@ fn write_private_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
             ));
         }
     }
+    Ok(())
+}
+
+fn write_private_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    refuse_unwritable(path)?;
 
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -2743,8 +2750,10 @@ fn render_workspace_export(
     format: ExportFormat,
     no_redact: bool,
     known_secrets: Vec<String>,
-) -> Result<(String, usize), String> {
+) -> Result<(LinkedReport, usize), String> {
     let redactor = CliExportRedactor::new(known_secrets);
+    let plain = LinkedReport::plain;
+    let blobs = || BlobStore::for_workspace(layout).map_err(|e| e.to_string());
     // The report makers mask as they lay out; `--no-redact` hands them a mask that keeps all.
     let laid_out_mask: &dyn ExportRedactor = if no_redact {
         &|text: &str| text.to_string()
@@ -2753,14 +2762,25 @@ fn render_workspace_export(
     };
     match format {
         ExportFormat::Pdf => {
-            let report = export_workspace_pdf(store, manifest_name, laid_out_mask, now_epoch_ms())
-                .map_err(|e| e.to_string())?;
+            let blobs = blobs()?;
+            let screenshots = Screenshots {
+                blobs: &blobs,
+                sanitizer: &ScreenshotSanitizer,
+            };
+            let report = export_workspace_pdf(
+                store,
+                manifest_name,
+                laid_out_mask,
+                now_epoch_ms(),
+                screenshots,
+            )
+            .map_err(|e| e.to_string())?;
             let pdf = if no_redact {
                 report.content.pdf()
             } else {
                 report.content.checked(laid_out_mask)?
             };
-            Ok((pdf.to_string(), report.secrets_redacted))
+            Ok((plain(pdf.to_string()), report.secrets_redacted))
         }
         ExportFormat::Attestation => {
             let report = export_workspace_attestation(
@@ -2771,7 +2791,7 @@ fn render_workspace_export(
                 now_epoch_ms(),
             )
             .map_err(|e| e.to_string())?;
-            Ok((report.content, report.secrets_redacted))
+            Ok((plain(report.content), report.secrets_redacted))
         }
         ExportFormat::Har => {
             let blobs = BlobStore::for_workspace(layout).ok();
@@ -2787,7 +2807,7 @@ fn render_workspace_export(
                 )
             };
             let rendered = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
-            Ok((rendered, count))
+            Ok((plain(rendered), count))
         }
         ExportFormat::Md
         | ExportFormat::Sarif
@@ -2805,8 +2825,16 @@ fn render_workspace_export(
             let cvss4 = store
                 .list_finding_cvss4_vectors()
                 .map_err(|e| e.to_string())?;
-            let enriched =
+            let mut enriched =
                 enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
+            if matches!(format, ExportFormat::Md | ExportFormat::Html) {
+                Screenshots {
+                    blobs: &blobs()?,
+                    sanitizer: &ScreenshotSanitizer,
+                }
+                .add_to(store, &mut enriched)
+                .map_err(|e| e.to_string())?;
+            }
 
             let (items, pre_count) = if no_redact {
                 (enriched, 0)
@@ -2815,9 +2843,9 @@ fn render_workspace_export(
             };
 
             let mut name_count = 0;
-            let raw_rendered = match format {
-                ExportFormat::Md => export_findings_markdown(&items),
-                ExportFormat::Sarif => export_findings_sarif(&items),
+            let report = match format {
+                ExportFormat::Md => export_findings_markdown_linked(&items),
+                ExportFormat::Sarif => LinkedReport::plain(export_findings_sarif(&items)),
                 ExportFormat::Html => {
                     let coverage = store.list_coverage_entries().map_err(|e| e.to_string())?;
                     let passive = store.list_passive_alerts(1000).map_err(|e| e.to_string())?;
@@ -2825,28 +2853,78 @@ fn render_workspace_export(
                     if !no_redact {
                         (name, name_count) = redactor.redact(manifest_name);
                     }
-                    export_executive_report_html(&name, &items, &coverage, &passive)
+                    export_executive_report_html_linked(&name, &items, &coverage, &passive)
                 }
-                ExportFormat::Json => export_findings_json(&items),
-                ExportFormat::Csv => export_findings_csv(&items),
-                ExportFormat::Har | ExportFormat::Pdf | ExportFormat::Attestation => String::new(),
+                ExportFormat::Json => LinkedReport::plain(export_findings_json(&items)),
+                ExportFormat::Csv => LinkedReport::plain(export_findings_csv(&items)),
+                ExportFormat::Har | ExportFormat::Pdf | ExportFormat::Attestation => {
+                    LinkedReport::default()
+                }
             };
 
             if no_redact {
-                Ok((raw_rendered, 0))
+                Ok((report, 0))
             } else if format == ExportFormat::Html {
                 // Everything HTML quotes was masked above; its escapes would hide it here.
-                Ok((raw_rendered, pre_count + name_count))
+                Ok((report, pre_count + name_count))
             } else {
-                let (final_rendered, post_count) = if format == ExportFormat::Csv {
-                    redactor.redact_csv(&raw_rendered)
-                } else {
-                    redactor.redact(&raw_rendered)
-                };
-                Ok((final_rendered, pre_count + post_count))
+                let mut post_count = 0;
+                let report = report.map_text(|text| {
+                    let (masked, count) = if format == ExportFormat::Csv {
+                        redactor.redact_csv(text)
+                    } else {
+                        redactor.redact(text)
+                    };
+                    post_count += count;
+                    masked
+                });
+                Ok((report, pre_count + post_count))
             }
         }
     }
+}
+
+/// Write `report` to `out`, or return what to print when there is none. HTML holds its
+/// screenshots; Markdown links the files written into `<name>.assets` beside `out`.
+fn write_export(report: &LinkedReport, out: Option<&Path>) -> Result<Option<String>, String> {
+    let text = || {
+        if report.format() == ReportFormat::Html {
+            report.inline()
+        } else {
+            report.text().to_string()
+        }
+    };
+    let Some(out) = out else {
+        return if report.format() == ReportFormat::Markdown && report.screenshot_count() > 0 {
+            Err(
+                "a Markdown report with screenshots writes their files beside it: pass --out"
+                    .to_string(),
+            )
+        } else {
+            Ok(Some(text()))
+        };
+    };
+    if report.format() == ReportFormat::Markdown {
+        let (Some(name), Some(stem)) = (out.file_name(), out.file_stem().and_then(|s| s.to_str()))
+        else {
+            return Err(format!("'{}' has no file name", out.display()));
+        };
+        let parent = out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = format!("{stem}.assets");
+        // Without screenshots there may still be files of an earlier writing to remove.
+        if report.screenshot_count() > 0 || parent.join(&dir).is_dir() {
+            refuse_unwritable(out)?;
+            let root = WorkspaceRoot::open(parent).map_err(|e| e.to_string())?;
+            write_markdown_report(&root, Path::new(name), Path::new(&dir), report)
+                .map_err(|e| format!("write {}: {e}", out.display()))?;
+            return Ok(None);
+        }
+    }
+    write_private_no_symlink(out, text().as_bytes())?;
+    Ok(None)
 }
 
 /// Render verified findings into strict GitHub-compatible SARIF 2.1.0 JSON for CI/CD code scanning.
@@ -3303,7 +3381,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     "warning: --no-redact: the export holds secrets and personal data as recorded"
                 );
             }
-            let (rendered, redacted_count) = render_workspace_export(
+            let (report, redacted_count) = render_workspace_export(
                 &layout,
                 &manifest.name,
                 scope_policy_from_manifest(&manifest).allow_hosts(),
@@ -3312,8 +3390,15 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 no_redact,
                 Vec::new(),
             )?;
-            if let Some(out_path) = out {
-                write_private_no_symlink(&out_path, rendered.as_bytes())?;
+            let printed = write_export(&report, out.as_deref())?;
+            if let Some(rendered) = printed {
+                if format == ExportFormat::Pdf {
+                    // Byte for byte: a newline more is not the report.
+                    print!("{rendered}");
+                } else {
+                    println!("{rendered}");
+                }
+            } else if let Some(out_path) = out {
                 if redacted_count > 0 {
                     println!(
                         "Exported report to {} ({redacted_count} secret/PII item(s) auto-redacted)",
@@ -3322,11 +3407,6 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 } else {
                     println!("Exported report to {}", out_path.display());
                 }
-            } else if format == ExportFormat::Pdf {
-                // Byte for byte: a newline more is not the report.
-                print!("{rendered}");
-            } else {
-                println!("{rendered}");
             }
             if let Some(threshold) = fail_on {
                 let findings = gate_findings_from_store(&store).map_err(|e| e.to_string())?;
@@ -4587,7 +4667,7 @@ mod tests {
             ExportFormat::Csv,
             ExportFormat::Har,
         ] {
-            let (out, count) = render_workspace_export(
+            let (report, count) = render_workspace_export(
                 &layout,
                 "cli-e2e",
                 &[],
@@ -4597,6 +4677,7 @@ mod tests {
                 vec![vault_secret.to_string()],
             )
             .map_err(io::Error::other)?;
+            let out = report.text();
             assert!(count > 0, "expected redactions for {fmt:?}");
             for secret in [
                 vault_secret,
@@ -4618,7 +4699,7 @@ mod tests {
                 );
             }
             if matches!(fmt, ExportFormat::Json) {
-                let val: Value = serde_json::from_str(&out)?;
+                let val: Value = serde_json::from_str(out)?;
                 assert_eq!(val["count"], 1, "JSON export must deduplicate");
             }
             if matches!(fmt, ExportFormat::Csv) {
@@ -4870,6 +4951,8 @@ mod tests {
             render_workspace_export(&layout, "lab", &[], &store, format, false, Vec::new())
                 .unwrap()
                 .0
+                .text()
+                .to_string()
         };
         for format in [ExportFormat::Json, ExportFormat::Sarif] {
             let out = export(format);
@@ -4970,6 +5053,7 @@ mod tests {
             let (out, _) =
                 render_workspace_export(&layout, "quoted", &[], &store, *format, false, Vec::new())
                     .unwrap();
+            let out = out.text().to_string();
             // A PDF draws glyph codes: its text is read back.
             let out = if *format == ExportFormat::Pdf {
                 pdf_extract::extract_text_from_mem(out.as_bytes())
@@ -5007,5 +5091,101 @@ mod tests {
             refused.contains("still holds secret-like text"),
             "{refused}"
         );
+    }
+
+    /// What captions of security evidence are made of, and what breaks Markdown and HTML.
+    const CAPTION_WORDS: &[&str] = &[
+        "password",
+        "password:",
+        "Password=",
+        "Cookie:",
+        "Session Cookie: sid=",
+        "x-api-key:",
+        "Authorization: Bearer ",
+        "token=",
+        "api_key=",
+        "-----BEGIN PRIVATE KEY-----",
+        "abc123def456ghi789",
+        "[",
+        "]",
+        "(",
+        ")",
+        "![",
+        "](",
+        "`",
+        "```",
+        "\n",
+        "\r\n",
+        "\"",
+        "'",
+        "<",
+        ">",
+        "*",
+        "|",
+        " ",
+        "Sign-in form, ",
+    ];
+
+    /// Writes both reports of one screenshot with these texts and reads them back.
+    fn written_with_texts(caption: &str, alt: &str) -> Result<(), Box<dyn std::error::Error>> {
+        const CANARY: &str = "Zq7Lm2Xa4Kp9";
+        let dir = std::env::temp_dir().join(format!("penta-cli-captions-{}", std::process::id()));
+        let layout = WorkspaceLayout::from_root(&dir);
+        std::fs::create_dir_all(dir.join("out"))?;
+        let store = WorkspaceStore::open_in_memory()?;
+        store.upsert_finding(&FindingRecord {
+            id: "F-1".into(),
+            title: "IDOR".into(),
+            severity: "high".into(),
+            vuln_class: "CWE-639".into(),
+            status: "verified".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: 1,
+        })?;
+        let shot = store.add_finding_attachment(
+            domain::NewAttachment {
+                finding_id: "F-1",
+                file_name: "s.png",
+                bytes: include_bytes!("../../desktop/tests/fixtures/screenshot.png"),
+            },
+            &BlobStore::for_workspace(&layout)?,
+            &ScreenshotSanitizer,
+            1,
+        )?;
+        store.set_attachment_text(&shot.id, &format!("{caption} password: {CANARY}"), alt)?;
+        for (format, name, link) in [
+            (ExportFormat::Md, "r.md", format!("](r.assets/{}", shot.id)),
+            (
+                ExportFormat::Html,
+                "r.html",
+                "<img src=\"data:image/png;base64,".to_string(),
+            ),
+        ] {
+            let out = dir.join("out").join(name);
+            let (report, _) =
+                render_workspace_export(&layout, "lab", &[], &store, format, false, Vec::new())?;
+            write_export(&report, Some(&out))?;
+            let saved = std::fs::read_to_string(&out)?;
+            if saved.matches(&link).count() != 1 || saved.contains(CANARY) {
+                return Err(format!("{name}: {saved}").into());
+            }
+        }
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(250))]
+
+        #[test]
+        fn a_screenshot_is_in_the_written_report_whatever_its_texts_say(
+            caption in proptest::collection::vec(proptest::sample::select(CAPTION_WORDS), 0..8),
+            alt in proptest::collection::vec(proptest::sample::select(CAPTION_WORDS), 0..8),
+        ) {
+            written_with_texts(&caption.concat(), &alt.concat())
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+        }
     }
 }

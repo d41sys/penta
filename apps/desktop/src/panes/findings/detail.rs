@@ -14,7 +14,7 @@ use super::model::{
 };
 use super::{
     IssueRow, edit, evidence, lane_label, lane_tone, now_ms, outcome_label, retest_selected,
-    verdict_tone,
+    screenshots, verdict_tone,
 };
 use crate::App;
 use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
@@ -62,7 +62,7 @@ pub(super) fn section(
 }
 
 /// The detail part of the chosen issue, or what to do to have one.
-pub(super) fn part(app: &App, cx: &Cx, _width: f32) -> El<App> {
+pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let f = &app.findings;
     let t = cx.theme();
     let Some(issue) = f.selected_issue() else {
@@ -126,6 +126,7 @@ pub(super) fn part(app: &App, cx: &Cx, _width: f32) -> El<App> {
         .child(reproduction(cx, issue))
         .child(remediation(cx, issue))
         .children(evidence::empty(cx, issue, true))
+        .child(screenshots::view(app, cx, issue, width))
         .child(notes(cx, issue))
         .child(details(cx, issue, &f.sla));
     ui::part("findings-detail")

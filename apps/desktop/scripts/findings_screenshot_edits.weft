@@ -1,0 +1,53 @@
+# Over the tall capture tests/scripts.rs `findings_screenshot_edits` attaches: an edit made as the
+# editor closes is kept, the picture is read and masked at its own size, and the last change undone.
+size 1280 1600
+a11y on
+settle
+key 4 cmd
+tick 300
+settle
+press findings-shot-open-{id}
+tick 800
+settle
+press findings-shot-add-mask
+tick 400
+settle
+
+# The editor is closed while the first of two moves is still being stored.
+focus findings-shot-mask-0
+key ArrowRight shift
+key ArrowRight shift
+press-at 1233 708
+press-at 1233 708
+tick 800
+settle
+expect findings-shot-mask-0 label = Mask 1 of 1: 133 by 800 at 153, 800
+
+# The last change is undone.
+focus findings-shot-mask-0
+key ArrowRight
+tick 400
+settle
+press findings-shot-add-mask
+tick 400
+settle
+expect findings-shot-mask-1 w > 1
+press findings-shot-undo
+tick 400
+settle
+expect-missing findings-shot-mask-1
+expect findings-shot-mask-0 label = Mask 1 of 1: 133 by 800 at 154, 800
+
+# At its own size the capture can be read; it scrolls down to the field, which a drag masks.
+press findings-shot-zoom:1
+tick 400
+settle
+expect findings-shot-canvas w = 400
+expect findings-shot-canvas h = 2400
+wheel 650 950 0 -2040
+tick 400
+settle
+drag 497 932 697 972
+tick 500
+settle
+expect findings-shot-mask-1 label = Mask 2 of 2: 200 by 40 at 40, 2200

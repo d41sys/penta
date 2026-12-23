@@ -32,6 +32,7 @@ pub mod protocols;
 pub mod re;
 pub mod re_llm_packet;
 pub mod review;
+pub mod screenshot;
 pub mod session;
 pub mod static_re;
 pub mod store;
@@ -99,15 +100,16 @@ pub use dsl::{
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
-    AttestationInput, Exported, PdfBlock, PdfError, PdfReport, ReportError,
-    export_attestation_markdown, export_findings_pdf, export_workspace_attestation,
-    export_workspace_pdf, render_pdf,
+    AttestationInput, Exported, LinkedReport, PdfBlock, PdfError, PdfReport, ReportError,
+    ReportFormat, Screenshots, export_attestation_markdown, export_findings_pdf,
+    export_workspace_attestation, export_workspace_pdf, is_screenshot_asset, render_pdf,
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
     LivingRemediation, deduplicate_enriched_findings, enrich_findings,
-    enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_sarif,
+    enrich_findings_with_retests, export_executive_report_html,
+    export_executive_report_html_linked, export_findings_csv, export_findings_json,
+    export_findings_markdown, export_findings_markdown_linked, export_findings_sarif,
     export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
     redact_enriched_findings, redact_export_text,
 };
@@ -181,6 +183,10 @@ pub use re_llm_packet::{
     RePacketEvidence, RePacketHeader, RePacketSubject, StructuredReAnswer, build_re_llm_packet,
     redact_local_paths, validate_structured_re_answer,
 };
+pub use screenshot::{
+    CleanPng, ImageError, ImageFormat, ImageSanitizer, MAX_ATTACHMENT_BYTES, MAX_IMAGE_PIXELS,
+    MAX_IMAGE_SIDE, MaskRect, Sanitized, Screenshot,
+};
 pub use session::{
     CrossSessionClick, MAX_WORKSPACE_SESSIONS, SESSION_LIFECYCLE_KV, SessionError,
     SessionLifecyclePrefs, SessionManager, SessionPaneHit, SessionPaneRecord, SessionTabRecord,
@@ -216,6 +222,10 @@ pub use store::{
     TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,
     TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow,
     WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
+};
+pub use store::{
+    AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
+    NewAttachment,
 };
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
@@ -327,6 +337,7 @@ mod tests {
                 "0027_review_findings",
                 "0029_finding_priority",
                 "0030_import_identity",
+                "0032_finding_attachments",
             ]
         );
 

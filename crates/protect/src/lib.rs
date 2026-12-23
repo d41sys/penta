@@ -32,6 +32,7 @@ pub mod pam;
 pub mod pki;
 pub mod privacy_lineage;
 pub mod scanner;
+pub mod screenshot;
 pub mod sweeper;
 pub mod topology;
 pub mod vault;

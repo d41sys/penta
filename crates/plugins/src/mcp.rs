@@ -1031,7 +1031,8 @@ pub fn handle_mcp_server_request_with_re(
                         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&scrubbed).unwrap_or_default() }] })
                     })
                     .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string())),
-                "query_binary_re" => handle_query_binary_re(req.params.get("arguments"), blobs),
+                "query_binary_re" => refuse_screenshot(req.params.get("arguments"), store)
+                    .and_then(|()| handle_query_binary_re(req.params.get("arguments"), blobs)),
                 "get_workspace_summary" => {
                     handle_get_workspace_summary(req.params.get("arguments"), store, blobs)
                 }
@@ -1161,6 +1162,27 @@ fn map_re_query_error(err: ReQueryError) -> (i64, String) {
         | ReQueryError::RangeOverflow { .. }
         | ReQueryError::OutOfBounds { .. }
         | ReQueryError::InvalidMinLen { .. } => (JSONRPC_INVALID_PARAMS, err.to_string()),
+    }
+}
+
+/// An attached screenshot holds what its masks hide, so no tool reads it out to a model.
+fn refuse_screenshot(
+    arguments: Option<&Value>,
+    store: &WorkspaceStore,
+) -> Result<(), (i64, String)> {
+    let Some(hash) = arguments
+        .and_then(|a| a.get("blob_hash"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(());
+    };
+    match store.is_attachment_blob(hash) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err((
+            JSONRPC_INVALID_PARAMS,
+            "this blob is a screenshot attached to a finding, which agents cannot read".to_string(),
+        )),
+        Err(e) => Err((JSONRPC_SERVER_ERROR, e.to_string())),
     }
 }
 
@@ -2301,6 +2323,56 @@ done
         write_shdr(&mut buf, 4, 25, 3, 0, 0, 0x200, shstrtab.len() as u64);
 
         buf
+    }
+
+    #[test]
+    fn no_tool_reads_an_attached_screenshot() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("penta-mcp-shot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs = BlobStore::open(&dir)?;
+        let store = WorkspaceStore::open_in_memory()?;
+        store.upsert_finding(&domain::FindingRecord {
+            id: "F-1".into(),
+            title: "t".into(),
+            severity: "high".into(),
+            vuln_class: "CWE-639".into(),
+            status: "verified".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "s".into(),
+            poc_script: None,
+            created_at_ms: 1,
+        })?;
+        let shot = store.add_finding_attachment(
+            domain::NewAttachment {
+                finding_id: "F-1",
+                file_name: "a.jpg",
+                bytes: include_bytes!("../../protect/tests/fixtures/secret_a.jpg"),
+            },
+            &blobs,
+            &protect::screenshot::ScreenshotSanitizer,
+            1,
+        )?;
+        for kind in ["slice", "strings", "sections"] {
+            let req = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: json!(1),
+                method: "tools/call".to_string(),
+                params: json!({
+                    "name": "query_binary_re",
+                    "arguments": { "blob_hash": shot.blob_hash, "kind": kind },
+                }),
+            };
+            let resp = handle_mcp_server_request_with_re(&req, &store, Some(&blobs), None);
+            let error = resp.error.map(|e| e.to_string()).unwrap_or_default();
+            assert!(
+                error.contains("screenshot"),
+                "{kind}: {error:?} {:?}",
+                resp.result
+            );
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

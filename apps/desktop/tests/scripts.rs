@@ -12,6 +12,8 @@ mod net;
 
 use std::path::Path;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use common::{T0, app, seed, seed_history};
 use domain::WorkspaceStore;
 use net::{echo_server, free_port};
@@ -31,11 +33,23 @@ fn run(name: &str) {
 /// Runs `scripts/<name>.weft` over the workspace in `folder`. A script that types `{jwt}` runs
 /// from a copy beside the workspace, with the token signed here.
 fn run_over(folder: &Path, name: &str) {
+    run_with(folder, name, &[]);
+}
+
+/// As [`run_over`], with each `(placeholder, value)` filled into the script too.
+fn run_with(folder: &Path, name: &str, extra: &[(&str, &str)]) {
     let mut script = format!("scripts/{name}.weft");
     let steps = std::fs::read_to_string(&script).unwrap();
-    if steps.contains("{jwt}") {
+    if steps.contains("{jwt}") || steps.contains("{shot}") || !extra.is_empty() {
         let copy = folder.parent().unwrap().join(format!("{name}.weft"));
-        std::fs::write(&copy, steps.replace("{jwt}", &fill::lab_jwt())).unwrap();
+        let shot = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/screenshot.png");
+        let filled = steps
+            .replace("{jwt}", &fill::lab_jwt())
+            .replace("{shot}", &shot.display().to_string());
+        let filled = extra
+            .iter()
+            .fold(filled, |steps, (key, value)| steps.replace(key, value));
+        std::fs::write(&copy, filled).unwrap();
         script = copy.display().to_string();
     }
     let out = script_app(folder)
@@ -227,6 +241,7 @@ fn every_script_in_the_folder_is_run_by_a_test() {
 
 /// Scripts whose test sets up more than [`seed`] does.
 const TESTED_WITH_SETUP: &[&str] = &[
+    "findings_screenshot_edits",
     "findings_evidence",
     "blocked_playbook",
     "mcp_tools",
@@ -239,6 +254,7 @@ const TESTED_WITH_SETUP: &[&str] = &[
     "workspaces",
     "intruder",
     "findings",
+    "findings_screenshots",
     "workflows_a",
     "workflows_b",
 ];
@@ -609,5 +625,151 @@ fn findings() {
     assert_eq!(
         promoted, 1,
         "Promote turned one alert into a finding: {alerts:?}"
+    );
+}
+
+/// The screenshot editor: afterwards the store holds the attachment with the masks and words
+/// the script left, and the report it saved holds the picture masked.
+#[test]
+fn findings_screenshots() {
+    let folder = seed("findings_screenshots");
+    let data = folder.join(".penta").join("workspace");
+    let layout = domain::WorkspaceLayout::from_root(&data);
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    store
+        .upsert_finding(&domain::FindingRecord {
+            id: "F-shot".into(),
+            title: "Sign-in form shows the password".into(),
+            severity: "high".into(),
+            vuln_class: "CWE-549".into(),
+            status: "verified".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "Seeded for the screenshot script.".into(),
+            poc_script: None,
+            created_at_ms: T0,
+        })
+        .unwrap();
+    drop(store);
+    run_over(&folder, "findings_screenshots");
+
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let shots = store.list_finding_attachments(Some("F-shot")).unwrap();
+    assert_eq!(shots.len(), 1, "{shots:?}");
+    assert_eq!(shots[0].caption, "The password is echoed back");
+    assert_eq!(shots[0].alt_text, "The sign-in form");
+    assert_eq!(
+        shots[0].masks,
+        [domain::MaskRect {
+            x: 180,
+            y: 200,
+            width: 200,
+            height: 33,
+        }]
+    );
+    let reports: Vec<_> = std::fs::read_dir(data.join("reports"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let report = |extension: &str| {
+        let path = reports
+            .iter()
+            .find(|p| p.extension().is_some_and(|e| e == extension))
+            .unwrap_or_else(|| panic!("no .{extension} report in {reports:?}"));
+        (path, std::fs::read_to_string(path).unwrap())
+    };
+    let (_, html) = report("html");
+    let inline = html
+        .split("data:image/png;base64,")
+        .nth(1)
+        .expect("the picture is in the file")
+        .split('"')
+        .next()
+        .unwrap();
+    let inline = STANDARD.decode(inline).unwrap();
+    let (md_path, md) = report("md");
+    let stem = md_path.file_stem().unwrap().to_str().unwrap();
+    let asset = md
+        .split("](")
+        .filter_map(|rest| rest.split(')').next())
+        .find(|link| link.starts_with(&format!("{stem}.assets/{}", shots[0].id)))
+        .unwrap_or_else(|| panic!("no link to the picture: {md}"));
+    let linked = std::fs::read(data.join("reports").join(asset)).unwrap();
+    for png in [inline, linked] {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut rgb = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut rgb).unwrap();
+        let at = |x: usize, y: usize| &rgb[(y * 640 + x) * 3..][..3];
+        assert_eq!(at(200, 210), [0, 0, 0], "under the mask");
+        assert_eq!(at(400, 210), [235, 238, 244], "beside it");
+    }
+}
+
+/// Edits that outlive the editor, the picture at its own size, and undo, on a tall capture
+/// attached beforehand: white, 400 by 2400, with a dark field at (40, 2200), 200 by 40.
+#[test]
+fn findings_screenshot_edits() {
+    let folder = seed("findings_screenshot_edits");
+    let data = folder.join(".penta").join("workspace");
+    let layout = domain::WorkspaceLayout::from_root(&data);
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    store
+        .upsert_finding(&domain::FindingRecord {
+            id: "F-tall".into(),
+            title: "A long page shows a key".into(),
+            severity: "high".into(),
+            vuln_class: "CWE-549".into(),
+            status: "verified".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "Seeded for the screenshot script.".into(),
+            poc_script: None,
+            created_at_ms: T0,
+        })
+        .unwrap();
+    let mut tall = Vec::new();
+    let mut encoder = png::Encoder::new(&mut tall, 400, 2400);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let pixels: Vec<u8> = (0..2400)
+        .flat_map(|y| (0..400).map(move |x| (x, y)))
+        .flat_map(|(x, y)| {
+            let field = (40..240).contains(&x) && (2200..2240).contains(&y);
+            if field { [20, 20, 20] } else { [255, 255, 255] }
+        })
+        .collect();
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
+    let blobs = domain::BlobStore::for_workspace(&layout).unwrap();
+    let shot = store
+        .add_finding_attachment(
+            domain::NewAttachment {
+                finding_id: "F-tall",
+                file_name: "page.png",
+                bytes: &tall,
+            },
+            &blobs,
+            &protect::screenshot::ScreenshotSanitizer,
+            T0,
+        )
+        .unwrap();
+    drop(store);
+    run_with(&folder, "findings_screenshot_edits", &[("{id}", &shot.id)]);
+
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let masks = store.finding_attachment(&shot.id).unwrap().masks;
+    let mask = |x, y, width, height| domain::MaskRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    assert_eq!(
+        masks,
+        [mask(154, 800, 133, 800), mask(40, 2200, 200, 40)],
+        "what was last edited is what is stored"
     );
 }

@@ -8,7 +8,9 @@ use super::{
     enrich_findings_with_retests, export_attestation_markdown, export_findings_pdf,
     redact_enriched_findings,
 };
-use crate::store::{FindingLane, StoreError, WorkspaceStore};
+use crate::blobs::BlobStore;
+use crate::screenshot::ImageSanitizer;
+use crate::store::{AttachmentError, FindingLane, StoreError, WorkspaceStore};
 
 /// Why a report could not be made.
 #[derive(Debug, thiserror::Error)]
@@ -17,6 +19,43 @@ pub enum ReportError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Pdf(#[from] PdfError),
+    /// Names the screenshot that stopped the export.
+    #[error(transparent)]
+    Attachment(#[from] AttachmentError),
+}
+
+/// What reports read screenshots with.
+#[derive(Clone, Copy)]
+pub struct Screenshots<'a> {
+    pub blobs: &'a BlobStore,
+    pub sanitizer: &'a dyn ImageSanitizer,
+}
+
+impl std::fmt::Debug for Screenshots<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Screenshots").finish_non_exhaustive()
+    }
+}
+
+impl Screenshots<'_> {
+    /// Give each finding its screenshots, sanitized. One that cannot be is an error: a report
+    /// is never written without it, or with the file as attached.
+    pub fn add_to(
+        &self,
+        store: &WorkspaceStore,
+        findings: &mut [EnrichedFinding],
+    ) -> Result<(), ReportError> {
+        for attachment in store.list_finding_attachments(None)? {
+            if let Some(item) = findings
+                .iter_mut()
+                .find(|f| f.finding.id == attachment.finding_id)
+            {
+                item.screenshots
+                    .push(attachment.sanitized(self.blobs, self.sanitizer)?);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A report, with how much was masked in it and how many findings it was made from.
@@ -39,14 +78,18 @@ fn fields<R: ExportRedactor + ?Sized>(
     store: &WorkspaceStore,
     workspace_name: &str,
     redactor: &R,
-) -> Result<Fields, StoreError> {
-    let enriched = enrich_findings_with_retests(
+    screenshots: Option<Screenshots<'_>>,
+) -> Result<Fields, ReportError> {
+    let mut enriched = enrich_findings_with_retests(
         &store.list_findings()?,
         &store.list_finding_triages()?,
         &store.list_finding_evidence(None)?,
         &store.list_finding_retests(None)?,
         &store.list_finding_cvss4_vectors()?,
     );
+    if let Some(screenshots) = screenshots {
+        screenshots.add_to(store, &mut enriched)?;
+    }
     let (findings, in_fields) = redact_enriched_findings(&enriched, redactor);
     let (workspace_name, in_name) = redactor.redact(workspace_name);
     let lanes = store
@@ -68,8 +111,9 @@ pub fn export_workspace_pdf<R: ExportRedactor + ?Sized>(
     workspace_name: &str,
     redactor: &R,
     generated_at_ms: i64,
+    screenshots: Screenshots<'_>,
 ) -> Result<Exported<PdfReport>, ReportError> {
-    let f = fields(store, workspace_name, redactor)?;
+    let f = fields(store, workspace_name, redactor, Some(screenshots))?;
     let content = export_findings_pdf(
         &f.workspace_name,
         &f.findings,
@@ -92,7 +136,7 @@ pub fn export_workspace_attestation<R: ExportRedactor + ?Sized>(
     redactor: &R,
     generated_at_ms: i64,
 ) -> Result<Exported<String>, ReportError> {
-    let f = fields(store, workspace_name, redactor)?;
+    let f = fields(store, workspace_name, redactor, None)?;
     let markdown = export_attestation_markdown(&AttestationInput {
         workspace_name: &f.workspace_name,
         scope,
