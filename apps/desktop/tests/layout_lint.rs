@@ -3428,48 +3428,43 @@ fn every_scroll_handler_that_replaces_the_fades_keeps_them_tracked() {
     assert!(found.is_empty(), "no `track` in {found:?}");
 }
 
-/// Every pane, every page it lists, at every size and theme: `LAYOUT_LINT_PANE=<id>` runs one.
-#[test]
-fn every_pane() {
+/// The tests [`every_pane`] is split into. The whole walk in one test took longer than the
+/// test runner's limit on a CI runner; side by side each part is within it.
+const PARTS: usize = 8;
+
+/// Every pane, every page it lists, at every size and theme, for the panes of one of the
+/// [`PARTS`]: `LAYOUT_LINT_PANE=<id>` runs one pane.
+fn every_pane(part: usize) {
     let only = std::env::var("LAYOUT_LINT_PANE").ok();
     // The shell's own pages are walked over HTTP History; Settings opens over any pane.
-    let panes: Vec<(String, String)> = panes()
-        .into_iter()
-        .chain([
-            ("shell".to_string(), "HTTP History".to_string()),
-            ("settings".to_string(), "Settings".to_string()),
-        ])
-        .filter(|(id, _)| only.as_deref().is_none_or(|o| o == id))
-        .collect();
-    assert!(!panes.is_empty(), "no pane is named {only:?}");
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let found = std::sync::Mutex::new(BTreeMap::new());
-    let broken = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..workers.min(panes.len()) {
-            s.spawn(|| {
-                while let Some((id, title)) =
-                    panes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    // A pane whose script cannot run is reported with the rest, not instead of them.
-                    match std::panic::catch_unwind(|| pane_findings(id, title)) {
-                        Ok(list) => {
-                            found.lock().unwrap().insert(id.clone(), list);
-                        }
-                        Err(_) => broken.lock().unwrap().push(id.clone()),
-                    }
-                }
-            });
-        }
-    });
-    let found = found.into_inner().unwrap();
-    let failed: Vec<&String> = found
+    let mut panes = panes();
+    panes.extend([
+        ("shell".to_string(), "HTTP History".to_string()),
+        ("settings".to_string(), "Settings".to_string()),
+    ]);
+    assert!(
+        only.as_deref()
+            .is_none_or(|o| panes.iter().any(|p| p.0 == o)),
+        "no pane is named {only:?}"
+    );
+    let mut failed = Vec::new();
+    let mut broken = Vec::new();
+    for (id, title) in panes
         .iter()
-        .filter(|(owner, list)| std::panic::catch_unwind(|| verdict(owner, list)).is_err())
-        .map(|(owner, _)| owner)
-        .collect();
-    let broken = broken.into_inner().unwrap();
+        .skip(part)
+        .step_by(PARTS)
+        .filter(|(id, _)| only.as_deref().is_none_or(|o| o == id))
+    {
+        // A pane whose script cannot run is reported with the rest, not instead of them.
+        match std::panic::catch_unwind(|| pane_findings(id, title)) {
+            Ok(list) => {
+                if std::panic::catch_unwind(|| verdict(id, &list)).is_err() {
+                    failed.push(id);
+                }
+            }
+            Err(_) => broken.push(id),
+        }
+    }
     assert!(
         broken.is_empty(),
         "the script of {broken:?} did not run (layout findings in {failed:?})"
@@ -3482,6 +3477,22 @@ fn every_pane() {
         "only {words} check control labels found: the walk reaches none of them"
     );
 }
+
+macro_rules! every_pane_parts {
+    ($($name:ident: $part:literal),*) => {
+        $(
+            #[test]
+            fn $name() {
+                every_pane($part);
+            }
+        )*
+    };
+}
+
+every_pane_parts!(
+    every_pane_1: 0, every_pane_2: 1, every_pane_3: 2, every_pane_4: 3,
+    every_pane_5: 4, every_pane_6: 5, every_pane_7: 6, every_pane_8: 7
+);
 
 #[cfg(test)]
 mod units {

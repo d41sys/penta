@@ -55,17 +55,9 @@ fn record(
         .unwrap();
 }
 
-/// One test of this file at a time. On the CI runner the three apps running at once all stalled
-/// about 600 s in the batch (idle, a DNS lookup in flight) and then passed; one at a time they
-/// take 4 s together. Locally both ways pass in seconds. The cause is not found yet.
-static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// The lab, and a workspace holding the two requests Alice made, in scope. The test runs alone
-/// while it holds the second value.
+/// The lab, and a workspace holding the two requests Alice made, in scope. The lab
+/// serves while the second value is held.
 fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::PathBuf) {
-    let alone = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let lab = runtime
         .block_on(lab::start_practice_lab(0))
@@ -78,10 +70,12 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
     store
         .set_kv(
             "desktop_scope",
-            r#"{"allow":[],"deny":[],"allow_loopback_lab":true,"rules":[]}"#,
+            r#"{"allow":["127.0.0.1"],"deny":[],"allow_loopback_lab":true,"rules":[]}"#,
             T0,
         )
         .unwrap();
+    // Only the lab is in scope: the seeded history also holds requests to `.example` hosts, and
+    // a run would replay those too, each one a DNS lookup that takes seconds on a CI runner.
     // The lab is on this machine: replays are not paced (Balanced allows 10 a second, and the
     // wide check sends 400).
     store.set_kv("noise_profile", "off", T0).unwrap();
@@ -104,7 +98,7 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
         r#"{"flag":"PENTA{jwt_alg_none_verified}","role":"admin"}"#,
     );
     drop((store, blobs));
-    (runtime, (lab, alone), port, folder)
+    (runtime, lab, port, folder)
 }
 
 /// The node keyed `key` in a tree dump.
@@ -206,8 +200,8 @@ fn an_expired_identity_reads_as_expired_in_the_matrix() {
          focus authz-id-0-name:input\ntype Contractor\nfocus authz-id-0-token:input\n\
          type Bearer eyJhbGciOiJub25lIn0.eyJleHAiOjF9.\npress authz-save-settings\ntick 200\n\
          settle\npress authz-run-batch\ntick 1000\nsettle\npress authz-tab:0\ntick 200\n\
-         settle\nexpect authz-cell-5-0-words text = Expired\n\
-         press authz-cell-5-0\ntick 300\nsettle\n\
+         settle\nexpect authz-cell-0-0-words text = Expired\n\
+         press authz-cell-0-0\ntick 300\nsettle\n\
          expect authz-chosen w > 100\n",
     )
     .unwrap();
@@ -390,7 +384,7 @@ fn with_one_identity_the_url_column_takes_the_free_width() {
 
     // The request takes all that the identity column leaves: its right edge meets that column,
     // and the column ends at the table's right edge.
-    let request = bounds(&folder, "one.json", "authz-matrix-row-5");
+    let request = bounds(&folder, "one.json", "authz-matrix-row-0");
     let head = bounds(&folder, "one.json", "authz-head-0");
     let table = bounds(&folder, "one.json", "authz-matrix-table");
     assert!(same(request.0 + request.2, head.0), "{request:?} {head:?}");

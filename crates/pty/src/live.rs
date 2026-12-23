@@ -446,9 +446,18 @@ async fn no_answer_from_penta_means_not_run() -> TestResult {
             "{shell}: {refused:?}"
         );
         assert!(t.screen.contains("not run"), "{shell}: {:?}", t.screen);
-        // The late answer does not make the command run, and the shell works afterwards.
-        t.until("the gate to finish", |t| {
-            t.io().checking() == Checking::Checked
+        // The late answer does not make the command run, and the shell works afterwards. zsh
+        // takes it out of the line being edited. In bash it arrives at the prompt as typed input
+        // and runs as a `:` line, and what is typed before that line is over is dropped with
+        // it, so wait for its prompt.
+        t.until("the late answer to be dealt with", |t| {
+            let mut after = t.marks.iter().skip_while(|m| {
+                !matches!(m, Mark::CommandStart { line, .. }
+                    if line.starts_with(':') && line.contains("PENTA-"))
+            });
+            let ran = after.any(|m| matches!(m, Mark::CommandEnd { .. }))
+                && after.any(|m| matches!(m, Mark::PromptEnd));
+            (shell == ZSH || ran) && t.io().checking() == Checking::Checked
         })
         .await?;
         t.run("echo AFTER_LATE").await?;
@@ -1556,6 +1565,7 @@ async fn a_long_output_does_not_delay_the_prompt_or_the_checked_state() -> TestR
         let gate = Recorder::default();
         let mut t = Term::start(Start::new("flood", shell).gate(&gate).native()).await?;
         t.next_prompt().await?;
+        let seen = t.prompts();
         t.io()
             .type_command("seq 0 4999", false)
             .map_err(|e| format!("{e:?}"))?;
@@ -1565,8 +1575,10 @@ async fn a_long_output_does_not_delay_the_prompt_or_the_checked_state() -> TestR
         .await?;
         tokio::time::timeout(
             Duration::from_secs(5),
+            // The state turns `Checked` before the prompt's mark is read here: without the
+            // mark, `run` below would take that prompt for its own command's.
             t.until("checked after the output", |t| {
-                t.io().checking() == Checking::Checked
+                t.prompts() > seen && t.io().checking() == Checking::Checked
             }),
         )
         .await

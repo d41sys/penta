@@ -598,7 +598,9 @@ fn an_unread_input_queue_does_not_hold_up_another_shell() {
     let Some((_guard, folder, mut rt)) = zsh_workspace() else {
         return;
     };
-    command(&mut rt, &folder, "sleep 30");
+    // Out of line mode, so a write the program does not read blocks. In line mode macOS drops
+    // what does not fit, and the queue drains by itself.
+    command(&mut rt, &folder, "stty -icanon; sleep 30");
     until(&mut rt, "sleep in the foreground", |app| {
         app.terminal
             .active_tab()
@@ -608,46 +610,31 @@ fn an_unread_input_queue_does_not_hold_up_another_shell() {
             == Some("sleep")
     });
     let parked = rt.state().terminal.active_tab().unwrap().id.clone();
-    rt.update(|app, _| {
-        let input = &app
-            .terminal
-            .active_tab()
-            .unwrap()
-            .pty
-            .as_ref()
-            .unwrap()
-            .input;
-        for _ in 0..session::INPUT_QUEUE {
-            let _ = input.try_send(Outgoing::Bytes(
-                session::Input::Raw,
-                vec![b'x'; super::MAX_PTY_WRITE_BYTES],
-            ));
-        }
-        let start = Instant::now();
-        while app
-            .terminal
-            .active_tab()
-            .unwrap()
-            .pty
-            .as_ref()
-            .unwrap()
-            .input
-            .capacity()
-            > 0
-        {
-            assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "the parked PTY accepted all the input"
-            );
-            session::write_bytes_to_pty(
-                app,
-                &parked,
-                vec![b'x'; super::MAX_PTY_WRITE_BYTES],
-                session::Input::Raw,
-            );
-        }
-        session::write_bytes_to_pty(app, &parked, vec![b'x'], session::Input::Raw);
+    let queue = rt
+        .state()
+        .terminal
+        .active_tab()
+        .unwrap()
+        .pty
+        .as_ref()
+        .unwrap()
+        .input
+        .clone();
+    let unread = |len| Outgoing::Bytes(session::Input::Raw, vec![b'x'; len]);
+    // More than any PTY buffers: the writer thread takes it and stays in that write.
+    assert!(
+        queue
+            .try_send(unread(4 * super::MAX_PTY_WRITE_BYTES))
+            .is_ok()
+    );
+    until(&mut rt, "the writer to take the large write", |_| {
+        queue.capacity() == session::INPUT_QUEUE
     });
+    for _ in 0..session::INPUT_QUEUE {
+        assert!(queue.try_send(unread(1)).is_ok());
+    }
+    drop(queue);
+    rt.update(|app, _| session::write_bytes_to_pty(app, &parked, vec![b'x'], session::Input::Raw));
     assert!(
         rt.state()
             .shell

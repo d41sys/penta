@@ -51,17 +51,17 @@ expect authz-matrix-table w > 300
 
 # The invoice is Alice's: Bob is let in (bypassed), Mallory's token is refused. The admin flag
 # refuses both. A 401 is no proof that anything is guarded.
-expect authz-cell-5-0-words text = 200 Bypassed
-expect authz-cell-5-1-words text = 401 Unknown
-expect authz-cell-6-0-words text = 401 Unknown
-expect authz-cell-6-1-words text = 401 Unknown
+expect authz-cell-0-0-words text = 200 Bypassed
+expect authz-cell-0-1-words text = 401 Unknown
+expect authz-cell-1-0-words text = 401 Unknown
+expect authz-cell-1-1-words text = 401 Unknown
 
 # Nothing is chosen yet, so there is no pair.
 expect-missing authz-hide
 
 # Bob's replay of the invoice: the pair shows the request Bob sent and what came back. His token
 # was sealed in the vault, so the stored request holds its handle.
-press authz-cell-5-0
+press authz-cell-0-0
 tick 300
 settle
 expect authz-hide w > 10
@@ -79,7 +79,7 @@ expect authz-request-t2 text = Authorization: Bearer demo-token-alice
 expect authz-response-status label contains 200
 
 # Mallory's replay of the same invoice: her token, and the refusal.
-press authz-cell-5-1
+press authz-cell-0-1
 tick 300
 settle
 press authz-pair-source:0
@@ -89,7 +89,7 @@ expect authz-request-t2 text contains Authorization: {{vault:identity/
 expect authz-response-status label contains 401
 
 # The admin flag as Bob: his token, refused.
-press authz-cell-6-0
+press authz-cell-1-0
 tick 300
 settle
 expect authz-request-t0 text = GET /api/admin/flag HTTP/1.1

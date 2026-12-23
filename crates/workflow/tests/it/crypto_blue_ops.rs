@@ -10,7 +10,7 @@ use domain::{
 };
 use policy::{EgressPacer, NoiseProfile, PinnedResolver, ScopePolicy};
 use proxy::{Probe, TlsAssessError, TlsAssessLimits, TlsAssessment, assess_tls_with};
-use rcgen::{CertificateParams, KeyPair, SanType};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, SanType};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -26,6 +26,11 @@ fn certificate(
     years: (i32, i32),
 ) -> Result<(CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
     let mut params = CertificateParams::default();
+    // A subject per server, to tell their components apart: the default one is the same for
+    // every certificate, and which of two is listed first follows the servers' ports.
+    let mut subject = DistinguishedName::new();
+    subject.push(DnType::CommonName, names.join(" "));
+    params.distinguished_name = subject;
     params.subject_alt_names = names
         .iter()
         .map(|n| match n.parse::<std::net::IpAddr>() {
