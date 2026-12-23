@@ -1103,7 +1103,7 @@ pub fn promote_passive_alert_in_store(
         .upsert_finding_triage(&FindingTriageRecord {
             finding_id: fid.clone(),
             fingerprint: fp,
-            poe_level: "L2".to_string(),
+            poe_level: "L1".to_string(),
             triage_status: "pending".to_string(),
             verification_note: "Promoted from live Passive Security Scanner.".to_string(),
             updated_at_ms: ts,
@@ -1115,7 +1115,7 @@ pub fn promote_passive_alert_in_store(
                 id: 0,
                 finding_id: fid.clone(),
                 traffic_id: tid,
-                poe_level: "L2".to_string(),
+                poe_level: "L1".to_string(),
                 note: alert.evidence,
                 created_at_ms: ts,
             })

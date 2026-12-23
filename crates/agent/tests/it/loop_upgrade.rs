@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
     AutonomousRunOptions, BreakerRegistry, FinishReason, HttpLlmBackend, LlmBackend, LlmError,
-    LlmPool, LlmPoolEntry, LlmProviderKind, LlmTurnResponse, ModelLimits, ModelProfile, StopReason,
-    TokenUsage, ToolCall, ToolSchema, request_body, run_autonomous_loop_with_options,
+    LlmPool, LlmPoolEntry, LlmProviderKind, LlmTurnResponse, ModelLimits, ModelProfile, RunMode,
+    StopReason, ToolCall, ToolSchema, Usage, request_body, run_autonomous_loop_with_options,
 };
 use domain::{EventBus, EventKind, WorkspaceStore};
 use policy::ScopePolicy;
@@ -97,7 +97,7 @@ fn reply(content: &str, calls: Vec<ToolCall>) -> Reply {
     Ok(LlmTurnResponse {
         content: content.into(),
         tool_calls: calls,
-        usage: TokenUsage::default(),
+        usage: Usage::Known(Default::default()),
         finish: FinishReason::Stop,
     })
 }
@@ -280,7 +280,7 @@ async fn long_run_compacts_and_still_cites_the_earliest_traffic_id() -> TestResu
                 vec![call(
                     &format!("t{n}"),
                     "knowledge_lookup",
-                    json!({ "query": "injection", "limit": 20 }),
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
                 )],
             ),
             _ => reply("done", vec![]),
@@ -569,7 +569,7 @@ async fn a_reply_cut_at_the_cap_is_not_an_answer() -> TestResult {
         Ok(LlmTurnResponse {
             content: "The report begins".into(),
             tool_calls: vec![],
-            usage: TokenUsage::default(),
+            usage: Usage::Known(Default::default()),
             finish: FinishReason::Length,
         })
     });
@@ -598,7 +598,7 @@ async fn a_tool_call_cut_at_the_cap_does_not_run() -> TestResult {
                     "record_coverage",
                     json!({ "surface": "/login", "risk_area": "auth", "outcome": "reported" }),
                 )],
-                usage: TokenUsage::default(),
+                usage: Usage::Known(Default::default()),
                 finish: FinishReason::Length,
             })
         } else {
@@ -820,7 +820,7 @@ fn lookup_turns(turns: usize) -> impl Fn(usize, &[AgentMessage], &[ToolSchema]) 
                 vec![call(
                     &format!("t{n}"),
                     "knowledge_lookup",
-                    json!({ "query": "injection", "limit": 20 }),
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
                 )],
             )
         } else {
@@ -891,7 +891,7 @@ async fn replay_of_a_long_session_stays_in_sync_with_the_recording() -> TestResu
                 vec![call(
                     &format!("t{n}"),
                     "knowledge_lookup",
-                    json!({ "query": "injection", "limit": 20 }),
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
                 )],
             )
         } else {
@@ -1026,7 +1026,7 @@ async fn a_summarizing_backend_reaches_the_summary_with_the_default_config() -> 
                 vec![call(
                     &format!("t{n}"),
                     "knowledge_lookup",
-                    json!({ "query": "injection", "limit": 20 }),
+                    json!({ "query": format!("injection {n}"), "limit": 20 }),
                 )],
             )
         } else {
@@ -1070,6 +1070,105 @@ async fn a_summarizing_backend_reaches_the_summary_with_the_default_config() -> 
             .requests()
             .iter()
             .all(|(m, _)| m.len() <= default.max_history_messages * 4 + 2)
+    );
+    Ok(())
+}
+
+/// Runs a model that answers every request with `script`, and says how the run ended.
+async fn run_looping(
+    backend: &Scripted,
+    mode: RunMode,
+    max_turns: usize,
+) -> Result<Result<StopReason, AgentLoopError>, Box<dyn std::error::Error>> {
+    let env = Env::new("127.0.0.1:9")?;
+    let mut config = AutonomousConfig::new("loop-breaker");
+    config.max_turns = max_turns;
+    let options = AutonomousRunOptions {
+        mode,
+        ..AutonomousRunOptions::default()
+    };
+    Ok(
+        run_autonomous_loop_with_options(backend, &config, "Look around", &env.ctx(), &options)
+            .await
+            .map(|summary| summary.stop_reason),
+    )
+}
+
+#[tokio::test]
+async fn the_third_identical_poll_aborts_the_run() -> TestResult {
+    let backend =
+        Scripted::new(|n, _, _| reply("", vec![call(&format!("c{n}"), "list_assets", json!({}))]));
+    let ended = run_looping(&backend, RunMode::Act, 12).await?;
+    assert!(
+        matches!(ended, Err(AgentLoopError::LoopAborted { .. })),
+        "{ended:?}"
+    );
+    assert_eq!(backend.requests().len(), 3);
+    Ok(())
+}
+
+/// One lookup a turn going round `distinct` queries, recording nothing.
+fn lookups(distinct: usize) -> Scripted {
+    Scripted::new(move |n, _, _| {
+        reply(
+            "",
+            vec![call(
+                &format!("c{n}"),
+                "knowledge_lookup",
+                json!({ "query": format!("CWE-{}", n % distinct), "limit": 1 }),
+            )],
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_second_stretch_without_progress_or_anything_new_aborts_an_act_run() -> TestResult {
+    // A cycle of four is too long for the repeat detector.
+    let backend = lookups(4);
+    let ended = run_looping(&backend, RunMode::Act, 20).await?;
+    assert!(
+        matches!(ended, Err(AgentLoopError::LoopAborted { .. })),
+        "{ended:?}"
+    );
+    assert_eq!(backend.requests().len(), 8);
+
+    // A mode that cannot record anything cannot show progress, so it is not judged by it.
+    let backend = lookups(4);
+    let ended = run_looping(&backend, RunMode::Ask, 12).await?;
+    assert!(matches!(ended, Ok(StopReason::TurnLimit)), "{ended:?}");
+
+    // Reading new things records nothing and is not a loop.
+    let backend = lookups(usize::MAX);
+    let ended = run_looping(&backend, RunMode::Act, 12).await?;
+    assert!(matches!(ended, Ok(StopReason::TurnLimit)), "{ended:?}");
+    Ok(())
+}
+
+/// A provider that reports no usage is still held to the run's token limit.
+#[tokio::test]
+async fn a_reply_without_usage_counts_against_the_token_limit() -> TestResult {
+    let backend = Scripted::new(|_, _, _| {
+        Ok(LlmTurnResponse {
+            content: "done".into(),
+            tool_calls: Vec::new(),
+            usage: Usage::Unknown,
+            finish: FinishReason::Stop,
+        })
+    });
+    let env = Env::new("127.0.0.1:9")?;
+    let mut config = AutonomousConfig::new("unknown-usage");
+    config.max_total_tokens = 100;
+    let ended = run_autonomous_loop_with_options(
+        &backend,
+        &config,
+        "Look around",
+        &env.ctx(),
+        &AutonomousRunOptions::default(),
+    )
+    .await;
+    assert!(
+        matches!(ended, Err(AgentLoopError::TokenBudgetExceeded { .. })),
+        "{ended:?}"
     );
     Ok(())
 }

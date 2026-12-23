@@ -10,8 +10,8 @@ use agent::{HttpLlmBackend, ModelProfile};
 use policy::NoiseProfile;
 use weft::kit::Tone;
 use workflow::{
-    BenchRun, EvalReplayConfig, Job, JobOutcome, OnAttempt, RunBudget, RunConfig, RunMode,
-    TokenPricing, resolve_targets, run_eval_suite_replay, run_job,
+    BenchRun, EvalReplayConfig, Job, JobOutcome, OnAttempt, RunConfig, RunMode, TokenPricing,
+    resolve_targets, run_eval_suite_replay, run_job,
 };
 
 use super::runs::{Mode, RunDialog};
@@ -132,10 +132,12 @@ fn parse_limits(d: &RunDialog) -> Result<Limits, String> {
             10_000_000_000,
         )?,
     };
-    if (l.max_cost_usd > 0.0 || l.run_budget_usd > 0.0) && l.input_usd == 0.0 && l.output_usd == 0.0
+    // A missing price would count as free.
+    if (l.max_cost_usd > 0.0 || l.run_budget_usd > 0.0)
+        && (l.input_usd <= 0.0 || l.output_usd <= 0.0)
     {
         return Err(
-            "A cost cap or run budget in dollars needs the model's prices per million tokens: Penta has no price list. Enter them, or set the dollar limits to 0 and rely on the step and token limits."
+            "A cost cap or run budget in dollars needs both prices: give the model's input and output price per million tokens (Penta has no price list), or set the dollar limits to 0 and rely on the step and token limits."
                 .to_string(),
         );
     }
@@ -306,7 +308,7 @@ fn start_agent(app: &mut App, host: Arc<Host>) {
             run_budget_tokens: limits.run_budget_tokens,
         };
         let job = Job {
-            budget: Arc::new(RunBudget::new(&config)),
+            budget: config.ledger(),
             manifest: Arc::clone(&manifest),
             case_ids: ids,
             targets,
@@ -484,4 +486,33 @@ fn add(app: &mut App, run: BenchRun) {
         words
     };
     app.toast(tone, words);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::runs::Mode;
+    use super::{RunDialog, parse_limits};
+
+    #[test]
+    fn a_dollar_limit_needs_both_prices() {
+        let limits = |cost: &str, budget: &str, input: &str, output: &str| {
+            let mut d = RunDialog::new(Mode::Agent);
+            d.max_cost = cost.into();
+            d.run_budget_usd = budget.into();
+            d.price_in = input.into();
+            d.price_out = output.into();
+            parse_limits(&d).map(|_| ())
+        };
+        for (input, output) in [("", ""), ("3", ""), ("", "15")] {
+            for (cost, budget) in [("1", "0"), ("0", "10")] {
+                assert!(
+                    limits(cost, budget, input, output)
+                        .is_err_and(|e| e.contains("needs both prices")),
+                    "{cost} {budget} {input:?} {output:?}"
+                );
+            }
+            assert!(limits("0", "0", input, output).is_ok());
+        }
+        assert!(limits("1", "10", "3", "15").is_ok());
+    }
 }

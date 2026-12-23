@@ -248,7 +248,7 @@ impl Default for State {
             draft_seq: 0,
             save_busy: false,
             bind_traffic_id: "1".to_string(),
-            bind_poe_level: "L2".to_string(),
+            bind_poe_level: "L1".to_string(),
             bind_note: String::new(),
             retest_busy: false,
             issue_menu: ContextMenuModel::new(),

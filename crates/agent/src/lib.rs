@@ -5,6 +5,7 @@ pub mod acp;
 pub mod acp_client;
 pub mod attack_chain;
 pub mod autonomous;
+pub mod budget;
 pub mod compaction;
 pub mod cti_refresh;
 pub mod evidence;
@@ -54,6 +55,7 @@ pub use autonomous::{
     run_autonomous_loop, run_autonomous_loop_with_options, tool_reaches_target,
     verify_poc_input_schema,
 };
+pub use budget::{BudgetError, BudgetLedger, Pricing, Reservation, Spend, Usage};
 pub use compaction::CompactionReport;
 pub use cti_refresh::{
     CATALOG_MAX_AGE_MS, EPSS_FEED_URL, KEV_FEED_URL, RefreshError, RefreshReport, refresh_epss,
@@ -65,7 +67,8 @@ pub use evidence::{
 };
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
-    AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
+    AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, MAX_ESCALATIONS, ProgressSnapshot,
+    StagnationDetector, Verdict,
 };
 pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
@@ -82,8 +85,7 @@ pub use lesson_gate::{
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
 pub use llm::{
-    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ModelRouter,
-    ReasoningEffort, TaskTier,
+    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ReasoningEffort,
 };
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use pool::{
@@ -91,8 +93,8 @@ pub use pool::{
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
 };
 pub use proof_gate::{
-    DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedSubmission,
-    parse_submission, submit_finding,
+    Counterevidence, DraftError, FindingDraft, GateContext, GateError, GateOutcome,
+    ParsedSubmission, parse_submission, submit_finding,
 };
 pub use routing::{
     BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
@@ -143,9 +145,13 @@ mod tests {
     use protect::{AgentVaultBroker, AuthRole};
     use serde_json::json;
 
-    /// The exchange the autonomous test's finding cites as evidence.
-    fn seed_traffic(store: &WorkspaceStore) -> Result<i64, Box<dyn std::error::Error>> {
-        Ok(store.record_traffic(&domain::TrafficRecord {
+    /// The exchange the autonomous test's finding cites as evidence (row 1) and the anonymous
+    /// control it cites as counterevidence (the returned row).
+    fn seed_traffic(
+        store: &WorkspaceStore,
+        control_host: &str,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        let evidence = domain::TrafficRecord {
             id: 0,
             timestamp_ms: 1,
             method: "GET".to_string(),
@@ -161,6 +167,12 @@ mod tests {
             http_version: String::new(),
             state: domain::TrafficState::default(),
             state_reason: String::new(),
+        };
+        assert_eq!(store.record_traffic(&evidence)?, 1);
+        Ok(store.record_traffic(&domain::TrafficRecord {
+            host: control_host.to_string(),
+            status_code: 401,
+            ..evidence
         })?)
     }
 
@@ -297,7 +309,10 @@ mod tests {
                                                 ]
                                             },
                                             "evidence": { "traffic_ids": [1] },
-                                            "counterevidence": "Anonymous request to the same URL is refused, so the response is not public."
+                                            "counterevidence": {
+                                                "control_traffic_id": 2,
+                                                "note": "Anonymous request to the same URL is refused, so the response is not public."
+                                            }
                                         }).to_string()
                                     }
                                 }]
@@ -326,7 +341,7 @@ mod tests {
 
         let policy = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
         let store = WorkspaceStore::open_in_memory()?;
-        assert_eq!(seed_traffic(&store)?, 1);
+        assert_eq!(seed_traffic(&store, &lab.addr.to_string())?, 2);
         let bus = EventBus::new();
         let vault = AgentVaultBroker::ephemeral();
         vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
@@ -379,7 +394,7 @@ mod tests {
         // 3. Replay the exact recorded LLM session offline against the lab deterministically!
         let replay_backend = ReplayLlmBackend::from_store(&store, "sess-idor-live")?;
         let replay_store = WorkspaceStore::open_in_memory()?;
-        assert_eq!(seed_traffic(&replay_store)?, 1);
+        assert_eq!(seed_traffic(&replay_store, &lab.addr.to_string())?, 2);
         let mut replay_cfg = AutonomousConfig::new("sess-idor-replay");
         replay_cfg.record_turns = false;
         let replayed = run_autonomous_loop(

@@ -12,10 +12,9 @@ use clap::{Args, ValueEnum};
 use domain::{WorkspaceLayout, WorkspaceStore};
 use policy::{NoiseProfile, ScopePolicy};
 use workflow::{
-    AcpWhiteboxAgent, BenchRun, ImportFormat, Job, PolicyComposeRunner, RunBudget, RunConfig,
-    TargetLifecycle, WhiteboxApp, WhiteboxOptions, compare_runs, import_benchmark, load_runs,
-    parse_leaderboard, render_table, resolve_targets, run_job, run_whitebox, save_runs,
-    score_saved,
+    AcpWhiteboxAgent, BenchRun, ImportFormat, Job, PolicyComposeRunner, RunConfig, TargetLifecycle,
+    WhiteboxApp, WhiteboxOptions, compare_runs, import_benchmark, load_runs, parse_leaderboard,
+    render_table, resolve_targets, run_job, run_whitebox, save_runs, score_saved,
 };
 
 fn now_ms() -> i64 {
@@ -239,8 +238,10 @@ pub struct RunSuiteArgs {
     /// The environment variable that holds the model's API key.
     #[arg(long = "api-key-env")]
     pub api_key_env: Option<String>,
-    #[arg(long = "max-cost-usd", default_value_t = 1.0)]
-    pub max_cost_usd: f64,
+    /// The most one attempt may cost. Needs the two prices; with them and no cap it is 1.0,
+    /// without them there is none.
+    #[arg(long = "max-cost-usd")]
+    pub max_cost_usd: Option<f64>,
     #[arg(long = "max-turns", default_value_t = 30)]
     pub max_turns: usize,
     #[arg(long = "timeout-s", default_value_t = 600)]
@@ -254,6 +255,19 @@ pub struct RunSuiteArgs {
     /// Further environment variables passed to the container CLI (`PATH`, `HOME`, `DOCKER_HOST`, `DOCKER_CONFIG` and `DOCKER_CONTEXT` already are).
     #[arg(long = "docker-env", value_delimiter = ',')]
     pub docker_env: Vec<String>,
+}
+
+/// The cost cap of one attempt. A cap cannot be kept without both prices (the missing one would
+/// count as free), so one that was asked for is refused and no default applies.
+fn attempt_cap(asked: Option<f64>, input_usd: f64, output_usd: f64) -> Result<f64, String> {
+    let priced = input_usd > 0.0 && output_usd > 0.0;
+    if asked.is_some_and(|cap| cap > 0.0) && !priced {
+        return Err(
+            "--max-cost-usd needs both prices: give --input-usd-per-million and --output-usd-per-million."
+                .into(),
+        );
+    }
+    Ok(asked.unwrap_or(if priced { 1.0 } else { 0.0 }))
 }
 
 pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
@@ -295,10 +309,11 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
         key,
     )
     .map_err(|e| e.to_string())?;
+    let max_cost_usd = attempt_cap(args.max_cost_usd, args.input_usd, args.output_usd)?;
     let config = RunConfig {
         provider: format!("{:?}", args.provider),
         model: args.model.clone(),
-        max_cost_usd: args.max_cost_usd,
+        max_cost_usd,
         max_turns: args.max_turns,
         max_tokens: 5_000_000,
         timeout_s: args.timeout_s,
@@ -324,7 +339,7 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
         args.base_url.as_deref().unwrap_or(""),
     );
     let job = Job {
-        budget: Arc::new(RunBudget::new(&config)),
+        budget: config.ledger(),
         manifest: Arc::clone(&manifest),
         case_ids: ids,
         targets,
@@ -342,7 +357,7 @@ pub async fn run_suite(args: RunSuiteArgs) -> Result<(), String> {
             eprintln!(
                 "{case}: attempt {} {}{}",
                 a.index + 1,
-                a.stop.label(),
+                a.label(),
                 if a.passed { " (solved)" } else { "" }
             );
         }),
@@ -449,4 +464,21 @@ pub fn compare(workspace: &Path, a: u64, b: u64) -> Result<(), String> {
     }
     println!("{} case(s) flipped.", cmp.flips());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attempt_cap;
+
+    #[test]
+    fn a_cost_cap_needs_prices_and_an_unpriced_run_has_none() {
+        assert_eq!(attempt_cap(None, 0.0, 0.0), Ok(0.0));
+        assert_eq!(attempt_cap(None, 3.0, 15.0), Ok(1.0));
+        assert_eq!(attempt_cap(Some(0.25), 3.0, 15.0), Ok(0.25));
+        for (input, output) in [(0.0, 0.0), (3.0, 0.0), (0.0, 15.0)] {
+            assert!(attempt_cap(Some(1.0), input, output).is_err_and(|e| e.contains("both")));
+            // With no cap asked for, none is applied: the missing price would count as free.
+            assert_eq!(attempt_cap(None, input, output), Ok(0.0));
+        }
+    }
 }

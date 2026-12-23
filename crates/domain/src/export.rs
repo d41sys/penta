@@ -1736,7 +1736,7 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
 
 /// Cross-tool fingerprint deduplication: collapses duplicate findings sharing the same normalized
 /// triage fingerprint (or canonical `compute_finding_fingerprint` fallback), keeping the highest
-/// severity, CVSS v4.0 score, lifecycle status, PoE level (`L1 < L2 < L3`), and triage status while
+/// severity, CVSS v4.0 score, lifecycle status, PoE level (`L1` to `L5`), and triage status while
 /// merging all distinct bound evidence receipts, verification notes, and retest history.
 #[must_use]
 pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedFinding> {
@@ -1853,6 +1853,8 @@ fn sev_weight(sev: &str) -> u8 {
 
 fn poe_rank(level: &str) -> u8 {
     match level.trim().to_ascii_uppercase().as_str() {
+        "L5" => 5,
+        "L4" => 4,
         "L3" => 3,
         "L2" => 2,
         "L1" => 1,

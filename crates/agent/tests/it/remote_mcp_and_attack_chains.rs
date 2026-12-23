@@ -349,10 +349,10 @@ impl LlmBackend for MockRemoteToolLlm {
                         name: self.qualified_tool.clone(),
                         arguments: json!({ "cve_id": "CVE-2026-1337" }),
                     }],
-                    usage: TokenUsage {
+                    usage: agent::Usage::Known(TokenUsage {
                         prompt_tokens: 40,
                         completion_tokens: 15,
-                    },
+                    }),
                     finish: agent::FinishReason::Stop,
                 })
             } else {
@@ -370,10 +370,10 @@ impl LlmBackend for MockRemoteToolLlm {
                 Ok(LlmTurnResponse {
                     content: "Remote MCP lookup complete.".to_string(),
                     tool_calls: Vec::new(),
-                    usage: TokenUsage {
+                    usage: agent::Usage::Known(TokenUsage {
                         prompt_tokens: 55,
                         completion_tokens: 12,
-                    },
+                    }),
                     finish: agent::FinishReason::Stop,
                 })
             }

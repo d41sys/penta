@@ -36,16 +36,19 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use url::Url;
 
+use crate::budget::{self, BudgetLedger, Usage};
 use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
 use crate::guardrails::{
-    AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
+    AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector, Verdict,
 };
 use crate::knowledge::search_knowledge;
 use crate::llm::{
     LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelLimits, ModelProfile,
     ReasoningEffort, build_llm_http_client, read_bounded_json_response,
 };
-use crate::pool::{AgentStreamChunk, PoolTurnTelemetry, StreamCallback, stream_http_completion};
+use crate::pool::{
+    AgentStreamChunk, PoolTurnTelemetry, StreamCallback, UsageRefusals, stream_http_completion,
+};
 use crate::proof_gate::{GateContext, GateError, GateOutcome, parse_submission, submit_finding};
 use crate::skills::{list_playbook_skills, screen_playbook_skills};
 use crate::tool_args;
@@ -116,6 +119,14 @@ pub enum AgentLoopError {
     TokenBudgetExceeded { used: u64, limit: u64 },
     #[error("replay session exhausted (no more recorded turns)")]
     ReplayExhausted,
+    /// The agent kept doing the same thing, or nothing that moved the work on.
+    #[error("run stopped by the loop guardrail: {reason}")]
+    LoopAborted {
+        reason: String,
+        /// The conversation up to the stop, without the system prompt and with a result for
+        /// every call: pass it as `history` to continue.
+        messages: Vec<AgentMessage>,
+    },
     #[error("workspace store error: {0}")]
     Store(String),
 }
@@ -185,9 +196,28 @@ impl FinishReason {
 pub struct LlmTurnResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
-    pub usage: TokenUsage,
+    #[serde(default)]
+    pub usage: Usage,
     #[serde(default)]
     pub finish: FinishReason,
+}
+
+impl LlmTurnResponse {
+    /// The tokens of the turn that answered `messages`. A provider that reported none is
+    /// counted by size (a quarter of the bytes), never as nothing.
+    #[must_use]
+    pub fn tokens(&self, messages: &[AgentMessage], tools: &[ToolSchema]) -> TokenUsage {
+        match &self.usage {
+            Usage::Known(usage) => usage.clone(),
+            Usage::Unknown => {
+                let calls = serde_json::to_vec(&self.tool_calls).map_or(0, |b| b.len());
+                TokenUsage {
+                    prompt_tokens: compaction::estimate_tokens(messages, tools),
+                    completion_tokens: (self.content.len() + calls).div_ceil(4) as u64,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +291,9 @@ pub struct HttpLlmBackend {
     pub api_key: Option<String>,
     pub max_tokens: u32,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// What the calls are paid from, when a limit is set.
+    pub(crate) budget: Option<Arc<BudgetLedger>>,
+    usage_refused: UsageRefusals,
     client: Result<reqwest::Client, String>,
 }
 
@@ -291,6 +324,8 @@ impl HttpLlmBackend {
             profile,
             api_key,
             reasoning_effort: None,
+            budget: None,
+            usage_refused: UsageRefusals::default(),
             client,
         }
     }
@@ -306,8 +341,17 @@ impl HttpLlmBackend {
             profile,
             api_key,
             reasoning_effort: None,
+            budget: None,
+            usage_refused: UsageRefusals::default(),
             client: Ok(client),
         }
+    }
+
+    /// Every call is paid for from `budget` before it is sent.
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<BudgetLedger>) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     fn configured_client(&self) -> Result<&reqwest::Client, LlmError> {
@@ -335,6 +379,8 @@ impl HttpLlmBackend {
             self.max_tokens,
             self.reasoning_effort,
             &std::sync::atomic::AtomicBool::new(false),
+            &self.usage_refused,
+            self.budget.as_ref(),
             messages,
             tools,
             on_chunk.as_deref(),
@@ -359,40 +405,22 @@ impl LlmBackend for HttpLlmBackend {
         tools: &'a [ToolSchema],
     ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
         Box::pin(async move {
-            let body = provider_request_body(
-                self.profile.provider,
-                &self.profile.model,
-                self.max_tokens,
-                self.reasoning_effort,
-                messages,
-                tools,
-                false,
-            );
-
             let client = self.configured_client()?;
-            let mut req = client.post(&self.profile.base_url).json(&body);
-            let clean_key = self
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|k| !k.is_empty());
-            match self.profile.provider {
-                LlmProviderKind::Anthropic => {
-                    req = req.header("anthropic-version", "2023-06-01");
-                    if let Some(key) = clean_key {
-                        req = req.header("x-api-key", key);
-                    }
-                }
-                LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => {
-                    if let Some(key) = clean_key {
-                        req = req.bearer_auth(key);
-                    }
-                }
-            }
-
-            let http_resp = req.send().await?;
-            let resp = read_bounded_json_response(http_resp, MAX_LLM_JSON_RESPONSE_BYTES).await?;
-            parse_provider_response(&resp, self.profile.provider)
+            let (body, held) =
+                budget::admit(self.budget.as_ref(), self.max_tokens, |max_tokens| {
+                    provider_request_body(
+                        self.profile.provider,
+                        &self.profile.model,
+                        max_tokens,
+                        self.reasoning_effort,
+                        messages,
+                        tools,
+                        false,
+                    )
+                })?;
+            let outcome = self.send(client, &body).await;
+            budget::conclude(held, outcome.as_ref())?;
+            outcome
         })
     }
 
@@ -407,6 +435,38 @@ impl LlmBackend for HttpLlmBackend {
 
     fn limits(&self) -> ModelLimits {
         self.profile.limits()
+    }
+}
+
+impl HttpLlmBackend {
+    async fn send(
+        &self,
+        client: &reqwest::Client,
+        body: &Value,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let mut req = client.post(&self.profile.base_url).json(body);
+        let clean_key = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty());
+        match self.profile.provider {
+            LlmProviderKind::Anthropic => {
+                req = req.header("anthropic-version", "2023-06-01");
+                if let Some(key) = clean_key {
+                    req = req.header("x-api-key", key);
+                }
+            }
+            LlmProviderKind::OpenAiCompatible | LlmProviderKind::Ollama => {
+                if let Some(key) = clean_key {
+                    req = req.bearer_auth(key);
+                }
+            }
+        }
+
+        let http_resp = req.send().await?;
+        let resp = read_bounded_json_response(http_resp, MAX_LLM_JSON_RESPONSE_BYTES).await?;
+        parse_provider_response(&resp, self.profile.provider)
     }
 }
 
@@ -891,7 +951,7 @@ fn build_documents_block(
 
 /// Input schema of the `verify_poc` tool, shared by the agent loop and `penta mcp serve`.
 #[must_use]
-pub fn verify_poc_input_schema() -> Value {
+pub fn verify_poc_input_schema(send_tool: &str) -> Value {
     json!({
         "type": "object",
         "properties": {
@@ -950,7 +1010,15 @@ pub fn verify_poc_input_schema() -> Value {
                     "blob_hashes": { "type": "array", "items": { "type": "string" } }
                 }
             },
-            "counterevidence": { "type": "string", "description": "What was checked that could show this is a false positive. Required to pass L2." }
+            "counterevidence": {
+                "type": "object",
+                "description": format!("The negative control that could show this is a false positive. Send the control request with {send_tool} first, then cite it. Required to pass L2."),
+                "properties": {
+                    "control_traffic_id": { "type": "integer", "description": "History id of the control exchange: the same method, URL, headers or role and body as 'control', and not the attack's exchange." },
+                    "note": { "type": "string", "description": "What the control showed." }
+                },
+                "required": ["control_traffic_id", "note"]
+            }
         },
         "$defs": {
             "request": {
@@ -1022,7 +1090,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         ToolSchema {
             name: "verify_poc".to_string(),
             description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
-            parameters: verify_poc_input_schema(),
+            parameters: verify_poc_input_schema("http_request"),
         },
         ToolSchema {
             name: "knowledge_lookup".to_string(),
@@ -1500,8 +1568,9 @@ pub async fn run_autonomous_loop_with_options(
             .map_or_else(|| backend.model_label(), |t| t.model.clone());
 
         turns_executed += 1;
-        total_prompt = total_prompt.saturating_add(response.usage.prompt_tokens);
-        total_completion = total_completion.saturating_add(response.usage.completion_tokens);
+        let used = response.tokens(&messages, &tools);
+        total_prompt = total_prompt.saturating_add(used.prompt_tokens);
+        total_completion = total_completion.saturating_add(used.completion_tokens);
 
         if config.record_turns {
             let recorded = ctx.store.record_llm_turn(&LlmTurnRecord {
@@ -1514,8 +1583,8 @@ pub async fn run_autonomous_loop_with_options(
                 request_json: serde_json::to_string(&messages).unwrap_or_else(|_| "[]".to_string()),
                 response_json: serde_json::to_string(&response)
                     .unwrap_or_else(|_| "{}".to_string()),
-                prompt_tokens: response.usage.prompt_tokens,
-                completion_tokens: response.usage.completion_tokens,
+                prompt_tokens: used.prompt_tokens,
+                completion_tokens: used.completion_tokens,
             });
             if let Err(e) = recorded {
                 return Err(store_failure(
@@ -1545,8 +1614,8 @@ pub async fn run_autonomous_loop_with_options(
                 "attempt_count": telemetry.as_ref().map(|t| t.attempt_count),
                 "status": telemetry.as_ref().map(|t| t.status.clone()),
                 "tool_calls": response.tool_calls.len(),
-                "prompt_tokens": response.usage.prompt_tokens,
-                "completion_tokens": response.usage.completion_tokens,
+                "prompt_tokens": used.prompt_tokens,
+                "completion_tokens": used.completion_tokens,
             }),
         );
 
@@ -1585,6 +1654,7 @@ pub async fn run_autonomous_loop_with_options(
         }
 
         let mut finished_goal = None;
+        let mut abort = None;
         let reply_cut_off = response.finish == FinishReason::Length;
         for call in &response.tool_calls {
             let skip = |messages: &mut Vec<AgentMessage>,
@@ -1604,6 +1674,14 @@ pub async fn run_autonomous_loop_with_options(
             };
             if is_cancelled() {
                 skip(&mut messages, &scrubber, CANCELLED_NOT_RUN.into());
+                continue;
+            }
+            if abort.is_some() {
+                skip(
+                    &mut messages,
+                    &scrubber,
+                    "Not run: the loop guardrail stopped the run.".into(),
+                );
                 continue;
             }
             emit(AgentRunEvent::ToolCall { call: call.clone() });
@@ -1718,9 +1796,14 @@ pub async fn run_autonomous_loop_with_options(
             let mut result_text = output.into_prompt(&scrubber, &run_nonce);
 
             let canonical_args = serde_json::to_string(&call.arguments).unwrap_or_default();
-            if let Some(nudge) = anti_poll.observe(&call.name, &canonical_args, &result_text) {
-                result_text.push_str("\n\n[GUARDRAIL] ");
-                result_text.push_str(&scrubber.scrub(&nudge));
+            match anti_poll.observe(&call.name, &canonical_args, &result_text) {
+                Verdict::Nudge(nudge) => {
+                    result_text.push_str("\n\n[GUARDRAIL] ");
+                    result_text.push_str(&scrubber.scrub(&nudge));
+                }
+                Verdict::Fresh => stagnation.learned(),
+                Verdict::Abort(reason) => abort = Some(scrubber.scrub(&reason)),
+                Verdict::Quiet => {}
             }
 
             if let Some(finding) = maybe_finding {
@@ -1738,6 +1821,15 @@ pub async fn run_autonomous_loop_with_options(
                 content: result_text,
             });
         }
+        if let Some(reason) = abort {
+            return Err(loop_aborted(
+                ctx.bus,
+                &config.session_id,
+                turn_idx + 1,
+                reason,
+                messages,
+            ));
+        }
         if let Some((reason, summary)) = finished_goal {
             stop_reason = reason;
             final_answer = summary;
@@ -1748,12 +1840,27 @@ pub async fn run_autonomous_loop_with_options(
             break;
         }
 
-        let snapshot = measure_progress_snapshot(ctx.store);
-        if let Some(redirect) = stagnation.observe_snapshot(snapshot)
-            && let Some(AgentMessage::ToolResult { content, .. }) = messages.last_mut()
-        {
-            content.push_str("\n\n[GUARDRAIL] ");
-            content.push_str(&redirect);
+        // Only a run that can record progress is judged by it.
+        if options.mode != RunMode::Act {
+            continue;
+        }
+        match stagnation.observe_snapshot(measure_progress_snapshot(ctx.store)) {
+            Verdict::Nudge(redirect) => {
+                if let Some(AgentMessage::ToolResult { content, .. }) = messages.last_mut() {
+                    content.push_str("\n\n[GUARDRAIL] ");
+                    content.push_str(&redirect);
+                }
+            }
+            Verdict::Abort(reason) => {
+                return Err(loop_aborted(
+                    ctx.bus,
+                    &config.session_id,
+                    turn_idx + 1,
+                    reason,
+                    messages,
+                ));
+            }
+            Verdict::Quiet | Verdict::Fresh => {}
         }
     }
 
@@ -1766,11 +1873,14 @@ pub async fn run_autonomous_loop_with_options(
         final_answer,
         verified_findings,
         stop_reason,
-        messages: messages
-            .into_iter()
-            .filter(|m| !matches!(m, AgentMessage::System { .. }))
-            .collect(),
+        messages: without_system(messages),
     })
+}
+
+/// A conversation as a run hands it back.
+fn without_system(mut messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
+    messages.retain(|m| !matches!(m, AgentMessage::System { .. }));
+    messages
 }
 
 /// What a tool returned, before it is made safe for a prompt.
@@ -2574,6 +2684,35 @@ fn store_failure(bus: &EventBus, session_id: &str, turn: usize, message: &str) -
     AgentLoopError::Store(message.to_string())
 }
 
+fn loop_aborted(
+    bus: &EventBus,
+    session_id: &str,
+    turn: usize,
+    reason: String,
+    mut messages: Vec<AgentMessage>,
+) -> AgentLoopError {
+    // Ends the turn, so the next message does not follow a tool result.
+    messages.push(AgentMessage::Assistant {
+        content: format!("The run was stopped by the loop guardrail: {reason}."),
+        tool_calls: Vec::new(),
+    });
+    bus.publish_with_payload(
+        Actor::Agent,
+        EventKind::AgentTurnCompleted,
+        format!("Agent turn {turn} stopped: {reason}"),
+        json!({
+            "session_id": session_id,
+            "turn": turn,
+            "status": "loop_aborted",
+            "error": reason,
+        }),
+    );
+    AgentLoopError::LoopAborted {
+        reason,
+        messages: without_system(messages),
+    }
+}
+
 /// One model call, streamed when the run has a stream callback.
 async fn complete_turn(
     backend: &dyn LlmBackend,
@@ -2963,6 +3102,11 @@ fn build_openai_payload(
     payload.insert("messages".to_string(), Value::Array(msgs));
     if stream {
         payload.insert("stream".to_string(), Value::Bool(true));
+        // Without it a streamed reply reports no usage.
+        payload.insert(
+            "stream_options".to_string(),
+            json!({ "include_usage": true }),
+        );
     } else if explicit_non_stream {
         payload.insert("stream".to_string(), Value::Bool(false));
     }
@@ -3141,10 +3285,10 @@ pub(crate) fn parse_provider_response(
                     _ => {}
                 }
             }
-            let usage = TokenUsage {
-                prompt_tokens: resp["usage"]["input_tokens"].as_u64().unwrap_or(0),
-                completion_tokens: resp["usage"]["output_tokens"].as_u64().unwrap_or(0),
-            };
+            let usage = Usage::from_counts(
+                resp["usage"]["input_tokens"].as_u64(),
+                resp["usage"]["output_tokens"].as_u64(),
+            );
             Ok(LlmTurnResponse {
                 content: text,
                 tool_calls,
@@ -3194,10 +3338,10 @@ pub(crate) fn parse_provider_response(
                     });
                 }
             }
-            let usage = TokenUsage {
-                prompt_tokens: resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
-                completion_tokens: resp["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-            };
+            let usage = Usage::from_counts(
+                resp["usage"]["prompt_tokens"].as_u64(),
+                resp["usage"]["completion_tokens"].as_u64(),
+            );
             let finish = FinishReason::from_provider(resp["choices"][0]["finish_reason"].as_str());
             Ok(LlmTurnResponse {
                 content,

@@ -305,6 +305,7 @@ impl CompactionJob<'_> {
             response = call => response.map_err(CompactionError::Llm)?,
             () = cancellation(cancel) => return Err(CompactionError::Cancelled),
         };
+        let usage = response.tokens(&request, &[]);
         let summary = response.content.trim();
         if summary.is_empty() || !response.tool_calls.is_empty() {
             return Err(CompactionError::Llm(LlmError::InvalidResponse(
@@ -331,7 +332,7 @@ impl CompactionJob<'_> {
             messages_replaced: replaced,
             tokens_before,
             tokens_after: estimate_tokens(messages, self.tools),
-            usage: response.usage,
+            usage,
             fallback_reason: None,
         })
     }
@@ -340,8 +341,61 @@ impl CompactionJob<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autonomous::ToolCall;
+    use crate::autonomous::{HttpLlmBackend, ToolCall};
+    use crate::{BudgetLedger, LlmProviderKind, ModelProfile, Pricing};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_summary_the_budget_cannot_pay_for_is_not_sent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Nothing listens: a request that left would fail with a transport error instead.
+        let profile = ModelProfile {
+            id: "m".into(),
+            provider: LlmProviderKind::OpenAiCompatible,
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "model".into(),
+            limits_override: None,
+        };
+        let limits = profile.limits();
+        let ledger = BudgetLedger::new(
+            0.000_001,
+            0,
+            Pricing {
+                input_usd_per_million: 3.0,
+                output_usd_per_million: 15.0,
+            },
+        );
+        let backend = HttpLlmBackend::new(profile, None).with_budget(ledger);
+        let turn = |text: &str| AgentMessage::Assistant {
+            content: text.to_string(),
+            tool_calls: Vec::new(),
+        };
+        let mut messages = vec![
+            AgentMessage::User {
+                content: "objective".into(),
+            },
+            turn("a"),
+            turn("b"),
+            turn("c"),
+        ];
+        let before = messages.clone();
+        let job = CompactionJob {
+            backend: &backend,
+            limits,
+            tools: &[],
+            objective_idx: 0,
+            keep_tail: 1,
+            scrubber: &ModelVisibleScrubber::new(None),
+            token_room: u64::MAX,
+        };
+        let outcome = job.run(&mut messages, None).await;
+        assert!(
+            matches!(outcome, Err(CompactionError::Llm(LlmError::Budget(_)))),
+            "{outcome:?}"
+        );
+        assert_eq!(messages, before);
+        Ok(())
+    }
 
     fn call(id: &str) -> AgentMessage {
         AgentMessage::Assistant {

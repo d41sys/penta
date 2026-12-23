@@ -63,7 +63,7 @@ pub(super) struct RunDialog {
 }
 
 impl RunDialog {
-    fn new(mode: Mode) -> Self {
+    pub(super) fn new(mode: Mode) -> Self {
         Self {
             mode,
             provider: 0,
@@ -444,7 +444,7 @@ fn cases_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .iter()
             .find(|a| !a.passed)
             .or(c.attempts.last())
-            .map_or(String::new(), |a| a.stop.label().to_string());
+            .map_or(String::new(), |a| a.label().to_string());
         vec![
             Some(grid::words(ink, c.title.clone(), ink.body)),
             Some(grid::words(ink, words, tone_ink(t, tone))),
@@ -588,10 +588,7 @@ fn attempt_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             "bench-attempt-result",
             size,
             "Result",
-            format!(
-                "{verdict}, ended by {}",
-                attempt.stop.label().to_lowercase()
-            ),
+            format!("{verdict}, ended by {}", attempt.label().to_lowercase()),
         ),
         fact(
             cx,

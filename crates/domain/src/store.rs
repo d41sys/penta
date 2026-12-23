@@ -650,6 +650,45 @@ DELETE FROM traffic_annotations
 WHERE color = '' AND bookmarked = 0 AND note = '' AND tags_json IN ('[]', '');
 "#;
 
+/// New evidence rows are L1 (a claim) until something proves more; the column defaulted to L2.
+/// Rows Penta itself wrote above L1 for records it never verified come down with it: a promoted
+/// passive alert, a proof the gate dismissed and an agent's `claimed` evidence. Verified
+/// records and levels an operator chose are left alone.
+const MIGRATION_0031_NAME: &str = "0031_evidence_is_a_claim_until_proven";
+const MIGRATION_0031_SQL: &str = r#"
+DROP TRIGGER trg_findings_after_delete_cleanup;
+CREATE TABLE finding_evidence_l1 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id TEXT NOT NULL,
+    traffic_id INTEGER NOT NULL,
+    poe_level TEXT NOT NULL DEFAULT 'L1',
+    note TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL
+);
+INSERT INTO finding_evidence_l1 (id, finding_id, traffic_id, poe_level, note, created_at_ms)
+    SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms FROM finding_evidence;
+DROP TABLE finding_evidence;
+ALTER TABLE finding_evidence_l1 RENAME TO finding_evidence;
+CREATE INDEX idx_finding_evidence_traffic ON finding_evidence(traffic_id);
+CREATE TRIGGER trg_findings_after_delete_cleanup
+AFTER DELETE ON findings
+BEGIN
+    DELETE FROM finding_retests WHERE finding_id = OLD.id;
+    DELETE FROM finding_evidence WHERE finding_id = OLD.id;
+    DELETE FROM finding_triage WHERE finding_id = OLD.id;
+END;
+UPDATE finding_evidence SET poe_level = 'L1'
+WHERE poe_level = 'claimed'
+   OR (poe_level = 'L2' AND finding_id IN (
+        SELECT finding_id FROM finding_triage
+        WHERE poe_level = 'L2' AND triage_status = 'pending'
+          AND verification_note = 'Promoted from live Passive Security Scanner.'));
+UPDATE finding_triage SET poe_level = 'L1'
+WHERE poe_level = 'L2' AND triage_status = 'pending'
+  AND (verification_note = 'Promoted from live Passive Security Scanner.'
+       OR verification_note LIKE 'Dismissed: %');
+"#;
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -709,7 +748,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_SQL,
     ),
     (imports::MIGRATION_0030_NAME, imports::MIGRATION_0030_SQL),
-    // 0031 is another slice's: the ledger goes by name, so both land in either order.
+    // The ledger goes by name: a database that took 0032 first still gets 0031.
+    (MIGRATION_0031_NAME, MIGRATION_0031_SQL),
     (
         attachments::MIGRATION_0032_NAME,
         attachments::MIGRATION_0032_SQL,
@@ -6385,6 +6425,48 @@ mod hardening_unit_tests {
         let store = WorkspaceStore::configure_and_migrate(conn)?;
         assert!(store.list_finding_attachments(None)?.is_empty());
         assert_eq!(store.list_findings()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_database_that_took_0032_first_still_gets_0031() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .filter(|(name, _)| *name != MIGRATION_0031_NAME)
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO findings (id, title, severity, vuln_class, status, summary, created_at_ms)
+                 VALUES ('F-old', 't', 'high', 'CWE-639', 'verified', 's', 1);
+             INSERT INTO finding_attachments
+                     (id, finding_id, blob_hash, format, file_name, width, height, caption,
+                      alt_text, masks_json, created_at_ms)
+                 VALUES ('A1', 'F-old', 'h', 'png', 'a.png', 1, 1, '', 'alt', '[]', 1);
+             INSERT INTO finding_evidence (finding_id, traffic_id, poe_level, note, created_at_ms)
+                 VALUES ('F-old', 1, 'claimed', '', 1);",
+        )?;
+
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        assert_eq!(
+            store.list_finding_evidence(Some("F-old"))?[0].poe_level,
+            "L1"
+        );
+        assert_eq!(store.list_finding_attachments(None)?.len(), 1);
+        // Both migrations' triggers on `findings` are in place.
+        store
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .execute("DELETE FROM findings WHERE id = 'F-old'", [])?;
+        assert!(store.list_finding_attachments(None)?.is_empty());
+        assert!(store.list_finding_evidence(Some("F-old"))?.is_empty());
         Ok(())
     }
 

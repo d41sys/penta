@@ -8,17 +8,18 @@ use std::path::Path;
 use domain::blobs::{BlobError, BlobStore};
 use domain::{
     CvssV4Metrics, FindingEvidenceRecord, FindingLane, FindingRecord, FindingTriageRecord,
-    PocReplayRecord, ProofManifest, ProvenFinding, StoreError, WorkspaceStore,
-    compute_finding_fingerprint, severity_label,
+    HeaderList, PocReplayRecord, ProofManifest, ProvenFinding, StoreError, TrafficRecord,
+    TrafficScheme, TrafficState, WorkspaceStore, compute_finding_fingerprint, severity_label,
 };
 use policy::ScopePolicy;
+use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
-    ProxyRoute, VerifyError, run_proof,
+    ProxyRoute, VerifyError, is_framing_header, run_proof,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -42,8 +43,16 @@ pub struct FindingDraft {
     pub cwe: String,
     pub metrics: CvssV4Metrics,
     pub summary: String,
-    /// What was considered that would argue against this finding. Required to pass L2.
-    pub counterevidence: Option<String>,
+    /// What was checked that could show this is a false positive. Required to pass L2.
+    pub counterevidence: Option<Counterevidence>,
+}
+
+/// Counterevidence is the negative control as it was run: the History exchange and what it
+/// showed. Free text is not enough, so anything else parses as none.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Counterevidence {
+    pub control_traffic_id: i64,
+    pub note: String,
 }
 
 fn normalize_cwe(raw: &str) -> Option<String> {
@@ -80,8 +89,19 @@ impl TryFrom<&Value> for FindingDraft {
         let title = text("title", MAX_TITLE_CHARS, true);
         let cwe_raw = text("cwe", 32, true);
         let summary = text("summary", MAX_TEXT_CHARS, false);
-        let counterevidence = text("counterevidence", MAX_TEXT_CHARS, false);
 
+        let counterevidence = v
+            .get("counterevidence")
+            .and_then(|c| Counterevidence::deserialize(c).ok())
+            .filter(|c| !c.note.trim().is_empty());
+        if counterevidence
+            .as_ref()
+            .is_some_and(|c| c.note.chars().count() > MAX_TEXT_CHARS)
+        {
+            problems.push(format!(
+                "'counterevidence.note' is longer than {MAX_TEXT_CHARS} characters"
+            ));
+        }
         if let Some(id) = &id
             && !id
                 .chars()
@@ -416,21 +436,18 @@ pub async fn submit_finding(
             None,
         )?);
     }
-    if draft
-        .counterevidence
-        .as_deref()
-        .is_none_or(|c| c.trim().is_empty())
-    {
-        return Ok(dismiss(
-            DismissalReason::NoCounterevidence,
-            ProofLevel::L1Claim,
-            None,
-        )?);
+    let refused = match &draft.counterevidence {
+        Some(c) => control_mismatch(ctx, c.control_traffic_id, proof, claim)?
+            .map(DismissalReason::ControlMismatch),
+        None => Some(DismissalReason::NoCounterevidence),
+    };
+    if let Some(reason) = refused {
+        return Ok(dismiss(reason, ProofLevel::L1Claim, None)?);
     }
 
     let report = run_proof(ctx.policy, proof, ctx.proxy, ctx.vault).await?;
     if let Some(reason) = report.dismissal.clone() {
-        return Ok(dismiss(reason, ProofLevel::L2Evidence, Some(report))?);
+        return Ok(dismiss(reason, ProofLevel::L1Claim, Some(report))?);
     }
 
     // L3 keeps the observations as blobs; without a blob store there is nothing to point at.
@@ -469,6 +486,165 @@ pub(crate) fn fingerprint_for(cwe: &str, attack_url: &str) -> String {
         .and_then(|u| u.host_str().map(ToString::to_string))
         .unwrap_or_else(|| "workspace".to_string());
     compute_finding_fingerprint(cwe, &host, attack_url)
+}
+
+/// Why History row `id` is not the control of `proof`, which is an answered exchange of the
+/// control request as the gate will send it and not one of the attack's. `None` when it is.
+fn control_mismatch(
+    ctx: &GateContext<'_>,
+    id: i64,
+    proof: &PocProof,
+    claim: &EvidenceClaim,
+) -> Result<Option<String>, GateError> {
+    let Some(row) = ctx.store.get_traffic_by_id(id)? else {
+        return Ok(Some("History has no exchange with that id".into()));
+    };
+    if row.state != TrafficState::Complete || row.status_code == 0 {
+        return Ok(Some("it got no complete answer".into()));
+    }
+    let headers = HeaderList::from_json(&row.request_headers_json)?;
+    let body = match (&row.request_blob_hash, ctx.blobs) {
+        (None, _) => Vec::new(),
+        (Some(hash), Some(blobs)) => blobs.get(hash)?,
+        // What was sent cannot be read, so nothing says it was the control.
+        (Some(_), None) => return Ok(Some("its request body cannot be read".into())),
+    };
+    let sent = Sent {
+        row: &row,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    };
+    let differing = sent.differences(&proof.control, &proof.attack);
+    if !differing.is_empty() {
+        return Ok(Some(format!(
+            "these parts differ: {}",
+            differing.join(", ")
+        )));
+    }
+    // A redacted row can read as both requests; if it is cited as the attack's evidence, it
+    // is the attack.
+    let attack = claim.traffic_ids.contains(&id)
+        && sent.differences(&proof.attack, &proof.control).is_empty();
+    Ok(attack.then(|| "it is the attack's own exchange".into()))
+}
+
+/// Headers that say who is asking: a request that does not state one must not have carried it.
+const CREDENTIAL_HEADERS: [&str; 5] = [
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-api-key",
+    "x-auth-token",
+];
+
+/// A History row's request.
+struct Sent<'a> {
+    row: &'a TrafficRecord,
+    headers: HeaderList,
+    body: String,
+}
+
+impl Sent<'_> {
+    /// The parts in which this is not `request`. Headers only `other` states count too: they
+    /// are what sets the two requests apart, so their absence is part of `request`.
+    fn differences(&self, request: &PocRequest, other: &PocRequest) -> Vec<&'static str> {
+        let method = self.row.method.eq_ignore_ascii_case(&request.method);
+        let url = self.has_url(&request.url);
+        let headers = request
+            .headers
+            .keys()
+            .chain(other.headers.keys())
+            .map(String::as_str)
+            .chain(CREDENTIAL_HEADERS)
+            .filter(|name| !is_framing_header(name))
+            .all(|name| {
+                let stated = request
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v);
+                match (self.headers.get_joined(name), stated) {
+                    (None, None) => true,
+                    (Some(sent), Some(stated)) => same_value(&sent, stated),
+                    _ => false,
+                }
+            });
+        let wanted = request.body.as_deref().unwrap_or_default();
+        let body = same_value(&self.body, wanted)
+            || serde_json::from_str::<Value>(&self.body)
+                .is_ok_and(|sent| serde_json::from_str::<Value>(wanted).is_ok_and(|b| sent == b));
+        [
+            (method, "method"),
+            (url, "URL"),
+            (headers, "headers"),
+            (body, "body"),
+        ]
+        .into_iter()
+        .filter_map(|(same, part)| (!same).then_some(part))
+        .collect()
+    }
+
+    fn has_url(&self, wanted: &str) -> bool {
+        let Ok(mut wanted) = url::Url::parse(wanted) else {
+            return false;
+        };
+        wanted.set_fragment(None);
+        let scheme = match self.row.scheme {
+            TrafficScheme::Http => "http",
+            TrafficScheme::Https => "https",
+            // Rows that never recorded a scheme cannot disagree about it.
+            TrafficScheme::Unknown => wanted.scheme(),
+        };
+        let url = format!("{scheme}://{}{}", self.row.host, self.row.path);
+        let Ok(mut url) = url::Url::parse(&url) else {
+            return false;
+        };
+        url.set_fragment(None);
+        same_value(
+            &upper_percent_hex(url.as_str()),
+            &upper_percent_hex(wanted.as_str()),
+        )
+    }
+}
+
+/// `url` with the two digits of every percent escape in upper case: `%c3` and `%C3` are the
+/// same byte.
+fn upper_percent_hex(url: &str) -> String {
+    let mut escaped = 0;
+    url.chars()
+        .map(|c| {
+            if c == '%' {
+                escaped = 2;
+                c
+            } else if escaped > 0 {
+                escaped -= 1;
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether what History holds can be `wanted`: the same text, or the same around the parts
+/// that were redacted. A vault handle names one credential, so it must be the same handle.
+fn same_value(stored: &str, wanted: &str) -> bool {
+    let mut parts = stored.split("[REDACTED]");
+    let first = parts.next().unwrap_or_default();
+    let Some(mut part) = parts.next() else {
+        return stored == wanted;
+    };
+    let Some(mut rest) = wanted.strip_prefix(first) else {
+        return false;
+    };
+    for next in parts {
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+        part = next;
+    }
+    rest.ends_with(part)
 }
 
 fn store_dismissed(
@@ -569,7 +745,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
+    use domain::{HeaderList, TrafficRecord, TrafficState, TrafficTool};
     use serde_json::json;
 
     use super::*;
@@ -597,7 +773,33 @@ mod tests {
         }
     }
 
-    fn args(addr: std::net::SocketAddr, traffic_id: i64) -> Value {
+    /// A submission whose negative control is on record and cited.
+    fn args(store: &WorkspaceStore, addr: std::net::SocketAddr, traffic_id: i64) -> Value {
+        let mut a = base_args(addr, traffic_id, 0);
+        cite_control(store, &mut a);
+        a
+    }
+
+    /// Record the exchange `a["control"]` describes, as sending it would, and cite it.
+    fn cite_control(store: &WorkspaceStore, a: &mut Value) {
+        let Ok(url) = url::Url::parse(a["control"]["url"].as_str().unwrap_or_default()) else {
+            panic!("the control has no url");
+        };
+        let mut row = traffic();
+        row.host = url.host_str().map_or_else(String::new, |h| {
+            url.port()
+                .map_or_else(|| h.to_string(), |p| format!("{h}:{p}"))
+        });
+        row.path = url
+            .query()
+            .map_or_else(|| url.path().to_string(), |q| format!("{}?{q}", url.path()));
+        let Ok(id) = store.record_traffic(&row) else {
+            panic!("the control was not recorded");
+        };
+        a["counterevidence"]["control_traffic_id"] = json!(id);
+    }
+
+    fn base_args(addr: std::net::SocketAddr, traffic_id: i64, control_id: i64) -> Value {
         json!({
             "finding_id": "F-XSS-1",
             "title": "Reflected XSS in /search",
@@ -614,8 +816,246 @@ mod tests {
             "control": { "method": "GET", "url": format!("http://{addr}/search?q=harmless") },
             "oracle": { "type": "body_regex", "pattern": "<svg/onload=alert\\(1\\)>" },
             "evidence": { "traffic_ids": [traffic_id] },
-            "counterevidence": "A benign q value is not reflected as markup."
+            "counterevidence": {
+                "control_traffic_id": control_id,
+                "note": "A benign q value is not reflected as markup."
+            }
         })
+    }
+
+    #[tokio::test]
+    async fn counterevidence_must_cite_the_recorded_negative_control() -> TestResult {
+        let (hits, server) = reflecting_server();
+        let addr = server.await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let ctx = GateContext {
+            policy: &policy,
+            store: &store,
+            blobs: None,
+            repo_root: None,
+            proxy: None,
+            vault: None,
+            now_ms: 5,
+        };
+        let good = args(&store, addr, traffic_id);
+        let control_id = good["counterevidence"]["control_traffic_id"]
+            .as_i64()
+            .ok_or("control id")?;
+        let mut posted = store.get_traffic_by_id(control_id)?.ok_or("row")?;
+        posted.method = "POST".to_string();
+        let other_method = store.record_traffic(&posted)?;
+        for dummy in [
+            json!("none"),
+            json!("A benign q value is not reflected as markup."),
+            json!({ "note": "checked" }),
+            json!({ "control_traffic_id": control_id, "note": "  " }),
+            json!({ "control_traffic_id": 9_999, "note": "checked" }),
+            // Another exchange with the same host, but not the control request.
+            json!({ "control_traffic_id": traffic_id, "note": "checked" }),
+            json!({ "control_traffic_id": other_method, "note": "checked" }),
+        ] {
+            let mut a = good.clone();
+            a["counterevidence"] = dummy.clone();
+            let parsed = parse_submission(&a)?;
+            let outcome =
+                submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
+            assert!(
+                matches!(
+                    outcome,
+                    GateOutcome::Dismissed {
+                        reason: DismissalReason::NoCounterevidence
+                            | DismissalReason::ControlMismatch(_),
+                        ..
+                    }
+                ),
+                "{dummy}: {:?}",
+                outcome.to_json()
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// Cite History row `row` for `request`, and say why the gate did not take it as the
+    /// control, if it did not.
+    async fn control_refusal(
+        store: &WorkspaceStore,
+        blobs: &BlobStore,
+        addr: std::net::SocketAddr,
+        attack: &Value,
+        control: &Value,
+        row: &(TrafficRecord, &str),
+        evidence: Option<i64>,
+    ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let (row, body) = row;
+        let mut row = row.clone();
+        row.host = addr.to_string();
+        if !body.is_empty() {
+            row.request_blob_hash = Some(blobs.put(body.as_bytes(), &domain::blobs::pin())?);
+        }
+        let id = store.record_traffic(&row)?;
+        let evidence = match evidence {
+            Some(other) => other,
+            // The attack's own row is the evidence when that is what is cited.
+            None => id,
+        };
+        let mut a = base_args(addr, evidence, id);
+        a["attack"] = attack.clone();
+        a["control"] = control.clone();
+        let parsed = parse_submission(&a)?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let ctx = GateContext {
+            policy: &policy,
+            store,
+            blobs: Some(blobs),
+            repo_root: None,
+            proxy: None,
+            vault: None,
+            now_ms: 5,
+        };
+        Ok(
+            match submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await {
+                Ok(GateOutcome::Dismissed {
+                    reason:
+                        reason @ (DismissalReason::NoCounterevidence
+                        | DismissalReason::ControlMismatch(_)),
+                    ..
+                }) => Some(reason.note()),
+                _ => None,
+            },
+        )
+    }
+
+    fn sent(method: &str, headers: &[(&str, &str)]) -> TrafficRecord {
+        let headers: HeaderList = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        TrafficRecord {
+            method: method.to_string(),
+            request_headers_json: headers.to_json(),
+            ..traffic()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_cited_exchange_must_be_the_control_request_and_not_the_attack() -> TestResult {
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let dir = scratch_dir()?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let other = Some(store.record_traffic(&traffic())?);
+        let url = format!("http://{addr}/search");
+        let method = "GET";
+        let take = |attack: &Value, control: &Value, row, evidence| {
+            let (attack, control) = (attack.clone(), control.clone());
+            let (store, blobs) = (&store, &blobs);
+            async move {
+                control_refusal(store, blobs, addr, &attack, &control, &row, evidence)
+                    .await
+                    .map(|refusal| refusal.is_none())
+            }
+        };
+
+        // IDOR: only the credential differs.
+        let as_a = json!({ "method": method, "url": url, "headers": { "Authorization": "Bearer {{vault:a}}" } });
+        let as_b = json!({ "method": method, "url": url, "headers": { "Authorization": "Bearer {{vault:b}}" } });
+        let row_a = sent("GET", &[("authorization", "Bearer {{vault:a}}")]);
+        let row_b = sent("GET", &[("authorization", "Bearer {{vault:b}}")]);
+        assert!(
+            !take(&as_a, &as_b, (row_a.clone(), ""), None).await?,
+            "the attack's row"
+        );
+        assert!(
+            !take(&as_a, &as_b, (row_a.clone(), ""), other).await?,
+            "another credential"
+        );
+        assert!(
+            take(&as_a, &as_b, (row_b.clone(), ""), other).await?,
+            "its own handle"
+        );
+        let redacted = sent("GET", &[("Authorization", "Bearer [REDACTED]")]);
+        assert!(
+            take(&as_a, &as_b, (redacted.clone(), ""), other).await?,
+            "redacted"
+        );
+        assert!(
+            !take(&as_a, &as_b, (redacted, ""), None).await?,
+            "the redacted attack"
+        );
+        // No credential against one: the control must not carry what it does not state.
+        let anonymous = json!({ "method": method, "url": url });
+        assert!(!take(&as_a, &anonymous, (row_a, ""), other).await?);
+        assert!(take(&as_a, &anonymous, (sent("GET", &[]), ""), other).await?);
+
+        // POST: only the body differs.
+        let post = |body: &str| json!({ "method": "POST", "url": url, "body": body });
+        let attack = post("q=<svg>");
+        let control = post("q=harmless");
+        let row = sent("POST", &[]);
+        assert!(!take(&attack, &control, (row.clone(), "q=<svg>"), None).await?);
+        assert!(!take(&attack, &control, (row.clone(), "q=<svg>"), other).await?);
+        assert!(
+            !take(&attack, &control, (row.clone(), ""), other).await?,
+            "no body"
+        );
+        assert!(take(&attack, &control, (row.clone(), "q=harmless"), other).await?);
+        let json_control = post(r#"{"a":1,"token":"{{vault:a}}"}"#);
+        let stored = r#"{ "token": "{{vault:a}}", "a": 1 }"#;
+        assert!(take(&attack, &json_control, (row, stored), other).await?);
+
+        // The exchange has to be the same resource, over the same scheme, and answered.
+        let over_tls = TrafficRecord {
+            scheme: TrafficScheme::Https,
+            ..sent("GET", &[])
+        };
+        assert!(
+            !take(&as_a, &anonymous, (over_tls, ""), other).await?,
+            "scheme"
+        );
+        let failed = TrafficRecord {
+            status_code: 0,
+            state: TrafficState::Failed,
+            ..sent("GET", &[])
+        };
+        assert!(
+            !take(&as_a, &anonymous, (failed, ""), other).await?,
+            "unanswered"
+        );
+
+        // Percent-encoding reads the same in either case.
+        let encoded = json!({ "method": "GET", "url": format!("{url}?q=%c3%a9") });
+        let canonical = TrafficRecord {
+            path: "/search?q=%C3%A9".into(),
+            ..sent("GET", &[])
+        };
+        assert!(take(&as_a, &encoded, (canonical, ""), other).await?);
+
+        // The refusal names what differed, and none of the values.
+        let wrong = TrafficRecord {
+            path: "/elsewhere".into(),
+            ..sent("PUT", &[("Cookie", "sid=hunter2")])
+        };
+        let why = control_refusal(
+            &store,
+            &blobs,
+            addr,
+            &as_a,
+            &anonymous,
+            &(wrong, "q=hunter2"),
+            other,
+        )
+        .await?
+        .ok_or("a different request was taken as the control")?;
+        assert!(why.contains("method, URL, headers, body"), "{why}");
+        assert!(
+            !why.contains("hunter2") && !why.contains("elsewhere"),
+            "{why}"
+        );
+        Ok(())
     }
 
     fn reflecting_server() -> (
@@ -666,7 +1106,7 @@ mod tests {
             vault: None,
             now_ms: 5,
         };
-        let parsed = parse_submission(&args(addr, traffic_id))?;
+        let parsed = parse_submission(&args(&store, addr, traffic_id))?;
         let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
 
         let GateOutcome::Verified { finding, report } = &outcome else {
@@ -720,7 +1160,7 @@ mod tests {
             vault: None,
             now_ms: 5,
         };
-        let parsed = parse_submission(&args(addr, traffic_id))?;
+        let parsed = parse_submission(&args(&store, addr, traffic_id))?;
         let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
         let GateOutcome::Dismissed { reason, .. } = outcome else {
             return Err("an always-matching page must not verify".into());
@@ -730,7 +1170,8 @@ mod tests {
         let stored = store.list_findings()?;
         assert_eq!(stored[0].status, "dismissed");
         let triage = &store.list_finding_triages()?[0];
-        assert_eq!(triage.poe_level, "L2");
+        // A proof that failed verified nothing, so the record stays a claim.
+        assert_eq!(triage.poe_level, "L1");
         assert!(triage.verification_note.contains("control"));
         assert!(store.list_poc_replays("F-XSS-1")?.is_empty());
         let lanes = store.list_finding_lifecycles()?;
@@ -753,7 +1194,7 @@ mod tests {
             vault: None,
             now_ms: 5,
         };
-        let parsed = parse_submission(&args(addr, 4_242))?;
+        let parsed = parse_submission(&args(&store, addr, 4_242))?;
         let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
         let GateOutcome::Dismissed {
             reason, finding, ..
@@ -794,7 +1235,7 @@ mod tests {
             now_ms: 5,
         };
         for blank in [json!(null), json!("   ")] {
-            let mut a = args(addr, traffic_id);
+            let mut a = args(&store, addr, traffic_id);
             a["counterevidence"] = blank;
             let parsed = parse_submission(&a)?;
             let outcome =
@@ -828,7 +1269,7 @@ mod tests {
             vault: None,
             now_ms: 5,
         };
-        let mut a = args(addr, 0);
+        let mut a = args(&store, addr, 0);
         a["evidence"] = json!({ "code_refs": [{
             "path": "a.rs", "line_start": 1, "line_end": 1, "excerpt": "let q = user;"
         }]});
@@ -876,7 +1317,7 @@ mod tests {
 
     #[test]
     fn an_out_of_band_oracle_and_a_free_text_severity_are_not_accepted() -> TestResult {
-        let mut a = args("127.0.0.1:1".parse()?, 1);
+        let mut a = base_args("127.0.0.1:1".parse()?, 1, 2);
         a["oracle"] = json!({ "type": "oob_hit", "token": "t" });
         assert!(
             parse_submission(&a)
@@ -884,7 +1325,7 @@ mod tests {
         );
 
         // A `severity` field is simply not read: severity is derived from the metrics.
-        let mut b = args("127.0.0.1:1".parse()?, 1);
+        let mut b = base_args("127.0.0.1:1".parse()?, 1, 2);
         b["severity"] = json!("critical");
         let parsed = parse_submission(&b)?;
         assert_eq!(severity_label(&parsed.draft.metrics.score()?), "medium");
@@ -940,7 +1381,7 @@ mod tests {
         let (_, server) = reflecting_server();
         let good = server.await?;
         let r = rig(good)?;
-        let first = submit(&r.ctx(5, true), &args(good, r.traffic_id)).await?;
+        let first = submit(&r.ctx(5, true), &args(&r.store, good, r.traffic_id)).await?;
         assert!(matches!(first, GateOutcome::Verified { .. }));
 
         // The same id again, against a page that matches everything: dismissed, but under a new id.
@@ -951,7 +1392,7 @@ mod tests {
             policy: &policy,
             ..r.ctx(9, true)
         };
-        let second = submit(&ctx, &args(always, r.traffic_id)).await?;
+        let second = submit(&ctx, &args(&r.store, always, r.traffic_id)).await?;
         let GateOutcome::Dismissed { finding, .. } = second else {
             return Err("the always-matching page must be dismissed".into());
         };
@@ -986,15 +1427,16 @@ mod tests {
         let addr = server.await?;
         let r = rig(addr)?;
         assert!(matches!(
-            submit(&r.ctx(5, true), &args(addr, r.traffic_id)).await?,
+            submit(&r.ctx(5, true), &args(&r.store, addr, r.traffic_id)).await?,
             GateOutcome::Verified { .. }
         ));
         // Same id, different endpoint (so a different fingerprint).
-        let mut other = args(addr, r.traffic_id);
+        let mut other = args(&r.store, addr, r.traffic_id);
         other["attack"]["url"] = json!(format!(
             "http://{addr}/other?q=%3Csvg%2Fonload%3Dalert(1)%3E"
         ));
         other["control"]["url"] = json!(format!("http://{addr}/other?q=harmless"));
+        cite_control(&r.store, &mut other);
         let parsed = parse_submission(&other)?;
         let err = submit_finding(
             &r.ctx(6, true),
@@ -1010,7 +1452,7 @@ mod tests {
 
         // The same finding proven again is fine and keeps one row.
         assert!(matches!(
-            submit(&r.ctx(7, true), &args(addr, r.traffic_id)).await?,
+            submit(&r.ctx(7, true), &args(&r.store, addr, r.traffic_id)).await?,
             GateOutcome::Verified { .. }
         ));
         assert_eq!(r.store.list_findings()?.len(), 1);
@@ -1023,7 +1465,7 @@ mod tests {
         let (_, server) = reflecting_server();
         let addr = server.await?;
         let r = rig(addr)?;
-        let parsed = parse_submission(&args(addr, r.traffic_id))?;
+        let parsed = parse_submission(&args(&r.store, addr, r.traffic_id))?;
         let err = submit_finding(
             &r.ctx(5, false),
             &parsed.draft,
@@ -1048,7 +1490,7 @@ mod tests {
         let mut elsewhere = traffic();
         elsewhere.host = "unrelated.example".to_string();
         let unrelated = r.store.record_traffic(&elsewhere)?;
-        let outcome = submit(&r.ctx(5, true), &args(addr, unrelated)).await?;
+        let outcome = submit(&r.ctx(5, true), &args(&r.store, addr, unrelated)).await?;
         let GateOutcome::Dismissed { reason, .. } = outcome else {
             return Err("unrelated traffic must not verify".into());
         };

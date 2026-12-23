@@ -372,10 +372,14 @@ async fn record_finding_lands_as_a_candidate_with_checked_evidence() -> TestResu
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].status, "candidate");
     assert!(findings[0].summary.contains("Counterevidence: none found"));
-    assert_eq!(
-        h.store.list_finding_evidence(Some(&findings[0].id))?.len(),
-        1
-    );
+    // An agent's report is a claim: nothing was verified.
+    let levels: Vec<String> = h
+        .store
+        .list_finding_evidence(Some(&findings[0].id))?
+        .into_iter()
+        .map(|e| e.poe_level)
+        .collect();
+    assert_eq!(levels, ["L1"]);
 
     // A retry does not duplicate the finding or its evidence.
     let (err, again) = call(&ctx, "record_finding", base.clone()).await;
@@ -1015,13 +1019,21 @@ async fn each_followed_redirect_hop_is_checked_and_audited() -> TestResult {
     )
     .await?;
     let ctx2 = h2.ctx(lab_scope(), None)?;
-    let (err, _) = call(
+    let (err, out) = call(
         &ctx2,
         "send_http",
         json!({ "url": format!("http://127.0.0.1:{port}/a"), "follow_redirects": true }),
     )
     .await;
     assert!(!err);
+    // The exchange of the request as asked is the first one, and the reply says to cite it.
+    let first = &out["hop_traffic_ids"][0];
+    assert!(
+        out["note"]
+            .as_str()
+            .is_some_and(|n| n.contains(&format!("History id {first} "))),
+        "{out}"
+    );
     let sent = requests(&seen);
     assert!(sent > 2);
     assert_eq!(h2.store.list_approval_history(50)?.len(), sent);

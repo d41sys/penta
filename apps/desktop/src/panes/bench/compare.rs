@@ -162,7 +162,7 @@ fn conversation(case: Option<&CaseResult>) -> String {
         out.push_str(&format!(
             "Attempt {}: {}, {verdict}\n",
             a.index + 1,
-            a.stop.label()
+            a.label()
         ));
         if !a.error.is_empty() {
             out.push_str(&format!("Error: {}\n", a.error));

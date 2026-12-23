@@ -97,6 +97,8 @@ fn mcp_serve_offers_write_tools_and_enforces_scope_and_source_confinement()
     ] {
         assert!(listed.contains(tool), "{tool} missing from tools/list");
     }
+    // The control is sent with a tool this server has, not the agent loop's.
+    assert!(!listed.contains("http_request"), "{listed}");
 
     let text = |i: usize| {
         replies[i]["result"]["content"][0]["text"]
@@ -152,7 +154,7 @@ fn always_matching(_: &str) -> String {
     "<svg/onload=alert(1)> is on every page".to_string()
 }
 
-fn xss_submission(id: &str, addr: SocketAddr, traffic_id: i64) -> Value {
+fn xss_submission(id: &str, addr: SocketAddr, traffic_id: i64, control_id: i64) -> Value {
     json!({
         "finding_id": id,
         "title": "Reflected XSS in /search",
@@ -175,7 +177,10 @@ fn xss_submission(id: &str, addr: SocketAddr, traffic_id: i64) -> Value {
                 "excerpt": "res.send('results for ' + req.query.q);"
             }]
         },
-        "counterevidence": "A benign q value is not reflected as markup."
+        "counterevidence": {
+            "control_traffic_id": control_id,
+            "note": "A benign q value is not reflected as markup."
+        }
     })
 }
 
@@ -227,19 +232,25 @@ fn mcp_verify_poc_verifies_a_reflected_xss_and_dismisses_an_always_matching_page
     };
 
     // The gate wants a recorded exchange with the host under attack among the evidence.
-    let mut recorded = |addr: SocketAddr| -> Result<i64, Box<dyn Error>> {
+    let mut recorded = |addr: SocketAddr, q: &str| -> Result<i64, Box<dyn Error>> {
         let (err, text) = tool(
             "send_http",
-            json!({ "url": format!("http://{addr}/search?q=x") }),
+            json!({ "url": format!("http://{addr}/search?q={q}") }),
         )?;
         assert!(!err, "{text}");
         let sent: Value = serde_json::from_str(&text)?;
         Ok(sent["traffic_id"].as_i64().ok_or("traffic id")?)
     };
-    let real_traffic = recorded(real)?;
-    let noisy_traffic = recorded(noisy)?;
+    let real_traffic = recorded(real, "x")?;
+    let noisy_traffic = recorded(noisy, "x")?;
+    // The negative control is sent first, and the finding cites it.
+    let real_control = recorded(real, "harmless")?;
+    let noisy_control = recorded(noisy, "harmless")?;
 
-    let (err, text) = tool("verify_poc", xss_submission("F-XSS-1", real, real_traffic))?;
+    let (err, text) = tool(
+        "verify_poc",
+        xss_submission("F-XSS-1", real, real_traffic, real_control),
+    )?;
     assert!(!err, "{text}");
     let verified: Value = serde_json::from_str(&text)?;
     assert_eq!(verified["stage"], "verified", "{verified}");
@@ -248,13 +259,13 @@ fn mcp_verify_poc_verifies_a_reflected_xss_and_dismisses_an_always_matching_page
 
     let (err, text) = tool(
         "verify_poc",
-        xss_submission("F-NOISE-1", noisy, noisy_traffic),
+        xss_submission("F-NOISE-1", noisy, noisy_traffic, noisy_control),
     )?;
     assert!(!err, "{text}");
     let dismissed: Value = serde_json::from_str(&text)?;
     assert_eq!(dismissed["stage"], "dismissed", "{dismissed}");
 
-    let mut with_role = xss_submission("F-ROLE", real, real_traffic);
+    let mut with_role = xss_submission("F-ROLE", real, real_traffic, real_control);
     with_role["attack"]["role"] = json!("user_a");
     let (err, text) = tool("verify_poc", with_role)?;
     assert!(err && text.contains("role"), "{text}");

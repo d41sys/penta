@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use agent::{
     AgentMessage, AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
-    FinishReason, LlmBackend, LlmError, LlmTurnResponse, ProxyRoute, TokenUsage, ToolCall,
-    ToolSchema, run_autonomous_loop_with_options,
+    FinishReason, LlmBackend, LlmError, LlmTurnResponse, ProxyRoute, ToolCall, ToolSchema, Usage,
+    run_autonomous_loop_with_options,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -110,7 +110,7 @@ impl Recorder {
         let turn = |tool_calls, content: &str| LlmTurnResponse {
             content: content.into(),
             tool_calls,
-            usage: TokenUsage::default(),
+            usage: Usage::Known(Default::default()),
             finish: FinishReason::Stop,
         };
         Self {
@@ -417,12 +417,12 @@ async fn verify_poc_sends_the_role_credential_and_keeps_it_out_of_the_result() -
         state_reason: String::new(),
     })?;
 
-    env.store.record_traffic(&TrafficRecord {
+    let control_id = env.store.record_traffic(&TrafficRecord {
         id: 0,
         timestamp_ms: 1,
         method: "GET".into(),
         host: addr.to_string(),
-        path: "/proof".into(),
+        path: "/proof?control=1".into(),
         status_code: 200,
         request_blob_hash: None,
         response_blob_hash: None,
@@ -451,7 +451,7 @@ async fn verify_poc_sends_the_role_credential_and_keeps_it_out_of_the_result() -
             "control": { "method": "GET", "url": format!("{url}?control=1") },
             "oracle": { "type": "body_regex", "pattern": "ok" },
             "evidence": { "traffic_ids": [traffic_id] },
-            "counterevidence": "c"
+            "counterevidence": { "control_traffic_id": control_id, "note": "c" }
         }),
     )]);
     env.run(&backend, "Prove it").await?;
@@ -653,7 +653,7 @@ impl LlmBackend for Summarizer {
                 Ok(LlmTurnResponse {
                     content: format!("The token was {}", self.1),
                     tool_calls: Vec::new(),
-                    usage: TokenUsage::default(),
+                    usage: Usage::Known(Default::default()),
                     finish: FinishReason::Stop,
                 })
             });
@@ -671,10 +671,14 @@ async fn compaction_keeps_secrets_from_the_summarizer_and_out_of_the_summary() -
         .set_role_credential(AuthRole::UserA, "Authorization", &format!("Bearer {PLAIN}"))?;
     // The history is scrubbed as it comes in; a playbook lookup after it is what the model
     // wrote itself, which only compaction sees again.
-    let turn = |content: String| LlmTurnResponse {
+    let turn = |n: usize, content: String| LlmTurnResponse {
         content,
-        tool_calls: vec![call("k", "knowledge_lookup", json!({ "query": "idor" }))],
-        usage: TokenUsage::default(),
+        tool_calls: vec![call(
+            "k",
+            "knowledge_lookup",
+            json!({ "query": format!("idor {n}") }),
+        )],
+        usage: Usage::Known(Default::default()),
         finish: FinishReason::Stop,
     };
     let backend = Summarizer(Recorder::new(Vec::new()), PLAIN.to_string());
@@ -684,11 +688,11 @@ async fn compaction_keeps_secrets_from_the_summarizer_and_out_of_the_summary() -
         turns.push(LlmTurnResponse {
             content: "done".into(),
             tool_calls: Vec::new(),
-            usage: TokenUsage::default(),
+            usage: Usage::Known(Default::default()),
             finish: FinishReason::Stop,
         });
-        for _ in 0..14 {
-            turns.push(turn(format!("noted {PLAIN} {}", "padding ".repeat(200))));
+        for n in 0..14 {
+            turns.push(turn(n, format!("noted {PLAIN} {}", "padding ".repeat(200))));
         }
     }
     let ctx = AutonomousContext {
@@ -747,7 +751,7 @@ async fn poc_with_a_role(
         "Authorization",
         &format!("Bearer {ROLE_TOKEN}"),
     )?;
-    env.store.record_traffic(&TrafficRecord {
+    let traffic = TrafficRecord {
         id: 0,
         timestamp_ms: 1,
         method: "GET".into(),
@@ -763,6 +767,11 @@ async fn poc_with_a_role(
         http_version: String::new(),
         state: domain::TrafficState::Complete,
         state_reason: String::new(),
+    };
+    let traffic_id = env.store.record_traffic(&traffic)?;
+    let control_id = env.store.record_traffic(&TrafficRecord {
+        path: "/proof?control=1".into(),
+        ..traffic
     })?;
     let url = format!("http://{addr}/proof");
     let backend = Recorder::new(vec![call(
@@ -780,8 +789,8 @@ async fn poc_with_a_role(
             "attack": { "method": "GET", "url": url, "role": "user_a" },
             "control": { "method": "GET", "url": format!("{url}?control=1") },
             "oracle": { "type": "body_regex", "pattern": "ok" },
-            "evidence": { "traffic_ids": [1] },
-            "counterevidence": "c"
+            "evidence": { "traffic_ids": [traffic_id] },
+            "counterevidence": { "control_traffic_id": control_id, "note": "c" }
         }),
     )]);
     let url = format!("http://{proxy}");

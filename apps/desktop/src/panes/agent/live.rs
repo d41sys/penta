@@ -32,6 +32,21 @@ fn provider() -> (SocketAddr, Bodies) {
 /// With `reject_effort`, a request that names `reasoning_effort` gets a 400, as a model without
 /// reasoning answers it.
 fn provider_with(reject_effort: bool) -> (SocketAddr, Bodies) {
+    provider_answering(move |body| {
+        if reject_effort && body.contains("reasoning_effort") {
+            let msg = r#"{"error":{"message":"Unrecognized request argument: reasoning_effort"}}"#;
+            ("400 Bad Request", msg)
+        } else {
+            ("200 OK", REPLY)
+        }
+    })
+}
+
+/// A server that answers each POST with what `answer` says to its body.
+fn provider_answering(
+    answer: impl Fn(&str) -> (&'static str, &'static str) + Send + Sync + 'static,
+) -> (SocketAddr, Bodies) {
+    let answer = Arc::new(answer);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let seen: Bodies = Arc::default();
@@ -40,6 +55,7 @@ fn provider_with(reject_effort: bool) -> (SocketAddr, Bodies) {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
             let log = Arc::clone(&log);
+            let answer = Arc::clone(&answer);
             thread::spawn(move || {
                 let mut raw = Vec::new();
                 let mut chunk = [0_u8; 8192];
@@ -65,21 +81,12 @@ fn provider_with(reject_effort: bool) -> (SocketAddr, Bodies) {
                     }
                 }
                 let body = String::from_utf8_lossy(&raw[head_end..]).into_owned();
-                let refuse = reject_effort && body.contains("reasoning_effort");
+                let (status, reply) = answer(&body);
                 log.lock().unwrap().push(body);
-                if refuse {
-                    let msg = r#"{"error":{"message":"Unrecognized request argument: reasoning_effort"}}"#;
-                    let _ = write!(
-                        conn,
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
-                        msg.len()
-                    );
-                    return;
-                }
                 let _ = write!(
                     conn,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REPLY}",
-                    REPLY.len()
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
                 );
             });
         }
@@ -439,6 +446,52 @@ fn a_provider_that_is_down_says_what_to_do() {
         &shots,
         "tick 100\nsettle\nexpect agent-retry x > -1",
     );
+}
+
+/// A model that keeps asking for the same list until it is told to do something else.
+const CIRCLES: &str = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+
+#[test]
+fn after_a_loop_abort_the_next_message_continues_the_same_conversation() {
+    let (addr, seen) = provider_answering(|body| {
+        let reply = if body.contains("try the orders") {
+            REPLY
+        } else {
+            CIRCLES
+        };
+        ("200 OK", reply)
+    });
+    let folder = workspace("circles", two_providers(addr));
+    let (mut rt, shots) = open(&folder);
+
+    send(&mut rt, &shots, "look around");
+    until(&mut rt, "the run to be stopped", |a| {
+        a.agent.autonomous.open.as_ref().is_some_and(|c| {
+            c.entries
+                .iter()
+                .any(|e| matches!(e, AgentEntry::Finished { .. }))
+        })
+    });
+    let stopped = seen.lock().unwrap().len();
+    send(&mut rt, &shots, "try the orders");
+    until(&mut rt, "the next request", |_| {
+        seen.lock().unwrap().len() > stopped
+    });
+
+    let next = bodies(&seen)[stopped]["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let said = |m: &Value, words: &str| m["content"].as_str().is_some_and(|c| c.contains(words));
+    assert!(next.iter().any(|m| said(m, "look around")), "{next:?}");
+    // Every call the model made has its result, and the new message comes after them.
+    let calls: usize = next
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array().map(Vec::len))
+        .sum();
+    let results = next.iter().filter(|m| m["role"] == "tool").count();
+    assert!(calls > 0 && calls == results, "{next:?}");
+    assert!(said(next.last().unwrap(), "try the orders"), "{next:?}");
 }
 
 #[test]

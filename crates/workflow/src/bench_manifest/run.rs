@@ -69,6 +69,8 @@ pub enum AttemptStop {
     CostCap,
     /// The attempt's tokens reached the limit and it was stopped.
     TokenCap,
+    /// The agent kept repeating itself and was stopped.
+    LoopAborted,
     Timeout,
     /// The person stopped the run.
     Cancelled,
@@ -96,6 +98,7 @@ impl AttemptStop {
             Self::TurnLimit => "Step limit",
             Self::CostCap => "Cost cap",
             Self::TokenCap => "Token limit",
+            Self::LoopAborted => "Stopped looping",
             Self::Timeout => "Timed out",
             Self::Cancelled => "Stopped",
             Self::NoTarget => "No target",
@@ -152,6 +155,22 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    /// Whether no request of it was billed: no reply and no usage. A call whose usage is
+    /// unknown is charged an estimate, so it was sent.
+    #[must_use]
+    pub fn nothing_sent(&self) -> bool {
+        self.turns == 0 && self.prompt_tokens + self.completion_tokens == 0
+    }
+
+    /// How it ended, in words.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self.stop {
+            AttemptStop::RunBudget if !self.nothing_sent() => "Stopped: budget",
+            stop => stop.label(),
+        }
+    }
+
     /// An attempt that did not run, and why.
     #[must_use]
     pub fn not_run(index: usize, stop: AttemptStop, why: impl Into<String>) -> Self {

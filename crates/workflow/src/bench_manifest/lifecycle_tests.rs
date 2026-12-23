@@ -19,8 +19,8 @@ use super::lifecycle::{
     published_ports, tear_down, with_target, write_env_file, write_port_override,
 };
 use super::{
-    AttemptStop, BenchRun, ImportFormat, Job, OnAttempt, RunBudget, RunMode, TargetLifecycle,
-    decode, encode, import_benchmark, load_runs, run_job, save_runs,
+    AttemptStop, BenchRun, ImportFormat, Job, OnAttempt, RunMode, TargetLifecycle, decode, encode,
+    import_benchmark, load_runs, run_job, save_runs,
 };
 
 type Events = Arc<Mutex<Vec<String>>>;
@@ -415,7 +415,7 @@ fn job_for(
         manifest: Arc::new(manifest.clone()),
         case_ids: manifest.cases.iter().map(|c| c.id.clone()).collect(),
         targets: std::collections::BTreeMap::new(),
-        budget: Arc::new(RunBudget::new(&config)),
+        budget: config.ledger(),
         config,
         // The workspace scope lists nothing: a started target is the run's own loopback stack.
         scope: ScopePolicy::new(Vec::new(), Vec::new(), false),

@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent::{
     AgentMessage, AgentStreamChunk, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
     BreakerRegistry, CANONICAL_COVERAGE_OUTCOMES, LlmBackend, LlmPool, LlmPoolEntry,
-    LlmProviderKind, StagnationDetector, answer_side_question_with_pool,
+    LlmProviderKind, StagnationDetector, Usage, Verdict, answer_side_question_with_pool,
     run_autonomous_loop_with_options, save_playbook_skill,
 };
 use domain::{EventBus, TaskGoalRecord, WorkspaceStore};
@@ -211,8 +211,7 @@ async fn live_anthropic_sse_streaming_delivers_incremental_chunks()
     }];
     let (resp, telemetry) = pool.complete_streaming(&messages, &[], Some(cb)).await?;
     assert_eq!(resp.content, "Claude streamed ok");
-    assert_eq!(resp.usage.prompt_tokens, 42);
-    assert_eq!(resp.usage.completion_tokens, 12);
+    assert_eq!(resp.usage, Usage::from_counts(Some(42), Some(12)));
     assert_eq!(telemetry.provider, "anthropic-main");
     assert_eq!(telemetry.attempt_count, 1);
 
@@ -415,11 +414,11 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
 -> Result<(), Box<dyn std::error::Error>> {
     // 1. Direct unit behavior check
     let mut det = StagnationDetector::new(4);
-    assert!(det.observe(0, 0, 0, 0).is_none());
-    assert!(det.observe(0, 0, 0, 0).is_none());
-    assert!(det.observe(0, 0, 0, 0).is_none());
-    assert!(det.observe(0, 0, 0, 0).is_some());
-    assert!(det.observe(0, 0, 1, 0).is_none());
+    assert_eq!(det.observe(0, 0, 0, 0), Verdict::Quiet);
+    assert_eq!(det.observe(0, 0, 0, 0), Verdict::Quiet);
+    assert_eq!(det.observe(0, 0, 0, 0), Verdict::Quiet);
+    assert!(matches!(det.observe(0, 0, 0, 0), Verdict::Nudge(_)));
+    assert_eq!(det.observe(0, 0, 1, 0), Verdict::Quiet);
     assert_eq!(det.stagnant_turns(), 0);
 
     // 2. End-to-end inside autonomous loop: 4 turns calling `knowledge_lookup` with distinct

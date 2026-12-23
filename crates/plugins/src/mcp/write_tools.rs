@@ -789,7 +789,7 @@ fn framed_excerpt(source: &str, text: &str) -> (String, bool) {
 
 fn response_json(resp: &ReplayResponse, hops: &[i64]) -> Value {
     let (body, truncated) = framed_excerpt("http_response_body", &resp.body_utf8);
-    json!({
+    let mut out = json!({
         "traffic_id": resp.traffic_id,
         "status_code": resp.status_code,
         "headers": headers_object(&resp.headers),
@@ -798,7 +798,13 @@ fn response_json(resp: &ReplayResponse, hops: &[i64]) -> Value {
         "body_bytes": resp.body.len(),
         "duration_ms": resp.duration_ms,
         "hop_traffic_ids": hops,
-    })
+    });
+    if let [first, _, ..] = hops {
+        out["note"] = json!(format!(
+            "Redirects were followed and this is the last hop. The request you sent is History id {first} (the first hop): cite that one as verify_poc's control_traffic_id."
+        ));
+    }
+    out
 }
 
 fn record_url(record: &TrafficRecord) -> String {
@@ -1390,7 +1396,7 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                 id: 0,
                 finding_id: finding_id.clone(),
                 traffic_id: *traffic_id,
-                poe_level: "claimed".to_string(),
+                poe_level: "L1".to_string(),
                 note: scrub_sensitive_text(&format!(
                     "reported by an agent: {} | counterevidence: {counter}",
                     truncate_chars(&scrub_sensitive_text(summary), 400)

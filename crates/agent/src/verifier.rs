@@ -369,6 +369,9 @@ pub enum DismissalReason {
     AttackBlocked(u16),
     EvidenceMissing(String),
     NoCounterevidence,
+    /// The exchange cited as counterevidence is not the control request; says why, without
+    /// any of its values.
+    ControlMismatch(String),
     /// A fix check: the attack still satisfies the oracle after the patch.
     FixNotEffective,
     /// A fix check: the attack now makes the server fail, which is not a fix.
@@ -405,8 +408,12 @@ impl DismissalReason {
             ),
             Self::EvidenceMissing(why) => format!("Cited evidence failed the check: {why}"),
             Self::NoCounterevidence => {
-                "No counterevidence was considered; a finding cannot pass L2 without it.".into()
+                "No negative control was cited as counterevidence; send the control request, then give its History id and what it showed."
+                    .into()
             }
+            Self::ControlMismatch(why) => format!(
+                "The exchange cited as counterevidence is not the control request: {why}. Send the control request and give its History id."
+            ),
             Self::FixNotEffective => "The attack still satisfies the oracle after the fix.".into(),
             Self::AttackErrored(status) => {
                 format!("The attack returned HTTP {status} after the fix, which is not a fix.")
@@ -440,7 +447,7 @@ pub async fn send_once(
 }
 
 /// Headers the HTTP client computes itself.
-fn is_framing_header(name: &str) -> bool {
+pub(crate) fn is_framing_header(name: &str) -> bool {
     ["host", "content-length", "transfer-encoding", "connection"]
         .iter()
         .any(|framing| name.trim().eq_ignore_ascii_case(framing))

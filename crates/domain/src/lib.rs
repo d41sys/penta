@@ -337,6 +337,7 @@ mod tests {
                 "0027_review_findings",
                 "0029_finding_priority",
                 "0030_import_identity",
+                "0031_evidence_is_a_claim_until_proven",
                 "0032_finding_attachments",
             ]
         );

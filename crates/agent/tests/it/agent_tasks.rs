@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use agent::{
     AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    FINISH_GOAL_TOOL, LlmBackend, LlmError, LlmTurnResponse, StopReason, TokenUsage, ToolCall,
-    ToolDecision, ToolSchema, run_autonomous_loop_with_options,
+    FINISH_GOAL_TOOL, LlmBackend, LlmError, LlmTurnResponse, StopReason, ToolCall, ToolDecision,
+    ToolSchema, Usage, run_autonomous_loop_with_options,
 };
 use domain::{EventBus, TrafficTool, WorkspaceStore};
 use policy::ScopePolicy;
@@ -78,7 +78,7 @@ fn turn(content: &str, calls: Vec<ToolCall>) -> LlmTurnResponse {
     LlmTurnResponse {
         content: content.into(),
         tool_calls: calls,
-        usage: TokenUsage::default(),
+        usage: Usage::Known(Default::default()),
         finish: agent::FinishReason::Stop,
     }
 }

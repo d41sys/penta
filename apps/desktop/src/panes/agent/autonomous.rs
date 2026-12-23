@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent::{
     AgentLoopError, AgentMessage, AgentRunEvent, AgentStreamChunk, AutonomousConfig,
-    AutonomousContext, AutonomousRunOptions, ContextDocument, LlmPool, LlmPoolEntry,
-    LlmProviderKind, PlaybookSkill, ProxyRoute, StopReason, ToolApprover, ToolCall, ToolDecision,
-    list_playbook_skills, run_autonomous_loop_with_options, tool_reaches_target,
+    AutonomousContext, AutonomousRunOptions, AutonomousRunSummary, ContextDocument, LlmPool,
+    LlmPoolEntry, LlmProviderKind, PlaybookSkill, ProxyRoute, StopReason, ToolApprover, ToolCall,
+    ToolDecision, list_playbook_skills, run_autonomous_loop_with_options, tool_reaches_target,
 };
 use policy::{NoiseProfile, PolicyDecision};
 use tokio::sync::oneshot;
@@ -985,8 +985,10 @@ async fn run_autonomous_task(req: RunRequest) {
         task.running = false;
         task.stream_text.clear();
         task.release_pending();
-        if let Ok(summary) = outcome {
-            task.history = summary.messages;
+        if let Ok(AutonomousRunSummary { messages, .. })
+        | Err(AgentLoopError::LoopAborted { messages, .. }) = outcome
+        {
+            task.history = messages;
         }
         task.push(finished);
     }
@@ -999,6 +1001,9 @@ fn error_words(name: &str, kind: LlmKind, base_url: &str, err: &AgentLoopError) 
     match err {
         AgentLoopError::TokenBudgetExceeded { used, limit } => format!(
             "This turn used {used} of the {limit} tokens a run may spend. Raise the limit in Settings > Agents > Run limits, or start a new chat."
+        ),
+        AgentLoopError::LoopAborted { reason, .. } => format!(
+            "The agent was stopped because it was going in circles: {reason}. Say what it should try instead."
         ),
         other => provider_error_words(name, kind, base_url, &other.to_string()),
     }
@@ -1365,5 +1370,19 @@ mod tests {
             },
         );
         assert!(words.contains("9000 of the 8000 tokens") && words.contains("Run limits"));
+    }
+
+    #[test]
+    fn a_looping_agent_says_why_it_stopped() {
+        let words = error_words(
+            "OpenAI",
+            LlmKind::Openai,
+            "https://api.openai.com/v1",
+            &AgentLoopError::LoopAborted {
+                reason: "'list_assets' kept returning the same".into(),
+                messages: Vec::new(),
+            },
+        );
+        assert!(words.contains("going in circles") && words.contains("list_assets"));
     }
 }

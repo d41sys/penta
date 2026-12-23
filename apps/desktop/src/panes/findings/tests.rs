@@ -677,13 +677,16 @@ fn passive_alert_promotion_creates_finding_evidence_and_deduplicates() {
     assert!(created);
     assert_eq!(finding.vuln_class, "missing-csp");
     assert_eq!(store.list_findings().unwrap().len(), 1);
+    // Nothing has been verified, so both records are claims.
+    let evidence = store.list_finding_evidence(Some(&finding.id)).unwrap();
     assert_eq!(
-        store
-            .list_finding_evidence(Some(&finding.id))
-            .unwrap()
-            .len(),
-        1
+        evidence
+            .iter()
+            .map(|e| e.poe_level.as_str())
+            .collect::<Vec<_>>(),
+        ["L1"]
     );
+    assert_eq!(store.list_finding_triages().unwrap()[0].poe_level, "L1");
     let alerts = store.list_passive_alerts(10).unwrap();
     assert_eq!(
         alerts[0].promoted_finding_id.as_deref(),

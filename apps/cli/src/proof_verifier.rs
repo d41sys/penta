@@ -12,7 +12,7 @@ pub struct ProofGateVerifier;
 
 impl PocVerifier for ProofGateVerifier {
     fn schema(&self) -> Value {
-        verify_poc_input_schema()
+        verify_poc_input_schema("send_http")
     }
 
     fn verify<'a>(&'a self, submission: PocSubmission<'a>) -> PocFuture<'a> {

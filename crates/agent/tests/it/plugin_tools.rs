@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use agent::{
     AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    LlmBackend, LlmError, LlmTurnResponse, RunMode, TokenUsage, ToolApprover, ToolCall,
-    ToolDecision, ToolSchema, run_autonomous_loop_with_options,
+    LlmBackend, LlmError, LlmTurnResponse, RunMode, ToolApprover, ToolCall, ToolDecision,
+    ToolSchema, Usage, run_autonomous_loop_with_options,
 };
 use domain::{EventBus, WorkspaceStore};
 use policy::ScopePolicy;
@@ -68,7 +68,7 @@ fn turn(calls: Vec<ToolCall>) -> LlmTurnResponse {
             String::new()
         },
         tool_calls: calls,
-        usage: TokenUsage::default(),
+        usage: Usage::Known(Default::default()),
         finish: agent::FinishReason::Stop,
     }
 }

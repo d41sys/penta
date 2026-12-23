@@ -2,6 +2,7 @@
 
 mod agent_tasks;
 mod autonomous_failover_streaming;
+mod budget;
 mod ingest_adversarial;
 mod loop_upgrade;
 mod model_visible;
