@@ -258,6 +258,7 @@ async fn no_echoed_credential_reaches_the_model_through_any_tool() -> TestResult
     captured.push("Cookie", format!("pxs={SEEN_COOKIE}"));
     let pin = domain::blobs::pin();
     env.store.record_traffic(&TrafficRecord {
+        request_body_missing: false,
         id: 0,
         timestamp_ms: 1,
         method: "GET".into(),
@@ -400,6 +401,7 @@ async fn verify_poc_sends_the_role_credential_and_keeps_it_out_of_the_result() -
         &format!("Bearer {ROLE_TOKEN}"),
     )?;
     let traffic_id = env.store.record_traffic(&TrafficRecord {
+        request_body_missing: false,
         id: 0,
         timestamp_ms: 1,
         method: "GET".into(),
@@ -418,6 +420,7 @@ async fn verify_poc_sends_the_role_credential_and_keeps_it_out_of_the_result() -
     })?;
 
     let control_id = env.store.record_traffic(&TrafficRecord {
+        request_body_missing: false,
         id: 0,
         timestamp_ms: 1,
         method: "GET".into(),
@@ -752,6 +755,7 @@ async fn poc_with_a_role(
         &format!("Bearer {ROLE_TOKEN}"),
     )?;
     let traffic = TrafficRecord {
+        request_body_missing: false,
         id: 0,
         timestamp_ms: 1,
         method: "GET".into(),

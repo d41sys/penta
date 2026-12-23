@@ -1,16 +1,14 @@
 //! SQLite WAL persistence ledger with versioned, checksum-verified migrations.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::events::{Actor, EventBus, EventKind, WorkspaceEvent};
+use crate::events::{Actor, EventKind, WorkspaceEvent};
 use crate::fingerprint::compute_finding_fingerprint;
 use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
@@ -45,6 +43,11 @@ mod code_review;
 mod finding_priority;
 mod imports;
 mod issues;
+mod retest;
+pub use retest::{
+    AttackCheck, ControlCheck, FindingRetestInput, RetestTransitionOutcome, RetestVerdict,
+    VerdictBy, given_by_words,
+};
 mod review;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
@@ -754,6 +757,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         attachments::MIGRATION_0032_NAME,
         attachments::MIGRATION_0032_SQL,
     ),
+    (retest::MIGRATION_0033_NAME, retest::MIGRATION_0033_SQL),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -798,6 +802,9 @@ fn check_integrity(conn: &Connection) -> Result<(), StoreError> {
         Err(StoreError::Damaged(verdict))
     }
 }
+
+/// The `workspace_kv` key the authorization checks' settings are saved under.
+pub const AUTHZ_SETTINGS_KEY: &str = "authz_settings";
 
 /// The blob a verified finding's replay row names: the hashes of the observations that prove it.
 /// Those blobs are referenced for as long as the row names the manifest.
@@ -878,7 +885,7 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("migration checksum mismatch for '{name}'")]
     MigrationChecksumMismatch { name: String },
-    #[error("invalid retest verdict '{0}': expected 'reproduced', 'fixed', or 'inconclusive'")]
+    #[error("invalid retest verdict '{0}': expected one of {names}", names = RetestVerdict::names())]
     InvalidRetestVerdict(String),
     #[error("finding '{0}' not found")]
     FindingNotFound(String),
@@ -1063,6 +1070,10 @@ pub struct TrafficRecord {
     /// Why the exchange ended without a normal response; "" for complete and pending rows.
     #[serde(default)]
     pub state_reason: String,
+    /// The request had a body and History does not hold it, so the request cannot be judged or
+    /// sent again as it was.
+    #[serde(default)]
+    pub request_body_missing: bool,
 }
 
 /// Persisted finding record anchored to an asset and captured HTTP exchange.
@@ -1149,71 +1160,6 @@ pub struct CoverageEntryRecord {
     pub updated_at_ms: i64,
 }
 
-/// Typed verdict for a finding retest verification run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RetestVerdict {
-    Reproduced,
-    Fixed,
-    Inconclusive,
-}
-
-impl RetestVerdict {
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Reproduced => "reproduced",
-            Self::Fixed => "fixed",
-            Self::Inconclusive => "inconclusive",
-        }
-    }
-
-    /// Strictly parse a retest verdict string (`reproduced`, `fixed`, or `inconclusive`).
-    pub fn parse(raw: &str) -> Result<Self, StoreError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "reproduced" => Ok(Self::Reproduced),
-            "fixed" => Ok(Self::Fixed),
-            "inconclusive" => Ok(Self::Inconclusive),
-            _ => Err(StoreError::InvalidRetestVerdict(raw.to_string())),
-        }
-    }
-}
-
-impl FromStr for RetestVerdict {
-    type Err = StoreError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-impl fmt::Display for RetestVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Input payload for recording a finding retest verification run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FindingRetestInput<'a> {
-    pub finding_id: &'a str,
-    pub timestamp_ms: i64,
-    pub verdict: &'a str,
-    pub status_code: Option<u16>,
-    pub summary: &'a str,
-    pub evidence_blob_hash: Option<&'a str>,
-}
-
-/// Deterministic outcome of recording a finding retest and updating finding lifecycle status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetestTransitionOutcome {
-    pub retest_id: i64,
-    pub finding_id: String,
-    pub verdict: RetestVerdict,
-    pub previous_status: String,
-    pub new_status: String,
-}
-
 /// Persisted verification retest verdict for an existing finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingRetestRecord {
@@ -1224,6 +1170,9 @@ pub struct FindingRetestRecord {
     pub status_code: Option<u16>,
     pub summary: String,
     pub evidence_blob_hash: Option<String>,
+    /// `person` or `run`; empty for a row from before this was kept.
+    #[serde(default)]
+    pub given_by: String,
 }
 
 /// Persisted planner hypothesis row with explicit close/reopen evidence tracking.
@@ -1326,7 +1275,12 @@ impl WorkspaceStore {
              PRAGMA foreign_keys = ON;
              PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;",
-        )?;
+        )
+        // Damage in the pages that hold the schema shows here, before the check below.
+        .map_err(|err| match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt) => StoreError::Damaged(err.to_string()),
+            _ => StoreError::Sqlite(err),
+        })?;
         check_integrity(&conn)?;
 
         conn.execute_batch(MIGRATION_LEDGER_SQL)?;
@@ -1607,7 +1561,7 @@ impl WorkspaceStore {
                 response_blob_hash = ?7, request_headers_json = ?8, response_headers_json = ?9,
                 scheme = ?10, tool = ?11, response_length = ?12, mime_type = ?13, page_title = ?14,
                 duration_ms = ?15, extension = ?16, http_version = ?17, state = ?18,
-                state_reason = ?19, param_count = ?20
+                state_reason = ?19, param_count = ?20, request_body_missing = ?21
              WHERE id = ?1 AND state IN ('pending', 'interrupted')",
             params![
                 id,
@@ -1630,6 +1584,7 @@ impl WorkspaceStore {
                 record.state.as_db_str(),
                 record.state_reason,
                 traffic_query::param_count(&record.path, &request_headers, req_body_text),
+                record.request_body_missing,
             ],
         )?;
         if changed == 0 {
@@ -1701,7 +1656,7 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing
              FROM traffic_exchanges WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], map_traffic_row)?;
@@ -1734,7 +1689,7 @@ impl WorkspaceStore {
                     t.request_blob_hash, t.response_blob_hash, t.request_headers_json, t.response_headers_json,
                     t.scheme, t.tool,
                     snippet(traffic_fts, -1, '[', ']', '...', 16),
-                    t.http_version, t.state, t.state_reason
+                    t.http_version, t.state, t.state_reason, t.request_body_missing
              FROM traffic_fts
              JOIN traffic_exchanges t ON t.id = traffic_fts.traffic_id
              WHERE traffic_fts MATCH ?1
@@ -1994,7 +1949,7 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing
              FROM traffic_exchanges ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![clamp_query_limit(limit)], map_traffic_row)?;
@@ -2493,142 +2448,6 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    pub fn record_finding_retest(
-        &self,
-        finding_id: &str,
-        timestamp_ms: i64,
-        verdict: &str,
-        status_code: Option<u16>,
-        summary: &str,
-        evidence_blob_hash: Option<&str>,
-    ) -> Result<i64, StoreError> {
-        let outcome = self.record_finding_retest_with_events(
-            &FindingRetestInput {
-                finding_id,
-                timestamp_ms,
-                verdict,
-                status_code,
-                summary,
-                evidence_blob_hash,
-            },
-            None,
-        )?;
-        Ok(outcome.retest_id)
-    }
-
-    /// Record a finding retest verdict inside a SQLite transaction, enforcing deterministic
-    /// bidirectional finding status transitions (`fixed` <-> `verified`, preserving status on
-    /// `inconclusive`), and optionally publishing a `WorkspaceEvent` audit entry.
-    pub fn record_finding_retest_with_events(
-        &self,
-        input: &FindingRetestInput<'_>,
-        bus: Option<&EventBus>,
-    ) -> Result<RetestTransitionOutcome, StoreError> {
-        let parsed_verdict = RetestVerdict::parse(input.verdict)?;
-        let outcome = {
-            let mut conn = self
-                .conn
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let tx = conn.transaction()?;
-            let previous_status: String = tx
-                .query_row(
-                    "SELECT status FROM findings WHERE id = ?1",
-                    params![input.finding_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| StoreError::FindingNotFound(input.finding_id.to_string()))?;
-
-            tx.execute(
-                "INSERT INTO finding_retests (finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    input.finding_id,
-                    input.timestamp_ms,
-                    parsed_verdict.as_str(),
-                    input.status_code.map(i64::from),
-                    input.summary,
-                    input.evidence_blob_hash
-                ],
-            )?;
-            let retest_id = tx.last_insert_rowid();
-
-            // A fixed replay closes the finding at the retest's time (triage follows); a
-            // reproduced one proves it (lane exploited) and reopens a resolved triage state.
-            let new_status = match parsed_verdict {
-                RetestVerdict::Fixed => {
-                    tx.execute(
-                        "UPDATE findings
-                         SET closed_at_ms = COALESCE(closed_at_ms, ?2), status = 'fixed'
-                         WHERE id = ?1",
-                        params![input.finding_id, input.timestamp_ms],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO finding_triage
-                            (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-                         VALUES (?1, '', 'L1', 'fixed', '', ?2)
-                         ON CONFLICT(finding_id) DO UPDATE SET
-                            triage_status = 'fixed',
-                            updated_at_ms = excluded.updated_at_ms",
-                        params![input.finding_id, input.timestamp_ms],
-                    )?;
-                    "fixed".to_string()
-                }
-                RetestVerdict::Reproduced => {
-                    tx.execute(
-                        "UPDATE finding_triage
-                         SET triage_status = 'confirmed', updated_at_ms = ?2
-                         WHERE finding_id = ?1 AND triage_status IN ('fixed', 'false_positive')",
-                        params![input.finding_id, input.timestamp_ms],
-                    )?;
-                    tx.execute(
-                        "UPDATE findings SET status = 'verified', lane = 'exploited' WHERE id = ?1",
-                        params![input.finding_id],
-                    )?;
-                    "verified".to_string()
-                }
-                RetestVerdict::Inconclusive => previous_status.clone(),
-            };
-
-            tx.commit()?;
-            RetestTransitionOutcome {
-                retest_id,
-                finding_id: input.finding_id.to_string(),
-                verdict: parsed_verdict,
-                previous_status,
-                new_status,
-            }
-        };
-
-        if let Some(bus) = bus {
-            bus.publish_with_payload(
-                Actor::Operator,
-                EventKind::FindingVerified,
-                format!(
-                    "Retest #{} for {} recorded verdict '{}': {} -> {}",
-                    outcome.retest_id,
-                    outcome.finding_id,
-                    outcome.verdict,
-                    outcome.previous_status,
-                    outcome.new_status
-                ),
-                serde_json::json!({
-                    "event": "finding_retest_recorded",
-                    "retest_id": outcome.retest_id,
-                    "finding_id": outcome.finding_id,
-                    "verdict": outcome.verdict.as_str(),
-                    "previous_status": outcome.previous_status,
-                    "new_status": outcome.new_status,
-                    "status_code": input.status_code,
-                    "summary": input.summary,
-                }),
-            );
-        }
-
-        Ok(outcome)
-    }
-
     pub fn list_finding_retests(
         &self,
         finding_id: Option<&str>,
@@ -2640,7 +2459,7 @@ impl WorkspaceStore {
         let mut out = Vec::new();
         if let Some(fid) = finding_id {
             let mut stmt = conn.prepare(
-                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
+                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash, given_by
                  FROM finding_retests WHERE finding_id = ?1 ORDER BY id DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(
@@ -2652,7 +2471,7 @@ impl WorkspaceStore {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
+                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash, given_by
                  FROM finding_retests ORDER BY id DESC LIMIT 1000",
             )?;
             let rows = stmt.query_map([], map_retest_row)?;
@@ -2677,6 +2496,25 @@ impl WorkspaceStore {
             params![key, value, updated_at_ms],
         )?;
         Ok(())
+    }
+
+    /// Save live authorization checks as off, so they stay off until a person turns them on.
+    /// Returns whether they were on.
+    ///
+    /// # Errors
+    /// When the settings cannot be read or written.
+    pub fn pause_live_authz(&self, now_ms: i64) -> Result<bool, StoreError> {
+        let Some(raw) = self.get_kv(AUTHZ_SETTINGS_KEY)? else {
+            return Ok(false);
+        };
+        let mut settings: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| StoreError::InvalidInput(format!("saved authorization settings: {e}")))?;
+        if settings.get("live").and_then(serde_json::Value::as_bool) != Some(true) {
+            return Ok(false);
+        }
+        settings["live"] = serde_json::Value::Bool(false);
+        self.set_kv(AUTHZ_SETTINGS_KEY, &settings.to_string(), now_ms)?;
+        Ok(true)
     }
 
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -5846,6 +5684,7 @@ fn map_retest_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRetestReco
         status_code: sc.and_then(|v| u16::try_from(v).ok()),
         summary: row.get(5)?,
         evidence_blob_hash: row.get(6)?,
+        given_by: row.get(7)?,
     })
 }
 
@@ -6002,6 +5841,7 @@ fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
         http_version: row.get("http_version")?,
         state: row.get("state")?,
         state_reason: row.get("state_reason")?,
+        request_body_missing: row.get("request_body_missing")?,
     })
 }
 
@@ -6026,8 +5866,8 @@ fn insert_exchange(
             (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
              request_headers_json, response_headers_json, scheme, tool,
              response_length, mime_type, page_title, duration_ms, extension,
-             http_version, state, state_reason, param_count)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             http_version, state, state_reason, param_count, request_body_missing)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             record.timestamp_ms,
             record.method,
@@ -6049,6 +5889,7 @@ fn insert_exchange(
             record.state.as_db_str(),
             record.state_reason,
             traffic_query::param_count(&record.path, &request_headers, req_body_text),
+            record.request_body_missing,
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -6119,6 +5960,7 @@ fn sanitize_fts5_query(raw: &str) -> String {
 #[cfg(test)]
 mod retest_tests {
     use super::*;
+    use crate::events::EventBus;
 
     fn seed_finding(store: &WorkspaceStore, id: &str, status: &str) -> Result<(), StoreError> {
         store.upsert_finding(&FindingRecord {
@@ -6136,26 +5978,267 @@ mod retest_tests {
     }
 
     #[test]
+    fn only_a_runs_fix_is_verified_and_a_fix_that_did_not_hold_loses_the_level()
+    -> Result<(), StoreError> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let record = |id: &str, verdict: &str, given_by| {
+            store.record_finding_retest_with_events(
+                &FindingRetestInput {
+                    finding_id: id,
+                    timestamp_ms: 2000,
+                    verdict,
+                    status_code: None,
+                    summary: "",
+                    evidence_blob_hash: None,
+                    given_by,
+                },
+                None,
+            )
+        };
+        let level = |id: &str| -> Result<Option<String>, StoreError> {
+            Ok(store
+                .list_finding_triages()?
+                .into_iter()
+                .find(|triage| triage.finding_id == id)
+                .map(|triage| triage.poe_level))
+        };
+        seed_finding(&store, "F-run", "verified")?;
+        seed_finding(&store, "F-said", "verified")?;
+
+        record("F-said", "fixed", VerdictBy::Person)?;
+        record("F-run", "fixed", VerdictBy::Run)?;
+        assert_eq!(level("F-said")?.as_deref(), Some("L1"));
+        assert_eq!(level("F-run")?.as_deref(), Some("L4"));
+
+        record("F-run", "still_vulnerable", VerdictBy::Person)?;
+        assert_eq!(level("F-run")?.as_deref(), Some("L3"));
+        let said: Vec<String> = store
+            .list_finding_retests(Some("F-run"))?
+            .into_iter()
+            .map(|retest| retest.given_by)
+            .collect();
+        assert!(said.contains(&"run".to_string()) && said.contains(&"person".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_verdict_names_all_five() {
+        let said = StoreError::InvalidRetestVerdict("patched".to_string()).to_string();
+        for verdict in RetestVerdict::ALL {
+            assert!(said.contains(verdict.as_str()), "{said}");
+        }
+    }
+
+    #[test]
     fn retest_verdict_parsing_is_strict() {
-        assert_eq!(
-            "reproduced".parse::<RetestVerdict>().ok(),
-            Some(RetestVerdict::Reproduced)
-        );
+        for verdict in RetestVerdict::ALL {
+            assert_eq!(RetestVerdict::parse(verdict.as_str()).ok(), Some(verdict));
+        }
         assert_eq!(
             " FIXED ".parse::<RetestVerdict>().ok(),
             Some(RetestVerdict::Fixed)
         );
+        // The name `still_vulnerable` replaced is no longer a verdict.
+        for unknown in ["reproduced", "maybe"] {
+            assert!(matches!(
+                RetestVerdict::parse(unknown),
+                Err(StoreError::InvalidRetestVerdict(_))
+            ));
+        }
+    }
+
+    /// Every pair of observations, against the one rule: only a passing control and a clear
+    /// answer can say fixed, and only those can say still vulnerable.
+    #[test]
+    fn retest_oracle_says_fixed_only_from_a_passing_control_and_a_clear_answer() {
+        use AttackCheck as A;
+        use ControlCheck as C;
+        use RetestVerdict as V;
+        let attacks = [
+            None,
+            Some(A::Reproduced),
+            Some(A::NotReproduced),
+            Some(A::AuthFailed),
+            Some(A::ExecutionFailed),
+            Some(A::Ambiguous),
+        ];
+        let table = [
+            (
+                C::Passed,
+                [
+                    V::ExecutionFailed,
+                    V::StillVulnerable,
+                    V::Fixed,
+                    V::AuthFailed,
+                    V::ExecutionFailed,
+                    V::Inconclusive,
+                ],
+            ),
+            (
+                C::AuthFailed,
+                [
+                    V::AuthFailed,
+                    V::AuthFailed,
+                    V::AuthFailed,
+                    V::AuthFailed,
+                    V::ExecutionFailed,
+                    V::AuthFailed,
+                ],
+            ),
+            (C::ExecutionFailed, [V::ExecutionFailed; 6]),
+            (
+                C::Ambiguous,
+                [
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::ExecutionFailed,
+                    V::Inconclusive,
+                ],
+            ),
+            (
+                C::NotConfigured,
+                [
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::ExecutionFailed,
+                    V::Inconclusive,
+                ],
+            ),
+        ];
+        for (control, expected) in table {
+            for (attack, expected) in attacks.into_iter().zip(expected) {
+                assert_eq!(
+                    V::judge(control, attack),
+                    expected,
+                    "{control:?} {attack:?}"
+                );
+            }
+        }
+    }
+
+    /// A finding closed for any reason comes back with its closing time cleared and the time it
+    /// came back, in the triage state and lane that say it is proven.
+    #[test]
+    fn still_vulnerable_reopens_a_closed_finding_and_other_verdicts_leave_it()
+    -> Result<(), StoreError> {
+        for closed_as in ["fixed", "false_positive", "accepted_risk"] {
+            let store = WorkspaceStore::open_in_memory()?;
+            seed_finding(&store, "F", closed_as)?;
+            let state = |store: &WorkspaceStore| -> Result<_, StoreError> {
+                let conn = store
+                    .conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(conn.query_row(
+                    "SELECT f.status, f.closed_at_ms IS NOT NULL, f.reopened_at_ms,
+                            (SELECT triage_status FROM finding_triage WHERE finding_id = f.id)
+                     FROM findings f WHERE f.id = 'F'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )?)
+            };
+            let before = state(&store)?;
+            for verdict in ["inconclusive", "auth_failed", "execution_failed"] {
+                store.record_finding_retest("F", 2000, verdict, None, verdict, None)?;
+                assert_eq!(state(&store)?, before, "{verdict} after {closed_as}");
+            }
+
+            store.record_finding_retest("F", 3000, "still_vulnerable", Some(200), "back", None)?;
+            assert_eq!(
+                state(&store)?,
+                (
+                    "verified".to_string(),
+                    false,
+                    Some(3000),
+                    Some("confirmed".to_string())
+                ),
+                "{closed_as}"
+            );
+            assert_eq!(store.finding_reopened_at("F")?, Some(3000));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_retest_of_a_duplicate_is_recorded_and_moves_nothing() -> Result<(), StoreError> {
+        let store = WorkspaceStore::open_in_memory()?;
+        seed_finding(&store, "F", "duplicate")?;
+        for verdict in ["still_vulnerable", "fixed"] {
+            store.record_finding_retest("F", 2000, verdict, Some(200), verdict, None)?;
+            assert_eq!(
+                store.get_finding("F")?.map(|finding| finding.status),
+                Some("duplicate".to_string())
+            );
+        }
+        assert_eq!(store.list_finding_retests(Some("F"))?.len(), 2);
+        Ok(())
+    }
+
+    /// A database from before 0033, with the old verdict name and a History row that only said
+    /// in words that its request body is missing.
+    #[test]
+    fn migration_0033_renames_reproduced_and_marks_missing_bodies() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .filter(|(name, _)| *name != retest::MIGRATION_0033_NAME)
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO findings (id, title, severity, vuln_class, status, summary, created_at_ms)
+                 VALUES ('F', 't', 'high', 'CWE-639', 'verified', 's', 1);
+             INSERT INTO finding_retests (finding_id, timestamp_ms, verdict, summary)
+                 VALUES ('F', 2, 'reproduced', 'old'), ('F', 3, 'fixed', 'old');
+             INSERT INTO traffic_exchanges
+                     (timestamp_ms, method, host, path, status_code, state_reason)
+                 VALUES (1, 'POST', 'h', '/lost', 200, 'request body not stored: too large'),
+                        (2, 'GET', 'h', '/none', 200, '');",
+        )?;
+
+        let store = WorkspaceStore::configure_and_migrate(conn)?;
+
+        let mut verdicts: Vec<_> = store
+            .list_finding_retests(Some("F"))?
+            .into_iter()
+            .map(|retest| retest.verdict)
+            .collect();
+        verdicts.sort();
+        assert_eq!(verdicts, ["fixed", "still_vulnerable"]);
+        let conn = store
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let strings = |sql: &str| -> Result<Vec<String>, StoreError> {
+            let mut query = conn.prepare(sql)?;
+            let rows = query.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        };
         assert_eq!(
-            "Inconclusive".parse::<RetestVerdict>().ok(),
-            Some(RetestVerdict::Inconclusive)
+            strings("SELECT recorded_as FROM finding_retests ORDER BY timestamp_ms")?,
+            ["reproduced", ""]
         );
-        assert_eq!(RetestVerdict::Reproduced.as_str(), "reproduced");
-        assert_eq!(RetestVerdict::Fixed.as_str(), "fixed");
-        assert_eq!(RetestVerdict::Inconclusive.as_str(), "inconclusive");
-        assert!(matches!(
-            RetestVerdict::parse("maybe"),
-            Err(StoreError::InvalidRetestVerdict(_))
-        ));
+        assert_eq!(
+            strings("SELECT path FROM traffic_exchanges WHERE request_body_missing = 1")?,
+            ["/lost"]
+        );
+        Ok(())
     }
 
     #[test]
@@ -6188,6 +6271,7 @@ mod retest_tests {
                 status_code: Some(403),
                 summary: "Server now returns 403 Forbidden",
                 evidence_blob_hash: None,
+                given_by: VerdictBy::Person,
             },
             Some(&bus),
         )?;
@@ -6208,6 +6292,7 @@ mod retest_tests {
                 status_code: Some(503),
                 summary: "Staging backend unavailable",
                 evidence_blob_hash: None,
+                given_by: VerdictBy::Person,
             },
             Some(&bus),
         )?;
@@ -6223,10 +6308,11 @@ mod retest_tests {
             &FindingRetestInput {
                 finding_id: "F-100",
                 timestamp_ms: 1004,
-                verdict: "reproduced",
+                verdict: "still_vulnerable",
                 status_code: Some(200),
                 summary: "Regression after deploy; invoice 102 readable again",
                 evidence_blob_hash: None,
+                given_by: VerdictBy::Person,
             },
             Some(&bus),
         )?;

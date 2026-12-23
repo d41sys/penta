@@ -19,7 +19,7 @@ use thiserror::Error;
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
-    ProxyRoute, VerifyError, is_framing_header, run_proof,
+    ProxyRoute, RetestCheck, VerifyError, is_framing_header, run_proof,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -450,10 +450,6 @@ pub async fn submit_finding(
         return Ok(dismiss(reason, ProofLevel::L1Claim, Some(report))?);
     }
 
-    // L3 keeps the observations as blobs; without a blob store there is nothing to point at.
-    let Some(blobs) = ctx.blobs else {
-        return Err(GateError::NoBlobStore);
-    };
     if existing.as_ref().is_some_and(|f| {
         f.status != FindingStage::Dismissed.as_str()
             && existing_fingerprint.as_deref() != Some(fp.as_str())
@@ -470,7 +466,22 @@ pub async fn submit_finding(
         Some(report.curl_command.clone()),
         ctx.now_ms,
     );
-    store_verified(ctx, blobs, &fp, &finding, &score.vector, claim, &report)?;
+    // What a retest runs later: the attack, control and oracle that proved it.
+    let check = report
+        .control
+        .as_ref()
+        .map(|control| serde_json::to_string(&RetestCheck::new(proof.clone(), control)))
+        .transpose()
+        .map_err(StoreError::from)?;
+    store_verified(
+        ctx,
+        &fp,
+        &finding,
+        &score.vector,
+        claim,
+        &report,
+        check.as_deref(),
+    )?;
     Ok(GateOutcome::Verified { finding, report })
 }
 
@@ -669,6 +680,7 @@ fn store_dismissed(
         },
         evidence: &[],
         replay: None,
+        retest_check: None,
     })
 }
 
@@ -676,13 +688,17 @@ fn store_dismissed(
 /// single transaction.
 fn store_verified(
     ctx: &GateContext<'_>,
-    blobs: &BlobStore,
     fingerprint: &str,
     finding: &FindingRecord,
     vector: &str,
     claim: &EvidenceClaim,
     report: &ProofReport,
+    retest_check: Option<&str>,
 ) -> Result<(), GateError> {
+    // L3 keeps the observations as blobs; without a blob store there is nothing to point at.
+    let Some(blobs) = ctx.blobs else {
+        return Err(GateError::NoBlobStore);
+    };
     // Pinned from writing the blobs until the replay row names them.
     let pin = domain::blobs::pin();
     let put = |obs: &crate::verifier::Observation| blobs.put(&obs.to_blob_json(), &pin);
@@ -734,6 +750,7 @@ fn store_verified(
             exit_code: 0,
             evidence_blob_hash: Some(manifest_hash),
         }),
+        retest_check,
     })?;
     drop(pin);
     Ok(())
@@ -755,6 +772,7 @@ mod tests {
 
     fn traffic() -> TrafficRecord {
         TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "GET".to_string(),
@@ -1124,6 +1142,14 @@ mod tests {
         assert_eq!(store.list_finding_triages()?[0].triage_status, "confirmed");
         assert_eq!(store.list_finding_evidence(Some("F-XSS-1"))?.len(), 1);
         assert_eq!(store.list_finding_cvss4_vectors()?.len(), 1);
+
+        let saved = store
+            .finding_retest_check("F-XSS-1")?
+            .ok_or("retest check")?;
+        assert_eq!(
+            serde_json::from_str::<RetestCheck>(&saved)?.proof,
+            parsed.proof
+        );
 
         // The replay row names a manifest of the three observations.
         let replays = store.list_poc_replays("F-XSS-1")?;

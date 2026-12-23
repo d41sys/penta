@@ -28,6 +28,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+mod retest;
+pub use retest::{RecordedControl, RetestCheck, RetestReport, run_retest};
+
 /// Maximum HTTP response body size read during PoC verification (2 MiB).
 pub const MAX_POC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -364,18 +367,11 @@ pub enum DismissalReason {
     AttackNotSuccessful(u16),
     /// The replay came from a cache (`Age` above 0 or a cache hit header), not the server.
     ReplayCached,
-    /// A fix check: the attack now meets an auth wall, a missing page or a rate limit, which
-    /// blocks the request without fixing anything.
-    AttackBlocked(u16),
     EvidenceMissing(String),
     NoCounterevidence,
     /// The exchange cited as counterevidence is not the control request; says why, without
     /// any of its values.
     ControlMismatch(String),
-    /// A fix check: the attack still satisfies the oracle after the patch.
-    FixNotEffective,
-    /// A fix check: the attack now makes the server fail, which is not a fix.
-    AttackErrored(u16),
 }
 
 impl DismissalReason {
@@ -403,9 +399,6 @@ impl DismissalReason {
                 "The replay was served from a cache, so it is not a fresh request to the server."
                     .into()
             }
-            Self::AttackBlocked(status) => format!(
-                "The attack returned HTTP {status} after the fix, which is a block and not a fix."
-            ),
             Self::EvidenceMissing(why) => format!("Cited evidence failed the check: {why}"),
             Self::NoCounterevidence => {
                 "No negative control was cited as counterevidence; send the control request, then give its History id and what it showed."
@@ -414,22 +407,17 @@ impl DismissalReason {
             Self::ControlMismatch(why) => format!(
                 "The exchange cited as counterevidence is not the control request: {why}. Send the control request and give its History id."
             ),
-            Self::FixNotEffective => "The attack still satisfies the oracle after the fix.".into(),
-            Self::AttackErrored(status) => {
-                format!("The attack returned HTTP {status} after the fix, which is not a fix.")
-            }
         }
     }
 }
 
-/// Result of [`run_proof`] or [`verify_fix`].
+/// Result of [`run_proof`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofReport {
     pub attack: Observation,
     pub control: Option<Observation>,
     pub replay: Option<Observation>,
-    /// L3 when the proof passed (L4 from [`verify_fix`]); L1 when it was dismissed. A fix check
-    /// that fails leaves the finding at L3.
+    /// L3 when the proof passed; L1 when it was dismissed.
     pub level: ProofLevel,
     pub dismissal: Option<DismissalReason>,
     /// Redacted `curl` for the attack request.
@@ -455,6 +443,20 @@ pub(crate) fn is_framing_header(name: &str) -> bool {
 
 /// [`send_once`] with a different response size limit, for feeds larger than a PoC response.
 pub async fn send_limited(
+    policy: &ScopePolicy,
+    req: &PocRequest,
+    proxy_url: Option<&str>,
+    max_bytes: usize,
+) -> Result<Observation, VerifyError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        send_limited_now(policy, req, proxy_url, max_bytes),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(VerifyError::Replay(stopped.to_string())))
+}
+
+async fn send_limited_now(
     policy: &ScopePolicy,
     req: &PocRequest,
     proxy_url: Option<&str>,
@@ -787,6 +789,11 @@ pub enum ProxyRoute<'a> {
     /// Any other proxy, and Penta's listener while it forwards to an upstream proxy: never gone
     /// around, and never given a secret.
     External(&'a str),
+    /// No proxy: straight to the target as Repeater sends, with the exchange kept in History.
+    History {
+        store: &'a WorkspaceStore,
+        blobs: Option<&'a BlobStore>,
+    },
 }
 
 /// How every request of one proof leaves, so attack and control take the same route.
@@ -946,6 +953,7 @@ fn route<'a>(proof: &PocProof, proxy: Option<ProxyRoute<'a>>) -> Result<Via<'a>,
     let secret = holds_handle(&proof.attack) || holds_handle(&proof.control);
     match proxy {
         None => Ok(Via::Proxy(None)),
+        Some(ProxyRoute::History { store, blobs }) => Ok(Via::Recorded(store, blobs)),
         Some(ProxyRoute::Listener { store, blobs, .. }) if secret => {
             Ok(Via::Recorded(store, blobs))
         }
@@ -1161,102 +1169,6 @@ async fn prove(
     })
 }
 
-/// Run the L4 check against a patched target: the oracle must no longer hold on the attack, the
-/// attack must not crash the server (5xx) or be blocked (401, 403, 404, 429 are walls, not
-/// fixes), and the control must answer 2xx without satisfying the oracle. A removed endpoint is
-/// a 404 and is therefore refused. A failed check leaves the finding at L3 and reports why.
-pub async fn verify_fix(
-    policy: &ScopePolicy,
-    proof: &PocProof,
-    proxy: Option<ProxyRoute<'_>>,
-    vault: Option<&AgentVaultBroker>,
-) -> Result<ProofReport, VerifyError> {
-    let oracle = check_proof(proof)?;
-    // Both take the same route: neither is sent when one could not be.
-    let via = route(proof, proxy)?;
-    let mut scripts = ScriptCheck::default();
-    let report = check_fix(policy, proof, via, vault, &oracle, &mut scripts).await;
-    scripts.close().await;
-    report
-}
-
-async fn check_fix(
-    policy: &ScopePolicy,
-    proof: &PocProof,
-    via: Via<'_>,
-    vault: Option<&AgentVaultBroker>,
-    oracle: &CompiledOracle,
-    scripts: &mut ScriptCheck,
-) -> Result<ProofReport, VerifyError> {
-    let attack = sample(policy, &proof.attack, via, vault, oracle, scripts).await?;
-    if oracle.holds(&attack) {
-        return Ok(dismissed(
-            attack,
-            None,
-            None,
-            DismissalReason::FixNotEffective,
-            ProofLevel::L3Replayed,
-            proof,
-        ));
-    }
-    if attack.status >= 500 {
-        let status = attack.status;
-        return Ok(dismissed(
-            attack,
-            None,
-            None,
-            DismissalReason::AttackErrored(status),
-            ProofLevel::L3Replayed,
-            proof,
-        ));
-    }
-    if matches!(attack.status, 401 | 403 | 404 | 429) {
-        let status = attack.status;
-        return Ok(dismissed(
-            attack,
-            None,
-            None,
-            DismissalReason::AttackBlocked(status),
-            ProofLevel::L3Replayed,
-            proof,
-        ));
-    }
-    let control = sample(policy, &proof.control, via, vault, oracle, scripts).await?;
-    let control_ok = match proof.expected_control_status {
-        Some(expected) => control.status == expected,
-        None => (200..300).contains(&control.status),
-    };
-    if !control_ok {
-        let status = control.status;
-        return Ok(dismissed(
-            attack,
-            Some(control),
-            None,
-            DismissalReason::ControlInvalid(status),
-            ProofLevel::L3Replayed,
-            proof,
-        ));
-    }
-    if oracle.holds(&control) {
-        return Ok(dismissed(
-            attack,
-            Some(control),
-            None,
-            DismissalReason::OracleHeldOnControl,
-            ProofLevel::L3Replayed,
-            proof,
-        ));
-    }
-    Ok(ProofReport {
-        attack,
-        control: Some(control),
-        replay: None,
-        level: ProofLevel::L4FixVerified,
-        dismissal: None,
-        curl_command: proof.attack.to_curl_command(),
-    })
-}
-
 fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
@@ -1288,6 +1200,7 @@ fn is_sensitive_header(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::{ControlCheck, RetestVerdict};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::test_support::serve;
@@ -1632,47 +1545,655 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_fix_passes_only_when_the_attack_fails_and_the_control_still_works() -> TestResult {
-        let patched = serve(|target, _| {
-            if target.contains("attack") {
-                (400, "rejected".to_string(), zero())
-            } else {
-                (200, "fine".to_string(), zero())
-            }
-        })
-        .await?;
-        let vulnerable = serve(|_, _| (200, "HIT".to_string(), zero())).await?;
-        let crashing = serve(|target, _| {
-            if target.contains("attack") {
-                (500, "boom".to_string(), zero())
-            } else {
-                (200, "fine".to_string(), zero())
-            }
-        })
-        .await?;
-        let proof_for = |addr: std::net::SocketAddr| PocProof {
+    /// The check saved for a finding whose control answered `control` when it was proven.
+    fn saved(proof: PocProof, control: (u16, &str)) -> RetestCheck {
+        RetestCheck {
+            proof,
+            control_then: RecordedControl {
+                status: control.0,
+                body: control.1.to_string(),
+                key_paths: None,
+            },
+        }
+    }
+
+    fn retest_proof(addr: std::net::SocketAddr, oracle: Oracle) -> PocProof {
+        let signed_in = |v: &str| {
+            let mut request = get(format!("http://{addr}/?v={v}"));
+            request
+                .headers
+                .insert("Cookie".to_string(), "session=abc".to_string());
+            request
+        };
+        PocProof {
             expected_control_status: None,
-            attack: get(format!("http://{addr}/?v=attack")),
-            control: get(format!("http://{addr}/?v=control")),
+            attack: signed_in("attack"),
+            control: signed_in("control"),
+            oracle,
+        }
+    }
+
+    /// A target answering the finding's request as given and the control with `control`.
+    async fn retest_against(
+        control: (u16, &'static str),
+        attack: (u16, &'static str, &'static [(&'static str, &'static str)]),
+        oracle: Oracle,
+    ) -> Result<RetestReport, Box<dyn std::error::Error>> {
+        let addr = crate::test_support::serve_raw(move |target, _| {
+            if target.contains("attack") {
+                let headers = attack
+                    .2
+                    .iter()
+                    .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                    .collect();
+                (attack.0, headers, attack.1.to_string(), zero())
+            } else {
+                (control.0, Vec::new(), control.1.to_string(), zero())
+            }
+        })
+        .await?;
+        let check = saved(retest_proof(addr, oracle), control);
+        Ok(run_retest(&local_policy(addr), &check, None, None).await)
+    }
+
+    #[tokio::test]
+    async fn a_retest_reads_each_answer_into_one_of_the_five_verdicts() -> TestResult {
+        use RetestVerdict as V;
+        const OK: (u16, &str) = (200, "fine");
+        let form = "<form><input type=\"password\"></form>";
+        type Attack = (u16, &'static str, &'static [(&'static str, &'static str)]);
+        let cases: [((u16, &str), Attack, V); 19] = [
+            (OK, (200, "HIT", &[]), V::StillVulnerable),
+            // A patched application that says no in a 200 is fixed.
+            (OK, (200, "Access denied", &[]), V::Fixed),
+            (OK, (401, "no", &[]), V::AuthFailed),
+            (OK, (200, form, &[]), V::AuthFailed),
+            (OK, (302, "", &[("Location", "/login")]), V::AuthFailed),
+            // Denials by the application, the control just let in on the same route.
+            (OK, (403, "no", &[]), V::Fixed),
+            (OK, (404, "no", &[]), V::Fixed),
+            (OK, (410, "gone", &[]), V::Fixed),
+            (OK, (403, "Request blocked", &[]), V::Inconclusive),
+            (OK, (405, "no", &[]), V::Inconclusive),
+            (
+                OK,
+                (200, "Please complete the CAPTCHA", &[]),
+                V::Inconclusive,
+            ),
+            (OK, (200, "slow", &[("Retry-After", "5")]), V::Inconclusive),
+            (OK, (200, "", &[]), V::Inconclusive),
+            (OK, (429, "wait", &[]), V::ExecutionFailed),
+            (OK, (500, "boom", &[]), V::ExecutionFailed),
+            ((401, "no"), (200, "HIT", &[]), V::AuthFailed),
+            ((403, "no"), (200, "HIT", &[]), V::AuthFailed),
+            ((503, "down"), (200, "HIT", &[]), V::ExecutionFailed),
+            ((404, "gone"), (200, "HIT", &[]), V::Inconclusive),
+        ];
+        for (control, attack, expected) in cases {
+            let report = retest_against(control, attack, body_has("HIT")).await?;
+            assert_eq!(
+                report.verdict, expected,
+                "{control:?} {attack:?}: {report:?}"
+            );
+        }
+        // A 404 says nothing where the control never reached that route, and a 401 to a request
+        // that signed in as nobody is a refusal, not a lost session.
+        let addr = retest_server(|head| {
+            if head.contains("/admin") || head.contains("/items/2") || head.contains("/api/v1") {
+                ("404 Not Found".to_string(), b"no".to_vec())
+            } else if head.contains("/private") {
+                ("401 Unauthorized".to_string(), b"no".to_vec())
+            } else {
+                ("200 OK".to_string(), b"fine".to_vec())
+            }
+        })
+        .await?;
+        let anonymous = [
+            ("/items/1", "/items/2", V::Fixed),
+            ("/items", "/admin", V::Inconclusive),
+            ("/items", "/private", V::Fixed),
+            // A version of an API that was retired says nothing about the one in use.
+            ("/api/v2", "/api/v1", V::Inconclusive),
+        ];
+        for (control, attack, expected) in anonymous {
+            let proof = PocProof {
+                expected_control_status: None,
+                control: get(format!("http://{addr}{control}")),
+                attack: get(format!("http://{addr}{attack}")),
+                oracle: body_has("HIT"),
+            };
+            let report = run_retest(&local_policy(addr), &saved(proof, OK), None, None).await;
+            assert_eq!(report.verdict, expected, "{attack}: {report:?}");
+        }
+        // A status says nothing about whether the problem is gone.
+        let status_only =
+            retest_against(OK, (204, "", &[]), Oracle::Status { status: 200 }).await?;
+        assert_eq!(status_only.verdict, V::Inconclusive);
+        // A check the control satisfies cannot tell the two apart.
+        let both = retest_against((200, "HIT"), (200, "HIT", &[]), body_has("HIT")).await?;
+        assert_eq!((both.verdict, both.attack_check), (V::Inconclusive, None));
+        Ok(())
+    }
+
+    /// A target answering from the whole request head, with any bytes.
+    async fn retest_server(
+        answer: impl Fn(&str) -> (String, Vec<u8>) + Send + Sync + 'static,
+    ) -> Result<std::net::SocketAddr, std::io::Error> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = vec![0_u8; 8192];
+                let read = stream.read(&mut head).await.unwrap_or(0);
+                let (status, body) = answer(&String::from_utf8_lossy(&head[..read]));
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+        Ok(addr)
+    }
+
+    /// The verdict when the control answers `fine` and the finding's request gets `attack`.
+    async fn attack_answering(
+        attack: (&'static str, Vec<u8>),
+        oracle: Oracle,
+    ) -> Result<RetestReport, Box<dyn std::error::Error>> {
+        let addr = retest_server(move |head| {
+            if head.contains("v=attack") {
+                (attack.0.to_string(), attack.1.clone())
+            } else {
+                ("200 OK".to_string(), b"fine".to_vec())
+            }
+        })
+        .await?;
+        let check = saved(retest_proof(addr, oracle), (200, "fine"));
+        Ok(run_retest(&local_policy(addr), &check, None, None).await)
+    }
+
+    fn gzip(body: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let _ = encoder.write_all(body.as_bytes());
+        encoder.finish().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_retest_judges_decoded_bytes_and_never_clears_what_it_cannot_decode() -> TestResult {
+        use RetestVerdict as V;
+        let hit = attack_answering(
+            ("200 OK\r\nContent-Encoding: gzip", gzip("HIT")),
+            body_has("HIT"),
+        )
+        .await?;
+        assert_eq!(hit.verdict, V::StillVulnerable, "{hit:?}");
+        for coding in [
+            "200 OK\r\nContent-Encoding: zstd",
+            "200 OK\r\nContent-Encoding: gzip",
+        ] {
+            let unread = attack_answering((coding, b"HI".to_vec()), body_has("HIT")).await?;
+            assert_eq!(unread.verdict, V::Inconclusive, "{unread:?}");
+        }
+        let addr = retest_server(|head| {
+            if head.contains("v=attack") {
+                ("200 OK".to_string(), b"fine".to_vec())
+            } else {
+                (
+                    "200 OK\r\nContent-Encoding: zstd".to_string(),
+                    b"fine".to_vec(),
+                )
+            }
+        })
+        .await?;
+        let check = saved(retest_proof(addr, body_has("HIT")), (200, "fine"));
+        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        assert_eq!(report.control_check, ControlCheck::Ambiguous, "{report:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retest_is_never_fixed_on_an_answer_that_could_still_hold_the_problem() -> TestResult
+    {
+        use RetestVerdict as V;
+        let header = |pattern: &str| Oracle::HeaderRegex {
+            name: "X-Leak".to_string(),
+            pattern: pattern.to_string(),
+        };
+        let cases = [
+            ("206 Partial Content", "fine", body_has("HIT")),
+            (
+                "200 OK\r\nContent-Type: text/event-stream",
+                "data: fine\n\n",
+                body_has("HIT"),
+            ),
+            // A block page that echoes what was sent is not the problem happening again.
+            ("200 OK", "Request blocked: HIT", body_has("HIT")),
+            ("302 Found\r\nLocation: /home", "", header("yes")),
+            (
+                "302 Found\r\nLocation: /home\r\nX-Leak: yes",
+                "",
+                header("yes"),
+            ),
+            ("200 OK\r\nX-Cache: HIT", "fine", body_has("HIT")),
+            ("404 Not Found", "HIT", body_has("HIT")),
+            ("200 OK", "fine", Oracle::Status { status: 201 }),
+        ];
+        for (head, body, oracle) in cases {
+            let report = attack_answering((head, body.as_bytes().to_vec()), oracle).await?;
+            assert_eq!(report.verdict, V::Inconclusive, "{head}: {report:?}");
+        }
+        let huge = vec![b'a'; MAX_POC_RESPONSE_BYTES + 1];
+        let report = attack_answering(("200 OK", huge), body_has("HIT")).await?;
+        assert_eq!(report.verdict, V::Inconclusive, "{report:?}");
+        // A redirect is where an open redirect shows, fixed or not.
+        let location = Oracle::HeaderRegex {
+            name: "Location".to_string(),
+            pattern: "evil".to_string(),
+        };
+        let report =
+            attack_answering(("302 Found\r\nLocation: /home", Vec::new()), location).await?;
+        assert_eq!(report.verdict, V::Fixed, "{report:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_control_that_no_longer_reads_as_it_did_is_not_a_passing_control() -> TestResult {
+        use RetestVerdict as V;
+        for (now, expected) in [
+            (r#"{"error":"session expired"}"#, V::AuthFailed),
+            (
+                r#"<form><input type="password" name="p"></form>"#,
+                V::AuthFailed,
+            ),
+            (r#"{"items":[]}"#, V::Inconclusive),
+        ] {
+            let addr = retest_server(move |head| {
+                let body = if head.contains("v=attack") {
+                    "fine"
+                } else {
+                    now
+                };
+                ("200 OK".to_string(), body.as_bytes().to_vec())
+            })
+            .await?;
+            let check = saved(
+                retest_proof(addr, body_has("HIT")),
+                (200, r#"{"name":"alice","invoices":[101,102]}"#),
+            );
+            let report = run_retest(&local_policy(addr), &check, None, None).await;
+            assert_eq!(report.verdict, expected, "{now}: {report:?}");
+            assert_eq!(report.attack_check, None, "{now}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_credential_the_control_does_not_carry_cannot_be_cleared() -> TestResult {
+        let addr = retest_server(|head| {
+            if head.contains("v=attack") {
+                (
+                    "200 OK".to_string(),
+                    br#"{"error":"try again later"}"#.to_vec(),
+                )
+            } else {
+                ("401 Unauthorized".to_string(), b"no".to_vec())
+            }
+        })
+        .await?;
+        let mut proof = retest_proof(addr, body_has("HIT"));
+        proof.control.headers.clear();
+        proof.expected_control_status = Some(401);
+        let check = saved(proof, (401, "no"));
+        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        assert_eq!(report.control_check, ControlCheck::Passed, "{report:?}");
+        assert_eq!(report.verdict, RetestVerdict::Inconclusive, "{report:?}");
+        assert!(
+            report.summary.contains("does not sign in as the attacker")
+                && report.summary.contains("by hand"),
+            "{report:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retest_asks_for_a_fresh_answer_and_keeps_no_credential_as_evidence() -> TestResult {
+        let addr = retest_server(|head| {
+            let body = if !head.contains("v=attack") {
+                "fine"
+            } else if head
+                .to_ascii_lowercase()
+                .contains("cache-control: no-cache")
+            {
+                "HIT"
+            } else {
+                "stale"
+            };
+            (
+                "200 OK\r\nSet-Cookie: session=s3cr3t".to_string(),
+                body.as_bytes().to_vec(),
+            )
+        })
+        .await?;
+        let check = saved(retest_proof(addr, body_has("HIT")), (200, "fine"));
+        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        assert_eq!(report.verdict, RetestVerdict::StillVulnerable, "{report:?}");
+        let evidence = String::from_utf8(report.evidence_json())?;
+        assert!(!evidence.contains("s3cr3t"), "{evidence}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cached_control_answer_does_not_pass() -> TestResult {
+        let addr = retest_server(|_| ("200 OK\r\nAge: 30".to_string(), b"fine".to_vec())).await?;
+        let check = saved(retest_proof(addr, body_has("HIT")), (200, "fine"));
+        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        assert_eq!(report.control_check, ControlCheck::Ambiguous, "{report:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_expired_sign_in_sends_nothing() -> TestResult {
+        use base64::Engine as _;
+        let addr = retest_server(|_| ("200 OK".to_string(), b"fine".to_vec())).await?;
+        let vault = protect::AgentVaultBroker::new(protect::SecretVault::generate_ephemeral());
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"exp":1}"#);
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let mut proof = retest_proof(addr, body_has("HIT"));
+        proof.attack.headers.insert(
+            "Authorization".to_string(),
+            format!("Bearer {header}.{claims}.sig"),
+        );
+        let check = saved(proof, (200, "fine"));
+        let report = run_retest(&local_policy(addr), &check, None, Some(&vault)).await;
+        assert_eq!(report.verdict, RetestVerdict::AuthFailed, "{report:?}");
+        assert!(report.control.is_none(), "{report:?}");
+        Ok(())
+    }
+
+    /// Ordinary applications, as they answered when the finding was proven and answer now.
+    fn ordinary_apps() -> Vec<(&'static str, String, String)> {
+        let json = |at: u32, token: &str| {
+            format!(
+                r#"{{"name":"alice","updated_at":"2024-05-{at:02}T10:00:00Z","csrf":"{token}","request_id":"r-{at}{at}"}}"#
+            )
+        };
+        let html = |token: &str| {
+            let words = "the quick account page shows your recent orders and settings ".repeat(8);
+            format!(
+                r#"<html><input type="hidden" name="csrf" value="{token}"><p>{words}</p></html>"#
+            )
+        };
+        let list = |n: u32| {
+            let items: Vec<String> = (0..n)
+                .map(|id| format!(r#"{{"id":{id},"owner":"alice","total":{id}9}}"#))
+                .collect();
+            format!(r#"{{"items":[{}]}}"#, items.join(","))
+        };
+        let long: String = (0..6300)
+            .map(|line| format!("<li>order {line} shipped</li>\n"))
+            .collect();
+        vec![
+            ("small JSON", json(1, "Zk3v9QpL"), json(27, "mN8xT2aW")),
+            ("HTML with a token", html("a81Kd0fQz"), html("Qp77mLxe2")),
+            ("a long page", long.clone(), long),
+            ("a list of 3 grown to 4", list(3), list(4)),
+            ("a list of 10 grown to 13", list(10), list(13)),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_retest_of_an_ordinary_application_is_decided() -> TestResult {
+        use RetestVerdict as V;
+        let attacks = [
+            ("200 OK", "Access denied", V::Fixed),
+            ("403 Forbidden", "Forbidden", V::Fixed),
+            ("404 Not Found", "Not found", V::Fixed),
+            ("200 OK", "HIT", V::StillVulnerable),
+        ];
+        let mut undecided = Vec::new();
+        for (app, then, now) in ordinary_apps() {
+            for (status, body, expected) in attacks {
+                let control = now.clone();
+                let addr = retest_server(move |head| {
+                    if head.contains("v=attack") {
+                        (status.to_string(), body.as_bytes().to_vec())
+                    } else {
+                        ("200 OK".to_string(), control.as_bytes().to_vec())
+                    }
+                })
+                .await?;
+                let proven = Observation {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: then.clone().into_bytes(),
+                    elapsed: Duration::ZERO,
+                    script_ran: None,
+                };
+                let check = RetestCheck::new(retest_proof(addr, body_has("HIT")), &proven);
+                let report = run_retest(&local_policy(addr), &check, None, None).await;
+                if report.verdict != expected {
+                    undecided.push(format!("{app}, {status} {body}: {}", report.summary));
+                }
+            }
+        }
+        assert!(undecided.is_empty(), "{undecided:#?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_control_passes_only_while_it_still_reads_as_recorded() -> TestResult {
+        use RetestVerdict as V;
+        let sign_in = r#"<form><h1>Please sign in</h1><input type="password"></form>"#;
+        let account = r#"{"items":[{"id":1,"owner":"alice"}]}"#;
+        let settings = r#"<p>account of alice, rate limit 60</p><input type="password">"#;
+        // What was recorded, what the control answers now, what the attack answers now.
+        let cases = [
+            (
+                account,
+                r#"{"error":"session expired"}"#,
+                "no",
+                V::AuthFailed,
+            ),
+            (account, sign_in, "no", V::AuthFailed),
+            (account, "", "no", V::Inconclusive),
+            (account, r#"{"items":[]}"#, "no", V::Inconclusive),
+            ("the account of alice", sign_in, "no", V::AuthFailed),
+            // An expired session that keeps the fields of the answer.
+            (
+                r#"{"success":true,"message":"ok","data":null}"#,
+                r#"{"success":false,"message":"session expired","data":null}"#,
+                r#"{"success":false,"message":"session expired","data":null}"#,
+                V::AuthFailed,
+            ),
+            (
+                r#"{"code":0,"msg":"ok","data":""}"#,
+                r#"{"code":401,"msg":"please log in","data":""}"#,
+                r#"{"code":401,"msg":"please log in","data":""}"#,
+                V::AuthFailed,
+            ),
+            (
+                r#"{"status":"ok"}"#,
+                r#"{"status":"unauthorized"}"#,
+                r#"{"status":"unauthorized"}"#,
+                V::AuthFailed,
+            ),
+            (
+                r#"{"code":0,"msg":"ok"}"#,
+                r#"{"code":40101,"msg":"token invalid"}"#,
+                r#"{"code":40101,"msg":"token invalid"}"#,
+                V::Inconclusive,
+            ),
+            (
+                r#"{"meta":{"ok":true},"data":[1]}"#,
+                r#"{"meta":{"ok":false},"data":[1]}"#,
+                "no",
+                V::Inconclusive,
+            ),
+            // An order that moved on reads the same as a refusal would: left to a person.
+            (
+                r#"{"id":7,"status":"paid"}"#,
+                r#"{"id":7,"status":"shipped"}"#,
+                "no",
+                V::Inconclusive,
+            ),
+            // The control passes, and only the attacker is asked to sign in again.
+            (
+                "the account of alice",
+                "the account of alice",
+                "session expired",
+                V::AuthFailed,
+            ),
+            // A balance that is one number, gone.
+            ("42", "", "no", V::Inconclusive),
+            // The page changed, and its password field is no news.
+            (
+                settings,
+                r#"<p>moved</p><input type="password">"#,
+                "no",
+                V::Inconclusive,
+            ),
+            // A password field and a block word the recorded page had are part of the page.
+            (settings, settings, settings, V::Fixed),
+            (
+                "the account of alice",
+                "the account of alice",
+                r#"<input type="password">"#,
+                V::AuthFailed,
+            ),
+        ];
+        for (then, now, attacked, expected) in cases {
+            let addr = retest_server(move |head| {
+                let body = if head.contains("v=attack") {
+                    attacked
+                } else {
+                    now
+                };
+                ("200 OK".to_string(), body.as_bytes().to_vec())
+            })
+            .await?;
+            let check = saved(retest_proof(addr, body_has("HIT")), (200, then));
+            let report = run_retest(&local_policy(addr), &check, None, None).await;
+            assert_eq!(report.verdict, expected, "{then} now {now}: {report:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retest_never_reads_a_firewall_block_page_as_a_fix() -> TestResult {
+        let pages = [
+            (
+                "Azure Front Door",
+                "403 Forbidden",
+                "<html><body><h2>Our services aren't available right now</h2></body></html>\n\
+                 The request is blocked.",
+            ),
+            (
+                "Azure Application Gateway",
+                "403 Forbidden",
+                "<center><h1>403 Forbidden</h1></center>\n\
+                 <hr><center>Microsoft-Azure-Application-Gateway/v2</center>",
+            ),
+            (
+                "Imperva",
+                "403 Forbidden",
+                "Request unsuccessful. Incapsula incident ID: 877000350018234567-1234",
+            ),
+            (
+                "Akamai",
+                "403 Forbidden",
+                "<H1>Access Denied</H1>\nYou don't have permission to access \
+                 \"http&#58;&#47;&#47;example&#46;com&#47;\" on this server.<P>\n\
+                 Reference&#32;&#35;18&#46;2d8a7b5c&#46;1700000000&#46;1a2b3c",
+            ),
+            (
+                "Sucuri",
+                "403 Forbidden",
+                "<title>Sucuri WebSite Firewall - Access Denied</title>",
+            ),
+            (
+                "F5 ASM",
+                "200 OK",
+                "<html><head><title>Request Rejected</title></head><body>The requested URL was \
+                 rejected. Please consult with your administrator.<br><br>Your support ID is: \
+                 8127364581</body></html>",
+            ),
+        ];
+        for (vendor, status, page) in pages {
+            let addr = retest_server(move |head| {
+                if head.contains("v=attack") {
+                    (status.to_string(), page.as_bytes().to_vec())
+                } else {
+                    ("200 OK".to_string(), b"fine".to_vec())
+                }
+            })
+            .await?;
+            let check = saved(retest_proof(addr, body_has("HIT")), (200, "fine"));
+            let report = run_retest(&local_policy(addr), &check, None, None).await;
+            assert_eq!(
+                report.verdict,
+                RetestVerdict::Inconclusive,
+                "{vendor}: {report:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_sign_in_refuses_a_request_that_signed_in_as_nobody() -> TestResult {
+        let addr = crate::test_support::serve_raw(|target, _| {
+            if target.contains("private") {
+                let to = vec![("Location".to_string(), "/login".to_string())];
+                (302, to, String::new(), zero())
+            } else {
+                (200, Vec::new(), "fine".to_string(), zero())
+            }
+        })
+        .await?;
+        let proof = PocProof {
+            expected_control_status: None,
+            control: get(format!("http://{addr}/public")),
+            attack: get(format!("http://{addr}/private")),
             oracle: body_has("HIT"),
         };
+        let check = saved(proof, (200, "fine"));
+        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        assert_eq!(report.verdict, RetestVerdict::Fixed, "{report:?}");
+        Ok(())
+    }
 
-        let ok = verify_fix(&local_policy(patched), &proof_for(patched), None, None).await?;
-        assert_eq!((ok.level, ok.dismissal), (ProofLevel::L4FixVerified, None));
-
-        let still = verify_fix(
-            &local_policy(vulnerable),
-            &proof_for(vulnerable),
+    #[tokio::test]
+    async fn a_connection_lost_after_the_control_passed_is_an_execution_failure() -> TestResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let mut buffer = vec![0_u8; 8192];
+            let (mut first, _) = listener.accept().await?;
+            let _ = first.read(&mut buffer).await?;
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfine")
+                .await?;
+            drop(first);
+            // The attack's connection is closed without a byte.
+            loop {
+                drop(listener.accept().await?);
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, std::io::Error>(())
+        });
+        let report = run_retest(
+            &local_policy(addr),
+            &saved(retest_proof(addr, body_has("HIT")), (200, "fine")),
             None,
             None,
         )
-        .await?;
-        assert_eq!(still.level, ProofLevel::L3Replayed);
-        assert_eq!(still.dismissal, Some(DismissalReason::FixNotEffective));
-
-        let crash = verify_fix(&local_policy(crashing), &proof_for(crashing), None, None).await?;
-        assert_eq!(crash.dismissal, Some(DismissalReason::AttackErrored(500)));
+        .await;
+        assert_eq!(report.control_check, ControlCheck::Passed, "{report:?}");
+        assert_eq!(report.verdict, RetestVerdict::ExecutionFailed, "{report:?}");
         Ok(())
     }
 
@@ -1837,35 +2358,6 @@ mod tests {
             plain.headers.get("Cache-Control").map(String::as_str),
             Some("no-cache")
         );
-    }
-
-    #[tokio::test]
-    async fn a_fix_check_rejects_walls_and_non_2xx_controls() -> TestResult {
-        for wall in [401, 403, 404, 429] {
-            let addr = marker_server(200, wall).await?;
-            // The oracle no longer matches the wall's body.
-            let mut proof = marker_proof(addr);
-            proof.oracle = body_has("NO-SUCH-TEXT");
-            let report_nomatch = verify_fix(&local_policy(addr), &proof, None, None).await?;
-            assert_eq!(
-                report_nomatch.dismissal,
-                Some(DismissalReason::AttackBlocked(wall)),
-                "a {wall} is a block, not a fix"
-            );
-            assert_eq!(report_nomatch.level, ProofLevel::L3Replayed);
-        }
-        for control in [301, 400, 404] {
-            let addr = marker_server(control, 200).await?;
-            let mut proof = marker_proof(addr);
-            proof.oracle = body_has("NO-SUCH-TEXT");
-            let report = verify_fix(&local_policy(addr), &proof, None, None).await?;
-            assert_eq!(
-                report.dismissal,
-                Some(DismissalReason::ControlInvalid(control)),
-                "the fix control must answer 2xx"
-            );
-        }
-        Ok(())
     }
 
     #[tokio::test]

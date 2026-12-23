@@ -885,7 +885,7 @@ fn retest_selected(app: &mut App) {
 }
 
 /// Replay the finding `finding_id`; the store records the verdict, a `fixed` verdict closing
-/// the finding and a `reproduced` one moving it to the exploited lane.
+/// the finding and a `still_vulnerable` one moving it to the exploited lane.
 fn retest(app: &mut App, finding_id: String) {
     let Some(host) = app.host.clone() else {
         return;
@@ -900,10 +900,11 @@ fn retest(app: &mut App, finding_id: String) {
             Ok(rt) => {
                 let tone = match rt.verdict.as_str() {
                     "fixed" => Tone::Success,
-                    "reproduced" => Tone::Danger,
+                    "still_vulnerable" => Tone::Danger,
                     _ => Tone::Warning,
                 };
-                app.toast(tone, format!("Retest {}: {}", rt.verdict, rt.summary));
+                let words = model::verdict_words(&rt.verdict);
+                app.toast(tone, format!("Retest: {words}. {}", rt.summary));
                 reload(app);
             }
             Err(e) => app.toast(Tone::Danger, format!("Retest failed: {e}")),
@@ -943,7 +944,7 @@ fn due_words(issue: &IssueRow, sla: &SlaPolicy, now: i64) -> Option<String> {
 fn verdict_tone(verdict: &str) -> Tone {
     match verdict {
         "fixed" => Tone::Success,
-        "reproduced" => Tone::Danger,
+        "still_vulnerable" => Tone::Danger,
         _ => Tone::Warning,
     }
 }

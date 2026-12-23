@@ -2245,6 +2245,7 @@ mod tests {
         resp_headers.push("Set-Cookie", "sid=secret_session");
 
         store.record_traffic(&TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1_700_000_000_000,
             method: "GET".to_string(),
@@ -2264,6 +2265,7 @@ mod tests {
 
         let post_req_hash = blobs.put(br#"{"amount":99}"#, &domain::blobs::pin())?;
         store.record_traffic(&TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1_700_000_001_000,
             method: "POST".to_string(),

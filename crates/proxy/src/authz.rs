@@ -770,7 +770,7 @@ const RETURN_PARAMS: &[&str] = &[
 ];
 
 /// Whether a redirect from `from` to `location` sends the caller to sign in.
-fn is_login_redirect(from: &str, location: &str) -> bool {
+pub fn is_login_redirect(from: &str, location: &str) -> bool {
     let Ok(from) = Url::parse(from) else {
         return false;
     };
@@ -881,6 +881,7 @@ pub async fn check_authorization(
     ctx: AttackContext<'_>,
     control: &AttackControl,
 ) -> Result<Option<AuthzResult>, ReplayError> {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Authz);
     if !(200..300).contains(&original.status) || !config.allows_method(&original.request.method) {
         return Ok(None);
     }
@@ -966,8 +967,10 @@ pub async fn check_authorization(
         if let Some(identity) = identity {
             with_identity(&mut req, identity);
         }
-        if let Some(host) = &host {
-            ctx.pacer.acquire(host).await;
+        if let Some(host) = &host
+            && !control.paced(ctx.pacer, host).await
+        {
+            break;
         }
         let options = ReplayOptions {
             blobs: ctx.blobs,
@@ -978,7 +981,10 @@ pub async fn check_authorization(
             actor_label: "authz",
             ..ReplayOptions::default()
         };
-        let resp = match replay_with_options(&req, ctx.policy, ctx.store, options).await {
+        let resp = match control
+            .in_flight(replay_with_options(&req, ctx.policy, ctx.store, options))
+            .await
+        {
             Ok(resp) => resp,
             Err(ReplayError::Vault(_)) if identity.is_none() => {
                 variants.push(not_sent(

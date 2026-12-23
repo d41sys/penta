@@ -14,12 +14,12 @@ use agent::{
     owasp_top10_for_cwe, owasp_top10_for_vuln_class,
 };
 use domain::{
-    BlobStore, CoverageEntryRecord, ExportRedactor, FindingAttachment, FindingEvidenceRecord,
-    FindingLane, FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, LinkedReport,
-    PassiveAlertRecord, PdfReport, Screenshots, SlaPolicy, WorkspaceStore, enrich_findings,
-    export_executive_report_html_linked, export_findings_csv, export_findings_json,
-    export_findings_markdown_linked, export_findings_sarif, export_workspace_attestation,
-    export_workspace_pdf, finding_is_open, redact_enriched_findings,
+    AttackCheck, BlobStore, ControlCheck, CoverageEntryRecord, ExportRedactor, FindingAttachment,
+    FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord, FindingTriageRecord,
+    HeaderList, LinkedReport, PassiveAlertRecord, PdfReport, RetestVerdict, Screenshots, SlaPolicy,
+    WorkspaceStore, enrich_findings, export_executive_report_html_linked, export_findings_csv,
+    export_findings_json, export_findings_markdown_linked, export_findings_sarif,
+    export_workspace_attestation, export_workspace_pdf, finding_is_open, redact_enriched_findings,
 };
 use protect::SecretScanner;
 use protect::screenshot::ScreenshotSanitizer;
@@ -246,6 +246,8 @@ pub struct IssueRow {
     pub lane: FindingLane,
     /// When it was closed: `None` while open, or when no close time is on record.
     pub closed_at_ms: Option<i64>,
+    /// When a retest last brought it back from closed.
+    pub reopened_at_ms: Option<i64>,
 }
 
 impl IssueRow {
@@ -670,6 +672,9 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 screenshots: screenshots.remove(&finding.id).unwrap_or_default(),
                 lane,
                 closed_at_ms,
+                reopened_at_ms: store
+                    .finding_reopened_at(&finding.id)
+                    .map_err(|e| e.to_string())?,
                 finding,
                 triage_state,
                 poe_level,
@@ -1008,34 +1013,33 @@ fn extract_curl_method(poc: &str) -> Option<String> {
     None
 }
 
-/// Classify a finding retest HTTP response into `reproduced`, `fixed`, or `inconclusive`.
-pub fn classify_retest_status(
+/// A retest verdict in plain words; a word History does not know is shown as it is.
+pub fn verdict_words(verdict: &str) -> &str {
+    RetestVerdict::parse(verdict).map_or(verdict, |known| known.words())
+}
+
+/// The verdict of a retest of a finding with no control request: it can say the server did
+/// not answer, and otherwise nothing.
+pub fn judge_unchecked(
     status_code: u16,
     body_len: usize,
     duration_ms: u64,
-) -> (&'static str, String) {
-    if status_code == 429 || status_code >= 500 {
-        (
-            "inconclusive",
-            format!(
-                "Retest returned HTTP {status_code} ({body_len} bytes in {duration_ms} ms) — transient or server error, verdict inconclusive."
-            ),
-        )
-    } else if status_code >= 400 {
-        (
-            "fixed",
-            format!(
-                "Retest returned HTTP {status_code} ({body_len} bytes in {duration_ms} ms) — vulnerability no longer reproduces."
-            ),
-        )
+) -> (RetestVerdict, String) {
+    let attack = if status_code == 429 || status_code >= 500 {
+        AttackCheck::ExecutionFailed
     } else {
-        (
-            "reproduced",
-            format!(
-                "Retest still succeeded with HTTP {status_code} ({body_len} bytes in {duration_ms} ms)."
-            ),
-        )
-    }
+        AttackCheck::Ambiguous
+    };
+    let verdict = RetestVerdict::judge(ControlCheck::NotConfigured, Some(attack));
+    let summary = format!(
+        "HTTP {status_code}, {body_len} bytes in {duration_ms} ms. This finding has no control \
+         request, so a status cannot show whether it is fixed."
+    );
+    let summary = match verdict.next_step() {
+        Some(step) => format!("{summary} {step}"),
+        None => summary,
+    };
+    (verdict, summary)
 }
 
 /// Build a redacted JSON evidence blob from a replay response.

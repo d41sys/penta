@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use policy::WorkspaceRoot;
+use weft::kit::{Button, ButtonSize, ButtonVariant};
 use weft::{Align, Builtin, Cx, El, Proxy, el, icon, row};
 
 use crate::App;
@@ -233,6 +234,19 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
     };
     let mut left_items: Vec<El<App>> = Vec::new();
     let mut right_items: Vec<El<App>> = Vec::new();
+    // Always there, and not a segment the layout can drop: it ends everything Penta is doing.
+    right_items.push(
+        Button::new("shell-footer-stop-all", cx.text("shell.footer.stop_all"))
+            .icon(Builtin::Stop)
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Compact)
+            .on_press(|app: &mut App, _| super::stop::stop_everything(app))
+            .build(cx)
+            .tooltip(cx.text("shell.footer.stop_all_tooltip"))
+            .shrink(0.0)
+            // As tall as the bar, so it never reaches into the pane above.
+            .h(BAR_H),
+    );
     // Not a segment the layout can drop: requests are going to targets while this shows.
     if app.host.as_ref().is_some_and(|h| h.authz.is_on()) {
         let ink = t.colors.warning;

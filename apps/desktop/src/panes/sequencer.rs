@@ -782,7 +782,10 @@ fn start_capture(app: &mut App) {
     let headless = app.headless();
     let delay = Duration::from_millis(delay_ms);
     let task_host = Arc::clone(&host);
+    let work = policy::stop::begin(policy::stop::WorkKind::Replay);
+    work.sets(Arc::clone(&stop));
     let task = async move {
+        let _work = work;
         let host = task_host;
         let target_host = pace_host(&request.url);
         let mut sent = 0usize;
@@ -807,6 +810,10 @@ fn start_capture(app: &mut App) {
             let pacer = host.pacer.lock().await.clone();
             if let Some(h) = &target_host {
                 pacer.acquire(h).await;
+            }
+            if stop.load(Ordering::Relaxed) {
+                stopped = true;
+                break;
             }
             let outcome = replay_with_options(
                 &request,

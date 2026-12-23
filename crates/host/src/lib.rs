@@ -3,6 +3,7 @@
 
 pub mod ipc;
 pub mod registry;
+pub mod stop;
 
 pub use ipc::{
     DaemonRequest, DaemonResponse, IpcError, MAX_IPC_FRAME_BYTES, decode_request, encode_response,
@@ -34,6 +35,14 @@ impl HostController {
     /// Handle a single [`HostCommand`] and return a structured [`DaemonResponse`].
     pub fn handle_command(&mut self, id: u64, cmd: HostCommand) -> DaemonResponse {
         match cmd {
+            // Waits for work to end, so whoever serves the connection answers it ([`stop`]).
+            HostCommand::GlobalStop => DaemonResponse {
+                api_version: PROTOCOL_API_VERSION,
+                id,
+                ok: false,
+                event: None,
+                error: Some("this host cannot stop work".to_string()),
+            },
             HostCommand::Ping => DaemonResponse {
                 api_version: PROTOCOL_API_VERSION,
                 id,

@@ -128,7 +128,8 @@ pub use tabletop::{
 };
 pub use verifier::{
     DismissalReason, FindingStage, Observation, Oracle, PocProof, PocRequest, ProofLevel,
-    ProofReport, ProxyRoute, VerifyError, run_proof, send_once, verify_fix,
+    ProofReport, ProxyRoute, RecordedControl, RetestCheck, RetestReport, VerifyError, run_proof,
+    run_retest, send_once,
 };
 pub use workbench_settings::{
     AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
@@ -152,6 +153,7 @@ mod tests {
         control_host: &str,
     ) -> Result<i64, Box<dyn std::error::Error>> {
         let evidence = domain::TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "GET".to_string(),

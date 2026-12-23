@@ -55,7 +55,7 @@ const BUILTIN_SKILLS: &[(&str, &str, &str, &str, &str)] = &[
         "Finding Retest & Remediation Verification",
         "Re-verify remediated issues without overwriting original proof-of-concept evidence.",
         "Verification",
-        "# Finding Retest & Remediation Verification\n\n## Objective\nConfirm whether a previously verified finding is still reproduced or fixed after patching.\n\n## Checklist\n1. Open the finding in **Findings** and review the original PoC and expected behavior.\n2. Click **Retest** to replay the scoped check and record a `reproduced`, `fixed`, or `inconclusive` verdict.\n3. Export the updated Markdown or SARIF 2.1.0 report with retest history.\n",
+        "# Finding Retest & Remediation Verification\n\n## Objective\nConfirm whether a previously verified finding is still vulnerable or fixed after patching.\n\n## Checklist\n1. Open the finding in **Findings** and review the original PoC and expected behavior.\n2. Click **Retest** to replay the scoped check and record a `still_vulnerable`, `fixed`, `inconclusive`, `auth_failed` or `execution_failed` verdict.\n3. Export the updated Markdown or SARIF 2.1.0 report with retest history.\n",
     ),
 ];
 

@@ -471,6 +471,7 @@ mod tests {
             std::env::temp_dir().join(format!("penta-organizer-purge-{}", std::process::id()));
         let blobs = crate::blobs::BlobStore::open(&blob_dir)?;
         let traffic_id = store.record_traffic(&TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "POST".into(),

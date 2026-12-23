@@ -589,8 +589,13 @@ pub(super) fn start(app: &mut App, kind: RunKind) {
     });
     let budget = st.budget.clone();
     let held = budget.clone();
+    let work = policy::stop::begin(policy::stop::WorkKind::Workflow);
+    work.sets(Arc::clone(&stop));
     app.spawn(
-        async move { execute(ids, budget, stop).await },
+        async move {
+            let _work = work;
+            execute(ids, budget, stop).await
+        },
         move |app, _, result| finish(app, kind, held, result),
     );
 }

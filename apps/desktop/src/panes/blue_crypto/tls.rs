@@ -156,7 +156,7 @@ pub(super) fn assess(app: &mut App) {
     tls.busy = true;
     tls.error = None;
     app.spawn(
-        async move {
+        crate::host::stoppable(policy::stop::WorkKind::Analysis, async move {
             let policy = host.scope.lock().await.clone();
             let pacer = host.pacer.lock().await.clone();
             let assessed = proxy::assess_tls(&host_name, port, &policy, &pacer)
@@ -170,7 +170,7 @@ pub(super) fn assess(app: &mut App) {
             .await
             .map_err(|e| e.to_string())??;
             Ok::<_, String>(Done { history, assessed })
-        },
+        }),
         |app, _, result| {
             let tls = &mut app.blue_crypto.tls;
             tls.busy = false;

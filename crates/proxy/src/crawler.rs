@@ -303,6 +303,7 @@ pub async fn crawl_targets(
     config: &CrawlConfig,
     options: &CrawlOptions,
 ) -> Result<CrawlReport, CrawlError> {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Crawl);
     let cfg = config.clamped();
     let resolver =
         PinnedResolver::from_system().map_err(|e| CrawlError::ResolverInit(e.to_string()))?;
@@ -770,7 +771,14 @@ impl<'a> CrawlState<'a> {
         };
 
         if let Some(ref pacer) = self.options.pacer {
-            pacer.acquire(&host_key).await;
+            match &self.options.control {
+                Some(control) => {
+                    if !control.paced(pacer, &host_key).await {
+                        return FetchOutcome::Failed;
+                    }
+                }
+                None => pacer.acquire(&host_key).await,
+            }
         }
 
         let mut req_headers: HeaderList = [("User-Agent", DEFAULT_CRAWLER_USER_AGENT)]
@@ -800,7 +808,18 @@ impl<'a> CrawlState<'a> {
 
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + timeout;
-        let send_result = tokio::time::timeout_at(deadline, req_builder.send()).await;
+        let control = self.options.control.clone();
+        let stopped = async {
+            match &control {
+                Some(control) => control.stopped().await,
+                None => std::future::pending().await,
+            }
+        };
+        let send_result = tokio::select! {
+            biased;
+            () = stopped => return FetchOutcome::Failed,
+            sent = tokio::time::timeout_at(deadline, req_builder.send()) => sent,
+        };
 
         let mut resp = match send_result {
             Ok(Ok(r)) => r,

@@ -631,7 +631,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
         store.upsert_finding(&finding("a"))?;
-        store.record_finding_retest("a", 1_000, "reproduced", Some(200), "still 200", None)?;
+        store.record_finding_retest(
+            "a",
+            1_000,
+            "still_vulnerable",
+            Some(200),
+            "still 200",
+            None,
+        )?;
         assert_eq!(lane_of(&store, "a")?, (FindingLane::Exploited, None));
 
         store.record_finding_retest("a", 2_000, "fixed", Some(403), "now 403", Some("blob"))?;
@@ -645,7 +652,7 @@ mod tests {
         assert_eq!(store.get_finding("a")?.ok_or("a")?.status, "fixed");
 
         // A regression reopens it.
-        store.record_finding_retest("a", 3_000, "reproduced", Some(200), "back", None)?;
+        store.record_finding_retest("a", 3_000, "still_vulnerable", Some(200), "back", None)?;
         assert_eq!(lane_of(&store, "a")?.1, None);
         let triage = store
             .list_finding_triages()?

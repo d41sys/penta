@@ -88,10 +88,11 @@ fn sarif_2_1_0_emits_taxonomies_relationships_taxa_metadata_rank_and_code_flows(
             id: 5,
             finding_id: "F-1".to_string(),
             timestamp_ms: 3_000,
-            verdict: "reproduced".to_string(),
+            verdict: "still_vulnerable".to_string(),
             status_code: Some(500),
             summary: "Still injectable after partial filter".to_string(),
             evidence_blob_hash: None,
+            given_by: String::new(),
         }],
     };
 
@@ -218,7 +219,7 @@ fn sarif_2_1_0_emits_taxonomies_relationships_taxa_metadata_rank_and_code_flows(
     assert!(
         tf_locs[2]["location"]["message"]["text"]
             .as_str()
-            .is_some_and(|m| m.contains("reproduced") && m.contains("HTTP 500"))
+            .is_some_and(|m| m.contains("still_vulnerable") && m.contains("HTTP 500"))
     );
 
     // Finding without evidence or retests omits codeFlows
@@ -570,6 +571,7 @@ fn csv_escape_and_export_neutralize_owasp_cwe_1236_formula_injection() {
             status_code: Some(403),
             summary: "Blocked after fix".to_string(),
             evidence_blob_hash: None,
+            given_by: String::new(),
         }],
     };
     let sarif: Value = export_findings_sarif_value(&[unclassified]);

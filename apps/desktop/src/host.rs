@@ -85,6 +85,8 @@ pub struct Host {
     pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
     pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtySession>>>,
     pub(crate) authz: Arc<LiveAuthz>,
+    /// Turns this workspace's live authorization checks off, and saves that, at a stop.
+    _stop: policy::stop::HookGuard,
     /// This workspace's scan tasks: another workspace never lists or controls them.
     pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
 }
@@ -195,7 +197,9 @@ impl Host {
         llm_breakers.load_from_store(&store);
         let noise = load_noise_profile(&store);
         let authz = Arc::new(LiveAuthz::new(crate::panes::authz::saved_live(&store)));
+        let stop = pause_live_authz_at_stop(store.clone(), Arc::clone(&authz));
         let host = Host {
+            _stop: stop,
             runtime,
             name,
             folder: folder.to_path_buf(),
@@ -542,7 +546,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
-        async move {
+        stoppable(policy::stop::WorkKind::Replay, async move {
             let mut request = request;
             let unapplied = unapplied_routing(&store)?;
             if !unapplied.is_empty() {
@@ -587,8 +591,35 @@ impl Host {
             )
             .await
             .map_err(|e| e.to_string())
-        }
+        })
     }
+}
+
+/// What a Global Stop means for the saved live checks: off until a person turns them on.
+fn pause_live_authz_at_stop(
+    store: WorkspaceStore,
+    authz: Arc<LiveAuthz>,
+) -> policy::stop::HookGuard {
+    policy::stop::on_stop(move || {
+        authz.set(false);
+        match store.pause_live_authz(now_ms()) {
+            Ok(false) => Vec::new(),
+            Ok(true) => {
+                vec![policy::stop::NOTE_AUTHZ_OFF.to_string()]
+            }
+            Err(e) => vec![format!("{}{e}", policy::stop::NOTE_AUTHZ_UNSAVED)],
+        }
+    })
+}
+
+/// Run `job`, which sends or starts something, so that a Global Stop drops it. It counts as
+/// running from this call.
+pub(crate) fn stoppable<T>(
+    kind: policy::stop::WorkKind,
+    job: impl Future<Output = Result<T, String>>,
+) -> impl Future<Output = Result<T, String>> {
+    let job = policy::stop::run(kind, job);
+    async move { job.await.map_err(|stopped| stopped.to_string())? }
 }
 
 /// How [`Host::replay`] sends: which redirects it follows, whether cookies set on the way are

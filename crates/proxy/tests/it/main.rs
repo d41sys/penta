@@ -3,6 +3,8 @@
 mod abuse_control_lab;
 mod active_audit;
 mod alerts_import_enrich;
+#[path = "../../../policy/tests/it/alone.rs"]
+mod alone;
 mod api_and_graphql_audit;
 mod api_scan;
 mod audit_cache_ssti;
@@ -16,6 +18,7 @@ mod content_discovery;
 mod crawler_discovery;
 mod custom_checks;
 mod desync_race;
+mod global_stop;
 mod http2_invisible;
 mod http2_replay;
 mod intercept_flow;

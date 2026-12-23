@@ -282,6 +282,7 @@ mod tests {
 
     fn traffic() -> TrafficRecord {
         TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "GET".to_string(),

@@ -8,6 +8,7 @@ use super::EnrichedFinding;
 use super::pdf::{capitalised, utc_minute};
 use crate::store::{
     CoverageEntryRecord, FindingLane, TestedSystem, finding_is_open, finding_is_resolved,
+    given_by_words,
 };
 
 /// What the attestation report is built from. `findings` must already be redacted.
@@ -187,8 +188,10 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
             .map_or_else(
                 || "Not retested".to_string(),
                 |r| {
+                    let by = given_by_words(&r.given_by)
+                        .map_or_else(String::new, |by| format!(", {by}"));
                     format!(
-                        "{} on {}",
+                        "{} on {}{by}",
                         capitalised(&r.verdict),
                         utc_minute(r.timestamp_ms)
                     )
@@ -258,6 +261,7 @@ mod tests {
                 status_code: Some(403),
                 summary: "now 403".to_string(),
                 evidence_blob_hash: None,
+                given_by: String::new(),
             }],
         };
         let systems = [TestedSystem {

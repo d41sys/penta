@@ -786,8 +786,9 @@ impl Scan<'_, '_> {
         if let Some(host) = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
+            && !self.control.paced(self.ctx.pacer, &host).await
         {
-            self.ctx.pacer.acquire(&host).await;
+            return None;
         }
         self.sent += 1;
         let replay = ReplayRequest {
@@ -802,15 +803,23 @@ impl Scan<'_, '_> {
             tool_source: ToolSource::Scanner,
             ..ReplayOptions::default()
         };
-        let resp =
-            match replay_with_options(&replay, self.ctx.policy, self.ctx.store, options).await {
-                Ok(resp) => resp,
-                Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
-                    self.halted = Some(err.to_string());
-                    return None;
-                }
-                Err(_) => return None,
-            };
+        let resp = match self
+            .control
+            .in_flight(replay_with_options(
+                &replay,
+                self.ctx.policy,
+                self.ctx.store,
+                options,
+            ))
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+                self.halted = Some(err.to_string());
+                return None;
+            }
+            Err(_) => return None,
+        };
         if let Some(host) = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
@@ -1616,6 +1625,7 @@ pub async fn test_custom_check(
     ctx: AttackContext<'_>,
     control: &AttackControl,
 ) -> CustomCheckTestReport {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut report = CustomCheckTestReport::default();
     if tpl.active.is_none() {
         report.error =
@@ -1764,6 +1774,7 @@ pub async fn run_active_audit<F>(
 where
     F: FnMut(AuditEvent),
 {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut report = AuditReport {
         items_total: requests.len(),
         ..AuditReport::default()

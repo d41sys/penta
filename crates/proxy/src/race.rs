@@ -106,6 +106,23 @@ pub async fn run_race_burst_with_config(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<RaceBurstReport, ReplayError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        run_race_burst_with_config_now(req, concurrency, config, policy, store, blobs, bus),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
+}
+
+async fn run_race_burst_with_config_now(
+    req: &ReplayRequest,
+    concurrency: usize,
+    config: &RaceConfig,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<RaceBurstReport, ReplayError> {
     if !(2..=MAX_RACE_CONCURRENCY).contains(&concurrency) {
         return Err(ReplayError::PolicyDenied(format!(
             "invalid race concurrency {concurrency}: must be between 2 and {MAX_RACE_CONCURRENCY}"
@@ -303,6 +320,22 @@ pub async fn probe_workflow_step_skip(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<StepSkipOutcome, ReplayError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        probe_workflow_step_skip_now(journey, target_step_idx, policy, store, blobs, bus),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
+}
+
+async fn probe_workflow_step_skip_now(
+    journey: &AppFlowJourney,
+    target_step_idx: usize,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<StepSkipOutcome, ReplayError> {
     let step = journey.steps.get(target_step_idx).ok_or_else(|| {
         ReplayError::InvalidUrl(
             journey.name.clone(),
@@ -359,6 +392,23 @@ pub struct LastByteRaceReport {
 /// Every request is scope-checked as an active action, and every exchange is recorded.
 /// Connections tunnel through the upstream proxy `routing` picks for their origin.
 pub async fn run_last_byte_race(
+    requests: &[ReplayRequest],
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+    routing: Option<&ListenerRouting>,
+    timeout: Duration,
+) -> Result<LastByteRaceReport, ReplayError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        run_last_byte_race_now(requests, policy, store, blobs, bus, routing, timeout),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
+}
+
+async fn run_last_byte_race_now(
     requests: &[ReplayRequest],
     policy: &ScopePolicy,
     store: &WorkspaceStore,

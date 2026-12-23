@@ -95,6 +95,7 @@ enum Run {
     RequestNote,
     FindingNote,
     WorkspaceNote,
+    StopAll,
     Tool(Tool),
     /// A row that is already what is open: it only closes the palette.
     Stay,
@@ -561,6 +562,16 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
     out.push(
         Entry::new(
             Scope::Commands,
+            "stop-all",
+            cx.text("shell.footer.stop_all_tooltip"),
+            Builtin::Stop.icon(),
+            Run::StopAll,
+        )
+        .keywords(["stop", "cancel", "halt", "abort", "panic", "kill"]),
+    );
+    out.push(
+        Entry::new(
+            Scope::Commands,
             "note-new",
             cx.text("shell.palette.new_note"),
             Builtin::PenLine.icon(),
@@ -841,6 +852,7 @@ impl App {
         match run {
             Run::Pane(p) => self.open_pane(act, p),
             Run::Files => self.toggle_files_panel(act),
+            Run::StopAll => super::stop::stop_everything(self),
             Run::RequestNote => match self.history.selected() {
                 Some(id) => {
                     crate::panes::note::open_for(self, act, crate::panes::note::Attach::Request(id))

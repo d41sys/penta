@@ -6,10 +6,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use agent::{ProxyRoute, RetestCheck, run_retest};
 use domain::{
-    CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord,
-    HeaderList, LinkedReport, PassiveAlertRecord, ReportFormat, SlaPolicy, TrafficRecord,
-    TrafficScheme,
+    CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestInput,
+    FindingRetestRecord, HeaderList, LinkedReport, PassiveAlertRecord, ReportFormat, RetestVerdict,
+    SlaPolicy, TrafficRecord, TrafficScheme, VerdictBy,
 };
 use protect::SecretScanner;
 use protect::screenshot::write_markdown_report;
@@ -17,11 +18,11 @@ use proxy::{ReplayError, ReplayRequest, replay_request_with_vault};
 
 use super::model::{
     ExportFormat, IssueRow, RedactedExport, ReportContent, ScannerRedactor, TRIAGE_STATES,
-    bind_evidence_in_store, build_retest_evidence_blob, classify_retest_status, load_issue_rows,
+    bind_evidence_in_store, build_retest_evidence_blob, judge_unchecked, load_issue_rows,
     origin_of, poc_request, promote_passive_alert_in_store, render_redacted_export, retest_request,
     upsert_finding_triage_preserving_fingerprint, validated_report_path,
 };
-use crate::host::{Host, now_ms};
+use crate::host::{Host, now_ms, stoppable};
 
 /// All datasets displayed across the Findings pane tabs.
 #[derive(Clone, Debug, Default)]
@@ -42,6 +43,25 @@ pub enum SaveOutcome {
     Saved(FindingRecord),
     /// The finding is stored; its triage state, PoE level and note are not (the error says why).
     TriageNotSaved(FindingRecord, String),
+}
+
+/// What one retest found, ready to record.
+struct RetestRun {
+    verdict: RetestVerdict,
+    status_code: Option<u16>,
+    summary: String,
+    evidence: Option<Vec<u8>>,
+}
+
+impl RetestRun {
+    fn not_sent(why: &str) -> Self {
+        Self {
+            verdict: RetestVerdict::ExecutionFailed,
+            status_code: None,
+            summary: format!("The request got no answer, so nothing was tested: {why}"),
+            evidence: None,
+        }
+    }
 }
 
 impl Host {
@@ -220,7 +240,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
-        async move {
+        stoppable(policy::stop::WorkKind::Retest, async move {
             let finding = store
                 .list_findings()
                 .map_err(|e| e.to_string())?
@@ -228,124 +248,165 @@ impl Host {
                 .find(|f| f.id == finding_id)
                 .ok_or_else(|| format!("Finding '{finding_id}' not found."))?;
 
-            let mut headers = HeaderList::new();
-            let mut body = Vec::new();
-            let mut fallback_req: Option<(String, String)> = None;
-            let mut recorded_origin = None;
-
-            if let Some(tid) = finding.traffic_id
-                && let Ok(Some(traffic)) = store.get_traffic_by_id(tid)
-            {
-                headers = HeaderList::from_json(&traffic.request_headers_json)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|(k, _)| {
-                        !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("content-length")
-                    })
-                    .collect();
-                body = traffic
-                    .request_blob_hash
-                    .as_deref()
-                    .and_then(|h| blobs.get(h).ok())
-                    .unwrap_or_default();
-                let scheme = match traffic.scheme {
-                    TrafficScheme::Https => "https",
-                    TrafficScheme::Http => "http",
-                    TrafficScheme::Unknown if traffic.host.ends_with(":443") => "https",
-                    TrafficScheme::Unknown => "http",
-                };
-                if !traffic.host.trim().is_empty() {
-                    let url = format!("{scheme}://{}{}", traffic.host, traffic.path);
-                    recorded_origin = origin_of(&url);
-                    fallback_req = Some((traffic.method.clone(), url));
-                }
-            }
-
-            let from_poc = match finding.poc_script.as_deref() {
-                Some(poc) => poc_request(poc)?,
-                None => None,
-            };
-            let (method, url) = from_poc.or(fallback_req).ok_or_else(|| {
-                "Finding has neither a replayable HTTP PoC URL nor a recorded proof exchange."
-                    .to_string()
-            })?;
-
-            // The recorded credentials go only where they were recorded: a PoC that names
-            // another address gets the request without them.
-            let sent = retest_request(recorded_origin.as_ref(), &url, headers, body)?;
-            let left_out = sent.left_out;
-            let policy = scope.lock().await.for_operator();
-            let req = ReplayRequest {
-                method,
-                url: sent.url,
-                headers: sent.headers,
-                body: sent.body,
-            };
-            let ts = now_ms();
-            let (verdict, status_code, mut summary, evidence_bytes) =
-                match replay_request_with_vault(
-                    &req,
-                    &policy,
-                    &store,
-                    Some(&blobs),
-                    Some(&bus),
-                    Some(&vault),
-                    "operator",
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        let (verdict_str, summary_str) = classify_retest_status(
-                            resp.status_code,
-                            resp.body_utf8.len(),
-                            resp.duration_ms,
-                        );
-                        (
-                            verdict_str.to_string(),
-                            Some(resp.status_code),
-                            summary_str,
-                            Some(build_retest_evidence_blob(&resp)),
-                        )
+            let saved = store
+                .finding_retest_check(&finding_id)
+                .map_err(|e| e.to_string())?;
+            let run = match saved {
+                Some(spec) => {
+                    let check: RetestCheck = serde_json::from_str(&spec)
+                        .map_err(|e| format!("The saved check cannot be read: {e}"))?;
+                    let policy = scope.lock().await.for_operator();
+                    let route = ProxyRoute::History {
+                        store: &store,
+                        blobs: Some(&blobs),
+                    };
+                    let report = run_retest(&policy, &check, Some(route), Some(&vault)).await;
+                    RetestRun {
+                        verdict: report.verdict,
+                        status_code: report.status_code(),
+                        evidence: Some(report.evidence_json()),
+                        summary: report.summary,
                     }
-                    // Nothing was tested, so there is no verdict to record.
-                    Err(err @ ReplayError::Vault(_)) => return Err(err.to_string()),
-                    Err(err) => (
-                        "inconclusive".to_string(),
-                        None,
-                        format!("Retest inconclusive: {err}"),
-                        None,
-                    ),
-                };
+                }
+                None => {
+                    let mut headers = HeaderList::new();
+                    let mut body = Vec::new();
+                    let mut fallback_req: Option<(String, String)> = None;
+                    let mut recorded_origin = None;
+                    let mut unsendable = None;
 
-            if let Some(words) = left_out {
-                summary = format!("{summary} {words}");
-            }
+                    if let Some(tid) = finding.traffic_id
+                        && let Ok(Some(traffic)) = store.get_traffic_by_id(tid)
+                    {
+                        let recorded = HeaderList::from_json(&traffic.request_headers_json)
+                            .unwrap_or_default();
+                        // Rows from before a lost body was noted still say how long it was.
+                        let body_lost = traffic.request_body_missing
+                            || traffic.request_blob_hash.is_none()
+                                && recorded
+                                    .get("content-length")
+                                    .is_some_and(|length| length.trim() != "0");
+                        headers = recorded
+                            .into_iter()
+                            .filter(|(k, _)| {
+                                !k.eq_ignore_ascii_case("host")
+                                    && !k.eq_ignore_ascii_case("content-length")
+                            })
+                            .collect();
+                        // A request without its body is another request: it is not sent.
+                        if body_lost {
+                            unsendable = Some("History does not hold its body".to_string());
+                        } else if let Some(hash) = traffic.request_blob_hash.as_deref() {
+                            match blobs.get(hash) {
+                                Ok(stored) => body = stored,
+                                Err(err) => unsendable = Some(format!("its body is gone: {err}")),
+                            }
+                        }
+                        let scheme = match traffic.scheme {
+                            TrafficScheme::Https => "https",
+                            TrafficScheme::Http => "http",
+                            TrafficScheme::Unknown if traffic.host.ends_with(":443") => "https",
+                            TrafficScheme::Unknown => "http",
+                        };
+                        if !traffic.host.trim().is_empty() {
+                            let url = format!("{scheme}://{}{}", traffic.host, traffic.path);
+                            recorded_origin = origin_of(&url);
+                            fallback_req = Some((traffic.method.clone(), url));
+                        }
+                    }
+
+                    let from_poc = match finding.poc_script.as_deref() {
+                        Some(poc) => poc_request(poc)?,
+                        None => None,
+                    };
+                    let (method, url) = from_poc.or(fallback_req).ok_or_else(|| {
+                        "Finding has neither a replayable HTTP PoC URL nor a recorded proof exchange."
+                            .to_string()
+                    })?;
+
+                    // The recorded credentials go only where they were recorded: a PoC that
+                    // names another address gets the request without them.
+                    let sent = retest_request(recorded_origin.as_ref(), &url, headers, body)?;
+                    let left_out = sent.left_out;
+                    let policy = scope.lock().await.for_operator();
+                    let req = ReplayRequest {
+                        method,
+                        url: sent.url,
+                        headers: sent.headers,
+                        body: sent.body,
+                    };
+                    let mut run = match unsendable {
+                        Some(why) => RetestRun::not_sent(&why),
+                        None => match replay_request_with_vault(
+                            &req,
+                            &policy,
+                            &store,
+                            Some(&blobs),
+                            Some(&bus),
+                            Some(&vault),
+                            "operator",
+                        )
+                        .await
+                        {
+                            Ok(resp) => {
+                                let (verdict, summary) = judge_unchecked(
+                                    resp.status_code,
+                                    resp.body_utf8.len(),
+                                    resp.duration_ms,
+                                );
+                                RetestRun {
+                                    verdict,
+                                    status_code: Some(resp.status_code),
+                                    evidence: Some(build_retest_evidence_blob(&resp)),
+                                    summary,
+                                }
+                            }
+                            // Nothing was tested, so there is no verdict to record.
+                            Err(err @ ReplayError::Vault(_)) => return Err(err.to_string()),
+                            Err(err) => RetestRun::not_sent(&err.to_string()),
+                        },
+                    };
+                    if let Some(words) = left_out {
+                        run.summary = format!("{} {words}", run.summary);
+                    }
+                    run
+                }
+            };
+
+            let ts = now_ms();
             // Pinned from writing the evidence until the retest row names it.
             let pin = domain::blobs::pin();
-            let evidence_blob_hash = evidence_bytes
+            let evidence_blob_hash = run
+                .evidence
                 .map(|bytes| blobs.put(&bytes, &pin))
                 .transpose()
                 .map_err(|e| format!("retest evidence not stored: {e}"))?;
-            let recorded = store.record_finding_retest(
-                &finding_id,
-                ts,
-                &verdict,
-                status_code,
-                &summary,
-                evidence_blob_hash.as_deref(),
+            let verdict = run.verdict.as_str().to_string();
+            let recorded = store.record_finding_retest_with_events(
+                &FindingRetestInput {
+                    finding_id: &finding_id,
+                    timestamp_ms: ts,
+                    verdict: &verdict,
+                    status_code: run.status_code,
+                    summary: &run.summary,
+                    evidence_blob_hash: evidence_blob_hash.as_deref(),
+                    given_by: VerdictBy::Run,
+                },
+                None,
             );
             drop(pin);
-            let row_id = recorded.map_err(|e| e.to_string())?;
+            let row_id = recorded.map_err(|e| e.to_string())?.retest_id;
             Ok(FindingRetestRecord {
                 id: row_id,
                 finding_id,
                 timestamp_ms: ts,
                 verdict,
-                status_code,
-                summary,
+                status_code: run.status_code,
+                summary: run.summary,
                 evidence_blob_hash,
+                given_by: VerdictBy::Run.as_str().to_string(),
             })
-        }
+        })
     }
 
     /// Promote a passive alert to a finding with triage & evidence binding.

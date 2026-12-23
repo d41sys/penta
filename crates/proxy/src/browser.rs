@@ -359,6 +359,8 @@ fn nonce() -> u128 {
 
 /// A running headless browser; killed when dropped.
 pub struct Browser {
+    /// Before `_child`: dropped while it is still unreaped, so its whole group is ended.
+    watch: policy::stop::GroupWatch,
     _child: tokio::process::Child,
     cdp: Cdp,
     via_penta_proxy: bool,
@@ -381,7 +383,8 @@ impl Browser {
         std::fs::create_dir_all(profile_dir).map_err(|e| BrowserError::Launch(e.to_string()))?;
         let port_file = profile_dir.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
-        let child = tokio::process::Command::new(executable)
+        let mut command = tokio::process::Command::new(executable);
+        command
             .arg("--headless=new")
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -401,10 +404,12 @@ impl Browser {
             .arg("about:blank")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
+            .stderr(std::process::Stdio::null());
+        policy::stop::own_group(&mut command);
+        let child = command
             .spawn()
             .map_err(|e| BrowserError::Launch(format!("{}: {e}", executable.display())))?;
+        let watch = policy::stop::watch_group(child.id(), policy::stop::WorkKind::Browser);
         let deadline = Instant::now() + Duration::from_secs(20);
         let (port, path) = loop {
             if let Ok(text) = std::fs::read_to_string(&port_file) {
@@ -415,6 +420,9 @@ impl Browser {
                 ) {
                     break (port, path.trim().to_string());
                 }
+            }
+            if watch.is_stopped() {
+                return Err(BrowserError::Launch(policy::stop::Stopped.to_string()));
             }
             if Instant::now() > deadline {
                 return Err(BrowserError::Launch(
@@ -432,6 +440,7 @@ impl Browser {
         )
         .await?;
         Ok(Self {
+            watch,
             _child: child,
             cdp,
             via_penta_proxy: false,
@@ -496,6 +505,7 @@ impl Drop for OfflineRenderer {
     /// The fallback when [`OfflineRenderer::close`] was not awaited: kill the browser and clear
     /// its profile off the async runtime.
     fn drop(&mut self) {
+        self.browser.watch.end();
         let _ = self.browser._child.start_kill();
         let profile = std::mem::take(&mut self.profile);
         if !profile.as_os_str().is_empty() {
@@ -586,6 +596,7 @@ impl OfflineRenderer {
     /// Kill the browser and wait for it to exit.
     async fn stop(&mut self) {
         self.stopped = true;
+        self.browser.watch.end();
         let _ = self.browser._child.kill().await;
     }
 
@@ -603,8 +614,10 @@ impl OfflineRenderer {
             .await
             .is_err()
         {
+            self.browser.watch.end();
             let _ = child.kill().await;
         }
+        self.browser.watch.end();
         let profile = std::mem::take(&mut self.profile);
         let _ = tokio::task::spawn_blocking(move || remove_profile(&profile)).await;
     }
@@ -935,6 +948,7 @@ pub async fn browser_crawl(
     control: &AttackControl,
     mut on_event: impl FnMut(BrowserCrawlEvent),
 ) -> Result<BrowserCrawlReport, BrowserError> {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Crawl);
     let cdp = &browser.cdp;
     let target = cdp
         .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
@@ -1012,7 +1026,9 @@ pub async fn browser_crawl(
             crawl.report.skipped_out_of_scope += 1;
             continue;
         };
-        ctx.pacer.acquire(&host).await;
+        if !control.paced(ctx.pacer, &host).await {
+            break;
+        }
         let target_url = if config.dom_hooks {
             with_canary(&url, &canary)
         } else {

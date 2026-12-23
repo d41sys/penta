@@ -15,6 +15,7 @@ pub mod scope;
 pub mod shell_ast;
 pub mod shell_launch;
 pub mod signing;
+pub mod stop;
 pub mod workspace_writer;
 
 pub use approval_rules::{

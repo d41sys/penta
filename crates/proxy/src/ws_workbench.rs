@@ -1638,6 +1638,25 @@ pub async fn open_ws_repeater(
     resolver: &PinnedResolver,
     recorder: WsRepeaterRecorder,
 ) -> Result<WsRepeaterSession, WsWorkbenchError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        open_ws_repeater_now(target, scope, resolver, recorder),
+    )
+    .await
+    .unwrap_or_else(|stopped| {
+        Err(WsWorkbenchError::Transport {
+            url: target.url.clone(),
+            reason: stopped.to_string(),
+        })
+    })
+}
+
+async fn open_ws_repeater_now(
+    target: &WsRepeaterTarget,
+    scope: &ScopePolicy,
+    resolver: &PinnedResolver,
+    recorder: WsRepeaterRecorder,
+) -> Result<WsRepeaterSession, WsWorkbenchError> {
     let timeout = Duration::from_millis(
         target
             .connect_timeout_ms

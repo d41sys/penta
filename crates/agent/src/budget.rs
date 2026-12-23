@@ -78,7 +78,11 @@ fn not_billed(error: &LlmError) -> bool {
             e.is_builder() || e.is_connect() || e.status().is_some_and(|s| s.is_client_error())
         }
         LlmError::ContextOverflow(_) => true,
-        LlmError::InvalidBaseUrl(_) | LlmError::InvalidResponse(_) | LlmError::Budget(_) => false,
+        // A stopped request may have reached the model.
+        LlmError::InvalidBaseUrl(_)
+        | LlmError::InvalidResponse(_)
+        | LlmError::Budget(_)
+        | LlmError::Stopped(_) => false,
     }
 }
 

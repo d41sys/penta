@@ -119,6 +119,7 @@ pub async fn run_desync_scan(
     control: &AttackControl,
     mut on_event: impl FnMut(DesyncEvent),
 ) -> DesyncReport {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut seen = std::collections::BTreeSet::new();
     let items: Vec<&ReplayRequest> = requests
         .iter()
@@ -146,6 +147,7 @@ pub async fn run_desync_scan(
         });
         let mut prober = Prober {
             ctx,
+            control,
             base,
             timeout: Duration::from_millis(options.timeout_ms.max(1_000)),
             sent: 0,
@@ -186,6 +188,7 @@ pub async fn run_desync_scan(
 
 struct Prober<'a, 'b> {
     ctx: AttackContext<'a>,
+    control: &'b AttackControl,
     base: &'b ReplayRequest,
     timeout: Duration,
     sent: usize,
@@ -314,15 +317,25 @@ impl Prober<'_, '_> {
             if self.halted.is_some() {
                 return None;
             }
-            self.ctx.pacer.acquire(&target.host).await;
+            if !self.control.paced(self.ctx.pacer, &target.host).await {
+                return None;
+            }
             let Ok(mut conn) = target.connect().await else {
                 return None;
             };
             self.sent += 2;
             conn.write(&attack).await.ok()?;
-            let first = conn.read_response(self.timeout, false).await.ok()?;
+            let first = self
+                .control
+                .unless_halted(conn.read_response(self.timeout, false))
+                .await?
+                .ok()?;
             self.record(target, "POST", &path, &smuggled, &first, 0);
-            let second = conn.read_response(self.timeout, false).await.ok()?;
+            let second = self
+                .control
+                .unless_halted(conn.read_response(self.timeout, false))
+                .await?
+                .ok()?;
             self.record(target, "GET", &path, "", &second, 0);
             if second.status != canary_resp.status || second.status == normal_resp.status {
                 return None;
@@ -386,7 +399,9 @@ impl Prober<'_, '_> {
         if self.halted.is_some() {
             return Probe::Closed;
         }
-        self.ctx.pacer.acquire(&target.host).await;
+        if !self.control.paced(self.ctx.pacer, &target.host).await {
+            return Probe::Closed;
+        }
         let Ok(mut conn): Result<RawConn, ReplayError> = target.connect().await else {
             return Probe::Closed;
         };
@@ -396,7 +411,14 @@ impl Prober<'_, '_> {
             return Probe::Closed;
         }
         let (method, path) = request_line(raw);
-        match conn.read_response(self.timeout, false).await {
+        let Some(answer) = self
+            .control
+            .unless_halted(conn.read_response(self.timeout, false))
+            .await
+        else {
+            return Probe::Closed;
+        };
+        match answer {
             Ok(resp) => {
                 let took = started.elapsed();
                 self.record(

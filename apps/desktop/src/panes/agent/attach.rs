@@ -338,6 +338,7 @@ mod tests {
         request_headers.push("Authorization", "Bearer sk-secret-token");
         request_headers.push("Cookie", "session=bob");
         let record = TrafficRecord {
+            request_body_missing: false,
             id: 7,
             timestamp_ms: 1,
             method: "GET".into(),

@@ -86,7 +86,7 @@ const QUERY_COLUMNS: &str = "t.id, t.timestamp_ms, t.method, t.host, t.path, t.s
     (instr(t.path, '?') > 0 OR t.request_blob_hash IS NOT NULL),
     COALESCE(a.color, ''), COALESCE(a.note, ''), COALESCE(a.bookmarked, 0),
     t.http_version, t.state, t.state_reason, COALESCE(a.tags_json, '[]'),
-    t.edited, t.remote_ip, t.listener_port, t.param_count";
+    t.edited, t.remote_ip, t.listener_port, t.param_count, t.request_body_missing";
 const MAX_PAGE_TITLE_CHARS: usize = 256;
 const MAX_SEARCH_REGEX_BYTES: usize = 1 << 20;
 
@@ -979,6 +979,7 @@ mod tests {
     fn record(store: &WorkspaceStore, seed: &Seed<'_>) -> Result<i64, StoreError> {
         store.record_traffic_timed(
             &TrafficRecord {
+                request_body_missing: false,
                 id: 0,
                 timestamp_ms: seed.ts,
                 method: "GET".to_string(),

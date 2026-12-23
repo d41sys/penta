@@ -30,12 +30,13 @@ use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
     FindingRecord, FindingRetestInput, HeaderList, ImportLimits, LinkedReport, ReportFormat,
-    Screenshots, WorkspaceLayout, WorkspaceManifest, WorkspaceStore, enrich_findings_with_retests,
-    export_executive_report_html_linked, export_findings_csv, export_findings_json,
-    export_findings_markdown_linked, export_findings_sarif, export_traffic_har,
-    export_traffic_har_redacted, export_workspace_archive, export_workspace_attestation,
-    export_workspace_pdf, import_burp_items, import_traffic_har, is_xml_file, load_manifest,
-    open_import_file, redact_enriched_findings, restore_workspace_archive, sha256_hex,
+    Screenshots, VerdictBy, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
+    enrich_findings_with_retests, export_executive_report_html_linked, export_findings_csv,
+    export_findings_json, export_findings_markdown_linked, export_findings_sarif,
+    export_traffic_har, export_traffic_har_redacted, export_workspace_archive,
+    export_workspace_attestation, export_workspace_pdf, import_burp_items, import_traffic_har,
+    is_xml_file, load_manifest, open_import_file, redact_enriched_findings,
+    restore_workspace_archive, sha256_hex,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
@@ -139,7 +140,9 @@ enum Commands {
         #[arg(long = "fail-on", value_enum)]
         fail_on: Option<SeverityThreshold>,
     },
-    /// Record and validate a deterministic finding retest transition (`reproduced`, `fixed`, `inconclusive`).
+    /// Record a retest verdict you reached yourself: `still_vulnerable`, `fixed`, `inconclusive`,
+    /// `auth_failed` or `execution_failed`. `still_vulnerable` reopens the finding as verified,
+    /// `fixed` closes it, the others leave it as it is.
     Retest {
         #[arg(long)]
         workspace: PathBuf,
@@ -421,6 +424,13 @@ enum Commands {
     Ctl {
         #[command(subcommand)]
         action: CtlCommands,
+    },
+    /// Stop everything every running Penta process of yours is doing: attacks, scans, agent
+    /// turns, the programs they started, live authorization checks and terminal commands.
+    Stop {
+        /// Also turn off the saved live authorization checks of a workspace no process holds.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
     /// Search Penta's built-in manual and architecture reference.
     Docs {
@@ -3047,6 +3057,8 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::ExportOpenapi { .. }
         | Commands::Version
         | Commands::Ctl { .. }
+        // Takes the writer lock itself, and only when no process holds it.
+        | Commands::Stop { .. }
         | Commands::Docs { .. } => None,
     }
 }
@@ -3270,8 +3282,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     running.base_url()
                 );
                 println!("Press Ctrl+C to stop.");
-                let _ = tokio::signal::ctrl_c().await;
+                let serving = until_stopped().await;
                 running.shutdown();
+                drop(serving);
                 Ok(())
             }
         },
@@ -3298,8 +3311,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             .map_err(|e| e.to_string())?;
             println!("Penta MITM Proxy listening on http://{}", running.addr);
             println!("Press Ctrl+C to stop.");
-            let _ = tokio::signal::ctrl_c().await;
+            let serving = until_stopped().await;
             running.shutdown();
+            drop(serving);
             Ok(())
         }
         Commands::Plugin { action } => match action {
@@ -3437,6 +3451,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         status_code,
                         summary: notes.as_deref().unwrap_or(""),
                         evidence_blob_hash: None,
+                        given_by: VerdictBy::Person,
                     },
                     Some(&bus),
                 )
@@ -3446,13 +3461,17 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 println!("{text}");
             } else {
                 println!(
-                    "Recorded retest #{} for {} [verdict={}] status: {} -> {}",
+                    "Recorded retest #{} for {}: {} [verdict={}] status: {} -> {}",
                     outcome.retest_id,
                     outcome.finding_id,
+                    outcome.verdict.words(),
                     outcome.verdict,
                     outcome.previous_status,
                     outcome.new_status
                 );
+                if let Some(step) = outcome.verdict.next_step() {
+                    println!("{step}");
+                }
             }
             Ok(())
         }
@@ -3615,6 +3634,15 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 .await
                 .map_err(|e| e.to_string())?
             };
+            // A run cut short is not a finished one.
+            if interrupted().is_some() || STARTED.is_stopped() {
+                return Err(format!(
+                    "The agent was interrupted after {} turn(s), {} tool call(s), {} verified finding(s).",
+                    summary.turns_executed,
+                    summary.tool_calls_executed,
+                    summary.verified_findings.len()
+                ));
+            }
             println!(
                 "Agent finished in {} turn(s), {} tool call(s), {} verified finding(s).",
                 summary.turns_executed,
@@ -4195,6 +4223,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
         },
+        Commands::Stop { workspace } => stop_everything(workspace.as_deref()).await,
         Commands::Docs { query } => {
             let topics: &[(&str, &str)] = &[
                 (
@@ -4330,16 +4359,36 @@ fn json_rpc_error_response(id: Value, code: i64, message: impl Into<String>) -> 
     }
 }
 
-async fn serve_mcp_stream<R: BufRead, W: Write>(
+/// The lines of `reader`, read on a thread of its own: a wait for input must not hold up a
+/// stop, and a thread left in that wait does not hold up the process's exit.
+fn input_lines<R: BufRead + Send + 'static>(
     mut reader: R,
+) -> Result<tokio::sync::mpsc::Receiver<io::Result<BoundedLine>>, String> {
+    let (send, lines) = tokio::sync::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("penta-mcp-input".to_string())
+        .spawn(move || {
+            loop {
+                let line = read_bounded_line(&mut reader, MCP_MAX_LINE_BYTES);
+                let done = matches!(line, Ok(BoundedLine::Eof) | Err(_));
+                if send.blocking_send(line).is_err() || done {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(lines)
+}
+
+async fn serve_mcp_stream<R: BufRead + Send + 'static, W: Write>(
+    reader: R,
     mut writer: W,
     ctx: &McpWriteContext<'_>,
     mut re: Option<&mut ReSession>,
 ) -> Result<(), String> {
-    loop {
-        let resp = match read_bounded_line(&mut reader, MCP_MAX_LINE_BYTES)
-            .map_err(|e| e.to_string())?
-        {
+    let mut lines = input_lines(reader)?;
+    while let Some(line) = lines.recv().await {
+        let resp = match line.map_err(|e| e.to_string())? {
             BoundedLine::Eof => break,
             BoundedLine::Oversized => json_rpc_error_response(
                 Value::Null,
@@ -4421,10 +4470,217 @@ async fn serve_mcp_stdio(
         verifier: Some(&verifier),
         docker: None,
     };
-    let stdin = io::stdin();
+    let stdin = io::BufReader::new(io::stdin());
     let stdout = io::stdout();
     let mut re = ReSession::new(workspace);
-    serve_mcp_stream(stdin.lock(), stdout.lock(), &ctx, Some(&mut re)).await
+    serve_mcp_stream(stdin, stdout.lock(), &ctx, Some(&mut re)).await
+}
+
+/// How a command answers a Global Stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stoppable {
+    /// It does nothing that goes on, so it takes no part.
+    No,
+    /// Its work watches for the stop and ends by itself, recording what it did.
+    Itself,
+    /// It is dropped where it stands.
+    Dropped,
+}
+
+fn stoppable(command: &Commands) -> Stoppable {
+    match command {
+        Commands::Agent { .. }
+        | Commands::Proxy { .. }
+        | Commands::Lab {
+            action: LabCommands::Start { .. },
+        } => Stoppable::Itself,
+        Commands::Bench {
+            action: BenchCommands::RunSuite(_),
+        } => Stoppable::Itself,
+        Commands::Replay { .. }
+        | Commands::Retest { .. }
+        | Commands::Workflow { .. }
+        | Commands::Mcp { .. }
+        | Commands::Bench { .. } => Stoppable::Dropped,
+        _ => Stoppable::No,
+    }
+}
+
+/// Taken before anything can ask this command to stop, so no request to stop is missed.
+static STARTED: std::sync::LazyLock<policy::stop::Ticket> =
+    std::sync::LazyLock::new(policy::stop::Ticket::now);
+
+/// Serve until `penta stop` or a signal asks for the end. The work returned says the server is
+/// still up; drop it once it is down.
+async fn until_stopped() -> policy::stop::Work {
+    let serving = policy::stop::begin(policy::stop::WorkKind::CliCommand);
+    STARTED.stopped().await;
+    serving
+}
+
+/// The signal that asked this command to end, or 0.
+static SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The signal that asked this command to end, if one did.
+fn interrupted() -> Option<i32> {
+    Some(SIGNAL.load(std::sync::atomic::Ordering::SeqCst)).filter(|signal| *signal != 0)
+}
+
+/// End the children and leave, as a process a signal ended.
+fn end_now(signal: i32) -> ! {
+    policy::stop::end_children();
+    std::process::exit(128 + signal);
+}
+
+/// Answer Ctrl+C, `SIGTERM` and `SIGHUP`. Children run in groups of their own, so they are
+/// ended here. A command that takes part in a stop is asked to stop and ends by itself; any
+/// other, and any asked a second time, exits.
+fn heed_termination(how: Stoppable) -> std::io::Result<()> {
+    std::sync::LazyLock::force(&STARTED);
+    let mut asked = false;
+    policy::stop::on_termination(move |signal| {
+        // Before anything ends: the command, returning because its work did, reads it.
+        SIGNAL.store(signal, std::sync::atomic::Ordering::SeqCst);
+        if asked || how == Stoppable::No {
+            end_now(signal);
+        }
+        asked = true;
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                end_now(signal)
+            };
+            let report = runtime.block_on(policy::stop::stop_all(policy::stop::STOP_WAIT));
+            if !report.running.is_empty() {
+                end_now(signal);
+            }
+        });
+    })
+}
+
+/// Run the command so that `penta stop` and signals end what it is doing.
+async fn execute_stoppable(cli: Cli) -> Result<ExitCode, String> {
+    let how = stoppable(&cli.command);
+    // Ending a server is how it is meant to end; anything else that a signal ends failed.
+    let server = matches!(
+        cli.command,
+        Commands::Proxy { .. }
+            | Commands::Lab {
+                action: LabCommands::Start { .. }
+            }
+    );
+    heed_termination(how).map_err(|e| format!("cannot watch for signals: {e}"))?;
+    if how == Stoppable::No {
+        return execute_with_exit(cli).await;
+    }
+    let endpoint = match host::stop::runtime_dir() {
+        Some(dir) => host::stop::serve(&dir, "penta command line", |_| {}).await,
+        None => Err(std::io::Error::other("there is no home folder")),
+    };
+    let endpoint = endpoint
+        .inspect_err(|err| eprintln!("warning: `penta stop` cannot reach this command: {err}"))
+        .ok();
+    let command = Box::pin(async {
+        // A signal that arrived before the work was registered is not lost.
+        if STARTED.is_stopped() {
+            return Err("Stopped by Stop all.".to_string());
+        }
+        execute_with_exit(cli).await
+    });
+    let result = if how == Stoppable::Dropped {
+        policy::stop::run(policy::stop::WorkKind::CliCommand, command)
+            .await
+            .unwrap_or_else(|stopped| Err(stopped.to_string()))
+    } else {
+        command.await
+    };
+    if let Some(endpoint) = endpoint {
+        endpoint.finish().await;
+    }
+    match interrupted() {
+        Some(signal) if !server => {
+            if let Err(message) = result {
+                eprintln!("error: {message}");
+            }
+            Ok(ExitCode::from(
+                128_u8.saturating_add(signal.unsigned_abs() as u8),
+            ))
+        }
+        _ => result,
+    }
+}
+
+/// `penta stop`.
+async fn stop_everything(workspace: Option<&Path>) -> Result<(), String> {
+    let dir = host::stop::runtime_dir().ok_or("there is no home folder")?;
+    let processes = host::stop::stop_processes(&dir).await;
+    if processes.is_empty() {
+        println!("No running Penta process was found.");
+    }
+    for process in &processes {
+        println!("{} (pid {}):", process.program, process.pid);
+        if process.answered && process.stopped.is_empty() && process.running.is_empty() {
+            println!("  nothing was running");
+        }
+        for what in &process.stopped {
+            println!("  stopped: {what}");
+        }
+        for what in &process.running {
+            println!("  still running: {what}");
+        }
+        for note in &process.notes {
+            println!("  {note}");
+        }
+    }
+    if let Some(workspace) = workspace {
+        pause_saved_live_authz(workspace)?;
+    }
+    if processes
+        .iter()
+        .any(|p| !p.answered || !p.running.is_empty())
+    {
+        return Err("not everything stopped".to_string());
+    }
+    Ok(())
+}
+
+/// Turn off the saved live authorization checks of a workspace nothing holds; a process that
+/// holds it has done so itself.
+fn pause_saved_live_authz(workspace: &Path) -> Result<(), String> {
+    let data = workspace.join(".penta").join("workspace");
+    let root = if data.is_dir() { &data } else { workspace };
+    let layout = WorkspaceLayout::from_root(root);
+    if !layout.db_file.is_file() {
+        return Err(format!("{} is not a Penta workspace", workspace.display()));
+    }
+    // A command that was just stopped may still be on its way out.
+    let mut tries = 0;
+    let lock = loop {
+        match writer(root, None) {
+            Err(_) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            lock => break lock,
+        }
+    };
+    let _writer = match lock {
+        Ok(lock) => lock,
+        Err(err) => {
+            println!("Live authorization checks of this workspace were left to its holder: {err}");
+            return Ok(());
+        }
+    };
+    let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    if store.pause_live_authz(now).map_err(|e| e.to_string())? {
+        println!("Turned off the saved live authorization checks of this workspace.");
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -4448,7 +4704,7 @@ fn main() -> ExitCode {
             };
             rt.block_on(Box::pin(async {
                 let cli = Cli::parse();
-                match Box::pin(execute_with_exit(cli)).await {
+                match Box::pin(execute_stoppable(cli)).await {
                     Ok(code) => code,
                     Err(msg) => {
                         eprintln!("error: {msg}");
@@ -4639,6 +4895,35 @@ mod tests {
             "unknown-verdict",
         ])?;
         assert!(execute(cli_bad).await.is_err());
+
+        // A verdict recorded by hand moves the finding as the desktop's retest does.
+        for (verdict, status, reopened) in [
+            ("fixed", "fixed", false),
+            ("auth_failed", "fixed", false),
+            ("still_vulnerable", "verified", true),
+        ] {
+            let manual = Cli::try_parse_from([
+                "penta",
+                "retest",
+                "--workspace",
+                &dir_str,
+                "--finding",
+                "F-DUP-1",
+                "--verdict",
+                verdict,
+            ])?;
+            execute(manual).await.map_err(io::Error::other)?;
+            assert_eq!(
+                store.get_finding("F-DUP-1")?.map(|f| f.status),
+                Some(status.to_string()),
+                "{verdict}"
+            );
+            assert_eq!(
+                store.finding_reopened_at("F-DUP-1")?.is_some(),
+                reopened,
+                "{verdict}"
+            );
+        }
 
         // 2. Seed binary HAR response body containing secrets
         let mut bin_resp = vec![0x89, 0x50, 0x4E, 0x47, 0xFF, 0x00];
@@ -5006,7 +5291,7 @@ mod tests {
                 })
                 .unwrap();
             store
-                .record_finding_retest(&id, 2, "reproduced", Some(200), &quote(shape), None)
+                .record_finding_retest(&id, 2, "still_vulnerable", Some(200), &quote(shape), None)
                 .unwrap();
             store
                 .upsert_coverage_entry(&domain::CoverageEntryRecord {

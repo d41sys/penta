@@ -1619,6 +1619,7 @@ async fn forward_http_exchange(
     } else {
         (None, None)
     };
+    let req_hash_missing = req_hash.is_none();
     let dropped = dropped_reason.as_deref().map(|reason| {
         let reason = reason.trim();
         if reason.is_empty() {
@@ -1656,6 +1657,7 @@ async fn forward_http_exchange(
         http_version: http_version.to_string(),
         state: exchange_state,
         state_reason,
+        request_body_missing: pending.is_some() && req_hash_missing && !req_bytes_obj.is_empty(),
     };
     let req_text = encoding::decode_body_for_text(
         req_headers.get_joined("content-encoding").as_deref(),
@@ -1961,6 +1963,7 @@ where
             .store
             .record_traffic_with_fts(
                 &TrafficRecord {
+                    request_body_missing: false,
                     id: 0,
                     timestamp_ms: now_ms(),
                     method: "GET".to_string(),

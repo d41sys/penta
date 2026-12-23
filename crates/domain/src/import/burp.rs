@@ -424,6 +424,7 @@ fn exchange_of(item: Item, limits: &ImportLimits) -> Result<Exchange, String> {
         request_headers,
         response_headers,
         request,
+        request_fields_only: false,
         response,
         response_text,
         state,

@@ -383,21 +383,25 @@ pub(super) fn execute_custom_tool_action(app: &mut App, approved: Option<String>
     app.tools.ct_pending_approval = None;
     let opened = app.tools.ct_selected_id.clone();
 
+    let job = policy::stop::run(
+        policy::stop::WorkKind::Command,
+        execute_custom_tool_on_host(
+            host,
+            CustomToolExecArgs {
+                tool_name,
+                description,
+                kind,
+                template,
+                params_val,
+                params_map,
+                approved,
+            },
+        ),
+    );
     app.spawn(
         async move {
-            execute_custom_tool_on_host(
-                host,
-                CustomToolExecArgs {
-                    tool_name,
-                    description,
-                    kind,
-                    template,
-                    params_val,
-                    params_map,
-                    approved,
-                },
-            )
-            .await
+            job.await
+                .unwrap_or_else(|stopped| CustomExecOutcome::Failed(stopped.to_string()))
         },
         move |app, _, outcome| {
             app.tools.ct_exec_busy = false;

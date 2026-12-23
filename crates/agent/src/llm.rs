@@ -63,6 +63,9 @@ pub enum LlmError {
     /// The request was larger than the model's context window.
     #[error("context window exceeded: {0}")]
     ContextOverflow(String),
+    /// A Global Stop ended it.
+    #[error("{0}")]
+    Stopped(#[from] policy::stop::Stopped),
     /// Not sent: the spending limit cannot pay for it.
     #[error("{0}")]
     Budget(#[from] BudgetError),

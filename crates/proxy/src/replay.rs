@@ -292,17 +292,31 @@ pub async fn replay_request_with_vault(
 
 /// Execute an HTTP/HTTPS replay with combined vault broker and [`ProxyPipelineControls`] options.
 /// The workspace's session handling rules for `options.tool_source` apply to the send.
+///
+/// Every replay goes through here, so here it is work a Global Stop drops and reports.
 pub async fn replay_with_options(
     req: &ReplayRequest,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
 ) -> Result<ReplayResponse, ReplayError> {
-    let rules = crate::session_rules::rules_for(store, &options.tool_source, &req.url)?;
-    if rules.is_empty() {
-        return replay_once(req, policy, store, options).await;
-    }
-    crate::session_rules::replay_with_session_rules(req, policy, store, options, &rules).await
+    stoppable(async {
+        let rules = crate::session_rules::rules_for(store, &options.tool_source, &req.url)?;
+        if rules.is_empty() {
+            return replay_once(req, policy, store, options).await;
+        }
+        crate::session_rules::replay_with_session_rules(req, policy, store, options, &rules).await
+    })
+    .await
+}
+
+/// Run `send` as a request a Global Stop drops and reports.
+pub(crate) async fn stoppable<T>(
+    send: impl Future<Output = Result<T, ReplayError>>,
+) -> Result<T, ReplayError> {
+    policy::stop::run(policy::stop::WorkKind::Request, send)
+        .await
+        .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
 }
 
 /// One send, without session handling rules.
@@ -766,6 +780,7 @@ pub(crate) async fn replay_once(
 
     // Store ONLY the un-injected (placeholder-preserving) request headers & body in blobs/SQLite
     let record = TrafficRecord {
+        request_body_missing: false,
         id: 0,
         timestamp_ms: ts_ms,
         method: working_method.to_ascii_uppercase(),
@@ -1194,6 +1209,7 @@ pub(crate) fn record_sent(
             })
     };
     record.request_blob_hash = put("request", request_body);
+    record.request_body_missing = record.request_blob_hash.is_none() && !request_body.is_empty();
     record.response_blob_hash = put("response", response_body);
     record.state_reason = std::iter::once(std::mem::take(&mut record.state_reason))
         .filter(|note| !note.is_empty())
@@ -1999,6 +2015,7 @@ mod redirect_tests {
         let store = WorkspaceStore::open_in_memory()?;
         let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
         let id = store.record_traffic(&domain::TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 0,
             method: "POST".into(),

@@ -33,6 +33,8 @@ use crate::spec::{WorkflowMode, WorkflowNodeKind, WorkflowSpec, WorkflowSpecErro
 
 #[derive(Debug, Error)]
 pub enum WorkflowEngineError {
+    #[error("{0}")]
+    Stopped(#[from] policy::stop::Stopped),
     #[error("invalid workflow spec: {0}")]
     Spec(#[from] WorkflowSpecError),
     #[error("storage error: {0}")]
@@ -297,6 +299,16 @@ pub async fn run_workflow_with_runtime(
 /// `WorkflowCleanupHook` rollback callback, per-node SQLite checkpointing, safety enforcement,
 /// and RAII Drop-guarded cleanup).
 pub async fn run_workflow_with_hooks(
+    spec: &WorkflowSpec,
+    ctx: &WorkflowRunContext,
+    runtime: &WorkflowRuntime<'_>,
+    prior_state: Option<WorkflowRunState>,
+) -> Result<WorkflowRunState, WorkflowEngineError> {
+    let run = run_nodes(spec, ctx, runtime, prior_state);
+    policy::stop::run(policy::stop::WorkKind::Workflow, run).await?
+}
+
+async fn run_nodes(
     spec: &WorkflowSpec,
     ctx: &WorkflowRunContext,
     runtime: &WorkflowRuntime<'_>,

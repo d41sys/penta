@@ -182,7 +182,7 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
-        async move {
+        crate::host::stoppable(policy::stop::WorkKind::Replay, async move {
             refuse_unapplied(&store, true)?;
             let policy = scope.lock().await.for_operator();
             let requests: Vec<GroupRequest> = requests
@@ -205,7 +205,7 @@ impl Host {
                 },
             )
             .await)
-        }
+        })
     }
 
     /// Send `requests` (2-32) on separate HTTP/1.1 connections and release their last bytes
@@ -218,7 +218,7 @@ impl Host {
         let blobs = self.blobs.clone();
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
-        async move {
+        crate::host::stoppable(policy::stop::WorkKind::Replay, async move {
             refuse_unapplied(&store, false)?;
             let policy = scope.lock().await.for_operator();
             let requests: Vec<ReplayRequest> = requests
@@ -239,7 +239,7 @@ impl Host {
             )
             .await
             .map_err(|e| e.to_string())
-        }
+        })
     }
 
     /// Fingerprint `url` with the Tier-0 HTTP probe (`run_tier0_probe`): through the running

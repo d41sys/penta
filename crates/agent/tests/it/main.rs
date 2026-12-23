@@ -1,8 +1,11 @@
 //! The crate's integration tests build into this one binary: one link, not one per file.
 
 mod agent_tasks;
+#[path = "../../../policy/tests/it/alone.rs"]
+mod alone;
 mod autonomous_failover_streaming;
 mod budget;
+mod global_stop;
 mod ingest_adversarial;
 mod loop_upgrade;
 mod model_visible;

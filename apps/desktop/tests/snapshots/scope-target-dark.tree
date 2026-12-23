@@ -228,7 +228,11 @@ generic #shell @0,0,900,600
   generic #shell-footer-path @16,582,90.05,14
    image @16,582,14,14 deco
    text @34,582,72.05,14 t="…/acme-shop" tip="…/acme-shop"
-  generic @118.05,589,688.83,0
+  generic @118.05,589,582.5,0
+  button #shell-footer-stop-all @712.56,578,81.32,22 lb="Stop all" tab tip="Stop everything Penta is doing"
+   image @720.56,582,14,14 deco
+   text @740.56,581,45.32,16 t="Stop all"
+  generic #shell-footer-sep-r-1 @805.88,584,1,10
   generic #shell-footer-proxy @818.88,582,65.12,14
    image @818.88,582,14,14 deco
    text @836.88,582,47.12,14 t="Proxy off"

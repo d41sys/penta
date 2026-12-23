@@ -334,3 +334,30 @@ async fn a_budget_refusal_neither_opens_the_breaker_nor_fails_over() -> TestResu
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_model_request_in_flight_is_stopped() -> TestResult {
+    if !crate::alone::alone()? {
+        return Ok(());
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let pool = LlmPool::new(vec![entry("slow", &url, 0)], BreakerRegistry::default());
+    let turn = tokio::spawn(async move {
+        pool.complete_with_telemetry(&ask(), &[])
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+    // Accepted and never answered.
+    let _held = listener.accept().await?;
+    let report = policy::stop::stop_all(std::time::Duration::from_secs(5)).await;
+    assert!(
+        report
+            .stopped
+            .contains_key(&policy::stop::WorkKind::ModelRequest),
+        "{report:?}"
+    );
+    assert!(turn.await?.is_err());
+    Ok(())
+}

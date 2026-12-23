@@ -24,6 +24,7 @@ mod menus;
 mod palette;
 pub mod rendering;
 mod stage;
+pub(crate) mod stop;
 mod tab_drag;
 pub mod tabs;
 mod topbar;

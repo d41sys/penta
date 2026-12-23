@@ -77,6 +77,7 @@ impl InFlightSlot {
             http_version: start.http_version.to_string(),
             state: TrafficState::Pending,
             state_reason: unstored.clone(),
+            request_body_missing: !unstored.is_empty(),
         };
         let req_text = encoding::decode_body_for_text(
             start.headers.get_joined("content-encoding").as_deref(),

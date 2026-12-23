@@ -239,12 +239,14 @@ pub struct IntruderPreview {
     pub one_at_a_time: bool,
 }
 
-/// Shared run state the operator uses to pause, resume or stop an attack.
+/// Shared run state the operator uses to pause, resume or stop an attack. A Global Stop made
+/// after it was created stops it too.
 #[derive(Debug, Default)]
 pub struct AttackControl {
     paused: AtomicBool,
     stopped: AtomicBool,
     wake: Notify,
+    ticket: policy::stop::Ticket,
 }
 
 impl AttackControl {
@@ -269,7 +271,53 @@ impl AttackControl {
 
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        self.stopped.load(Ordering::SeqCst) || self.ticket.is_stopped()
+    }
+
+    /// Resolves once stopped.
+    pub(crate) async fn stopped(&self) {
+        loop {
+            let woken = self.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.is_stopped() {
+                return;
+            }
+            tokio::select! {
+                () = woken => {}
+                () = self.ticket.stopped() => return,
+            }
+        }
+    }
+
+    /// Await a send, giving up on it at a Global Stop (`None`): its answer is not waited for.
+    /// The attack's own stop lets a request that left finish and be recorded.
+    pub(crate) async fn unless_halted<T>(&self, send: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.ticket.stopped() => None,
+            out = send => Some(out),
+        }
+    }
+
+    /// [`Self::unless_halted`] for a replay, whose failure says it was stopped.
+    pub(crate) async fn in_flight<T>(
+        &self,
+        send: impl Future<Output = Result<T, ReplayError>>,
+    ) -> Result<T, ReplayError> {
+        self.unless_halted(send)
+            .await
+            .unwrap_or_else(|| Err(ReplayError::Transport(policy::stop::Stopped.to_string())))
+    }
+
+    /// Wait for the pacer's leave to send to `host`; `false` once stopped, and then nothing is
+    /// to be sent.
+    pub(crate) async fn paced(&self, pacer: &EgressPacer, host: &str) -> bool {
+        tokio::select! {
+            biased;
+            () = self.stopped() => false,
+            () = pacer.acquire(host) => !self.is_stopped(),
+        }
     }
 
     /// Wait while paused; `false` once stopped.
@@ -284,7 +332,10 @@ impl AttackControl {
             if !self.is_paused() {
                 return true;
             }
-            woken.await;
+            tokio::select! {
+                () = woken => {}
+                () = self.ticket.stopped() => {}
+            }
         }
     }
 }
@@ -1281,6 +1332,7 @@ impl CompiledGrep {
 
 struct AttackShared<'a> {
     ctx: AttackContext<'a>,
+    control: &'a AttackControl,
     pool: &'a ResourcePool,
     grep: CompiledGrep,
     baseline: Mutex<Option<(u16, usize)>>,
@@ -1323,16 +1375,29 @@ fn host_of(url: &str) -> String {
 }
 
 /// What every request on the wire waits for first: the pool's delay, jitter and throttle, then
-/// the egress pacer's token for the request's host.
-async fn pace(shared: &AttackShared<'_>, host: &str) {
+/// the egress pacer's token for the request's host. `false` once the attack is stopped.
+async fn pace(shared: &AttackShared<'_>, host: &str) -> bool {
     let wait = shared.pool.delay_ms
         + jitter_ms(shared.pool.jitter_ms)
         + shared.throttle_ms.load(Ordering::Relaxed);
-    if wait > 0 {
-        tokio::time::sleep(Duration::from_millis(wait)).await;
+    if wait > 0 && !shared.sleep(Duration::from_millis(wait)).await {
+        return false;
     }
-    if !host.is_empty() {
-        shared.ctx.pacer.acquire(host).await;
+    if host.is_empty() {
+        !shared.control.is_stopped()
+    } else {
+        shared.control.paced(shared.ctx.pacer, host).await
+    }
+}
+
+impl AttackShared<'_> {
+    /// Sleep for `time`; `false` if the attack was stopped first.
+    async fn sleep(&self, time: Duration) -> bool {
+        tokio::select! {
+            biased;
+            () = self.control.stopped() => false,
+            () = tokio::time::sleep(time) => true,
+        }
     }
 }
 
@@ -1400,14 +1465,21 @@ async fn follow_redirects(
             return (response, Some(note.to_string()));
         }
         let host = host_of(&next.url);
-        pace(shared, &host).await;
+        if !pace(shared, &host).await {
+            let note = "Redirect not followed: the attack was stopped.";
+            return (response, Some(note.to_string()));
+        }
         let options = ReplayOptions {
             blobs: ctx.blobs,
             bus: ctx.bus,
             tool_source: ToolSource::Intruder,
             ..ReplayOptions::default()
         };
-        match replay_with_options(&next, ctx.policy, ctx.store, options).await {
+        match shared
+            .control
+            .in_flight(replay_with_options(&next, ctx.policy, ctx.store, options))
+            .await
+        {
             Ok(answer) => {
                 if !host.is_empty() {
                     ctx.pacer.record_status(
@@ -1447,7 +1519,10 @@ async fn send_one_keeping(
         return (IntruderRow::failed(index, payloads, url, reason), None);
     }
     let host = host_of(&url);
-    pace(shared, &host).await;
+    if !pace(shared, &host).await {
+        let why = "Stopped before it was sent.".to_string();
+        return (IntruderRow::failed(index, payloads, url, why), None);
+    }
     shared.sent.fetch_add(1, Ordering::Relaxed);
     let req = ReplayRequest {
         method,
@@ -1463,13 +1538,22 @@ async fn send_one_keeping(
             tool_source: ToolSource::Intruder,
             ..ReplayOptions::default()
         };
-        match replay_with_options(&req, ctx.policy, ctx.store, options).await {
+        match shared
+            .control
+            .in_flight(replay_with_options(&req, ctx.policy, ctx.store, options))
+            .await
+        {
             Ok(resp) => break Ok(resp),
             // Sent already: a retry would send it twice.
             Err(err @ ReplayError::Unrecorded { .. }) => break Err(err),
-            Err(_) if attempt < shared.pool.retries => {
+            Err(err) if attempt < shared.pool.retries => {
                 attempt += 1;
-                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+                if !shared
+                    .sleep(Duration::from_millis(250 * u64::from(attempt)))
+                    .await
+                {
+                    break Err(err);
+                }
             }
             Err(err) => break Err(err),
         }
@@ -1548,6 +1632,7 @@ pub async fn run_intruder_attack<F>(
 where
     F: FnMut(&IntruderRow),
 {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Intruder);
     let failed_run = |rows: Vec<IntruderRow>| IntruderRunResult {
         total_sent: 0,
         baseline_status: None,
@@ -1593,6 +1678,7 @@ where
         cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS) + usize::from(attack.send_baseline);
     let shared = AttackShared {
         ctx,
+        control,
         pool: &attack.pool,
         grep,
         baseline: Mutex::new(None),

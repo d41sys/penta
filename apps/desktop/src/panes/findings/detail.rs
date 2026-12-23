@@ -11,10 +11,11 @@ use weft::{Align, Builtin, Cx, El, row, wrap_row};
 use super::due_words;
 use super::model::{
     SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, triage_label,
+    verdict_words,
 };
 use super::{
-    IssueRow, edit, evidence, lane_label, lane_tone, now_ms, outcome_label, retest_selected,
-    screenshots, verdict_tone,
+    IssueRow, edit, evidence, lane_label, lane_tone, now_ms, retest_selected, screenshots,
+    verdict_tone,
 };
 use crate::App;
 use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
@@ -231,34 +232,39 @@ pub(super) fn poc_section(cx: &Cx, key: &str, title: &str, issue: &IssueRow) -> 
                 .evidence_blob_hash
                 .as_deref()
                 .map_or_else(String::new, |h| format!("Evidence blob {h}"));
+            let head = row()
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(role::data_muted(t, ui::utc_stamp(rt.timestamp_ms)).shrink(0.0))
+                .child(ui::tag(
+                    cx,
+                    verdict_words(&rt.verdict).to_string(),
+                    verdict_tone(&rt.verdict),
+                ))
+                .children(
+                    rt.status_code
+                        .map(|c| role::data(t, c.to_string()).shrink(0.0)),
+                )
+                .children(domain::given_by_words(&rt.given_by).map(|by| {
+                    role::label(t, ui::text::capitalize(by))
+                        .color(t.colors.text_muted)
+                        .shrink(0.0)
+                }))
+                .child(
+                    role::data_muted(t, evidence)
+                        .tooltip(evidence_tip)
+                        .min_w(0.0)
+                        .grow(1.0),
+                );
+            // The reason and the next step, whole.
             body.push(
-                row()
+                col()
                     .key(format!("findings-retest-{}", rt.id))
                     .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(role::data_muted(t, ui::utc_stamp(rt.timestamp_ms)).shrink(0.0))
-                    .child(ui::tag(
-                        cx,
-                        outcome_label(&rt.verdict),
-                        verdict_tone(&rt.verdict),
-                    ))
-                    .children(
-                        rt.status_code
-                            .map(|c| role::data(t, c.to_string()).shrink(0.0)),
-                    )
-                    .child(
-                        role::label(t, rt.summary.clone())
-                            .color(t.colors.text_body)
-                            .tooltip(rt.summary.clone())
-                            .min_w(0.0)
-                            .grow(1.0),
-                    )
-                    .child(
-                        role::data_muted(t, evidence)
-                            .tooltip(evidence_tip)
-                            .shrink(0.0),
-                    ),
+                    .gap(space::XS)
+                    .child(head)
+                    .child(role::body(t, rt.summary.clone()).color(t.colors.text_body)),
             );
         }
     }
@@ -370,6 +376,11 @@ fn details(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
         [fact(t, "Lane", lane_label(issue.lane).to_string(), false)]
             .into_iter()
             .chain(lifecycle)
+            .chain(
+                issue
+                    .reopened_at_ms
+                    .map(|at| fact(t, "Reopened", ui::utc_stamp(at), false)),
+            )
             .chain([
                 fact(t, "PoE level", issue.poe_level.clone(), false),
                 fact(t, "Fingerprint", issue.fingerprint.clone(), true),

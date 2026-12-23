@@ -270,10 +270,12 @@ fn a_proven_finding_is_written_whole_or_not_at_all() -> TestResult {
         triage: &t,
         evidence: &evidence,
         replay: Some(&bad),
+        retest_check: Some("{}"),
     });
     assert!(failed.is_err());
     assert!(store.list_findings()?.is_empty(), "no partial finding");
     assert!(store.list_finding_triages()?.is_empty());
+    assert_eq!(store.finding_retest_check("F-1")?, None);
 
     let good = replay("F-1");
     store.record_proven_finding(&ProvenFinding {
@@ -283,11 +285,16 @@ fn a_proven_finding_is_written_whole_or_not_at_all() -> TestResult {
         triage: &t,
         evidence: &evidence,
         replay: Some(&good),
+        retest_check: Some("{}"),
     })?;
     assert_eq!(store.list_findings()?.len(), 1);
     assert_eq!(store.list_finding_triages()?.len(), 1);
     assert_eq!(store.list_finding_cvss4_vectors()?.len(), 1);
     assert_eq!(store.list_poc_replays("F-1")?.len(), 1);
     assert_eq!(store.list_finding_evidence(Some("F-1"))?.len(), 1);
+    assert_eq!(store.finding_retest_check("F-1")?.as_deref(), Some("{}"));
+    // The saved check goes with the finding.
+    store.delete_findings(&["F-1".to_string()])?;
+    assert_eq!(store.finding_retest_check("F-1")?, None);
     Ok(())
 }

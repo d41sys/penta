@@ -203,8 +203,10 @@ impl Sender<'_, '_> {
         let host = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string));
-        if let Some(host) = &host {
-            self.ctx.pacer.acquire(host).await;
+        if let Some(host) = &host
+            && !self.control.paced(self.ctx.pacer, host).await
+        {
+            return None;
         }
         let replay = ReplayRequest {
             method: req.method.clone(),
@@ -219,18 +221,26 @@ impl Sender<'_, '_> {
             ..ReplayOptions::default()
         };
         self.sent += 1;
-        let resp =
-            match replay_with_options(&replay, self.ctx.policy, self.ctx.store, options).await {
-                Ok(resp) => resp,
-                Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
-                    self.halted = Some(err.to_string());
-                    return None;
-                }
-                Err(_) => {
-                    self.not_sent += 1;
-                    return None;
-                }
-            };
+        let resp = match self
+            .control
+            .in_flight(replay_with_options(
+                &replay,
+                self.ctx.policy,
+                self.ctx.store,
+                options,
+            ))
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+                self.halted = Some(err.to_string());
+                return None;
+            }
+            Err(_) => {
+                self.not_sent += 1;
+                return None;
+            }
+        };
         if let Some(host) = &host {
             self.ctx
                 .pacer
@@ -282,6 +292,7 @@ pub async fn run_api_scan<F>(
 where
     F: FnMut(ApiScanEvent),
 {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut sender = Sender {
         ctx,
         control,

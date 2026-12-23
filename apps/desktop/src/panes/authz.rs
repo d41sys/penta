@@ -36,7 +36,6 @@ use crate::panes::message::Message;
 use ui::theme;
 use ui::{self, Size};
 
-const SETTINGS_KV: &str = "authz_settings";
 const RESULTS_KV: &str = "authz_results";
 const MAX_RESULTS: usize = 2_000;
 const MAX_RUN_EXCHANGES: usize = 5_000;
@@ -749,7 +748,7 @@ pub fn validate_settings(settings: &AuthzSettings) -> Result<(), String> {
 
 fn load_settings(store: &WorkspaceStore) -> AuthzSettings {
     store
-        .get_kv(SETTINGS_KV)
+        .get_kv(domain::AUTHZ_SETTINGS_KEY)
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -765,7 +764,7 @@ fn save_settings_kv(store: &WorkspaceStore, settings: &AuthzSettings) -> Result<
     validate_settings(settings)?;
     let raw = serde_json::to_string(settings).map_err(|e| e.to_string())?;
     store
-        .set_kv(SETTINGS_KV, &raw, now_ms())
+        .set_kv(domain::AUTHZ_SETTINGS_KEY, &raw, now_ms())
         .map_err(|e| e.to_string())
 }
 
@@ -1377,6 +1376,16 @@ pub fn announce_live(app: &mut App) {
 }
 
 /// The status bar's Stop.
+/// Bring the pane in line with a Global Stop, which turned the live checks off.
+pub(crate) fn after_stop(app: &mut App) {
+    let Some(host) = app.host.as_ref() else {
+        return;
+    };
+    let live = saved_live(&host.store);
+    app.authz.saved.live = live;
+    app.authz.form.live = live;
+}
+
 pub(crate) fn stop_live(app: &mut App) {
     toggle_live(app, false);
 }
@@ -1998,6 +2007,7 @@ mod tests {
         let id = host
             .store
             .record_traffic(&TrafficRecord {
+                request_body_missing: false,
                 id: 0,
                 timestamp_ms: 1,
                 method: "GET".into(),
@@ -2036,6 +2046,133 @@ mod tests {
             .expect("the replay is recorded with a handle");
         assert!(!replayed.request_headers_json.contains("savedIdentity7Qm2"));
         // The host owns a runtime, which cannot be dropped from async code.
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A saved check decides a retest; without one, a request whose body History lost is not
+    /// sent as some other request.
+    #[tokio::test]
+    async fn retest_runs_the_saved_check_and_never_sends_a_request_without_its_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut wire) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nAccess denied")
+                    .await;
+            }
+        });
+        let dir = temp_workspace("retest-paths");
+        let host = open_host(&dir).await;
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        let traffic_id = host
+            .store
+            .record_traffic(&TrafficRecord {
+                method: "POST".into(),
+                host: addr.to_string(),
+                path: "/orders".into(),
+                status_code: 200,
+                request_headers_json: "{}".into(),
+                response_headers_json: "{}".into(),
+                scheme: TrafficScheme::Http,
+                request_body_missing: true,
+                ..TrafficRecord::default()
+            })
+            .unwrap();
+        // A row from before a lost body was noted says only how long it was.
+        let unmarked = host
+            .store
+            .record_traffic(&TrafficRecord {
+                method: "POST".into(),
+                host: addr.to_string(),
+                path: "/orders".into(),
+                status_code: 200,
+                request_headers_json: r#"[["Content-Length","12"]]"#.into(),
+                response_headers_json: "{}".into(),
+                scheme: TrafficScheme::Http,
+                ..TrafficRecord::default()
+            })
+            .unwrap();
+        let gone = host
+            .store
+            .record_traffic(&TrafficRecord {
+                method: "POST".into(),
+                host: addr.to_string(),
+                path: "/orders".into(),
+                status_code: 200,
+                request_blob_hash: Some("0".repeat(64)),
+                request_headers_json: "{}".into(),
+                response_headers_json: "{}".into(),
+                scheme: TrafficScheme::Http,
+                ..TrafficRecord::default()
+            })
+            .unwrap();
+        for (id, traffic_id) in [
+            ("F-lost", Some(traffic_id)),
+            ("F-unmarked", Some(unmarked)),
+            ("F-gone", Some(gone)),
+            ("F-checked", None),
+        ] {
+            host.store
+                .upsert_finding(&domain::store::FindingRecord {
+                    id: id.into(),
+                    title: "IDOR".into(),
+                    severity: "high".into(),
+                    vuln_class: "idor".into(),
+                    status: "verified".into(),
+                    asset_id: None,
+                    traffic_id,
+                    summary: String::new(),
+                    poc_script: None,
+                    created_at_ms: 1,
+                })
+                .unwrap();
+        }
+
+        for id in ["F-lost", "F-unmarked", "F-gone"] {
+            let lost = host.findings_retest(id.into()).await.unwrap();
+            assert_eq!(lost.verdict, "execution_failed", "{lost:?}");
+            assert!(wire.try_recv().is_err(), "a request left without its body");
+        }
+
+        let request = |which: &str| serde_json::json!({"method": "GET", "url": format!("http://{addr}/?v={which}")});
+        let check = serde_json::json!({
+            "proof": {
+                "attack": request("attack"),
+                "control": request("control"),
+                "oracle": {"type": "body_regex", "pattern": "HIT"},
+            },
+            "control_then": {"status": 200, "body": "Access denied"},
+        });
+        host.store
+            .set_finding_retest_check("F-checked", &check.to_string(), 1)
+            .unwrap();
+        let fixed = host.findings_retest("F-checked".into()).await.unwrap();
+        assert_eq!(fixed.verdict, "fixed", "{fixed:?}");
+        assert!(fixed.evidence_blob_hash.is_some());
+        let status = host
+            .store
+            .list_findings()
+            .unwrap()
+            .into_iter()
+            .find(|finding| finding.id == "F-checked")
+            .map(|finding| finding.status);
+        assert_eq!(status.as_deref(), Some("fixed"));
+        // Both requests are in History.
+        assert!(wire.try_recv().unwrap().contains("v=control"));
+        assert!(wire.try_recv().unwrap().contains("v=attack"));
+        // The three rows the findings came from, and the control and attack sent now.
+        assert_eq!(host.store.list_traffic(10).unwrap().len(), 5);
         tokio::task::spawn_blocking(move || drop(host))
             .await
             .unwrap();
@@ -2081,6 +2218,7 @@ mod tests {
         let traffic_id = host
             .store
             .record_traffic(&TrafficRecord {
+                request_body_missing: false,
                 id: 0,
                 timestamp_ms: 1,
                 method: "GET".into(),
@@ -2239,6 +2377,7 @@ mod tests {
 
         // Verify run_records filters 2xx proxied non-static GETs by default.
         let mk = |method: &str, path: &str, status: u16, tool: TrafficTool| TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: method.into(),
@@ -2663,6 +2802,368 @@ mod tests {
         }
         close(host).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The process another one stops: a live check waiting for its answer, an Intruder attack
+    /// in its retry sleeps, a command with a child of its own and a terminal job. Run only as
+    /// the child of the test below.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "started by the cross-process stop test"]
+    async fn stop_test_child() {
+        let Ok(spec) = std::env::var("PENTA_STOP_TEST") else {
+            return;
+        };
+        let parts: Vec<&str> = spec.split('|').collect();
+        let &[dir, held_addr, dead_addr] = parts.as_slice() else {
+            panic!("{spec}");
+        };
+        let dir = PathBuf::from(dir);
+        let held_addr: std::net::SocketAddr = held_addr.parse().unwrap();
+        let host = open_host(&dir.join("workspace")).await;
+        // Never accepted from, so the retest below waits for its control's answer.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        host.update_scope(
+            vec![
+                held_addr.to_string(),
+                dead_addr.to_string(),
+                silent_addr.to_string(),
+            ],
+            vec![],
+            true,
+        )
+        .await
+        .unwrap();
+        host.save_authz_settings(live_settings_for(&["bob", "carol"]))
+            .await
+            .unwrap();
+        let endpoint = host::stop::serve(&dir.join("run"), "stop test child", |_| {})
+            .await
+            .unwrap();
+        captured(
+            &host,
+            exchange(&host, held_addr, "/orders/1", TrafficTool::Proxy),
+        );
+        let attack = proxy::IntruderAttack {
+            request: proxy::IntruderConfig {
+                method: "GET".into(),
+                url_template: format!("http://{dead_addr}/?q=\u{a7}x\u{a7}"),
+                headers: domain::HeaderList::new(),
+                body_template: String::new(),
+                mode: proxy::IntruderMode::Sniper,
+                payload_lists: vec![vec!["1".into(), "2".into()]],
+                max_requests: 50,
+            },
+            payload_sets: Vec::new(),
+            grep: proxy::GrepSettings::default(),
+            pool: proxy::ResourcePool {
+                retries: 40,
+                ..proxy::ResourcePool::default()
+            },
+            send_baseline: false,
+        };
+        let attack =
+            host.runtime()
+                .spawn(host.run_intruder(1, attack, std::sync::Arc::default(), None));
+        let mut profile = policy::SandboxProfile::for_workspace(dir.clone(), None);
+        profile.use_os_sandbox = false;
+        profile.timeout_secs = 600;
+        let script = format!(
+            "sleep 600 & echo $! > '{}'; wait",
+            dir.join("grandchild").display()
+        );
+        let command = host.runtime().spawn(async move {
+            policy::run_sandboxed_command("/bin/sh", &["-c".to_string(), script], &profile).await
+        });
+        let mut config = pty::PtyConfig::for_workspace(dir.clone(), None);
+        config.shell = Some(policy::ShellLaunch {
+            program: PathBuf::from("/bin/sh"),
+            args: Vec::new(),
+        });
+        let (terminal, mut output) =
+            pty::PtySession::spawn(&config, domain::EventBus::new()).unwrap();
+        tokio::spawn(async move { while output.recv().await.is_some() {} });
+        let request = |which: &str| serde_json::json!({"method": "GET", "url": format!("http://{silent_addr}/?v={which}")});
+        let check = serde_json::json!({
+            "proof": {
+                "attack": request("attack"),
+                "control": request("control"),
+                "oracle": {"type": "body_regex", "pattern": "HIT"},
+            },
+            "control_then": {"status": 200, "body": "ok"},
+        });
+        host.store
+            .upsert_finding(&domain::store::FindingRecord {
+                id: "F-held".into(),
+                title: "IDOR".into(),
+                severity: "high".into(),
+                vuln_class: "idor".into(),
+                status: "verified".into(),
+                asset_id: None,
+                traffic_id: None,
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        host.store
+            .set_finding_retest_check("F-held", &check.to_string(), 1)
+            .unwrap();
+        let retest = host.runtime().spawn(host.findings_retest("F-held".into()));
+        terminal.io().write_input(b"sleep 599\n").unwrap();
+        until(|| terminal.io().shell_in_foreground() == Some(false)).await;
+        std::fs::write(dir.join("ready"), "").unwrap();
+
+        // Each of these ends only because of the stop.
+        let attack = attack.await.unwrap();
+        assert!(attack.stopped, "{attack:?}");
+        let retested = retest.await.unwrap();
+        assert!(
+            retested.is_err(),
+            "the retest was not stopped: {retested:?}"
+        );
+        assert!(matches!(
+            command.await.unwrap(),
+            Err(policy::SandboxError::Stopped(_))
+        ));
+        assert!(!host.authz.is_on());
+        until(|| terminal.io().shell_in_foreground() == Some(true)).await;
+        endpoint.finish().await;
+        drop(terminal);
+        close(host).await;
+    }
+
+    #[cfg(unix)]
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("it never happened");
+    }
+
+    /// `penta stop` from another process: every kind of work ends, the answer names it, no
+    /// request leaves afterwards, and the live checks stay off when the workspace reopens.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_from_another_process_ends_attack_live_check_and_children() {
+        use std::sync::Arc;
+        let (held_addr, mut wire) = held_upstream().await;
+        // Hangs up on every request, so the attack keeps retrying.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let dir = temp_workspace("cross-stop");
+        std::fs::create_dir_all(dir.join("workspace")).unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "panes::authz::tests::stop_test_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(
+                "PENTA_STOP_TEST",
+                format!("{}|{held_addr}|{dead_addr}", dir.display()),
+            )
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (_, reply) = held(&mut wire).await;
+        until(|| dir.join("ready").exists() && hits.load(Ordering::SeqCst) > 0).await;
+        let grandchild = std::fs::read_to_string(dir.join("grandchild")).unwrap();
+
+        let answers = host::stop::stop_processes(&dir.join("run")).await;
+
+        let at_answer = hits.load(Ordering::SeqCst);
+        let [answer] = answers.as_slice() else {
+            panic!("{answers:?}");
+        };
+        assert!(answer.answered, "{answer:?}");
+        assert_eq!(answer.running, Vec::<String>::new(), "{answer:?}");
+        for what in [
+            "1 Intruder attack",
+            "1 authorization check",
+            "1 sandboxed command",
+            "1 terminal command",
+            "1 retest",
+        ] {
+            assert!(
+                answer.stopped.iter().any(|s| s == what),
+                "{what}: {answer:?}"
+            );
+        }
+        // The answer the live check waited for comes now; its next identity is not sent.
+        let _ = reply.send(OK);
+        quiet(&mut wire).await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), at_answer);
+        let alive = std::process::Command::new("kill")
+            .args(["-0", grandchild.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the grandchild outlived the stop");
+        assert!(child.wait().await.unwrap().success());
+        let host = open_host(&dir.join("workspace")).await;
+        assert!(!host.authz.is_on());
+        assert!(!saved_live(&host.store));
+        close(host).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A group send and a race waiting on their first answer: each counts once, and neither
+    /// sends again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_a_group_send_and_a_race() {
+        if !crate::alone::alone().unwrap() {
+            return;
+        }
+        let (addr, mut wire) = held_upstream().await;
+        let dir = temp_workspace("stop-group");
+        let host = open_host(&dir).await;
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        let request = |path: &str| proxy::ReplayRequest {
+            method: "GET".into(),
+            url: format!("http://{addr}{path}"),
+            headers: domain::HeaderList::new(),
+            body: Vec::new(),
+        };
+        let grouped = |path: &str| proxy::group_send::GroupRequest {
+            request: request(path),
+            redirect: proxy::replay::RedirectMode::Never,
+            redirect_cookies: false,
+        };
+        let group = host.runtime().spawn(host.send_group(
+            vec![grouped("/one"), grouped("/two"), grouped("/three")],
+            proxy::group_send::GroupSendMode::SeparateConnections,
+        ));
+        let (first, _group_reply) = held(&mut wire).await;
+        assert!(first.contains("/one"), "{first}");
+        let race = host
+            .runtime()
+            .spawn(host.race(vec![request("/race"), request("/race")]));
+        let _race_replies = (held(&mut wire).await, held(&mut wire).await);
+
+        let answer = host::stop::stop_here("test").await;
+
+        assert_eq!(answer.stopped, ["2 replay"], "{answer:?}");
+        assert_eq!(answer.running, Vec::<String>::new(), "{answer:?}");
+        assert!(group.await.unwrap().is_err());
+        assert!(race.await.unwrap().is_err());
+        quiet(&mut wire).await;
+        close(host).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The switch a stop turns off stays off, saved, and the report says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_turns_live_checks_off_and_saves_that() {
+        if !crate::alone::alone().unwrap() {
+            return;
+        }
+        let dir = temp_workspace("stop-live");
+        let host = open_host(&dir).await;
+        host.save_authz_settings(live_settings_for(&["bob"]))
+            .await
+            .unwrap();
+        assert!(host.authz.is_on() && saved_live(&host.store));
+
+        let answer = host::stop::stop_here("test").await;
+
+        assert!(!host.authz.is_on() && !saved_live(&host.store));
+        assert_eq!(answer.notes, [policy::stop::NOTE_AUTHZ_OFF], "{answer:?}");
+        close(host).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ends itself the way the window does. Run only as the child of the test below.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "started by a_signal_that_ends_the_window_takes_its_children"]
+    async fn signal_test_child() {
+        let Ok(dir) = std::env::var("PENTA_SIGNAL_TEST_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        crate::end_on_signals().unwrap();
+        let mut profile = policy::SandboxProfile::for_workspace(dir.clone(), None);
+        profile.use_os_sandbox = false;
+        profile.timeout_secs = 600;
+        let script = format!(
+            "sleep 600 & echo $! > '{}'; wait",
+            dir.join("grandchild").display()
+        );
+        let _ =
+            policy::run_sandboxed_command("/bin/sh", &["-c".to_string(), script], &profile).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_signal_that_ends_the_window_takes_its_children() {
+        let dir = temp_workspace("window-signal");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "panes::authz::tests::signal_test_child",
+                "--ignored",
+            ])
+            .env("PENTA_SIGNAL_TEST_DIR", &dir)
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let written = dir.join("grandchild");
+        until(|| std::fs::read_to_string(&written).is_ok_and(|pid| pid.ends_with('\n'))).await;
+        let grandchild = std::fs::read_to_string(&written).unwrap();
+        let kill = |args: [&str; 2]| {
+            std::process::Command::new("kill")
+                .args(args)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        assert!(kill(["-TERM", &child.id().unwrap().to_string()]));
+        child.wait().await.unwrap();
+
+        until(|| !kill(["-0", grandchild.trim()])).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn live_settings_for(identities: &[&str]) -> AuthzSettings {
+        AuthzSettings {
+            config: AuthzConfig {
+                identities: identities
+                    .iter()
+                    .map(|name| AuthzIdentity {
+                        name: (*name).to_string(),
+                        headers: BTreeMap::from([(
+                            "Authorization".to_string(),
+                            format!("Bearer {name}-token-7Qm2"),
+                        )]),
+                    })
+                    .collect(),
+                test_unauthenticated: false,
+                ..AuthzConfig::default()
+            },
+            live: true,
+            ..AuthzSettings::default()
+        }
     }
 
     #[test]

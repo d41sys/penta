@@ -326,6 +326,22 @@ pub async fn run_abuse_control_test_with_pacer(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<AceReport, AceError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Scan,
+        run_abuse_control_test_with_pacer_now(config, policy, pacer, store, blobs, bus),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(AceError::Transport(stopped.to_string())))
+}
+
+async fn run_abuse_control_test_with_pacer_now(
+    config: &AceConfig,
+    policy: &ScopePolicy,
+    pacer: &EgressPacer,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<AceReport, AceError> {
     let validated = validate_ace_config(config)?;
     enforce_ace_policy(config, &validated, policy)?;
 

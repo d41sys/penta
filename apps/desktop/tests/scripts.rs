@@ -773,3 +773,34 @@ fn findings_screenshot_edits() {
         "what was last edited is what is stored"
     );
 }
+
+/// The window answers a signal itself: it ends its children and leaves with the signal's
+/// code, where a process without the handler is killed. Its script is a pipe nothing is
+/// written to, so it waits there.
+#[cfg(unix)]
+#[test]
+fn a_signal_ends_the_window_by_its_own_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("script.weft");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let folder = dir.path().join("workspace");
+    let mut window = script_app(&folder)
+        .arg("--script")
+        .arg(&pipe)
+        .spawn()
+        .unwrap();
+    // Opens once the app opens its end to read the script.
+    let writing = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &window.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = window.wait().unwrap();
+    drop(writing);
+    assert_eq!(status.code(), Some(128 + 15), "{status}");
+}

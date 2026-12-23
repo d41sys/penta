@@ -30,7 +30,7 @@ use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
 use crate::screenshot::Screenshot;
 use crate::store::{
     CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingRecord,
-    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord,
+    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord, given_by_words,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -262,7 +262,7 @@ pub struct FindingStaleness {
 
 /// Compute finding staleness from persisted retest history and finding verification state.
 ///
-/// Uses the newest retest matching `finding.id` with a `verified` or `reproduced` verdict; if none
+/// Uses the newest retest matching `finding.id` with a `verified` or `still_vulnerable` verdict; if none
 /// exist and the finding itself has status `verified`, falls back to `finding.created_at_ms`.
 /// Otherwise returns [`StalenessStatus::Unverified`].
 ///
@@ -332,7 +332,7 @@ fn compute_finding_staleness_inner(
 fn is_verified_retest_verdict(verdict: &str) -> bool {
     matches!(
         verdict.trim().to_ascii_lowercase().as_str(),
-        "verified" | "reproduced"
+        "verified" | "still_vulnerable"
     )
 }
 
@@ -590,9 +590,11 @@ fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64
                 } else {
                     format!(" — {}", rt.summary.trim())
                 };
+                let by =
+                    given_by_words(&rt.given_by).map_or_else(String::new, |by| format!(", {by}"));
                 out.push_str(&format!(
-                    "- **{}**{} @ `{}`{}\n",
-                    rt.verdict, status_str, rt.timestamp_ms, summary_str
+                    "- **{}**{}{} @ `{}`{}\n",
+                    rt.verdict, status_str, by, rt.timestamp_ms, summary_str
                 ));
             }
             out.push('\n');
@@ -1018,9 +1020,10 @@ fn build_sarif_code_flows(item: &EnrichedFinding, artifact_uri: &str) -> Option<
         } else {
             format!(": {summary}")
         };
+        let by = given_by_words(&rt.given_by).map_or_else(String::new, |by| format!(", {by}"));
         let message = format!(
-            "Retest verdict '{}'{} @ {}ms{}",
-            rt.verdict, status_part, rt.timestamp_ms, summary_part
+            "Retest verdict '{}'{}{} @ {}ms{}",
+            rt.verdict, status_part, by, rt.timestamp_ms, summary_part
         );
         steps.push(TraceStep {
             timestamp_ms: rt.timestamp_ms,
@@ -1410,8 +1413,10 @@ fn html_marked(
                     } else {
                         format!(" &mdash; {}", html_escape(rt.summary.trim()))
                     };
+                    let by = given_by_words(&rt.given_by)
+                        .map_or_else(String::new, |by| format!(", {by}"));
                     format!(
-                        "<li><strong>{verdict}</strong>{code} @ <code>{ts}</code>{note}</li>",
+                        "<li><strong>{verdict}</strong>{code}{by} @ <code>{ts}</code>{note}</li>",
                         verdict = html_escape(&rt.verdict),
                         ts = rt.timestamp_ms,
                     )
@@ -3635,6 +3640,7 @@ mod tests {
                 status_code: Some(400),
                 summary: "Parameterized query deployed".to_string(),
                 evidence_blob_hash: None,
+                given_by: "person".to_string(),
             }],
         };
 
@@ -3656,12 +3662,17 @@ mod tests {
         assert!(md.contains("parameterized prepared statements"));
         assert!(md.contains("Retest History"));
         assert!(md.contains("Parameterized query deployed"));
+        assert!(
+            md.contains("**fixed** (HTTP 400), given by a person"),
+            "{md}"
+        );
 
         let html = export_executive_report_html("lab", &pair, &[], &[]);
         assert!(html.contains("Active Findings: 1"));
         assert!(html.contains("parameterized prepared statements"));
         assert!(html.contains("Retest History"));
         assert!(html.contains("Parameterized query deployed"));
+        assert!(html.contains("(HTTP 400), given by a person"));
 
         let sarif = export_findings_sarif_value(&pair);
         assert_eq!(
@@ -3761,10 +3772,11 @@ mod tests {
                 id: 1,
                 finding_id: "F-LEAK".to_string(),
                 timestamp_ms: 1001,
-                verdict: "reproduced".to_string(),
+                verdict: "still_vulnerable".to_string(),
                 status_code: Some(200),
                 summary: format!("Still leaking {pan} and {b64_std}"),
                 evidence_blob_hash: None,
+                given_by: String::new(),
             }],
         }];
 

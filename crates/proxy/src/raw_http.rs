@@ -460,6 +460,7 @@ pub(crate) fn record_exchange(
     let encoding = resp.headers.get_joined("content-encoding");
     let body_text = crate::encoding::decode_body_for_text(encoding.as_deref(), &resp.body);
     let record = TrafficRecord {
+        request_body_missing: false,
         id: 0,
         timestamp_ms: ts_ms,
         method: req.method.to_ascii_uppercase(),

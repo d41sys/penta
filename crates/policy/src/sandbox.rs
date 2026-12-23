@@ -16,6 +16,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::watch;
 
+use crate::stop::{WorkKind, watch_group};
+
 /// Sensitive host credential directories masked/denied inside OS sandboxes.
 pub const SENSITIVE_CREDENTIAL_SUBDIRS: &[&str] = &[".ssh", ".aws", ".kube", ".gnupg", ".docker"];
 
@@ -138,6 +140,8 @@ pub enum SandboxError {
          (sandbox-exec on macOS, bwrap on Linux); run it in a container instead"
     )]
     ConfinementUnavailable,
+    #[error("{0}")]
+    Stopped(#[from] crate::stop::Stopped),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,10 +620,11 @@ pub async fn run_sandboxed_command(
     args: &[String],
     profile: &SandboxProfile,
 ) -> Result<SandboxOutcome, SandboxError> {
-    let (mut cmd, backend) = build_sandboxed_command(program, args, profile, false)?;
+    let (mut cmd, backend) = build_sandboxed_command(program, args, profile, true)?;
 
     let started = Instant::now();
     let mut child = cmd.spawn()?;
+    let mut watch = watch_group(child.id(), WorkKind::Command);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let cap = profile.max_output_bytes;
@@ -638,10 +643,15 @@ pub async fn run_sandboxed_command(
         Ok(Ok(tuple)) => tuple,
         Ok(Err(e)) => return Err(SandboxError::Io(e)),
         Err(_) => {
+            watch.end();
             let _ = child.kill().await;
             return Err(SandboxError::TimedOut(profile.timeout_secs));
         }
     };
+    watch.end();
+    if watch.is_stopped() {
+        return Err(crate::stop::Stopped.into());
+    }
 
     Ok(SandboxOutcome {
         backend,
@@ -699,6 +709,7 @@ pub async fn run_sandboxed_command_streaming(
     let group = GroupKill::new(None, Some(tag_file));
     let mut child = cmd.spawn()?;
     let group = GroupKill::new(child.id(), group.take_tag_file());
+    let mut watch = watch_group(child.id(), WorkKind::Command);
     let cap = profile.max_output_bytes;
     let out_task = tokio::spawn(read_streaming(
         child.stdout.take(),
@@ -727,6 +738,7 @@ pub async fn run_sandboxed_command_streaming(
             // The leader is gone; anything it left in its group is stopped now. A process that
             // escaped the group can still hold the pipes open, so the readers get a short grace
             // period and are then abandoned (their output so far is lost and `truncated` set).
+            watch.end();
             group.kill();
             match tokio::time::timeout(EXIT_GRACE, async {
                 let out = join_reader(out_task).await?;
@@ -753,6 +765,12 @@ pub async fn run_sandboxed_command_streaming(
     };
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    // A stop ended it, whether or not it has been seen to leave yet.
+    let end = if watch.is_stopped() {
+        End::Cancelled
+    } else {
+        end
+    };
     match end {
         End::Done(Ok((status, (stdout_bytes, out_trunc), (stderr_bytes, err_trunc)))) => {
             Ok(StreamedOutcome::Exited(SandboxOutcome {
@@ -777,6 +795,7 @@ pub async fn run_sandboxed_command_streaming(
             Err(SandboxError::TimedOut(profile.timeout_secs))
         }
         End::Cancelled => {
+            watch.end();
             group.kill();
             let _ = child.kill().await;
             aborts.iter().for_each(tokio::task::AbortHandle::abort);

@@ -63,6 +63,8 @@ pub struct ProvenFinding<'a> {
     pub triage: &'a FindingTriageRecord,
     pub evidence: &'a [FindingEvidenceRecord],
     pub replay: Option<&'a PocReplayRecord>,
+    /// The check a retest of this finding runs, saved with it or not at all.
+    pub retest_check: Option<&'a str>,
 }
 
 /// When a catalog was last fetched and whether it is past `max_age_ms`.
@@ -172,6 +174,9 @@ impl WorkspaceStore {
                     r.evidence_blob_hash
                 ],
             )?;
+        }
+        if let Some(spec) = p.retest_check {
+            super::retest::put_retest_check(&tx, &f.id, spec, p.triage.updated_at_ms)?;
         }
         tx.commit()?;
         Ok(())

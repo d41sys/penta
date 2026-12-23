@@ -80,6 +80,7 @@ pub(super) fn issue(id: &str, title: &str, severity: &str, state: &str) -> Issue
         updated_ms: 1,
         lane: FindingLane::Candidate,
         closed_at_ms: None,
+        reopened_at_ms: None,
     }
 }
 
@@ -271,7 +272,7 @@ fn a_finding_recorded_from_a_message_carries_its_url_host_and_exchange() {
 }
 
 #[test]
-fn a_fixed_retest_closes_the_finding_and_a_reproduced_one_proves_it() {
+fn a_fixed_retest_closes_the_finding_and_a_still_vulnerable_one_proves_it() {
     let store = WorkspaceStore::open_in_memory().unwrap();
     let mut rec = issue("F-rt", "Retested", "high", "pending").finding;
     rec.created_at_ms = 10;
@@ -280,7 +281,7 @@ fn a_fixed_retest_closes_the_finding_and_a_reproduced_one_proves_it() {
         .record_finding_retest(
             "F-rt",
             20,
-            "reproduced",
+            "still_vulnerable",
             Some(200),
             "Still open",
             Some("abc"),
@@ -432,7 +433,7 @@ fn findings_enrichment_joins_triage_evidence_retests_and_location() {
         .record_finding_retest(
             "F-IDOR-1",
             1004,
-            "reproduced",
+            "still_vulnerable",
             Some(200),
             "Still 200 OK",
             None,
@@ -602,7 +603,7 @@ fn a_clean_pdf_report_is_saved_unchanged_by_the_secret_gate() {
             .record_finding_retest(
                 &format!("F-{i}"),
                 1_700_000_100_000,
-                "reproduced",
+                "still_vulnerable",
                 Some(200),
                 "still 200",
                 Some(&format!("{i:x}").repeat(64)[..64]),
@@ -1286,7 +1287,7 @@ fn no_format_shows_a_credential_a_finding_quotes() {
             })
             .unwrap();
         store
-            .record_finding_retest(&id, 2, "reproduced", Some(200), &quote(shape), None)
+            .record_finding_retest(&id, 2, "still_vulnerable", Some(200), &quote(shape), None)
             .unwrap();
         store
             .upsert_coverage_entry(
@@ -1517,7 +1518,7 @@ proptest! {
             })
             .unwrap();
         store
-            .record_finding_retest("F-1", 2, "reproduced", Some(200), &retest, None)
+            .record_finding_retest("F-1", 2, "still_vulnerable", Some(200), &retest, None)
             .unwrap();
         for format in ExportFormat::ALL {
             let out = render_redacted_export(&store, &no_blobs(), &workspace, &[], format).unwrap();

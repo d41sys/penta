@@ -1,6 +1,9 @@
 //! Penta's desktop front end on Weft: the app state the panes share, the window's setup, and
 //! the root view (the shell in `shell`, the panes in `panes`).
 
+#[cfg(test)]
+#[path = "../../../crates/policy/tests/it/alone.rs"]
+mod alone;
 mod backend;
 mod host;
 mod http_text;
@@ -42,6 +45,8 @@ pub struct App {
     pub open_error: Option<String>,
     /// Set once [`App::shutdown_for_exit`] ran, so closing then quitting waits only once.
     exited: bool,
+    /// Lets `penta stop` reach this window; `None` headless, or if it could not be opened.
+    pub(crate) stop_server: Option<shell::stop::StopServer>,
     /// Set in setup; background tasks change state through it.
     pub ui: Option<Proxy<App>>,
     /// Tabs, splits, the top bar's popovers, the notifications and the appearance.
@@ -140,6 +145,7 @@ impl App {
             settings,
             settings_watch: None,
             exited: false,
+            stop_server: None,
             ui: None,
             shell,
             palette: CommandModel::new(),
@@ -498,6 +504,7 @@ impl App {
         panes::organizer::flush_pending(self);
         panes::note::flush_pending(self);
         panes::extensions::stop_running_jobs(&self.extensions);
+        self.stop_server = None;
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
             shutdown_host_services(old_host);
@@ -1066,6 +1073,18 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
         true
     });
     let ui = rt.proxy();
+    if !headless && let Some(dir) = ::host::stop::runtime_dir() {
+        let server_ui = ui.clone();
+        ui.send(
+            move |app: &mut App, _| match shell::stop::StopServer::start(dir, server_ui) {
+                Ok(server) => app.stop_server = Some(server),
+                Err(e) => app.toast(
+                    Tone::Warning,
+                    format!("`penta stop` cannot reach this window: {e}"),
+                ),
+            },
+        );
+    }
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
         ui.send(|app: &mut App, _| authz::announce_live(app));
@@ -1165,9 +1184,19 @@ fn pacing(r: &shell::rendering::RenderingPrefs) -> Pacing {
     }
 }
 
+/// Children run in groups of their own, which the desktop's signals do not reach: a signal
+/// that ends the window ends them first.
+fn end_on_signals() -> std::io::Result<()> {
+    policy::stop::on_termination(|signal| {
+        policy::stop::end_children();
+        std::process::exit(128 + signal);
+    })
+}
+
 fn main() -> Result<(), String> {
     let args = Args::from_env()?;
     let headless = args.headless();
+    end_on_signals().map_err(|e| format!("cannot watch for signals: {e}"))?;
     let app = App::new(&host::workspace_folder(), headless);
     args.launch_with("Penta", (1280.0, 800.0), app, view, move |rt| {
         setup(rt, headless)

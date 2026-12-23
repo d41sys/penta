@@ -562,6 +562,7 @@ pub async fn run_param_miner(
     control: &AttackControl,
     mut on_event: impl FnMut(ParamMinerEvent),
 ) -> ParamMinerReport {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut report = ParamMinerReport::default();
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
         .policy

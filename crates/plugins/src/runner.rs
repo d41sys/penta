@@ -133,6 +133,19 @@ pub async fn run_tier0_http_probe(
     url: &str,
     proxy_url: Option<&str>,
 ) -> Result<Tier0ProbeResult, RunnerError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        run_tier0_http_probe_now(policy, url, proxy_url),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(RunnerError::Invalid(stopped.to_string())))
+}
+
+async fn run_tier0_http_probe_now(
+    policy: &ScopePolicy,
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<Tier0ProbeResult, RunnerError> {
     match policy.evaluate_url(url, ActionRisk::Passive) {
         PolicyDecision::Allow => {}
         PolicyDecision::RequireApproval { reason } => {

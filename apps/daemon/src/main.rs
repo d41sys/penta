@@ -1,7 +1,9 @@
 //! Persistent session daemon (`penta-daemon`) serving `penta-host` over `penta-os` IPC.
 //!
 //! Keeps workspace sessions, registered blocks, and control-plane endpoints alive across
-//! desktop window restarts. It only reads the workspace, so it takes no writer lock. Binds strictly to loopback with constant-time token auth,
+//! desktop window restarts. It only reads the workspace, so it takes no writer lock. A Global
+//! Stop sent to it is passed on to every Penta process; what each then saves is that process's
+//! write. Binds strictly to loopback with constant-time token auth,
 //! bounded connection concurrency, read timeouts, and capped NDJSON frame reads.
 
 use std::path::PathBuf;
@@ -9,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use host::{HostController, IpcError, MAX_IPC_FRAME_BYTES, decode_request, encode_response};
+use protocol::{HostCommand, HostEvent};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
@@ -68,6 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let ctrl = Arc::clone(&controller);
+        let runtime_dir = dirs.runtime_dir.clone();
         let expected_token = Arc::clone(&expected);
         tokio::spawn(async move {
             let _permit = permit;
@@ -103,6 +107,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let trimmed = line.trim();
                 let (resp, fatal) = match decode_request(trimmed, &expected_token) {
+                    Ok(req) if req.command == HostCommand::GlobalStop => {
+                        // Not under the controller's lock: it waits for work to end.
+                        let processes = host::stop::stop_processes(&runtime_dir).await;
+                        let resp = host::DaemonResponse {
+                            api_version: protocol::PROTOCOL_API_VERSION,
+                            id: req.id,
+                            ok: true,
+                            event: Some(HostEvent::Stopped { processes }),
+                            error: None,
+                        };
+                        (resp, false)
+                    }
                     Ok(req) => (ctrl.lock().await.handle_command(req.id, req.command), false),
                     Err(err) => {
                         let fatal = matches!(err, IpcError::Unauthorized | IpcError::FrameTooLarge);

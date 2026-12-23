@@ -758,8 +758,8 @@ async fn execute_command_custom_tool(
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    policy::stop::own_group(&mut cmd);
 
     for safe_key in minimal_safe_env_keys() {
         if let Ok(val) = std::env::var(safe_key) {
@@ -773,6 +773,7 @@ async fn execute_command_custom_tool(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn custom tool binary '{program}': {e}"))?;
+    let mut watch = policy::stop::watch_group(child.id(), policy::stop::WorkKind::Command);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -790,6 +791,7 @@ async fn execute_command_custom_tool(
         Ok(Ok(tuple)) => tuple,
         Ok(Err(e)) => return Err(format!("custom tool command I/O error: {e}")),
         Err(_) => {
+            watch.end();
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(format!(
@@ -798,6 +800,10 @@ async fn execute_command_custom_tool(
         }
     };
 
+    watch.end();
+    if watch.is_stopped() {
+        return Err(policy::stop::Stopped.to_string());
+    }
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     Ok(CustomToolExecResult {
         tool_id: tool.id.clone(),

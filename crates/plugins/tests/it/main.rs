@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod actions;
+#[path = "../../../policy/tests/it/alone.rs"]
+mod alone;
 mod blue_crypto_plugins;
 mod dynamic_re_plugins;
 mod external_tools;

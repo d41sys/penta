@@ -117,7 +117,9 @@ fn classify_llm_error(err: &LlmError) -> FailureClass {
         },
         LlmError::InvalidResponse(msg) => classify_error_message(msg),
         LlmError::InvalidBaseUrl(_) => FailureClass::AuthOrQuota,
-        LlmError::ContextOverflow(_) | LlmError::Budget(_) => FailureClass::Transient,
+        LlmError::ContextOverflow(_) | LlmError::Budget(_) | LlmError::Stopped(_) => {
+            FailureClass::Transient
+        }
     }
 }
 
@@ -1157,6 +1159,15 @@ impl LlmPool {
         messages: &[AgentMessage],
         tools: &[ToolSchema],
     ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
+        let request = self.run_with_telemetry(messages, tools);
+        policy::stop::run(policy::stop::WorkKind::ModelRequest, request).await?
+    }
+
+    async fn run_with_telemetry(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSchema],
+    ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
         let started = Instant::now();
         let client = match self.configured_client() {
             Ok(client) => client,
@@ -1266,6 +1277,16 @@ impl LlmPool {
     /// Complete a streaming turn with live SSE token deltas, safe-window failover
     /// (never failing over after the first token chunk is emitted), and exact telemetry.
     pub async fn complete_streaming(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSchema],
+        on_chunk: Option<StreamCallback>,
+    ) -> Result<(LlmTurnResponse, PoolTurnTelemetry), LlmError> {
+        let request = self.run_streaming(messages, tools, on_chunk);
+        policy::stop::run(policy::stop::WorkKind::ModelRequest, request).await?
+    }
+
+    async fn run_streaming(
         &self,
         messages: &[AgentMessage],
         tools: &[ToolSchema],
@@ -1503,7 +1524,10 @@ fn is_request_scoped_client_error(err: &LlmError) -> bool {
             .status()
             .is_some_and(|s| matches!(s.as_u16(), 400 | 404 | 413 | 422)),
         LlmError::ContextOverflow(_) => true,
-        LlmError::InvalidBaseUrl(_) | LlmError::InvalidResponse(_) | LlmError::Budget(_) => false,
+        LlmError::InvalidBaseUrl(_)
+        | LlmError::InvalidResponse(_)
+        | LlmError::Budget(_)
+        | LlmError::Stopped(_) => false,
     }
 }
 
@@ -1521,7 +1545,8 @@ fn is_retryable_failover_error(err: &LlmError) -> bool {
         | LlmError::InvalidResponse(_)
         | LlmError::ContextOverflow(_)
         // Another provider costs from the same budget.
-        | LlmError::Budget(_) => false,
+        | LlmError::Budget(_)
+        | LlmError::Stopped(_) => false,
     }
 }
 

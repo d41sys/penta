@@ -207,12 +207,13 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord,
-    AuditTemplateRecord, AuthMacroRecord, CatalogStatus, CommandAuditRecord, CoverageEntryRecord,
-    CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
-    FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
-    HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord,
-    LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
+    AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
+    AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord, AuthMacroRecord, CatalogStatus,
+    CommandAuditRecord, ControlCheck, CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG,
+    FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord,
+    FindingRetestInput, FindingRetestRecord, FindingTriageRecord, HoneytokenRow, HypothesisRecord,
+    IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord,
+    MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
     PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord, ProofManifest,
@@ -220,8 +221,8 @@ pub use store::{
     RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
     SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
     TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,
-    TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow,
-    WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
+    TrafficState, TrafficTool, VaultSecretRow, VerdictBy, WebSocketFrameRecord, WorkflowRunRow,
+    WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved, given_by_words,
 };
 pub use store::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
@@ -339,6 +340,7 @@ mod tests {
                 "0030_import_identity",
                 "0031_evidence_is_a_claim_until_proven",
                 "0032_finding_attachments",
+                "0033_retest_oracle",
             ]
         );
 
@@ -426,6 +428,7 @@ mod tests {
 
         let tid = store.record_traffic_with_fts(
             &TrafficRecord {
+                request_body_missing: false,
                 id: 0,
                 timestamp_ms: 1_700_000_000_000,
                 method: "POST".to_string(),

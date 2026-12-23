@@ -312,6 +312,18 @@ async fn probe_remote_mcp_tools_inner(
     cfg: &RemoteMcpServerConfig,
     policy: Option<&ScopePolicy>,
 ) -> Result<RemoteMcpProbeResult, McpHttpError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        probe_remote_mcp_tools_inner_now(cfg, policy),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(McpHttpError::Transport(stopped.to_string())))
+}
+
+async fn probe_remote_mcp_tools_inner_now(
+    cfg: &RemoteMcpServerConfig,
+    policy: Option<&ScopePolicy>,
+) -> Result<RemoteMcpProbeResult, McpHttpError> {
     let (client, parsed) = build_pinned_client(cfg, policy, ActionRisk::Passive).await?;
     let session_id = try_initialize_session(&client, &parsed, cfg).await;
 
@@ -361,6 +373,20 @@ impl std::fmt::Debug for RemoteMcpCall<'_> {
 /// then by `admissions`: the server's live `tools/list` must show a tool that was approved for
 /// this server, is unchanged, and is not blocked by screening.
 pub async fn call_remote_mcp_tool(
+    cfg: &RemoteMcpServerConfig,
+    policy: &ScopePolicy,
+    admissions: &Admissions,
+    call: RemoteMcpCall<'_>,
+) -> Result<RemoteMcpCallResult, McpHttpError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        call_remote_mcp_tool_now(cfg, policy, admissions, call),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(McpHttpError::Transport(stopped.to_string())))
+}
+
+async fn call_remote_mcp_tool_now(
     cfg: &RemoteMcpServerConfig,
     policy: &ScopePolicy,
     admissions: &Admissions,

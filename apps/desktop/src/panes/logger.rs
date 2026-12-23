@@ -101,6 +101,7 @@ mod tests {
     ) -> TrafficQueryRow {
         TrafficQueryRow {
             record: TrafficRecord {
+                request_body_missing: false,
                 id,
                 timestamp_ms: 1_000,
                 method: "GET".to_string(),

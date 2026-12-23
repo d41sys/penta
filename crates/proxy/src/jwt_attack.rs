@@ -479,6 +479,7 @@ pub async fn run_jwt_attack(
     ctx: AttackContext<'_>,
     control: &AttackControl,
 ) -> JwtAttackReport {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut report = JwtAttackReport::default();
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
         .policy

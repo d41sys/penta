@@ -1458,7 +1458,11 @@ pub async fn run_autonomous_loop_with_options(
         .as_deref()
         .or(config.workspace_dir.as_deref());
     let goal = effective_goal(options);
-    let cancel = options.cancel.as_deref();
+    // A Global Stop cancels the run the same way the person cancelling it does.
+    let work = policy::stop::begin(policy::stop::WorkKind::Agent);
+    let cancel = options.cancel.clone().unwrap_or_default();
+    work.sets(Arc::clone(&cancel));
+    let cancel = Some(&*cancel);
     let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     let emit = |event: AgentRunEvent| {
         if let Some(cb) = &options.on_event {
@@ -1551,7 +1555,8 @@ pub async fn run_autonomous_loop_with_options(
                         total_completion = total_completion.saturating_add(usage.completion_tokens);
                     }
                 }
-                other => break other,
+                // A stop also ends the model request itself; that is a cancellation too.
+                other => break other.filter(|_| !is_cancelled()),
             }
         };
         let Some(response) = response else {
@@ -2608,8 +2613,9 @@ async fn run_plugin_action(
             ));
         }
     }
-    let proxy_url = proxy.map(|route| match route {
-        ProxyRoute::Listener { url, .. } | ProxyRoute::External(url) => url,
+    let proxy_url = proxy.and_then(|route| match route {
+        ProxyRoute::Listener { url, .. } | ProxyRoute::External(url) => Some(url),
+        ProxyRoute::History { .. } => None,
     });
     let started = plugins::actions::start_action(plugins::actions::ActionRequest {
         caller: "agent",
@@ -4438,6 +4444,7 @@ mod tests {
         request.push("Cookie", format!("sid={token}"));
         let hit = TrafficSearchHit {
             record: domain::TrafficRecord {
+                request_body_missing: false,
                 id: 1,
                 timestamp_ms: 1,
                 method: "GET".into(),

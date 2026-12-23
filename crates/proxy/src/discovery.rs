@@ -268,7 +268,11 @@ fn random_name() -> String {
 
 /// The reply to a GET of `url`, or `None` when there is none; the error says why a request
 /// that was sent is missing from History.
-async fn fetch(ctx: AttackContext<'_>, url: &str) -> Result<Option<Reply>, String> {
+async fn fetch(
+    ctx: AttackContext<'_>,
+    control: &AttackControl,
+    url: &str,
+) -> Result<Option<Reply>, String> {
     if !matches!(
         ctx.policy.evaluate_url(url, ActionRisk::Active),
         PolicyDecision::Allow
@@ -281,7 +285,9 @@ async fn fetch(ctx: AttackContext<'_>, url: &str) -> Result<Option<Reply>, Strin
     else {
         return Ok(None);
     };
-    ctx.pacer.acquire(&host).await;
+    if !control.paced(ctx.pacer, &host).await {
+        return Ok(None);
+    }
     let req = ReplayRequest {
         method: "GET".into(),
         url: url.to_string(),
@@ -294,7 +300,10 @@ async fn fetch(ctx: AttackContext<'_>, url: &str) -> Result<Option<Reply>, Strin
         tool_source: ToolSource::Discovery,
         ..ReplayOptions::default()
     };
-    let resp = match replay_with_options(&req, ctx.policy, ctx.store, options).await {
+    let resp = match control
+        .in_flight(replay_with_options(&req, ctx.policy, ctx.store, options))
+        .await
+    {
         Ok(resp) => resp,
         Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
             return Err(err.to_string());
@@ -355,6 +364,7 @@ pub async fn run_content_discovery<F>(
 where
     F: FnMut(DiscoveryEvent),
 {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Crawl);
     let mut report = DiscoveryReport::default();
     let Some(root) = directory_of(&cfg.base_url) else {
         report.error = Some(format!("not an http(s) URL: {}", cfg.base_url));
@@ -397,7 +407,7 @@ where
         for probe in [random_name(), format!("{}.html", random_name())] {
             let Ok(url) = dir.join(&probe) else { continue };
             report.requests_sent += 1;
-            match fetch(ctx, url.as_str()).await {
+            match fetch(ctx, control, url.as_str()).await {
                 Ok(Some(reply)) => {
                     let length =
                         reply.body.len() - reply.body.matches(&probe).count() * probe.len();
@@ -433,7 +443,7 @@ where
                 if !control.proceed().await || halted.load(Ordering::Relaxed) {
                     return None;
                 }
-                let reply = fetch(ctx, url.as_str()).await;
+                let reply = fetch(ctx, control, url.as_str()).await;
                 if reply.is_err() {
                     halted.store(true, Ordering::Relaxed);
                 }

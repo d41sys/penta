@@ -20,6 +20,7 @@ impl Daemon {
         let mut process = Command::new(env!("CARGO_BIN_EXE_daemon"))
             .arg(folder)
             .env("PENTA_DAEMON_TOKEN", TOKEN)
+            .env("PENTA_HOME", folder.join("home"))
             .stdout(Stdio::piped())
             .spawn()?;
         let mut ready = String::new();
@@ -35,21 +36,28 @@ impl Daemon {
     }
 
     fn answers_a_ping(&self) -> TestResult {
+        let answer = self.ask(protocol::HostCommand::Ping)?;
+        assert!(answer.ok, "{answer:?}");
+        Ok(())
+    }
+
+    fn ask(
+        &self,
+        command: protocol::HostCommand,
+    ) -> Result<host::DaemonResponse, Box<dyn std::error::Error>> {
         let mut stream = TcpStream::connect(&self.addr)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut request = serde_json::to_string(&host::DaemonRequest {
             api_version: protocol::PROTOCOL_API_VERSION,
             id: 1,
             token: TOKEN.to_string(),
-            command: protocol::HostCommand::Ping,
+            command,
         })?;
         request.push('\n');
         stream.write_all(request.as_bytes())?;
         let mut answer = String::new();
         BufReader::new(stream).read_line(&mut answer)?;
-        let answer: host::DaemonResponse = serde_json::from_str(&answer)?;
-        assert!(answer.ok, "{answer:?}");
-        Ok(())
+        Ok(serde_json::from_str(&answer)?)
     }
 }
 
@@ -78,6 +86,37 @@ fn the_daemon_runs_beside_the_workspace_writer() -> TestResult {
     Daemon::start(&folder)?.answers_a_ping()?;
 
     drop(writer);
+    std::fs::remove_dir_all(folder)?;
+    Ok(())
+}
+
+/// A stop sent to the daemon reaches the processes that registered, with no workspace write.
+#[test]
+fn the_daemon_passes_a_global_stop_on() -> TestResult {
+    let folder = std::env::temp_dir().join(format!("penta-daemon-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder)?;
+    let daemon = Daemon::start(&folder)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    // This test process stands for a working Penta process.
+    let run = folder.join("home").join("run");
+    let endpoint = runtime.block_on(host::stop::serve(&run, "worker", |_| {}))?;
+    let work = runtime.spawn(policy::stop::run(
+        policy::stop::WorkKind::Replay,
+        std::future::pending::<()>(),
+    ));
+    // The daemon lists every process but itself, and here the asked one is another process.
+    let answer = daemon.ask(protocol::HostCommand::GlobalStop)?;
+    let Some(protocol::HostEvent::Stopped { processes }) = answer.event else {
+        return Err(format!("{answer:?}").into());
+    };
+    let [worker] = processes.as_slice() else {
+        return Err(format!("{processes:?}").into());
+    };
+    assert_eq!(worker.stopped, ["1 replay"], "{worker:?}");
+    assert!(runtime.block_on(work)?.is_err());
+    assert!(!folder.join("workspace.sqlite").exists());
+    drop(endpoint);
     std::fs::remove_dir_all(folder)?;
     Ok(())
 }

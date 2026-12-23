@@ -12,6 +12,7 @@ os = { path = "../os" }
 policy = { path = "../policy" }
 protocol = { path = "../protocol" }
 settings = { path = "../settings" }
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

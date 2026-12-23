@@ -447,6 +447,8 @@ pub struct AcpClient {
     stdin: SharedStdin,
     pending: Pending,
     next_id: AtomicU64,
+    /// Before `child`: dropped while it is still unreaped, so its whole group is ended.
+    watch: tokio::sync::Mutex<policy::stop::GroupWatch>,
     child: tokio::sync::Mutex<tokio::process::Child>,
     turn: Arc<Turn>,
     prompt_timeout: Duration,
@@ -513,11 +515,12 @@ impl AcpClient {
             .envs(env)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
+        policy::stop::own_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| AcpError::Spawn(format!("{}: {e}", launch.command.program.display())))?;
+        let watch = policy::stop::watch_group(child.id(), policy::stop::WorkKind::AgentProcess);
         let missing = || AcpError::Spawn("the agent's stdio is unavailable".to_string());
         let stdin = Arc::new(tokio::sync::Mutex::new(
             child.stdin.take().ok_or_else(missing)?,
@@ -547,6 +550,7 @@ impl AcpClient {
             stdin,
             pending,
             next_id: AtomicU64::new(1),
+            watch: tokio::sync::Mutex::new(watch),
             child: tokio::sync::Mutex::new(child),
             turn,
             prompt_timeout: launch.prompt_timeout,
@@ -791,6 +795,7 @@ impl AcpClient {
 
     /// Stop the agent process.
     pub async fn shutdown(&self) {
+        self.watch.lock().await.end();
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
     }

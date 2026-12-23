@@ -559,6 +559,8 @@ const SAFE_SUBPROCESS_ENV_KEYS: &[&str] = &[
 
 /// Policy-guarded MCP `stdio` client for importing external security MCP servers.
 pub struct McpStdioClient {
+    /// Before `child`: dropped while it is still unreaped, so its whole group is ended.
+    watch: policy::stop::GroupWatch,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -622,16 +624,18 @@ impl McpStdioClient {
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
+        policy::stop::own_group(&mut cmd);
         let sanitized_env = build_sanitized_subprocess_env(std::env::vars(), proxy_url);
         for (k, v) in sanitized_env {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn()?;
+        let watch = policy::stop::watch_group(child.id(), policy::stop::WorkKind::McpServer);
         let stdin = child.stdin.take().ok_or(McpError::UnexpectedEof)?;
         let stdout = BufReader::new(child.stdout.take().ok_or(McpError::UnexpectedEof)?);
         Ok(Self {
+            watch,
             child,
             stdin,
             stdout,
@@ -795,6 +799,7 @@ impl McpStdioClient {
     }
 
     pub async fn shutdown(mut self) {
+        self.watch.end();
         let _ = self.child.kill().await;
     }
 }

@@ -326,6 +326,7 @@ fn exchange_of(entry: &RawValue, limits: &ImportLimits) -> Result<Exchange, Stri
     let response_headers = headers_of(response.headers, "response", max)?;
 
     let mut notes = Vec::new();
+    let mut request_fields_only = false;
     let request_body = match request.post {
         None => Body::empty(),
         Some(post) => {
@@ -333,6 +334,7 @@ fn exchange_of(entry: &RawValue, limits: &ImportLimits) -> Result<Exchange, Stri
             let params = count(post.params, "request.postData.params", max)?;
             if post.text.is_none() && params > 0 {
                 notes.push("request body not stored: the HAR gives only form fields".to_string());
+                request_fields_only = true;
             }
             body_of(&post, "request", limits)?
         }
@@ -356,6 +358,7 @@ fn exchange_of(entry: &RawValue, limits: &ImportLimits) -> Result<Exchange, Stri
         request_headers,
         response_headers,
         request: request_body,
+        request_fields_only,
         response: response_body,
         response_text: None,
         state: TrafficState::Complete,

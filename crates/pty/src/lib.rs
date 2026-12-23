@@ -288,6 +288,8 @@ impl PtyConfig {
 /// Live cross-OS PTY terminal handle connected to `EventBus`.
 /// Terminates the spawned child shell cleanly on `Drop` so closing a terminal never leaks orphans.
 pub struct PtySession {
+    /// Ends the foreground job at a Global Stop.
+    _stop: policy::stop::HookGuard,
     io: PtyIo,
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
 }
@@ -395,6 +397,15 @@ impl PtySession {
             hooked,
             gate: Arc::clone(&gate_shared),
         };
+        let stopping = io.clone();
+        let stop = policy::stop::on_stop(move || {
+            stopping.end_foreground_job();
+            if cfg!(unix) {
+                Vec::new()
+            } else {
+                vec![policy::stop::NOTE_WINDOWS_TERMINALS.to_string()]
+            }
+        });
         let reader_io = io.clone();
         let mut gate_session = hooked.then(|| {
             session::GateSession::new(
@@ -492,6 +503,7 @@ impl PtySession {
 
         Ok((
             Self {
+                _stop: stop,
                 io,
                 killer: Mutex::new(Some(killer)),
             },
@@ -814,30 +826,60 @@ impl PtyIo {
     pub fn interrupt_foreground(&self) -> bool {
         #[cfg(unix)]
         {
-            let Some(shell) = self.child_pid.and_then(|p| i32::try_from(p).ok()) else {
-                return false;
-            };
-            let Some(leader) = self
-                .master
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .process_group_leader()
-            else {
-                return false;
-            };
-            leader != shell
-                && leader > 1
-                && nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(leader),
-                    nix::sys::signal::Signal::SIGINT,
-                )
-                .is_ok()
+            self.foreground_job().is_some_and(|job| {
+                nix::sys::signal::killpg(job, nix::sys::signal::Signal::SIGINT).is_ok()
+            })
         }
         #[cfg(not(unix))]
         {
             false
         }
     }
+
+    /// The process group in the foreground, when it is a job and not the shell.
+    #[cfg(unix)]
+    fn foreground_job(&self) -> Option<nix::unistd::Pid> {
+        let shell = i32::try_from(self.child_pid?).ok()?;
+        let leader = self
+            .master
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .process_group_leader()?;
+        (leader != shell && leader > 1).then(|| nix::unistd::Pid::from_raw(leader))
+    }
+
+    /// What a Global Stop does to a terminal: end the foreground job and keep the shell and its
+    /// background jobs. The job is interrupted, which also breaks a shell loop around it, then
+    /// sent `TERM`, then `KILL`.
+    #[cfg(unix)]
+    fn end_foreground_job(&self) {
+        use nix::sys::signal::{Signal, killpg};
+        // Only ever a group the terminal says is in front now, or one that still has members:
+        // neither can be a reused id.
+        let Some(job) = self.foreground_job() else {
+            return;
+        };
+        let _ = killpg(job, Signal::SIGINT);
+        let work = policy::stop::begin(policy::stop::WorkKind::Terminal);
+        let io = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if killpg(job, None).is_ok() {
+                let _ = killpg(job, Signal::SIGTERM);
+                std::thread::sleep(policy::stop::TERM_GRACE);
+                if killpg(job, None).is_ok() {
+                    let _ = killpg(job, Signal::SIGKILL);
+                }
+            }
+            while io.foreground_job() == Some(job) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            drop(work);
+        });
+    }
+
+    #[cfg(not(unix))]
+    fn end_foreground_job(&self) {}
 
     /// Write raw bytes (e.g., keystrokes from `xterm.js`) to the terminal.
     pub fn write_input(&self, data: &[u8]) -> Result<(), PtyError> {

@@ -1208,3 +1208,75 @@ async fn re_writes_fail_closed_without_policy_authorization() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_ends_a_local_mcp_server() -> Result<(), Box<dyn Error>> {
+    if !crate::alone::alone()? {
+        return Ok(());
+    }
+    let script = ["-c".to_string(), "exec sleep 30".to_string()];
+    let mut server =
+        plugins::McpStdioClient::spawn("idle", "/bin/sh", &script, None, Default::default())?;
+    let listing = tokio::spawn(async move { server.list_tools().await.is_err() });
+    let report = policy::stop::stop_all(std::time::Duration::from_secs(5)).await;
+    assert!(
+        report
+            .stopped
+            .contains_key(&policy::stop::WorkKind::McpServer),
+        "{report:?}"
+    );
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), listing).await;
+    assert!(ended??, "the server outlived the stop");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_ends_requests_to_a_remote_mcp_server() -> Result<(), Box<dyn Error>> {
+    if !crate::alone::alone()? {
+        return Ok(());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server = plugins::RemoteMcpServerConfig {
+        id: "slow".to_string(),
+        name: "slow".to_string(),
+        endpoint_url: format!("http://{}/mcp", listener.local_addr()?),
+        auth_header: None,
+        allow_local: true,
+        enabled: true,
+    };
+    let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
+    let probing = server.clone();
+    let probe =
+        tokio::spawn(async move { plugins::probe_remote_mcp_tools(&probing).await.is_err() });
+    let call = tokio::spawn(async move {
+        let arguments = json!({});
+        let call = plugins::RemoteMcpCall {
+            tool_name: "read",
+            risk: policy::ActionRisk::Passive,
+            arguments: &arguments,
+            nonce: None,
+            secret_broker: None,
+        };
+        plugins::call_remote_mcp_tool(&server, &policy, &Default::default(), call)
+            .await
+            .err()
+            .map(|error| error.to_string())
+    });
+    // Both are accepted and never answered.
+    let _probe = listener.accept().await?;
+    let _call = listener.accept().await?;
+
+    let report = policy::stop::stop_all(std::time::Duration::from_secs(5)).await;
+
+    assert_eq!(
+        report.stopped.get(&policy::stop::WorkKind::Request),
+        Some(&2),
+        "{report:?}"
+    );
+    let within = std::time::Duration::from_secs(1);
+    assert!(tokio::time::timeout(within, probe).await??);
+    let said = tokio::time::timeout(within, call).await??;
+    assert!(said.is_some_and(|said| said.contains("Stopped by Stop all.")));
+    Ok(())
+}

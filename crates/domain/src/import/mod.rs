@@ -341,6 +341,8 @@ struct Exchange {
     request_headers: HeaderList,
     response_headers: HeaderList,
     request: Body,
+    /// The file gave the request body only as form fields, so its bytes are not known.
+    request_fields_only: bool,
     response: Body,
     /// The response body as text for the search index, when it differs from the stored bytes
     /// (unpacked).
@@ -412,6 +414,9 @@ impl<'a> Sink<'a> {
         };
         let mut notes = std::mem::take(&mut exchange.notes);
         notes.extend(unstored.iter().cloned());
+        let request_body_missing = exchange.request_fields_only
+            || (request_blob_hash.is_none()
+                && !matches!(&exchange.request, Body::Bytes(bytes) if bytes.is_empty()));
         let record = TrafficRecord {
             id: 0,
             timestamp_ms: exchange.timestamp_ms,
@@ -428,6 +433,7 @@ impl<'a> Sink<'a> {
             http_version: exchange.http_version,
             state: exchange.state,
             state_reason: notes.join("; "),
+            request_body_missing,
         };
         let stored = self
             .store

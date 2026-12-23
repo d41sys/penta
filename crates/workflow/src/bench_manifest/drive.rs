@@ -256,6 +256,9 @@ pub async fn run_job(
     stop: Arc<AtomicBool>,
     on_attempt: OnAttempt,
 ) -> JobOutcome {
+    // A Global Stop stops the job as the person stopping it does, so its targets are torn down.
+    let work = policy::stop::begin(policy::stop::WorkKind::Bench);
+    work.sets(Arc::clone(&stop));
     let mut cases = Vec::with_capacity(job.case_ids.len());
     let mut progress = Progress {
         stopped: false,

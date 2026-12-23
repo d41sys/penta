@@ -17,7 +17,7 @@ use super::{
     EnrichedFinding, ExportRedactor, deduplicate_enriched_findings, lookup_living_remediation,
 };
 use crate::screenshot::CleanPng;
-use crate::store::FindingLane;
+use crate::store::{FindingLane, given_by_words};
 
 /// Why a report could not be written: a fault in the bundled fonts or in compressing them.
 #[derive(Debug, thiserror::Error)]
@@ -686,7 +686,10 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
                     .map(|rt| {
                         vec![
                             utc_minute(rt.timestamp_ms),
-                            rt.verdict.clone(),
+                            given_by_words(&rt.given_by).map_or_else(
+                                || rt.verdict.clone(),
+                                |by| format!("{}, {by}", rt.verdict),
+                            ),
                             rt.status_code.map_or_else(String::new, |c| c.to_string()),
                             rt.summary.clone(),
                         ]
@@ -809,10 +812,11 @@ mod tests {
                 id: 1,
                 finding_id: id.to_string(),
                 timestamp_ms: 1_700_000_100_000,
-                verdict: "reproduced".to_string(),
+                verdict: "still_vulnerable".to_string(),
                 status_code: Some(200),
                 summary: "Still 200".to_string(),
                 evidence_blob_hash: None,
+                given_by: String::new(),
             }],
         }
     }

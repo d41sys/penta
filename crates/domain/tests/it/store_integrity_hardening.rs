@@ -199,7 +199,7 @@ fn referenced_blob_hashes_propagates_sqlite_errors_instead_of_returning_empty()
     store.record_finding_retest(
         "F-1",
         1002,
-        "reproduced",
+        "still_vulnerable",
         Some(200),
         "repro",
         Some("hash_retest_1"),
@@ -415,9 +415,9 @@ fn verify_workspace_integrity_checks_all_four_evidence_tables_and_pragmas()
     store.record_finding_retest(
         "F-INT-1",
         1002,
-        "reproduced",
+        "still_vulnerable",
         Some(200),
-        "reproduced",
+        "still_vulnerable",
         Some(&retest_hash),
     )?;
 
@@ -616,7 +616,7 @@ fn referential_integrity_parent_checks_and_migration_0009_cascade_triggers()
     let tid_keep = store.record_traffic(&sample_traffic("keep.local", "/b", None, None))?;
 
     for fid in ["F-DEL", "F-KEEP"] {
-        store.record_finding_retest(fid, 1001, "reproduced", Some(200), "ok", None)?;
+        store.record_finding_retest(fid, 1001, "still_vulnerable", Some(200), "ok", None)?;
         store.bind_finding_evidence(&FindingEvidenceRecord {
             id: 0,
             finding_id: fid.to_string(),
