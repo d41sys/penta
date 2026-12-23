@@ -43,8 +43,9 @@ fn copy_export(app: &mut App, act: &mut Act) {
     let Some(preview) = app.findings.current_export() else {
         return;
     };
-    act.copy(preview.content.clone());
-    let msg = format!("Copied redacted export ({} bytes).", preview.content.len());
+    let copied = preview.content.readable();
+    let msg = format!("Copied redacted export ({} bytes).", copied.len());
+    act.copy(copied);
     app.toast(Tone::Success, msg);
 }
 
@@ -265,7 +266,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             let editor = CodeEditor::new(
                 "findings-export-preview",
                 "Redacted export preview",
-                preview.content.clone(),
+                preview.content.readable(),
             )
             .language(preview.format.code_language())
             .read_only(true);

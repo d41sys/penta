@@ -11,6 +11,7 @@ mod import_property;
 mod js_deobf_adversarial;
 mod ledger_telemetry_re;
 mod parser_fuzz_gauntlet;
+mod pdf_report;
 mod re_packet_and_cve_check;
 mod review_engine;
 mod sarif_cvss4_compliance;

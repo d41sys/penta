@@ -99,8 +99,9 @@ pub use dsl::{
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
-    AttestationInput, PdfBlock, export_attestation_markdown, export_findings_pdf, pdf_paragraphs,
-    render_pdf,
+    AttestationInput, Exported, PdfBlock, PdfError, PdfReport, ReportError,
+    export_attestation_markdown, export_findings_pdf, export_workspace_attestation,
+    export_workspace_pdf, render_pdf,
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,

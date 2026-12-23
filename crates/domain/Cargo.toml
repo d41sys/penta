@@ -24,15 +24,19 @@ tree-sitter.workspace = true
 tree-sitter-javascript.workspace = true
 tree-sitter-typescript.workspace = true
 tree-sitter-python.workspace = true
+ttf-parser.workspace = true
+unicode-normalization.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml_ng.workspace = true
+subsetter.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["parsing"] }
 tokio.workspace = true
 
 [dev-dependencies]
+pdf-extract.workspace = true
 proptest.workspace = true
 
 [features]

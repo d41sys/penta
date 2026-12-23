@@ -1,17 +1,72 @@
-//! A minimal PDF 1.4 writer for reports, and the findings report laid out with it.
+//! A minimal PDF 1.7 writer for reports, and the findings report laid out with it.
 //!
-//! The writer emits only ASCII: the three standard fonts (Helvetica, Helvetica-Bold, Courier)
-//! in `WinAnsiEncoding`, uncompressed content streams, and octal escapes for Latin-1 and the
-//! common typographic characters. Characters outside `WinAnsiEncoding` become `?`. Pages are A4
-//! with a footer holding the document title and "Page n of m".
+//! The file is ASCII: the content streams, which draw glyph codes, and the fonts of [`font`],
+//! embedded as the glyphs used, are compressed and ASCII85-encoded. The same input gives the same
+//! bytes. Pages are A4 with a footer holding the document title and "Page n of m".
+//!
+//! A check of what a report says reads [`PdfReport::paragraphs`], kept as the text was laid out,
+//! never the file.
+
+mod font;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use self::font::{Faces, Glyph, Style, Used, packed_stream};
 use super::{
     EnrichedFinding, ExportRedactor, deduplicate_enriched_findings, lookup_living_remediation,
 };
 use crate::store::FindingLane;
+
+/// Why a report could not be written: a fault in the bundled fonts or in compressing them.
+#[derive(Debug, thiserror::Error)]
+pub enum PdfError {
+    #[error("read a report font: {0}")]
+    Font(#[from] ttf_parser::FaceParsingError),
+    #[error("cut a report font to the glyphs used: {0}")]
+    Subset(#[from] subsetter::Error),
+    #[error("compress a report font: {0}")]
+    Compress(#[from] std::io::Error),
+}
+
+/// A finished PDF and the text drawn in it. Only [`render_pdf`] makes one, from one layout, so
+/// the two cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfReport {
+    pdf: String,
+    paragraphs: Vec<String>,
+    text: String,
+}
+
+impl PdfReport {
+    /// The file.
+    #[must_use]
+    pub fn pdf(&self) -> &str {
+        &self.pdf
+    }
+
+    /// The report's text to read: what is drawn but the page footers, each table row on one
+    /// line with its cells apart by `|`.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Every string drawn, each as it was before wrapping.
+    #[must_use]
+    pub fn paragraphs(&self) -> &[String] {
+        &self.paragraphs
+    }
+
+    /// The file, unless `redactor` still finds something to mask in the text drawn. It cannot be
+    /// masked here: the cross-reference table records byte offsets.
+    pub fn checked<R: ExportRedactor + ?Sized>(&self, redactor: &R) -> Result<&str, &'static str> {
+        if self.paragraphs.iter().any(|t| redactor.redact(t).1 > 0) {
+            return Err("The PDF still holds secret-like text after redaction; export it again.");
+        }
+        Ok(&self.pdf)
+    }
+}
 
 const PAGE_W: f32 = 595.0;
 const PAGE_H: f32 = 842.0;
@@ -19,6 +74,10 @@ const MARGIN: f32 = 56.0;
 const FOOTER_Y: f32 = 32.0;
 const BODY_W: f32 = PAGE_W - 2.0 * MARGIN;
 const CELL_PAD: f32 = 4.0;
+/// Room a heading needs under it, so that it does not end a page: a subheading with what that
+/// needs, or the start of a table.
+const HEADING_KEEP: f32 = 112.0;
+const SUBHEADING_KEEP: f32 = 66.0;
 
 /// One block of a report, laid out top to bottom.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,244 +96,91 @@ pub enum PdfBlock {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Font {
-    Regular,
-    Bold,
-    Mono,
-}
-
-impl Font {
-    const fn name(self) -> &'static str {
-        match self {
-            Font::Regular => "F1",
-            Font::Bold => "F2",
-            Font::Mono => "F3",
-        }
-    }
-}
-
-/// Helvetica advance widths (1/1000 em) for ASCII 32..=126, from the Adobe core font metrics.
-const HELVETICA_W: [u16; 95] = [
-    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
-    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
-    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
-    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
-    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
-];
-
-fn char_w(font: Font, c: char) -> f32 {
-    let em = match font {
-        Font::Mono => 600.0,
-        Font::Regular | Font::Bold => {
-            let base = u32::from(c)
-                .checked_sub(32)
-                .and_then(|i| HELVETICA_W.get(usize::try_from(i).ok()?))
-                .map_or(556.0, |w| f32::from(*w));
-            // Helvetica-Bold runs a few percent wider; measuring it wide never overflows a line.
-            if font == Font::Bold {
-                base * 1.08
-            } else {
-                base
+/// A line as it is drawn: its words with one space between, tabs counted as spaces and other
+/// control characters dropped.
+fn words(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut space = false;
+    for c in line.chars() {
+        if c == ' ' || c == '\t' {
+            space = !out.is_empty();
+        } else if !c.is_control() {
+            if std::mem::take(&mut space) {
+                out.push(' ');
             }
-        }
-    };
-    em / 1000.0
-}
-
-fn text_w(font: Font, size: f32, s: &str) -> f32 {
-    s.chars().map(|c| char_w(font, c)).sum::<f32>() * size
-}
-
-/// What `WinAnsiEncoding` has above ASCII and outside Latin-1.
-const WIN_ANSI: [(char, u8); 9] = [
-    ('€', 0x80),
-    ('…', 0x85),
-    ('‘', 0x91),
-    ('’', 0x92),
-    ('“', 0x93),
-    ('”', 0x94),
-    ('•', 0x95),
-    ('–', 0x96),
-    ('—', 0x97),
-];
-
-/// The `WinAnsiEncoding` code of `c`, a character above ASCII.
-fn win_ansi(c: char) -> Option<u8> {
-    match c {
-        '\u{a0}'..='\u{ff}' => u8::try_from(u32::from(c)).ok(),
-        _ => WIN_ANSI
-            .iter()
-            .find(|(known, _)| *known == c)
-            .map(|(_, code)| *code),
-    }
-}
-
-/// `s` as the body of a PDF string literal in `WinAnsiEncoding`.
-fn pdf_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '(' | ')' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            ' '..='~' => out.push(c),
-            _ => match win_ansi(c) {
-                Some(code) => {
-                    let _ = write!(out, "\\{code:03o}");
-                }
-                None => out.push('?'),
-            },
+            out.push(c);
         }
     }
     out
 }
 
-/// The strings `pdf`, as [`render_pdf`] writes it, draws, each as it was before wrapping: the
-/// lines of one paragraph or table cell are joined again. A string with no paragraph mark, such
-/// as the footer's, stands alone. For a check of what a finished report says.
-#[must_use]
-pub fn pdf_paragraphs(pdf: &str) -> Vec<String> {
-    let mut paragraphs: Vec<String> = Vec::new();
-    let mut known: HashMap<&str, usize> = HashMap::new();
-    let mut rest = pdf;
-    while let Some(open) = rest.find('(') {
-        let mut chars = rest[open + 1..].char_indices();
-        let mut text = String::new();
-        let mut end = rest.len();
-        while let Some((at, c)) = chars.next() {
-            match c {
-                ')' => {
-                    end = open + 2 + at;
-                    break;
-                }
-                '\\' => match chars.next() {
-                    Some((_, first @ '0'..='7')) => {
-                        let code = [
-                            Some(first),
-                            chars.next().map(|d| d.1),
-                            chars.next().map(|d| d.1),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|d| d.to_digit(8))
-                        .fold(0, |code, digit| code * 8 + digit);
-                        let code = u8::try_from(code).unwrap_or(b'?');
-                        text.push(
-                            WIN_ANSI
-                                .iter()
-                                .find(|(_, known)| *known == code)
-                                .map_or(char::from(code), |(c, _)| *c),
-                        );
-                    }
-                    Some((_, escaped)) => text.push(escaped),
-                    None => {}
-                },
-                c => text.push(c),
-            }
-        }
-        rest = &rest[end..];
-        // ` Tj ET %12+`: paragraph 12, joined to its line before with a space.
-        let mark = rest
-            .strip_prefix(" Tj ET %")
-            .and_then(|mark| mark.lines().next())
-            .and_then(|mark| Some((mark.get(..mark.len().checked_sub(1)?)?, mark.ends_with('+'))));
-        match mark {
-            Some((id, spaced)) => match known.get(id) {
-                Some(&at) => {
-                    if spaced {
-                        paragraphs[at].push(' ');
-                    }
-                    paragraphs[at].push_str(&text);
-                }
-                None => {
-                    known.insert(id, paragraphs.len());
-                    paragraphs.push(text);
-                }
-            },
-            None => paragraphs.push(text),
-        }
-    }
-    paragraphs
+/// The width of `glyphs` at `size`, in points.
+fn width_of(glyphs: &[Glyph], size: f32) -> f32 {
+    let units: u32 = glyphs.iter().map(|g| u32::from(g.advance)).sum();
+    // A line is far below f32's exact range.
+    units as f32 * size / 1000.0
 }
 
-/// Text without control characters; tabs become spaces.
-fn clean(s: &str) -> String {
-    s.chars()
-        .filter_map(|c| match c {
-            '\t' => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
-}
-
-/// One line of a wrapped paragraph.
-struct Line {
-    text: String,
-    /// A space stood between it and the line before; a word broken in two has none.
-    spaced: bool,
-}
-
-/// Each line of `text`, wrapped to `width` points: by words, a word longer than a line broken by
-/// characters.
-fn wrap(font: Font, size: f32, text: &str, width: f32) -> Vec<Vec<Line>> {
-    let mut paragraphs = Vec::new();
-    for para in text.split('\n') {
-        let para = clean(para);
-        let mut lines = Vec::new();
-        let mut line = String::new();
-        let mut spaced = false;
-        for word in para.split(' ').filter(|w| !w.is_empty()) {
-            let candidate = if line.is_empty() {
-                word.to_string()
+/// `text`, one paragraph of single-spaced words, as lines no wider than `width` points: broken
+/// between words, a word longer than a line between letters.
+fn wrap(faces: &Faces, style: Style, size: f32, text: &str, width: f32) -> Vec<Vec<Glyph>> {
+    let limit = width * 1000.0 / size;
+    let mut space = Vec::new();
+    faces.glyphs(style, " ", &mut space);
+    let space_w: f32 = space.iter().map(|g| f32::from(g.advance)).sum();
+    let mut lines = Vec::new();
+    let mut line: Vec<Glyph> = Vec::new();
+    let mut used = 0.0;
+    let mut word = Vec::new();
+    for text in text.split(' ').filter(|w| !w.is_empty()) {
+        faces.glyphs(style, text, &mut word);
+        let word_w: f32 = word.iter().map(|g| f32::from(g.advance)).sum();
+        if !line.is_empty() {
+            if used + space_w + word_w <= limit {
+                faces.glyphs(style, " ", &mut line);
+                used += space_w;
             } else {
-                format!("{line} {word}")
-            };
-            if text_w(font, size, &candidate) <= width {
-                line = candidate;
-                continue;
-            }
-            if !line.is_empty() {
-                let text = std::mem::take(&mut line);
-                lines.push(Line { text, spaced });
-                spaced = true;
-            }
-            for c in word.chars() {
-                let mut next = line.clone();
-                next.push(c);
-                if !line.is_empty() && text_w(font, size, &next) > width {
-                    let text = std::mem::take(&mut line);
-                    lines.push(Line { text, spaced });
-                    spaced = false;
-                    line.push(c);
-                } else {
-                    line = next;
-                }
+                lines.push(std::mem::take(&mut line));
+                used = 0.0;
             }
         }
-        lines.push(Line { text: line, spaced });
-        paragraphs.push(lines);
+        for glyph in word.drain(..) {
+            let advance = f32::from(glyph.advance);
+            // A mark has no width, so it never leaves its letter.
+            if !line.is_empty() && advance > 0.0 && used + advance > limit {
+                lines.push(std::mem::take(&mut line));
+                used = 0.0;
+            }
+            used += advance;
+            line.push(glyph);
+        }
     }
-    paragraphs
+    lines.push(line);
+    lines
 }
 
 /// Pages being filled: each page's content-stream operators.
 struct Layout {
+    faces: Faces,
+    used: Used,
     pages: Vec<String>,
     y: f32,
-    /// How many paragraphs have been laid out: each marks its lines with its number.
-    paragraphs: u32,
+    /// What has been drawn, for [`PdfReport::paragraphs`].
+    paragraphs: Vec<String>,
+    /// Lines of [`PdfReport::text`].
+    text: Vec<String>,
 }
 
 impl Layout {
-    fn new() -> Layout {
-        Layout {
+    fn new() -> Result<Layout, PdfError> {
+        Ok(Layout {
+            faces: Faces::load()?,
+            used: Used::default(),
             pages: vec![String::new()],
             y: PAGE_H - MARGIN,
-            paragraphs: 0,
-        }
+            paragraphs: Vec::new(),
+            text: Vec::new(),
+        })
     }
 
     fn page(&mut self) -> &mut String {
@@ -297,34 +203,44 @@ impl Layout {
         }
     }
 
-    /// [`wrap`], each line with the number of its paragraph.
-    fn wrapped(&mut self, font: Font, size: f32, text: &str, width: f32) -> Vec<(u32, Line)> {
+    /// [`wrap`] of each line of `text`, which is recorded as drawn.
+    fn wrapped(&mut self, style: Style, size: f32, text: &str, width: f32) -> Vec<Vec<Glyph>> {
         let mut out = Vec::new();
-        for lines in wrap(font, size, text, width) {
-            self.paragraphs += 1;
-            out.extend(lines.into_iter().map(|line| (self.paragraphs, line)));
+        for para in text.split('\n') {
+            let para = words(para);
+            out.extend(wrap(&self.faces, style, size, &para, width));
+            if !para.is_empty() {
+                self.paragraphs.push(para);
+            }
         }
         out
     }
 
-    fn text(&mut self, font: Font, size: f32, x: f32, y: f32, (para, line): &(u32, Line)) {
-        let op = format!(
-            "BT /{} {size:.1} Tf {x:.2} {y:.2} Td ({}) Tj ET %{para}{}\n",
-            font.name(),
-            pdf_string(&line.text),
-            if line.spaced { '+' } else { '-' }
-        );
+    fn text(&mut self, size: f32, x: f32, y: f32, line: &[Glyph]) {
+        if line.is_empty() {
+            return;
+        }
+        let mut op = format!("BT {x:.2} {y:.2} Td ");
+        self.used.show(line, size, &mut op);
+        op.push_str(" ET\n");
         self.page().push_str(&op);
     }
 
-    fn lines(&mut self, font: Font, size: f32, lead: f32, text: &str, before: f32) {
-        self.ensure(before + lead);
+    /// Draws `text`, on a page with `keep` points left under it when it is a heading.
+    fn lines(&mut self, font: Style, size: f32, lead: f32, text: &str, before: f32, keep: f32) {
+        let from = self.paragraphs.len();
+        let lines = self.wrapped(font, size, text, BODY_W);
+        self.text.extend_from_slice(&self.paragraphs[from..]);
+        // A heading moves as a whole; other text breaks between any two lines.
+        let together = if keep > 0.0 { lines.len() } else { 1 };
+        // Lines are counted in f32 only for layout.
+        self.ensure(before + together as f32 * lead + keep);
         self.y -= before;
-        for line in self.wrapped(font, size, text, BODY_W) {
+        for line in lines {
             self.ensure(lead);
             self.y -= lead;
             let y = self.y + (lead - size) * 0.5;
-            self.text(font, size, MARGIN, y, &line);
+            self.text(size, MARGIN, y, &line);
         }
     }
 
@@ -333,7 +249,7 @@ impl Layout {
         const LEAD: f32 = 11.0;
         let total: f32 = widths.iter().sum::<f32>().max(f32::EPSILON);
         let cols: Vec<f32> = widths.iter().map(|w| w / total * BODY_W).collect();
-        let lay_row = |l: &mut Layout, cells: &[String], font: Font| -> Vec<Vec<(u32, Line)>> {
+        let lay_row = |l: &mut Layout, cells: &[String], font: Style| -> Vec<Vec<Vec<Glyph>>> {
             cols.iter()
                 .enumerate()
                 .map(|(i, w)| {
@@ -342,14 +258,23 @@ impl Layout {
                 })
                 .collect()
         };
-        let head_cells = lay_row(self, head, Font::Bold);
-        let height = |cells: &[Vec<(u32, Line)>]| -> f32 {
+        let row_text = |cells: &[String]| -> String {
+            let one_line = |cell: &String| {
+                let lines: Vec<String> = cell.split('\n').map(words).collect();
+                lines.join(" ").trim().to_string()
+            };
+            cells.iter().map(one_line).collect::<Vec<_>>().join(" | ")
+        };
+        self.text.push(row_text(head));
+        self.text.extend(rows.iter().map(|row| row_text(row)));
+        let head_cells = lay_row(self, head, Style::Bold);
+        let height = |cells: &[Vec<Vec<Glyph>>]| -> f32 {
             let n = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
             // Lines are counted in f32 only for layout; a cell never holds millions of lines.
             n as f32 * LEAD + 2.0 * CELL_PAD
         };
         let head_h = height(&head_cells);
-        let draw = |l: &mut Layout, cells: &[Vec<(u32, Line)>], h: f32, font: Font, shade: bool| {
+        let draw = |l: &mut Layout, cells: &[Vec<Vec<Glyph>>], h: f32, shade: bool| {
             let top = l.y;
             if shade {
                 let op = format!(
@@ -362,7 +287,7 @@ impl Layout {
             for (i, w) in cols.iter().enumerate() {
                 for (n, line) in cells.get(i).into_iter().flatten().enumerate() {
                     let y = top - CELL_PAD - (n as f32 + 1.0) * LEAD + (LEAD - SIZE) * 0.5;
-                    l.text(font, SIZE, x + CELL_PAD, y, line);
+                    l.text(SIZE, x + CELL_PAD, y, line);
                 }
                 x += w;
             }
@@ -376,27 +301,27 @@ impl Layout {
         };
         self.ensure(head_h + LEAD * 2.0 + 6.0);
         self.y -= 6.0;
-        draw(self, &head_cells, head_h, Font::Bold, true);
+        draw(self, &head_cells, head_h, true);
         // Text lines a row part can hold above the bottom margin at `y`.
         let room = |y: f32| ((y - MARGIN - 2.0 * CELL_PAD) / LEAD).floor().max(0.0) as usize;
         for row in rows {
-            let mut cells = lay_row(self, row, Font::Regular);
+            let mut cells = lay_row(self, row, Style::Regular);
             loop {
                 let h = height(&cells);
                 if self.y - h >= MARGIN {
-                    draw(self, &cells, h, Font::Regular, false);
+                    draw(self, &cells, h, false);
                     break;
                 }
                 if h <= PAGE_H - 2.0 * MARGIN - head_h {
                     self.new_page();
-                    draw(self, &head_cells, head_h, Font::Bold, true);
-                    draw(self, &cells, h, Font::Regular, false);
+                    draw(self, &head_cells, head_h, true);
+                    draw(self, &cells, h, false);
                     break;
                 }
                 // Taller than a page: fill this page, then carry the rest of every cell over.
                 let fit = room(self.y);
                 if fit > 0 {
-                    let rest: Vec<Vec<(u32, Line)>> = cells
+                    let rest: Vec<Vec<Vec<Glyph>>> = cells
                         .iter_mut()
                         .map(|c| {
                             if c.len() > fit {
@@ -407,74 +332,79 @@ impl Layout {
                         })
                         .collect();
                     let part_h = height(&cells);
-                    draw(self, &cells, part_h, Font::Regular, false);
+                    draw(self, &cells, part_h, false);
                     cells = rest;
                 }
                 self.new_page();
-                draw(self, &head_cells, head_h, Font::Bold, true);
+                draw(self, &head_cells, head_h, true);
             }
         }
     }
 }
 
-/// Write `blocks` as a PDF document titled `title`. The result is ASCII text.
-#[must_use]
-pub fn render_pdf(title: &str, blocks: &[PdfBlock]) -> String {
-    let mut l = Layout::new();
+/// Write `blocks` as a PDF document titled `title`.
+pub fn render_pdf(title: &str, blocks: &[PdfBlock]) -> Result<PdfReport, PdfError> {
+    let mut l = Layout::new()?;
     for block in blocks {
         match block {
-            PdfBlock::Title(s) => l.lines(Font::Bold, 18.0, 24.0, s, 0.0),
-            PdfBlock::Heading(s) => l.lines(Font::Bold, 13.0, 18.0, s, 12.0),
-            PdfBlock::Subheading(s) => l.lines(Font::Bold, 10.5, 15.0, s, 8.0),
-            PdfBlock::Paragraph(s) => l.lines(Font::Regular, 9.5, 13.0, s, 3.0),
-            PdfBlock::Mono(s) => l.lines(Font::Mono, 8.0, 10.5, s, 3.0),
+            PdfBlock::Title(s) => l.lines(Style::Bold, 18.0, 24.0, s, 0.0, 0.0),
+            PdfBlock::Heading(s) => l.lines(Style::Bold, 13.0, 18.0, s, 12.0, HEADING_KEEP),
+            PdfBlock::Subheading(s) => l.lines(Style::Bold, 10.5, 15.0, s, 8.0, SUBHEADING_KEEP),
+            PdfBlock::Paragraph(s) => l.lines(Style::Regular, 9.5, 13.0, s, 3.0, 0.0),
+            PdfBlock::Mono(s) => l.lines(Style::Mono, 8.0, 10.5, s, 3.0, 0.0),
             PdfBlock::Table { head, widths, rows } => l.table(head, widths, rows),
         }
     }
 
     let total = l.pages.len();
-    let footer_title = clean(title);
-    for (i, page) in l.pages.iter_mut().enumerate() {
-        let words = format!("Page {} of {total}", i + 1);
-        let x = PAGE_W - MARGIN - text_w(Font::Regular, 8.0, &words);
-        let _ = writeln!(
-            page,
-            "0.4 g BT /F1 8.0 Tf {MARGIN:.2} {FOOTER_Y:.2} Td ({}) Tj ET BT /F1 8.0 Tf {x:.2} {FOOTER_Y:.2} Td ({}) Tj ET 0 g",
-            pdf_string(&footer_title),
-            pdf_string(&words)
-        );
+    let footer_title = words(title);
+    for i in 0..total {
+        let number = format!("Page {} of {total}", i + 1);
+        let mut name = Vec::new();
+        l.faces.glyphs(Style::Regular, &footer_title, &mut name);
+        let mut count = Vec::new();
+        l.faces.glyphs(Style::Regular, &number, &mut count);
+        let x = PAGE_W - MARGIN - width_of(&count, 8.0);
+        let mut op = format!("0.4 g BT {MARGIN:.2} {FOOTER_Y:.2} Td ");
+        l.used.show(&name, 8.0, &mut op);
+        let _ = write!(op, " ET BT {x:.2} {FOOTER_Y:.2} Td ");
+        l.used.show(&count, 8.0, &mut op);
+        op.push_str(" ET 0 g\n");
+        l.pages[i].push_str(&op);
+        l.paragraphs.push(footer_title.clone());
+        l.paragraphs.push(number);
     }
 
-    // Objects: 1 catalog, 2 page tree, 3-5 fonts, 6 info, then a page and its content per page.
-    let mut objects: Vec<String> = Vec::with_capacity(6 + 2 * total);
-    let kids: Vec<String> = (0..total).map(|i| format!("{} 0 R", 7 + 2 * i)).collect();
-    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
-    objects.push(format!(
+    // Objects: 1 catalog, 2 page tree, 3 info, then the fonts, then a page and its content per
+    // page.
+    let title_hex: String = footer_title
+        .encode_utf16()
+        .map(|unit| format!("{unit:04X}"))
+        .collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        String::new(),
+        format!("<< /Title <FEFF{title_hex}> /Producer (Penta) >>"),
+    ];
+    let fonts = l.used.embed(&mut objects)?;
+    let first_page = objects.len() + 1;
+    let kids: Vec<String> = (0..total)
+        .map(|i| format!("{} 0 R", first_page + 2 * i))
+        .collect();
+    objects[1] = format!(
         "<< /Type /Pages /Kids [{}] /Count {total} >>",
         kids.join(" ")
-    ));
-    for base in ["Helvetica", "Helvetica-Bold", "Courier"] {
-        objects.push(format!(
-            "<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>"
-        ));
-    }
-    objects.push(format!(
-        "<< /Title ({}) /Producer (Penta) >>",
-        pdf_string(&footer_title)
-    ));
+    );
     for (i, content) in l.pages.iter().enumerate() {
         objects.push(format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W:.0} {PAGE_H:.0}] \
-             /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {} 0 R >>",
-            8 + 2 * i
+             /Resources << /Font << {fonts}>> >> /Contents {} 0 R >>",
+            first_page + 2 * i + 1
         ));
-        objects.push(format!(
-            "<< /Length {} >>\nstream\n{content}endstream",
-            content.len()
-        ));
+        objects.push(packed_stream(content.as_bytes(), "")?);
     }
 
-    let mut out = String::from("%PDF-1.4\n");
+    let mut out = String::from("%PDF-1.7\n");
     let mut offsets = Vec::with_capacity(objects.len());
     for (i, body) in objects.iter().enumerate() {
         offsets.push(out.len());
@@ -488,10 +418,14 @@ pub fn render_pdf(title: &str, blocks: &[PdfBlock]) -> String {
     }
     let _ = write!(
         out,
-        "trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+        "trailer\n<< /Size {} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
         objects.len() + 1
     );
-    out
+    Ok(PdfReport {
+        pdf: out,
+        paragraphs: l.paragraphs,
+        text: l.text.join("\n"),
+    })
 }
 
 /// `ms` since the epoch as `YYYY-MM-DD HH:MM UTC`.
@@ -530,19 +464,18 @@ fn triage_of(item: &EnrichedFinding) -> &str {
 }
 
 /// The findings report as PDF: a summary by severity, the finding list, then each finding with
-/// its description, PoC, remediation and retest history. `items` must already be redacted.
+/// its description, PoC, remediation and retest history. `workspace_name` and `items` must
+/// already be redacted.
 ///
 /// `redactor` then reads every line of every paragraph and cell as it will be drawn, before it
-/// is wrapped, so that a check of [`pdf_paragraphs`] with it finds nothing.
-#[must_use]
+/// is wrapped, so that [`PdfReport::checked`] with it finds nothing.
 pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
     workspace_name: &str,
     items: &[EnrichedFinding],
     lanes: &HashMap<String, FindingLane>,
     generated_at_ms: i64,
     redactor: &R,
-) -> String {
-    let (workspace_name, _) = redactor.redact(workspace_name);
+) -> Result<PdfReport, PdfError> {
     let deduped = deduplicate_enriched_findings(items);
     let mut blocks = vec![
         PdfBlock::Title("Penta findings report".to_string()),
@@ -690,23 +623,14 @@ pub fn export_findings_pdf<R: ExportRedactor + ?Sized>(
 }
 
 /// The findings report of `blocks`, every line in it masked as it will be drawn.
-fn render_masked<R: ExportRedactor + ?Sized>(mut blocks: Vec<PdfBlock>, redactor: &R) -> String {
+fn render_masked<R: ExportRedactor + ?Sized>(
+    mut blocks: Vec<PdfBlock>,
+    redactor: &R,
+) -> Result<PdfReport, PdfError> {
     let settle = |text: &mut String| {
         let lines: Vec<String> = text
             .split('\n')
-            .map(|line| {
-                // Only what the font can draw, one space between words: what `wrap` draws.
-                let drawn: String = clean(line)
-                    .chars()
-                    .map(|c| match c {
-                        ' '..='~' => c,
-                        c if win_ansi(c).is_some() => c,
-                        _ => '?',
-                    })
-                    .collect();
-                let words: Vec<&str> = drawn.split(' ').filter(|w| !w.is_empty()).collect();
-                redactor.redact(&words.join(" ")).0
-            })
+            .map(|line| redactor.redact(&words(line)).0)
             .collect();
         *text = lines.join("\n");
     };
@@ -733,6 +657,7 @@ pub(super) fn capitalised(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::collections::HashMap;
 
@@ -743,55 +668,45 @@ mod tests {
         text.to_string()
     }
 
-    /// The page count from a parsed PDF: header, `startxref` -> `xref`, every xref offset lands
-    /// on its object, and the page tree's `/Count` matches the page objects.
-    pub(crate) fn parse_pdf(pdf: &str) -> Result<usize, String> {
-        if !pdf.starts_with("%PDF-1.") {
-            return Err("no %PDF header".into());
-        }
-        if !pdf.trim_end().ends_with("%%EOF") {
-            return Err("no %%EOF".into());
-        }
-        let tail = pdf.rfind("startxref\n").ok_or("no startxref")?;
+    /// The page count a PDF library finds.
+    pub(crate) fn pages(report: &PdfReport) -> usize {
+        pdf_extract::Document::load_mem(report.pdf().as_bytes())
+            .expect("a PDF library reads the report")
+            .get_pages()
+            .len()
+    }
+
+    /// Each page's text, as a PDF library extracts it, without spaces and line breaks.
+    fn page_texts(report: &PdfReport) -> Vec<String> {
+        pdf_extract::extract_text_from_mem_by_pages(report.pdf().as_bytes())
+            .expect("a PDF library reads the report")
+            .iter()
+            .map(|page| page.split_whitespace().collect())
+            .collect()
+    }
+
+    /// Every xref offset lands on its object.
+    fn assert_offsets(pdf: &str) {
+        let tail = pdf.rfind("startxref\n").expect("startxref");
         let xref_at: usize = pdf[tail + 10..]
             .lines()
             .next()
-            .ok_or("no xref offset")?
-            .trim()
-            .parse()
-            .map_err(|e| format!("xref offset: {e}"))?;
-        let xref = pdf.get(xref_at..).ok_or("xref offset out of range")?;
-        if !xref.starts_with("xref\n") {
-            return Err("startxref does not point at xref".into());
+            .and_then(|l| l.parse().ok())
+            .expect("offset");
+        let mut lines = pdf[xref_at..].lines().skip(1);
+        let count: usize = lines
+            .next()
+            .and_then(|h| h.split_whitespace().nth(1))
+            .and_then(|n| n.parse().ok())
+            .expect("count");
+        for (n, entry) in lines.skip(1).take(count - 1).enumerate() {
+            let off: usize = entry[..10].parse().expect("offset");
+            assert!(
+                pdf[off..].starts_with(&format!("{} 0 obj", n + 1)),
+                "object {}",
+                n + 1
+            );
         }
-        let mut lines = xref.lines().skip(1);
-        let header = lines.next().ok_or("no xref subsection")?;
-        let count: usize = header
-            .split_whitespace()
-            .nth(1)
-            .ok_or("bad subsection")?
-            .parse()
-            .map_err(|e| format!("xref count: {e}"))?;
-        lines.next();
-        for n in 1..count {
-            let entry = lines.next().ok_or("short xref")?;
-            let off: usize = entry[..10].parse().map_err(|e| format!("offset: {e}"))?;
-            if !pdf[off..].starts_with(&format!("{n} 0 obj")) {
-                return Err(format!("object {n} not at {off}"));
-            }
-        }
-        let pages = pdf.matches("/Type /Page /Parent").count();
-        let declared = pdf
-            .split("/Count ")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .ok_or("no /Count")?
-            .parse::<usize>()
-            .map_err(|e| format!("count: {e}"))?;
-        if pages != declared {
-            return Err(format!("{pages} page objects, /Count {declared}"));
-        }
-        Ok(pages)
     }
 
     fn finding(id: &str, title: &str, severity: &str) -> EnrichedFinding {
@@ -825,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn findings_pdf_parses_with_pages_numbered_and_every_title() -> Result<(), String> {
+    fn findings_pdf_parses_with_pages_numbered_and_every_title() -> Result<(), PdfError> {
         let items: Vec<EnrichedFinding> = (0..14)
             .map(|i| {
                 finding(
@@ -837,41 +752,47 @@ mod tests {
             .collect();
         let mut lanes = HashMap::new();
         lanes.insert("f00x".to_string(), FindingLane::Exploited);
-        let pdf = export_findings_pdf("demo", &items, &lanes, 1_700_000_000_000, &unmasked);
-        assert!(pdf.is_ascii());
-        let pages = parse_pdf(&pdf)?;
-        assert!(pages > 1, "fourteen long findings span pages, got {pages}");
+        let report = export_findings_pdf("demo", &items, &lanes, 1_700_000_000_000, &unmasked)?;
+        assert!(report.pdf().is_ascii());
+        assert_offsets(report.pdf());
+        let total = pages(&report);
+        assert!(total > 1, "fourteen long findings span pages, got {total}");
+        let texts = page_texts(&report);
+        let all = texts.concat();
         for i in 0..14 {
             assert!(
-                pdf.contains(&format!("(Finding title number {i})")),
+                all.contains(&format!("Findingtitlenumber{i}")),
                 "title {i} missing"
             );
         }
-        assert!(pdf.contains(&format!("(Page 1 of {pages})")));
-        assert!(pdf.contains(&format!("(Page {pages} of {pages})")));
-        assert!(pdf.contains("\\(with parentheses\\)"));
-        assert!(
-            pdf.contains("\\351"),
-            "é is written as a WinAnsi octal escape"
-        );
+        for (i, page) in texts.iter().enumerate() {
+            assert!(page.contains(&format!("Page{}of{total}", i + 1)), "{page}");
+        }
+        assert!(all.contains("(withparentheses)andabackslash\\—andé."));
         Ok(())
     }
 
     /// Every text position the PDF draws, as `(x, y)`.
     fn text_positions(pdf: &str) -> Vec<(f32, f32)> {
-        pdf.split(" Tf ")
-            .skip(1)
-            .filter_map(|s| {
-                let mut it = s.split_whitespace();
-                let x = it.next()?.parse().ok()?;
-                let y = it.next()?.parse().ok()?;
-                (it.next()? == "Td").then_some((x, y))
+        let doc = pdf_extract::Document::load_mem(pdf.as_bytes()).unwrap();
+        doc.get_pages()
+            .into_values()
+            .flat_map(|page| {
+                let content = doc.get_page_content(page).unwrap();
+                pdf_extract::content::Content::decode(&content)
+                    .unwrap()
+                    .operations
+            })
+            .filter(|op| op.operator == "Td")
+            .map(|op| {
+                let at = |i: usize| op.operands[i].as_float().unwrap();
+                (at(0), at(1))
             })
             .collect()
     }
 
     #[test]
-    fn a_table_row_taller_than_a_page_continues_on_the_next_pages() -> Result<(), String> {
+    fn a_table_row_taller_than_a_page_continues_on_the_next_pages() -> Result<(), PdfError> {
         let long: String = (0..400).map(|i| format!("line-{i:03}\n")).collect();
         let blocks = [PdfBlock::Table {
             head: vec!["When".to_string(), "Summary".to_string()],
@@ -881,17 +802,18 @@ mod tests {
                 vec!["after".to_string(), "the next row".to_string()],
             ],
         }];
-        let pdf = render_pdf("tall", &blocks);
-        assert!(
-            parse_pdf(&pdf)? >= 6,
-            "400 lines of 11pt need several pages"
-        );
+        let report = render_pdf("tall", &blocks)?;
+        assert_offsets(report.pdf());
+        assert!(pages(&report) >= 6, "400 lines of 11pt need several pages");
+        let all = page_texts(&report).concat();
         for i in [0, 199, 399] {
-            assert!(pdf.contains(&format!("(line-{i:03})")), "line {i} missing");
+            assert!(all.contains(&format!("line-{i:03}")), "line {i} missing");
         }
-        assert!(pdf.contains("(the next row)"));
+        assert!(all.contains("thenextrow"));
         // Only the footer sits under the bottom margin; no table text runs off the page.
-        let below: Vec<f32> = text_positions(&pdf)
+        let positions = text_positions(report.pdf());
+        assert!(positions.len() > 400);
+        let below: Vec<f32> = positions
             .into_iter()
             .map(|(_, y)| y)
             .filter(|&y| y < MARGIN && (y - FOOTER_Y).abs() > 0.01)
@@ -901,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn refuted_and_resolved_findings_are_not_counted_open() -> Result<(), String> {
+    fn refuted_and_resolved_findings_are_not_counted_open() -> Result<(), PdfError> {
         let mut fixed = finding("fx", "Fixed one", "high");
         fixed.finding.status = "fixed".to_string();
         let items = [
@@ -910,49 +832,24 @@ mod tests {
             fixed,
         ];
         let lanes = HashMap::from([("rf".to_string(), FindingLane::Refuted)]);
-        let pdf = export_findings_pdf("demo", &items, &lanes, 0, &unmasked);
-        // The summary's High row reads 3 findings, 0 exploited, 1 open: the cells after the
-        // column head "Findings" and the row's "High" label.
-        let summary = pdf.split("(Findings)").nth(1).unwrap_or("");
-        let high_row: Vec<&str> = summary
-            .split("(High)")
-            .nth(1)
-            .unwrap_or("")
-            .split(" Tj")
-            .take(4)
-            .collect();
-        let values: Vec<String> = high_row
-            .iter()
-            .filter_map(|s| {
-                s.rsplit('(')
-                    .next()
-                    .map(|v| v.trim_end_matches(')').to_string())
-            })
-            .collect();
-        assert_eq!(values[1..4], ["3", "0", "1"], "{values:?}");
+        let report = export_findings_pdf("demo", &items, &lanes, 0, &unmasked)?;
+        // The summary's High row reads 3 findings, 0 exploited, 1 open.
+        let drawn = report.paragraphs();
+        let at = drawn.iter().position(|p| p == "High").unwrap_or(0);
+        assert_eq!(drawn[at + 1..at + 4], ["3", "0", "1"], "{drawn:?}");
         Ok(())
     }
 
     #[test]
-    fn findings_pdf_of_an_empty_workspace_is_one_valid_page() -> Result<(), String> {
-        let pdf = export_findings_pdf("empty", &[], &HashMap::new(), 0, &unmasked);
-        assert_eq!(parse_pdf(&pdf)?, 1);
-        assert!(pdf.contains("No findings are recorded"));
+    fn findings_pdf_of_an_empty_workspace_is_one_valid_page() -> Result<(), PdfError> {
+        let report = export_findings_pdf("empty", &[], &HashMap::new(), 0, &unmasked)?;
+        assert_eq!(pages(&report), 1);
+        assert!(page_texts(&report)[0].contains("Nofindingsarerecorded"));
         Ok(())
     }
 
     #[test]
-    fn wrap_breaks_words_and_overlong_tokens_within_the_width() {
-        let lines = wrap(Font::Regular, 10.0, &"x".repeat(400), 100.0)
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        assert!(lines.len() > 1);
-        assert!(
-            lines
-                .iter()
-                .all(|l| text_w(Font::Regular, 10.0, &l.text) <= 100.0)
-        );
+    fn utc_minute_reads_as_a_date() {
         assert_eq!(utc_minute(0), "1970-01-01 00:00 UTC");
         assert_eq!(utc_minute(1_700_000_000_000), "2023-11-14 22:13 UTC");
     }

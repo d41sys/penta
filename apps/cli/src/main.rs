@@ -32,8 +32,9 @@ use domain::{
     FindingRecord, FindingRetestInput, HeaderList, ImportLimits, WorkspaceLayout,
     WorkspaceManifest, WorkspaceStore, enrich_findings_with_retests, export_executive_report_html,
     export_findings_csv, export_findings_json, export_findings_markdown, export_findings_sarif,
-    export_traffic_har, export_traffic_har_redacted, export_workspace_archive, import_burp_items,
-    import_traffic_har, is_xml_file, load_manifest, open_import_file, redact_enriched_findings,
+    export_traffic_har, export_traffic_har_redacted, export_workspace_archive,
+    export_workspace_attestation, export_workspace_pdf, import_burp_items, import_traffic_har,
+    is_xml_file, load_manifest, open_import_file, redact_enriched_findings,
     restore_workspace_archive, sha256_hex,
 };
 use lab::{STARTER_LABS, start_practice_lab};
@@ -121,7 +122,8 @@ enum Commands {
         #[command(subcommand)]
         action: McpCommands,
     },
-    /// Export deduplicated workspace findings (md, sarif, html, json, csv) or captured traffic (har).
+    /// Export deduplicated workspace findings (md, sarif, html, json, csv, pdf), the attestation report,
+    /// or captured traffic (har).
     Export {
         #[arg(long)]
         workspace: PathBuf,
@@ -919,6 +921,9 @@ enum ExportFormat {
     Html,
     Json,
     Csv,
+    Pdf,
+    /// The attestation report, as Markdown.
+    Attestation,
     Har,
 }
 
@@ -2733,13 +2738,41 @@ fn execute_ingest_capture_cmd(opts: &IngestCaptureOptions<'_>) -> Result<(), Str
 fn render_workspace_export(
     layout: &WorkspaceLayout,
     manifest_name: &str,
+    scope: &[String],
     store: &WorkspaceStore,
     format: ExportFormat,
     no_redact: bool,
     known_secrets: Vec<String>,
 ) -> Result<(String, usize), String> {
     let redactor = CliExportRedactor::new(known_secrets);
+    // The report makers mask as they lay out; `--no-redact` hands them a mask that keeps all.
+    let laid_out_mask: &dyn ExportRedactor = if no_redact {
+        &|text: &str| text.to_string()
+    } else {
+        &redactor
+    };
     match format {
+        ExportFormat::Pdf => {
+            let report = export_workspace_pdf(store, manifest_name, laid_out_mask, now_epoch_ms())
+                .map_err(|e| e.to_string())?;
+            let pdf = if no_redact {
+                report.content.pdf()
+            } else {
+                report.content.checked(laid_out_mask)?
+            };
+            Ok((pdf.to_string(), report.secrets_redacted))
+        }
+        ExportFormat::Attestation => {
+            let report = export_workspace_attestation(
+                store,
+                manifest_name,
+                scope,
+                laid_out_mask,
+                now_epoch_ms(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((report.content, report.secrets_redacted))
+        }
         ExportFormat::Har => {
             let blobs = BlobStore::for_workspace(layout).ok();
             let traffic = store.list_traffic(5000).map_err(|e| e.to_string())?;
@@ -2796,7 +2829,7 @@ fn render_workspace_export(
                 }
                 ExportFormat::Json => export_findings_json(&items),
                 ExportFormat::Csv => export_findings_csv(&items),
-                ExportFormat::Har => String::new(),
+                ExportFormat::Har | ExportFormat::Pdf | ExportFormat::Attestation => String::new(),
             };
 
             if no_redact {
@@ -3265,9 +3298,15 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = open_reader(&layout)?;
+            if no_redact {
+                eprintln!(
+                    "warning: --no-redact: the export holds secrets and personal data as recorded"
+                );
+            }
             let (rendered, redacted_count) = render_workspace_export(
                 &layout,
                 &manifest.name,
+                scope_policy_from_manifest(&manifest).allow_hosts(),
                 &store,
                 format,
                 no_redact,
@@ -3283,6 +3322,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 } else {
                     println!("Exported report to {}", out_path.display());
                 }
+            } else if format == ExportFormat::Pdf {
+                // Byte for byte: a newline more is not the report.
+                print!("{rendered}");
             } else {
                 println!("{rendered}");
             }
@@ -4548,6 +4590,7 @@ mod tests {
             let (out, count) = render_workspace_export(
                 &layout,
                 "cli-e2e",
+                &[],
                 &store,
                 fmt,
                 false,
@@ -4824,7 +4867,7 @@ mod tests {
             })
             .unwrap();
         let export = |format| {
-            render_workspace_export(&layout, "lab", &store, format, false, Vec::new())
+            render_workspace_export(&layout, "lab", &[], &store, format, false, Vec::new())
                 .unwrap()
                 .0
         };
@@ -4925,8 +4968,17 @@ mod tests {
         }
         for format in ExportFormat::value_variants() {
             let (out, _) =
-                render_workspace_export(&layout, "quoted", &store, *format, false, Vec::new())
+                render_workspace_export(&layout, "quoted", &[], &store, *format, false, Vec::new())
                     .unwrap();
+            // A PDF draws glyph codes: its text is read back.
+            let out = if *format == ExportFormat::Pdf {
+                pdf_extract::extract_text_from_mem(out.as_bytes())
+                    .unwrap()
+                    .split_whitespace()
+                    .collect()
+            } else {
+                out
+            };
             let shown: Vec<&String> = canaries.iter().filter(|c| out.contains(*c)).collect();
             assert!(shown.is_empty(), "{format:?} shows {shown:?}\n{out}");
             if matches!(
@@ -4937,5 +4989,23 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The report's own title is drawn unmasked: a vault secret found there stops the PDF.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn no_pdf_is_exported_while_the_text_drawn_holds_a_vault_secret() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let layout = WorkspaceLayout::from_root(std::env::temp_dir());
+        let export = |secret: &str| {
+            let known = vec![secret.to_string()];
+            render_workspace_export(&layout, "lab", &[], &store, ExportFormat::Pdf, false, known)
+        };
+        assert!(export("not-in-the-report").is_ok());
+        let refused = export("findings report").unwrap_err();
+        assert!(
+            refused.contains("still holds secret-like text"),
+            "{refused}"
+        );
     }
 }

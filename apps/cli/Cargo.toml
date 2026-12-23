@@ -30,6 +30,8 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# Reads exported PDF reports back.
+pdf-extract.workspace = true
 flate2.workspace = true
 tar.workspace = true
 url.workspace = true

@@ -92,6 +92,13 @@ quick-xml = "0.41"
 # Sigma rule parsing and evaluation for the Crypto and Blue Ops detection tests (MIT or Apache-2.0).
 sigma-rust = "0.7"
 proptest = "1"
+# The PDF report: glyph metrics of the bundled fonts (MIT or Apache-2.0), their subsetting for
+# embedding (MIT or Apache-2.0) and composing decomposed letters into one glyph (MIT or Apache-2.0).
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+subsetter = { version = "0.2", default-features = false }
+unicode-normalization = "0.1"
+# An independent PDF reader for the tests of the report (MIT).
+pdf-extract = "0.12"
 # The settings file is JSON with comments; edits made from the Settings pane keep the comments (MIT).
 jsonc-parser = { version = "0.34", features = ["serde", "cst"] }
 # Watches the settings file so an edit made in any editor applies at once (CC0-1.0).

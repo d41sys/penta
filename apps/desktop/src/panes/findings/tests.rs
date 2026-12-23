@@ -14,8 +14,8 @@ use domain::{
 use super::edit::{Draft, settle_save};
 use super::host::SaveOutcome;
 use super::model::{
-    ExportFormat, QueueMove, RedactedExport, extract_request_from_poc, filter_issues,
-    promote_passive_alert_in_store, queue_moves, queue_rows, render_redacted_export,
+    ExportFormat, QueueMove, RedactedExport, ReportContent, extract_request_from_poc,
+    filter_issues, promote_passive_alert_in_store, queue_moves, queue_rows, render_redacted_export,
     validate_coverage_entry, validated_report_path,
 };
 use super::sla::sla_from_fields;
@@ -343,7 +343,7 @@ fn filter_issues_keeps_only_ticked_severities_and_states_matching_the_search() {
 fn rendered(format: ExportFormat, content: &str) -> Result<RedactedExport, String> {
     Ok(RedactedExport {
         format,
-        content: content.to_string(),
+        content: ReportContent::Text(content.to_string()),
         secrets_redacted: 0,
         findings_count: 0,
     })
@@ -510,8 +510,12 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
         let scope = ["api.example.test".to_string()];
         let exported = render_redacted_export(&store, "demo-ws", &scope, fmt).unwrap();
         assert_eq!(exported.findings_count, 1);
+        let shown = match fmt {
+            ExportFormat::Pdf => drawn(&exported.content),
+            _ => exported.content.to_string(),
+        };
         assert!(
-            !exported.content.contains(&leaked_token),
+            !shown.contains(&leaked_token),
             "format {:?} failed to redact secret",
             fmt
         );
@@ -523,14 +527,18 @@ fn redacted_export_scrubs_secrets_across_all_formats() {
     }
 
     let pdf = render_redacted_export(&store, "demo-ws", &[], ExportFormat::Pdf).unwrap();
-    assert!(pdf.content.starts_with("%PDF-1.4") && pdf.content.contains("Exposed GitHub Token"));
+    assert!(
+        pdf.content.starts_with("%PDF-1.") && drawn(&pdf.content).contains("ExposedGitHubToken")
+    );
+    // The preview and Copy give the text drawn, not glyph codes.
+    assert!(pdf.content.readable().contains("Exposed GitHub Token"));
     // The redacted PDF passes the save gate; the same layout with the secret is refused.
     let pdf_path = Path::new("/tmp/ws/reports/r.pdf");
     assert!(host::report_content_to_write(pdf_path, &pdf.content).is_ok());
-    let leaked_pdf = pdf
-        .content
-        .replacen("Exposed GitHub Token", &leaked_token, 1);
-    assert!(host::report_content_to_write(pdf_path, &leaked_pdf).is_err());
+    let unmasked =
+        domain::export_workspace_pdf(&store, "demo-ws", &|t: &str| t.to_string(), 0).unwrap();
+    let unmasked = ReportContent::Pdf(unmasked.content);
+    assert!(host::report_content_to_write(pdf_path, &unmasked).is_err());
     let attestation =
         render_redacted_export(&store, "demo-ws", &[], ExportFormat::Attestation).unwrap();
     assert!(attestation.content.contains("Exposed GitHub Token"));
@@ -583,7 +591,33 @@ fn a_clean_pdf_report_is_saved_unchanged_by_the_secret_gate() {
     assert_eq!(pdf.secrets_redacted, 0);
     let saved = host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content)
         .expect("a clean PDF is not refused");
-    assert_eq!(saved, pdf.content);
+    assert_eq!(saved, &*pdf.content);
+}
+
+#[test]
+fn a_secret_like_workspace_name_is_masked_before_layout_and_does_not_stop_the_save() {
+    let token = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    for name in [
+        format!("lab {token}"),
+        "lab password=Zq7Lm2Xa4Kp9".to_string(),
+    ] {
+        for format in [ExportFormat::Pdf, ExportFormat::Attestation] {
+            let out = render_redacted_export(&store, &name, &[], format).unwrap();
+            let file = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
+            host::report_content_to_write(&file, &out.content).unwrap();
+            let shown = match format {
+                ExportFormat::Pdf => drawn(&out.content),
+                _ => out.content.to_string(),
+            };
+            assert!(
+                !shown.contains(&token) && !shown.contains("Zq7Lm2Xa4Kp9"),
+                "{shown}"
+            );
+            assert!(shown.contains("REDACTED"), "{shown}");
+            assert!(out.secrets_redacted > 0, "{format:?}");
+        }
+    }
 }
 
 #[test]
@@ -1024,9 +1058,16 @@ fn every_report_export_masks_an_opaque_credential_header() {
         render_redacted_export(&store, "lab", &[HEADER.to_string()], format)
             .unwrap()
             .content
+            .to_string()
     })
     .collect();
-    written.push(super::host::report_content_to_write(Path::new("report.md"), HEADER).unwrap());
+    written.push(
+        super::host::report_content_to_write(
+            Path::new("report.md"),
+            &ReportContent::Text(HEADER.into()),
+        )
+        .unwrap(),
+    );
     let blob = super::model::build_retest_evidence_blob(&proxy::ReplayResponse {
         traffic_id: 1,
         status_code: 200,
@@ -1072,6 +1113,7 @@ fn a_finding_ending_in_a_credential_name_leaves_every_export_readable() {
         render_redacted_export(&store, "lab", &[], format)
             .unwrap()
             .content
+            .to_string()
     };
     for format in [ExportFormat::Json, ExportFormat::Sarif] {
         let out = export(format);
@@ -1092,7 +1134,11 @@ fn a_finding_ending_in_a_credential_name_leaves_every_export_readable() {
 #[test]
 fn saving_a_csv_report_keeps_its_columns() {
     let csv = "id,summary,severity\n1,Authorization: opaquecredentialvalue,high\n";
-    let saved = super::host::report_content_to_write(Path::new("findings.csv"), csv).unwrap();
+    let saved = super::host::report_content_to_write(
+        Path::new("findings.csv"),
+        &ReportContent::Text(csv.into()),
+    )
+    .unwrap();
     assert_eq!(
         saved,
         "id,summary,severity\n1,Authorization: [REDACTED],high\n"
@@ -1119,7 +1165,8 @@ fn an_apostrophe_before_a_password_leaves_none_of_it_in_csv_or_markdown() {
     for format in [ExportFormat::Csv, ExportFormat::Markdown] {
         let out = render_redacted_export(&store, "lab", &[], format)
             .unwrap()
-            .content;
+            .content
+            .to_string();
         assert!(!out.contains("Zq7Lm2Xa4Kp9"), "{out}");
     }
 }
@@ -1139,11 +1186,12 @@ const QUOTED: [&str; 11] = [
     r#"ne of the message","client_secret":"=$","x":1"#,
 ];
 
-/// The text a PDF draws, its strings put together again where the layout wrapped them.
+/// The text a PDF library reads from a PDF, without spaces and line breaks, so that a value
+/// broken over lines is whole again.
 fn drawn(pdf: &str) -> String {
-    pdf.lines()
-        .filter_map(|l| l.split_once(" Td (")?.1.rsplit_once(") Tj"))
-        .map(|(text, _)| text)
+    pdf_extract::extract_text_from_mem(pdf.as_bytes())
+        .unwrap()
+        .split_whitespace()
         .collect()
 }
 
@@ -1335,9 +1383,14 @@ fn a_pdf_that_was_not_masked_is_refused_however_its_lines_wrap() {
                 &Default::default(),
                 0,
                 &|text: &str| text.to_string(),
-            );
-            let saved = host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf);
-            assert!(saved.is_err(), "{filler}: {secret}");
+            )
+            .unwrap();
+            let pdf = ReportContent::Pdf(pdf);
+            // Judged by what was drawn, whatever the file is called.
+            for name in ["/tmp/ws/reports/r.pdf", "/tmp/ws/reports/r.md"] {
+                let saved = host::report_content_to_write(Path::new(name), &pdf);
+                assert!(saved.is_err(), "{filler}: {secret} as {name}");
+            }
         }
     }
 }
@@ -1443,7 +1496,7 @@ proptest! {
             let out = render_redacted_export(&store, &workspace, &[], format).unwrap();
             let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
             let saved = host::report_content_to_write(&name, &out.content);
-            prop_assert!(saved.is_ok(), "{:?}: {:?}", format, domain::pdf_paragraphs(&out.content));
+            prop_assert!(saved.is_ok(), "{:?}: {:?}", format, out.content.readable());
             let text = if format == ExportFormat::Pdf {
                 drawn(&out.content)
             } else {

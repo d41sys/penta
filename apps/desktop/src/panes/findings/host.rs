@@ -8,15 +8,15 @@ use std::sync::Arc;
 
 use domain::{
     CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord,
-    HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme, pdf_paragraphs,
+    HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme,
 };
 use protect::SecretScanner;
 use proxy::{ReplayError, ReplayRequest, replay_request_with_vault};
 
 use super::model::{
-    ExportFormat, IssueRow, RedactedExport, TRIAGE_STATES, bind_evidence_in_store,
-    build_retest_evidence_blob, classify_retest_status, load_issue_rows, origin_of, poc_request,
-    promote_passive_alert_in_store, render_redacted_export, retest_request,
+    ExportFormat, IssueRow, RedactedExport, ReportContent, ScannerRedactor, TRIAGE_STATES,
+    bind_evidence_in_store, build_retest_evidence_blob, classify_retest_status, load_issue_rows,
+    origin_of, poc_request, promote_passive_alert_in_store, render_redacted_export, retest_request,
     upsert_finding_triage_preserving_fingerprint, validated_report_path,
 };
 use crate::host::{Host, now_ms};
@@ -412,9 +412,10 @@ impl Host {
     pub fn findings_save_report(
         &self,
         file_name: String,
-        content: String,
+        content: impl Into<ReportContent>,
     ) -> impl Future<Output = Result<String, String>> + Send + 'static {
         let workspace_dir = self.workspace_dir.clone();
+        let content = content.into();
         async move {
             tokio::task::spawn_blocking(move || {
                 let path = validated_report_path(&workspace_dir, &file_name)?;
@@ -438,27 +439,20 @@ impl Host {
 
 /// The redaction gate run right before a report is written: secret-like text is redacted, except
 /// in a PDF, whose cross-reference table records byte offsets so it cannot be edited after
-/// layout. Its fields were redacted before, and anything found now refuses the save.
+/// layout. Its fields were redacted before, and anything found now in the text drawn refuses the
+/// save. That text is what the layout kept, not read from the file, whatever the file's name.
 pub(super) fn report_content_to_write(
     path: &std::path::Path,
-    content: &str,
+    content: &ReportContent,
 ) -> Result<String, String> {
     let scanner = SecretScanner::new();
+    let content = match content {
+        ReportContent::Pdf(report) => {
+            return Ok(report.checked(&ScannerRedactor(scanner))?.to_string());
+        }
+        ReportContent::Text(text) => text,
+    };
     let is = |wanted: &str| path.extension().is_some_and(|e| e == wanted);
-    if is("pdf") {
-        // Judged as its paragraphs read, however their lines were wrapped.
-        let secret = pdf_paragraphs(content)
-            .iter()
-            .any(|text| scanner.redact_safe(text).1 > 0);
-        return if secret {
-            Err(
-                "The PDF still holds secret-like text after redaction; export it again."
-                    .to_string(),
-            )
-        } else {
-            Ok(content.to_string())
-        };
-    }
     // The HTML report's fields were masked before it was rendered; each piece of text between
     // two angle brackets is judged alone, so that no mask takes the markup after it.
     let (safe_content, _) = if is("html") {

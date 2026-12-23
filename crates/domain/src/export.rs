@@ -16,9 +16,11 @@ use thiserror::Error;
 
 mod attestation;
 mod pdf;
+mod report;
 
 pub use attestation::{AttestationInput, export_attestation_markdown};
-pub use pdf::{PdfBlock, export_findings_pdf, pdf_paragraphs, render_pdf};
+pub use pdf::{PdfBlock, PdfError, PdfReport, export_findings_pdf, render_pdf};
+pub use report::{Exported, ReportError, export_workspace_attestation, export_workspace_pdf};
 
 use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
 use crate::store::{

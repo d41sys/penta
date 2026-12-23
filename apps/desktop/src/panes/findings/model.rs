@@ -14,12 +14,11 @@ use agent::{
     owasp_top10_for_cwe, owasp_top10_for_vuln_class,
 };
 use domain::{
-    AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
-    FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
-    SlaPolicy, WorkspaceStore, enrich_findings, enrich_findings_with_retests,
-    export_attestation_markdown, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_pdf, export_findings_sarif,
-    finding_is_open, redact_enriched_findings,
+    CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane, FindingRecord,
+    FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord, PdfReport, SlaPolicy,
+    WorkspaceStore, enrich_findings, export_executive_report_html, export_findings_csv,
+    export_findings_json, export_findings_markdown, export_findings_sarif,
+    export_workspace_attestation, export_workspace_pdf, finding_is_open, redact_enriched_findings,
 };
 use protect::SecretScanner;
 use proxy::ReplayResponse;
@@ -168,11 +167,53 @@ impl ExportFormat {
     }
 }
 
+/// What an export wrote. A PDF keeps the text drawn in it beside the file, for the preview and
+/// the save gate; its glyph codes are not readable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportContent {
+    Text(String),
+    Pdf(PdfReport),
+}
+
+impl std::ops::Deref for ReportContent {
+    type Target = str;
+
+    /// The file.
+    fn deref(&self) -> &str {
+        match self {
+            ReportContent::Text(text) => text,
+            ReportContent::Pdf(report) => report.pdf(),
+        }
+    }
+}
+
+impl From<String> for ReportContent {
+    fn from(text: String) -> Self {
+        ReportContent::Text(text)
+    }
+}
+
+impl Default for ReportContent {
+    fn default() -> Self {
+        ReportContent::Text(String::new())
+    }
+}
+
+impl ReportContent {
+    /// What the preview shows and Copy takes: the file, or for a PDF its text to read.
+    pub fn readable(&self) -> String {
+        match self {
+            ReportContent::Text(text) => text.clone(),
+            ReportContent::Pdf(report) => report.text().to_string(),
+        }
+    }
+}
+
 /// Rendered & redacted export output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RedactedExport {
     pub format: ExportFormat,
-    pub content: String,
+    pub content: ReportContent,
     pub secrets_redacted: usize,
     pub findings_count: usize,
 }
@@ -1136,7 +1177,7 @@ pub fn upsert_finding_triage_preserving_fingerprint(
 }
 
 /// [`SecretScanner`] as the redactor of structured finding fields.
-struct ScannerRedactor(SecretScanner);
+pub(super) struct ScannerRedactor(pub(super) SecretScanner);
 
 impl ExportRedactor for ScannerRedactor {
     fn redact(&self, input: &str) -> (String, usize) {
@@ -1147,10 +1188,10 @@ impl ExportRedactor for ScannerRedactor {
 /// Render workspace findings in `format`, their fields masked by `SecretScanner::redact_safe`
 /// before rendering: a format that escapes, wraps or lays out its text hides it afterwards.
 ///
-/// Markdown, JSON, CSV and SARIF are also masked as finished text, which keeps their structure.
-/// HTML, PDF and the attestation report are not: the first would lose markup, and masking a PDF
-/// would move the byte offsets its cross-reference table records. `scope` is the workspace's
-/// in-scope hosts, which the attestation report lists.
+/// Markdown, JSON, CSV and SARIF are also masked as finished text, which keeps their structure;
+/// so is the attestation report. HTML and PDF are not: the first would lose markup, and masking
+/// a PDF would move the byte offsets its cross-reference table records. `scope` is the
+/// workspace's in-scope hosts, which the attestation report lists.
 pub fn render_redacted_export(
     store: &WorkspaceStore,
     workspace_name: &str,
@@ -1197,68 +1238,43 @@ pub fn render_redacted_export(
             content
         }
         ExportFormat::Pdf | ExportFormat::Attestation => {
-            let retests = store
-                .list_finding_retests(None)
-                .map_err(|e| e.to_string())?;
-            let enriched =
-                enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
-            return render_laid_out(store, workspace_name, scope, format, &enriched);
+            return render_laid_out(store, workspace_name, scope, format);
         }
     };
     Ok(RedactedExport {
         format,
-        content,
+        content: ReportContent::Text(content),
         secrets_redacted,
         findings_count: findings.len(),
     })
 }
 
-/// PDF or the attestation report of `enriched`, its fields redacted before layout.
+/// PDF or the attestation report, their fields masked before layout (`domain` makes both, here
+/// and for the CLI).
 fn render_laid_out(
     store: &WorkspaceStore,
     workspace_name: &str,
     scope: &[String],
     format: ExportFormat,
-    enriched: &[domain::EnrichedFinding],
 ) -> Result<RedactedExport, String> {
-    let lanes: HashMap<String, FindingLane> = store
-        .list_finding_lifecycles()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|l| (l.finding_id, l.lane))
-        .collect();
-    let (redacted, secrets_redacted) =
-        redact_enriched_findings(enriched, &ScannerRedactor(SecretScanner::new()));
-    let content = if format == ExportFormat::Pdf {
-        export_findings_pdf(
-            workspace_name,
-            &redacted,
-            &lanes,
-            now_ms(),
-            &ScannerRedactor(SecretScanner::new()),
-        )
+    let redactor = ScannerRedactor(SecretScanner::new());
+    let (content, secrets_redacted, findings_count) = if format == ExportFormat::Pdf {
+        let report = export_workspace_pdf(store, workspace_name, &redactor, now_ms())
+            .map_err(|e| e.to_string())?;
+        let content = ReportContent::Pdf(report.content);
+        (content, report.secrets_redacted, report.findings_count)
     } else {
-        let systems = store.tested_systems().map_err(|e| e.to_string())?;
-        let coverage = store
-            .list_coverage_entries()
-            .map_err(|e| format!("list coverage entries: {e}"))?;
-        let markdown = export_attestation_markdown(&AttestationInput {
-            workspace_name,
-            scope,
-            systems: &systems,
-            coverage: &coverage,
-            findings: &redacted,
-            lanes: &lanes,
-            generated_at_ms: now_ms(),
-        });
-        // Hosts and coverage notes are not finding fields; the whole text is redacted too.
-        SecretScanner::new().redact_safe(&markdown).0
+        let report =
+            export_workspace_attestation(store, workspace_name, scope, &redactor, now_ms())
+                .map_err(|e| e.to_string())?;
+        let content = ReportContent::Text(report.content);
+        (content, report.secrets_redacted, report.findings_count)
     };
     Ok(RedactedExport {
         format,
         content,
         secrets_redacted,
-        findings_count: enriched.len(),
+        findings_count,
     })
 }
 
