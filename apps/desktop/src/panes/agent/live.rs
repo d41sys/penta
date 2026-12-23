@@ -959,3 +959,20 @@ fn an_acp_approval_card_shows_the_whole_command() {
     assert!(chat.contains("Bearer [REDACTED]"), "{chat}");
     assert!(!chat.contains("opaquecredential"), "{chat}");
 }
+
+#[test]
+fn the_words_sent_to_an_external_agent_carry_no_credential() {
+    let (mut rt, shots, log) = acp_chat("acp-words");
+    send(
+        &mut rt,
+        &shots,
+        "replay Authorization: Bearer opaquecredentialvalue",
+    );
+    until(&mut rt, "the turn to reach the agent", |_| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("replay Authorization")
+    });
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(!sent.contains("opaquecredential"), "{sent}");
+}

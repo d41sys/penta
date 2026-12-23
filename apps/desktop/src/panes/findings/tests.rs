@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use proptest::prelude::*;
+
 use domain::{
     FindingEvidenceRecord, FindingRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
     TrafficRecord, WorkspaceStore,
@@ -1039,5 +1041,415 @@ fn every_report_export_masks_an_opaque_credential_header() {
     written.push(String::from_utf8(blob).unwrap());
     for copy in written {
         assert!(!copy.contains("opaquecredential"), "{copy}");
+    }
+}
+
+/// An empty password or key field is an ordinary finding; no export is broken by it.
+#[test]
+fn a_finding_ending_in_a_credential_name_leaves_every_export_readable() {
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    for (id, ending) in [
+        ("F-1", "password="),
+        ("F-2", "api_key="),
+        ("F-3", "cookie="),
+    ] {
+        store
+            .upsert_finding(&FindingRecord {
+                id: id.to_string(),
+                title: format!("Empty {ending}"),
+                severity: "high".to_string(),
+                vuln_class: format!("CWE-{}", id.len() + ending.len()),
+                status: "verified".to_string(),
+                asset_id: Some(format!("endpoint:/login?user=admin&{ending}")),
+                traffic_id: None,
+                summary: format!("POST /login with user=admin&{ending}"),
+                poc_script: Some(format!("curl 'http://t/?{ending}'")),
+                created_at_ms: 1,
+            })
+            .unwrap();
+    }
+    let export = |format| {
+        render_redacted_export(&store, "lab", &[], format)
+            .unwrap()
+            .content
+    };
+    for format in [ExportFormat::Json, ExportFormat::Sarif] {
+        let out = export(format);
+        let read: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        assert!(read.is_object(), "{out}");
+    }
+    let csv = export(ExportFormat::Csv);
+    // No field here holds a line break or a comma, so lines are rows.
+    let columns: Vec<usize> = csv.lines().map(|l| l.matches(',').count()).collect();
+    assert!(
+        columns.len() == 4 && columns.iter().all(|&n| n == columns[0]),
+        "{csv}"
+    );
+}
+
+/// A report is masked again as it is saved; a CSV keeps its columns through that.
+#[test]
+fn saving_a_csv_report_keeps_its_columns() {
+    let csv = "id,summary,severity\n1,Authorization: opaquecredentialvalue,high\n";
+    let saved = super::host::report_content_to_write(Path::new("findings.csv"), csv).unwrap();
+    assert_eq!(
+        saved,
+        "id,summary,severity\n1,Authorization: [REDACTED],high\n"
+    );
+}
+
+#[test]
+fn an_apostrophe_before_a_password_leaves_none_of_it_in_csv_or_markdown() {
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    store
+        .upsert_finding(&FindingRecord {
+            id: "F-1".to_string(),
+            title: "Login error".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-532".to_string(),
+            status: "verified".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "Couldn't log in with password='?Zq7Lm2Xa4Kp9' (401)".to_string(),
+            poc_script: Some("it's in config: api_key: '+Zq7Lm2Xa4Kp9'".to_string()),
+            created_at_ms: 1,
+        })
+        .unwrap();
+    for format in [ExportFormat::Csv, ExportFormat::Markdown] {
+        let out = render_redacted_export(&store, "lab", &[], format)
+            .unwrap()
+            .content;
+        assert!(!out.contains("Zq7Lm2Xa4Kp9"), "{out}");
+    }
+}
+
+/// Ways a report quotes a credential; `$` stands for the canary.
+const QUOTED: [&str; 11] = [
+    r#"Response body: {"api_key": "$", "ok": true}"#,
+    r#"{"password": "$"}"#,
+    r#"{"client_secret":"$"}"#,
+    r#"{"Authorization": "$", "x-api-key": "$"}"#,
+    r#"{"Set-Cookie": "sid=$"}"#,
+    r#"[["Cookie","sid=$"]]"#,
+    r#"{"name":"Cookie","value":"sid=$"}"#,
+    "{'password': '$'}",
+    r#"{"cookie": "sid=$"}"#,
+    r#"ne of the message", "password": "?$", "email": "a@b"#,
+    r#"ne of the message","client_secret":"=$","x":1"#,
+];
+
+/// The text a PDF draws, its strings put together again where the layout wrapped them.
+fn drawn(pdf: &str) -> String {
+    pdf.lines()
+        .filter_map(|l| l.split_once(" Td (")?.1.rsplit_once(") Tj"))
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// Every row of `csv` has as many fields as its header.
+fn assert_table(csv: &str) {
+    let (mut quoted, mut fields, mut width) = (false, 1, None);
+    for c in csv.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => fields += 1,
+            '\n' if !quoted => {
+                assert_eq!(*width.get_or_insert(fields), fields, "{csv}");
+                fields = 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(!quoted, "{csv}");
+}
+
+/// Every element of the report that is opened is closed again.
+fn assert_markup(html: &str) {
+    for name in ["html", "body", "div", "p", "pre", "table", "tr", "td", "li"] {
+        let opened =
+            html.matches(&format!("<{name}>")).count() + html.matches(&format!("<{name} ")).count();
+        assert_eq!(
+            opened,
+            html.matches(&format!("</{name}>")).count(),
+            "<{name}> in {html}"
+        );
+    }
+}
+
+#[test]
+fn no_format_shows_a_credential_a_finding_quotes() {
+    let store = WorkspaceStore::open_in_memory().unwrap();
+    let mut canaries = Vec::new();
+    let mut quote = |shape: &str| {
+        let canary = format!("Zq{:02}Lm7Xa4Kp9", canaries.len());
+        canaries.push(canary.clone());
+        shape.replace('$', &canary)
+    };
+    for (i, shape) in QUOTED.iter().enumerate() {
+        let id = format!("F-{i}");
+        store
+            .upsert_finding(&FindingRecord {
+                id: id.clone(),
+                title: format!("Leak {i}"),
+                severity: "high".into(),
+                vuln_class: "CWE-532".into(),
+                status: "verified".into(),
+                asset_id: Some(format!("origin:h{i}.example.test")),
+                traffic_id: Some(1),
+                summary: quote(shape),
+                poc_script: Some(quote(shape)),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        store
+            .bind_finding_evidence(&FindingEvidenceRecord {
+                id: 0,
+                finding_id: id.clone(),
+                traffic_id: 1,
+                poe_level: "L2".into(),
+                note: quote(shape),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        store
+            .record_finding_retest(&id, 2, "reproduced", Some(200), &quote(shape), None)
+            .unwrap();
+        store
+            .upsert_coverage_entry(
+                &validate_coverage_entry(
+                    format!("C-{i}"),
+                    quote(shape),
+                    "Secrets".into(),
+                    "reported",
+                    quote(shape),
+                    quote(shape),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store
+            .record_passive_alert(&PassiveAlertRecord {
+                id: 0,
+                traffic_id: None,
+                rule_id: format!("R-{i}"),
+                severity: "high".into(),
+                title: quote(shape),
+                host: "h.example.test".into(),
+                path: "/".into(),
+                evidence: quote(shape),
+                promoted_finding_id: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+    }
+    for format in ExportFormat::ALL {
+        let out = render_redacted_export(&store, "lab", &[], format).unwrap();
+        let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
+        let saved = host::report_content_to_write(&name, &out.content).unwrap();
+        let text = if format == ExportFormat::Pdf {
+            drawn(&saved)
+        } else {
+            saved.clone()
+        };
+        let shown: Vec<&String> = canaries.iter().filter(|c| text.contains(*c)).collect();
+        assert!(shown.is_empty(), "{format:?} shows {shown:?}\n{text}");
+        match format.extension() {
+            "json" | "sarif" => {
+                serde_json::from_str::<serde_json::Value>(&saved).unwrap();
+            }
+            "csv" => assert_table(&saved),
+            "html" => assert_markup(&saved),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_masked_pdf_saves_wherever_its_lines_wrap() {
+    let phrases = [
+        "curl -H 'Authorization: Bearer $' https://api.lab/v1",
+        "Authorization: Bearer $",
+        "The endpoint requires an Authorization: Bearer header for every call",
+    ];
+    for phrase in phrases {
+        let phrase = phrase.replace('$', "Zq7Lm2Xa4Kp9");
+        for filler in 0..110 {
+            let store = WorkspaceStore::open_in_memory().unwrap();
+            let text = format!("{} {phrase}", "a".repeat(filler));
+            store
+                .upsert_finding(&FindingRecord {
+                    id: "F-1".into(),
+                    title: "Token".into(),
+                    severity: "high".into(),
+                    vuln_class: "CWE-532".into(),
+                    status: "verified".into(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: text.clone(),
+                    poc_script: Some(text),
+                    created_at_ms: 1,
+                })
+                .unwrap();
+            let pdf = render_redacted_export(&store, "lab", &[], ExportFormat::Pdf).unwrap();
+            let saved =
+                host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf.content);
+            assert!(saved.is_ok(), "{filler}: {phrase}");
+        }
+    }
+}
+
+#[test]
+fn a_pdf_that_was_not_masked_is_refused_however_its_lines_wrap() {
+    let token = format!("ghp_{}", "a9K2mP7xQ4vR8wN1zB6cT3yF5hJ0dL9sE2uV");
+    let secrets = [
+        "password=Zq7Lm2Xa4Kp9".to_string(),
+        "Authorization: Bearer Zq7Lm2Xa4Kp9".to_string(),
+        // Too long for one line: the value itself is broken.
+        format!("client_secret={}", "Zq7Lm2Xa4Kp9".repeat(12)),
+        token,
+    ];
+    for secret in secrets {
+        for filler in 0..110 {
+            let item = domain::EnrichedFinding {
+                finding: FindingRecord {
+                    id: "F-1".into(),
+                    title: "Token".into(),
+                    severity: "high".into(),
+                    vuln_class: "CWE-532".into(),
+                    status: "verified".into(),
+                    asset_id: None,
+                    traffic_id: None,
+                    summary: format!("{} {secret}", "a".repeat(filler)),
+                    poc_script: None,
+                    created_at_ms: 1,
+                },
+                triage: None,
+                evidence: Vec::new(),
+                cvss4: None,
+                retests: Vec::new(),
+            };
+            let pdf = domain::export_findings_pdf(
+                "lab",
+                &[item],
+                &Default::default(),
+                0,
+                &|text: &str| text.to_string(),
+            );
+            let saved = host::report_content_to_write(Path::new("/tmp/ws/reports/r.pdf"), &pdf);
+            assert!(saved.is_err(), "{filler}: {secret}");
+        }
+    }
+}
+
+/// Words a field may hold around a credential: names, separators and what a line may end in.
+const JUNK: &[&str] = &[
+    "password",
+    "Authorization:",
+    "Cookie:",
+    "Bearer",
+    "Basic",
+    "token",
+    "api_key",
+    "client_secret",
+    "secret",
+    "=",
+    ":",
+    " ",
+    "\n",
+    "(",
+    ")",
+    "\"",
+    "'",
+    "`",
+    "\\",
+    "{",
+    "}",
+    "[",
+    "]",
+    ",",
+    ";",
+    "&",
+    "?",
+    "<",
+    ">",
+    "|",
+    "é",
+    "—",
+    "漢",
+    "{{vault:env/role}}",
+    "[REDACTED]",
+    "word",
+    "https://h.test/a?x=1",
+    "a-rather-long-run-of-words-that-leaves-no-room-on-the-line-",
+];
+
+/// Ways a field writes a credential; `$` stands for the canary.
+const PLANTED: [&str; 6] = [
+    "password=$",
+    "Authorization: Bearer $",
+    r#"{"password": "$"}"#,
+    "api_key: '$'",
+    "Cookie: sid=$",
+    "curl -H 'Authorization: Bearer $' https://api.lab/v1",
+];
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    #[test]
+    fn a_finding_with_a_secret_in_any_field_saves_in_every_format_without_it(
+        fields in proptest::collection::vec(
+            proptest::collection::vec(proptest::sample::select(JUNK), 0..24),
+            8,
+        ),
+        planted in proptest::sample::select(&PLANTED[..]),
+        into in 0..8usize,
+    ) {
+        const CANARY: &str = "Zq7Lm2Xa4Kp9";
+        let mut fields: Vec<String> = fields.iter().map(|words| words.concat()).collect();
+        fields[into] = format!("{} {}", fields[into], planted.replace('$', CANARY));
+        let [title, summary, poc, class, note, retest, asset, workspace] =
+            <[String; 8]>::try_from(fields).unwrap();
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        store
+            .upsert_finding(&FindingRecord {
+                id: "F-1".into(),
+                title: format!("T {title}"),
+                severity: "high".into(),
+                vuln_class: format!("C {class}"),
+                status: "verified".into(),
+                asset_id: Some(asset),
+                traffic_id: Some(1),
+                summary,
+                poc_script: Some(poc),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        store
+            .bind_finding_evidence(&FindingEvidenceRecord {
+                id: 0,
+                finding_id: "F-1".into(),
+                traffic_id: 1,
+                poe_level: "L2".into(),
+                note,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        store
+            .record_finding_retest("F-1", 2, "reproduced", Some(200), &retest, None)
+            .unwrap();
+        for format in ExportFormat::ALL {
+            let out = render_redacted_export(&store, &workspace, &[], format).unwrap();
+            let name = Path::new("/tmp/ws/reports/r").with_extension(format.extension());
+            let saved = host::report_content_to_write(&name, &out.content);
+            prop_assert!(saved.is_ok(), "{:?}: {:?}", format, domain::pdf_paragraphs(&out.content));
+            let text = if format == ExportFormat::Pdf {
+                drawn(&out.content)
+            } else {
+                saved.unwrap()
+            };
+            prop_assert!(!text.contains(CANARY), "{:?}\n{}", format, text);
+        }
     }
 }

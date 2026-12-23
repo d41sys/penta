@@ -1,6 +1,7 @@
 //! Export: the posture as OSCAL assessment results, CSV or a Markdown report, previewed, copied
 //! or saved under the workspace's reports through the Findings report writer.
 
+use protect::SecretScanner;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -116,6 +117,10 @@ pub(super) fn render_text(
     today: &str,
     dangling: &std::collections::HashSet<domain::grc::posture::EvidenceLink>,
 ) -> String {
+    // Notes and evidence are typed by a person. A posture that cannot be masked is exported empty.
+    let posture = &SecretScanner::new()
+        .redact_safe_strings(posture)
+        .map_or_else(|_| Posture::new(&posture.catalogue_id), |(safe, _)| safe);
     // OSCAL and CSV have no way to mark a reference unresolved, so a link to something gone is
     // left out of them rather than read back as live evidence; the Markdown report lists it.
     let live;

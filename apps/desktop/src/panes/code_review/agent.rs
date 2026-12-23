@@ -102,7 +102,7 @@ pub(super) fn build_messages(
     // Vault secrets, private keys and recognised tokens stay out of the prompt. Nothing else is touched: the
     // reviewer has to see how the code handles credentials.
     let (code, _) = domain::redact_private_keys(&vault.redact_tracked(&code));
-    let (code, _) = SecretScanner { include_pii: false }.redact_text_for_export(&code);
+    let (code, _) = SecretScanner { include_pii: false }.redact_readable(&code);
     if code.contains(nonce) {
         return Err("The selection contains the request's marker; select again.".to_string());
     }
@@ -468,6 +468,37 @@ mod tests {
             "{content}"
         );
         assert!(!content.contains("7Yq2"), "{content}");
+    }
+
+    #[test]
+    fn code_between_two_key_markers_reaches_the_reviewer() {
+        for lines in [
+            "if (!s.startsWith('-----BEGIN PRIVATE KEY-----')) return;\n\
+             eval(req.query.cmd);\n\
+             db.query('select ' + req.query.id);\n\
+             if (!s.endsWith('-----END PRIVATE KEY-----')) return;",
+            "// -----BEGIN PRIVATE KEY-----\n\
+             spawnReverseShellToAttacker_now();\n\
+             // -----END PRIVATE KEY-----",
+        ] {
+            let count = lines.lines().count() as u32;
+            let m = build_messages(
+                "a.js",
+                &doc(lines),
+                (1, count),
+                "N0NCE",
+                &AgentVaultBroker::ephemeral(),
+            )
+            .unwrap();
+            let AgentMessage::User { content } = &m[1] else {
+                panic!("user message second");
+            };
+            // The first line's marker is redacted; every line after it is as written.
+            for (n, line) in lines.lines().enumerate().skip(1).take(count as usize - 2) {
+                let numbered = format!("\n{}| {line}\n", n + 1);
+                assert!(content.contains(&numbered), "{line} in {content}");
+            }
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub mod audit;
 pub mod honeytokens;
 pub mod keychain;
 pub mod kms;
+mod mask;
 pub mod model_visible;
 pub mod pam;
 pub mod pki;

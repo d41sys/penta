@@ -94,7 +94,7 @@ impl Host {
                     None => store.list_traffic(HAR_LIMIT).map_err(|e| e.to_string())?,
                 };
                 let scanner = protect::SecretScanner::new();
-                let redact = |text: &str| scanner.redact_http_text(text).0;
+                let redact = |text: &str| scanner.redact_safe(text).0;
                 let (har, _) = export_traffic_har_redacted(
                     &records,
                     Some(&blobs),
@@ -179,7 +179,7 @@ impl Host {
                 let root = policy::WorkspaceRoot::open(&workspace_dir)
                     .map_err(|e| format!("open workspace folder: {e}"))?;
                 let rel = std::path::Path::new(EXPORT_DIR).join(&file_name);
-                let (safe, _) = protect::SecretScanner::new().redact_http_text(&content);
+                let (safe, _) = protect::SecretScanner::new().redact_safe_file(&rel, &content);
                 root.write_bytes(&rel, safe.as_bytes())
                     .map_err(|e| format!("write {}: {e}", rel.display()))?;
                 Ok(workspace_dir.join(rel).display().to_string())
@@ -281,8 +281,8 @@ fn raw_message(first: &str, headers_json: &str, body: &[u8]) -> Vec<u8> {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    let mut out = scanner.redact_http_text(&head).0.into_bytes();
-    let redact = |text: &str| scanner.redact_http_text(text).0;
+    let mut out = scanner.redact_safe(&head).0.into_bytes();
+    let redact = |text: &str| scanner.redact_safe(text).0;
     out.extend(redact.redact_bytes(&body).0);
     out
 }

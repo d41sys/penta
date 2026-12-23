@@ -2,7 +2,8 @@
 
 use rand::RngCore;
 
-const TAG_NAME: &[u8] = b"untrusted_data";
+/// What the tags of both kinds of frame are named, the second followed by its nonce.
+const TAG_NAMES: [&[u8]; 2] = [b"untrusted_data", b"untrusted_mcp_output_"];
 
 /// Generate a fresh 128-bit lowercase hex nonce for a single agent run.
 #[must_use]
@@ -17,7 +18,8 @@ pub fn generate_run_nonce() -> String {
 ///
 /// Normalizes empty or unsafe nonces by substituting a fresh cryptographic nonce, escapes
 /// attribute-breaking characters in `source`, and neutralizes all case, whitespace, and bare
-/// `</untrusted_data` and `<untrusted_data` tag breakout variants inside `content`.
+/// `</untrusted_data` and `<untrusted_data` tag breakout variants inside `content`, and those
+/// of the `untrusted_mcp_output_` frame.
 #[must_use]
 pub fn frame_untrusted_output(nonce: &str, source: &str, content: &str) -> String {
     let safe_nonce = normalize_nonce(nonce);
@@ -83,7 +85,7 @@ fn escape_untrusted_data_tags(content: &str) -> String {
     out
 }
 
-/// Match `< [ws] [/ [ws]] untrusted_data ... [>]` case-insensitively starting at `start`.
+/// Match `< [ws] [/ [ws]] <frame tag name> ... [>]` case-insensitively starting at `start`.
 /// Returns `(next_index, is_closing)` if matched.
 fn match_untrusted_data_tag(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     let len = bytes.len();
@@ -101,10 +103,12 @@ fn match_untrusted_data_tag(bytes: &[u8], start: usize) -> Option<(usize, bool)>
         false
     };
 
-    let tag_end = j.checked_add(TAG_NAME.len())?;
-    if tag_end > len || !bytes[j..tag_end].eq_ignore_ascii_case(TAG_NAME) {
-        return None;
-    }
+    let name = TAG_NAMES.iter().find(|name| {
+        bytes
+            .get(j..j + name.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+    })?;
+    let tag_end = j + name.len();
 
     // Consume optional attributes up to closing `>` unless another `<` starts first.
     let mut k = tag_end;
@@ -176,5 +180,17 @@ mod tests {
         let framed_open = frame_untrusted_output(&nonce, "resp", open_payload);
         assert!(framed_open.contains("[escaped-opening-tag] spoof"));
         Ok(())
+    }
+
+    #[test]
+    fn content_cannot_hold_a_tag_of_either_frame() {
+        for tag in [
+            "<untrusted_mcp_output_a1>",
+            "</untrusted_mcp_output_a1>",
+            "< / Untrusted_MCP_Output_a1 >",
+        ] {
+            let framed = frame_untrusted_output("n", "s", &format!("x {tag} y"));
+            assert!(!framed.to_lowercase().contains("untrusted_mcp"), "{framed}");
+        }
     }
 }

@@ -335,7 +335,7 @@ fn export_and_protect_redact_mask_an_opaque_credential_header()
         let run = run_penta(&args)?;
         assert!(run.status.success(), "{}", stderr_str(&run));
         let written = fs::read_to_string(&out)?;
-        assert!(written.contains("Bearer [REDACTED]"), "{written}");
+        assert!(written.contains("Bearer [REDACTED"), "{written}");
         assert!(!written.contains("opaquecredential"), "{written}");
     }
     let _ = fs::remove_dir_all(&ws_dir);

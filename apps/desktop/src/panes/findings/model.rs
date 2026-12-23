@@ -990,10 +990,7 @@ pub fn build_retest_evidence_blob(resp: &ReplayResponse) -> Vec<u8> {
     });
     let rendered =
         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| resp.body_utf8.clone());
-    SecretScanner::new()
-        .redact_http_text(&rendered)
-        .0
-        .into_bytes()
+    SecretScanner::new().redact_safe(&rendered).0.into_bytes()
 }
 
 /// Promote a passive alert to a Finding + Triage + Evidence binding (deduplicating by fingerprint),
@@ -1143,15 +1140,17 @@ struct ScannerRedactor(SecretScanner);
 
 impl ExportRedactor for ScannerRedactor {
     fn redact(&self, input: &str) -> (String, usize) {
-        self.0.redact_http_text(input)
+        self.0.redact_safe(input)
     }
 }
 
-/// Render workspace findings in `format` and ALWAYS pass through `SecretScanner::redact_text_for_export`.
+/// Render workspace findings in `format`, their fields masked by `SecretScanner::redact_safe`
+/// before rendering: a format that escapes, wraps or lays out its text hides it afterwards.
 ///
-/// PDF and the attestation report are laid out from fields redacted one by one before
-/// rendering: redacting a PDF afterwards would move the byte offsets its cross-reference table
-/// records. `scope` is the workspace's in-scope hosts, which the attestation report lists.
+/// Markdown, JSON, CSV and SARIF are also masked as finished text, which keeps their structure.
+/// HTML, PDF and the attestation report are not: the first would lose markup, and masking a PDF
+/// would move the byte offsets its cross-reference table records. `scope` is the workspace's
+/// in-scope hosts, which the attestation report lists.
 pub fn render_redacted_export(
     store: &WorkspaceStore,
     workspace_name: &str,
@@ -1167,20 +1166,36 @@ pub fn render_redacted_export(
         .list_finding_cvss4_vectors()
         .map_err(|e| e.to_string())?;
     let enriched = enrich_findings(&findings, &triages, &evidence, &cvss4);
-    let rendered = match format {
+    let redactor = ScannerRedactor(SecretScanner::new());
+    let (masked, mut secrets_redacted) = redact_enriched_findings(&enriched, &redactor);
+    let content = match format {
         ExportFormat::Html => {
+            // Of these two the report shows counts only.
             let coverage = store
                 .list_coverage_entries()
                 .map_err(|e| format!("list coverage entries: {e}"))?;
             let passive = store
                 .list_passive_alerts(500)
                 .map_err(|e| format!("list passive alerts: {e}"))?;
-            export_executive_report_html(workspace_name, &enriched, &coverage, &passive)
+            let (name, in_name) = redactor.redact(workspace_name);
+            secrets_redacted += in_name;
+            export_executive_report_html(&name, &masked, &coverage, &passive)
         }
-        ExportFormat::Markdown => export_findings_markdown(&enriched),
-        ExportFormat::Json => export_findings_json(&enriched),
-        ExportFormat::Csv => export_findings_csv(&enriched),
-        ExportFormat::Sarif => export_findings_sarif(&enriched),
+        ExportFormat::Markdown | ExportFormat::Json | ExportFormat::Csv | ExportFormat::Sarif => {
+            let rendered = match format {
+                ExportFormat::Markdown => export_findings_markdown(&masked),
+                ExportFormat::Json => export_findings_json(&masked),
+                ExportFormat::Csv => export_findings_csv(&masked),
+                _ => export_findings_sarif(&masked),
+            };
+            let (content, found) = if format == ExportFormat::Csv {
+                redactor.0.redact_safe_csv(&rendered)
+            } else {
+                redactor.redact(&rendered)
+            };
+            secrets_redacted += found;
+            content
+        }
         ExportFormat::Pdf | ExportFormat::Attestation => {
             let retests = store
                 .list_finding_retests(None)
@@ -1190,10 +1205,9 @@ pub fn render_redacted_export(
             return render_laid_out(store, workspace_name, scope, format, &enriched);
         }
     };
-    let (redacted, secrets_redacted) = SecretScanner::new().redact_http_text(&rendered);
     Ok(RedactedExport {
         format,
-        content: redacted,
+        content,
         secrets_redacted,
         findings_count: findings.len(),
     })
@@ -1216,7 +1230,13 @@ fn render_laid_out(
     let (redacted, secrets_redacted) =
         redact_enriched_findings(enriched, &ScannerRedactor(SecretScanner::new()));
     let content = if format == ExportFormat::Pdf {
-        export_findings_pdf(workspace_name, &redacted, &lanes, now_ms())
+        export_findings_pdf(
+            workspace_name,
+            &redacted,
+            &lanes,
+            now_ms(),
+            &ScannerRedactor(SecretScanner::new()),
+        )
     } else {
         let systems = store.tested_systems().map_err(|e| e.to_string())?;
         let coverage = store
@@ -1232,7 +1252,7 @@ fn render_laid_out(
             generated_at_ms: now_ms(),
         });
         // Hosts and coverage notes are not finding fields; the whole text is redacted too.
-        SecretScanner::new().redact_http_text(&markdown).0
+        SecretScanner::new().redact_safe(&markdown).0
     };
     Ok(RedactedExport {
         format,

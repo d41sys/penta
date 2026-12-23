@@ -1624,7 +1624,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
     // manifest.name so plaintext secrets placed in `name:` can never leak into stdout/JSON.
     match parse_manifest_from_bounded_str(&raw) {
         Ok(manifest) => {
-            let (redacted_name, name_redactions) = scanner.redact_text_for_export(&manifest.name);
+            let (redacted_name, name_redactions) = scanner.redact_safe(&manifest.name);
             let safe_name = if !secret_hits.is_empty() || name_redactions > 0 {
                 "<redacted>"
             } else {
@@ -1663,7 +1663,7 @@ fn check_penta_config(workspace: &Path, checks: &mut Vec<DoctorCheck>) {
         }
         Err(err) => {
             let summary = if secret_hits.is_empty() {
-                let (redacted_err, _) = scanner.redact_http_text(&err);
+                let (redacted_err, _) = scanner.redact_safe(&err);
                 format!("Failed to parse penta.yaml: {redacted_err}")
             } else {
                 "Failed to parse penta.yaml (parser details omitted because plaintext secrets were detected)"

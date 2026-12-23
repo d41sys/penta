@@ -4842,6 +4842,7 @@ dependencies = [
  "keyring",
  "libc",
  "policy",
+ "proptest",
  "rand 0.9.5",
  "rcgen",
  "regex",

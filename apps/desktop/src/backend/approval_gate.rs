@@ -9,7 +9,7 @@ use policy::{
     command_risk_decision, evaluate_approval_rules, evaluate_shell_command,
     evaluate_tool_call_rules, parse_approval_rule, score_command_risk,
 };
-use protect::AgentVaultBroker;
+use protect::{AgentVaultBroker, SecretScanner};
 use serde_json::Value;
 
 use crate::host::now_ms;
@@ -86,7 +86,7 @@ pub fn audit(
     decision: Option<&PolicyDecision>,
     actor: &str,
 ) {
-    let command = super::redact_stream_credentials(&command);
+    let (command, _) = SecretScanner::new().redact_readable(&command);
     let risk = score_command_risk(&command);
     let _ = store.record_command_audit(&CommandAuditRecord {
         id: 0,

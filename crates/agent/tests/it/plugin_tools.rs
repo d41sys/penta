@@ -201,6 +201,28 @@ async fn the_agent_reads_a_plugins_guide_and_runs_its_action() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_token_across_the_output_cut_does_not_reach_the_model() -> TestResult {
+    let ws = workspace("cut-token", true)?;
+    // The first 20 characters of the token end at the cut; a part of one is no known token.
+    std::fs::write(
+        ws.join("plugins/echo/work"),
+        "#!/bin/sh\nprintf '%16364s' ''\nprintf 'ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\\n'\n",
+    )?;
+    let backend = Scripted::new(vec![
+        turn(vec![call(
+            "c1",
+            "run_plugin_action",
+            json!({ "plugin": "echo", "action": "scan" }),
+        )]),
+        turn(vec![]),
+    ]);
+    let results = run(&backend, ws, lab(), auto()).await?;
+    assert!(results[0].contains("exit_code=0"), "{}", results[0]);
+    assert!(!results[0].contains("ghp_AbCd"), "{}", results[0]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_passive_lock_refuses_a_plugin_run() -> TestResult {
     let backend = Scripted::new(vec![
         turn(vec![call(
@@ -376,5 +398,29 @@ async fn a_folder_that_claims_another_plugins_id_is_not_listed_under_it() -> Tes
         "{}",
         results[0]
     );
+    Ok(())
+}
+
+/// Half a token matches no rule: the guide is scrubbed whole, then cut.
+#[tokio::test]
+async fn a_plugin_guide_is_scrubbed_before_it_is_cut() -> TestResult {
+    let ws = workspace("guide-cut", true)?;
+    // The model gets the first 16 KiB of the guide: the token stands across that edge.
+    let lead = "x\n".repeat((16 * 1024 - 12) / 2);
+    std::fs::write(
+        ws.join("plugins/echo/GUIDE.md"),
+        format!("{lead}ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789\n"),
+    )?;
+    let backend = Scripted::new(vec![
+        turn(vec![call(
+            "c1",
+            "describe_plugin",
+            json!({ "plugin": "echo" }),
+        )]),
+        turn(vec![]),
+    ]);
+    let results = run(&backend, ws, lab(), auto()).await?;
+    assert!(results[0].contains("[guide cut]"), "{}", results[0]);
+    assert!(!results[0].contains("ghp_AbCd"), "{}", results[0]);
     Ok(())
 }

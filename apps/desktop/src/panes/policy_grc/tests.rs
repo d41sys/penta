@@ -718,3 +718,24 @@ fn a_catalogue_of_twelve_hundred_builds_the_rows_in_sight_and_a_tab_switch_shape
         assert!(big.texts_shaped < 1500, "switch {i} shaped {big:?}");
     }
 }
+
+#[test]
+fn posture_exports_go_through_safe_mode() {
+    let cat = synthetic(1);
+    let mut posture = domain::grc::posture::Posture::new("synthetic");
+    let state = posture.states.entry("SYN-0000".to_string()).or_default();
+    state.note = "Set-Cookie: sid=Zq7Lm2Xa4Kp9".to_string();
+    state.status = domain::grc::posture::ImplStatus::Implemented;
+    for format in [Format::Oscal, Format::Csv, Format::Markdown] {
+        let out = super::export::render_text(
+            format,
+            &cat,
+            &posture,
+            "W",
+            0,
+            "2026-01-01",
+            &Default::default(),
+        );
+        assert!(!out.contains("Zq7Lm2Xa4Kp9"), "{out}");
+    }
+}

@@ -42,7 +42,7 @@ pub fn distill_tool_output(
     max_excerpt_chars: usize,
 ) -> DistilledToolDelta {
     let raw_bytes = raw_output.len();
-    let (redacted_text, redacted_secrets_count) = SecretScanner::new().redact_http_text(raw_output);
+    let (redacted_text, redacted_secrets_count) = SecretScanner::new().redact_safe(raw_output);
     let (raw_blob_hash, blob_store_error) = match blobs {
         // No row names the archived output, so nothing outlives the put itself.
         Some(b) => match b.put(redacted_text.as_bytes(), &domain::blobs::pin()) {

@@ -37,6 +37,7 @@ zeroize.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+proptest.workspace = true
 tokio.workspace = true
 x509-parser.workspace = true
 

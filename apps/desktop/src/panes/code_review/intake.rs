@@ -173,14 +173,16 @@ pub(super) fn load_triage_sample(app: &mut App, sample: &str) {
 }
 
 /// The queue as it is copied out, as Markdown and as CSV. Reports are imported text, so written
-/// credential headers are masked.
+/// credential headers are masked, before the Markdown cells escape them. A queue that cannot be
+/// masked is copied empty.
 fn queue_copies(queue: &[TriageQueueEntry]) -> (String, String) {
     let scanner = SecretScanner::new();
+    let queue = scanner
+        .redact_safe_strings(&queue.to_vec())
+        .map_or_else(|_| Vec::new(), |(safe, _)| safe);
     (
-        scanner
-            .redact_http_text(&export_triage_queue_markdown(queue))
-            .0,
-        scanner.redact_http_text(&export_triage_queue_csv(queue)).0,
+        export_triage_queue_markdown(&queue),
+        scanner.redact_safe_csv(&export_triage_queue_csv(&queue)).0,
     )
 }
 
@@ -445,9 +447,25 @@ mod tests {
             build_triage_queue(findings, now_ms() / 1000, &SlaPolicy::default()).unwrap();
         queue[0].finding.title = "Authorization: Bearer opaquecredentialvalue".to_string();
         let (markdown, csv) = queue_copies(&queue);
-        for copy in [markdown, csv] {
-            assert!(copy.contains("Bearer [REDACTED]"), "{copy}");
+        // Markdown cells escape the brackets.
+        for (copy, masked) in [
+            (markdown, r"Bearer \[REDACTED\]"),
+            (csv, "Bearer [REDACTED]"),
+        ] {
+            assert!(copy.contains(masked), "{copy}");
             assert!(!copy.contains("opaquecredential"), "{copy}");
+        }
+    }
+
+    #[test]
+    fn a_copied_queue_masks_a_quoted_member_the_cells_would_escape() {
+        let findings = parse_intake_json(None, SAMPLE_HACKERONE_JSON).unwrap();
+        let mut queue =
+            build_triage_queue(findings, now_ms() / 1000, &SlaPolicy::default()).unwrap();
+        queue[0].finding.title = r#"Body {"password": "Zq7Lm2Xa4Kp9"} returned"#.to_string();
+        let (markdown, csv) = queue_copies(&queue);
+        for copy in [markdown, csv] {
+            assert!(!copy.contains("Zq7Lm2Xa4Kp9"), "{copy}");
         }
     }
 }

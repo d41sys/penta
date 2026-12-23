@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use domain::{
     CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord,
-    HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme,
+    HeaderList, PassiveAlertRecord, SlaPolicy, TrafficRecord, TrafficScheme, pdf_paragraphs,
 };
 use protect::SecretScanner;
 use proxy::{ReplayError, ReplayRequest, replay_request_with_vault};
@@ -443,12 +443,29 @@ pub(super) fn report_content_to_write(
     path: &std::path::Path,
     content: &str,
 ) -> Result<String, String> {
-    let (safe_content, found) = SecretScanner::new().redact_http_text(content);
-    if found > 0 && path.extension().is_some_and(|e| e == "pdf") {
-        return Err(
-            "The PDF still holds secret-like text after redaction; export it again.".to_string(),
-        );
+    let scanner = SecretScanner::new();
+    let is = |wanted: &str| path.extension().is_some_and(|e| e == wanted);
+    if is("pdf") {
+        // Judged as its paragraphs read, however their lines were wrapped.
+        let secret = pdf_paragraphs(content)
+            .iter()
+            .any(|text| scanner.redact_safe(text).1 > 0);
+        return if secret {
+            Err(
+                "The PDF still holds secret-like text after redaction; export it again."
+                    .to_string(),
+            )
+        } else {
+            Ok(content.to_string())
+        };
     }
+    // The HTML report's fields were masked before it was rendered; each piece of text between
+    // two angle brackets is judged alone, so that no mask takes the markup after it.
+    let (safe_content, _) = if is("html") {
+        scanner.redact_safe_markup(content)
+    } else {
+        scanner.redact_safe_file(path, content)
+    };
     Ok(safe_content)
 }
 

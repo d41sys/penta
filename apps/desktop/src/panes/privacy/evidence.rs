@@ -8,7 +8,7 @@ use domain::{
 use policy::ActionRisk;
 use protect::{
     ConsentBasis, LinddunCategory as LineageLinddunCategory, PrivacyFinding, PrivacyLineageReport,
-    PrivacySeverity as LineageSeverity,
+    PrivacySeverity as LineageSeverity, SecretScanner,
 };
 use proxy::{
     DsarSurfaceStatus, DsarVerdict, DsarVerifyConfig, PrivacyFindingCategory,
@@ -123,13 +123,21 @@ pub fn render_privacy_export(
     input: &PrivacyEvidencePackInput,
     format: ExportPreviewFormat,
 ) -> Result<RedactedPrivacyExport, String> {
+    // The domain gate knows token formats and personal data; headers, cookies and written
+    // passwords are safe mode's.
+    let (input, masked) = SecretScanner::new()
+        .redact_safe_strings(input)
+        .map_err(|err| err.to_string())?;
+    let input = &input;
     let res = match format {
         ExportPreviewFormat::RopaMarkdown => export_ropa_markdown(input),
         ExportPreviewFormat::DpiaMarkdown => export_dpia_markdown(input),
         ExportPreviewFormat::RegulatoryJson => export_regulatory_evidence_pack_json(input),
         ExportPreviewFormat::SafeHtml => export_privacy_pack_html(input),
     };
-    res.map_err(|err| err.to_string())
+    let mut artifact = res.map_err(|err| err.to_string())?;
+    artifact.redaction_count += masked;
+    Ok(artifact)
 }
 
 /// Filter lineage findings that represent AI training-data governance alerts

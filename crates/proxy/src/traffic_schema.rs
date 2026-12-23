@@ -28,6 +28,7 @@ use domain::{
     BlobStore, ExportRedactionGate, ExportRedactor, HeaderList, PrivacyExportError, WorkspaceStore,
     assert_no_raw_pii_or_secrets,
 };
+use protect::SecretScanner;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -1381,6 +1382,9 @@ pub fn synthesize_openapi_with_known_secrets(
     samples: &[CapturedHttpSample],
     known_secrets: &[String],
 ) -> Result<SynthesizedApiBundle, TrafficSchemaError> {
+    // What is built from a URL keeps its path segments and parameter names, so the URL goes
+    // through safe mode first: the gate below knows fewer forms.
+    let scanner = SecretScanner::new();
     let mut stats = SynthesisStats::default();
     let bounded = if samples.len() > MAX_SYNTH_EXCHANGES {
         stats.exchanges_truncated = samples.len() - MAX_SYNTH_EXCHANGES;
@@ -1400,7 +1404,7 @@ pub fn synthesize_openapi_with_known_secrets(
         if !is_valid_openapi_method(&method_upper) {
             continue;
         }
-        let Ok(url) = Url::parse(sample.url.trim()) else {
+        let Ok(url) = Url::parse(&scanner.redact_safe(sample.url.trim()).0) else {
             continue;
         };
         let Some(origin) = extract_origin(&url) else {
@@ -1854,6 +1858,26 @@ mod tests {
     use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_credential_in_a_url_path_stays_out_of_the_specification() -> Result<(), TrafficSchemaError>
+    {
+        let bundle = synthesize_openapi(&[CapturedHttpSample {
+            method: "GET".to_string(),
+            url: "https://api.example.com/v1/x-api-key:Zq7Lm2Xa4Kp9".to_string(),
+            request_headers: Vec::new(),
+            request_body: Vec::new(),
+            response_status: 200,
+            response_headers: Vec::new(),
+            response_body: Vec::new(),
+        }])?;
+        assert!(
+            !bundle.openapi_json.contains("Zq7Lm2Xa4Kp9"),
+            "{}",
+            bundle.openapi_json
+        );
+        Ok(())
+    }
 
     fn unique_tmp_dir(label: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()

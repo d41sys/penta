@@ -18,7 +18,7 @@ mod attestation;
 mod pdf;
 
 pub use attestation::{AttestationInput, export_attestation_markdown};
-pub use pdf::{PdfBlock, export_findings_pdf, render_pdf};
+pub use pdf::{PdfBlock, export_findings_pdf, pdf_paragraphs, render_pdf};
 
 use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
 use crate::store::{
@@ -2032,6 +2032,7 @@ pub fn redact_enriched_findings<R: ExportRedactor + ?Sized>(
                 total += c;
             };
             scrub(&mut cloned.finding.title);
+            scrub(&mut cloned.finding.vuln_class);
             scrub(&mut cloned.finding.summary);
             if let Some(asset) = cloned.finding.asset_id.as_mut() {
                 scrub(asset);

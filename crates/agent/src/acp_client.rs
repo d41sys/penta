@@ -885,7 +885,7 @@ async fn read_agent_messages<R>(
     let reason = if tail.is_empty() {
         ended
     } else {
-        let (scrubbed, _) = SecretScanner::new().redact_http_text(&tail);
+        let (scrubbed, _) = SecretScanner::new().redact_safe(&tail);
         format!("{ended}. Agent output: {scrubbed}")
     };
     let waiting: Vec<_> = lock_pending(&pending).drain().collect();

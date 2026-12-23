@@ -22,14 +22,18 @@ const ATTRIBUTE: &str = r#"(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|Me
 struct Patterns {
     header: Regex,
     footer: Regex,
-    /// A run of key data.
-    data: Regex,
-    /// A line of a key among other text, after the escape it may start with.
+    /// What may come next in a key: an attribute line, or a line of data.
+    item: Regex,
+    /// The short last line of key data and the checksum PGP writes below it.
+    tail: Regex,
+    /// Nothing but what stands between the lines of a key.
+    decoration: Regex,
+    /// A full line of a key among other text, after the escape it may start with.
     line: Regex,
+    /// A short padded line, likewise.
+    padded: Regex,
     /// The short last line of a key: the one above the footer's.
     last_line: Regex,
-    /// From the header to the end of what reads as a key, for one that was cut off.
-    cut_off: Regex,
 }
 
 static PATTERNS: LazyLock<Option<Patterns>> = LazyLock::new(|| {
@@ -37,28 +41,111 @@ static PATTERNS: LazyLock<Option<Patterns>> = LazyLock::new(|| {
     Some(Patterns {
         header: build(r"-----BEGIN (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY(?: BLOCK)?-----")?,
         footer: build(r"-----END (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY(?: BLOCK)?-----")?,
-        data: build(r"(?:[A-Za-z0-9+/=_-]|\\/){16,}")?,
+        // A quote ends a JSON value too: only a full line of key data is followed past one.
+        item: build(&format!(
+            r"^(?:{BREAK}(?:{ATTRIBUTE}|(?<data>(?:[A-Za-z0-9+/=]|\\/){{16,}}))|{LITERAL_BREAK}(?<full>(?:[A-Za-z0-9+/=]|\\/){{40,}}|[A-Za-z0-9+/]{{0,14}}[0-9][A-Za-z0-9+/]{{0,14}}={{1,2}}))"
+        ))?,
+        tail: build(&format!(
+            r"^(?:{BREAK}[A-Za-z0-9+/]{{1,39}}={{0,2}})?(?:{BREAK}=[A-Za-z0-9+/]{{4}})?"
+        ))?,
+        decoration: build(&format!(r"^{LITERAL_BREAK}$"))?,
         line: build(r"(?<escape>\\+(?:[nrt]|u[0-9A-Fa-f]{4}))?(?:[A-Za-z0-9+/=]|\\/){40,}")?,
+        padded: build(
+            r"(?<escape>\\+(?:[nrt]|u[0-9A-Fa-f]{4}))?[A-Za-z0-9+/]*[0-9][A-Za-z0-9+/]*={1,2}",
+        )?,
         last_line: build(
             r#"(?<escape>\\+(?:[nrt]|u[0-9A-Fa-f]{4}))?[A-Za-z0-9+/=]{1,39}(?<after>["'},;+\\ ]*(?:\\[nr]|\r?\n)[^\r\n\\]{0,200})$"#,
         )?,
-        // A quote ends a JSON value too: only a full line of key data is followed past one.
-        cut_off: build(&format!(
-            r"^(?:{BREAK}(?:{ATTRIBUTE}|(?:[A-Za-z0-9+/=]|\\/){{16,}})|{LITERAL_BREAK}(?:[A-Za-z0-9+/=]|\\/){{40,}}|{LITERAL_BREAK}[A-Za-z0-9+/]{{1,15}}={{1,2}})+"
-        ))?,
     })
 });
 
-/// Whether `span`, between a header and a footer, is to go whole: at least half of it is key
-/// data, and it does not cross from one JSON field to another.
-fn is_key(span: &str, data: &Regex) -> bool {
-    let of_key: usize = data.find_iter(span).map(|m| m.len()).sum();
-    let all = span.bytes().filter(|b| !b.is_ascii_whitespace()).count();
-    of_key > 0 && of_key * 2 >= all && !["\":", "\"}", "\"]"].iter().any(|end| span.contains(end))
+/// Whether what stands before a run of key data lets it be a line of its own, and not part of
+/// a name, a path or a call in code.
+fn starts_alone(before: &str) -> bool {
+    before
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || "\"'`>|:#*,[{-".contains(c))
 }
 
-/// `text` with every PEM or PGP private key replaced by a tag, and how many there were. Where
-/// other text outweighs the key between a header and a footer, only the lines of the key go.
+/// [`starts_alone`], for what stands after the run. Key data that was cut off ends in `...`.
+fn ends_alone(after: &str) -> bool {
+    cut_off(after)
+        || after
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || "\"'`<\\,]}".contains(c))
+}
+
+fn cut_off(after: &str) -> bool {
+    after.starts_with("...") || after.starts_with('…')
+}
+
+/// How much of the start of `text` reads as a key: lines of data, with the attribute lines,
+/// quotes and comment marks around them.
+fn key_end(text: &str, item: &Regex) -> usize {
+    let (mut at, mut end) = (0, 0);
+    while let Some(found) = item.captures(&text[at..]) {
+        let next = at + found.get(0).map_or(0, |m| m.end());
+        if let Some(data) = found.name("data").or_else(|| found.name("full")) {
+            if !ends_alone(&text[at + data.end()..]) {
+                break;
+            }
+            // Attribute lines count only when data follows them.
+            end = next;
+        }
+        at = next;
+    }
+    end
+}
+
+/// `span` with the lines of a key in it tagged, and everything else as it was.
+fn tag_lines(span: &str, patterns: &Patterns) -> String {
+    let tag_alone = |text: &str, pattern: &Regex| {
+        pattern
+            .replace_all(text, |found: &regex::Captures<'_>| {
+                let whole = found.get(0).map_or(0..0, |m| m.range());
+                let escape = found.name("escape").map_or("", |m| m.as_str());
+                if (!escape.is_empty() || starts_alone(&text[..whole.start]))
+                    && ends_alone(&text[whole.end..])
+                {
+                    format!("{escape}{TAG}")
+                } else {
+                    text[whole].to_string()
+                }
+            })
+            .into_owned()
+    };
+    let lines = tag_alone(span, &patterns.line);
+    // Short lines are taken only from a key that has full ones.
+    if lines == span {
+        return lines;
+    }
+    let mut lines = tag_alone(&lines, &patterns.padded);
+    let short = patterns.last_line.captures(&lines).and_then(|found| {
+        let whole = found.get(0)?;
+        let escape = found.name("escape").map_or("", |m| m.as_str());
+        let start = whole.start() + escape.len();
+        let before = &lines[..whole.start()];
+        // It is the line right after a full one.
+        let since = &before[before.rfind(TAG)? + TAG.len()..];
+        let breaks = since.matches('\n').count() + since.matches("\\n").count();
+        let is_line = if escape.is_empty() {
+            breaks == 1 && starts_alone(before)
+        } else {
+            breaks == 0
+        };
+        is_line.then(|| start..found.name("after").map_or(start, |m| m.start()))
+    });
+    if let Some(short) = short {
+        lines.replace_range(short, TAG);
+    }
+    lines
+}
+
+/// `text` with every PEM or PGP private key replaced by a tag, and how many there were. Only
+/// what reads as key data goes: any other text between a header and a footer stays, and then
+/// just the lines of the key around it are tagged.
 #[must_use]
 pub fn redact_private_keys(text: &str) -> (String, usize) {
     let Some(patterns) = &*PATTERNS else {
@@ -76,23 +163,25 @@ pub fn redact_private_keys(text: &str) -> (String, usize) {
         out.push_str(TAG);
         kept = found.end();
         count += 1;
-        if let Some(footer) = patterns.footer.find(rest) {
-            let span = &rest[..footer.start()];
-            if is_key(span, &patterns.data) {
-                kept += footer.end();
-            } else {
-                let tagged = format!("${{escape}}{TAG}");
-                let lines = patterns.line.replace_all(span, &tagged);
-                if patterns.line.is_match(span) {
-                    let tagged = format!("{tagged}${{after}}");
-                    out.push_str(&patterns.last_line.replace(&lines, tagged));
-                } else {
-                    out.push_str(span);
-                }
-                kept += span.len();
+        let footer = patterns.footer.find(rest);
+        let region = footer.map_or(rest, |f| &rest[..f.start()]);
+        let mut at = key_end(region, &patterns.item);
+        if let Some(tail) = patterns.tail.find(&region[at..]) {
+            let after = &region[at + tail.end()..];
+            // After full lines a short one belongs to the key; a short first one only when it
+            // says it was cut off.
+            let ends = footer.is_some() || after.trim().is_empty() || cut_off(after);
+            if (at > 0 && ends_alone(after) && ends) || (!tail.is_empty() && cut_off(after)) {
+                at += tail.end();
             }
-        } else if let Some(key) = patterns.cut_off.find(rest) {
-            kept += key.end();
+        }
+        match footer {
+            Some(footer) if patterns.decoration.is_match(&region[at..]) => kept += footer.end(),
+            Some(_) => {
+                out.push_str(&tag_lines(&region[at..], patterns));
+                kept += region.len();
+            }
+            None => kept += at,
         }
     }
     out.push_str(&text[kept..]);
@@ -188,6 +277,50 @@ mod tests {
             "if s.starts_with(\"-----BEGIN PRIVATE KEY-----\") { evil(); }\nif s.ends_with(\"-----END PRIVATE KEY-----\") { ok(); }",
         );
         assert!(code.contains("evil();") && code.contains("ok();"), "{code}");
+    }
+
+    #[test]
+    fn code_between_two_markers_is_shown_whatever_it_looks_like() {
+        for code in [
+            // Names long enough to read as key data by their characters alone.
+            "// -----BEGIN PRIVATE KEY-----\nexecSyncBackdoorPayload_now();\nchild_process_spawn_shell_x\n// -----END PRIVATE KEY-----",
+            "# -----BEGIN RSA PRIVATE KEY-----\n/usr/local/bin/evil-tool\n# -----END RSA PRIVATE KEY-----",
+            // Markers with no key, and no footer.
+            "x = '-----BEGIN PRIVATE KEY-----'\nexecuteAdministrativeBackdoorWithoutAuthentication()\n",
+            "-----BEGIN PRIVATE KEY-----\nexecSyncBackdoorPayload(cmd)\n",
+            "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\nrm -rf /",
+        ] {
+            let header = "-----BEGIN ";
+            let start = code.find(header).unwrap_or(0);
+            let end = start + code[start..].find("KEY-----").unwrap_or(0) + "KEY-----".len();
+            let mut expected = format!("{}{TAG}{}", &code[..start], &code[end..]);
+            // With nothing between them, the two markers go together.
+            expected = expected.replace(&format!("{TAG}\n-----END PRIVATE KEY-----"), TAG);
+            assert_eq!(redacted(code), expected);
+        }
+    }
+
+    #[test]
+    fn key_data_mixed_with_code_leaves_the_code() {
+        let text = format!(
+            "-----BEGIN PRIVATE KEY-----\n{KEY}\nexecSync(payload);\n// {KEY}\nexfiltrateEverything();\n-----END PRIVATE KEY-----"
+        );
+        assert_eq!(
+            redacted(&text),
+            format!(
+                "{TAG}\nexecSync(payload);\n// {TAG}\nexfiltrateEverything();\n-----END PRIVATE KEY-----"
+            )
+        );
+    }
+
+    #[test]
+    fn a_name_in_the_next_string_is_no_line_of_the_key() {
+        let text = format!(
+            r#"["{}","apikey="]"#,
+            concat!("-----BEGIN ", "PRIVATE KEY-----")
+        );
+        let (shown, _) = redact_private_keys(&text);
+        assert!(shown.ends_with(r#"","apikey="]"#), "{shown}");
     }
 
     #[test]

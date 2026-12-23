@@ -93,7 +93,7 @@ fn scans_and_redacts_secrets_and_pii_cleanly() {
     );
     assert!(hits.iter().all(|h| !h.fingerprint_blake3.is_empty()));
 
-    let (redacted, count) = scanner.redact_http_text(DEFAULT_SCAN_INPUT);
+    let (redacted, count) = scanner.redact_safe(DEFAULT_SCAN_INPUT);
     assert!(count >= 1);
     assert!(!redacted.contains("Sup3rS3cretPass!"));
 }

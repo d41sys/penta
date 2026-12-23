@@ -966,3 +966,120 @@ async fn a_proof_is_not_judged_on_a_response_that_had_to_be_withheld() -> TestRe
     }
     Ok(())
 }
+
+/// A page may hold an open quote; the frame around it must end where Penta ended it, so that
+/// nothing after it is read as part of it.
+#[test]
+fn an_open_quote_in_framed_text_leaves_the_frame_and_what_follows() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    for body in [
+        r#"<script>var u="/login?password=" + pw;</script>"#,
+        r#"password="abc"#,
+        r#"if (h.startsWith("authorization: ")) {"#,
+        r#"<a href="/r?client_secret=">"#,
+    ] {
+        let earlier = policy::frame_untrusted_output("9f3a", "http_response", body);
+        let options = AutonomousRunOptions {
+            context_documents: vec![agent::ContextDocument {
+                name: "page".into(),
+                text: body.into(),
+            }],
+            history: vec![
+                AgentMessage::User {
+                    content: "fetch it".into(),
+                },
+                AgentMessage::Assistant {
+                    content: String::new(),
+                    tool_calls: vec![call("c1", "http_request", json!({ "body": body }))],
+                },
+                AgentMessage::ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "http_request".into(),
+                    content: format!("{earlier}\nHTTP 200 \"done\""),
+                },
+            ],
+            ..AutonomousRunOptions::default()
+        };
+        let preview = agent::preview_request(
+            &AutonomousConfig::new("visible"),
+            "Say \"what\" it is",
+            &store,
+            &options,
+            None,
+        );
+        let mut seen = 0;
+        for message in &preview.messages {
+            match message {
+                AgentMessage::System { content } => {
+                    let after = content
+                        .split("source=\"operator_document\">")
+                        .nth(1)
+                        .ok_or("no document")?;
+                    assert!(
+                        after.contains("\n</untrusted_data nonce="),
+                        "{body} -> {content}"
+                    );
+                    seen += 1;
+                }
+                AgentMessage::ToolResult { content, .. } => {
+                    assert!(
+                        content.ends_with("\n</untrusted_data nonce=\"9f3a\">\nHTTP 200 \"done\""),
+                        "{body} -> {content}"
+                    );
+                    seen += 1;
+                }
+                AgentMessage::Assistant { tool_calls, .. } => {
+                    for call in tool_calls {
+                        assert!(call.arguments["body"].is_string(), "{:?}", call.arguments);
+                        seen += 1;
+                    }
+                }
+                AgentMessage::User { .. } => {}
+            }
+        }
+        assert_eq!(seen, 3, "{:?}", preview.messages);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_apostrophe_or_a_cut_off_string_shows_the_model_no_password() -> TestResult {
+    let store = WorkspaceStore::open_in_memory()?;
+    for body in [
+        "Couldn't log in with password='?Zq7Lm2Xa4Kp9' (401)",
+        r#"ne of the message", "password": "?Zq7Lm2Xa4Kp9", "email": "a@b"#,
+    ] {
+        let earlier = policy::frame_untrusted_output("9f3a", "http_response", body);
+        let options = AutonomousRunOptions {
+            context_documents: vec![agent::ContextDocument {
+                name: "log".into(),
+                text: body.into(),
+            }],
+            history: vec![
+                AgentMessage::User {
+                    content: "fetch it".into(),
+                },
+                AgentMessage::Assistant {
+                    content: String::new(),
+                    tool_calls: vec![call("c1", "http_request", json!({ "body": body }))],
+                },
+                AgentMessage::ToolResult {
+                    tool_call_id: "c1".into(),
+                    name: "http_request".into(),
+                    content: earlier,
+                },
+            ],
+            ..AutonomousRunOptions::default()
+        };
+        let preview = agent::preview_request(
+            &AutonomousConfig::new("visible"),
+            "Look",
+            &store,
+            &options,
+            None,
+        );
+        let sent = serde_json::to_string(&preview.messages)?;
+        assert!(!sent.contains("Zq7Lm2Xa4Kp9"), "{sent}");
+    }
+    Ok(())
+}

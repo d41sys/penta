@@ -782,7 +782,7 @@ pub async fn run_workflow_with_hooks(
                         f.summary
                     ));
                 }
-                let (redacted_md, scrubbed) = SecretScanner::new().redact_http_text(&md);
+                let (redacted_md, scrubbed) = SecretScanner::new().redact_safe(&md);
                 guard.state.redacted_report_markdown = Some(redacted_md);
                 Ok(format!(
                     "Generated redacted Markdown report ({scrubbed} secret/PII item(s) scrubbed)"
@@ -1113,6 +1113,19 @@ mod tests {
         let vault = AgentVaultBroker::ephemeral();
         let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
+        store.upsert_finding(&domain::FindingRecord {
+            id: "F-1".to_string(),
+            title: "Token accepted".to_string(),
+            severity: "high".to_string(),
+            vuln_class: "CWE-287".to_string(),
+            status: "verified".to_string(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "Sent Authorization: Bearer opaquecredentialvalue".to_string(),
+            poc_script: None,
+            created_at_ms: 1,
+        })?;
+
         // First run pauses at ApprovalGate
         let ctx1 = WorkflowRunContext::default();
         let paused = run_workflow(
@@ -1140,7 +1153,12 @@ mod tests {
         .await?;
         assert_eq!(done.status, WorkflowRunStatus::Completed);
         assert!(done.cleanup_executed);
-        assert!(done.redacted_report_markdown.is_some());
+        // An opaque credential has no token rule; the report leaves the workspace without it.
+        let report = done.redacted_report_markdown.unwrap_or_default();
+        assert!(
+            report.contains("Sent Authorization: Bearer [REDACTED]"),
+            "{report}"
+        );
         Ok(())
     }
 

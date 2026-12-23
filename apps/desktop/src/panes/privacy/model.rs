@@ -6,6 +6,7 @@
 //! masked sample (its last characters), and a request holds a reference chosen by the person,
 //! checked so that it is not itself personal data ([`holds_pii`]).
 
+use protect::SecretScanner;
 use std::collections::{BTreeMap, BTreeSet};
 
 use protect::{PiiCategory, find_pii_matches};
@@ -842,7 +843,7 @@ fn csv_row<S: AsRef<str>>(fields: impl IntoIterator<Item = S>) -> String {
 }
 
 /// A record of processing: what was observed, what the person added.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RopaRecord {
     pub host: String,
     pub data_category: String,
@@ -857,7 +858,8 @@ pub struct RopaRecord {
 }
 
 pub fn ropa_records(rows: &[InvRow], notes: &BTreeMap<String, Annotation>) -> Vec<RopaRecord> {
-    rows.iter()
+    let records = rows
+        .iter()
         .map(|r| {
             let a = notes.get(&r.note_key()).cloned().unwrap_or_default();
             RopaRecord {
@@ -877,7 +879,17 @@ pub fn ropa_records(rows: &[InvRow], notes: &BTreeMap<String, Annotation>) -> Ve
                 recipient: redact(&a.recipient),
             }
         })
-        .collect()
+        .collect();
+    safe_records(records)
+}
+
+/// The records as they may leave the app: what a person typed and a path carried is masked in
+/// safe mode. Records that cannot be masked are not written at all.
+fn safe_records<T: Serialize + serde::de::DeserializeOwned>(records: Vec<T>) -> Vec<T> {
+    SecretScanner::new()
+        .redact_safe_strings(&records)
+        .map(|(records, _)| records)
+        .unwrap_or_default()
 }
 
 pub fn ropa_csv(records: &[RopaRecord]) -> String {
@@ -921,7 +933,7 @@ pub fn ropa_json(records: &[RopaRecord], generated_ms: i64) -> String {
 }
 
 /// A request as the log lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogRecord {
     pub id: String,
     pub kind: String,
@@ -937,7 +949,7 @@ pub struct LogRecord {
 }
 
 pub fn log_records(requests: &[Request]) -> Vec<LogRecord> {
-    requests
+    let records = requests
         .iter()
         .map(|r| LogRecord {
             id: r.code(),
@@ -957,7 +969,8 @@ pub fn log_records(requests: &[Request]) -> Vec<LogRecord> {
             closed_on: r.closed_on.map(|d| d.to_string()).unwrap_or_default(),
             notes: redact(&r.notes),
         })
-        .collect()
+        .collect();
+    safe_records(records)
 }
 
 pub fn log_csv(records: &[LogRecord]) -> String {
@@ -1125,6 +1138,36 @@ mod tests {
     }
 
     #[test]
+    fn privacy_exports_go_through_safe_mode() {
+        use crate::panes::privacy::evidence::{ExportPreviewFormat as F, render_privacy_export};
+        use crate::panes::privacy::samples::sample_evidence_pack_json;
+
+        let secret = "Zq7Lm2Xa4Kp9";
+        let header = format!("Set-Cookie: sid={secret}");
+        let mut pack: domain::PrivacyEvidencePackInput =
+            serde_json::from_str(&sample_evidence_pack_json(false)).unwrap();
+        pack.organization = header.clone();
+        pack.ai_governance_notes.push(header.clone());
+        for activity in &mut pack.ropa_activities {
+            activity.activity_name = header.clone();
+        }
+        for format in [
+            F::RopaMarkdown,
+            F::DpiaMarkdown,
+            F::RegulatoryJson,
+            F::SafeHtml,
+        ] {
+            let out = render_privacy_export(&pack, format).unwrap();
+            assert!(!out.content.contains(secret), "{}", out.content);
+            assert!(out.redaction_count > 0);
+        }
+        let mut logged = request(Regime::Gdpr, d(2026, 1, 2));
+        logged.notes = header;
+        let log = log_json(&log_records(&[logged]), 0);
+        assert!(!log.contains(secret), "{log}");
+    }
+
+    #[test]
     fn free_text_with_personal_data_is_refused_and_redacted() {
         assert!(check_free_text("CASE-2026-17", "The reference").is_ok());
         assert!(check_free_text("write to ada@corp.test", "The note").is_err());
@@ -1201,5 +1244,36 @@ mod tests {
     fn csv_fields_are_quoted_and_cannot_start_a_formula() {
         assert_eq!(csv_row(["a", "b,c", "d\"e"]), "a,\"b,c\",\"d\"\"e\"\n");
         assert_eq!(csv_row(["=1+1", "-2"]), "'=1+1,'-2\n");
+    }
+
+    /// Header text has no token rule, so only safe mode takes it.
+    #[test]
+    fn records_and_the_request_log_mask_header_text() {
+        let header = "Authorization: Bearer opaquecredentialvalue";
+        let row = InvRow {
+            host: "shop.lab.local".into(),
+            category: PiiCategory::Email,
+            places: BTreeSet::new(),
+            count: 1,
+            paths: 1,
+            first_ms: 0,
+            last_ms: 0,
+        };
+        let note = Annotation {
+            purpose: header.into(),
+            basis: Basis::Unset,
+            retention: header.into(),
+            recipient: header.into(),
+        };
+        let notes = BTreeMap::from([(row.note_key(), note)]);
+        let records = ropa_records(&[row], &notes);
+        assert_eq!(records.len(), 1);
+        let mut logged = request(Regime::Gdpr, d(2026, 1, 2));
+        logged.notes = header.into();
+        let log = log_records(&[logged]);
+        assert_eq!(log.len(), 1);
+        for out in [ropa_csv(&records), log_csv(&log)] {
+            assert!(!out.contains("opaquecredential"), "{out}");
+        }
     }
 }

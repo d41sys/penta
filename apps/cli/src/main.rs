@@ -912,7 +912,7 @@ impl IngestCaptureFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
 enum ExportFormat {
     Md,
     Sarif,
@@ -938,12 +938,19 @@ impl CliExportRedactor {
             scanner: SecretScanner::new(),
         }
     }
+
+    /// [`ExportRedactor::redact`] for a CSV file, which keeps its rows and columns.
+    fn redact_csv(&self, input: &str) -> (String, usize) {
+        let (step1, c1) = self.gate.redact(input);
+        let (step2, c2) = self.scanner.redact_safe_csv(&step1);
+        (step2, c1 + c2)
+    }
 }
 
 impl ExportRedactor for CliExportRedactor {
     fn redact(&self, input: &str) -> (String, usize) {
         let (step1, c1) = self.gate.redact(input);
-        let (step2, c2) = self.scanner.redact_http_text(&step1);
+        let (step2, c2) = self.scanner.redact_safe(&step1);
         (step2, c1 + c2)
     }
 
@@ -955,7 +962,7 @@ impl ExportRedactor for CliExportRedactor {
         let (step1, c1) = self.gate.redact_bytes(input);
         // Also run scanner over UTF-8 fallback only if bytes became valid UTF-8
         if let Ok(text) = std::str::from_utf8(&step1) {
-            let (step2, c2) = self.scanner.redact_http_text(text);
+            let (step2, c2) = self.scanner.redact_safe(text);
             return (step2.into_bytes(), c1 + c2);
         }
         (step1, c1)
@@ -2774,13 +2781,18 @@ fn render_workspace_export(
                 redact_enriched_findings(&enriched, &redactor)
             };
 
+            let mut name_count = 0;
             let raw_rendered = match format {
                 ExportFormat::Md => export_findings_markdown(&items),
                 ExportFormat::Sarif => export_findings_sarif(&items),
                 ExportFormat::Html => {
                     let coverage = store.list_coverage_entries().map_err(|e| e.to_string())?;
                     let passive = store.list_passive_alerts(1000).map_err(|e| e.to_string())?;
-                    export_executive_report_html(manifest_name, &items, &coverage, &passive)
+                    let mut name = manifest_name.to_string();
+                    if !no_redact {
+                        (name, name_count) = redactor.redact(manifest_name);
+                    }
+                    export_executive_report_html(&name, &items, &coverage, &passive)
                 }
                 ExportFormat::Json => export_findings_json(&items),
                 ExportFormat::Csv => export_findings_csv(&items),
@@ -2789,8 +2801,15 @@ fn render_workspace_export(
 
             if no_redact {
                 Ok((raw_rendered, 0))
+            } else if format == ExportFormat::Html {
+                // Everything HTML quotes was masked above; its escapes would hide it here.
+                Ok((raw_rendered, pre_count + name_count))
             } else {
-                let (final_rendered, post_count) = redactor.redact(&raw_rendered);
+                let (final_rendered, post_count) = if format == ExportFormat::Csv {
+                    redactor.redact_csv(&raw_rendered)
+                } else {
+                    redactor.redact(&raw_rendered)
+                };
                 Ok((final_rendered, pre_count + post_count))
             }
         }
@@ -3522,7 +3541,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             }
             ProtectCommands::Redact { file, out } => {
                 let raw = read_bounded_utf8_file(&file, MAX_REDACT_FILE_BYTES)?;
-                let (redacted, count) = SecretScanner::new().redact_http_text(&raw);
+                let (redacted, count) = SecretScanner::new().redact_safe_file(&file, &raw);
                 if let Some(out_path) = out {
                     write_private_no_symlink(&out_path, redacted.as_bytes())?;
                     println!(
@@ -4782,5 +4801,141 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn exports_mask_an_opaque_credential_and_stay_readable() {
+        let dir = std::env::temp_dir().join(format!("penta-cli-export-{}", std::process::id()));
+        let layout = init_workspace(&dir, "lab", &[]).unwrap();
+        let store = WorkspaceStore::open(&layout.db_file).unwrap();
+        store
+            .upsert_finding(&FindingRecord {
+                id: "F-1".to_string(),
+                title: "Login takes an empty password=".to_string(),
+                severity: "high".to_string(),
+                vuln_class: "CWE-287".to_string(),
+                status: "verified".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "Sent refresh_token=opaquecredentialvalue".to_string(),
+                poc_script: Some("POST /login with user=admin&password=".to_string()),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let export = |format| {
+            render_workspace_export(&layout, "lab", &store, format, false, Vec::new())
+                .unwrap()
+                .0
+        };
+        for format in [ExportFormat::Json, ExportFormat::Sarif] {
+            let out = export(format);
+            assert!(!out.contains("opaquecredential"), "{out}");
+            serde_json::from_str::<Value>(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        }
+        let csv = export(ExportFormat::Csv);
+        assert!(!csv.contains("opaquecredential"), "{csv}");
+        let mut lines = csv.lines();
+        let columns = lines.next().unwrap().matches(',').count();
+        let row = lines.next().unwrap();
+        assert_eq!(row.matches(',').count(), columns, "{csv}");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn no_export_format_shows_a_credential_a_record_quotes() {
+        let dir = std::env::temp_dir().join(format!("penta-cli-quoted-{}", std::process::id()));
+        let layout = init_workspace(&dir, "quoted", &["127.0.0.1:3000".to_string()]).unwrap();
+        let store = WorkspaceStore::open(&layout.db_file).unwrap();
+        let blobs = BlobStore::for_workspace(&layout).unwrap();
+        let shapes = [
+            r#"{"api_key": "$"}"#,
+            r#"{"password": "$"}"#,
+            r#"{"Set-Cookie": "sid=$"}"#,
+            r#"[["Cookie","sid=$"]]"#,
+            r#"{"name":"Cookie","value":"sid=$"}"#,
+            "{'password': '$'}",
+            r#"ne of the message","client_secret":"=$","x":1"#,
+        ];
+        let mut canaries = Vec::new();
+        let mut quote = |shape: &str| {
+            let canary = format!("Zq{:02}Lm7Xa4Kp9", canaries.len());
+            canaries.push(canary.clone());
+            shape.replace('$', &canary)
+        };
+        for (i, shape) in shapes.iter().enumerate() {
+            let id = format!("F-{i}");
+            store
+                .upsert_finding(&FindingRecord {
+                    id: id.clone(),
+                    title: format!("Leak {i}"),
+                    severity: "high".into(),
+                    vuln_class: "CWE-532".into(),
+                    status: "verified".into(),
+                    asset_id: Some(format!("origin:h{i}.lab.local")),
+                    traffic_id: None,
+                    summary: quote(shape),
+                    poc_script: Some(quote(shape)),
+                    created_at_ms: 1,
+                })
+                .unwrap();
+            store
+                .record_finding_retest(&id, 2, "reproduced", Some(200), &quote(shape), None)
+                .unwrap();
+            store
+                .upsert_coverage_entry(&domain::CoverageEntryRecord {
+                    id: format!("C-{i}"),
+                    surface: quote(shape),
+                    risk_area: "Secrets".into(),
+                    outcome: "reported".into(),
+                    evidence: quote(shape),
+                    reason: quote(shape),
+                    updated_at_ms: 1,
+                })
+                .unwrap();
+            store
+                .record_passive_alert(&domain::PassiveAlertRecord {
+                    id: 0,
+                    traffic_id: None,
+                    rule_id: format!("R-{i}"),
+                    severity: "high".into(),
+                    title: quote(shape),
+                    host: "h.lab.local".into(),
+                    path: "/".into(),
+                    evidence: quote(shape),
+                    promoted_finding_id: None,
+                    created_at_ms: 1,
+                })
+                .unwrap();
+            let request = blobs
+                .put(quote(shape).as_bytes(), &domain::blobs::pin())
+                .unwrap();
+            store
+                .record_traffic(&domain::TrafficRecord {
+                    method: "POST".into(),
+                    host: "h.lab.local".into(),
+                    path: format!("/{i}"),
+                    status_code: 200,
+                    request_blob_hash: Some(request),
+                    request_headers_json: "{}".into(),
+                    response_headers_json: "{}".into(),
+                    ..domain::TrafficRecord::default()
+                })
+                .unwrap();
+        }
+        for format in ExportFormat::value_variants() {
+            let (out, _) =
+                render_workspace_export(&layout, "quoted", &store, *format, false, Vec::new())
+                    .unwrap();
+            let shown: Vec<&String> = canaries.iter().filter(|c| out.contains(*c)).collect();
+            assert!(shown.is_empty(), "{format:?} shows {shown:?}\n{out}");
+            if matches!(
+                format,
+                ExportFormat::Json | ExportFormat::Sarif | ExportFormat::Har
+            ) {
+                serde_json::from_str::<Value>(&out).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

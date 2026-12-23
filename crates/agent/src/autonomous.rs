@@ -2363,7 +2363,10 @@ async fn execute_agent_tool(
             }
         }
         LIST_PLUGINS_TOOL => (list_plugins(workspace_dir), None),
-        DESCRIBE_PLUGIN_TOOL => (describe_plugin(workspace_dir, &call.arguments), None),
+        DESCRIBE_PLUGIN_TOOL => (
+            describe_plugin(workspace_dir, &call.arguments, scrubber),
+            None,
+        ),
         RUN_PLUGIN_ACTION_TOOL if options.approver.is_none() => (
             ToolOutput::plain(
                 "refused: plugin actions run only where an operator approves tool calls"
@@ -2372,7 +2375,7 @@ async fn execute_agent_tool(
             None,
         ),
         RUN_PLUGIN_ACTION_TOOL => (
-            run_plugin_action(workspace_dir, &call.arguments, policy, proxy).await,
+            run_plugin_action(workspace_dir, &call.arguments, policy, proxy, scrubber).await,
             None,
         ),
         other => {
@@ -2442,7 +2445,11 @@ fn list_plugins(workspace_dir: Option<&Path>) -> ToolOutput {
     ToolOutput::framed("plugin_list", lines.join("\n"))
 }
 
-fn describe_plugin(workspace_dir: Option<&Path>, args: &Value) -> ToolOutput {
+fn describe_plugin(
+    workspace_dir: Option<&Path>,
+    args: &Value,
+    scrubber: &ModelVisibleScrubber<'_>,
+) -> ToolOutput {
     let Some(ws) = workspace_dir else {
         return ToolOutput::plain(NO_WORKSPACE.to_string());
     };
@@ -2453,6 +2460,8 @@ fn describe_plugin(workspace_dir: Option<&Path>, args: &Value) -> ToolOutput {
     };
     let mut text = plugins::actions::describe(&manifest);
     text.push_str("\nGuide:\n");
+    // Scrubbed before the cut, here and below: a cut can leave half of a secret.
+    let guide = scrubber.scrub(&guide);
     text.push_str(clip_bytes(&guide, MAX_PLUGIN_TEXT_BYTES));
     if guide.len() > MAX_PLUGIN_TEXT_BYTES {
         text.push_str("\n[guide cut]");
@@ -2465,6 +2474,7 @@ async fn run_plugin_action(
     args: &Value,
     policy: &ScopePolicy,
     proxy: Option<ProxyRoute<'_>>,
+    scrubber: &ModelVisibleScrubber<'_>,
 ) -> ToolOutput {
     let Some(ws) = workspace_dir else {
         return ToolOutput::plain(NO_WORKSPACE.to_string());
@@ -2507,14 +2517,15 @@ async fn run_plugin_action(
     };
     match finished {
         Ok((command, StreamedOutcome::Exited(o))) => {
+            let (stdout, stderr) = (scrubber.scrub(&o.stdout), scrubber.scrub(&o.stderr));
             // The command line is the plugin author's text, so it goes inside the frame.
             let mut output = format!(
                 "command={command}\nstdout:\n{}",
-                clip_bytes(&o.stdout, MAX_PLUGIN_TEXT_BYTES)
+                clip_bytes(&stdout, MAX_PLUGIN_TEXT_BYTES)
             );
-            if !o.stderr.trim().is_empty() {
+            if !stderr.trim().is_empty() {
                 output.push_str("\nstderr:\n");
-                output.push_str(clip_bytes(&o.stderr, MAX_PLUGIN_TEXT_BYTES));
+                output.push_str(clip_bytes(&stderr, MAX_PLUGIN_TEXT_BYTES));
             }
             ToolOutput {
                 head: format!(
@@ -2522,8 +2533,8 @@ async fn run_plugin_action(
                     o.exit_code,
                     o.duration_ms,
                     o.truncated
-                        || o.stdout.len() > MAX_PLUGIN_TEXT_BYTES
-                        || o.stderr.len() > MAX_PLUGIN_TEXT_BYTES
+                        || stdout.len() > MAX_PLUGIN_TEXT_BYTES
+                        || stderr.len() > MAX_PLUGIN_TEXT_BYTES
                 ),
                 framed: Some(("plugin_output", output)),
                 trusted: false,

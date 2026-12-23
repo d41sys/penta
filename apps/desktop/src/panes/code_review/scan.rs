@@ -835,11 +835,18 @@ fn persist_import(
     load_blocking(root, range, store, false, &AtomicBool::new(false), now)
 }
 
-/// The SARIF report as it is written. A finding's words can quote a request, so written
-/// credential headers are masked.
+/// The SARIF report as it is written. A finding's words can quote a request, so they are
+/// masked before the report escapes them; findings that cannot be masked are not written.
 fn sarif_report(findings: &[ReviewFinding], triage: &HashMap<String, Triage>) -> String {
-    protect::SecretScanner::new()
-        .redact_http_text(&engine::export_sarif(findings, triage))
+    let scanner = protect::SecretScanner::new();
+    let findings = scanner
+        .redact_safe_strings(&findings.to_vec())
+        .map_or_else(|_| Vec::new(), |(safe, _)| safe);
+    let triage = scanner
+        .redact_safe_strings(triage)
+        .map_or_else(|_| HashMap::new(), |(safe, _)| safe);
+    scanner
+        .redact_safe(&engine::export_sarif(&findings, &triage))
         .0
 }
 
@@ -1037,6 +1044,18 @@ mod tests {
             "{report}"
         );
         assert!(!report.contains("opaquecredential"), "{report}");
+    }
+
+    #[test]
+    fn the_sarif_report_masks_a_quoted_member_the_file_would_escape() {
+        let text = sarif("t", "a.js", "r").replace(
+            r#""text":"m""#,
+            r#""text":"body {\"password\": \"Zq7Lm2Xa4Kp9\"} returned""#,
+        );
+        let findings = engine::parse_sarif(&text, None).unwrap().findings;
+        let report = sarif_report(&findings, &HashMap::new());
+        serde_json::from_str::<serde_json::Value>(&report).unwrap();
+        assert!(!report.contains("Zq7Lm2Xa4Kp9"), "{report}");
     }
 
     fn sarif(tool: &str, file: &str, rule: &str) -> String {

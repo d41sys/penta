@@ -272,7 +272,7 @@ impl Host {
                     Some(text) => (
                         format!("ws-frame-{frame_id}.txt"),
                         protect::SecretScanner::new()
-                            .redact_http_text(text)
+                            .redact_safe(text)
                             .0
                             .into_bytes(),
                     ),
