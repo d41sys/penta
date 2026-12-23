@@ -86,7 +86,7 @@ tick 100
 press settings-scope-save
 tick 200
 settle
-key w cmd
+key Escape
 tick 300
 settle
 key k cmd
