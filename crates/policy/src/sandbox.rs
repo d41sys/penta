@@ -1386,11 +1386,16 @@ mod tests {
         async fn a_background_child_holding_the_pipes_does_not_keep_the_run_open()
         -> Result<(), Box<dyn std::error::Error>> {
             let dir = temp_dir("daemon")?;
-            let marker = dir.join("still-running");
+            let pid_file = dir.join("child");
             let (lines, cb) = sink();
-            let script = format!("(sleep 3; touch '{}') & echo started", marker.display());
+            // The child holds both pipes for a minute, longer than the run's own limit, so a
+            // run that waited for them would end as timed out, however busy the machine is.
+            let script = format!(
+                "(i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done) & \
+                 echo $! > '{}'; echo started",
+                pid_file.display()
+            );
             let (_tx, rx) = watch::channel(false);
-            let started = Instant::now();
             let res = run_sandboxed_command_streaming(
                 "/bin/sh",
                 &sh(&script),
@@ -1404,22 +1409,29 @@ mod tests {
                 "{res:?}"
             );
             assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "{:?}",
-                started.elapsed()
-            );
-            assert!(
                 lines
                     .lock()
                     .map_err(|e| e.to_string())?
                     .iter()
                     .any(|(_, l)| l == "started")
             );
-            tokio::time::sleep(Duration::from_millis(3500)).await;
-            assert!(
-                !marker.exists(),
-                "the background child kept running after the run ended"
-            );
+            let pid = std::fs::read_to_string(&pid_file)?;
+            let alive = || {
+                std::process::Command::new("kill")
+                    .args(["-0", pid.trim()])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+            };
+            // The kill is delivered at once, the dead child reaped a moment later.
+            let started = Instant::now();
+            while alive()? {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "the background child kept running after the run ended"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
         }

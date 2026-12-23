@@ -16,6 +16,8 @@ mod popups;
 mod shell;
 #[cfg(test)]
 mod testing;
+#[cfg(all(test, unix))]
+mod walkthrough;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -201,6 +203,7 @@ impl App {
         if app.settings.take_imported() {
             app.write_settings();
         }
+        app.load_profile();
         app
     }
 
@@ -503,6 +506,7 @@ impl App {
         panes::repeater::flush_and_wait(self);
         panes::organizer::flush_pending(self);
         panes::note::flush_pending(self);
+        panes::findings::flush_pending(self);
         panes::extensions::stop_running_jobs(&self.extensions);
         self.stop_server = None;
         if let Some(old_host) = self.host.take() {
@@ -518,6 +522,7 @@ impl App {
         panes::repeater::flush_and_wait(self);
         panes::organizer::flush_pending(self);
         panes::note::flush_pending(self);
+        panes::findings::flush_pending(self);
         let new_host = match Host::open(&folder) {
             Ok(host) => Arc::new(host),
             Err(err) => {

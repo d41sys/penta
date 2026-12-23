@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use settings::profile::WorkspaceProfile;
 use weft::kit::DropdownModel;
 use weft::{Act, Align, Builtin, Cx, El, Justify, Role, col, el, icon, row};
 
@@ -160,15 +161,27 @@ impl Tool {
         }
     }
 
-    /// The pane it opens: a pane's own, a group's last used member (its home before one is).
-    pub fn pane(self, last: &HashMap<Group, Pane>) -> Pane {
+    /// Whether `profile` lists it: a pane's own, a group's any member.
+    pub fn listed(self, profile: WorkspaceProfile) -> bool {
+        match self {
+            Tool::Pane(p) => p.in_profile(profile),
+            Tool::Group(g) => g.members().iter().any(|p| p.in_profile(profile)),
+        }
+    }
+
+    /// The pane it opens: a pane's own; a group's last used member, else its home, else its
+    /// first member, whichever of those `profile` lists first.
+    pub fn pane(self, last: &HashMap<Group, Pane>, profile: WorkspaceProfile) -> Pane {
         match self {
             Tool::Pane(p) => p,
-            Tool::Group(g) => last
-                .get(&g)
-                .copied()
-                .filter(|p| p.group() == Some(g))
-                .unwrap_or_else(|| home(g)),
+            Tool::Group(g) => {
+                let last = last.get(&g).copied().filter(|p| p.group() == Some(g));
+                last.into_iter()
+                    .chain([home(g)])
+                    .chain(g.members().iter().copied())
+                    .find(|p| p.in_profile(profile))
+                    .unwrap_or_else(|| last.unwrap_or_else(|| home(g)))
+            }
         }
     }
 
@@ -198,6 +211,38 @@ impl Tool {
                 .iter()
                 .any(|k| k.to_lowercase().contains(needle))
     }
+}
+
+/// The member of a group `tool` that the typed `needle` (lowercase, not empty) asks for: one
+/// it names, in English or in the window's words, else one its words find. `None` for a
+/// pane's own tool, and when the needle names the group itself.
+fn asked(cx: &Cx, tool: Tool, needle: &str) -> Option<Pane> {
+    let Tool::Group(group) = tool else {
+        return None;
+    };
+    let named = |title: &str, key: &str| {
+        title.to_lowercase().contains(needle) || cx.text(key).to_lowercase().contains(needle)
+    };
+    if needle.is_empty() || named(group.title(), group.title_key()) {
+        return None;
+    }
+    let members = || group.members().iter().copied();
+    members()
+        .find(|p| named(p.title(), p.title_key()))
+        .or_else(|| {
+            members().find(|p| {
+                super::palette::pane_keywords(*p)
+                    .iter()
+                    .any(|k| k.contains(needle))
+            })
+        })
+}
+
+/// The pane `tool` opens from the + menu under `needle`: the member it asks for, else the
+/// tool's own choice.
+fn opens(app: &App, cx: &Cx, tool: Tool, needle: &str) -> Pane {
+    asked(cx, tool, needle)
+        .unwrap_or_else(|| tool.pane(&app.shell.chrome.last_member, app.shell.profile))
 }
 
 /// Every tool once, by category in the menu's order, each category's in the app's pane order.
@@ -337,15 +382,21 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let (w, h) = cx.size();
     let filter = app.shell.chrome.add_filter.trim().to_lowercase();
+    let profile = app.shell.profile;
     let shown: Vec<(Category, Vec<Tool>, Vec<&'static Action>)> = catalog()
         .into_iter()
         .map(|(c, tools)| {
             let tools = tools
                 .into_iter()
                 .filter(|tool| {
-                    filter.is_empty()
-                        || tool.matches(&filter)
-                        || cx.text(tool.title_key()).to_lowercase().contains(&filter)
+                    // The grid lists the profile's tools; a typed name finds any.
+                    if filter.is_empty() {
+                        tool.listed(profile)
+                    } else {
+                        tool.matches(&filter)
+                            || cx.text(tool.title_key()).to_lowercase().contains(&filter)
+                            || asked(cx, *tool, &filter).is_some()
+                    }
                 })
                 .collect::<Vec<_>>();
             (c, tools, actions(c, &filter))
@@ -355,14 +406,19 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
     let first = shown
         .first()
         .and_then(|(_, tools, _)| tools.first())
-        .map(|tool| tool.pane(&app.shell.chrome.last_member));
+        .map(|&tool| opens(app, cx, tool, &filter));
     let search = ui::field(
         cx,
         "shell-add-filter",
         cx.text("shell.launcher.filter_tools"),
         app.shell.chrome.add_filter.clone(),
     )
-    .placeholder(cx.text("shell.launcher.filter_tools"))
+    // A profile leaves panes out of the grid: the empty field says they can still be found.
+    .placeholder(cx.text(if profile == WorkspaceProfile::All {
+        "shell.launcher.filter_tools"
+    } else {
+        "shell.launcher.search_finds_more"
+    }))
     .on_change(|s: &mut App, _, v| s.shell.chrome.add_filter = v)
     .on_submit(move |s: &mut App, a| {
         if let Some(pane) = first {
@@ -380,7 +436,7 @@ fn grid(app: &App, cx: &Cx) -> El<App> {
         .map(|(c, tools, acts)| {
             (
                 tools.len() + acts.len() + 1,
-                category(app, cx, *c, tools, acts),
+                category(app, cx, *c, &filter, tools, acts),
             )
         })
         .collect();
@@ -429,6 +485,7 @@ fn category(
     app: &App,
     cx: &Cx,
     category: Category,
+    filter: &str,
     tools: &[Tool],
     acts: &[&'static Action],
 ) -> El<App> {
@@ -448,7 +505,7 @@ fn category(
         .children(
             tools
                 .iter()
-                .map(|tool| cell(app, cx, *tool))
+                .map(|tool| cell(app, cx, *tool, filter))
                 .collect::<Vec<_>>(),
         )
         .children(
@@ -505,10 +562,10 @@ fn action_cell(cx: &Cx, action: &'static Action) -> El<App> {
 }
 
 /// One tool: its icon and name open it in a new tab; split right and down show on hover.
-fn cell(app: &App, cx: &Cx, tool: Tool) -> El<App> {
+fn cell(app: &App, cx: &Cx, tool: Tool, filter: &str) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let pane = tool.pane(&app.shell.chrome.last_member);
+    let pane = opens(app, cx, tool, filter);
     let id = tool.id();
     let main = row()
         .key(format!("shell-add:open-{id}"))
@@ -581,6 +638,7 @@ fn cell(app: &App, cx: &Cx, tool: Tool) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use settings::profile::WorkspaceProfile;
     use weft::Runtime;
 
     use crate::backend::workspace_catalog::create_workspace_dir;
@@ -588,7 +646,10 @@ mod tests {
     fn menu_open(size: (f32, f32)) -> (tempfile::TempDir, Runtime<App>) {
         let temp = tempfile::tempdir().expect("a temp folder");
         let dir = create_workspace_dir(&temp.path().join("w"), "W").expect("a workspace");
-        let mut rt = Runtime::new(App::new(&dir, true), crate::view, size, 1.0, false);
+        let mut app = App::new(&dir, true);
+        // The menu with every tool in it.
+        app.shell.profile = WorkspaceProfile::All;
+        let mut rt = Runtime::new(app, crate::view, size, 1.0, false);
         crate::setup(&mut rt, true);
         for _ in 0..10 {
             rt.advance(0.1);
@@ -598,6 +659,83 @@ mod tests {
             rt.advance(0.1);
         }
         (temp, rt)
+    }
+
+    /// The pane in focus after `typed` is written in the + menu of a new workspace and its
+    /// first answer taken, by Enter or by a press on `cell`, and the sub-tabs over it.
+    fn taken(typed: &str, cell: Option<&str>) -> (Pane, Vec<String>) {
+        let temp = tempfile::tempdir().expect("a temp folder");
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").expect("a workspace");
+        let mut rt = Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        assert_eq!(rt.state().shell.profile, WorkspaceProfile::WebApi);
+        let take = cell.map_or("key Enter".to_string(), |tool| {
+            format!("press shell-add:open-{tool}")
+        });
+        let typing = if typed.is_empty() {
+            String::new()
+        } else {
+            format!("type {typed}\ntick 100\nsettle\n")
+        };
+        let mut opts = weft::script::Options::new("add-menu", temp.path());
+        opts.pictures = false;
+        let script = format!(
+            "settle\npress shell-add\ntick 200\nsettle\n\
+             focus shell-add-filter:input\n{typing}{take}\ntick 200\nsettle"
+        );
+        weft::script::run(&mut rt, &script, &opts).expect("the script runs");
+        let app = rt.state();
+        let open = app.shell.active_tab().expect("a tab").focus;
+        let tabs = crate::panes::subtabs(app, open)
+            .into_iter()
+            .map(|t| t.label)
+            .collect();
+        (open.kind, tabs)
+    }
+
+    #[test]
+    fn a_typed_name_opens_the_hidden_member_of_a_group() {
+        for (typed, cell, pane) in [
+            ("websockets", "proxy", Pane::WebSockets),
+            ("Site Map", "target", Pane::SiteMap),
+            ("issues", "target", Pane::Issues),
+            // A word that finds the pane, not its name.
+            ("frames", "proxy", Pane::WebSockets),
+        ] {
+            for cell in [None, Some(cell)] {
+                let (open, tabs) = taken(typed, cell);
+                assert_eq!(open, pane, "{typed} by {cell:?}");
+                assert!(
+                    tabs.iter().any(|t| t == pane.title()),
+                    "{typed}: no {} tab in {tabs:?}",
+                    pane.title()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_typed_name_opens_a_member_the_profile_lists_and_a_group_name_opens_the_group() {
+        for (typed, pane) in [
+            ("intercept", Pane::Intercept),
+            ("match and", Pane::MatchReplace),
+            ("proxy", Pane::History),
+        ] {
+            assert_eq!(taken(typed, None).0, pane, "{typed}");
+            assert_eq!(taken(typed, Some("proxy")).0, pane, "{typed} by its cell");
+        }
+    }
+
+    #[test]
+    fn an_empty_search_opens_what_the_profile_lists() {
+        assert_eq!(taken("", Some("proxy")).0, Pane::History);
+        assert_eq!(taken("", Some("target")).0, Pane::Scope);
     }
 
     /// No tool name is cut, in a wide window and a narrow one, and the wide window's menu fits
@@ -658,12 +796,12 @@ mod tests {
     fn a_group_opens_with_its_last_member() {
         let proxy = Tool::Group(Group::Proxy);
         let mut last = HashMap::new();
-        assert_eq!(proxy.pane(&last), Pane::History);
+        assert_eq!(proxy.pane(&last, WorkspaceProfile::All), Pane::History);
         last.insert(Group::Proxy, Pane::Intercept);
-        assert_eq!(proxy.pane(&last), Pane::Intercept);
+        assert_eq!(proxy.pane(&last, WorkspaceProfile::All), Pane::Intercept);
         last.insert(Group::Proxy, Pane::SiteMap);
         assert_eq!(
-            proxy.pane(&last),
+            proxy.pane(&last, WorkspaceProfile::All),
             Pane::History,
             "another group's pane is not a member"
         );

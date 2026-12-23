@@ -63,6 +63,18 @@ fn run_with(folder: &Path, name: &str, extra: &[(&str, &str)]) {
     );
 }
 
+/// Over a workspace nothing was saved in yet: the profile is a new workspace's.
+#[test]
+fn profile() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("penta-weft-profile");
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    let folder = root.join("new-workspace");
+    domain::init_workspace(&folder.join(".penta").join("workspace"), "new", &[]).unwrap();
+    run_over(&folder, "profile");
+}
+
 /// The override is the desktop's own: confirmed in the pane, and written to the audit trail.
 #[test]
 fn blocked_playbook() {
@@ -241,6 +253,7 @@ fn every_script_in_the_folder_is_run_by_a_test() {
 
 /// Scripts whose test sets up more than [`seed`] does.
 const TESTED_WITH_SETUP: &[&str] = &[
+    "profile",
     "findings_screenshot_edits",
     "findings_evidence",
     "blocked_playbook",

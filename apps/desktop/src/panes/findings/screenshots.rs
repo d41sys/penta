@@ -7,8 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use domain::{FindingAttachment, MAX_ATTACHMENT_BYTES, MaskRect, NewAttachment};
+use domain::{FindingAttachment, MAX_ATTACHMENT_BYTES, MaskRect, NewAttachment, WorkspaceStore};
 use protect::screenshot::ScreenshotSanitizer;
 use weft::kit::Tone;
 use weft::{
@@ -49,6 +50,31 @@ struct Saves {
     queued: BTreeSet<String>,
     /// The one being stored.
     storing: Option<String>,
+    /// The number of the last write asked for, and the order writes are made in.
+    seq: u64,
+    gate: Gate,
+}
+
+/// The number of the newest write of each screenshot's masks that was made. A write holds it
+/// while it writes, so an older one, late, is dropped and never puts older masks back.
+type Gate = Arc<Mutex<BTreeMap<String, u64>>>;
+
+fn write_masks(
+    gate: &Gate,
+    store: &WorkspaceStore,
+    id: &str,
+    masks: &[MaskRect],
+    seq: u64,
+) -> Result<(), String> {
+    let mut made = gate.lock().unwrap_or_else(PoisonError::into_inner);
+    if made.get(id).is_some_and(|&newer| newer > seq) {
+        return Ok(());
+    }
+    store
+        .set_attachment_masks(id, masks)
+        .map_err(|e| e.to_string())?;
+    made.insert(id.to_string(), seq);
+    Ok(())
 }
 
 impl Saves {
@@ -67,6 +93,15 @@ impl Saves {
         let masks = self.edited.get(&id)?.clone();
         self.storing = Some(id.clone());
         Some((id, masks))
+    }
+
+    /// Every change the store may not hold yet, for a write that cannot wait its turn.
+    fn unstored(&mut self) -> Vec<(String, Vec<MaskRect>)> {
+        let mut ids = std::mem::take(&mut self.queued);
+        ids.extend(self.storing.clone());
+        ids.into_iter()
+            .filter_map(|id| self.edited.get(&id).map(|masks| (id, masks.clone())))
+            .collect()
     }
 
     fn forget(&mut self, id: &str) {
@@ -200,16 +235,14 @@ impl Host {
         &self,
         id: String,
         masks: Vec<MaskRect>,
+        gate: Gate,
+        seq: u64,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let store = self.store.clone();
         async move {
-            tokio::task::spawn_blocking(move || {
-                store
-                    .set_attachment_masks(&id, &masks)
-                    .map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| e.to_string())?
+            tokio::task::spawn_blocking(move || write_masks(&gate, &store, &id, &masks, seq))
+                .await
+                .map_err(|e| e.to_string())?
         }
     }
 
@@ -351,11 +384,14 @@ fn undo(app: &mut App) {
 
 fn store_masks(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
-    let Some((id, masks)) = app.findings.shots.saves.next() else {
+    let saves = &mut app.findings.shots.saves;
+    let Some((id, masks)) = saves.next() else {
         return;
     };
+    saves.seq += 1;
+    let (gate, seq) = (Arc::clone(&saves.gate), saves.seq);
     app.spawn(
-        host.findings_set_masks(id.clone(), masks),
+        host.findings_set_masks(id.clone(), masks, gate, seq),
         move |app, _, result| {
             let shots = &mut app.findings.shots;
             shots.saves.storing = None;
@@ -376,6 +412,20 @@ fn store_masks(app: &mut App) {
             store_masks(app);
         },
     );
+}
+
+/// Store the mask changes still waiting, before the app exits or leaves the workspace.
+pub fn flush_pending(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    let saves = &mut app.findings.shots.saves;
+    let gate = Arc::clone(&saves.gate);
+    for (id, masks) in saves.unstored() {
+        let saves = &mut app.findings.shots.saves;
+        saves.seq += 1;
+        if let Err(e) = write_masks(&gate, &host.store, &id, &masks, saves.seq) {
+            app.toast(Tone::Danger, format!("Mask not saved: {e}"));
+        }
+    }
 }
 
 fn save_text(app: &mut App) {
@@ -847,9 +897,82 @@ pub(super) fn remove_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{between, moved, sized};
+    use super::{between, changed, moved, sized};
+    use crate::App;
+    use crate::backend::workspace_catalog::create_workspace_dir;
     use domain::MaskRect;
+    use weft::Runtime;
+
+    const MASK: MaskRect = MaskRect {
+        x: 1,
+        y: 1,
+        width: 4,
+        height: 4,
+    };
+
+    /// Two mask changes, the second while the first is still on its way, then `leave`: what the
+    /// workspace in `dir` holds for the screenshot afterwards.
+    fn masks_after(leave: impl FnOnce(&mut Runtime<App>, &std::path::Path)) -> Vec<MaskRect> {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = create_workspace_dir(&temp.path().join("w"), "W").unwrap();
+        let mut rt = Runtime::new(
+            App::new(&dir, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let host = rt.state().host.clone().unwrap();
+        host.store
+            .upsert_finding(
+                &crate::panes::findings::tests::issue("F-1", "IDOR", "high", "verified").finding,
+            )
+            .unwrap();
+        let shot = host
+            .store
+            .add_finding_attachment(
+                domain::NewAttachment {
+                    finding_id: "F-1",
+                    file_name: "s.png",
+                    bytes: include_bytes!("../../../tests/fixtures/screenshot.png"),
+                },
+                &host.blobs,
+                &::protect::screenshot::ScreenshotSanitizer,
+                1,
+            )
+            .unwrap();
+        rt.update(|app, _| {
+            app.findings.shots.open = Some(shot.id.clone());
+            app.findings.shots.masks = vec![MASK];
+            changed(app, Vec::new());
+            let second = MaskRect { x: 8, ..MASK };
+            app.findings.shots.masks.push(second);
+            changed(app, vec![MASK]);
+        });
+        leave(&mut rt, temp.path());
+        drop(rt);
+        drop(host);
+        let host = crate::host::Host::open(&dir).unwrap();
+        host.store.finding_attachment(&shot.id).unwrap().masks
+    }
+
+    #[test]
+    fn a_mask_still_queued_when_the_app_quits_is_stored() {
+        let masks = masks_after(|rt, _| rt.update(|app, _| app.shutdown_for_exit()));
+        assert_eq!(masks, [MASK, MaskRect { x: 8, ..MASK }]);
+    }
+
+    #[test]
+    fn a_mask_still_queued_when_the_workspace_is_switched_is_stored() {
+        let masks = masks_after(|rt, temp| {
+            let other = create_workspace_dir(&temp.join("other"), "Other").unwrap();
+            rt.update(|app, act| app.switch_workspace(act, other));
+        });
+        assert_eq!(masks, [MASK, MaskRect { x: 8, ..MASK }]);
+    }
 
     #[test]
     fn masks_moved_or_sized_by_keys_stay_inside_the_image() {

@@ -455,26 +455,36 @@ fn group_tabs_key(app: &App, pane: Block, group: Group) -> String {
     }
 }
 
+/// The members of `group` a header over `open` has as tabs, with their places in the group:
+/// those the workspace's profile lists, and the open one.
+fn shown_members(app: &App, open: Pane, group: Group) -> impl Iterator<Item = (usize, Pane)> {
+    let profile = app.shell.profile;
+    group
+        .members()
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(move |&(_, m)| m == open || m.in_profile(profile))
+}
+
 /// The sections `pane`'s header shows: a grouped pane's are the group's members (keyed by
 /// [`group_tabs_key`]), the others' their own; none for a pane of one view.
 pub fn subtabs(app: &App, pane: impl Into<Block>) -> Vec<SubTab> {
     let block = pane.into();
     let pane = block.kind;
     if let Some(group) = pane.group() {
-        let members = group.members();
-        let at = members.iter().position(|&m| m == pane).unwrap_or(0);
-        let mut tabs = sections(
-            &group_tabs_key(app, block, group),
-            members.iter().map(|m| m.title()),
-            at,
-        );
-        // Intercept's tab counts the messages it holds.
-        for (tab, member) in tabs.iter_mut().zip(members) {
-            if *member == Pane::Intercept && app.intercept.held > 0 {
-                tab.count = Some(app.intercept.held);
-            }
-        }
-        return tabs;
+        // A tab is keyed by its member's place in the group, listed or not.
+        let key = group_tabs_key(app, block, group);
+        return shown_members(app, pane, group)
+            .map(|(i, member)| SubTab {
+                key: format!("{key}:{i}"),
+                label: member.title().to_string(),
+                // Intercept's tab counts the messages it holds.
+                count: (member == Pane::Intercept && app.intercept.held > 0)
+                    .then_some(app.intercept.held),
+                active: member == pane,
+            })
+            .collect();
     }
     match pane {
         Pane::Authz => authz::subtabs(app),
@@ -568,7 +578,8 @@ pub fn header_actions(app: &App, cx: &Cx, pane: impl Into<Block>) -> Vec<El<App>
 pub fn select_subtab(app: &mut App, act: &mut Act, pane: impl Into<Block>, index: usize) {
     let block = pane.into();
     if let Some(group) = block.group() {
-        if let Some(&member) = group.members().get(index) {
+        let member = shown_members(app, block.kind, group).nth(index);
+        if let Some((_, member)) = member {
             app.show_member(act, block, member);
         }
         return;

@@ -4,9 +4,9 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Tests that drive real shells, real agents or real sockets on the wall clock: their time
+# Tests that drive real shells, real agents, real browsers or real sockets on the wall clock: their time
 # depends on the machine, so they run apart from the gate, in `just live` (CI runs both).
-live_tests := "(package(pty) & test(/^live::/)) | (package(penta) & kind(bin) & test(/^panes::(terminal|agent|intercept|dynamic_re|tools)::live::/))"
+live_tests := "(package(pty) & test(/^live::/)) | (package(penta) & kind(bin) & test(/^(panes::(terminal|agent|intercept|dynamic_re|tools)|walkthrough)::live::/)) | (package(proxy) & binary(it) & test(/^offline_render::the_deadline_holds/))"
 
 # List the recipes
 default:
@@ -28,7 +28,7 @@ test *args:
     cargo nextest run --workspace --profile ci -E 'not ({{live_tests}})' {{args}}
     cargo test --workspace --doc --quiet
 
-# Real shells (PTY, Terminal, Dynamic RE, Tools), agent chat and Intercept over loopback
+# Real shells (PTY, Terminal, Dynamic RE, Tools), agent chat, Intercept over loopback, a browser deadline, an engagement
 live *args:
     cargo nextest run --workspace --profile ci -E '{{live_tests}}' {{args}}
 

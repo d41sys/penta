@@ -853,6 +853,7 @@
   "shell.footer.exit": "exit {n}",
   "shell.launcher.open_tab_or_split": "Open tab or split",
   "shell.launcher.filter_tools": "Filter tools",
+  "shell.launcher.search_finds_more": "Search finds more panes",
   "shell.launcher.no_tool_matches": "No tool matches",
   "shell.launcher.hover_tool_to_split_it": "Hover a tool to split it beside the focused pane.",
   "shell.launcher.open_in_new_tab": "Open {title} in a new tab",
@@ -1214,5 +1215,18 @@
   "toast.stop.others_not_asked": "Other Penta processes were not asked.",
   "toast.stop.running": "Still running: {what}.",
   "toast.stop.silent": "{program} did not answer.",
-  "toast.stop.stopped": "Stopped: {what}."
+  "toast.stop.stopped": "Stopped: {what}.",
+  "settings.profile.panes": "Panes",
+  "settings.profile.name": "Profile",
+  "settings.profile.help": "Which panes the + menu lists in this workspace. Searching still finds every pane.",
+  "settings.profile.open": "Open a hidden pane",
+  "settings.profile.open_help": "Opens it now. The profile stays as it is.",
+  "settings.profile.web_api": "Web and API",
+  "settings.profile.reverse_engineering": "Reverse engineering",
+  "settings.profile.blue_ops": "Blue team",
+  "settings.profile.grc_privacy": "GRC and privacy",
+  "settings.profile.all": "All panes",
+  "shell.profile.not_read": "The workspace's profile was not read, so every pane is listed: {e}",
+  "shell.profile.not_saved": "The profile was not saved: {e}",
+  "shell.tabs.panes_not_in_this_version": "Left out of the tabs, not in this version: {names}. The layout as it was is kept in the workspace."
 }

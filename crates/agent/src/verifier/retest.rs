@@ -408,10 +408,31 @@ fn is_token(word: &str) -> bool {
         || (word.len() >= 12 && switches > 1)
 }
 
-/// Keys whose value says how a request went.
-const STATE_KEYS: [&str; 6] = ["success", "ok", "status", "code", "error", "result"];
+/// Keys whose value says how a request went, in any case.
+const STATE_KEYS: [&str; 12] = [
+    "success",
+    "ok",
+    "status",
+    "code",
+    "error",
+    "result",
+    "errcode",
+    "errorcode",
+    "error_code",
+    "statuscode",
+    "resultcode",
+    "retcode",
+];
 /// Objects that hold an answer's state apart from its data, besides the answer itself.
-const ENVELOPES: [&str; 6] = ["", ".meta", "._meta", ".metadata", ".response", ".header"];
+const ENVELOPES: [&str; 7] = [
+    "",
+    ".meta",
+    "._meta",
+    ".metadata",
+    ".response",
+    ".header",
+    ".status",
+];
 
 /// Every place a value stands in a JSON object or array, list positions merged and keys that
 /// are identifiers taken as one. A flag or a state at the top or in an envelope counts with its
@@ -428,12 +449,12 @@ fn key_paths(body: &[u8]) -> Option<BTreeSet<String>> {
                     };
                     let path = format!("{path}.{key}");
                     walk(value, &path, paths);
-                    let envelope = ENVELOPES.iter().any(|at| {
-                        path.rsplit_once('.')
-                            .is_some_and(|(parent, _)| parent == *at)
+                    let envelope = path.rsplit_once('.').is_some_and(|(parent, _)| {
+                        ENVELOPES.iter().any(|at| parent.eq_ignore_ascii_case(at))
                     });
                     let scalar = !value.is_object() && !value.is_array();
-                    if envelope && (value.is_boolean() || (scalar && STATE_KEYS.contains(&key))) {
+                    let states = || STATE_KEYS.iter().any(|name| key.eq_ignore_ascii_case(name));
+                    if envelope && (value.is_boolean() || (scalar && states())) {
                         paths.insert(format!("{path}={value}"));
                     }
                     paths.insert(path);

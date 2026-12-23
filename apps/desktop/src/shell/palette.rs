@@ -878,7 +878,7 @@ impl App {
                 self.open_pane(act, Pane::Dashboard);
             }
             Run::Tool(tool) => {
-                let pane = tool.pane(&self.shell.chrome.last_member);
+                let pane = tool.pane(&self.shell.chrome.last_member, self.shell.profile);
                 self.open_pane(act, pane);
             }
             Run::Stay => {}

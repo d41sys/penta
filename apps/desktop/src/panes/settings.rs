@@ -367,6 +367,8 @@ pub struct State {
     browser_open: bool,
     profile_open: bool,
     language_open: bool,
+    profile_select_open: bool,
+    hidden_pane_open: bool,
     workbench: workbench::WorkbenchState,
     layout: layout::LayoutSettingsState,
     rendering: rendering::RenderingSettingsState,

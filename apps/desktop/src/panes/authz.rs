@@ -1252,6 +1252,14 @@ pub struct State {
     split_identities: ui::SplitState,
 }
 
+#[cfg(test)]
+impl State {
+    /// Whether a run is replaying requests.
+    pub(crate) fn running(&self) -> bool {
+        self.active_control.is_some()
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         let saved = AuthzSettings::default();

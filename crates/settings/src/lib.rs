@@ -7,6 +7,7 @@ pub mod editor;
 pub mod file;
 pub mod keymap;
 pub mod layout;
+pub mod profile;
 pub mod rendering;
 pub mod terminal;
 

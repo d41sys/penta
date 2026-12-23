@@ -904,6 +904,7 @@
   "shell.footer.exit": "exit {n}",
   "shell.launcher.open_tab_or_split": "Mở tab hoặc chia khung",
   "shell.launcher.filter_tools": "Lọc công cụ",
+  "shell.launcher.search_finds_more": "Tìm kiếm ra thêm khung",
   "shell.launcher.no_tool_matches": "Không có công cụ phù hợp",
   "shell.launcher.hover_tool_to_split_it": "Rê chuột lên công cụ để chia nó cạnh khung đang focus.",
   "shell.launcher.open_in_new_tab": "Mở {title} trong tab mới",
@@ -1264,5 +1265,18 @@
   "toast.stop.others_not_asked": "Các tiến trình Penta khác chưa được yêu cầu dừng.",
   "toast.stop.running": "Vẫn đang chạy: {what}.",
   "toast.stop.silent": "{program} không trả lời.",
-  "toast.stop.stopped": "Đã dừng: {what}."
+  "toast.stop.stopped": "Đã dừng: {what}.",
+  "settings.profile.panes": "Khung",
+  "settings.profile.name": "Hồ sơ",
+  "settings.profile.help": "Các khung mà menu + liệt kê trong workspace này. Tìm kiếm vẫn ra mọi khung.",
+  "settings.profile.open": "Mở khung đang ẩn",
+  "settings.profile.open_help": "Mở ngay. Hồ sơ giữ nguyên.",
+  "settings.profile.web_api": "Web và API",
+  "settings.profile.reverse_engineering": "Dịch ngược",
+  "settings.profile.blue_ops": "Đội phòng thủ",
+  "settings.profile.grc_privacy": "GRC và quyền riêng tư",
+  "settings.profile.all": "Mọi khung",
+  "shell.profile.not_read": "Không đọc được hồ sơ của workspace nên mọi khung đều được liệt kê: {e}",
+  "shell.profile.not_saved": "Không lưu được hồ sơ: {e}",
+  "shell.tabs.panes_not_in_this_version": "Không đưa vào tab vì phiên bản này không có: {names}. Bố cục cũ được giữ trong workspace."
 }

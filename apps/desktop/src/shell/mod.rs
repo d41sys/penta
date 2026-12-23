@@ -22,6 +22,7 @@ mod launcher;
 pub mod layout_state;
 mod menus;
 mod palette;
+pub(crate) mod profile;
 pub mod rendering;
 mod stage;
 pub(crate) mod stop;
@@ -171,6 +172,8 @@ pub struct State {
     pub workspace_create_name: String,
     /// Why the last open or create failed, and the field it is about.
     pub workspace_gate_error: Option<workspace::GateError>,
+    /// Which panes the open workspace lists.
+    pub profile: ::settings::profile::WorkspaceProfile,
     /// Comprehensive layout preferences.
     pub layout_prefs: layout_state::LayoutPrefs,
     /// Parked panes, saved layout presets, and pre-mutation rearrangement undo snapshot.

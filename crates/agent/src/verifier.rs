@@ -2065,12 +2065,49 @@ mod tests {
                 V::AuthFailed,
             ),
         ];
+        // A refusal at 200 that changes only a state under another name, data empty both times.
+        let renamed: Vec<(String, String)> = [
+            "errcode",
+            "errorCode",
+            "errorcode",
+            "error_code",
+            "statusCode",
+            "statuscode",
+            "resultCode",
+            "retcode",
+            "Code",
+        ]
+        .into_iter()
+        .map(|key| {
+            (
+                format!(r#"{{"{key}":0,"data":null}}"#),
+                format!(r#"{{"{key}":7,"data":null}}"#),
+            )
+        })
+        .chain([
+            (
+                r#"{"status":{"code":0},"data":null}"#.to_string(),
+                r#"{"status":{"code":401},"data":null}"#.to_string(),
+            ),
+            (
+                r#"{"Meta":{"ok":true},"data":null}"#.to_string(),
+                r#"{"Meta":{"ok":false},"data":null}"#.to_string(),
+            ),
+        ])
+        .collect();
+        let cases = cases.into_iter().chain(
+            renamed
+                .iter()
+                .map(|(then, now)| (then.as_str(), now.as_str(), "no", V::Inconclusive)),
+        );
         for (then, now, attacked, expected) in cases {
+            // The server outlives the borrow of the rows built above.
+            let (served, attacked) = (now.to_string(), attacked.to_string());
             let addr = retest_server(move |head| {
                 let body = if head.contains("v=attack") {
-                    attacked
+                    &attacked
                 } else {
-                    now
+                    &served
                 };
                 ("200 OK".to_string(), body.as_bytes().to_vec())
             })

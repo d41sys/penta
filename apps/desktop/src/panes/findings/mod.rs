@@ -165,7 +165,7 @@ pub struct State {
     bind_traffic_id: String,
     bind_poe_level: String,
     bind_note: String,
-    retest_busy: bool,
+    pub(crate) retest_busy: bool,
     // The row menus
     issue_menu: ContextMenuModel,
     issue_menu_row: Option<String>,
@@ -497,7 +497,7 @@ fn read_again(app: &mut App) {
     }
 }
 
-pub use screenshots::on_file_choice;
+pub use screenshots::{flush_pending, on_file_choice};
 
 pub fn reload(app: &mut App) {
     let Some(host) = app.host.clone() else {

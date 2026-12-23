@@ -62,6 +62,8 @@ fn workspace(server: SocketAddr, name: &str) -> PathBuf {
     }
     let layout = init_workspace(&folder.join(".penta/workspace"), "lab", &[]).unwrap();
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    // Every member of the Proxy group: these tests visit WebSockets, which WebApi hides.
+    store.set_kv("weft_profile", "all", 0).unwrap();
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

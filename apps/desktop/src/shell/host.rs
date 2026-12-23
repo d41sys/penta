@@ -12,11 +12,15 @@ use plugins::{
 };
 use proxy::{CaCertFormat, WorkspaceCa};
 use serde::Deserialize;
+use settings::profile::WorkspaceProfile;
 
 use crate::host::{Host, ProxySettings};
 use crate::shell::browser::{self, BrowserPrefs, BrowserView, ProfileMode};
 
 pub(crate) const TABS_KV: &str = "weft_tabs";
+/// The last saved tab strip that named a pane this version does not have, as it was.
+pub(crate) const UNREAD_TABS_KV: &str = "weft_tabs_unread";
+const PROFILE_KV: &str = "weft_profile";
 const FILES_PANEL_KV: &str = "weft_files_panel";
 const LISTENER_KV: &str = "proxy_listener_json";
 const CA_NAME: &str = "penta-desktop";
@@ -124,6 +128,35 @@ impl Host {
     /// The saved tab strip, read once while the window is set up.
     pub fn saved_tabs(&self) -> Option<String> {
         self.store.get_kv(TABS_KV).ok().flatten()
+    }
+
+    /// The workspace's profile. The first time it is asked, a workspace with saved tabs (from
+    /// before profiles) is given All and keeps everything listed; any other is new and is given
+    /// WebApi. A saved name this version does not know reads as All and is left as it is.
+    pub fn profile(&self) -> Result<WorkspaceProfile, String> {
+        let get = |key| self.store.get_kv(key).map_err(|e| e.to_string());
+        if let Some(saved) = get(PROFILE_KV)? {
+            return Ok(WorkspaceProfile::from_id(&saved).unwrap_or(WorkspaceProfile::All));
+        }
+        let profile = match get(TABS_KV)? {
+            Some(_) => WorkspaceProfile::All,
+            None => WorkspaceProfile::WebApi,
+        };
+        self.save_profile(profile)?;
+        Ok(profile)
+    }
+
+    pub fn save_profile(&self, profile: WorkspaceProfile) -> Result<(), String> {
+        self.store
+            .set_kv(PROFILE_KV, profile.id(), now_ms())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Keep `raw` beside the tab strip, which is about to be written without what did not read.
+    pub fn keep_unread_tabs(&self, raw: &str) -> Result<(), String> {
+        self.store
+            .set_kv(UNREAD_TABS_KV, raw, now_ms())
+            .map_err(|e| e.to_string())
     }
 
     /// The files panel as saved: whether it is open and how wide, `open,width`.

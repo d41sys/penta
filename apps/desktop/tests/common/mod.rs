@@ -105,6 +105,8 @@ pub fn seed(test: &str) -> PathBuf {
     .unwrap();
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let blobs = BlobStore::open(&layout.blobs_dir).unwrap();
+    // The scripts and the lint walk every pane, so none is left out of the lists.
+    store.set_kv("weft_profile", "all", T0).unwrap();
     for (i, ex) in EXCHANGES.iter().enumerate() {
         let mut request_headers = HeaderList::new();
         request_headers.push("Host", ex.host.trim_end_matches(":443"));

@@ -1,12 +1,15 @@
 //! The General section: the testing browser, and what the window does at start-up.
 
+use settings::profile::WorkspaceProfile;
 use weft::kit::Tone;
 use weft::{Align, Cx, col, row};
 
 use super::change;
 use crate::App;
+use crate::panes::Pane;
 use crate::shell::appearance::Language;
 use crate::shell::browser::{BrowserPrefs, ProfileMode};
+use crate::shell::profile;
 use settings_ui::page::{self, Group, Row};
 use ui::{self, Size, Tokens, text};
 use weft::kit::Choice;
@@ -20,6 +23,7 @@ pub(super) fn load(app: &mut App) {
 pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     vec![
         language_group(app, cx),
+        panes_group(app, cx, size),
         browser_group(app, cx, size),
         Group::new(
             cx.text("settings.general.start_up"),
@@ -33,6 +37,57 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             )],
         ),
     ]
+}
+
+/// The workspace's profile, and a way to any pane it leaves out.
+fn panes_group(app: &App, cx: &Cx, size: Size) -> Group<App> {
+    let now = app.shell.profile;
+    let select = ui::select("settings-pane-profile", cx.text("settings.profile.name"))
+        .max_w(240.0)
+        .options(WorkspaceProfile::ALL.map(|p| cx.text(profile::label_key(p))))
+        .selected(WorkspaceProfile::ALL.iter().position(|p| *p == now))
+        .open(app.scope.profile_select_open)
+        .on_open(|s: &mut App, open| s.scope.profile_select_open = open)
+        .on_choose(|s: &mut App, i| {
+            if let Some(&chosen) = WorkspaceProfile::ALL.get(i) {
+                s.set_profile(chosen);
+            }
+        });
+    let mut rows = vec![Row::auto(
+        cx,
+        size,
+        "settings-row-profile",
+        cx.text("settings.profile.name"),
+        cx.text("settings.profile.help"),
+        select.build(cx),
+    )];
+    let hidden: Vec<Pane> = Pane::ALL
+        .into_iter()
+        .filter(|p| !matches!(p, Pane::File | Pane::Note) && !p.in_profile(now))
+        .collect();
+    if !hidden.is_empty() {
+        let names: Vec<&str> = hidden.iter().map(|p| cx.text(p.title_key())).collect();
+        let open = ui::select("settings-profile-open", cx.text("settings.profile.open"))
+            .max_w(240.0)
+            .options(names)
+            .open(app.scope.hidden_pane_open)
+            .on_open(|s: &mut App, open| s.scope.hidden_pane_open = open)
+            .on_choose_with(move |s: &mut App, act, i| {
+                if let Some(&pane) = hidden.get(i) {
+                    super::close(s);
+                    s.open_pane(act, pane);
+                }
+            });
+        rows.push(Row::auto(
+            cx,
+            size,
+            "settings-row-hidden-pane",
+            cx.text("settings.profile.open"),
+            cx.text("settings.profile.open_help"),
+            open.build(cx),
+        ));
+    }
+    Group::new(cx.text("settings.profile.panes"), rows)
 }
 
 /// The language of the window's words: the system's, or one chosen here.

@@ -1,0 +1,126 @@
+# A new workspace lists the Web and API panes and no other. A hidden pane still opens from the
+# palette or its shortcut without changing the profile, and All lists every pane at once.
+size 1280 800
+a11y on
+settle
+
+# The + menu: Proxy and Target travel as one tool each.
+press shell-add
+settle
+expect shell-add-filter:input placeholder = Search finds more panes
+expect shell-add:open-proxy w > 0
+expect shell-add:open-repeater w > 0
+expect shell-add:open-intruder w > 0
+expect shell-add:open-authz w > 0
+expect shell-add:open-target w > 0
+expect shell-add:open-findings w > 0
+expect shell-add:open-notes w > 0
+expect shell-add:open-agent w > 0
+expect shell-add:open-terminal w > 0
+expect-missing shell-add:open-decoder
+expect-missing shell-add:open-comparer
+expect-missing shell-add:open-sequencer
+expect-missing shell-add:open-organizer
+expect-missing shell-add:open-sessions
+expect-missing shell-add:open-collaborator
+expect-missing shell-add:open-poc
+expect-missing shell-add:open-scans
+expect-missing shell-add:open-dashboard
+expect-missing shell-add:open-graph
+expect-missing shell-add:open-workflows
+expect-missing shell-add:open-protect
+expect-missing shell-add:open-tools
+expect-missing shell-add:open-extensions
+expect-missing shell-add:open-code-review
+expect-missing shell-add:open-bench
+expect-missing shell-add:open-dynamic-re
+expect-missing shell-add:open-blue-crypto
+expect-missing shell-add:open-privacy
+expect-missing shell-add:open-policy-grc
+expect-missing shell-add:open-reverse
+# Typing a hidden pane's name finds it.
+focus shell-add-filter:input
+type decoder
+settle
+expect shell-add:open-decoder w > 0
+key Escape
+key Escape
+settle
+
+# The members of the two groups: HTTP History, Intercept, Match and replace; and Scope alone.
+expect shell-island-proxy-tabs:0 label = Intercept
+expect shell-island-proxy-tabs:1 label = HTTP History
+expect-missing shell-island-proxy-tabs:2
+expect shell-island-proxy-tabs:3 label = Match and replace
+press shell-add
+settle
+press shell-add:open-target
+tick 200
+settle
+expect shell-island-target-tabs:1 label = Scope
+expect-missing shell-island-target-tabs:0
+expect-missing shell-island-target-tabs:2
+
+# A hidden member opens from the palette, in its group's island, and is listed while open.
+key k cmd
+tick 100
+settle
+type Site map
+tick 100
+key Enter
+tick 200
+settle
+expect sitemap-pane w > 0
+expect shell-island-target-tabs:0 label = Site Map
+expect shell-island-target-tabs:1 label = Scope
+expect-missing shell-island-target-tabs:2
+
+# A shortcut to a hidden pane works.
+key 5 cmd
+tick 300
+settle
+expect shell-island-graph w > 0
+
+# The profile stays what it was.
+press shell-add
+settle
+expect-missing shell-add:open-graph
+key Escape
+settle
+
+# Settings opens a hidden pane, the profile unchanged.
+key , cmd
+tick 300
+settle
+press settings-profile-open
+settle
+expect settings-profile-open:list:2 label = Decoder & JWT
+press settings-profile-open:list:2
+tick 300
+settle
+expect shell-island-decoder w > 0
+press shell-add
+settle
+expect-missing shell-add:open-graph
+key Escape
+settle
+
+# All panes, at once, from Settings.
+key , cmd
+tick 300
+settle
+press settings-pane-profile
+settle
+press settings-pane-profile:list:4
+tick 200
+settle
+expect-missing settings-profile-open
+key Escape
+tick 200
+settle
+press shell-add
+settle
+expect shell-add-filter:input placeholder = Filter tools
+expect shell-add:open-graph w > 0
+expect shell-add:open-reverse w > 0
+expect shell-add:open-bench w > 0

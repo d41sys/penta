@@ -435,6 +435,7 @@ impl SavedNode {
     fn read(
         &self,
         seen: &mut Vec<Block>,
+        unknown: &mut Vec<String>,
         migrated: &mut bool,
         id: &mut impl FnMut() -> u32,
     ) -> Option<Node<Block>> {
@@ -443,9 +444,15 @@ impl SavedNode {
                 // Logger is a sub-tab of the Dashboard now: a saved Logger pane that takes
                 // the Dashboard's place is a migration, told so the Logger sub-tab is chosen.
                 let old = p == "logger";
-                let pane = Block::parse(p, &Pane::ALL)
-                    .or_else(|| old.then_some(Pane::Dashboard.into()))
-                    .filter(|p| !seen.contains(p))?;
+                let Some(pane) =
+                    Block::parse(p, &Pane::ALL).or_else(|| old.then_some(Pane::Dashboard.into()))
+                else {
+                    unknown.push(p.clone());
+                    return None;
+                };
+                if seen.contains(&pane) {
+                    return None;
+                }
                 *migrated |= old;
                 seen.push(pane);
                 Some(Node::Leaf(pane))
@@ -456,8 +463,8 @@ impl SavedNode {
                 first,
                 second,
             } => {
-                let first = first.read(seen, migrated, id);
-                let second = second.read(seen, migrated, id);
+                let first = first.read(seen, unknown, migrated, id);
+                let second = second.read(seen, unknown, migrated, id);
                 match (first, second) {
                     (Some(first), Some(second)) => Some(Node::Split(Box::new(SplitNode {
                         id: id(),
@@ -554,11 +561,11 @@ impl State {
         serde_json::to_string(&saved).unwrap_or_default()
     }
 
-    /// Replace the tabs with those of `raw`, as [`State::layout_json`] wrote them. A pane that is not known or is already
-    /// placed is left out, a tab with no pane goes. `Some(migrated)`: whether a saved Logger
+    /// Replace the tabs with those of `raw`, as [`State::layout_json`] wrote them. A pane that is not known (its name goes to
+    /// `unknown`) or is already placed is left out, a tab with no pane goes. `Some(migrated)`: whether a saved Logger
     /// pane became the Dashboard (the Logger sub-tab is to be chosen, once); `None`, and nothing
     /// changed, when no tab reads.
-    fn read_layout(&mut self, raw: &str) -> Option<bool> {
+    fn read_layout(&mut self, raw: &str, unknown: &mut Vec<String>) -> Option<bool> {
         let Ok(saved) = serde_json::from_str::<Saved>(raw) else {
             return None;
         };
@@ -606,7 +613,7 @@ impl State {
         let mut migrated = false;
         let mut tabs = Vec::new();
         for t in &saved.tabs {
-            let Some(root) = t.root.read(&mut seen, &mut migrated, &mut id) else {
+            let Some(root) = t.root.read(&mut seen, unknown, &mut migrated, &mut id) else {
                 continue;
             };
             let mut panes = Vec::new();
@@ -637,10 +644,11 @@ impl State {
         // A docked pane is one no tab holds, on an edge nothing else is saved on.
         let mut docks = ::workspace::Docks::default();
         for d in &saved.docks {
-            let (Some(edge), Some(pane)) = (
-                ::workspace::Edge::from_id(&d.edge),
-                Block::parse(&d.pane, &Pane::ALL),
-            ) else {
+            let Some(pane) = Block::parse(&d.pane, &Pane::ALL) else {
+                unknown.push(d.pane.clone());
+                continue;
+            };
+            let Some(edge) = ::workspace::Edge::from_id(&d.edge) else {
                 continue;
             };
             if seen.contains(&pane) || docks.get(edge).is_some() {
@@ -733,12 +741,34 @@ impl crate::App {
         });
     }
 
+    /// The saved strip `raw` names panes this version does not have: keep it as it was, since
+    /// the next save drops them, and say so.
+    fn keep_unread_tabs(&mut self, raw: &str, unknown: &[String]) {
+        let kept = self.host.as_ref().map(|h| h.keep_unread_tabs(raw));
+        let names = unknown.join(", ");
+        match kept {
+            Some(Err(e)) => self.toast(
+                weft::kit::Tone::Danger,
+                self.format("shell.tabs.tabs_not_saved", &[("e", &e)]),
+            ),
+            _ => self.toast(
+                weft::kit::Tone::Warning,
+                self.format("shell.tabs.panes_not_in_this_version", &[("names", &names)]),
+            ),
+        }
+    }
+
     /// Read the saved tab strip of the workspace into the shell; `false` when there is none.
     pub(crate) fn restore_tabs(&mut self) -> bool {
         let Some(raw) = self.host.as_ref().and_then(|h| h.saved_tabs()) else {
             return false;
         };
-        let Some(migrated) = self.shell.read_layout(&raw) else {
+        let mut unknown = Vec::new();
+        let read = self.shell.read_layout(&raw, &mut unknown);
+        if !unknown.is_empty() {
+            self.keep_unread_tabs(&raw, &unknown);
+        }
+        let Some(migrated) = read else {
             return false;
         };
         self.shell.saved_layout = raw;
@@ -794,7 +824,10 @@ mod tests {
         assert!(!s.shift_tab(c, true), "the last tab has no place after it");
         assert_eq!(order(&s), vec![b, a, d, c]);
         let mut back = State::default();
-        assert!(back.read_layout(&s.layout_json()).is_some());
+        assert!(
+            back.read_layout(&s.layout_json(), &mut Vec::new())
+                .is_some()
+        );
         let titles = |s: &State| -> Vec<Vec<Block>> { s.tabs.iter().map(|t| t.panes()).collect() };
         assert_eq!(titles(&back), titles(&s));
         assert_eq!(back.tabs[back.active].panes(), s.tabs[s.active].panes());
@@ -948,7 +981,10 @@ mod tests {
         let target = s.tabs[1].focus;
         s.merge_tab(s.tabs[3].id, target, Zone::Bottom);
         let mut back = State::default();
-        assert!(back.read_layout(&s.layout_json()).is_some());
+        assert!(
+            back.read_layout(&s.layout_json(), &mut Vec::new())
+                .is_some()
+        );
         assert_eq!(back.tabs, s.tabs);
         assert_eq!(back.groups, s.groups);
         assert_eq!(back.active, s.active);
@@ -956,8 +992,16 @@ mod tests {
         let fresh = back.next_id();
         assert!(back.tabs.iter().all(|t| t.id < fresh));
         assert!(back.groups.iter().all(|g| g.id < fresh));
-        assert!(State::default().read_layout("not json").is_none());
-        assert!(State::default().read_layout(r#"{"tabs":[]}"#).is_none());
+        assert!(
+            State::default()
+                .read_layout("not json", &mut Vec::new())
+                .is_none()
+        );
+        assert!(
+            State::default()
+                .read_layout(r#"{"tabs":[]}"#, &mut Vec::new())
+                .is_none()
+        );
     }
 
     #[test]
@@ -968,7 +1012,7 @@ mod tests {
                 "first":{"pane":"history"},"second":{"pane":"nowhere"}}},"focus":"x","color":"Red","group":null}
         ]}"#;
         let mut s = State::default();
-        assert!(s.read_layout(raw).is_some());
+        assert!(s.read_layout(raw, &mut Vec::new()).is_some());
         assert_eq!(s.tabs.len(), 1, "the second tab held only a placed pane");
         assert_eq!(s.tabs[0].color, TabColor::Grey);
         assert_eq!(s.tabs[0].group, None);
@@ -989,7 +1033,7 @@ mod tests {
             max = u32::MAX
         );
         let mut s = State::default();
-        assert!(s.read_layout(&raw).is_some());
+        assert!(s.read_layout(&raw, &mut Vec::new()).is_some());
         let ids: Vec<u32> = s.tabs.iter().map(|t| t.id).collect();
         assert_eq!(ids.len(), 3);
         let mut unique = ids.clone();
@@ -1017,7 +1061,7 @@ mod tests {
         let raw = s.layout_json();
         assert!(raw.contains(r#""pane":"terminal-2""#), "{raw}");
         let mut back = State::default();
-        assert!(back.read_layout(&raw).is_some());
+        assert!(back.read_layout(&raw, &mut Vec::new()).is_some());
         assert_eq!(
             back.tabs[0].panes(),
             vec![Block::first(Pane::Terminal), second]
@@ -1026,7 +1070,7 @@ mod tests {
         // A number on a kind that has one state is not a pane.
         let raw = raw.replace("terminal-2", "history-2");
         let mut back = State::default();
-        assert!(back.read_layout(&raw).is_some());
+        assert!(back.read_layout(&raw, &mut Vec::new()).is_some());
         assert_eq!(back.tabs[0].panes(), vec![Block::first(Pane::Terminal)]);
     }
 
@@ -1046,7 +1090,7 @@ mod tests {
         s.layout_runtime.docks.resize(Edge::Right, 420.0);
         let raw = s.layout_json();
         let mut back = State::default();
-        assert!(back.read_layout(&raw).is_some());
+        assert!(back.read_layout(&raw, &mut Vec::new()).is_some());
         assert_eq!(back.layout_runtime.docks, s.layout_runtime.docks);
         assert_eq!(back.tabs[0].panes(), vec![Block::first(Pane::History)]);
         // A dock naming a pane a tab holds, an edge twice or no edge at all is left out.
@@ -1054,7 +1098,7 @@ mod tests {
             .replace(r#""pane":"repeater""#, r#""pane":"history""#)
             .replace(r#""edge":"bottom""#, r#""edge":"top""#);
         let mut back = State::default();
-        assert!(back.read_layout(&raw).is_some());
+        assert!(back.read_layout(&raw, &mut Vec::new()).is_some());
         assert!(back.layout_runtime.docks.is_empty());
         // The only pane docked: no tab is left, and the dock still reads back.
         let mut s = State::default();
@@ -1062,7 +1106,10 @@ mod tests {
         assert!(s.dock_pane(Pane::History, Edge::Left));
         assert!(s.tabs.is_empty());
         let mut back = State::default();
-        assert!(back.read_layout(&s.layout_json()).is_some());
+        assert!(
+            back.read_layout(&s.layout_json(), &mut Vec::new())
+                .is_some()
+        );
         assert!(back.tabs.is_empty());
         assert_eq!(back.layout_runtime.docks, s.layout_runtime.docks);
     }
@@ -1073,7 +1120,7 @@ mod tests {
             {"id":1,"root":{"pane":"logger"},"focus":"logger","color":"Grey","group":null}]}"#;
         let mut s = State::default();
         assert_eq!(
-            s.read_layout(logger),
+            s.read_layout(logger, &mut Vec::new()),
             Some(true),
             "the Logger pane was migrated"
         );
@@ -1083,7 +1130,7 @@ mod tests {
         let saved = s.layout_json();
         assert!(!saved.contains("logger"));
         let mut back = State::default();
-        assert_eq!(back.read_layout(&saved), Some(false));
+        assert_eq!(back.read_layout(&saved, &mut Vec::new()), Some(false));
 
         // Both in one layout: one Dashboard pane, and the Logger is not what placed it when
         // the Dashboard came first.
@@ -1091,7 +1138,7 @@ mod tests {
             {"id":1,"root":{"pane":"dashboard"},"focus":"dashboard","color":"Grey","group":null},
             {"id":2,"root":{"pane":"logger"},"focus":"logger","color":"Grey","group":null}]}"#;
         let mut s = State::default();
-        assert_eq!(s.read_layout(both), Some(false));
+        assert_eq!(s.read_layout(both, &mut Vec::new()), Some(false));
         let dashboards = s
             .tabs
             .iter()

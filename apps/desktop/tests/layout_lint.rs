@@ -3,7 +3,8 @@
 //! `every_pane` opens each pane (and Settings, and the shell's own menus) in the headless app at
 //! 480x820, 680x820, 900x600, 1280x800 and 1512x949, light and dark, in both looks of Parts, over
 //! every page its `tests/layout_pages/<id>.pages` lists. It dumps the tree (script step `tree`)
-//! and checks it. `LAYOUT_LINT_PANE=<id>` runs one pane; `LAYOUT_LINT_PARTS=lines|surfaces` runs
+//! and checks it. Each pane's page is also walked in a new workspace's profile, WebApi (the
+//! other pages run with All). `LAYOUT_LINT_PANE=<id>` runs one pane; `LAYOUT_LINT_PARTS=lines|surfaces` runs
 //! one look; `LAYOUT_LINT_SHOTS=<dir>` also writes a picture of each case
 //! (`<case>-<W>x<H>-<theme>.png`). Findings print as `owner@size theme case: rule: element:
 //! detail`. Every rule is 0 for every pane: there is no baseline, and one finding fails.
@@ -200,6 +201,10 @@ impl Shot {
     }
 }
 
+/// A case run in a new workspace's profile, WebApi, has this before its name; every other runs
+/// with All, as `seed` leaves it.
+const WEB_API: &str = "webapi-";
+
 /// The seeded workspace a case runs over: History's exchanges and two Repeater tabs, with the
 /// Appearance › Parts look saved the way Settings saves it.
 fn workspace(case: &str, look: Look) -> PathBuf {
@@ -214,6 +219,9 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         net::free_port()
     );
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
+    if case.starts_with(WEB_API) {
+        store.set_kv("weft_profile", "web_api", T0).unwrap();
+    }
     // A picture for the pages to attach, outside the workspace folder the Files pane lists.
     std::fs::write(
         attachable(&folder),
@@ -475,22 +483,40 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
         format!("key k cmd\ntick 100\nsettle\ntype {title}\ntick 100\nkey Enter\ntick 200\n")
     };
     let mut found = Vec::new();
+    // As the pane opens in the WebApi profile: what differs there is what the lists and the
+    // group tabs hold, so the shell also shows its + menu.
+    let web_api: &[(&str, &str)] = if id == "shell" {
+        &[("", ""), ("add-menu", "press shell-add\n")]
+    } else {
+        &[("", "")]
+    };
     for look in Look::wanted() {
+        let mut cases = Vec::new();
         for (name, unreadable) in [(id.to_string(), false), (format!("{id}.unreadable"), true)] {
             let pages = pane_pages(&name);
             if unreadable && pages.len() == 1 {
                 continue;
             }
             let pages: Vec<(&str, &str)> = pages.iter().map(|(n, s)| (&**n, &**s)).collect();
-            found.extend(
-                run(
-                    &format!("pane-{name}"),
-                    &name,
-                    &setup,
-                    &pages,
-                    unreadable,
-                    look,
-                )
+            cases.extend(run(
+                &format!("pane-{name}"),
+                &name,
+                &setup,
+                &pages,
+                unreadable,
+                look,
+            ));
+        }
+        cases.extend(run(
+            &format!("{WEB_API}pane-{id}"),
+            &format!("{id}.webapi"),
+            &setup,
+            web_api,
+            false,
+            look,
+        ));
+        found.extend(
+            cases
                 .iter()
                 .flat_map(|shot| {
                     let mut found = lint_shot(shot);
@@ -499,8 +525,7 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
                     found
                 })
                 .filter(|f| f.owner == id),
-            );
-        }
+        );
     }
     found.extend(source_findings(id));
     found
