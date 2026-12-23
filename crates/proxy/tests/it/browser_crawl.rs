@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use domain::{BlobStore, EventBus, TrafficTool, WorkspaceStore};
@@ -19,6 +20,7 @@ use proxy::browser::{
 };
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::{ProxyConfig, start_proxy};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -288,6 +290,89 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
     assert!(
         !tag_seen.load(Ordering::SeqCst),
         "the tag header must not reach the target"
+    );
+    Ok(())
+}
+
+/// A page that sends more events than the crawl can hold still loads and is crawled, and the
+/// loss is said, not silent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crawl_that_drops_events_says_so() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // Port 1 is one a browser refuses at once: many events, no traffic.
+                let body = "<script>for (let i = 0; i < 20000; i++) \
+                    fetch('http://127.0.0.1:1/' + i).catch(() => {})</script>";
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    let profile = std::env::temp_dir().join(format!("penta-flood-test-{}", addr.port()));
+    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let pacer = EgressPacer::from_profile(NoiseProfile::Off);
+    let store = WorkspaceStore::open_in_memory()?;
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let config = BrowserCrawlConfig {
+        max_depth: 0,
+        dom_hooks: false,
+        ..BrowserCrawlConfig::default()
+    };
+    let mut errors = Vec::new();
+    let mut stalled = false;
+    let report = browser_crawl(
+        &browser,
+        &[format!("http://{addr}/")],
+        &config,
+        ctx,
+        &AttackControl::default(),
+        |event| match event {
+            // Fall behind once, so the events pile up whatever the machine's speed.
+            BrowserCrawlEvent::ScriptRequest { .. } if !stalled => {
+                stalled = true;
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            BrowserCrawlEvent::Error { message, .. } => errors.push(message),
+            _ => {}
+        },
+    )
+    .await?;
+    drop(browser);
+    // The killed browser's helpers may still write into the profile for a moment.
+    for _ in 0..10 {
+        let _ = std::fs::remove_dir_all(&profile);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if !profile.exists() {
+            break;
+        }
+    }
+    assert_eq!(report.pages.len(), 1, "{errors:?}");
+    assert!(
+        matches!(&errors[..], [e] if e.contains("more events")),
+        "{errors:?}"
     );
     Ok(())
 }

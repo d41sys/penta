@@ -4,9 +4,9 @@
 //!
 //! The CDP connection is a plain WebSocket on loopback, framed with [`crate::websocket`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,25 @@ use crate::websocket::{WsFrameDecoder, encode_ws_frame};
 
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CDP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+/// The DevTools events the crawler and the renderer act on; the others, like console messages,
+/// are not kept.
+const FOLLOWED_EVENTS: [&str; 8] = [
+    "Fetch.requestPaused",
+    "Network.loadingFailed",
+    "Network.loadingFinished",
+    "Network.requestWillBeSent",
+    "Page.javascriptDialogOpening",
+    "Page.loadEventFired",
+    "Runtime.bindingCalled",
+    "Runtime.executionContextCreated",
+];
+/// The events a page's load hangs on, kept whatever the queue holds. Neither can flood: a tab
+/// shows one dialog at a time and loads one page at a time.
+const NEVER_DROPPED: [&str; 2] = ["Page.javascriptDialogOpening", "Page.loadEventFired"];
+/// How many events, and how many bytes of them, wait to be handled; past either, events are
+/// dropped and counted, so a page cannot grow the queue without bound.
+const MAX_QUEUED_EVENTS: usize = 8192;
+const MAX_QUEUED_EVENT_BYTES: usize = 2 * MAX_CDP_MESSAGE_BYTES;
 /// Quiet period after which a page counts as settled.
 const NETWORK_IDLE: Duration = Duration::from_millis(500);
 const MAX_SETTLE: Duration = Duration::from_secs(4);
@@ -99,6 +118,26 @@ struct CdpEvent {
     method: String,
     params: Value,
     session_id: Option<String>,
+    /// Size of the message it came in.
+    bytes: usize,
+    /// When it arrived.
+    at: Instant,
+}
+
+/// How full the event queue is, and how much it could not hold.
+#[derive(Debug, Default)]
+struct Backlog {
+    events: AtomicUsize,
+    bytes: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+impl Backlog {
+    /// `event` left the queue.
+    fn taken(&self, event: &CdpEvent) {
+        self.events.fetch_sub(1, Ordering::Relaxed);
+        self.bytes.fetch_sub(event.bytes, Ordering::Relaxed);
+    }
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -109,6 +148,7 @@ struct Cdp {
     pending: Pending,
     next_id: AtomicU64,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<CdpEvent>>,
+    backlog: Arc<Backlog>,
 }
 
 impl Cdp {
@@ -151,6 +191,8 @@ impl Cdp {
         let (mut reader, mut writer) = tcp.into_split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let backlog = Arc::<Backlog>::default();
+        let reader_backlog = Arc::clone(&backlog);
         let pending: Pending = Arc::default();
         tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
@@ -168,7 +210,9 @@ impl Cdp {
             'read: while let Ok(frames) = decoder.push_and_drain(&bytes) {
                 for frame in frames {
                     match frame.opcode {
-                        0x1 => dispatch(&frame.payload, &reader_pending, &event_tx),
+                        0x1 => {
+                            dispatch(&frame.payload, &reader_pending, &event_tx, &reader_backlog);
+                        }
                         0x8 => break 'read,
                         _ => {}
                     }
@@ -187,6 +231,7 @@ impl Cdp {
             pending,
             next_id: AtomicU64::new(1),
             events: tokio::sync::Mutex::new(event_rx),
+            backlog,
         })
     }
 
@@ -225,20 +270,44 @@ impl Cdp {
         }
     }
 
-    /// Next event before `deadline`; `None` on timeout or a closed connection.
+    /// Next event, waiting until `deadline` for one; one already queued is returned even after
+    /// it. `None` on timeout or a closed connection.
     async fn next_event(&self, deadline: Instant) -> Option<CdpEvent> {
         let mut rx = self.events.lock().await;
-        tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            rx.recv(),
-        )
-        .await
-        .ok()
-        .flatten()
+        let event = match rx.try_recv() {
+            Ok(event) => event,
+            Err(_) => tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                rx.recv(),
+            )
+            .await
+            .ok()
+            .flatten()?,
+        };
+        self.backlog.taken(&event);
+        Some(event)
+    }
+
+    /// Discard the events still waiting.
+    async fn discard_events(&self) {
+        let mut rx = self.events.lock().await;
+        while let Ok(event) = rx.try_recv() {
+            self.backlog.taken(&event);
+        }
+    }
+
+    /// How many followed events have been dropped for want of room.
+    fn dropped_events(&self) -> usize {
+        self.backlog.dropped.load(Ordering::Relaxed)
     }
 }
 
-fn dispatch(payload: &[u8], pending: &Pending, events: &mpsc::UnboundedSender<CdpEvent>) {
+fn dispatch(
+    payload: &[u8],
+    pending: &Pending,
+    events: &mpsc::UnboundedSender<CdpEvent>,
+    backlog: &Backlog,
+) {
     let Ok(msg) = serde_json::from_slice::<Value>(payload) else {
         return;
     };
@@ -251,7 +320,20 @@ fn dispatch(payload: &[u8], pending: &Pending, events: &mpsc::UnboundedSender<Cd
             );
             let _ = tx.send(result);
         }
-    } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
+    } else if let Some(method) = msg.get("method").and_then(Value::as_str)
+        && FOLLOWED_EVENTS.contains(&method)
+    {
+        let bytes = payload.len();
+        // Only this task adds to the queue, so what is read here can only have shrunk since.
+        let full = backlog.events.load(Ordering::Relaxed) >= MAX_QUEUED_EVENTS
+            || backlog.bytes.load(Ordering::Relaxed) + bytes > MAX_QUEUED_EVENT_BYTES;
+        if full && !NEVER_DROPPED.contains(&method) {
+            backlog.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        backlog.events.fetch_add(1, Ordering::Relaxed);
+        backlog.bytes.fetch_add(bytes, Ordering::Relaxed);
+        // Fails only once the connection's owner is gone, and nothing reads the counts then.
         let _ = events.send(CdpEvent {
             method: method.to_string(),
             params: msg.get("params").cloned().unwrap_or(Value::Null),
@@ -259,6 +341,8 @@ fn dispatch(payload: &[u8], pending: &Pending, events: &mpsc::UnboundedSender<Cd
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            bytes,
+            at: Instant::now(),
         });
     }
 }
@@ -288,7 +372,7 @@ impl std::fmt::Debug for Browser {
 
 impl Browser {
     /// Start `executable` headless with a fresh profile in `profile_dir` (which must be empty or
-    /// absent) plus `extra_args` (e.g. proxy flags).
+    /// absent) plus `extra_args` (e.g. proxy flags). Downloads are denied before any page loads.
     pub async fn launch(
         executable: &Path,
         profile_dir: &Path,
@@ -309,6 +393,9 @@ impl Browser {
                 "--disable-sync",
                 "--disable-gpu",
                 "--mute-audio",
+                // A response that sets cookies must not reach the operator's login keychain.
+                "--use-mock-keychain",
+                "--password-store=basic",
             ])
             .args(extra_args)
             .arg("about:blank")
@@ -337,6 +424,13 @@ impl Browser {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let cdp = Cdp::connect(port, &path).await?;
+        // For every tab and window of the browser: a page chooses a download's name and content.
+        cdp.call(
+            None,
+            "Browser.setDownloadBehavior",
+            json!({ "behavior": "deny" }),
+        )
+        .await?;
         Ok(Self {
             _child: child,
             cdp,
@@ -377,6 +471,8 @@ const OFFLINE_SETTLE: Duration = Duration::from_secs(1);
 pub struct OfflineRenderer {
     browser: Browser,
     profile: PathBuf,
+    /// The browser was killed for running past a deadline.
+    stopped: bool,
 }
 
 impl std::fmt::Debug for OfflineRenderer {
@@ -463,11 +559,17 @@ impl OfflineRenderer {
             "--proxy-bypass-list=<-loopback>",
             "--host-resolver-rules=MAP * ~NOTFOUND",
             "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-            "--disable-features=DnsOverHttps",
+            // No DNS over HTTPS; and no upgrade of an `http` address, which would take the
+            // page out of the origin the attack was sent to.
+            "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable",
         ]
         .map(str::to_string);
         match Browser::launch(executable, &profile, &args).await {
-            Ok(browser) => Ok(Self { browser, profile }),
+            Ok(browser) => Ok(Self {
+                browser,
+                profile,
+                stopped: false,
+            }),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&profile);
                 Err(e)
@@ -475,13 +577,27 @@ impl OfflineRenderer {
         }
     }
 
+    /// Whether the browser was killed for running past a deadline; it loads nothing more.
+    #[must_use]
+    pub const fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Kill the browser and wait for it to exit.
+    async fn stop(&mut self) {
+        self.stopped = true;
+        let _ = self.browser._child.kill().await;
+    }
+
     /// Close the browser, wait for it to exit and remove its profile.
     pub async fn close(mut self) {
-        let _ = self
-            .browser
-            .cdp
-            .call(None, "Browser.close", json!({}))
-            .await;
+        if !self.stopped {
+            let _ = self
+                .browser
+                .cdp
+                .call(None, "Browser.close", json!({}))
+                .await;
+        }
         let child = &mut self.browser._child;
         if tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
@@ -499,9 +615,9 @@ impl OfflineRenderer {
     /// injected script. `false` needs the page to have loaded and run for a second after; a page
     /// that has not before `timeout` is an error, not a `false`. A response known to run nothing
     /// (a redirect, 204, download or inert type) is `false` without loading. Dialogs are
-    /// accepted so they do not hold the page.
+    /// accepted so they do not hold the page. A browser still busy at `timeout` is killed.
     pub async fn page_calls(
-        &self,
+        &mut self,
         page: RecordedPage<'_>,
         function: &str,
         timeout: Duration,
@@ -521,16 +637,37 @@ impl OfflineRenderer {
         if !may_run_script(&page) {
             return Ok(false);
         }
-        let cdp = &self.browser.cdp;
-        let target = cdp
-            .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
-            .await?;
-        let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
-        let result = self.load(&target_id, page, function, timeout).await;
-        let _ = cdp
-            .call(None, "Target.closeTarget", json!({ "targetId": target_id }))
-            .await;
-        result
+        if self.stopped {
+            return Err(BrowserError::Protocol("the browser was stopped".into()));
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let run = async {
+            let target = self
+                .browser
+                .cdp
+                .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+                .await?;
+            let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
+            let answer = self.load(&target_id, page, function).await;
+            Ok::<_, BrowserError>((target_id, answer))
+        };
+        // One clock over everything the page can slow down, however many events it sends.
+        let Ok(run) = tokio::time::timeout_at(deadline, run).await else {
+            self.stop().await;
+            return Err(BrowserError::Protocol(format!(
+                "the page did not finish loading and running in {}s",
+                timeout.as_secs()
+            )));
+        };
+        let (target_id, answer) = run?;
+        let close =
+            self.browser
+                .cdp
+                .call(None, "Target.closeTarget", json!({ "targetId": target_id }));
+        if tokio::time::timeout_at(deadline, close).await.is_err() {
+            self.stop().await;
+        }
+        answer
     }
 
     async fn load(
@@ -538,10 +675,10 @@ impl OfflineRenderer {
         target_id: &str,
         page: RecordedPage<'_>,
         function: &str,
-        timeout: Duration,
     ) -> Result<bool, BrowserError> {
         let cdp = &self.browser.cdp;
-        let deadline = Instant::now() + timeout;
+        cdp.discard_events().await;
+        let dropped = cdp.dropped_events();
         let attached = cdp
             .call(
                 None,
@@ -552,18 +689,21 @@ impl OfflineRenderer {
         let session = attached["sessionId"]
             .as_str()
             .ok_or_else(|| BrowserError::Protocol("no session id".into()))?;
-        let origin = url::Url::parse(page.url)
+        let origin = Url::parse(page.url)
             .map_err(|e| BrowserError::Protocol(format!("bad page address: {e}")))?
             .origin()
             .ascii_serialization();
+        // Script in an opaque origin (a data: frame, a sandboxed response) is not script in the
+        // site. Which origin called is asked of the browser, per script context: anything the
+        // page passes to the binding is only its own word.
+        let mut own_contexts = HashSet::new();
         // A DevTools binding throws unless called with exactly one string, so the page gets
-        // `function` as a wrapper that reports the caller's origin: script in an opaque origin
-        // (a data: frame, a sandboxed response) is not script in the site. The origin and the
-        // binding are captured before any page script runs, so the page cannot change them.
+        // `function` as a wrapper around it. The binding is captured before any page script
+        // runs, so the page cannot change it.
         let binding = format!("{function}_seen");
         let wrapper = format!(
-            "(() => {{ const origin = String(self.origin), seen = window.{binding}; \
-             window.{function} = function () {{ if (arguments.length === 0) seen(origin); }}; }})();"
+            "(() => {{ const seen = window.{binding}; \
+             window.{function} = function () {{ if (arguments.length === 0) seen(''); }}; }})();"
         );
         for (method, params) in [
             ("Page.enable", json!({})),
@@ -600,7 +740,9 @@ impl OfflineRenderer {
         let mut served = false;
         let mut loaded_at: Option<Instant> = None;
         loop {
-            let until = loaded_at.map_or(deadline, |t| (t + OFFLINE_SETTLE).min(deadline));
+            // Before the load event only the caller's deadline ends the wait.
+            let until =
+                loaded_at.map_or_else(|| Instant::now() + CDP_CALL_TIMEOUT, |t| t + OFFLINE_SETTLE);
             let event = tokio::select! {
                 answer = &mut navigate, if !navigated => {
                     navigated = true;
@@ -612,16 +754,19 @@ impl OfflineRenderer {
                 event = cdp.next_event(until) => event,
             };
             let Some(event) = event else {
-                let now = Instant::now();
-                return match loaded_at {
-                    Some(t) if now >= t + OFFLINE_SETTLE => Ok(false),
-                    _ if now < until => Err(BrowserError::Protocol("the browser went away".into())),
-                    _ => Err(BrowserError::Protocol(format!(
-                        "the page did not finish loading and running in {}s",
-                        timeout.as_secs()
-                    ))),
-                };
+                if Instant::now() < until {
+                    return Err(BrowserError::Protocol("the browser went away".into()));
+                }
+                if loaded_at.is_some() {
+                    break;
+                }
+                continue;
             };
+            // What arrived within the settling time is still handled after it; what arrived
+            // later ends the wait, so events that keep coming cannot put it off.
+            if loaded_at.is_some_and(|t| event.at > t + OFFLINE_SETTLE) {
+                break;
+            }
             if event.session_id.as_deref() != Some(session) {
                 continue;
             }
@@ -651,8 +796,18 @@ impl OfflineRenderer {
                         .await?;
                     }
                 }
+                "Runtime.executionContextCreated" => {
+                    let context = &p["context"];
+                    let id = context["id"].as_i64();
+                    if context["origin"] == origin.as_str() {
+                        own_contexts.insert(id);
+                    } else {
+                        own_contexts.remove(&id);
+                    }
+                }
                 "Runtime.bindingCalled"
-                    if p["name"] == binding.as_str() && p["payload"] == origin.as_str() =>
+                    if p["name"] == binding.as_str()
+                        && own_contexts.contains(&p["executionContextId"].as_i64()) =>
                 {
                     return Ok(true);
                 }
@@ -670,6 +825,12 @@ impl OfflineRenderer {
                 _ => {}
             }
         }
+        if cdp.dropped_events() != dropped {
+            return Err(BrowserError::Protocol(
+                "the page sent more events than can be followed".into(),
+            ));
+        }
+        Ok(false)
     }
 }
 
@@ -801,6 +962,7 @@ pub async fn browser_crawl(
         current_page: String::new(),
         loaded: false,
         last_network: Instant::now(),
+        dropped: cdp.dropped_events(),
     };
     for method in ["Page.enable", "Network.enable", "Runtime.enable"] {
         cdp.call(Some(&session), method, json!({})).await?;
@@ -921,6 +1083,7 @@ pub async fn browser_crawl(
     crawl
         .pump(Instant::now() + Duration::from_millis(200), &mut on_event)
         .await;
+    crawl.report_dropped(&mut on_event);
     let _ = cdp
         .call(None, "Target.closeTarget", json!({ "targetId": target_id }))
         .await;
@@ -953,6 +1116,8 @@ struct Crawl<'a> {
     current_page: String,
     loaded: bool,
     last_network: Instant,
+    /// The connection's dropped events already reported.
+    dropped: usize,
 }
 
 impl Crawl<'_> {
@@ -970,6 +1135,20 @@ impl Crawl<'_> {
         Ok(out["result"]["value"].clone())
     }
 
+    /// Say so when events of the current page were lost, so missing calls are not silent.
+    fn report_dropped(&mut self, on_event: &mut impl FnMut(BrowserCrawlEvent)) {
+        let dropped = self.cdp.dropped_events();
+        if dropped > self.dropped {
+            self.dropped = dropped;
+            on_event(BrowserCrawlEvent::Error {
+                url: self.current_page.clone(),
+                message: "the page sent more events than can be followed; some of its calls \
+                          may be missing"
+                    .into(),
+            });
+        }
+    }
+
     /// Navigate and wait for the load event, then for the network to go quiet.
     async fn navigate(
         &mut self,
@@ -977,6 +1156,7 @@ impl Crawl<'_> {
         timeout: Duration,
         on_event: &mut impl FnMut(BrowserCrawlEvent),
     ) -> Result<(), String> {
+        self.report_dropped(on_event);
         self.loaded = false;
         self.current_page = strip_canary(url, &self.canary);
         let nav = self

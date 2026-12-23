@@ -725,6 +725,12 @@ impl ScriptCheck {
                 "the response is compressed; send the attack without an Accept-Encoding header",
             ));
         }
+        // A page that kept the last browser busy to its deadline got it killed.
+        if self.renderer.as_ref().is_some_and(OfflineRenderer::stopped)
+            && let Some(renderer) = self.renderer.take()
+        {
+            renderer.close().await;
+        }
         if self.renderer.is_none() {
             let exe = find_chromium().ok_or_else(|| {
                 VerifyError::Browser(
@@ -737,7 +743,7 @@ impl ScriptCheck {
                 .map_err(|e| VerifyError::Browser(e.to_string()))?;
             self.renderer = Some(launched);
         }
-        let Some(renderer) = &self.renderer else {
+        let Some(renderer) = &mut self.renderer else {
             return Err(VerifyError::Browser(
                 "the browser did not start".to_string(),
             ));

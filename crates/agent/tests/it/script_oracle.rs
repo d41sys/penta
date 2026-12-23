@@ -14,7 +14,8 @@ use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// `/reflect?q=` writes `q` into the page as HTML; `/safe?q=` escapes it first.
+/// `/reflect?q=` writes `q` into the page as HTML; `/safe?q=` escapes it first; `/packed?q=`
+/// writes it as HTML and says the body is compressed.
 async fn app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -45,10 +46,15 @@ async fn app() -> Result<SocketAddr, Box<dyn std::error::Error>> {
                     q
                 };
                 let body = format!("<!doctype html><p>Results for {shown}</p>");
+                let encoding = if path == "/packed" {
+                    "Content-Encoding: br\r\n"
+                } else {
+                    ""
+                };
                 let _ = sock
                     .write_all(
                         format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 200 OK\r\n{encoding}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
                         .as_bytes(),
@@ -101,6 +107,16 @@ async fn a_reflected_payload_that_runs_is_verified_and_an_escaped_one_is_not() -
     );
     assert_eq!(report.attack.script_ran, Some(true));
     assert_eq!(report.control.and_then(|c| c.script_ran), Some(false));
+
+    // Each request calls a name of its own, so one response's name proves nothing in another.
+    let name = |body: &[u8]| {
+        let body = String::from_utf8_lossy(body);
+        body.split_once("onerror=")
+            .and_then(|(_, rest)| rest.split_once("()"))
+            .map(|(name, _)| name.to_string())
+    };
+    let replay = report.replay.ok_or("no replay")?;
+    assert_ne!(name(&report.attack.body), name(&replay.body));
 
     // The marker with its braces percent-encoded, as a client library would send it.
     let mut encoded = proof(addr, "/reflect");
@@ -156,5 +172,21 @@ async fn a_script_proof_without_the_marker_is_refused_before_sending() -> TestRe
     stray.oracle = Oracle::Status { status: 200 };
     let err = run_proof(&scope(addr), &stray, None, None).await;
     assert!(matches!(err, Err(VerifyError::InvalidSpec(_))), "{err:?}");
+    Ok(())
+}
+
+/// A compressed body is not the text a browser would run, so it proves nothing either way.
+#[tokio::test]
+async fn a_compressed_response_is_not_verified() -> TestResult {
+    if find_chromium().is_none() {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    }
+    let addr = app().await?;
+    let result = run_proof(&scope(addr), &proof(addr, "/packed"), None, None).await;
+    assert!(
+        matches!(&result, Err(VerifyError::PolicyDenied(m)) if m.contains("compressed")),
+        "{result:?}"
+    );
     Ok(())
 }
