@@ -363,7 +363,6 @@ pub struct State {
     proxy_error: Option<String>,
     bind_input: String,
     port_input: String,
-    bind_open: bool,
     browsers: Option<BrowserView>,
     browser_open: bool,
     profile_open: bool,

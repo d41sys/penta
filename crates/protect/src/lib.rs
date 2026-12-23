@@ -39,7 +39,7 @@ pub mod vault;
 
 pub use agent_vault::{
     AgentVaultBroker, AgentVaultError, AuthRole, InjectedHttpRequest, McpBrokerDecision,
-    ResponseRedactor, extract_vault_handles,
+    ResponseRedactor, extract_vault_handles, secret_parts,
 };
 pub use audit::{
     AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries,

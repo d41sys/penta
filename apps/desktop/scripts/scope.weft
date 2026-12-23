@@ -76,6 +76,12 @@ tick 100
 settle
 expect settings-title text = Proxy and TLS
 expect settings-ca-fingerprint w > 100
+# How to trust it, in a browser and on a phone.
+expect settings-ca-url text = http://penta/cert
+expect settings-ca-firefox-steps w > 100
+expect settings-ca-ios-steps w > 100
+expect settings-ca-android-steps w > 100
+expect settings-ca-export-phone w > 40
 expect-a11y settings-proxy-save states contains disabled
 
 # A new port saves.
@@ -87,17 +93,8 @@ tick 100
 settle
 expect-a11y settings-proxy-save states contains disabled
 
-# All interfaces is refused with a toast, and nothing is saved.
-press settings-bind
-tick 100
-settle
-press settings-bind:list:1
-tick 100
-settle
-press settings-proxy-save
-tick 100
-settle
-expect shell-toasts:4 label contains refused non-loopback proxy listen address
+# The listener takes loopback only, and the row says so without offering anything else.
+expect settings-bind text = 127.0.0.1
 
 # No snapshot of the Proxy section: it shows the test's CA and a newly made key.
 

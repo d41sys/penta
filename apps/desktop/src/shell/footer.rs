@@ -233,6 +233,33 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
     };
     let mut left_items: Vec<El<App>> = Vec::new();
     let mut right_items: Vec<El<App>> = Vec::new();
+    // Not a segment the layout can drop: requests are going to targets while this shows.
+    if app.host.as_ref().is_some_and(|h| h.authz.is_on()) {
+        let ink = t.colors.warning;
+        right_items.push(
+            row()
+                .key("shell-footer-authz")
+                .shrink(0.0)
+                .gap(space::XS)
+                .align(Align::Center)
+                .child(
+                    icon(Builtin::Shield)
+                        .size(tk.text.caption.line)
+                        .color(ink)
+                        .el(),
+                )
+                .child(text::caption(t, cx.text("shell.footer.authz_live")).color(ink))
+                .child(
+                    ui::chrome_button(
+                        "shell-footer-authz-stop",
+                        cx.text("shell.footer.stop_authz_live"),
+                        Builtin::Stop,
+                    )
+                    .on_press(|app: &mut App, _| crate::panes::authz::stop_live(app))
+                    .build(cx),
+                ),
+        );
+    }
     for seg in &layout_prefs.status_segments {
         if !seg.enabled {
             continue;

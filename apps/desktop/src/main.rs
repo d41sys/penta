@@ -604,6 +604,7 @@ impl App {
 
         self.enter_workspace_tabs(act);
         self.toast(Tone::Success, format!("Switched workspace to {new_name}."));
+        authz::announce_live(self);
     }
 
     fn reset_pane_states(&mut self) {
@@ -672,6 +673,7 @@ impl ui::UiState for App {
 }
 
 fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
+    authz::follow_live(host, ui, epoch);
     let mut rx = host.bus().subscribe();
     let bridge = ui.clone();
     host.runtime().spawn(async move {
@@ -741,7 +743,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
     if let Ok(mut ws) = old_host.ws_sessions.lock() {
         ws.clear();
     }
-    old_host.authz_live.store(false, Ordering::Relaxed);
+    old_host.authz.set(false);
     old_host.stop_scan_tasks();
     drop(old_host);
 }
@@ -1066,6 +1068,7 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let ui = rt.proxy();
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
+        ui.send(|app: &mut App, _| authz::announce_live(app));
         if !headless {
             shell::footer::watch(&host, &ui, rt.state().workspace_epoch);
             let ui_hb = ui.clone();

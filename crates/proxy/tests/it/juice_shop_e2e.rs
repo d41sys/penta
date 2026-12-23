@@ -1169,7 +1169,7 @@ async fn desync_scan_reports_no_false_positives() -> TestResult {
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
     use proxy::authz::{
-        AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzVerdict, check_authorization,
+        AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzSessions, AuthzVerdict, check_authorization,
     };
     use std::collections::BTreeMap;
     let base = juice_or_skip!();
@@ -1213,6 +1213,7 @@ async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
         },
         &identities,
         None,
+        &AuthzSessions::default(),
         &config,
         ws.ctx(),
         &AttackControl::default(),
@@ -1240,6 +1241,7 @@ async fn authz_compares_admin_jim_and_anonymous() -> TestResult {
         },
         &identities,
         None,
+        &AuthzSessions::default(),
         &config,
         ws.ctx(),
         &AttackControl::default(),

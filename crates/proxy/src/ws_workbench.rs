@@ -16,6 +16,7 @@
 //!   §4.2.2 `Sec-WebSocket-Accept` SHA-1 digests, sends masked client frames, and enforces
 //!   one shared wall-clock deadline across resolution, connect, TLS, handshake, send, and read.
 
+use crate::credential_names::{is_credential_name, is_secret_in_url};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -88,6 +89,7 @@ const FORBIDDEN_WS_CUSTOM_HEADERS: &[&str] = &[
     "trailer",
 ];
 
+/// Query parameters that are a finding whatever their value.
 const SENSITIVE_WS_QUERY_PARAMS: &[&str] = &[
     "token",
     "jwt",
@@ -731,8 +733,9 @@ fn check_query_tokens(parsed_url: Option<&Url>, findings: &mut Vec<WsSecurityFin
         if v.trim().is_empty() {
             continue;
         }
-        let norm = k.trim().to_ascii_lowercase();
-        if SENSITIVE_WS_QUERY_PARAMS.contains(&norm.as_str()) {
+        if SENSITIVE_WS_QUERY_PARAMS.contains(&k.trim().to_ascii_lowercase().as_str())
+            || is_secret_in_url(&k, &v)
+        {
             matched_keys.insert(k.into_owned());
         }
     }
@@ -2366,28 +2369,10 @@ fn get_header_ci<'a>(headers: &'a HeaderList, name: &str) -> Option<&'a str> {
 }
 
 fn is_sensitive_header_name(name: &str) -> bool {
+    // Debug output hides any `…key…` too: hiding more than a credential costs nothing here.
     let lower = name.to_ascii_lowercase();
-    if lower == "sec-websocket-key" || lower == "sec-websocket-accept" {
-        return false;
-    }
-    matches!(
-        lower.as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "set-cookie"
-            | "x-api-key"
-            | "api-key"
-            | "x-auth-token"
-            | "x-access-token"
-            | "x-csrf-token"
-            | "x-xsrf-token"
-    ) || lower.contains("auth")
-        || lower.contains("cookie")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("key")
+    !matches!(lower.as_str(), "sec-websocket-key" | "sec-websocket-accept")
+        && (crate::traffic_schema::is_sensitive_header_name(name) || lower.contains("key"))
 }
 
 fn redact_headers_for_debug(headers: &HeaderList) -> Vec<(&str, &str)> {
@@ -2415,8 +2400,10 @@ fn sanitize_url_for_display(raw_url: &str) -> String {
         let redacted_pairs: Vec<(String, String)> = parsed
             .query_pairs()
             .map(|(k, v)| {
-                let norm = k.to_ascii_lowercase();
-                if SENSITIVE_WS_QUERY_PARAMS.contains(&norm.as_str()) {
+                // Hiding more than a credential costs nothing here.
+                if SENSITIVE_WS_QUERY_PARAMS.contains(&k.to_ascii_lowercase().as_str())
+                    || is_credential_name(&k)
+                {
                     (k.into_owned(), "[REDACTED]".to_string())
                 } else {
                     (k.into_owned(), v.into_owned())
@@ -2488,5 +2475,71 @@ mod tests {
             compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+}
+
+#[cfg(test)]
+mod query_credential_tests {
+    use super::*;
+
+    fn raises(pair: &str) -> bool {
+        let url = Url::parse(&format!("https://app.test/x?{pair}")).ok();
+        let mut findings: Vec<WsSecurityFinding> = Vec::new();
+        check_query_tokens(url.as_ref(), &mut findings);
+        !findings.is_empty()
+    }
+
+    #[test]
+    fn only_a_credential_in_the_url_is_a_finding() {
+        // Every name found before, whatever its value.
+        for name in [
+            "token",
+            "jwt",
+            "api_key",
+            "apikey",
+            "access_token",
+            "secret",
+            "session",
+            "session_id",
+            "auth",
+            "password",
+        ] {
+            assert!(raises(&format!("{name}=abc")), "{name}");
+        }
+        // Other spellings of a credential, around a value that could be one.
+        for name in [
+            "sessionToken",
+            "authToken",
+            "api-token",
+            "refresh_token",
+            "sid",
+            "jsessionid",
+            "client_secret",
+            "X-Amz-Signature",
+        ] {
+            assert!(raises(&format!("{name}=Qm2Lx7aaTk4bN8vR")), "{name}");
+            for ordinary in ["17", "true", "false", "none"] {
+                assert!(!raises(&format!("{name}={ordinary}")), "{name}={ordinary}");
+            }
+        }
+        for pair in [
+            "token_count=1234567890",
+            "session_type=Qm2Lx7aaTk4bN8vR",
+            "tokens=Qm2Lx7aaTk4bN8vR",
+            "tokenizer=Qm2Lx7aaTk4bN8vR",
+            "signature_required=Qm2Lx7aaTk4bN8vR",
+            "has_password=true",
+            "password_reset=Qm2Lx7aaTk4bN8vR",
+            "authMethod=Qm2Lx7aaTk4bN8vR",
+            "cookie_banner=Qm2Lx7aaTk4bN8vR",
+            "secretary_id=Qm2Lx7aaTk4bN8vR",
+            "session=morning-slot",
+        ] {
+            // `session` is a name the WebSocket check has always found.
+            if pair.starts_with("session=") && raises("session=abc") {
+                continue;
+            }
+            assert!(!raises(pair), "{pair}");
+        }
     }
 }

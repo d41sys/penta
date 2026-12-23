@@ -16,6 +16,7 @@ mod ca_store;
 pub mod codegen;
 pub mod comparer;
 pub mod crawler;
+pub mod credential_names;
 pub mod crypto_audit;
 pub mod decoder;
 pub mod decoder_crypto;

@@ -2,7 +2,8 @@
 # two recorded requests are in the workspace). Two identities, Bob and Mallory, replay an
 # invoice that belongs to Alice and the admin flag. The lab checks that a token exists but not
 # whose invoice it is, so Bob is let in: bypassed. It checks the admin token's signature and
-# role, so Bob is refused there, and Mallory's token is refused everywhere: enforced.
+# role. Its refusals are 401, which may only mean a session is over, so Bob's there and Mallory's
+# everywhere read unknown, not enforced.
 size 1280 800
 a11y on
 settle
@@ -48,12 +49,12 @@ settle
 expect authz-run-progress-bar w > 100
 expect authz-matrix-table w > 300
 
-# The invoice is Alice's: Bob is let in (bypassed), Mallory's token is refused (enforced). The
-# admin flag refuses both.
+# The invoice is Alice's: Bob is let in (bypassed), Mallory's token is refused. The admin flag
+# refuses both. A 401 is no proof that anything is guarded.
 expect authz-cell-5-0-words text = 200 Bypassed
-expect authz-cell-5-1-words text = 401 Enforced
-expect authz-cell-6-0-words text = 401 Enforced
-expect authz-cell-6-1-words text = 401 Enforced
+expect authz-cell-5-1-words text = 401 Unknown
+expect authz-cell-6-0-words text = 401 Unknown
+expect authz-cell-6-1-words text = 401 Unknown
 
 # Nothing is chosen yet, so there is no pair.
 expect-missing authz-hide

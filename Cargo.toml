@@ -57,6 +57,7 @@ sha2 = "0.10"
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 base64 = "0.22"
 url = "2.5"
+percent-encoding = "2.3"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 http-body-util = "0.1"

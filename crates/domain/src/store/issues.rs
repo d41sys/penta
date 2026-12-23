@@ -8,7 +8,7 @@ use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{StoreError, WorkspaceStore, current_epoch_ms};
-use crate::SlaPolicy;
+use crate::{SlaPolicy, TrafficTool};
 
 pub(super) const MIGRATION_0016_NAME: &str = "0016_session_rules";
 pub(super) const MIGRATION_0016_SQL: &str = r#"
@@ -402,7 +402,8 @@ impl WorkspaceStore {
     }
 
     /// Raw `Set-Cookie` values recorded on responses from `hostname` (any port), oldest first,
-    /// so that applying them in order leaves the latest value of each cookie.
+    /// so that applying them in order leaves the latest value of each cookie. Authz replays are
+    /// left out: what a server sets for one test identity is never another's cookie.
     pub fn recorded_set_cookies_for_host(&self, hostname: &str) -> Result<Vec<String>, StoreError> {
         let conn = self
             .conn
@@ -412,6 +413,7 @@ impl WorkspaceStore {
             "SELECT response_headers_json FROM traffic_exchanges
              WHERE (host = ?1 OR host LIKE ?2 ESCAPE '\\')
                AND response_headers_json LIKE '%set-cookie%'
+               AND tool != ?4
              ORDER BY id DESC LIMIT ?3",
         )?;
         let escaped = hostname
@@ -419,7 +421,12 @@ impl WorkspaceStore {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let rows = stmt.query_map(
-            params![hostname, format!("{escaped}:%"), COOKIE_JAR_SCAN_LIMIT],
+            params![
+                hostname,
+                format!("{escaped}:%"),
+                COOKIE_JAR_SCAN_LIMIT,
+                TrafficTool::Authz.as_db_str()
+            ],
             |row| row.get::<_, String>(0),
         )?;
         let mut newest_first = Vec::new();
@@ -756,6 +763,11 @@ mod tests {
         store.record_traffic(&record("app.test:443", "sid=old; Path=/\nlang=en"))?;
         store.record_traffic(&record("other.test", "sid=foreign"))?;
         store.record_traffic(&record("app.test", "sid=new"))?;
+        // What an Authz replay was told to keep belongs to the identity it went out as.
+        store.record_traffic(&TrafficRecord {
+            tool: crate::TrafficTool::Authz,
+            ..record("app.test", "sid=low-privilege")
+        })?;
         assert_eq!(
             store.recorded_set_cookies_for_host("app.test")?,
             vec!["sid=old; Path=/", "lang=en", "sid=new"]

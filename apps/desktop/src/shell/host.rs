@@ -6,6 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use domain::{Actor, EventKind};
+use plugins::{
+    ExportedCaBundle, MobileInterceptWizard, MobileWizardConfig, ProxyEndpoint, WorkspaceCaSummary,
+    export_mobile_ca_bundle, generate_mobile_intercept_wizard,
+};
 use proxy::{CaCertFormat, WorkspaceCa};
 use serde::Deserialize;
 
@@ -80,6 +84,40 @@ pub struct ProxyPage {
     /// SHA-256 of the CA certificate, colon-separated hex.
     pub fingerprint: String,
     pub advanced: Advanced,
+    /// The Android and iOS trust steps, or why they cannot be written.
+    pub mobile: Result<Box<MobileInterceptWizard>, String>,
+}
+
+/// The mobile wizard for the CA in `settings` and the listener saved there.
+fn mobile_wizard(
+    settings: &ProxySettings,
+    workspace_dir: &std::path::Path,
+) -> Result<(MobileInterceptWizard, WorkspaceCaSummary), String> {
+    let ca = WorkspaceCaSummary::from_pem(&settings.ca_pem).map_err(|e| e.to_string())?;
+    let wizard = generate_mobile_intercept_wizard(&MobileWizardConfig {
+        // It names the iOS profile, which the steps call by this name.
+        workspace_name: "Penta".to_string(),
+        // A workspace may hold an address the proxy no longer accepts, such as `0.0.0.0`.
+        proxy: ProxyEndpoint::new(
+            if settings
+                .bind_address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+            {
+                &settings.bind_address
+            } else {
+                "127.0.0.1"
+            },
+            settings.port,
+        )
+        .map_err(|e| e.to_string())?,
+        ca: ca.clone(),
+        playwright_user_data_dir: workspace_dir.join("browser-profile"),
+        playwright_target_url: None,
+        playwright_headless: false,
+    })
+    .map_err(|e| e.to_string())?;
+    Ok((wizard, ca))
 }
 
 impl Host {
@@ -250,6 +288,7 @@ impl Host {
     pub fn proxy_page(&self) -> impl Future<Output = Result<ProxyPage, String>> + Send + 'static {
         let settings = self.proxy_settings();
         let store = self.store.clone();
+        let workspace_dir = self.workspace_dir.clone();
         async move {
             let settings = settings.await?;
             let ca_dir = settings.ca_dir.clone();
@@ -279,11 +318,33 @@ impl Host {
                         })
                         .collect(),
                 };
+                let mobile =
+                    mobile_wizard(&settings, &workspace_dir).map(|(wizard, _)| Box::new(wizard));
                 Ok(ProxyPage {
                     fingerprint: ca.fingerprint_sha256(),
                     settings,
                     advanced,
+                    mobile,
                 })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    }
+
+    /// Write what a phone needs into the folder `dir`: the certificate (DER and PEM), an iOS
+    /// profile and an Android network security config.
+    pub fn export_mobile_ca(
+        &self,
+        dir: PathBuf,
+    ) -> impl Future<Output = Result<ExportedCaBundle, String>> + Send + 'static {
+        let settings = self.proxy_settings();
+        let workspace_dir = self.workspace_dir.clone();
+        async move {
+            let settings = settings.await?;
+            tokio::task::spawn_blocking(move || {
+                let (wizard, ca) = mobile_wizard(&settings, &workspace_dir)?;
+                export_mobile_ca_bundle(&dir, &wizard, &ca).map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| e.to_string())?
@@ -314,5 +375,68 @@ impl Host {
             .await
             .map_err(|e| e.to_string())?
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use crate::host::Host;
+
+    /// What the guide shows and exports is this workspace's CA and listener.
+    #[tokio::test]
+    async fn the_phone_guide_and_files_are_for_this_workspace_ca_and_listener() {
+        let dir = std::env::temp_dir().join(format!("penta-ca-guide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("phone");
+        std::fs::create_dir_all(&out).unwrap();
+        let folder = dir.clone();
+        let host = tokio::task::spawn_blocking(move || Host::open(&folder))
+            .await
+            .unwrap()
+            .unwrap();
+        host.save_listener("127.0.0.1".to_string(), 9911)
+            .await
+            .unwrap();
+        let page = host.proxy_page().await.unwrap();
+        let wizard = page.mobile.unwrap();
+        assert!(wizard.android.adb_reverse_command.contains("tcp:9911"));
+        assert_eq!(wizard.ca_sha256_colon, page.fingerprint);
+
+        // The open panel hands over a real path; the temporary folder here is behind a link.
+        let exported = host
+            .export_mobile_ca(out.canonicalize().unwrap())
+            .await
+            .unwrap();
+        let ca =
+            proxy::WorkspaceCa::load_or_generate(&page.settings.ca_dir, "penta-desktop").unwrap();
+        assert_eq!(
+            std::fs::read(&exported.der_path).unwrap(),
+            ca.download("/cert").body
+        );
+        for path in [
+            &exported.pem_path,
+            &exported.mobileconfig_path,
+            &exported.android_network_security_config_path,
+        ] {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(!text.contains("PRIVATE KEY"), "{}", path.display());
+        }
+        // An address saved when other interfaces could be chosen is not one to give a phone.
+        host.store
+            .set_kv(
+                super::LISTENER_KV,
+                r#"{"bind_address":"0.0.0.0","port":9912}"#,
+                1,
+            )
+            .unwrap();
+        let wizard = host.proxy_page().await.unwrap().mobile.unwrap();
+        assert_eq!(wizard.android.wifi_proxy_host, "127.0.0.1");
+        assert_eq!(wizard.ios.wifi_proxy_host, "127.0.0.1");
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

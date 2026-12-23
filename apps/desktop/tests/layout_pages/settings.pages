@@ -18,6 +18,10 @@ settle
 press settings-nav-proxy
 tick 100
 settle
+== proxy-end
+scroll-to-end settings-scroll
+tick 100
+settle
 == scope
 press settings-nav-scope
 tick 100

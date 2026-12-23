@@ -40,12 +40,14 @@ time = { workspace = true, features = ["macros", "parsing"] }
 tokio.workspace = true
 tokio-rustls.workspace = true
 url.workspace = true
+percent-encoding.workspace = true
 webpki-roots.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 lab = { path = "../lab" }
+proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

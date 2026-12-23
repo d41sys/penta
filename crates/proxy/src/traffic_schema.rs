@@ -34,6 +34,8 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use url::Url;
 
+use crate::credential_names::is_credential_name;
+
 /// Maximum number of HTTP exchanges inspected in a single synthesis pass.
 pub const MAX_SYNTH_EXCHANGES: usize = 5_000;
 
@@ -175,80 +177,10 @@ pub struct SynthesizedApiBundle {
 /// MUST be stripped before schema synthesis.
 #[must_use]
 pub fn is_sensitive_header_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return true;
-    }
-
-    if matches!(
-        lower.as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "set-cookie"
-            | "x-api-key"
-            | "api-key"
-            | "apikey"
-            | "x-auth-token"
-            | "x-access-token"
-            | "x-refresh-token"
-            | "x-id-token"
-            | "x-csrf-token"
-            | "x-xsrf-token"
-            | "csrf-token"
-            | "xsrf-token"
-            | "x-session-id"
-            | "x-session-token"
-            | "x-secret"
-            | "x-secret-key"
-            | "x-private-key"
-            | "x-amz-security-token"
-            | "x-amz-credential"
-            | "x-amz-signature"
-            | "x-goog-api-key"
-            | "x-github-token"
-            | "x-gitlab-token"
-            | "x-stripe-signature"
-            | "x-hub-signature"
-            | "x-hub-signature-256"
-            | "www-authenticate"
-            | "proxy-authenticate"
-            | "authentication-info"
-            | "proxy-authentication-info"
-    ) {
-        return true;
-    }
-
-    if lower.starts_with("x-session-")
-        || lower.starts_with("x-auth-")
-        || lower.starts_with("x-csrf-")
-        || lower.starts_with("x-xsrf-")
-        || lower.starts_with("x-secret-")
-        || lower.starts_with("x-token")
-    {
-        return true;
-    }
-
-    const SENSITIVE_SUBSTRINGS: &[&str] = &[
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "credential",
-        "api-key",
-        "apikey",
-        "auth",
-        "cookie",
-        "session",
-        "signature",
-        "private-key",
-        "jwt",
-        "bearer",
-    ];
-    SENSITIVE_SUBSTRINGS.iter().any(|sub| lower.contains(sub))
+    name.trim().is_empty() || is_credential_name(name)
 }
 
-fn is_standard_transport_header(lower: &str) -> bool {
+pub(crate) fn is_standard_transport_header(lower: &str) -> bool {
     matches!(
         lower,
         "host"

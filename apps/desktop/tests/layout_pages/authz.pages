@@ -133,3 +133,32 @@ focus authz-search:input
 type products
 tick 100
 settle
+== expired
+press authz-tab:1
+press authz-id-row-0
+focus authz-id-0-token:input
+key a cmd
+type Bearer eyJhbGciOiJub25lIn0.eyJleHAiOjF9.
+press authz-save-settings
+tick 200
+settle
+key , cmd
+tick 100
+settle
+press settings-nav-scope
+tick 100
+settle
+focus settings-scope-allow:input
+key a cmd
+type shop.example
+tick 100
+press settings-scope-save
+tick 200
+settle
+key Escape
+tick 200
+settle
+press authz-tab:0
+press authz-run-batch
+tick 500
+settle

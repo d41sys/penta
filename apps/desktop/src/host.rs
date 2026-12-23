@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::backend::workspace_catalog::desktop_config_path;
+use crate::panes::authz::LiveAuthz;
 use agent::{BreakerRegistry, MentorLens};
 use domain::store::{
     TrafficAnnotationPatch, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficSort,
@@ -83,7 +84,7 @@ pub struct Host {
     pub(crate) sequencer_stops: Arc<StdMutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub(crate) intruder_controls: Arc<StdMutex<HashMap<u64, Arc<AttackControl>>>>,
     pub(crate) pty_sessions: Arc<Mutex<BTreeMap<String, PtySession>>>,
-    pub(crate) authz_live: Arc<AtomicBool>,
+    pub(crate) authz: Arc<LiveAuthz>,
     /// This workspace's scan tasks: another workspace never lists or controls them.
     pub(crate) scan_tasks: Arc<crate::panes::scans::ScanRegistry>,
 }
@@ -193,7 +194,8 @@ impl Host {
         let llm_breakers = BreakerRegistry::default();
         llm_breakers.load_from_store(&store);
         let noise = load_noise_profile(&store);
-        Ok(Host {
+        let authz = Arc::new(LiveAuthz::new(crate::panes::authz::saved_live(&store)));
+        let host = Host {
             runtime,
             name,
             folder: folder.to_path_buf(),
@@ -219,9 +221,11 @@ impl Host {
             sequencer_stops: Arc::new(StdMutex::new(HashMap::new())),
             intruder_controls: Arc::new(StdMutex::new(HashMap::new())),
             pty_sessions: Arc::new(Mutex::new(BTreeMap::new())),
-            authz_live: Arc::new(AtomicBool::new(false)),
+            authz,
             scan_tasks: Arc::new(crate::panes::scans::ScanRegistry::new()),
-        })
+        };
+        host.start_live_authz();
+        Ok(host)
     }
 
     pub fn runtime(&self) -> &Runtime {

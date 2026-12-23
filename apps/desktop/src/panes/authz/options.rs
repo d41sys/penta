@@ -1,7 +1,6 @@
 //! Options: the Vault roles requests can be replayed as, and how a replay is judged. A
 //! form-like page of groups in the centred column, under the same Save bar as Identities.
 
-use proxy::authz::DEFAULT_SESSION_HEADERS;
 use weft::kit::{Banner, Tone};
 use weft::{Cx, El, col};
 
@@ -247,13 +246,13 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             cx,
             "authz-session-headers-field",
             "Session headers",
-            "Removed or replaced on replay, one per line. Empty means Cookie and Authorization.",
+            "Removed on replay with every cookie and known credential, one per line. Query parameters of these names go too.",
             ui::text_area(
                 "authz-session-headers",
                 "Session headers",
                 &s.form.session_headers_text,
             )
-            .placeholder(DEFAULT_SESSION_HEADERS.join("\n"))
+            .placeholder("X-Session-Token")
             .mono()
             .on_change(|app: &mut App, _, v: String| app.authz.form.session_headers_text = v)
             .build(cx),

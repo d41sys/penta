@@ -364,7 +364,7 @@ impl Needles {
 
 /// A credential and the pieces of it a server may echo on their own: what follows an
 /// authentication scheme, a Basic password, and each cookie value of eight bytes or more.
-pub(crate) fn secret_parts(value: &str) -> Vec<Zeroizing<String>> {
+pub fn secret_parts(value: &str) -> Vec<Zeroizing<String>> {
     let mut parts = vec![Zeroizing::new(value.to_string())];
     let mut push = |part: &str| {
         if part.len() >= 4 && part != value {
@@ -712,6 +712,26 @@ impl AgentVaultBroker {
         }
         bindings.roles.insert(role, key);
         Ok(())
+    }
+
+    /// Whether the credential `value` stands for, or `value` itself, holds a JSON Web Token
+    /// whose `exp` is past. The credential is not handed out.
+    #[must_use]
+    pub fn credential_expired(&self, value: &str) -> bool {
+        let now = now_ms() / 1000;
+        let handles = extract_vault_handles(value);
+        if handles.is_empty() {
+            return jwt_expired(value, now);
+        }
+        let vault = self
+            .vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        handles.iter().any(|key| {
+            vault
+                .unseal_active(key)
+                .is_ok_and(|held| jwt_expired(&held, now))
+        })
     }
 
     /// The header `role` sends and the handle that stands for its value.
@@ -1156,6 +1176,28 @@ pub fn extract_vault_handles(text: &str) -> Vec<String> {
     let mut set = BTreeSet::new();
     collect_handles(text, &mut set);
     set.into_iter().collect()
+}
+
+/// Whether `value` carries JSON Web Tokens with an `exp` claim and every one of them is past
+/// `now_s` (seconds since the epoch). A value without such a token is never called expired.
+fn jwt_expired(value: &str, now_s: u64) -> bool {
+    let mut expiries = value
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '=' | ',' | '"'))
+        .filter_map(|word| {
+            let mut parts = word.split('.');
+            let (header, payload) = (parts.next()?, parts.next()?);
+            // A third part is the signature; a JSON header starts `{"`, which encodes to `eyJ`.
+            if parts.next().is_none() || !header.starts_with("eyJ") {
+                return None;
+            }
+            let claims = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+            serde_json::from_slice::<serde_json::Value>(&claims)
+                .ok()?
+                .get("exp")?
+                .as_f64()
+        })
+        .peekable();
+    expiries.peek().is_some() && expiries.all(|exp| exp <= now_s as f64)
 }
 
 fn handle_regex() -> Option<&'static Regex> {

@@ -2,7 +2,7 @@
 //! assessment identity, and the listener fields only the Penta app can change.
 
 use weft::kit::Tone;
-use weft::{Act, Align, Cx, El, FileChoice, SaveOptions, col, row};
+use weft::{Act, Align, Cx, El, FileChoice, OpenOptions, SaveOptions, col, row};
 
 use super::workspace_page;
 use crate::App;
@@ -11,8 +11,13 @@ use crate::shell::icons;
 use settings_ui::page::{self, Group, Row, controls};
 use ui::{self, Kind, Size, Tokens, space, text};
 
+/// The file choice that names the folder for a phone's certificate files.
+const MOBILE_FILES: &str = "settings-export-ca-mobile";
+
+/// Where a device behind the proxy gets the certificate itself (DER).
+const CA_ADDRESS: &str = "http://penta/cert";
+
 const LOOPBACK: &str = "127.0.0.1";
-const ALL_INTERFACES: &str = "0.0.0.0";
 
 pub(super) fn load(app: &mut App) {
     if app.scope.proxy.is_none() {
@@ -26,7 +31,12 @@ pub(super) fn load_proxy(app: &mut App) {
     app.scope.proxy_error = None;
     app.spawn(host.proxy_page(), |app, _, result| match result {
         Ok(page) => {
-            app.scope.bind_input = page.settings.bind_address.clone();
+            // The listener takes loopback only: a saved address that is not is replaced on Save.
+            let saved = &page.settings.bind_address;
+            app.scope.bind_input = match saved.parse::<std::net::IpAddr>() {
+                Ok(ip) if ip.is_loopback() => saved.clone(),
+                _ => LOOPBACK.to_string(),
+            };
             app.scope.port_input = page.settings.port.to_string();
             app.scope.proxy = Some(page);
         }
@@ -54,6 +64,8 @@ fn save_listener(app: &mut App) {
                 }
                 app.scope.bind_input = addr.ip().to_string();
                 app.scope.port_input = addr.port().to_string();
+                // The phone steps name the listener's port.
+                load_proxy(app);
                 let msg = if app.proxy_addr.is_some() {
                     app.format(
                         "settings.network.listener_saved_restart_proxy_to",
@@ -80,8 +92,27 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
     let Some(path) = choice.paths.first().cloned() else {
         return;
     };
-    let der = choice.tag == "settings-export-ca-der";
     let Some(host) = app.host.clone() else { return };
+    if choice.tag == MOBILE_FILES {
+        app.spawn(host.export_mobile_ca(path), |app, _, result| match result {
+            Ok(files) => app.toast(
+                Tone::Success,
+                app.format(
+                    "settings.network.exported_phone_files_to",
+                    &[(
+                        "dir",
+                        &files.der_path.parent().unwrap_or(&files.der_path).display(),
+                    )],
+                ),
+            ),
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format("settings.network.phone_files_not_exported", &[("e", &e)]),
+            ),
+        });
+        return;
+    }
+    let der = choice.tag == "settings-export-ca-der";
     app.spawn(host.export_ca(path, der), |app, _, result| match result {
         Ok(path) => app.toast(
             Tone::Success,
@@ -99,38 +130,10 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
 
 fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
     let s = &app.scope;
-    let mut binds = vec![
-        (
-            LOOPBACK.to_string(),
-            cx.text("settings.network.loopback_only_127_0_0")
-                .to_string(),
-        ),
-        (
-            ALL_INTERFACES.to_string(),
-            cx.text("settings.network.all_interfaces_0_0_0").to_string(),
-        ),
-    ];
-    let bind = s.bind_input.trim().to_string();
-    if bind != LOOPBACK && bind != ALL_INTERFACES {
-        binds.push((bind.clone(), bind.clone()));
-    }
-    let values: Vec<String> = binds.iter().map(|(v, _)| v.clone()).collect();
-    let select = ui::select(
-        "settings-bind",
-        cx.text("settings.network.proxy_bind_address"),
-    )
-    .options(binds.into_iter().map(|(_, label)| label))
-    .selected(values.iter().position(|v| *v == bind))
-    .open(s.bind_open)
-    .on_open(|s: &mut App, open| s.scope.bind_open = open)
-    .on_choose(move |s: &mut App, i| {
-        if let Some(v) = values.get(i) {
-            s.scope.bind_input = v.clone();
-        }
-    });
+    let t = cx.theme();
     let running = app.proxy_addr.is_some();
     let mut fields = controls(cx).children([
-        select.build(cx),
+        text::data(t, s.bind_input.clone()).key("settings-bind"),
         ui::field(
             cx,
             "settings-port",
@@ -153,9 +156,6 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         )
         .key("settings-proxy-state"),
     ]);
-    if bind != LOOPBACK && bind != "::1" {
-        fields = fields.child(ui::tag(cx, "network", Tone::Warning));
-    }
     let restart = running
         && app.proxy_addr.as_deref()
             != Some(&format!(
@@ -179,10 +179,7 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         cx,
         "settings-row-listener",
         cx.text("settings.network.listener"),
-        cx.format(
-            "settings.network.keep_it_on_loopback_unless",
-            &[("hint", &hint)],
-        ),
+        cx.format("settings.network.listener_row_help", &[("hint", &hint)]),
         fields,
     )
 }
@@ -289,6 +286,136 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
     )
 }
 
+/// Numbered instructions, one under another.
+fn steps(cx: &Cx, key: &str, lines: impl IntoIterator<Item = String>) -> El<App> {
+    let t = cx.theme();
+    col()
+        .key(key)
+        .w_full()
+        .gap(space::XS)
+        .children(lines.into_iter().enumerate().map(|(i, line)| {
+            text::label(t, format!("{}. {line}", i + 1))
+                .selectable()
+                .max_lines(8)
+                .w_full()
+                .min_w(0.0)
+        }))
+}
+
+/// How to make a browser or a phone trust the CA.
+fn trust_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let say = |key: &str| cx.text(key).to_string();
+    let download = row()
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            text::data(t, CA_ADDRESS)
+                .key("settings-ca-url")
+                .selectable()
+                .min_w(0.0),
+        )
+        .child(
+            ui::icon_button(
+                cx,
+                "settings-ca-url-copy",
+                cx.text("settings.network.copy_address"),
+                icons::copy(),
+            )
+            .on_press(|s: &mut App, a| {
+                a.copy(CA_ADDRESS.to_string());
+                s.toast(Tone::Success, s.text("settings.network.copied_address"));
+            })
+            .build(cx),
+        );
+    let mut rows = vec![
+        Row::stacked(
+            cx,
+            "settings-ca-download",
+            cx.text("settings.network.download_on_the_device"),
+            cx.text("settings.network.with_the_proxy_set_on"),
+            download,
+        ),
+        Row::stacked(
+            cx,
+            "settings-ca-firefox",
+            "Firefox",
+            cx.text("settings.network.firefox_keeps_its_own_store"),
+            steps(
+                cx,
+                "settings-ca-firefox-steps",
+                [
+                    say("settings.network.firefox_export"),
+                    say("settings.network.firefox_open_certificates"),
+                    say("settings.network.firefox_trust"),
+                ],
+            ),
+        ),
+    ];
+    match &page.mobile {
+        Ok(wizard) => {
+            rows.push(Row::stacked(
+                cx,
+                "settings-ca-ios",
+                cx.text("settings.network.iphone_and_ipad"),
+                "",
+                steps(cx, "settings-ca-ios-steps", wizard.ios.steps.clone()),
+            ));
+            rows.push(Row::stacked(
+                cx,
+                "settings-ca-android",
+                "Android",
+                "",
+                steps(
+                    cx,
+                    "settings-ca-android-steps",
+                    wizard.android.steps.clone(),
+                ),
+            ));
+            rows.push(Row::stacked(
+                cx,
+                "settings-ca-phone-files",
+                cx.text("settings.network.phone_files"),
+                cx.text("settings.network.phone_files_hold"),
+                controls(cx).child(
+                    ui::button(
+                        cx,
+                        "settings-ca-export-phone",
+                        cx.text("settings.network.export_phone_files"),
+                        Kind::Ghost,
+                    )
+                    .icon(icons::download())
+                    .on_press(|s: &mut App, act| {
+                        let options = OpenOptions {
+                            title: Some(s.text("settings.network.export_phone_files_to")),
+                            directories: true,
+                            ..OpenOptions::default()
+                        };
+                        act.open_panel(MOBILE_FILES, options);
+                    })
+                    .build(cx),
+                ),
+            ));
+        }
+        Err(e) => rows.push(Row::stacked(
+            cx,
+            "settings-ca-phone-error",
+            cx.text("settings.network.iphone_and_android"),
+            "",
+            text::label(
+                t,
+                cx.format("settings.network.phone_steps_unavailable", &[("e", &e)]),
+            )
+            .color(t.colors.danger)
+            .max_lines(3)
+            .min_w(0.0),
+        )),
+    }
+    rows
+}
+
 pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
     let t = cx.theme();
     let s = &app.scope;
@@ -348,6 +475,15 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
             vec![workspace_page::identity_row(app, cx)],
         ),
     ];
+    if let Some(page) = &s.proxy {
+        groups.insert(
+            1,
+            Group::new(
+                cx.text("settings.network.trust_the_ca_certificate"),
+                trust_rows(cx, page),
+            ),
+        );
+    }
     if let Some(page) = s.proxy.as_ref().filter(|p| blocks_start(&p.advanced)) {
         groups.push(Group::new(
             cx.text("settings.network.saved_by_penta_app"),

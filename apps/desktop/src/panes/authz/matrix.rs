@@ -3,6 +3,7 @@
 //! with what the cell means in plain words. Nothing shows in the pair until a cell is chosen.
 
 use domain::TrafficRecord;
+use proxy::authz::SENT_WITHOUT;
 use weft::kit::{ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Align, Builtin, Cx, El, col, el, row};
 
@@ -49,21 +50,21 @@ fn lay_out(app: &App, all: &[MatrixRow], rows: &[MatrixRow]) -> (Vec<String>, Ve
         .chain(saved.vault_roles.iter().map(String::as_str))
         .chain(["Unauthenticated"])
         .collect();
+    // A cell is a replay, or an identity that was not sent; a row that failed is neither.
+    let is_cell =
+        |r: &MatrixRow| r.replay_traffic_id.is_some() || r.verdict != MatrixVerdict::Error;
     for r in all {
-        if r.replay_traffic_id.is_some() && !known.contains(&r.identity.as_str()) {
+        if is_cell(r) && !known.contains(&r.identity.as_str()) {
             known.push(&r.identity);
         }
     }
     // With no replay at all (a run that reached nothing), the identities set up still head
     // the columns, so a failed request has a place in the matrix.
-    let any_replay = all.iter().any(|r| r.replay_traffic_id.is_some());
+    let any_replay = all.iter().any(is_cell);
     let columns: Vec<String> = if any_replay {
         known
             .into_iter()
-            .filter(|name| {
-                all.iter()
-                    .any(|r| r.replay_traffic_id.is_some() && r.identity == *name)
-            })
+            .filter(|name| all.iter().any(|r| is_cell(r) && r.identity == *name))
             .map(str::to_string)
             .collect()
     } else {
@@ -100,23 +101,44 @@ fn lay_out(app: &App, all: &[MatrixRow], rows: &[MatrixRow]) -> (Vec<String>, Ve
             }
         };
         let line = &mut lines[at].1;
-        if r.replay_traffic_id.is_none() {
-            line.failed = Some(r.clone());
-        } else if let Some(col) = columns.iter().position(|c| *c == r.identity) {
-            line.cells[col] = Some(r.clone());
+        match columns.iter().position(|c| *c == r.identity) {
+            Some(col) => line.cells[col] = Some(r.clone()),
+            None if r.replay_traffic_id.is_none() => line.failed = Some(r.clone()),
+            None => {}
         }
     }
     (columns, lines.into_iter().map(|(_, l)| l).collect())
 }
 
-/// What a cell means, in plain words.
+/// What a cell means, in plain words, followed by the parameters its replay was sent without.
 pub(super) fn explain(row: &MatrixRow) -> String {
+    let detail = row.error_detail.as_deref().unwrap_or_default();
+    // The bypass words quote the whole note already.
+    let Some(at) = detail
+        .find(SENT_WITHOUT)
+        .filter(|_| row.verdict != MatrixVerdict::Bypass)
+    else {
+        return explain_verdict(row);
+    };
+    let mut plain = row.clone();
+    plain.error_detail =
+        Some(detail[..at].trim_end_matches("; ").to_string()).filter(|d| !d.is_empty());
+    format!("{} Note: {}.", explain_verdict(&plain), &detail[at..])
+}
+
+fn explain_verdict(row: &MatrixRow) -> String {
     let alike = (row.similarity * 100.0).round() as u32;
     match row.verdict {
-        MatrixVerdict::Bypass => format!(
-            "The same response as the owner's: status {} and {alike}% alike. Likely broken access control.",
-            row.replay_status
-        ),
+        MatrixVerdict::Bypass => {
+            let same = format!(
+                "The same response as the owner's: status {} and {alike}% alike. Likely broken access control.",
+                row.replay_status
+            );
+            match &row.error_detail {
+                Some(note) => format!("{same} Before you report it: {note}."),
+                None => same,
+            }
+        }
         MatrixVerdict::Enforced => match row.replay_status {
             401 | 403 => format!("Refused with {}. Access control held.", row.replay_status),
             // The run keeps the verdict, not what decided it: a redirect and a refusal marker
@@ -127,9 +149,21 @@ pub(super) fn explain(row: &MatrixRow) -> String {
             ),
             _ => "The response carries a refusal marker. Access control held.".to_string(),
         },
-        MatrixVerdict::Inconclusive => format!(
-            "Not the owner's response ({alike}% alike) and not a refusal: status {}. Check it by hand.",
-            row.replay_status
+        MatrixVerdict::Inconclusive => match (&row.error_detail, row.replay_traffic_id) {
+            (Some(why), None) => format!("Not checked: {why}. Check it by hand."),
+            (Some(why), Some(_)) => {
+                format!("Status {}: {why}. Check it by hand.", row.replay_status)
+            }
+            (None, _) => format!(
+                "Not the owner's response ({alike}% alike) and not a refusal: status {}. Check it by hand.",
+                row.replay_status
+            ),
+        },
+        MatrixVerdict::Expired => format!(
+            "Not checked: {}. Store a new credential for this identity, or press Run to try it again.",
+            row.error_detail
+                .as_deref()
+                .unwrap_or("its credential is no longer good")
         ),
         MatrixVerdict::Error => {
             let said = row
@@ -149,7 +183,7 @@ fn verdict_tone(v: MatrixVerdict) -> Tone {
     match v {
         MatrixVerdict::Bypass | MatrixVerdict::Error => Tone::Danger,
         MatrixVerdict::Enforced => Tone::Success,
-        MatrixVerdict::Inconclusive => Tone::Warning,
+        MatrixVerdict::Inconclusive | MatrixVerdict::Expired => Tone::Warning,
     }
 }
 
@@ -211,6 +245,11 @@ fn toolbar(app: &App, cx: &Cx, width: f32, counts: VerdictCounts, shown: usize) 
                     "authz-filter-inconclusive",
                     format!("Unknown {}", counts.inconclusive),
                     VerdictFilter::Inconclusive,
+                ),
+                item(
+                    "authz-filter-expired",
+                    format!("Expired {}", counts.expired),
+                    VerdictFilter::Expired,
                 ),
                 item(
                     "authz-filter-error",
@@ -640,7 +679,7 @@ fn cell_of(
     if chosen {
         cell = cell.fill(ink.selection).hover_fill(ink.selection);
     }
-    if r.replay_traffic_id.is_some() {
+    if !identity.is_empty() {
         cell = cell.child(el().size(8.0, 8.0).radius(4.0).fill(colour).shrink(0.0));
     }
     cell.child(grid::words(ink, words, r.verdict.color(t)).key(words_key))
@@ -776,7 +815,24 @@ mod tests {
     fn a_verdict_is_explained_in_plain_words_with_the_numbers_it_has() {
         let bypass = explain(&row(MatrixVerdict::Bypass, 200, 0.97));
         assert!(bypass.contains("97% alike") && bypass.contains("broken access control"));
+        let mut with_note = row(MatrixVerdict::Bypass, 200, 0.97);
+        with_note.error_detail = Some("it was also sent x-key (1)".to_string());
+        assert!(explain(&with_note).contains("it was also sent x-key (1)"));
         assert!(explain(&row(MatrixVerdict::Enforced, 403, 0.0)).contains("Refused with 403"));
+        let mut refused = row(MatrixVerdict::Enforced, 403, 0.0);
+        refused.error_detail = Some("it was sent without sid (1)".to_string());
+        let refused = explain(&refused);
+        assert!(refused.contains("Refused with 403") && refused.contains("without sid"));
+        // What was removed is said after the ordinary words, not instead of them.
+        let mut unsure = row(MatrixVerdict::Inconclusive, 200, 0.4);
+        unsure.error_detail = Some("it was sent without sid (1)".to_string());
+        let unsure = explain(&unsure);
+        assert!(unsure.contains("40% alike") && unsure.contains("without sid"));
+        let mut broken = row(MatrixVerdict::Error, 500, 0.0);
+        broken.error_detail =
+            Some("Replay returned status 500; it was sent without sid (1)".into());
+        let broken = explain(&broken);
+        assert!(broken.contains("status 500") && broken.contains("without sid"));
         // A 3xx may be a redirect or a response with a refusal marker; the words claim neither alone.
         let redirected = explain(&row(MatrixVerdict::Enforced, 302, 0.0));
         assert!(redirected.contains("a redirect") && redirected.contains("refusal marker"));

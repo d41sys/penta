@@ -14,7 +14,7 @@ use domain::{BlobStore, EventBus, HeaderList, TrafficState, WorkspaceStore};
 use policy::{EgressPacer, PaceConfig, ScopePolicy};
 use proxy::active::{ActiveAuditConfig, AuditRequest, run_active_audit};
 use proxy::api_scan::{ApiScanOptions, run_api_scan};
-use proxy::authz::{AuthzConfig, AuthzIdentity, AuthzOriginal, check_authorization};
+use proxy::authz::{AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzSessions, check_authorization};
 use proxy::desync::{DesyncOptions, run_desync_scan};
 use proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
@@ -411,6 +411,7 @@ async fn authorization_check_says_history_failed() -> TestResult {
             headers: [("Cookie".to_string(), "sid=bob".to_string())].into(),
         }],
         None,
+        &AuthzSessions::default(),
         &AuthzConfig::default(),
         lab.ctx(),
         &AttackControl::default(),

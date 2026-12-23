@@ -4,6 +4,7 @@
 //! and optionally auto-check new proxied exchanges live.
 
 mod identities;
+mod live;
 mod matrix;
 mod options;
 
@@ -12,19 +13,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
-use domain::{
-    BlobStore, EventKind, HeaderList, TrafficRecord, TrafficTool, WorkspaceEvent, WorkspaceStore,
-};
+use domain::{BlobStore, HeaderList, TrafficRecord, TrafficTool, WorkspaceStore};
 use protect::{AgentVaultBroker, AuthRole};
 use proxy::authz::{
     AuthzConfig, AuthzIdentity, AuthzOriginal, AuthzResult, AuthzVariant, AuthzVerdict,
-    DEFAULT_SIMILARITY_THRESHOLD, check_authorization,
+    DEFAULT_SIMILARITY_THRESHOLD, SENT_WITHOUT, check_authorization,
 };
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::{ReplayError, ReplayRequest, decode_body_for_text};
 use serde::{Deserialize, Serialize};
 use weft::kit::{ContextMenuModel, Tone};
 use weft::{Act, Builtin, Color, ContextEvent, Cx, El, Proxy, Theme, col};
+
+pub(crate) use live::{LiveAuthz, follow as follow_live};
 
 use crate::App;
 use crate::host::{Host, record_url};
@@ -142,6 +143,8 @@ pub struct AuthzRunSummary {
     pub done: usize,
     pub tested: usize,
     pub errors: usize,
+    /// Checks not made because an identity had expired.
+    pub expired: usize,
     /// Why the run ended early: a request was sent that History could not record.
     pub error: Option<String>,
 }
@@ -162,6 +165,7 @@ pub enum VerdictFilter {
     Bypass,
     Enforced,
     Inconclusive,
+    Expired,
     Error,
 }
 
@@ -178,6 +182,8 @@ pub enum MatrixVerdict {
     Bypass,
     Enforced,
     Inconclusive,
+    /// The identity has no credential that is still good.
+    Expired,
     Error,
 }
 
@@ -188,6 +194,7 @@ impl MatrixVerdict {
             MatrixVerdict::Bypass => "Bypassed",
             MatrixVerdict::Enforced => "Enforced",
             MatrixVerdict::Inconclusive => "Unknown",
+            MatrixVerdict::Expired => "Expired",
             MatrixVerdict::Error => "Error",
         }
     }
@@ -196,15 +203,16 @@ impl MatrixVerdict {
         match self {
             MatrixVerdict::Bypass | MatrixVerdict::Error => t.colors.danger,
             MatrixVerdict::Enforced => t.colors.success,
-            MatrixVerdict::Inconclusive => t.colors.warning,
+            MatrixVerdict::Inconclusive | MatrixVerdict::Expired => t.colors.warning,
         }
     }
 
     fn rank(self) -> u8 {
         match self {
-            MatrixVerdict::Bypass => 3,
-            MatrixVerdict::Error => 2,
-            MatrixVerdict::Inconclusive => 1,
+            MatrixVerdict::Bypass => 4,
+            MatrixVerdict::Error => 3,
+            MatrixVerdict::Inconclusive => 2,
+            MatrixVerdict::Expired => 1,
             MatrixVerdict::Enforced => 0,
         }
     }
@@ -215,6 +223,7 @@ impl MatrixVerdict {
             VerdictFilter::Bypass => self == MatrixVerdict::Bypass,
             VerdictFilter::Enforced => self == MatrixVerdict::Enforced,
             VerdictFilter::Inconclusive => self == MatrixVerdict::Inconclusive,
+            VerdictFilter::Expired => self == MatrixVerdict::Expired,
             VerdictFilter::Error => self == MatrixVerdict::Error,
         }
     }
@@ -239,13 +248,19 @@ pub struct MatrixRow {
 }
 
 fn classify_variant(v: &AuthzVariant) -> MatrixVerdict {
-    if v.status == 0 || v.status >= 500 {
+    if v.verdict == AuthzVerdict::Expired {
+        MatrixVerdict::Expired
+    } else if v.traffic_id.is_none() {
+        // Not sent, and the note says why.
+        MatrixVerdict::Inconclusive
+    } else if v.status == 0 || v.status >= 500 {
         MatrixVerdict::Error
     } else {
         match v.verdict {
             AuthzVerdict::Bypassed => MatrixVerdict::Bypass,
             AuthzVerdict::Enforced => MatrixVerdict::Enforced,
             AuthzVerdict::Uncertain => MatrixVerdict::Inconclusive,
+            AuthzVerdict::Expired => MatrixVerdict::Expired,
         }
     }
 }
@@ -284,7 +299,7 @@ pub fn build_matrix_rows(results: &[AuthzResult], session_errors: &[MatrixRow]) 
                     "{}:{}:{}:{}",
                     res.checked_at_ms,
                     res.original_traffic_id.unwrap_or(0),
-                    v.traffic_id,
+                    v.traffic_id.unwrap_or(0),
                     v.identity
                 ),
                 method: res.method.clone(),
@@ -293,20 +308,30 @@ pub fn build_matrix_rows(results: &[AuthzResult], session_errors: &[MatrixRow]) 
                 original_status: res.original_status,
                 original_length: res.original_length,
                 identity: v.identity.clone(),
-                replay_traffic_id: Some(v.traffic_id),
+                replay_traffic_id: v.traffic_id,
                 replay_status: v.status,
                 replay_length: v.length,
                 similarity: v.similarity,
                 verdict,
                 checked_at_ms: res.checked_at_ms,
-                error_detail: (verdict == MatrixVerdict::Error)
-                    .then(|| format!("Replay returned status {}", v.status))
-                    .or_else(|| v.note.clone()),
+                error_detail: variant_detail(verdict, v),
             });
         }
     }
     rows.extend(session_errors.iter().cloned());
     rows
+}
+
+/// The note of a variant. An error says its status too, unless the note gives a reason.
+fn variant_detail(verdict: MatrixVerdict, v: &AuthzVariant) -> Option<String> {
+    let failed = || format!("Replay returned status {}", v.status);
+    match &v.note {
+        Some(note) if verdict == MatrixVerdict::Error && note.starts_with(SENT_WITHOUT) => {
+            Some(format!("{}; {note}", failed()))
+        }
+        Some(note) => Some(note.clone()),
+        None => (verdict == MatrixVerdict::Error).then(failed),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -315,6 +340,7 @@ pub struct VerdictCounts {
     pub bypass: usize,
     pub enforced: usize,
     pub inconclusive: usize,
+    pub expired: usize,
     pub error: usize,
 }
 
@@ -328,6 +354,7 @@ pub fn count_verdicts(rows: &[MatrixRow]) -> VerdictCounts {
             MatrixVerdict::Bypass => counts.bypass += 1,
             MatrixVerdict::Enforced => counts.enforced += 1,
             MatrixVerdict::Inconclusive => counts.inconclusive += 1,
+            MatrixVerdict::Expired => counts.expired += 1,
             MatrixVerdict::Error => counts.error += 1,
         }
     }
@@ -729,6 +756,11 @@ fn load_settings(store: &WorkspaceStore) -> AuthzSettings {
         .unwrap_or_default()
 }
 
+/// Whether the workspace was saved with live checks on.
+pub(crate) fn saved_live(store: &WorkspaceStore) -> bool {
+    load_settings(store).live
+}
+
 fn save_settings_kv(store: &WorkspaceStore, settings: &AuthzSettings) -> Result<(), String> {
     validate_settings(settings)?;
     let raw = serde_json::to_string(settings).map_err(|e| e.to_string())?;
@@ -880,16 +912,17 @@ fn resolve_identities(
     for ((_, value), handle) in typed.into_iter().zip(handles) {
         *value = handle;
     }
+    // A role with no stored secret (they last as long as the app runs) stays in the list with
+    // no header, so its checks read as expired instead of not happening.
     for role in &settings.vault_roles {
-        if let Some((name, handle)) = parse_auth_role(role)
-            .ok()
-            .and_then(|r| vault.role_header(r))
-        {
-            out.push(AuthzIdentity {
-                name: role.clone(),
-                headers: BTreeMap::from([(name, handle)]),
-            });
-        }
+        out.push(AuthzIdentity {
+            name: role.clone(),
+            headers: parse_auth_role(role)
+                .ok()
+                .and_then(|r| vault.role_header(r))
+                .into_iter()
+                .collect(),
+        });
     }
     Ok(out)
 }
@@ -910,10 +943,8 @@ impl Host {
     pub(crate) fn load_authz(&self) -> impl Future<Output = AuthzLoaded> + Send + 'static {
         let store = self.store.clone();
         let vault = self.vault.clone();
-        let authz_live = Arc::clone(&self.authz_live);
         async move {
             let settings = load_settings(&store);
-            authz_live.store(settings.live, Ordering::Relaxed);
             let results = load_results(&store);
             let stored_roles = list_stored_roles(&vault);
             AuthzLoaded {
@@ -930,12 +961,14 @@ impl Host {
     ) -> impl Future<Output = Result<AuthzSettings, String>> + Send + 'static {
         let store = self.store.clone();
         let vault = self.vault.clone();
-        let authz_live = Arc::clone(&self.authz_live);
+        let authz = Arc::clone(&self.authz);
         async move {
             // Retires the handles of identities this save changes or removes.
             resolve_identities(&vault, &settings)?;
             save_settings_kv(&store, &settings)?;
-            authz_live.store(settings.live, Ordering::Relaxed);
+            // Saving is how the operator says to try a refused identity again.
+            authz.sessions.forget();
+            authz.set(settings.live);
             Ok(settings)
         }
     }
@@ -945,12 +978,16 @@ impl Host {
         live: bool,
     ) -> impl Future<Output = Result<AuthzSettings, String>> + Send + 'static {
         let store = self.store.clone();
-        let authz_live = Arc::clone(&self.authz_live);
+        let authz = Arc::clone(&self.authz);
+        // Off takes hold at once, whether or not it can then be saved.
+        if !live {
+            authz.set(false);
+        }
         async move {
             let mut settings = load_settings(&store);
             settings.live = live;
             save_settings_kv(&store, &settings)?;
-            authz_live.store(live, Ordering::Relaxed);
+            authz.set(live);
             Ok(settings)
         }
     }
@@ -1007,9 +1044,12 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         let pacer = Arc::clone(&self.pacer);
         let vault = self.vault.clone();
+        let authz = Arc::clone(&self.authz);
         async move {
             let settings = load_settings(&store);
             let identities = resolve_identities(&vault, &settings)?;
+            // A run the operator asks for tries every identity again.
+            authz.sessions.forget();
             if identities.is_empty() && !settings.config.test_unauthenticated {
                 return Err(
                     "Add an identity, select a Vault role with a stored secret, or enable unauthenticated checks first."
@@ -1034,6 +1074,7 @@ impl Host {
                 done: 0,
                 tested: 0,
                 errors: 0,
+                expired: 0,
                 error: None,
             };
             if let Some(ref proxy) = ui {
@@ -1070,6 +1111,7 @@ impl Host {
                     },
                     &identities,
                     Some(&vault.for_operator()),
+                    &authz.sessions,
                     &settings.config,
                     ctx,
                     &control,
@@ -1092,7 +1134,13 @@ impl Host {
                 match outcome {
                     Ok(Some(result)) => {
                         store_result(&store, &result);
-                        summary.tested += 1;
+                        summary.tested +=
+                            usize::from(result.variants.iter().any(|v| v.traffic_id.is_some()));
+                        summary.expired += result
+                            .variants
+                            .iter()
+                            .filter(|v| v.verdict == AuthzVerdict::Expired)
+                            .count();
                         if let Some(ref proxy) = ui {
                             let snap = summary.clone();
                             proxy.send(move |app: &mut App, _| {
@@ -1138,68 +1186,6 @@ impl Host {
                 AuthzRunState::Finished
             };
             Ok(summary)
-        }
-    }
-
-    pub(crate) fn check_authz_live_exchange(
-        &self,
-        traffic_id: i64,
-    ) -> impl Future<Output = Result<Option<AuthzResult>, String>> + Send + 'static {
-        let store = self.store.clone();
-        let blobs = self.blobs.clone();
-        let bus = self.bus.clone();
-        let scope = Arc::clone(&self.scope);
-        let pacer = Arc::clone(&self.pacer);
-        let vault = self.vault.clone();
-        let authz_live = Arc::clone(&self.authz_live);
-        async move {
-            if !authz_live.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            let Some(record) = store.get_traffic_by_id(traffic_id).ok().flatten() else {
-                return Ok(None);
-            };
-            if record.tool != TrafficTool::Proxy || is_static(&record.path) {
-                return Ok(None);
-            }
-            let policy = scope.lock().await.for_operator();
-            if !policy.url_in_scope(&record_url(&record)) {
-                return Ok(None);
-            }
-            let settings = load_settings(&store);
-            let identities = resolve_identities(&vault, &settings)?;
-            if identities.is_empty() && !settings.config.test_unauthenticated {
-                return Ok(None);
-            }
-            let (request, status, body, id) = build_original(&blobs, record);
-            let pacer_snap = pacer.lock().await.clone();
-            let control = AttackControl::default();
-            let ctx = AttackContext {
-                policy: &policy,
-                pacer: &pacer_snap,
-                store: &store,
-                blobs: Some(&blobs),
-                bus: Some(&bus),
-            };
-            let result = check_authorization(
-                AuthzOriginal {
-                    request: &request,
-                    status,
-                    body: &body,
-                    traffic_id: Some(id),
-                },
-                &identities,
-                Some(&vault.for_operator()),
-                &settings.config,
-                ctx,
-                &control,
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-            if let Some(result) = &result {
-                store_result(&store, result);
-            }
-            Ok(result)
         }
     }
 }
@@ -1353,6 +1339,14 @@ impl State {
     }
 }
 
+/// Read the stored results again.
+fn reload(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.load_authz(), |app, _, loaded| {
+        app.authz.results = loaded.results;
+    });
+}
+
 pub fn opened(app: &mut App, _act: &mut Act) {
     if app.authz.loaded {
         return;
@@ -1374,25 +1368,17 @@ pub fn opened(app: &mut App, _act: &mut Act) {
     });
 }
 
-pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
-    if ev.kind != EventKind::TrafficExchangeCaptured {
-        return;
+/// Live checks came back on with the workspace. The status bar says so; with it hidden, a toast
+/// does.
+pub fn announce_live(app: &mut App) {
+    if !app.shell.appearance.status_bar && app.host.as_ref().is_some_and(|h| h.authz.is_on()) {
+        app.toast(Tone::Neutral, "Live authorization checks are running.");
     }
-    let Some(host) = app.host.clone() else { return };
-    if !host.authz_live.load(Ordering::Relaxed) {
-        return;
-    }
-    let Some(traffic_id) = ev.payload.get("traffic_id").and_then(|v| v.as_i64()) else {
-        return;
-    };
-    app.spawn(
-        host.check_authz_live_exchange(traffic_id),
-        |app, _, outcome| match outcome {
-            Ok(Some(result)) => app.authz.upsert_result(result),
-            Ok(None) => {}
-            Err(err) => app.toast(Tone::Danger, err),
-        },
-    );
+}
+
+/// The status bar's Stop.
+pub(crate) fn stop_live(app: &mut App) {
+    toggle_live(app, false);
 }
 
 fn toggle_live(app: &mut App, live: bool) {
@@ -1529,6 +1515,7 @@ fn start_batch_check(app: &mut App) {
                 let total = summary.total;
                 let stopped = summary.state == AuthzRunState::Stopped;
                 let failure = summary.error.clone();
+                let expired = summary.expired > 0;
                 app.authz.latest_run = Some(summary);
                 if let Some(err) = failure {
                     app.toast(Tone::Danger, err);
@@ -1539,7 +1526,7 @@ fn start_batch_check(app: &mut App) {
                 } else {
                     format!("Authorization batch finished ({tested}/{total} replayed).")
                 };
-                let tone = if stopped || tested < total {
+                let tone = if stopped || expired || tested < total {
                     Tone::Warning
                 } else {
                     Tone::Success
@@ -1753,6 +1740,7 @@ fn recorded(id: i64, method: &str, url: &str) -> Message {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use super::live::LiveNote;
     use super::*;
     use domain::TrafficScheme;
     use std::path::PathBuf;
@@ -1887,7 +1875,7 @@ mod tests {
                         length: 100,
                         similarity: 0.99,
                         verdict: AuthzVerdict::Bypassed,
-                        traffic_id: 11,
+                        traffic_id: Some(11),
                         note: None,
                     },
                     AuthzVariant {
@@ -1896,7 +1884,7 @@ mod tests {
                         length: 20,
                         similarity: 0.05,
                         verdict: AuthzVerdict::Enforced,
-                        traffic_id: 12,
+                        traffic_id: Some(12),
                         note: None,
                     },
                 ],
@@ -1915,7 +1903,7 @@ mod tests {
                         length: 40,
                         similarity: 0.45,
                         verdict: AuthzVerdict::Uncertain,
-                        traffic_id: 21,
+                        traffic_id: Some(21),
                         note: None,
                     },
                     AuthzVariant {
@@ -1924,7 +1912,7 @@ mod tests {
                         length: 10,
                         similarity: 0.0,
                         verdict: AuthzVerdict::Uncertain,
-                        traffic_id: 22,
+                        traffic_id: Some(22),
                         note: None,
                     },
                 ],
@@ -2004,7 +1992,6 @@ mod tests {
         host.save_authz_settings(settings.clone()).await.unwrap();
         // The saved form is the one earlier versions wrote, and it loads unchanged.
         assert_eq!(host.load_authz().await.settings, settings);
-        host.authz_live.store(true, Ordering::Relaxed);
         host.update_scope(vec![addr.to_string()], vec![], true)
             .await
             .unwrap();
@@ -2029,7 +2016,8 @@ mod tests {
             })
             .unwrap();
 
-        host.check_authz_live_exchange(id)
+        host.live_checker()
+            .check(id, &AttackControl::default())
             .await
             .unwrap()
             .expect("the exchange is checked");
@@ -2233,7 +2221,7 @@ mod tests {
             ..AuthzSettings::default()
         };
         host.save_authz_settings(settings.clone()).await.unwrap();
-        assert!(host.authz_live.load(Ordering::Relaxed));
+        assert!(host.authz.is_on());
 
         let loaded = host.load_authz().await;
         assert_eq!(loaded.settings, settings);
@@ -2286,12 +2274,455 @@ mod tests {
         assert_eq!(picked[0].path, "/api/orders/1");
 
         host.set_authz_live(false).await.unwrap();
-        assert!(!host.authz_live.load(Ordering::Relaxed));
+        assert!(!host.authz.is_on());
 
         tokio::task::spawn_blocking(move || drop(host))
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An upstream that reports what each request carried.
+    async fn upstream() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, wire) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        (addr, wire)
+    }
+
+    /// The owner's browser: one request through the proxy at `proxy`.
+    async fn browse(proxy: &str, target: std::net::SocketAddr, path: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        let request = format!(
+            "GET http://{target}{path} HTTP/1.1\r\nHost: {target}\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        sock.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
+    }
+
+    async fn next(wire: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), wire.recv())
+            .await
+            .expect("a request reaches the server")
+            .unwrap()
+    }
+
+    fn live_settings() -> AuthzSettings {
+        AuthzSettings {
+            config: AuthzConfig {
+                identities: vec![AuthzIdentity {
+                    name: "bob".to_string(),
+                    headers: BTreeMap::from([(
+                        "Authorization".to_string(),
+                        "Bearer resumedBob7Qm2".to_string(),
+                    )]),
+                }],
+                test_unauthenticated: false,
+                ..AuthzConfig::default()
+            },
+            vault_roles: vec!["user_b".to_string()],
+            live: true,
+            ..AuthzSettings::default()
+        }
+    }
+
+    async fn close(host: Host) {
+        // The host owns a runtime, which cannot be dropped from async code.
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+    }
+
+    async fn proxied(host: &Host, addr: std::net::SocketAddr) -> String {
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        browser_proxy(host).await
+    }
+
+    /// The host's proxy on a port that is free now.
+    async fn browser_proxy(host: &Host) -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        host.save_listener("127.0.0.1".to_string(), port)
+            .await
+            .unwrap();
+        host.start_proxy().await.unwrap()
+    }
+
+    /// Nobody opens the pane: a workspace saved with live checks on checks what its proxy
+    /// captures, until it is switched off, and a role whose secret did not survive the restart
+    /// is expired instead of being sent without one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reopened_workspace_with_live_checks_on_checks_what_the_proxy_captures() {
+        let (addr, mut wire) = upstream().await;
+        let dir = temp_workspace("resume");
+        let host = open_host(&dir).await;
+        host.save_authz_settings(live_settings()).await.unwrap();
+        close(host).await;
+
+        let host = open_host(&dir).await;
+        assert!(host.authz.is_on());
+        let mut notes = host.authz.subscribe();
+        let proxy = proxied(&host, addr).await;
+        browse(&proxy, addr, "/orders/1").await;
+        assert!(next(&mut wire).await.contains("Bearer owner"));
+        assert!(next(&mut wire).await.contains("Bearer resumedBob7Qm2"));
+        let LiveNote::Checked(result) = notes.recv().await.unwrap() else {
+            panic!("the exchange is checked");
+        };
+        let verdicts: Vec<_> = result
+            .variants
+            .iter()
+            .map(|v| (v.identity.as_str(), v.verdict))
+            .collect();
+        assert_eq!(
+            verdicts,
+            [
+                ("bob", AuthzVerdict::Bypassed),
+                ("user_b", AuthzVerdict::Expired)
+            ]
+        );
+        assert_eq!(load_results(&host.store), [*result]);
+
+        // Switched off, only the browser's own request goes out, now and after a reopen.
+        host.set_authz_live(false).await.unwrap();
+        browse(&proxy, addr, "/orders/2").await;
+        assert!(next(&mut wire).await.contains("Bearer owner"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), wire.recv())
+                .await
+                .is_err()
+        );
+        host.stop_proxy().await;
+        close(host).await;
+        let host = open_host(&dir).await;
+        assert!(!host.authz.is_on());
+        close(host).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With no scope declared the operator may browse anywhere, but nothing is replayed to it on
+    /// its own: the identities' credentials would go to whatever host was visited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_checks_replay_only_to_a_declared_scope() {
+        let (addr, mut wire) = upstream().await;
+        let dir = temp_workspace("unscoped");
+        let host = open_host(&dir).await;
+        host.save_authz_settings(live_settings()).await.unwrap();
+        let mut notes = host.authz.subscribe();
+        let proxy = browser_proxy(&host).await;
+        browse(&proxy, addr, "/orders/1").await;
+        assert!(next(&mut wire).await.contains("Bearer owner"));
+        let LiveNote::Warned(words) = notes.recv().await.unwrap() else {
+            panic!("the operator is told why nothing is checked");
+        };
+        assert!(words.contains("scope"), "{words}");
+        assert!(wire.try_recv().is_err());
+        host.stop_proxy().await;
+        close(host).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    type Held = (String, tokio::sync::oneshot::Sender<&'static str>);
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const REFUSES_TOKEN: &str = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    /// An upstream that reports each request and answers when the test says how.
+    async fn held_upstream() -> (
+        std::net::SocketAddr,
+        tokio::sync::mpsc::UnboundedReceiver<Held>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, wire) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let (reply, answer) = tokio::sync::oneshot::channel::<&'static str>();
+                    let _ = tx.send((String::from_utf8_lossy(&buf[..n]).into_owned(), reply));
+                    if let Ok(answer) = answer.await {
+                        let _ = sock.write_all(answer.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (addr, wire)
+    }
+
+    async fn held(wire: &mut tokio::sync::mpsc::UnboundedReceiver<Held>) -> Held {
+        tokio::time::timeout(std::time::Duration::from_secs(10), wire.recv())
+            .await
+            .expect("a request reaches the server")
+            .unwrap()
+    }
+
+    async fn quiet(wire: &mut tokio::sync::mpsc::UnboundedReceiver<Held>) {
+        let more = tokio::time::timeout(std::time::Duration::from_millis(300), wire.recv()).await;
+        assert!(more.is_err(), "{:?}", more.map(|m| m.map(|(r, _)| r)));
+    }
+
+    /// A workspace with `addr` in scope, these identities saved and no anonymous check.
+    async fn checking(
+        label: &str,
+        addr: std::net::SocketAddr,
+        identities: &[&str],
+        live: bool,
+    ) -> (PathBuf, Host, AuthzSettings) {
+        let dir = temp_workspace(label);
+        let host = open_host(&dir).await;
+        host.update_scope(vec![addr.to_string()], vec![], true)
+            .await
+            .unwrap();
+        let settings = AuthzSettings {
+            config: AuthzConfig {
+                identities: identities
+                    .iter()
+                    .map(|name| AuthzIdentity {
+                        name: (*name).to_string(),
+                        headers: BTreeMap::from([(
+                            "Authorization".to_string(),
+                            format!("Bearer {name}-token-7Qm2"),
+                        )]),
+                    })
+                    .collect(),
+                test_unauthenticated: false,
+                ..AuthzConfig::default()
+            },
+            live,
+            ..AuthzSettings::default()
+        };
+        host.save_authz_settings(settings.clone()).await.unwrap();
+        (dir, host, settings)
+    }
+
+    fn exchange(host: &Host, addr: std::net::SocketAddr, path: &str, tool: TrafficTool) -> i64 {
+        host.store
+            .record_traffic(&TrafficRecord {
+                timestamp_ms: 1,
+                method: "GET".into(),
+                host: addr.to_string(),
+                path: path.into(),
+                scheme: TrafficScheme::Http,
+                status_code: 200,
+                tool,
+                ..TrafficRecord::default()
+            })
+            .unwrap()
+    }
+
+    fn captured(host: &Host, id: i64) {
+        host.bus.publish_with_payload(
+            domain::Actor::System,
+            domain::EventKind::TrafficExchangeCaptured,
+            "captured",
+            serde_json::json!({ "traffic_id": id }),
+        );
+    }
+
+    /// Check exchange `id` as a live check would, answering every replay with `answer`; how
+    /// many were sent.
+    async fn live_check(
+        host: &Host,
+        id: i64,
+        wire: &mut tokio::sync::mpsc::UnboundedReceiver<Held>,
+        answer: &'static str,
+    ) -> usize {
+        let checker = host.live_checker();
+        let check =
+            tokio::spawn(
+                async move { checker.check(id, &AttackControl::default()).await.unwrap() },
+            );
+        let replies = tokio::spawn(async move { check.await.unwrap() });
+        tokio::pin!(replies);
+        let mut sent = 0;
+        loop {
+            tokio::select! {
+                Some((_, reply)) = wire.recv() => {
+                    sent += 1;
+                    reply.send(answer).unwrap();
+                }
+                result = &mut replies => {
+                    result.unwrap();
+                    return sent;
+                }
+            }
+        }
+    }
+
+    /// A refused identity is tried again after a Save that changed nothing, and by the next run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_identity_is_retried_after_a_save_or_a_run() {
+        let (addr, mut wire) = held_upstream().await;
+        let (dir, host, settings) = checking("retry", addr, &["bob"], false).await;
+        let id = exchange(&host, addr, "/orders/1", TrafficTool::Proxy);
+        assert_eq!(live_check(&host, id, &mut wire, REFUSES_TOKEN).await, 1);
+        assert_eq!(live_check(&host, id, &mut wire, OK).await, 0);
+        host.save_authz_settings(settings).await.unwrap();
+        assert_eq!(live_check(&host, id, &mut wire, REFUSES_TOKEN).await, 1);
+        assert_eq!(live_check(&host, id, &mut wire, OK).await, 0);
+
+        let run = tokio::spawn(host.run_authz_batch(
+            AuthzRunSpec {
+                traffic_ids: vec![id],
+                ..AuthzRunSpec::default()
+            },
+            Arc::new(AttackControl::default()),
+            None,
+        ));
+        let (_, reply) = held(&mut wire).await;
+        reply.send(OK).unwrap();
+        assert_eq!(run.await.unwrap().unwrap().tested, 1);
+        close(host).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Switching live checks off takes hold before anything is awaited, and ends the check that
+    /// is running: its next identity is not sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_live_checks_off_stops_the_check_that_is_running() {
+        let (addr, mut wire) = held_upstream().await;
+        let (dir, host, _) = checking("stop", addr, &["bob", "carol"], true).await;
+        captured(
+            &host,
+            exchange(&host, addr, "/orders/1", TrafficTool::Proxy),
+        );
+        let (first, reply) = held(&mut wire).await;
+        assert!(first.contains("bob-token"), "{first}");
+        let off = host.set_authz_live(false);
+        assert!(!host.authz.is_on());
+        off.await.unwrap();
+        reply.send(OK).unwrap();
+        quiet(&mut wire).await;
+        close(host).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What is never checked takes no place in the queue, however much of it there is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_traffic_does_not_crowd_proxied_requests_out_of_the_queue() {
+        let (addr, mut wire) = held_upstream().await;
+        let (dir, host, _) = checking("queue", addr, &["bob"], true).await;
+        let mut notes = host.authz.subscribe();
+        captured(
+            &host,
+            exchange(&host, addr, "/orders/1", TrafficTool::Proxy),
+        );
+        let (_, first) = held(&mut wire).await;
+        let other = [
+            exchange(&host, addr, "/orders/2", TrafficTool::Intruder),
+            exchange(&host, addr, "/orders/3", TrafficTool::Authz),
+            exchange(&host, addr, "/app.js", TrafficTool::Proxy),
+        ];
+        for id in other.iter().cycle().take(300) {
+            captured(&host, *id);
+        }
+        captured(
+            &host,
+            exchange(&host, addr, "/orders/4", TrafficTool::Proxy),
+        );
+        // Let the follower take in all of it while the first check still waits.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        first.send(OK).unwrap();
+        let (next, reply) = held(&mut wire).await;
+        assert!(next.contains("/orders/4"), "{next}");
+        reply.send(OK).unwrap();
+        for _ in 0..2 {
+            let note = tokio::time::timeout(std::time::Duration::from_secs(10), notes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(note, LiveNote::Checked(_)), "{note:?}");
+        }
+        close(host).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_that_was_not_sent_is_unknown_in_its_identity_column() {
+        let results = [AuthzResult {
+            original_traffic_id: Some(1),
+            method: "GET".to_string(),
+            url: "https://a.test/".to_string(),
+            original_status: 200,
+            original_length: 1,
+            checked_at_ms: 1,
+            variants: vec![AuthzVariant {
+                identity: "bob".to_string(),
+                status: 0,
+                length: 0,
+                similarity: 0.0,
+                verdict: AuthzVerdict::Uncertain,
+                traffic_id: None,
+                note: Some("it holds a credential".to_string()),
+            }],
+        }];
+        let rows = build_matrix_rows(&results, &[]);
+        assert_eq!(rows[0].verdict, MatrixVerdict::Inconclusive);
+        assert_eq!(
+            rows[0].error_detail.as_deref(),
+            Some("it holds a credential")
+        );
+    }
+
+    #[test]
+    fn an_expired_identity_reads_as_expired_and_keeps_its_column() {
+        let variant = AuthzVariant {
+            identity: "bob".to_string(),
+            status: 0,
+            length: 0,
+            similarity: 0.0,
+            verdict: AuthzVerdict::Expired,
+            traffic_id: None,
+            note: Some("its token has expired".to_string()),
+        };
+        let results = [AuthzResult {
+            original_traffic_id: Some(1),
+            method: "GET".to_string(),
+            url: "https://a.test/".to_string(),
+            original_status: 200,
+            original_length: 1,
+            checked_at_ms: 1,
+            variants: vec![variant],
+        }];
+        let rows = build_matrix_rows(&results, &[]);
+        assert_eq!(rows[0].verdict, MatrixVerdict::Expired);
+        assert_eq!(
+            rows[0].error_detail.as_deref(),
+            Some("its token has expired")
+        );
+        assert_eq!(count_verdicts(&rows).expired, 1);
+        assert_eq!(
+            filter_and_sort_rows(&rows, VerdictFilter::Expired, "", AuthzSort::Newest).len(),
+            1
+        );
     }
 
     #[test]

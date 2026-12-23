@@ -193,6 +193,73 @@ fn two_identities_one_bypassed_and_one_enforced() {
     drop(runtime);
 }
 
+/// An identity whose token has run out is not sent, and its cells say so.
+#[test]
+fn an_expired_identity_reads_as_expired_in_the_matrix() {
+    let (runtime, _lab, _port, folder) = prepare("authz_expired");
+    let file = folder.join("expired.weft");
+    // `{"alg":"none"}` over `{"exp":1}`.
+    std::fs::write(
+        &file,
+        "size 1280 800\na11y on\nsettle\nkey k cmd\ntick 100\nsettle\ntype Authorization\n\
+         tick 100\nkey Enter\ntick 200\nsettle\npress authz-add-identity\n\
+         focus authz-id-0-name:input\ntype Contractor\nfocus authz-id-0-token:input\n\
+         type Bearer eyJhbGciOiJub25lIn0.eyJleHAiOjF9.\npress authz-save-settings\ntick 200\n\
+         settle\npress authz-run-batch\ntick 1000\nsettle\npress authz-tab:0\ntick 200\n\
+         settle\nexpect authz-cell-5-0-words text = Expired\n\
+         press authz-cell-5-0\ntick 300\nsettle\n\
+         expect authz-chosen w > 100\n",
+    )
+    .unwrap();
+    let out = app(&folder)
+        .args(["--script"])
+        .arg(&file)
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "expired.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(runtime);
+}
+
+/// A workspace saved with live checks on says so in the status bar as soon as it opens, without
+/// the pane, and Stop there switches them off for good.
+#[test]
+fn live_checks_show_in_the_status_bar_and_stop_there() {
+    let (runtime, _lab, _port, folder) = prepare("authz_status");
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    store
+        .set_kv("authz_settings", r#"{"live":true}"#, T0)
+        .unwrap();
+    drop(store);
+    let file = folder.join("status.weft");
+    std::fs::write(
+        &file,
+        "size 1280 800\na11y on\nsettle\nexpect-missing shell-island-authz\n\
+         expect shell-footer-authz w > 40\npress shell-footer-authz-stop\ntick 200\nsettle\n\
+         expect-missing shell-footer-authz\n",
+    )
+    .unwrap();
+    let out = app(&folder)
+        .args(["--script"])
+        .arg(&file)
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "status.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&store.get_kv("authz_settings").unwrap().unwrap()).unwrap();
+    assert_eq!(saved["live"], false);
+    drop(runtime);
+}
+
 /// 40 requests and ten identities in a 900x600 window: the request columns stay, the header stays
 /// at its place while the rows scroll up and down, the identity columns scroll sideways under
 /// their names (a cell's words sit 8 px inside its column, as the header's do), and the tenth

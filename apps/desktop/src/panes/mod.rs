@@ -708,7 +708,6 @@ pub fn on_event(app: &mut App, act: &mut Act, ev: &WorkspaceEvent) {
     intercept::on_event(app, act, ev);
     sitemap::on_event(app, act, ev);
     websockets::on_event(app, act, ev);
-    authz::on_event(app, act, ev);
     collaborator::on_event(app, act, ev);
     dashboard::on_event(app, act, ev);
     findings::on_event(app, act, ev);
