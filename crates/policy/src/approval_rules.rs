@@ -506,10 +506,10 @@ fn matches_argv_prefix(program: &str, args: &[String], prefix_pattern: &str) -> 
     let Ok(prefix_cmds) = parse_shell_commands(prefix_pattern) else {
         return false;
     };
-    if prefix_cmds.len() != 1 {
+    // The command as written comes last, after what it runs (`trap cleanup EXIT`).
+    let Some(pcmd) = prefix_cmds.last() else {
         return false;
-    }
-    let pcmd = &prefix_cmds[0];
+    };
     if !program_matches_rule(program, &pcmd.program) {
         return false;
     }
@@ -813,6 +813,17 @@ mod tests {
             Some(ApprovalRuleAction::Deny)
         );
         assert!(evaluate_approval_rules("ls -la", &deny_rm).is_none());
+        // A rule for a command that runs another one still meets that command.
+        let deny_trap = vec![rule(
+            ApprovalMatchKind::ArgvPrefix,
+            "trap cleanup EXIT",
+            ApprovalRuleAction::Deny,
+        )];
+        assert_eq!(
+            evaluate_approval_rules("trap cleanup EXIT", &deny_trap).map(|m| m.action),
+            Some(ApprovalRuleAction::Deny)
+        );
+        assert!(evaluate_approval_rules("cleanup", &deny_trap).is_none());
         // Allow stays limited to one plain command.
         let allow_ls = vec![rule(
             ApprovalMatchKind::ArgvPrefix,

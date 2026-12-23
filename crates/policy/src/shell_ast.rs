@@ -122,6 +122,10 @@ struct ParsedShellAst {
     git_config_written: bool,
 }
 
+/// Words in front of a command that run it: `builtin` and `command`, and zsh's precommand
+/// modifiers `noglob`, `nocorrect` and `-`.
+const PREFIX_WORDS: &[&str] = &["builtin", "command", "noglob", "nocorrect", "-"];
+
 /// A program word the shell still expands at run time: a variable or command substitution,
 /// a glob, a brace expansion or `~user`. `[` and `[[` (the test command) are literal names.
 fn is_built_at_run_time(word: &str) -> bool {
@@ -1221,7 +1225,8 @@ fn visit_evaluated_arguments(
     visit_split_index(simple, ctx, depth)?;
     let builtin = words
         .iter()
-        .find(|w| !matches!(w.as_str(), "builtin" | "command" | "noglob") && !w.starts_with('-'))
+        // Assignments can stand between a prefix word and the builtin (`nocorrect X=1 let …`).
+        .find(|w| !PREFIX_WORDS.contains(&w.as_str()) && !w.starts_with('-') && !is_assignment(w))
         .map_or("", String::as_str);
     let takes_names = match builtin {
         // Only `-v` takes a name; the rest is text.
@@ -1933,6 +1938,21 @@ fn unwrap_and_push(words: &[String], ctx: &mut ParsedShellAst, depth: usize) -> 
         }
     }
 
+    // Unwrap `trap <script> <signal>...`.
+    if base == "trap" {
+        for script in &args {
+            let is_option = matches!(script.as_str(), "-" | "--" | "-l" | "-p" | "-P");
+            if !is_option && !script.trim().is_empty() {
+                parse_shell_ast_into(script, ctx, depth + 1)?;
+            }
+            // After an option, or an unquoted word the shell may expand to nothing, the next
+            // word is the script. A lone `-` resets the signal.
+            if script == "-" || !(script.starts_with('-') || is_built_at_run_time(script)) {
+                break;
+            }
+        }
+    }
+
     // Unwrap `su -c <script>` / `su --command <script>`
     if base == "su"
         && let Some(script) = extract_inline_flag_code(&args, &["-c", "--command"], &[])
@@ -2482,6 +2502,8 @@ fn changes_git_config(args: &[String]) -> bool {
 
 /// Environment variables that make git run another program or read other configuration.
 fn changes_what_git_runs(name: &str) -> bool {
+    // `NAME+=value` appends.
+    let name = name.strip_suffix('+').unwrap_or(name);
     name.starts_with("GIT_CONFIG")
         || matches!(
             name,
@@ -2674,6 +2696,7 @@ struct SkippedWrapper {
 /// `NAME=value` with a valid variable name.
 fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
+        let name = name.strip_suffix('+').unwrap_or(name);
         !name.is_empty()
             && !name.starts_with(|c: char| c.is_ascii_digit())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -2866,9 +2889,14 @@ fn wrapper_spec(base: &str, words: &[String]) -> Option<(usize, WrapperSpec)> {
             value: &["-i", "-o", "-e", "--input", "--output", "--error"],
             ..WrapperSpec::default()
         },
-        "nohup" | "builtin" => WrapperSpec::default(),
+        "nohup" => WrapperSpec::default(),
         "command" => WrapperSpec {
             flags: &["-p", "-v", "-V"],
+            ..WrapperSpec::default()
+        },
+        // Zsh reads assignments after `nocorrect`, then the command.
+        _ if PREFIX_WORDS.contains(&base) => WrapperSpec {
+            env_assignments: base == "nocorrect",
             ..WrapperSpec::default()
         },
         "setsid" => WrapperSpec {
@@ -3358,8 +3386,11 @@ fn decode_bash_word(raw: &str) -> String {
             if c == '"' {
                 in_double = false;
             } else if c == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
+                // Before any other character the backslash stays.
+                match chars.next() {
+                    Some('\n') | None => {}
+                    Some(next @ ('$' | '`' | '"' | '\\')) => out.push(next),
+                    Some(next) => out.extend(['\\', next]),
                 }
             } else {
                 out.push(c);
@@ -3370,10 +3401,12 @@ fn decode_bash_word(raw: &str) -> String {
             '\'' => in_single = true,
             '"' => in_double = true,
             '\\' => {
-                if let Some(next) = chars.next() {
+                if let Some(next) = chars.next().filter(|next| *next != '\n') {
                     out.push(next);
                 }
             }
+            // `$"…"` is a translated string: the `$` is no part of it.
+            '$' if chars.peek() == Some(&'"') => {}
             '$' if chars.peek() == Some(&'\'') => {
                 let _ = chars.next();
                 decode_ansi_c_escapes(&mut chars, &mut out);

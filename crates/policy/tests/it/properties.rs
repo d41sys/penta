@@ -429,6 +429,118 @@ fn commands_hidden_in_an_index_an_offset_or_let_are_checked() {
     }
 }
 
+/// `trap` keeps a command line to run later. Each denied form was seen to run in bash.
+#[test]
+fn the_command_given_to_trap_is_checked() {
+    for command in [
+        "trap 'rm -rf /etc' EXIT",
+        "trap \"rm -rf /etc\" INT TERM",
+        "trap rm\\ -rf\\ /etc 0",
+        "trap -- 'rm -rf /etc' EXIT",
+        "trap -- '-x; rm -rf /etc' EXIT",
+        "trap 'echo x; rm -rf /etc' DEBUG",
+        "builtin trap 'rm -rf /etc' EXIT",
+        "command trap -- 'rm -rf /etc' EXIT",
+        "bash -c \"trap 'rm -rf /etc' EXIT\"",
+        "f() { trap 'rm -rf /etc' RETURN; }; f",
+        "trap \"trap 'rm -rf /etc' EXIT\" INT",
+        "trap 'echo $(rm -rf /etc)' EXIT",
+        // An empty unquoted expansion disappears, and the next word is the command.
+        "trap $x 'rm -rf /etc' EXIT",
+        "trap $x -- 'rm -rf /etc' EXIT",
+        // So do brace and glob words that expand to nothing.
+        "trap {,} 'rm -rf /etc' EXIT",
+        "trap -- {,} 'rm -rf /etc' EXIT",
+        "trap {$x,} 'rm -rf /etc' EXIT",
+        "trap zz* 'rm -rf /etc' EXIT",
+        // Zsh runs the command behind these words.
+        "noglob trap 'rm -rf /etc' EXIT",
+        "nocorrect trap 'rm -rf /etc' EXIT",
+        "noglob rm -rf /etc",
+        "nocorrect rm -rf /etc",
+        "- rm -rf /etc",
+        "- trap 'rm -rf /etc' EXIT",
+        "noglob - rm -rf /etc",
+        // Zsh reads assignments after `nocorrect`, then the command.
+        "nocorrect X=1 rm -rf /etc",
+        "nocorrect X+=1 rm -rf /etc",
+        "nocorrect X=(1) rm -rf /etc",
+        "nocorrect X=1 trap 'rm -rf /etc' EXIT",
+        "nocorrect X=1 noglob rm -rf /etc",
+        "env X+=1 rm -rf /etc",
+        "sudo X+=1 rm -rf /etc",
+        // The builtin behind the prefix still evaluates an array index.
+        "nocorrect let 'a[$(rm -rf /etc)]=1'",
+        "nocorrect printf -v 'a[$(rm -rf /etc)]' 1",
+        "echo 1 | nocorrect read 'a[$(rm -rf /etc)]'",
+        "nocorrect declare 'a[$(rm -rf /etc)]=1'",
+        "nocorrect X=1 let 'a[$(rm -rf /etc)]=1'",
+        "- let 'a[$(rm -rf /etc)]=1'",
+        // Zsh takes a script that starts with a dash.
+        "trap '-x; rm -rf /etc' EXIT",
+        // How a double-quoted word is read, for `bash -c` as well.
+        "trap \"echo \\' ; rm -rf /etc ; echo \\'\" EXIT",
+        "bash -c \"echo \\' ; rm -rf /etc ; echo \\'\"",
+        "trap $\"rm -rf /etc\" EXIT",
+        "$\"rm\" -rf /etc",
+        "\"r\\\nm\" -rf /etc",
+    ] {
+        assert!(is_deny(&evaluate_shell_command(command)), "{command}");
+    }
+    let nmap = "trap 'nmap -sS 10.0.0.1' EXIT";
+    assert!(matches!(
+        evaluate_shell_command(nmap),
+        PolicyDecision::RequireApproval { .. }
+    ));
+    assert!(is_deny(&evaluate_shell_command_with_policy(
+        nmap,
+        &locked_policy()
+    )));
+    for command in [
+        "trap 'echo bye' EXIT",
+        "trap - EXIT INT",
+        "trap '' INT",
+        "trap",
+        "trap -p EXIT",
+        "trap -l",
+        "trap 'kill $pid 2>/dev/null; exit 1' INT TERM",
+        "trap cleanup EXIT",
+        "trap 'rm -f *.log' EXIT",
+        "noglob echo *",
+        "nocorrect X=1 echo hi",
+        "trap \"echo it\\'s done\" EXIT",
+        "grep \"a\\.b$\" f",
+        "echo trap 'rm -rf /etc' EXIT",
+    ] {
+        assert_eq!(
+            evaluate_shell_command(command),
+            PolicyDecision::Allow,
+            "{command}"
+        );
+    }
+    for append in ["GIT_SSH+=x git fetch", "export GIT_SSH+=x; git fetch"] {
+        assert!(
+            is_deny(&evaluate_shell_command_with_policy(
+                append,
+                &locked_policy()
+            )),
+            "{append}"
+        );
+    }
+    // The same answer as the command on its own.
+    for clean in ["rm -rf \"$tmp\"", "rm -f *.log"] {
+        let trapped = format!("trap '{clean}' EXIT");
+        assert_eq!(
+            evaluate_shell_command(&trapped),
+            evaluate_shell_command(clean)
+        );
+        assert_eq!(
+            evaluate_shell_command_with_policy(&trapped, &locked_policy()),
+            evaluate_shell_command_with_policy(clean, &locked_policy())
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn denied_command_stays_denied_when_respelled_wrapped_and_composed(
