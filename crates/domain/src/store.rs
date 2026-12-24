@@ -2027,6 +2027,16 @@ impl WorkspaceStore {
         Ok(())
     }
 
+    /// Whether the proof gate alone dismissed the finding: a proof of it did not hold, and
+    /// nobody has judged it since.
+    pub fn dismissed_by_gate(&self, finding_id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        is_dismissed_by_gate(&conn, finding_id)
+    }
+
     /// Atomically deduplicate and persist a finding using an explicit canonical `fingerprint`
     /// inside a `BEGIN IMMEDIATE` transaction.
     ///
@@ -2034,7 +2044,8 @@ impl WorkspaceStore {
     /// parent finding row exists, mutable fields on the existing finding are merged in place
     /// (elevating severity/status when higher and updating `summary`, `poc_script`, `traffic_id`,
     /// and triage `updated_at_ms`) without wiping `fingerprint` or creating a duplicate row,
-    /// returning `(existing_id, true)`.
+    /// returning `(existing_id, true)`. One only the proof gate dismissed is reopened with the
+    /// new report's text instead, keeping why it was dismissed as its note.
     ///
     /// Otherwise inserts (or updates by primary key) the finding, records `fingerprint` in
     /// `finding_triage` when non-empty, and returns `(finding.id.clone(), false)`.
@@ -2058,16 +2069,26 @@ impl WorkspaceStore {
         if !fp.is_empty() {
             let existing: Option<FindingRecord> = tx
                 .query_row(
-                    "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
-                     FROM finding_triage ft
-                     JOIN findings f ON f.id = ft.finding_id
-                     WHERE ft.fingerprint = ?1
-                     LIMIT 1",
+                    &format!(
+                        "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
+                         FROM finding_triage ft
+                         JOIN findings f ON f.id = ft.finding_id
+                         WHERE ft.fingerprint = ?1
+                         ORDER BY {DISMISSED_BY_GATE}, f.created_at_ms, f.id
+                         LIMIT 1"
+                    ),
                     params![fp],
                     map_finding_row,
                 )
                 .optional()?;
 
+            if let Some(cur) = &existing
+                && is_dismissed_by_gate(&tx, &cur.id)?
+            {
+                reopen_dismissed(&tx, &cur.id, finding)?;
+                tx.commit()?;
+                return Ok((cur.id.clone(), true));
+            }
             if let Some(cur) = existing {
                 let merged_severity =
                     if severity_rank(&finding.severity) > severity_rank(&cur.severity) {
@@ -3134,6 +3155,8 @@ impl WorkspaceStore {
         Ok(out)
     }
 
+    /// The finding with this fingerprint. One the proof gate dismissed comes last: a failed
+    /// proof of an open finding is stored beside it under the same fingerprint.
     pub fn find_finding_by_fingerprint(&self, fp: &str) -> Result<Option<String>, StoreError> {
         let conn = self
             .conn
@@ -3141,7 +3164,13 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = conn
             .query_row(
-                "SELECT finding_id FROM finding_triage WHERE fingerprint = ?1 LIMIT 1",
+                &format!(
+                    "SELECT ft.finding_id FROM finding_triage ft
+                     LEFT JOIN findings f ON f.id = ft.finding_id
+                     WHERE ft.fingerprint = ?1
+                     ORDER BY COALESCE({DISMISSED_BY_GATE}, 0), f.created_at_ms, ft.finding_id
+                     LIMIT 1"
+                ),
                 params![fp],
                 |row| row.get::<_, String>(0),
             )
@@ -5644,6 +5673,54 @@ fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBina
         report_json: row.get(10)?,
         yara_rule: row.get(11)?,
     })
+}
+
+/// SQL for a finding `f` with triage row `ft` that the proof gate dismissed and nobody has
+/// judged since. Only the gate writes the status `dismissed`.
+const DISMISSED_BY_GATE: &str =
+    "(f.status = 'dismissed' AND f.lane = 'refuted' AND ft.triage_status = 'pending')";
+
+fn is_dismissed_by_gate(conn: &Connection, finding_id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM findings f JOIN finding_triage ft ON ft.finding_id = f.id
+             WHERE f.id = ?1 AND {DISMISSED_BY_GATE})"
+        ),
+        params![finding_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Make the dismissed finding `id` the one `report` tells of. The CVSS vector of the failed proof
+/// goes, since the report brings its own severity.
+fn reopen_dismissed(conn: &Connection, id: &str, report: &FindingRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE findings SET title = ?2, severity = ?3, status = ?4, lane = 'candidate',
+             asset_id = COALESCE(?5, asset_id), traffic_id = COALESCE(?6, traffic_id),
+             summary = ?7, poc_script = ?8
+         WHERE id = ?1",
+        params![
+            id,
+            report.title,
+            report.severity,
+            report.status,
+            report.asset_id,
+            report.traffic_id,
+            report.summary,
+            report.poc_script,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE finding_triage SET updated_at_ms = ?2, poe_level = 'L1',
+             verification_note = 'Reported again after a proof did not hold. ' || verification_note
+         WHERE finding_id = ?1",
+        params![id, report.created_at_ms.max(current_epoch_ms())],
+    )?;
+    conn.execute(
+        "DELETE FROM finding_cvss4 WHERE finding_id = ?1",
+        params![id],
+    )?;
+    Ok(())
 }
 
 fn finding_status_rank(status: &str) -> u8 {

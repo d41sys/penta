@@ -1987,6 +1987,9 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
     let id = format!("scan-{}", fingerprint.chars().take(16).collect::<String>());
     let title = format!("{} in `{}`", issue.title, issue.insertion_point.name);
     let lead_title = format!("{SQL_LEAD_TITLE} in `{}`", issue.insertion_point.name);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     // Every SQL check has the same class: a lead and the injection it turns out to be are one
     // finding, which keeps the first title unless told.
     let known = ctx
@@ -1995,6 +1998,15 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         .ok()
         .flatten()
         .and_then(|id| ctx.store.get_finding(&id).ok().flatten());
+    // What an agent or a proof wrote stays as it is, and so does a severity set on it: the scan
+    // only adds its evidence. One that nobody but the proof gate dismissed is reopened below.
+    if let Some(known) = &known
+        && (!known.id.starts_with("scan-") || known.status == "verified")
+        && !ctx.store.dismissed_by_gate(&known.id).ok()?
+    {
+        let stored = attach_evidence(ctx.store, &known.id, issue, now_ms);
+        return Some((known.id.clone(), stored));
+    }
     let known_is_lead = known
         .as_ref()
         .is_some_and(|known| known.title == lead_title);
@@ -2035,9 +2047,7 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         traffic_id: issue.proof(),
         summary,
         poc_script: None,
-        created_at_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+        created_at_ms: now_ms,
     };
     let (id, _) = ctx
         .store
@@ -2055,7 +2065,7 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
     } else {
         Ok(())
     };
-    let stored = attach_evidence(ctx.store, &id, issue, record.created_at_ms).and(retitled);
+    let stored = attach_evidence(ctx.store, &id, issue, now_ms).and(retitled);
     Some((id, stored))
 }
 

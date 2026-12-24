@@ -1430,16 +1430,20 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         poc_script: None,
         created_at_ms: now_ms(),
     };
-    // A finding this report matches is never rewritten, whatever its status: the caller's text
-    // and severity must not replace a triaged or verified finding's. The new evidence is
-    // attached to it instead.
+    // A finding this report matches is not rewritten: the caller's text and severity must not
+    // replace a triaged or verified finding's. The new evidence is attached to it instead. Only
+    // one that nobody but the proof gate dismissed is reopened as this report.
     let existing = ctx
         .store
         .find_finding_by_fingerprint(&place.fingerprint)
         .map_err(|e| e.to_string())?;
+    let dismissed_by_gate = match &existing {
+        Some(id) => ctx.store.dismissed_by_gate(id).map_err(|e| e.to_string())?,
+        None => false,
+    };
     let (finding_id, deduplicated) = match existing {
-        Some(id) => (id, true),
-        None => ctx
+        Some(id) if !dismissed_by_gate => (id, true),
+        _ => ctx
             .store
             .upsert_finding_dedup_with_fingerprint(&record, &place.fingerprint)
             .map_err(|e| e.to_string())?,
