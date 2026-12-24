@@ -118,7 +118,10 @@ fn oracle(code: &str) -> SqlErrorKind {
 /// Whether the error is MySQL's 1139, of a bound `REGEXP` pattern it cannot read. It comes with the
 /// state of a syntax error.
 fn names_a_bad_regexp(body: &str) -> bool {
-    body.to_ascii_lowercase().contains("' from regexp")
+    // The page may have escaped the quotes around the reason.
+    let body = body.to_ascii_lowercase();
+    body.split_once("got error")
+        .is_some_and(|(_, rest)| rest.contains("from regexp"))
 }
 
 /// The most telling database error in `body` that `baseline` does not show, with its text.
@@ -202,6 +205,10 @@ mod tests {
             ),
             (
                 "SQL state [42000]; error code [1139]; Got error 'nothing to repeat' from regexp",
+                Some(Conversion),
+            ),
+            (
+                "SQLSTATE[42000]: 1139 Got error &#039;nothing to repeat&#039; from regexp",
                 Some(Conversion),
             ),
             (

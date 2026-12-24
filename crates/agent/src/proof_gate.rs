@@ -478,12 +478,10 @@ async fn submit_finding_in(
             .map(|t| t.fingerprint),
         None => None,
     };
-    // What only the gate dismissed may be written over; the rest is somebody's.
-    let taken = existing.is_some() && !ctx.store.dismissed_by_gate(&draft.id)?;
-    let dismissed_id = if taken {
-        format!("{}-dismissed-{}", draft.id, ctx.now_ms)
-    } else {
-        draft.id.clone()
+    // What only the gate dismissed may be written over; the rest is somebody's. Asked when it is
+    // needed: a person may judge the finding while its proof runs.
+    let taken = || -> Result<bool, StoreError> {
+        Ok(existing.is_some() && !ctx.store.dismissed_by_gate(&draft.id)?)
     };
     let dismiss = |reason: DismissalReason, level: ProofLevel, report: Option<ProofReport>| {
         let mut finding = record(
@@ -495,7 +493,9 @@ async fn submit_finding_in(
             None,
             ctx.now_ms,
         );
-        finding.id.clone_from(&dismissed_id);
+        if taken()? {
+            finding.id = format!("{}-dismissed-{}", draft.id, ctx.now_ms);
+        }
         store_dismissed(ctx, &fp, &finding, &score.vector, &reason, level).map(|()| {
             GateOutcome::Dismissed {
                 finding,
@@ -533,9 +533,11 @@ async fn submit_finding_in(
         return Ok(dismiss(reason, ProofLevel::L1Claim, None)?);
     }
 
-    let id_in_use = taken && existing_fingerprint.as_deref() != Some(fp.as_str());
+    let id_in_use = || -> Result<bool, StoreError> {
+        Ok(taken()? && existing_fingerprint.as_deref() != Some(fp.as_str()))
+    };
     let hold_open = |note: &'static str| {
-        if id_in_use {
+        if id_in_use()? {
             return Err(GateError::IdInUse(draft.id.clone()));
         }
         if let Some(finding) = &existing
@@ -581,7 +583,7 @@ async fn submit_finding_in(
     if let Some(needed) = needed.filter(|needed| !needed.shown_by(&report)) {
         return hold_open(needed.note());
     }
-    if id_in_use {
+    if id_in_use()? {
         return Err(GateError::IdInUse(draft.id.clone()));
     }
 

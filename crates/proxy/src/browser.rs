@@ -1189,7 +1189,16 @@ pub async fn browser_crawl(
                 .visit_tainted(&target_url, &taint, page_timeout, &mut on_event)
                 .await
             {
-                on_event(BrowserCrawlEvent::Error { url, message });
+                on_event(BrowserCrawlEvent::Error {
+                    url,
+                    message: format!(
+                        "the crawl ended here: the browser could not be reset after a second \
+                         visit: {message}"
+                    ),
+                });
+                // The page may still be open and tainted: what it sends is not the crawl's.
+                crawl.tainted = true;
+                break;
             }
         }
     }
@@ -1312,7 +1321,9 @@ impl Crawl<'_> {
         Some(taint)
     }
 
-    /// Visit the page again with its storage and cookie reads tainted.
+    /// Visit the page again with its storage and cookie reads tainted, then put back the hooks
+    /// and the speed of an ordinary visit. An error means they could not be: a later page would be
+    /// tainted too, and what it sends recorded.
     async fn visit_tainted(
         &mut self,
         url: &str,
@@ -1320,10 +1331,31 @@ impl Crawl<'_> {
         timeout: Duration,
         on_event: &mut impl FnMut(BrowserCrawlEvent),
     ) -> Result<(), String> {
+        // One that timed out may still arrive, and be in every later page.
         self.install_hooks(taint).await.map_err(|e| e.to_string())?;
+        if let Err(message) = self.load_tainted(url, timeout, on_event).await {
+            on_event(BrowserCrawlEvent::Error {
+                url: self.current_page.clone(),
+                message,
+            });
+        }
+        let paced = self.set_latency(Duration::ZERO).await;
+        let hooked = self
+            .install_hooks(&Value::Null)
+            .await
+            .map_err(|e| e.to_string());
+        paced.and(hooked)
+    }
+
+    async fn load_tainted(
+        &mut self,
+        url: &str,
+        timeout: Duration,
+        on_event: &mut impl FnMut(BrowserCrawlEvent),
+    ) -> Result<(), String> {
+        self.set_latency(TAINTED_LATENCY).await?;
         // With the planted fragment again the browser would only scroll, not load the page.
         let url = url.split('#').next().unwrap_or(url);
-        self.set_latency(TAINTED_LATENCY).await?;
         self.tainted = true;
         self.tainted_loads = 0;
         let visited = self.navigate(url, timeout, on_event).await;
@@ -1347,10 +1379,6 @@ impl Crawl<'_> {
             }
         }
         self.tainted = false;
-        self.set_latency(Duration::ZERO).await?;
-        self.install_hooks(&Value::Null)
-            .await
-            .map_err(|e| e.to_string())?;
         visited
     }
 
