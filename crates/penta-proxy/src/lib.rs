@@ -26,6 +26,7 @@ pub mod session;
 pub mod socks5;
 pub mod suite;
 pub mod templates;
+pub mod tls_profile;
 pub mod websocket;
 pub mod ws_workbench;
 
@@ -137,8 +138,8 @@ pub use rewrite::{
 };
 pub use sequencer::{EntropyReport, analyze_token_samples};
 pub use session::{
-    AuthMacroOutcome, build_cookie_header_for_url, execute_auth_macro, extract_macro_token,
-    parse_set_cookie,
+    AuthMacroOutcome, SessionClientProfile, build_cookie_header_for_url, execute_auth_macro,
+    execute_auth_macro_with_profile, extract_macro_token, parse_set_cookie,
 };
 pub use socks5::{
     DEFAULT_SOCKS5_CONNECT_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
@@ -156,6 +157,13 @@ pub use suite::{
 pub use templates::{
     AuditTemplate, TemplateEvalResult, TemplateMatcher, evaluate_yaml_template,
     parse_yaml_template, sample_audit_template_yaml,
+};
+pub use tls_profile::{
+    BrowserTlsProfile, MAX_CLIENT_HELLO_BYTES, ParsedClientHello, PinnedTlsConnection,
+    PinnedTlsConnector, TlsCipherSuite, TlsFingerprintReport, TlsKxGroup, TlsProfileError,
+    TlsProfileSpec, TlsProtocolVersion, capture_wire_client_hello, fingerprint_client_hello,
+    inspect_client_hello_bytes, inspect_profile_client_hello, inspect_spec_client_hello, is_grease,
+    parse_client_hello,
 };
 pub use websocket::{
     DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES, ParsedWsFrame, WsDecodeError,
