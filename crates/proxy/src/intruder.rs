@@ -1702,6 +1702,23 @@ async fn send_one_keeping(
     (row, Some(resp))
 }
 
+/// The `Host` a template takes when its target moves from the origin `old` to `new` (both
+/// `scheme://host[:port]`); `None` when `value` did not name `old`.
+#[must_use]
+pub fn retargeted_host(value: &str, old: &str, new: &str) -> Option<String> {
+    let bare = |scheme: &str, authority: &str| {
+        let default = if scheme == "https" { ":443" } else { ":80" };
+        authority
+            .strip_suffix(default)
+            .unwrap_or(authority)
+            .to_ascii_lowercase()
+    };
+    let (old_scheme, old_authority) = old.split_once("://")?;
+    let (new_scheme, new_authority) = new.split_once("://")?;
+    (bare(old_scheme, value.trim()) == bare(old_scheme, old_authority))
+        .then(|| bare(new_scheme, new_authority))
+}
+
 /// Run an authorized attack: every request is scope-checked, paced by the workspace egress
 /// pacer plus the attack's resource pool, and recorded as Intruder traffic. `on_row` sees each
 /// row as it completes (out of order when `pool.concurrency > 1`); the result is sorted.

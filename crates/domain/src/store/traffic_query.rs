@@ -493,6 +493,9 @@ impl WorkspaceStore {
         };
         // Whether each row is kept; a row without an entry could not be decided.
         let mut verdicts: HashMap<i64, bool> = HashMap::with_capacity(ordered.len());
+        // What the bodies say does not change between pages or captures, so each row is read
+        // once per query. The row's own columns say when an answer is out of date.
+        let asked = hash_of(&format!("{:?}{:?}", filter.search, filter.expression));
         // Rows whose bodies are read from the blobs, after the database is let go.
         let mut pending: Vec<(i64, i64)> = Vec::new();
         if search.is_some() || needs_text {
@@ -531,7 +534,31 @@ impl WorkspaceStore {
             let Some(&fields) = candidates.get(&id) else {
                 continue;
             };
-            if let Some(keep) = self.verdict_on_bodies(&judge, fields, rowid)? {
+            let key = (asked, id);
+            let columns = hash_of(fields);
+            let known = self
+                .body_verdicts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(seen, _)| *seen == columns)
+                .map(|(_, verdict)| *verdict);
+            let verdict = match known {
+                Some(verdict) => verdict,
+                None => {
+                    let verdict = self.verdict_on_bodies(&judge, fields, rowid)?;
+                    let mut cache = self
+                        .body_verdicts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.len() >= MAX_BODY_VERDICTS {
+                        cache.clear();
+                    }
+                    cache.insert(key, (columns, verdict));
+                    verdict
+                }
+            };
+            if let Some(keep) = verdict {
                 verdicts.insert(id, keep);
             }
         }
@@ -570,6 +597,28 @@ impl WorkspaceStore {
     }
 }
 
+/// Body verdicts kept before the cache starts again.
+const MAX_BODY_VERDICTS: usize = 200_000;
+
+fn hash_of<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+}
+
+/// Whether the headers name a body of pixels, glyphs or sound, which holds no text to search.
+fn is_media(headers_json: &str) -> bool {
+    let content_type = crate::HeaderList::from_json(headers_json)
+        .ok()
+        .and_then(|h| h.get("content-type").map(str::to_ascii_lowercase));
+    content_type.is_some_and(|t| {
+        let t = t.trim_start();
+        t.starts_with("image/") && !t.starts_with("image/svg")
+            || ["font/", "audio/", "video/"]
+                .iter()
+                .any(|kind| t.starts_with(kind))
+    })
+}
+
 /// The shortest text `truncate_fts_body` leaves of a longer body (it backs off to a
 /// character boundary), so a body text this long may be only the start.
 const INDEXED_TEXT_CUT: usize = 65_533;
@@ -598,13 +647,16 @@ impl<'a> Texts<'a> {
             })
         };
         let (req_body, resp_body) = (text(6)?, text(7)?);
+        let (req_headers, resp_headers) = (text(4)?, text(5)?);
+        // A media body the index took no text from is left out of the search, not unread.
+        let media = |body: &str, headers: &str| body.is_empty() && is_media(headers);
         Ok(Self {
-            req_headers: text(4)?,
-            resp_headers: text(5)?,
+            req_headers,
+            resp_headers,
             req_body,
             resp_body,
-            req_partial: r.req_body_partial(req_body),
-            resp_partial: r.resp_body_partial(resp_body),
+            req_partial: r.req_body_partial(req_body) && !media(req_body, req_headers),
+            resp_partial: r.resp_body_partial(resp_body) && !media(resp_body, resp_headers),
         })
     }
 }
@@ -673,6 +725,7 @@ fn row_url(r: &RowFields) -> String {
 }
 
 /// Exchange columns a filter expression can read.
+#[derive(Hash)]
 struct RowFields {
     id: i64,
     method: String,
@@ -725,23 +778,26 @@ impl WorkspaceStore {
         rowid: i64,
     ) -> Result<Option<bool>, StoreError> {
         // The database is held only while the indexed texts are copied.
-        let indexed: Option<[String; 4]> = {
+        let indexed: Option<([String; 4], bool, bool)> = {
             let conn = self
                 .conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             conn.query_row(
                 "SELECT traffic_id, method, host, path, req_headers, resp_headers, req_body_text, resp_body_text
-                 FROM traffic_fts WHERE rowid = ?1",
-                [rowid],
+                 FROM traffic_fts WHERE rowid = ?1 AND traffic_id = ?2",
+                [rowid, r.id],
                 |row| {
                     let t = Texts::of(row, r)?;
-                    Ok([t.req_headers, t.resp_headers, t.req_body, t.resp_body].map(String::from))
+                    let texts = [t.req_headers, t.resp_headers, t.req_body, t.resp_body];
+                    Ok((texts.map(String::from), t.req_partial, t.resp_partial))
                 },
             )
             .optional()?
         };
-        let Some([req_headers, resp_headers, req_indexed, resp_indexed]) = indexed else {
+        let Some(([req_headers, resp_headers, req_indexed, resp_indexed], req_cut, resp_cut)) =
+            indexed
+        else {
             return Ok(None);
         };
         let read = |hash: &Option<String>, headers: &str| -> Option<Vec<u8>> {
@@ -750,12 +806,8 @@ impl WorkspaceStore {
                 .and_then(|h| h.get_joined("content-encoding"));
             (self.body_reader.as_ref()?)(hash.as_deref()?, encoding.as_deref())
         };
-        let req_whole = r
-            .req_body_partial(&req_indexed)
-            .then(|| read(&r.req_blob, &req_headers));
-        let resp_whole = r
-            .resp_body_partial(&resp_indexed)
-            .then(|| read(&r.resp_blob, &resp_headers));
+        let req_whole = req_cut.then(|| read(&r.req_blob, &req_headers));
+        let resp_whole = resp_cut.then(|| read(&r.resp_blob, &resp_headers));
         let search_hit = judge.search.map(|(pattern, _)| {
             [&req_whole, &resp_whole]
                 .into_iter()
@@ -2583,6 +2635,42 @@ mod whole_body_tests {
         ] {
             assert_eq!(filtered(&store, miss)?.total, 0, "{miss}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_reads_each_body_once_and_no_media() -> TestResult {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        let store = WorkspaceStore::open_in_memory()?.with_body_reader(Arc::new(move |_, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(b"needle".to_vec())
+        }));
+        long_exchange(&store, "/big", "big")?;
+        for (path, content_type) in [("/logo", "image/png"), ("/font", "font/woff2")] {
+            store.record_traffic_timed(
+                &TrafficRecord {
+                    method: "GET".into(),
+                    host: "app.test".into(),
+                    path: path.into(),
+                    status_code: 200,
+                    response_blob_hash: Some(path.into()),
+                    response_headers_json: format!(r#"[["Content-Type","{content_type}"]]"#),
+                    request_headers_json: "[]".into(),
+                    ..TrafficRecord::default()
+                },
+                "",
+                "",
+                None,
+            )?;
+        }
+        for _ in 0..3 {
+            let found = search(&store, "needle", false)?;
+            assert_eq!((found.total, found.unread), (1, 0));
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(search(&store, "other", false)?.total, 0);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
         Ok(())
     }
 }

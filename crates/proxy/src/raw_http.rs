@@ -15,7 +15,8 @@ use tokio::net::TcpStream;
 use url::Url;
 
 use crate::egress::{
-    ProxyPipelineControls, evaluate_typed_url, typed_request_target, validate_request_target_path,
+    ProxyPipelineControls, evaluate_typed_url, typed_request_target, validate_header_list,
+    validate_request_target_path,
 };
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::replay::{HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse};
@@ -147,7 +148,13 @@ pub(crate) fn serialize_request(
     target: &RawTarget,
 ) -> Result<Vec<u8>, ReplayError> {
     let path = typed_request_target(&req.url);
-    validate_request_target_path(&path).map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e))?;
+    // `req` holds any secret the vault filled in, so no error here repeats what it says.
+    validate_request_target_path(&path)
+        .map_err(|e| ReplayError::InvalidUrl("(not shown)".to_string(), e))?;
+    if hyper::Method::from_bytes(req.method.as_bytes()).is_err() {
+        return Err(ReplayError::Transport("invalid HTTP method".to_string()));
+    }
+    validate_header_list(&req.headers).map_err(ReplayError::Transport)?;
     Ok(request_bytes(
         &req.method,
         &path,
@@ -480,13 +487,8 @@ pub(crate) fn record_exchange(
     duration_ms: u64,
     state_reason: String,
 ) -> Result<i64, ReplayError> {
-    let path = Url::parse(&req.url).map_or_else(
-        |_| "/".to_string(),
-        |u| match u.query() {
-            Some(q) => format!("{}?{q}", u.path()),
-            None => u.path().to_string(),
-        },
-    );
+    // What [`serialize_request`] put on the request line, placeholders in place of secrets.
+    let path = typed_request_target(&req.url);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));

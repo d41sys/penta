@@ -1,17 +1,21 @@
 //! What a person types in Repeater or Intruder reaches the server as typed, and scope judges
 //! that same target.
 
-use domain::{BlobStore, EventBus, HeaderList, TrafficState, WorkspaceStore};
+use domain::{BlobStore, EventBus, HeaderList, TrafficRecord, TrafficState, WorkspaceStore};
 use flate2::{Compression, write::GzEncoder};
 use policy::{EgressPacer, PaceConfig, ScopePolicy};
+use protect::{AccessBundle, AgentVaultBroker, SecretVault};
+use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
 use proxy::intruder::{
     AttackContext, AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode,
     ResourcePool, preview_intruder_attack, run_intruder_attack,
 };
 use proxy::payloads::{PayloadSet, PayloadSource};
+use proxy::race::run_last_byte_race;
+use proxy::replay::RedirectMode;
 use proxy::{
     ProxyConfig, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RewriteAction,
-    RewriteMatcher, RewritePhase, RewriteRule, replay_with_options, start_proxy,
+    RewriteMatcher, RewritePhase, RewriteRule, replay_with_options, retargeted_host, start_proxy,
 };
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -276,8 +280,11 @@ async fn an_attack_cut_by_its_limit_says_how_many_of_how_many() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResult {
+/// The proxy's answer and History row for an upstream that sends `response` and closes.
+async fn cut_response(
+    name: &str,
+    response: &'static [u8],
+) -> Result<(String, TrafficRecord), Box<dyn std::error::Error>> {
     let upstream = TcpListener::bind("127.0.0.1:0").await?;
     let addr = upstream.local_addr()?;
     tokio::spawn(async move {
@@ -285,14 +292,10 @@ async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResul
             return;
         };
         let _ = socket.read(&mut [0; 4096]).await;
-        let _ = socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
-            )
-            .await;
+        let _ = socket.write_all(response).await;
     });
     let store = WorkspaceStore::open_in_memory()?;
-    let dir = std::env::temp_dir().join(format!("penta-cut-body-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("penta-{name}-{}", std::process::id()));
     let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -303,7 +306,7 @@ async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResul
         store.clone(),
         BlobStore::open(&dir)?,
         EventBus::new(),
-        "cut-body",
+        name,
     )
     .await?;
     let mut client = TcpStream::connect(running.addr).await?;
@@ -315,16 +318,42 @@ async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResul
         .await?;
     let mut answer = String::new();
     client.read_to_string(&mut answer).await?;
-    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
     let row = store.list_traffic(1)?.remove(0);
+    running.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(row.state, TrafficState::Failed);
     assert!(
         row.state_reason.contains("upstream response body failed"),
         "{}",
         row.state_reason
     );
-    running.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
+    Ok((answer, row))
+}
+
+#[tokio::test]
+async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResult {
+    let (answer, _) = cut_response(
+        "cut-body",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
+    )
+    .await?;
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cut_redirect_still_reaches_the_client_with_its_headers() -> TestResult {
+    let (answer, row) = cut_response(
+        "cut-redirect",
+        b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: a=1\r\nContent-Length: 100\r\n\r\nx",
+    )
+    .await?;
+    let head = answer.to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 302"), "{answer}");
+    assert!(head.contains("location: /next"), "{answer}");
+    assert!(head.contains("set-cookie: a=1"), "{answer}");
+    assert!(head.contains("content-length: 0"), "{answer}");
+    assert_eq!(row.status_code, 302);
     Ok(())
 }
 
@@ -378,5 +407,232 @@ async fn a_body_rule_reaches_compressed_and_non_utf8_request_bodies() -> TestRes
     assert!(sent.ends_with("name=Jos\u{fffd}&role=admin&tail"), "{sent}");
     running.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+const TRAVERSAL: &str = "/a/%2e%2e/admin";
+/// A path `Url` would encode. The vault refuses traversal, so its test cannot use one.
+const UNENCODED: &str = "/a/{x}?q='1'";
+
+fn get(url: String, headers: &[(&str, &str)]) -> ReplayRequest {
+    ReplayRequest {
+        method: "GET".to_string(),
+        url,
+        headers: headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        body: Vec::new(),
+    }
+}
+
+fn broker(addr: SocketAddr, secret: &str) -> Result<AgentVaultBroker, Box<dyn std::error::Error>> {
+    let mut vault = SecretVault::generate_ephemeral();
+    vault.put_secret(
+        "e",
+        "api",
+        "key",
+        secret,
+        AccessBundle::for_http(
+            vec![addr.ip().to_string(), addr.to_string()],
+            vec!["GET".to_string()],
+            vec!["/".to_string()],
+        ),
+    )?;
+    Ok(AgentVaultBroker::new(vault))
+}
+
+#[tokio::test]
+async fn a_vault_handle_in_a_header_leaves_the_typed_path_alone() -> TestResult {
+    let (addr, mut lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let broker = broker(addr, "s3cretvalue")?;
+    let request = get(
+        format!("http://{addr}{UNENCODED}"),
+        &[("Authorization", "Bearer {{vault:e/api/key}}")],
+    );
+    let options = ReplayOptions {
+        typed_target: true,
+        vault_broker: Some(&broker),
+        ..ReplayOptions::default()
+    };
+    let sent = replay_with_options(&request, &loopback(addr), &store, options).await?;
+    assert_eq!(
+        lines.recv().await,
+        Some(format!("GET {UNENCODED} HTTP/1.1"))
+    );
+    let row = store.get_traffic_by_id(sent.traffic_id)?.ok_or("no row")?;
+    assert_eq!(row.path, UNENCODED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn races_and_groups_record_the_path_they_send() -> TestResult {
+    let (addr, mut lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let request = get(format!("http://{addr}{TRAVERSAL}"), &[]);
+    let policy = loopback(addr);
+    let race = run_last_byte_race(
+        &[request.clone(), request.clone()],
+        &policy,
+        &store,
+        None,
+        None,
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
+    assert!(race.outcomes[0].traffic_id.is_some(), "{race:?}");
+    let group = send_group(
+        &[GroupRequest {
+            request,
+            redirect: RedirectMode::Never,
+            redirect_cookies: false,
+        }],
+        GroupSendMode::SingleConnection,
+        &policy,
+        &store,
+        ReplayOptions::default(),
+    )
+    .await;
+    assert_eq!(group[0].status_code(), Some(200), "{group:?}");
+    for _ in 0..3 {
+        assert_eq!(
+            lines.recv().await,
+            Some(format!("GET {TRAVERSAL} HTTP/1.1"))
+        );
+    }
+    let rows = store.list_traffic(10)?;
+    let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, [TRAVERSAL; 3]);
+    Ok(())
+}
+
+#[test]
+fn a_host_without_the_default_port_follows_a_target_that_names_it() {
+    for (value, old, new, expected) in [
+        (
+            "prod.example",
+            "https://prod.example:443",
+            "https://staging.example",
+            "staging.example",
+        ),
+        (
+            "Prod.Example:80",
+            "http://prod.example",
+            "http://staging.example:80",
+            "staging.example",
+        ),
+        (
+            "a.test:8443",
+            "https://a.test:8443",
+            "https://b.test:8443",
+            "b.test:8443",
+        ),
+    ] {
+        assert_eq!(
+            retargeted_host(value, old, new).as_deref(),
+            Some(expected),
+            "{value} {old}"
+        );
+    }
+    assert_eq!(
+        retargeted_host("evil.example", "https://prod.example", "https://b.test"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_host_header_never_writes_the_http2_path() -> TestResult {
+    let (addr, mut lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let request = get(
+        format!("http://{addr}/real"),
+        &[("Host", &format!("{addr}/admin?x="))],
+    );
+    let options = ReplayOptions {
+        typed_target: true,
+        http2: true,
+        ..ReplayOptions::default()
+    };
+    let sent = replay_with_options(&request, &loopback(addr), &store, options).await;
+    assert!(matches!(sent, Err(ReplayError::InvalidUrl(..))), "{sent:?}");
+    // Cleartext HTTP/2 opens with its preface; no request follows it.
+    while let Ok(line) = lines.try_recv() {
+        assert_eq!(line, "PRI * HTTP/2.0");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_operator_may_name_another_host() -> TestResult {
+    let (addr, mut lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let request = get(format!("http://{addr}/"), &[("Host", "internal.example")]);
+    let automated =
+        replay_with_options(&request, &loopback(addr), &store, ReplayOptions::default()).await;
+    assert!(
+        matches!(automated, Err(ReplayError::PolicyDenied(_))),
+        "{automated:?}"
+    );
+    assert!(lines.try_recv().is_err(), "nothing reached the server");
+    let operator = ReplayOptions {
+        typed_target: true,
+        ..ReplayOptions::default()
+    };
+    let sent = replay_with_options(&request, &loopback(addr), &store, operator).await?;
+    assert_eq!(sent.status_code, 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_refuses_a_header_that_would_split_the_request() -> TestResult {
+    let (addr, mut lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let request = get(format!("http://{addr}/"), &[("X-A", "1\r\nX-Injected: 2")]);
+    let out = send_group(
+        &[GroupRequest {
+            request,
+            redirect: RedirectMode::Never,
+            redirect_cookies: false,
+        }],
+        GroupSendMode::SingleConnection,
+        &loopback(addr),
+        &store,
+        ReplayOptions::default(),
+    )
+    .await;
+    assert_eq!(out[0].status_code(), None, "{out:?}");
+    assert!(lines.try_recv().is_err(), "nothing reached the server");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_send_error_never_shows_a_filled_in_secret() -> TestResult {
+    let (addr, _lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let broker = broker(addr, "s3cretvalue\n")?;
+    let request = get(
+        format!("http://{addr}/a?k={{{{vault:e/api/key}}}}&z=1"),
+        &[],
+    );
+    let out = send_group(
+        &[GroupRequest {
+            request,
+            redirect: RedirectMode::Never,
+            redirect_cookies: false,
+        }],
+        GroupSendMode::SingleConnection,
+        &loopback(addr),
+        &store,
+        ReplayOptions {
+            vault_broker: Some(&broker),
+            ..ReplayOptions::default()
+        },
+    )
+    .await;
+    let shown = format!("{out:?}");
+    assert!(shown.contains("control characters"), "{shown}");
+    assert!(!shown.contains("s3cretvalue"), "{shown}");
     Ok(())
 }

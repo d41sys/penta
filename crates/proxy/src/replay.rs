@@ -458,11 +458,9 @@ pub(crate) async fn replay_once(
         .port_or_known_default()
         .ok_or_else(|| ReplayError::InvalidUrl(working_url.clone(), "missing port".to_string()))?;
     let host_port = format!("{host}:{port}");
-    let filled_handles = injected
-        .as_ref()
-        .is_some_and(|i| !i.injected_handles.is_empty());
+    let url_filled = injected.as_ref().is_some_and(|i| i.url != working_url);
     // A secret filled into the URL is encoded by `Url`, never sent as written.
-    let path_and_query = if filled_handles {
+    let path_and_query = if url_filled {
         match parsed.query() {
             Some(q) => format!("{}?{q}", parsed.path()),
             None => parsed.path().to_string(),
@@ -474,7 +472,7 @@ pub(crate) async fn replay_once(
         .ok()
         .map_or_else(|| path_and_query.clone(), |u| target_of(&working_url, &u));
     // `Url` encodes the braces of a handle in a path; a resend of this row has to see them.
-    if filled_handles && !typed {
+    if url_filled && !typed {
         stored_path_and_query = stored_path_and_query
             .replace("%7B%7Bvault:", "{{vault:")
             .replace("%7D%7D", "}}");
@@ -557,10 +555,30 @@ pub(crate) async fn replay_once(
         _ => (path_and_query.clone(), None),
     };
 
+    // A `Host` that names another host is the operator's to send, never an automated send's.
+    if !typed {
+        let foreign = wire_headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("host") && !names_host(value, &host));
+        if foreign {
+            return Err(ReplayError::PolicyDenied(format!(
+                "the Host header does not name {host}: only your own sends may name another host"
+            )));
+        }
+    }
+
     let build_request = |h2: bool| {
         let host_header = wire_headers.get("host");
         let uri = if h2 {
+            // `Host` becomes `:authority` only as a bare host[:port], so it cannot write the
+            // path that scope judged.
             let authority = host_header.unwrap_or(&host_port);
+            if bare_authority(authority).is_none() {
+                return Err(ReplayError::InvalidUrl(
+                    working_url.clone(),
+                    "the Host header is not a host[:port], which HTTP/2 needs".to_string(),
+                ));
+            }
             format!("{scheme}://{authority}{path_and_query}")
         } else {
             wire_uri.clone()
@@ -1622,6 +1640,23 @@ pub(crate) fn is_redirect_status(status: u16) -> bool {
 
 /// Build the request for the next hop and report whether it keeps the origin (scheme, host
 /// and port all the same).
+/// `value` as a `host[:port]` with nothing else in it.
+fn bare_authority(value: &str) -> Option<hyper::http::uri::Authority> {
+    value
+        .parse::<hyper::http::uri::Authority>()
+        .ok()
+        .filter(|_| !value.contains('@'))
+}
+
+/// Whether a `Host` value names `host`, at any port.
+fn names_host(value: &str, host: &str) -> bool {
+    bare_authority(value.trim()).is_some_and(|a| {
+        a.host()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(host.trim_end_matches('.'))
+    })
+}
+
 /// 303, and 301/302 after POST, become a bodiless GET (HEAD stays HEAD); 307/308 resend as-is.
 /// `Host` is dropped so it follows the new URL; on a hop to another origin (a scheme downgrade
 /// or a port change too) only [`is_portable_header`]'s headers go along, so credentials of any
@@ -1654,6 +1689,19 @@ fn next_redirect_request(
             && !(to_get && name == "content-type")
             && (same_origin || is_portable_header(&name))
     });
+    // A body typed in chunks goes on as the plain bytes, under the hop's own framing.
+    let chunked = current
+        .headers
+        .get_joined("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body = if to_get {
+        Vec::new()
+    } else if chunked {
+        crate::encoding::decode_chunked_body(&current.body, current.body.len())
+            .unwrap_or_else(|_| current.body.clone())
+    } else {
+        current.body.clone()
+    };
     let mut next_url = next;
     next_url.set_fragment(None);
     Some((
@@ -1665,11 +1713,7 @@ fn next_redirect_request(
             },
             url: next_url.to_string(),
             headers,
-            body: if to_get {
-                Vec::new()
-            } else {
-                current.body.clone()
-            },
+            body,
         },
         same_origin,
     ))

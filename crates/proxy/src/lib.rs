@@ -182,7 +182,8 @@ pub use intruder::{
     AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, IntruderConfig,
     IntruderMode, IntruderPreview, IntruderRow, IntruderRunResult, MAX_INTRUDER_CONCURRENCY,
     MAX_INTRUDER_REQUESTS, RequestTotal, ResourcePool, builtin_intruder_presets,
-    expand_intruder_requests, preview_intruder_attack, run_intruder_attack, run_intruder_batch,
+    expand_intruder_requests, preview_intruder_attack, retargeted_host, run_intruder_attack,
+    run_intruder_batch,
 };
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
@@ -1072,6 +1073,12 @@ async fn forward_http_exchange(
         TrafficTool::Proxy
     };
     let client_http_version = in_flight::version_label(parts.version);
+    // The body here is already out of its chunks: the row says how it is framed now.
+    let reframed = req_headers.contains("transfer-encoding").then(|| {
+        let mut headers = req_headers.clone();
+        frame_request(&mut headers, &method_str, req_bytes.len(), parts.version);
+        headers
+    });
     if record_this {
         in_flight.begin(
             &state,
@@ -1080,7 +1087,7 @@ async fn forward_http_exchange(
                 host_port: &host_port,
                 method: &method_str,
                 path_and_query: &path_and_query,
-                headers: &req_headers,
+                headers: reframed.as_ref().unwrap_or(&req_headers),
                 body: &req_bytes,
                 tool: traffic_tool,
                 http_version: client_http_version,
@@ -1216,7 +1223,7 @@ async fn forward_http_exchange(
     // Only a URL the vault filled in is re-written; any other goes on as the client sent it.
     let wire_path = vault_injected
         .as_ref()
-        .filter(|inj| !inj.injected_handles.is_empty())
+        .filter(|inj| inj.url != full_target_url)
         .and_then(|inj| url::Url::parse(&inj.url).ok())
         .map_or_else(
             || path_and_query.clone(),
@@ -1445,9 +1452,15 @@ async fn forward_http_exchange(
     let stream = egress::is_sse_response(&resp_headers)
         && !method_str.eq_ignore_ascii_case("HEAD")
         && !matches!(status_code, 204 | 304);
-    // A stream cannot be searched for an injected secret once it is encoded.
-    let withheld_stream =
-        stream && vault_injected.is_some() && resp_headers.contains("content-encoding");
+    // An injected secret is searched for line by line, which an encoded stream, or a secret
+    // with a line break in it, defeats.
+    let injected = vault_injected
+        .as_ref()
+        .filter(|inj| !inj.injected_handles.is_empty());
+    let withheld_stream = stream
+        && injected.is_some_and(|inj| {
+            resp_headers.contains("content-encoding") || inj.redactor.spans_lines()
+        });
     if stream && !withheld_stream {
         pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
         let ts_ms = now_ms();
@@ -1487,18 +1500,41 @@ async fn forward_http_exchange(
         if parts.version == Version::HTTP_2 {
             strip_connection_specific(&mut client_headers);
         }
-        let notes = state
-            .rewrite
-            .response_body_rule_applies(
-                &method_str,
-                &host_port,
-                &path_and_query,
-                status_code,
-                rewrite_in_scope,
+        let mut notes = Vec::new();
+        if state.rewrite.response_body_rule_applies(
+            &method_str,
+            &host_port,
+            &path_and_query,
+            status_code,
+            rewrite_in_scope,
+        ) {
+            notes.push("body rules are not applied to an event stream".to_string());
+        }
+        let held = InterceptExchange {
+            method: &method_str,
+            host: &host_port,
+            path: &path_and_query,
+            scheme: scheme_str,
+            in_scope: intercept_in_scope,
+            has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
+            request_intercepted,
+            intercept_response,
+            http_version,
+            request: Some(ExchangeRequest {
+                headers: &req_headers,
+                body: &req_bytes,
+            }),
+        };
+        if !from_crawler
+            && state.intercept.will_hold(
+                InterceptPhase::Response,
+                &held,
+                Some(status_code),
+                &resp_headers,
             )
-            .then(|| "body rules are not applied to an event stream".to_string())
-            .into_iter()
-            .collect();
+        {
+            notes.push("an event stream is not held at Intercept".to_string());
+        }
         let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
         let exchange = relay::Exchange {
             state: Arc::clone(&state),
@@ -1526,9 +1562,13 @@ async fn forward_http_exchange(
             upstream_cert_error,
             notes,
         };
-        let redactor = vault_injected.map(|mut inj| std::mem::take(&mut inj.redactor));
+        let redactor = vault_injected
+            .filter(|inj| !inj.injected_handles.is_empty())
+            .map(|mut inj| std::mem::take(&mut inj.redactor));
         return relay::stream(exchange, resp_body, redactor, status, &client_headers);
     }
+    // Why the body the upstream cut short is not here, when the answer still goes on.
+    let mut cut = None;
     let mut resp_bytes = if withheld_stream {
         resp_headers.remove("content-encoding");
         WITHHELD_BODY.as_bytes().to_vec()
@@ -1563,13 +1603,16 @@ async fn forward_http_exchange(
                     }
                 }
                 Err(err) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        &format!(
-                            "upstream response body failed after {} bytes (status {status_code}): {err}",
-                            out.len()
-                        ),
+                    let reason = format!(
+                        "upstream response body failed after {} bytes (status {status_code}): {err}",
+                        out.len()
                     );
+                    if !headers_suffice(status_code, &resp_headers) {
+                        return error_response(StatusCode::BAD_GATEWAY, &reason);
+                    }
+                    out.clear();
+                    cut = Some(reason);
+                    break;
                 }
             }
         }
@@ -1620,7 +1663,7 @@ async fn forward_http_exchange(
     });
     let withheld = withheld.or_else(|| {
         withheld_stream.then(|| {
-            "response body withheld: an encoded event stream cannot be searched for injected secrets"
+            "response body withheld: this event stream cannot be searched for injected secrets"
                 .to_string()
         })
     });
@@ -1716,6 +1759,7 @@ async fn forward_http_exchange(
         }
     });
     let resp_bytes_obj = Bytes::from(resp_bytes);
+    let failed = cut.is_some();
     let exchange = relay::Exchange {
         state: Arc::clone(&state),
         pipeline,
@@ -1740,10 +1784,10 @@ async fn forward_http_exchange(
         edited,
         remote_ip: target_addr.ip().to_string(),
         upstream_cert_error,
-        notes: withheld.into_iter().collect(),
+        notes: withheld.into_iter().chain(cut).collect(),
     };
     let (method_str, mut resp_headers) =
-        exchange.record(&resp_bytes_obj, dropped, false, duration_ms);
+        exchange.record(&resp_bytes_obj, dropped, failed, duration_ms);
 
     if let Some(reason) = dropped_reason {
         return intercept_dropped_response(&reason);
@@ -2423,6 +2467,15 @@ pub(crate) fn capture_headers(headers: &hyper::HeaderMap) -> HeaderList {
             )
         })
         .collect()
+}
+
+/// Whether a response whose body was cut still says enough by its headers: a redirect, a
+/// challenge, a created resource, a cookie.
+fn headers_suffice(status: u16, headers: &HeaderList) -> bool {
+    (300..400).contains(&status)
+        || matches!(status, 201 | 401 | 407)
+        || headers.contains("set-cookie")
+        || headers.contains("location")
 }
 
 /// Request framing for a forwarded or edited body: every `Content-Length`/`Transfer-Encoding`

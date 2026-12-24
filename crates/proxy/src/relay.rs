@@ -27,6 +27,8 @@ use crate::{
 /// The longest line of an event stream held back to be searched for injected secrets.
 const MAX_HELD_LINE: usize = 1024 * 1024;
 
+const NOT_RECORDED: &str = "event stream: what arrived later is not recorded";
+
 pub(crate) type ProxyBody = Either<Full<Bytes>, Streamed>;
 
 pub(crate) fn full(bytes: impl Into<Bytes>) -> ProxyBody {
@@ -384,7 +386,7 @@ async fn relay(
     // What cut the stream short, and whether that is a failure of the exchange.
     let mut cut = None;
     let mut ended = false;
-    while !ended {
+    'relay: while !ended {
         let next = tokio::select! {
             biased;
             () = work.stopped() => {
@@ -394,9 +396,7 @@ async fn relay(
             () = client.closed() => break,
             () = &mut until, if capture.is_some() => {
                 if let Some(capture) = capture.take() {
-                    capture.finish(Some(
-                        "event stream: what arrived later is not recorded".to_string(),
-                    ), false);
+                    capture.finish(Some(NOT_RECORDED.to_string()), false);
                 }
                 continue;
             }
@@ -437,14 +437,25 @@ async fn relay(
                 );
             }
         }
-        tokio::select! {
-            biased;
-            () = work.stopped() => {
-                cut = Some(("the event stream was stopped by Stop all".to_string(), false));
-                break;
-            }
-            sent = client.send(Ok(chunk)) => if sent.is_err() {
-                break;
+        // A client that stops reading must not keep the row open past the capture time.
+        let send = client.send(Ok(chunk));
+        tokio::pin!(send);
+        loop {
+            tokio::select! {
+                biased;
+                () = work.stopped() => {
+                    cut = Some(("the event stream was stopped by Stop all".to_string(), false));
+                    break 'relay;
+                }
+                sent = &mut send => match sent {
+                    Ok(()) => break,
+                    Err(_) => break 'relay,
+                },
+                () = &mut until, if capture.is_some() => {
+                    if let Some(capture) = capture.take() {
+                        capture.finish(Some(NOT_RECORDED.to_string()), false);
+                    }
+                }
             }
         }
     }

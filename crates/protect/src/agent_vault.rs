@@ -200,6 +200,12 @@ impl std::fmt::Debug for ResponseRedactor {
 }
 
 impl ResponseRedactor {
+    /// Whether a secret holds a line break, so that searching line by line misses it.
+    #[must_use]
+    pub fn spans_lines(&self) -> bool {
+        self.secrets.iter().any(|s| s.contains(['\r', '\n']))
+    }
+
     /// Construct a `ResponseRedactor` from explicit secrets (primarily for tests & custom boundaries).
     #[must_use]
     pub fn from_secrets(secrets: Vec<Zeroizing<String>>) -> Self {

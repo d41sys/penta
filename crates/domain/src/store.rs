@@ -1212,7 +1212,12 @@ pub struct WorkspaceStore {
     conn: Arc<Mutex<Connection>>,
     /// Reads a stored body whole, for searches past the indexed start of one.
     body_reader: Option<BodyReader>,
+    /// What reading bodies answered, by query and exchange.
+    body_verdicts: BodyVerdicts,
 }
+
+/// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
+type BodyVerdicts = Arc<Mutex<HashMap<(u64, i64), (u64, Option<bool>)>>>;
 
 /// Given a stored body's blob hash and its `Content-Encoding`: the whole decoded body, or
 /// `None` when it cannot be read to its last byte.
@@ -1230,6 +1235,7 @@ impl WorkspaceStore {
     #[must_use]
     pub fn with_body_reader(mut self, reader: BodyReader) -> Self {
         self.body_reader = Some(reader);
+        self.body_verdicts = BodyVerdicts::default();
         self
     }
 
@@ -1263,6 +1269,7 @@ impl WorkspaceStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         })
     }
 
@@ -1272,6 +1279,7 @@ impl WorkspaceStore {
         Self {
             conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
             body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         }
         .get_kv(key)
     }
@@ -1322,6 +1330,7 @@ impl WorkspaceStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         })
     }
 

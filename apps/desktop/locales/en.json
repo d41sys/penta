@@ -1,4 +1,5 @@
 {
+  "history.unread": "{count} could not be read",
   "settings.default_session": "Default session",
   "settings.local": "Local",
   "settings.settings": "Settings",

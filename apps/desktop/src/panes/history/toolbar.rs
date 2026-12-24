@@ -111,12 +111,16 @@ fn search_field(app: &App, cx: &Cx, log: Log, w: f32, wide: bool) -> El<App> {
 /// How many exchanges match, and its width.
 fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32, String) {
     let t = cx.theme();
-    let total = log.of(app).total;
-    let words = ui::count_label(
+    let (total, unread) = (log.of(app).total, log.of(app).unread);
+    let mut words = ui::count_label(
         usize::try_from(total).unwrap_or(usize::MAX),
         "exchange",
         "exchanges",
     );
+    if unread > 0 {
+        words.push_str(" · ");
+        words.push_str(&app.format("history.unread", &[("count", &unread)]));
+    }
     let w = ui::data_w(Tokens::of(t).text.label.size, &words);
     let el = ui::text::figure(t, words.clone())
         .key(log.key("count"))

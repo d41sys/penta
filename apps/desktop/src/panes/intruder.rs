@@ -275,7 +275,7 @@ pub struct State {
     pub asked_for_run: proxy::RequestTotal,
     /// The authority of the last target that read as one; a `Host` header naming it follows
     /// the Target URL.
-    target_host: String,
+    target_origin: String,
     /// Positions in the template, from [`template_positions`].
     positions: usize,
     pub result_grep: GrepSettings,
@@ -359,7 +359,7 @@ impl Default for State {
             status: None,
             planned_for_run: 0,
             asked_for_run: proxy::RequestTotal::default(),
-            target_host: "127.0.0.1:3000".to_string(),
+            target_origin: "http://127.0.0.1:3000".to_string(),
             positions: 0,
             result_grep: GrepSettings::default(),
             rows: Results::default(),
@@ -546,8 +546,8 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     } else if !msg.host.is_empty() {
         s.target = format!("http://{}", msg.host);
     }
-    if let Some(host) = authority_of(&s.target) {
-        s.target_host = host;
+    if let Ok(origin) = parse_target_origin(&s.target) {
+        s.target_origin = origin;
     }
     s.raw = auto_markers(&request);
     s.tab = Tab::Positions;
@@ -940,20 +940,14 @@ fn parse_target_origin(raw: &str) -> Result<String, String> {
     Ok(format!("{}{host_part}", &trimmed[..scheme_len]))
 }
 
-/// `host[:port]` of a Target URL, when it reads as one.
-fn authority_of(target: &str) -> Option<String> {
-    let origin = parse_target_origin(target).ok()?;
-    origin.split_once("://").map(|(_, host)| host.to_string())
-}
-
 /// Set the Target URL. A `Host` header that named the old target names the new one; any other
 /// is the operator's and stays.
 fn set_target(s: &mut State, target: String) {
     s.target = target;
-    let Some(host) = authority_of(&s.target) else {
+    let Ok(origin) = parse_target_origin(&s.target) else {
         return;
     };
-    let old = std::mem::replace(&mut s.target_host, host);
+    let old = std::mem::replace(&mut s.target_origin, origin);
     let mut at = 0;
     let mut followed = None;
     for line in s.raw.split_inclusive('\n') {
@@ -963,16 +957,16 @@ fn set_target(s: &mut State, target: String) {
         }
         if let Some((name, value)) = text.split_once(':')
             && name.eq_ignore_ascii_case("host")
-            && value.trim() == old
+            && let Some(host) = proxy::retargeted_host(value, &old, &s.target_origin)
         {
-            followed = Some(at + text.len() - value.trim_start().len());
+            let start = at + text.len() - value.trim_start().len();
+            followed = Some((start..start + value.trim().len(), host));
             break;
         }
         at += line.len();
     }
-    if let Some(start) = followed {
-        s.raw
-            .replace_range(start..start + old.len(), &s.target_host);
+    if let Some((range, host)) = followed {
+        s.raw.replace_range(range, &host);
     }
 }
 
