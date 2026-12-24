@@ -141,8 +141,15 @@ pub fn describe(manifest: &PluginManifest) -> String {
     );
     for action in &manifest.actions {
         text.push_str(&format!(
-            "- {} [{:?}]: {}\n",
-            action.name, action.risk, action.description
+            "- {} [{:?}{}]: {}\n",
+            action.name,
+            action.risk,
+            if action.setup {
+                ", desktop app only"
+            } else {
+                ""
+            },
+            action.description
         ));
         for (name, param) in &action.params {
             text.push_str(&format!(
@@ -302,7 +309,8 @@ impl Drop for ActionRun {
 
 /// Check `request` against its plugin and scope, then start it. Must be called inside a tokio
 /// runtime. Approval is the caller's: the plan is built as not approved, so an action whose
-/// targets need approval is refused here.
+/// targets need approval is refused here. So is a setup step: it downloads and runs code with
+/// the network open, which the operator sees and approves in the desktop app.
 pub fn start_action(request: ActionRequest<'_>) -> Result<ActionRun, String> {
     let ActionRequest {
         caller,
@@ -320,6 +328,11 @@ pub fn start_action(request: ActionRequest<'_>) -> Result<ActionRun, String> {
             manifest.runtime.tier
         ));
     }
+    if manifest.is_setup(action) {
+        return Err(format!(
+            "'{action}' is a setup step; the operator runs it from Tools in the desktop app"
+        ));
+    }
     let values = param_values(args)?;
     let refuse = |e: RunnerError| e.to_string();
     let run_name = format!("{caller}-{}", now_ms());
@@ -333,7 +346,7 @@ pub fn start_action(request: ActionRequest<'_>) -> Result<ActionRun, String> {
     let handle = if manifest.runtime.tier == 3 {
         let plan =
             plan_host_action(manifest, action, &values, &dirs, policy, false).map_err(refuse)?;
-        let env = resolve_plugin_env(manifest, &BTreeMap::new()).map_err(refuse)?;
+        let env = resolve_plugin_env(manifest, action, &BTreeMap::new()).map_err(refuse)?;
         let proxy = (plan.network == "proxy_required")
             .then(|| proxy_url.map(str::to_string))
             .flatten();

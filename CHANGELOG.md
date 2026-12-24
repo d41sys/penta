@@ -44,6 +44,16 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A YARA or Falco rule passes its tests only when it caught a case it should catch and stayed quiet on one it should not. A run with no cases, or only one kind, is "Not proven" and says what to add; it was a pass with 100% precision and recall. A percentage with nothing behind it is a dash.
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
 - A page can no longer call the browser crawl's own report to add a DOM finding.
+- **The bundled plugins can be installed.** Most of them could not be. Installing a plugin now also downloads its program when it has one, checks it against the SHA-256 in the manifest and runs that copy; a tool with no build for your platform still has to be on your PATH. Setup steps of Python plugins (`create_venv`, `install_requirements`) download their packages directly instead of being refused by the proxy; they get no vault secret and the approval dialog says so. Some still cannot do their whole job: `nmap`, `playwright` and `promptfoo` run in a container without a network, so they cannot reach a target; on macOS, Frida cannot attach from inside Penta's sandbox, and FLOSS has no Apple Silicon build.
+- With the home folder as the workspace, a sandboxed tool can no longer read Penta's own settings in `~/.penta`.
+- A JWT attack no longer reads inconclusive for about one HS256 token in sixteen.
+- TLS assessment covers servers with a 1024-bit RSA key and reports the weak key, instead of failing to connect.
+- The compressed WebSocket check now reports a server that accepts messages that expand far beyond their size on the wire.
+- Imports of PE, ELF and Mach-O files are listed instead of staying empty.
+
+### Removed
+
+- The PyRIT plugin. It needed over a gigabyte of packages and a second model, and was the only one that had to open a network port on your machine. `garak`, `promptfoo` and `inspect-ai` still test AI targets.
 
 ## 0.1.0 - Unreleased
 

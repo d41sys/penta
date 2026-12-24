@@ -2,8 +2,11 @@
 
 import json
 import pathlib
+import re
 import sys
 import tomllib
+
+from plugin_digests import bundle_digests
 
 MIN_PLUGINS = 14
 REQUIRED = ("plugin.yaml", "GUIDE.md")
@@ -16,7 +19,23 @@ UI_CARGOS = (
     pathlib.Path("crates/settings_ui/Cargo.toml"),
 )
 
+# Registries that serve the pinned images to anyone.
+IMAGE_REGISTRIES = ("docker.io/", "ghcr.io/", "mcr.microsoft.com/", "quay.io/", "public.ecr.aws/")
+# A namespace that was made up: nobody ever published an image there.
+MADE_UP_IMAGES = "ghcr.io/penta-security/"
+
 errors = []
+
+
+def is_placeholder(digest):
+    """A pin somebody typed instead of hashing the file: zeroes, a repeated or counted pattern."""
+    return (
+        not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or digest.startswith("0" * 16)
+        or len(set(digest)) < 8
+        or any(digest == (digest[:n] * 64)[:64] for n in (4, 8, 16, 32))
+    )
+
 
 plugin_dirs = [d for d in sorted(PLUGINS.iterdir()) if d.is_dir()]
 if len(plugin_dirs) < MIN_PLUGINS:
@@ -31,6 +50,26 @@ for plugin_dir in {*plugin_dirs, *(PLUGINS / entry["id"] for entry in entries)}:
     for required in REQUIRED:
         if not (plugin_dir / required).is_file():
             errors.append(f"missing {plugin_dir / required}: every plugin ships both {' and '.join(REQUIRED)}")
+
+for plugin_dir in plugin_dirs:
+    manifest_path = plugin_dir / "plugin.yaml"
+    if not manifest_path.is_file():
+        continue
+    manifest = manifest_path.read_text(encoding="utf-8")
+    for digest in re.findall(r'(?m)^\s*sha256:\s*"?([^"\s]+)', manifest) + re.findall(r"@sha256:([^\"\s]+)", manifest):
+        if is_placeholder(digest):
+            errors.append(f"{manifest_path}: sha256 {digest} is made up; hash the real download")
+    for image in re.findall(r'(?m)^\s+image:\s*"?([^"\s]+)', manifest):
+        if image.startswith(MADE_UP_IMAGES) or not image.startswith(IMAGE_REGISTRIES):
+            errors.append(f"{manifest_path}: image {image} is not in a registry anyone can pull from")
+
+for entry in entries:
+    plugin_dir = PLUGINS / entry["id"]
+    if not (plugin_dir / "plugin.yaml").is_file():
+        continue
+    manifest_sha256, bundle_sha256 = bundle_digests(plugin_dir)
+    if entry.get("manifest_sha256") != manifest_sha256 or entry.get("bundle_sha256") != bundle_sha256:
+        errors.append(f"registry digests of {entry['id']} are stale: run python3 scripts/regen_registry.py")
 
 workspace_deps = tomllib.loads(ROOT_CARGO.read_text(encoding="utf-8"))["workspace"]["dependencies"]
 for dep_name in ("weft", "weft-text"):

@@ -27,13 +27,13 @@ runtime:
     artifacts:
       darwin-arm64:
         url: https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_macOS_arm64.tar.gz
-        sha256: "e1e544634873a9923d409e3940c76667c84781f90f5621330e2740d4660166f4"
+        sha256: "df1fdfbdc7ab6abb54cdf212452d585121bf291512649cf36c43a18d849f960e"
       linux-amd64:
         url: https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_amd64.tar.gz
-        sha256: "b67780f65653411548b4899616667890f54605531a16670096f627057c45f7f3"
+        sha256: "fc2c82736c14dcbea4daf3d3cf3878c1c4773008ba45c2bc0fceba7d17b40bb5"
       windows-amd64:
         url: https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_windows_amd64.zip
-        sha256: "a856b8685c30c988c07671f7f003990349741f648e91b6f377758101c166f7f1"
+        sha256: "c0aec0289f1963cfc38a204f9ebe97712441c670fa7d7aad145cf87b15f038d4"
 
 actions:
   - name: fuzz_paths
@@ -47,6 +47,7 @@ actions:
       - "-mc"
       - "200,204,301,302,401,403"
       - "-json"
+      - "-x={{proxy_url}}"
     params:
       target_url:
         type: string

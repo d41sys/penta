@@ -29,15 +29,18 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/ghidra@sha256:19e8abdb2fbf8a36ea96a9976f4d8881c72bee13a3e1fec1ee4e80aa416b0f05
-    entrypoint: ["analyzeHeadless"]
+    # Third-party image (blacktop/ghidra 11.2.1, a build of the NSA release); the project publishes no image. Digest is the multi-arch index of that tag.
+    # Java does not follow HOME, so Ghidra gets its settings folder through `env`: the root filesystem is read-only.
+    image: docker.io/blacktop/ghidra@sha256:69577f0c170af70f9df2679bb80a36101ccc9ddf37ee74eec0355ca38990d84e
+    entrypoint: ["env", "XDG_CONFIG_HOME=/tmp"]
 
 actions:
   - name: decompile_symbols
     description: Run headless read-only static analysis and symbol extraction on an ELF, PE, or Mach-O binary.
     risk: passive
     args_template:
-      - "/tmp/ghidra-proj"
+      - "/ghidra/support/analyzeHeadless"
+      - "/out"
       - "{{project_name}}"
       - "-import"
       - "{{artifact_path}}"
@@ -45,7 +48,7 @@ actions:
       - "-analysisTimeoutPerFile"
       - "{{timeout_secs}}"
       - "-log"
-      - "/tmp/ghidra-analysis.log"
+      - "/out/ghidra-analysis.log"
     params:
       project_name:
         type: string
@@ -67,14 +70,15 @@ actions:
     description: Inspect imported libraries, sections, and entrypoints without running heavy decompiler passes.
     risk: passive
     args_template:
-      - "/tmp/ghidra-proj"
+      - "/ghidra/support/analyzeHeadless"
+      - "/out"
       - "{{project_name}}"
       - "-import"
       - "{{artifact_path}}"
       - "-readOnly"
       - "-noanalysis"
       - "-log"
-      - "/tmp/ghidra-imports.log"
+      - "/out/ghidra-imports.log"
     params:
       project_name:
         type: string

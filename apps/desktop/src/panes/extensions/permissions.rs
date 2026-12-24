@@ -114,6 +114,22 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         ),
         _ => {}
     }
+    let setup: Vec<&str> = m
+        .actions
+        .iter()
+        .filter(|a| a.setup)
+        .map(|a| a.name.as_str())
+        .collect();
+    if !setup.is_empty() && rt.network != "direct" {
+        add(
+            Area::Network,
+            format!(
+                "Reaches any host directly, not through the Penta proxy, while it runs its setup steps: {}.",
+                setup.join(", ")
+            ),
+            true,
+        );
+    }
     // A web address the plugin names is worded by its host; one that cannot be read is shown
     // as written and marked, never guessed at.
     let mut unread: Vec<Permission> = Vec::new();
@@ -525,6 +541,18 @@ mod tests {
         assert_eq!(
             b.iter().map(|b| (b.label, b.wide)).collect::<Vec<_>>(),
             [("Network", true), ("Files", false), ("Shell", true)]
+        );
+    }
+
+    #[test]
+    fn a_setup_step_that_downloads_directly_is_listed() {
+        let mut m = manifest("proxy_required", "none");
+        assert!(!of(&m).iter().any(|p| p.words.contains("setup steps")));
+        m.actions[0].setup = true;
+        assert!(
+            of(&m)
+                .iter()
+                .any(|p| p.wide && p.words.contains("setup steps: scan"))
         );
     }
 
