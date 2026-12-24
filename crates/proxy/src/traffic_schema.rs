@@ -9,7 +9,10 @@
 //! - Hard `O(N)` bounds: [`MAX_SYNTH_EXCHANGES`], [`MAX_PATH_TEMPLATES`],
 //!   [`MAX_JSON_SCHEMA_DEPTH`], [`MAX_OBJECT_PROPS`], and [`MAX_BODY_BYTES`].
 //! - Linear `O(N)` path parameter folding with zero backtracking regexes
-//!   (UUIDs -> `{uuid}`, pure digits -> `{id}`, long opaque hex/base64 IDs -> `{token_id}`).
+//!   (UUIDs -> `{uuid}`, pure digits -> `{id}`, long opaque hex/base64 IDs -> `{token_id}`),
+//!   then word-like names -> `{slug}` where the responses show they are values (`fold_slugs`).
+//! - Schemas of different hosts, and of different GraphQL operations on one endpoint, are never
+//!   merged: where they differ they are the titled branches of an `anyOf`.
 //! - Structural-only JSON Schema inference (`type`, `properties`, `items`, `required`, and
 //!   safe `format` hints `uuid` / `date-time` / `ipv4` only). Raw request/response values
 //!   are never emitted into `example`, `examples`, `default`, `enum`, or `description`.
@@ -21,6 +24,7 @@
 //!   secret or PII pattern remains.
 //! - Deterministic domain-separated BLAKE3 digests (`"penta:openapi-synth:v1"`).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -34,13 +38,28 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use url::Url;
 
+use crate::api_import::is_valid_graphql_name;
 use crate::credential_names::is_credential_name;
+use crate::graphql_doc::{graphql_operations, is_graphql_mutation_document};
 
 /// Maximum number of HTTP exchanges inspected in a single synthesis pass.
 pub const MAX_SYNTH_EXCHANGES: usize = 5_000;
 
-/// Maximum number of distinct folded path templates retained in one OpenAPI document.
+/// Maximum number of distinct folded path templates, counted per host, retained in one
+/// OpenAPI document.
 pub const MAX_PATH_TEMPLATES: usize = 512;
+
+/// Maximum distinct GraphQL operations kept apart on one endpoint.
+pub const MAX_GRAPHQL_OPERATIONS: usize = 64;
+
+/// Distinct names in one path position, answered with the same shape, that make it a parameter.
+const MIN_SLUG_VALUES: usize = 3;
+
+/// Path positions looked at for slugs.
+const MAX_SLUG_POSITIONS: usize = 16;
+
+/// Groups of like records, the largest first, that another record in their place is held against.
+const MAX_SLUG_GROUPS: usize = 8;
 
 /// Maximum structural nesting depth for inferred JSON Schemas.
 pub const MAX_JSON_SCHEMA_DEPTH: usize = 16;
@@ -155,11 +174,17 @@ pub struct SynthesisStats {
     pub exchanges_truncated: usize,
     pub path_templates_synthesized: usize,
     pub path_templates_dropped_by_cap: usize,
+    /// Distinct path names replaced by `{slug}`.
+    #[serde(default)]
+    pub path_slugs_folded: usize,
     pub operations_synthesized: usize,
     pub headers_stripped: usize,
     pub read_only_actions_emitted: usize,
     pub mutating_operations_excluded: usize,
     pub graphql_mutations_rejected: usize,
+    /// Exchanges whose bodies were left out because their endpoint has too many operations.
+    #[serde(default)]
+    pub graphql_operations_dropped_by_cap: usize,
     pub bodies_skipped_oversize: usize,
 }
 
@@ -239,50 +264,77 @@ fn is_valid_http_header_token(name: &str) -> bool {
 /// (`{id}`, `{id_2}`, `{id_3}`, ...) so the resulting OpenAPI 3.1.0 path template is valid.
 #[must_use]
 pub fn fold_path_template(raw_path: &str) -> FoldedPath {
-    let mut folded_segments: Vec<String> = Vec::new();
-    let mut params: Vec<FoldedPathParam> = Vec::new();
-    let mut base_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    render_path(&split_path(raw_path))
+}
 
-    for raw_seg in raw_path.split('/') {
-        if raw_seg.is_empty() {
-            continue;
-        }
-        let seg = raw_seg;
-        if is_uuid(seg) {
-            let name = next_param_name("uuid", &mut base_counts);
-            folded_segments.push(format!("{{{name}}}"));
-            params.push(FoldedPathParam {
-                name,
-                schema_type: "string".to_string(),
-                format: Some("uuid".to_string()),
-            });
-        } else if is_pure_digits(seg) {
-            let name = next_param_name("id", &mut base_counts);
-            folded_segments.push(format!("{{{name}}}"));
-            params.push(FoldedPathParam {
-                name,
-                schema_type: "integer".to_string(),
-                format: None,
-            });
-        } else if is_opaque_token_segment(seg) {
-            let name = next_param_name("token_id", &mut base_counts);
-            folded_segments.push(format!("{{{name}}}"));
-            params.push(FoldedPathParam {
-                name,
-                schema_type: "string".to_string(),
-                format: None,
-            });
+/// One path segment. Only `Literal` holds captured text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Segment {
+    Literal(String),
+    Uuid,
+    Id,
+    Token,
+    Slug,
+}
+
+impl Segment {
+    fn classify(raw: &str) -> Self {
+        if is_uuid(raw) {
+            Self::Uuid
+        } else if is_pure_digits(raw) {
+            Self::Id
+        } else if is_opaque_token_segment(raw) {
+            Self::Token
         } else {
-            folded_segments.push(seg.to_string());
+            Self::Literal(raw.to_string())
         }
     }
 
-    let template = if folded_segments.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", folded_segments.join("/"))
-    };
+    fn literal(&self) -> Option<&str> {
+        match self {
+            Self::Literal(text) => Some(text),
+            Self::Uuid | Self::Id | Self::Token | Self::Slug => None,
+        }
+    }
+}
 
+fn split_path(raw_path: &str) -> Vec<Segment> {
+    raw_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(Segment::classify)
+        .collect()
+}
+
+fn render_path(segments: &[Segment]) -> FoldedPath {
+    let mut template = String::new();
+    let mut params: Vec<FoldedPathParam> = Vec::new();
+    let mut base_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for segment in segments {
+        template.push('/');
+        let (base, schema_type, format) = match segment {
+            Segment::Literal(text) => {
+                template.push_str(text);
+                continue;
+            }
+            Segment::Uuid => ("uuid", "string", Some("uuid")),
+            Segment::Id => ("id", "integer", None),
+            Segment::Token => ("token_id", "string", None),
+            Segment::Slug => ("slug", "string", None),
+        };
+        let name = next_param_name(base, &mut base_counts);
+        template.push('{');
+        template.push_str(&name);
+        template.push('}');
+        params.push(FoldedPathParam {
+            name,
+            schema_type: schema_type.to_string(),
+            format: format.map(str::to_string),
+        });
+    }
+    if template.is_empty() {
+        template.push('/');
+    }
     FoldedPath { template, params }
 }
 
@@ -857,139 +909,339 @@ fn is_clean_float_literal(s: &str) -> bool {
     s.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
-/// Linear `O(N)` GraphQL mutation detector (zero backtracking regexes).
-///
-/// Skips GraphQL whitespace, commas, `#` line comments, and single/block string literals
-/// while tracking `{` / `}` brace depth, `(` / `)` paren depth, and definition boundaries.
-/// Returns `true` if a top-level `mutation` operation definition followed by a `{` selection
-/// set is found.
-#[must_use]
-pub fn is_graphql_mutation_document(doc: &str) -> bool {
-    let bytes = doc.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut brace_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut at_definition_start = true;
-    let mut expecting_mutation_body = false;
+/// A captured exchange with its URL parsed and its path split.
+struct Route<'a> {
+    sample: &'a CapturedHttpSample,
+    method: String,
+    url: Url,
+    origin: String,
+    segments: Vec<Segment>,
+}
 
-    while i < len {
-        let b = bytes[i];
+const ID_KEYS: [&str; 3] = ["id", "_id", "uuid"];
 
-        // Whitespace and GraphQL insignificant commas.
-        if b.is_ascii_whitespace() || b == b',' {
-            i += 1;
-            continue;
+/// The structure of a JSON object response, for telling the records of one collection from
+/// endpoints that only share a prefix.
+struct RecordShape {
+    /// Whether some list is empty or holds more than plain values, as in a listing.
+    has_list: bool,
+    /// Whether the record itself has an id, not only an object beside or inside it.
+    has_id: bool,
+    /// Bit `i`: a field of the record is the path's segment `i`.
+    named_segments: u32,
+    /// The record's own keys, without its id.
+    fields: BTreeSet<String>,
+}
+
+impl RecordShape {
+    fn of(route: &Route<'_>) -> Option<Self> {
+        let body = &route.sample.response_body;
+        if body.len() > MAX_BODY_BYTES {
+            return None;
         }
-
-        // `#` line comment.
-        if b == b'#' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
+        let value: Value = serde_json::from_slice(body).ok()?;
+        let record = record_in(value.as_object()?);
+        let mut named_segments = 0;
+        for (key, field) in record {
+            // `"type": "members"` says what is listed, not which record this is.
+            let Some(text) = field.as_str() else { continue };
+            if matches!(key.as_str(), "type" | "kind" | "object") {
+                continue;
             }
-            continue;
-        }
-
-        // Block string literal `""" ... """`.
-        if b == b'"' && i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-            i += 3;
-            while i < len {
-                if bytes[i] == b'\\' && i + 3 < len && &bytes[i + 1..i + 4] == b"\"\"\"" {
-                    i += 4;
-                    continue;
+            for (i, segment) in route.segments.iter().take(MAX_SLUG_POSITIONS).enumerate() {
+                if segment
+                    .literal()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(text))
+                {
+                    named_segments |= 1 << i;
                 }
-                if i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
-                    i += 3;
-                    break;
-                }
-                i += 1;
             }
-            continue;
         }
-
-        // Quoted string literal `"..."`.
-        if b == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        // Variable (`$ident`) or directive (`@ident`) — never a top-level operation keyword.
-        if b == b'$' || b == b'@' {
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            continue;
-        }
-
-        if b == b'(' {
-            paren_depth += 1;
-            i += 1;
-            continue;
-        }
-
-        if b == b')' {
-            paren_depth = paren_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-
-        if b == b'{' {
-            if brace_depth == 0 && paren_depth == 0 && expecting_mutation_body {
-                return true;
-            }
-            brace_depth += 1;
-            at_definition_start = false;
-            i += 1;
-            continue;
-        }
-
-        if b == b'}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            if brace_depth == 0 && paren_depth == 0 {
-                expecting_mutation_body = false;
-                at_definition_start = true;
-            }
-            i += 1;
-            continue;
-        }
-
-        // Identifier token.
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if brace_depth == 0 && paren_depth == 0 && at_definition_start {
-                let ident = &doc[start..i];
-                if ident == "mutation" {
-                    expecting_mutation_body = true;
-                }
-                at_definition_start = false;
-            }
-            continue;
-        }
-
-        i += 1;
+        Some(Self {
+            has_list: has_listing(&value),
+            has_id: has_id(record),
+            named_segments,
+            fields: record
+                .keys()
+                .filter(|key| !ID_KEYS.contains(&key.as_str()))
+                .cloned()
+                .collect(),
+        })
     }
 
-    false
+    /// Whether the response repeats the name in segment `position`.
+    const fn names(&self, position: usize) -> bool {
+        self.named_segments & (1 << position) != 0
+    }
+
+    /// Whether the response alone shows that it is the record segment `position` names: it
+    /// repeats the name, or has an id and lists nothing. `{"items": []}`,
+    /// `{"org": {"id": 1}, "items": []}` or `{"success": true, "message": "ok"}` is what
+    /// unrelated endpoints share.
+    const fn is_record_at(&self, position: usize) -> bool {
+        self.names(position) || (self.has_id && !self.has_list)
+    }
+
+    /// Whether this has most of `fields`; an id in common says nothing.
+    fn has_most_of(&self, fields: &BTreeSet<String>) -> bool {
+        self.fields.intersection(fields).count() * 2 > fields.len()
+    }
+}
+
+fn has_id(object: &Map<String, Value>) -> bool {
+    ID_KEYS.iter().any(|key| object.contains_key(*key))
+}
+
+/// The record a response holds: the response itself, or the object under `data`, `result` or
+/// its only key.
+fn record_in(response: &Map<String, Value>) -> &Map<String, Value> {
+    if has_id(response) {
+        return response;
+    }
+    response
+        .get("data")
+        .or_else(|| response.get("result"))
+        .or_else(|| response.values().next().filter(|_| response.len() == 1))
+        .and_then(Value::as_object)
+        .unwrap_or(response)
+}
+
+/// Whether `value` holds a list that is empty or has more than plain values in it.
+fn has_listing(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.values().any(has_listing),
+        Value::Array(items) => {
+            items.is_empty() || items.iter().any(|i| i.is_object() || i.is_array())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
+
+/// `/users/me`: an endpoint of its own beside the records, and no collection.
+fn is_self_alias(segment: &str) -> bool {
+    ["me", "self", "current"]
+        .iter()
+        .any(|alias| segment.eq_ignore_ascii_case(alias))
+}
+
+/// `api`, `rest`, `v1`, `v2.1`: what follows is the name of a collection, not of a record.
+fn is_api_root(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    matches!(lower.as_str(), "api" | "apis" | "rest" | "rpc")
+        || lower.strip_prefix('v').is_some_and(|version| {
+            !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+}
+
+/// The literal at `position` when it may be a record's name: it follows a collection's name.
+fn slug_candidate(segments: &[Segment], position: usize) -> Option<&str> {
+    let collection = segments.get(position.checked_sub(1)?)?.literal()?;
+    if is_api_root(collection) || is_self_alias(collection) {
+        return None;
+    }
+    let name = segments.get(position)?.literal()?;
+    (!is_self_alias(name)).then_some(name)
+}
+
+/// Exchanges that differ in one path position only, by the name in it. Keyed by the origin and
+/// the segments before and after that position.
+type Siblings<'a> =
+    BTreeMap<(&'a str, &'a [Segment], &'a [Segment]), BTreeMap<&'a str, Vec<usize>>>;
+
+/// Turn word-like names into parameters: `/users/alice`, `/users/bob` and `/users/carol` are
+/// `/users/{slug}` when at least [`MIN_SLUG_VALUES`] of them answer a `GET` with a record of the
+/// same fields; `/users/dave`, a record with most of those fields, then is one too. A name found
+/// this way is one on every route below the same prefix, whatever the method or status. An
+/// endpoint that answers with no such record (`/users/search`, `/users/settings`) stays apart.
+/// Returns how many names were folded.
+fn fold_slugs(routes: &mut [Route<'_>]) -> usize {
+    let mut shapes: Vec<Option<Option<RecordShape>>> = Vec::new();
+    shapes.resize_with(routes.len(), || None);
+    let mut folded = 0;
+    for position in 1..MAX_SLUG_POSITIONS {
+        let mut siblings: Siblings<'_> = BTreeMap::new();
+        for (i, route) in routes.iter().enumerate() {
+            if route.method == "GET"
+                && (200..300).contains(&route.sample.response_status)
+                && let Some(name) = slug_candidate(&route.segments, position)
+            {
+                let (before, rest) = route.segments.split_at(position);
+                siblings
+                    .entry((&route.origin, before, &rest[1..]))
+                    .or_default()
+                    .entry(name)
+                    .or_default()
+                    .push(i);
+            }
+        }
+
+        let mut slugs: BTreeSet<(&str, &[Segment], &str)> = BTreeSet::new();
+        for ((origin, before, _), names) in siblings {
+            if names.len() < MIN_SLUG_VALUES {
+                continue;
+            }
+            for &i in names.values().flatten() {
+                shapes[i].get_or_insert_with(|| RecordShape::of(&routes[i]));
+            }
+            let records: Vec<(&str, &RecordShape)> = names
+                .iter()
+                .flat_map(|(name, members)| members.iter().map(move |&i| (*name, i)))
+                .filter_map(|(name, i)| Some((name, shapes[i].as_ref()?.as_ref()?)))
+                .filter(|(_, shape)| shape.has_id || shape.names(position))
+                .collect();
+            let mut by_fields: BTreeMap<&BTreeSet<String>, BTreeSet<&str>> = BTreeMap::new();
+            for &(name, shape) in &records {
+                if shape.is_record_at(position) {
+                    by_fields.entry(&shape.fields).or_default().insert(name);
+                }
+            }
+            by_fields.retain(|_, same| same.len() >= MIN_SLUG_VALUES);
+            let mut largest: Vec<&BTreeSet<String>> = by_fields.keys().copied().collect();
+            largest.sort_by_key(|fields| Reverse(by_fields[fields].len()));
+            largest.truncate(MAX_SLUG_GROUPS);
+            for (name, shape) in records {
+                if by_fields
+                    .get(&shape.fields)
+                    .is_some_and(|same| same.contains(name))
+                    || largest.iter().any(|fields| shape.has_most_of(fields))
+                {
+                    slugs.insert((origin, before, name));
+                }
+            }
+        }
+
+        folded += slugs.len();
+        let hits: Vec<usize> = (0..routes.len())
+            .filter(|&i| {
+                let route = &routes[i];
+                slug_candidate(&route.segments, position).is_some_and(|name| {
+                    slugs.contains(&(&route.origin, &route.segments[..position], name))
+                })
+            })
+            .collect();
+        for i in hits {
+            routes[i].segments[position] = Segment::Slug;
+        }
+    }
+    folded
+}
+
+/// Give paths that differ only in the kind of a parameter one template, on every host: OpenAPI
+/// takes `/users/{id}` and `/users/{slug}` for the same path and forbids having both.
+fn unify_path_params(routes: &mut [Route<'_>]) {
+    let mut same_path: BTreeMap<Vec<Option<&str>>, Vec<usize>> = BTreeMap::new();
+    for (i, route) in routes.iter().enumerate() {
+        let literals = route.segments.iter().map(Segment::literal).collect();
+        same_path.entry(literals).or_default().push(i);
+    }
+    let mut unified: Vec<(Vec<usize>, Vec<Segment>)> = Vec::new();
+    for members in same_path.into_values() {
+        let mut segments = routes[members[0]].segments.clone();
+        for &i in &members {
+            for (kept, seen) in segments.iter_mut().zip(&routes[i].segments) {
+                if kept != seen {
+                    let slug = *kept == Segment::Slug || *seen == Segment::Slug;
+                    *kept = if slug { Segment::Slug } else { Segment::Token };
+                }
+            }
+        }
+        unified.push((members, segments));
+    }
+    for (members, segments) in unified {
+        for i in members {
+            routes[i].segments.clone_from(&segments);
+        }
+    }
+}
+
+fn is_graphql_path(url: &Url) -> bool {
+    url.path().to_ascii_lowercase().contains("graphql")
+}
+
+/// The name of the GraphQL operation an exchange asks for, or `None` when it asks for none that
+/// can be told. A batch is `[A, B]`.
+fn graphql_operation_label(url: &Url, content_type: Option<&str>, body: &[u8]) -> Option<String> {
+    let on_graphql_path = is_graphql_path(url);
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    };
+    let extensions = param("extensions").and_then(|text| serde_json::from_str(&text).ok());
+    let from_url = name_graphql_operation(
+        param("query").as_deref(),
+        param("operationName").as_deref(),
+        extensions.as_ref(),
+        on_graphql_path,
+    );
+    if from_url.is_some() || body.is_empty() || body.len() > MAX_BODY_BYTES {
+        return from_url;
+    }
+
+    let from_json = |request: &Value| {
+        name_graphql_operation(
+            request["query"].as_str(),
+            request["operationName"].as_str(),
+            request.get("extensions"),
+            on_graphql_path,
+        )
+    };
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Array(batch)) => {
+            let names: BTreeSet<String> = batch
+                .iter()
+                .take(MAX_ARRAY_SAMPLE_ITEMS)
+                .filter_map(from_json)
+                .collect();
+            (!names.is_empty())
+                .then(|| format!("[{}]", names.into_iter().collect::<Vec<_>>().join(", ")))
+        }
+        Ok(request) => from_json(&request),
+        Err(_) if on_graphql_path || content_type.is_some_and(|ct| ct.contains("graphql")) => {
+            name_graphql_operation(std::str::from_utf8(body).ok(), None, None, true)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Name an operation by `operationName`, else the name in its document, else its root fields,
+/// else the hash of its persisted query. Never holds an argument or a variable.
+fn name_graphql_operation(
+    document: Option<&str>,
+    operation_name: Option<&str>,
+    extensions: Option<&Value>,
+    on_graphql_path: bool,
+) -> Option<String> {
+    let operations = document.map(graphql_operations).unwrap_or_default();
+    let persisted = extensions
+        .and_then(|e| e["persistedQuery"]["sha256Hash"].as_str())
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    if operations.is_empty() && persisted.is_none() && !on_graphql_path {
+        return None;
+    }
+    let first = operations.first();
+    let named = [operation_name, first.and_then(|operation| operation.name)];
+    if let Some(name) = named
+        .into_iter()
+        .flatten()
+        .find(|name| is_valid_graphql_name(name))
+    {
+        return Some(name.to_string());
+    }
+    if let Some(operation) = first {
+        let fields: Vec<&str> = operation
+            .root_fields
+            .iter()
+            .copied()
+            .filter(|field| is_valid_graphql_name(field))
+            .collect();
+        return Some(format!("{{ {} }}", fields.join(", ")));
+    }
+    persisted.map(|hash| format!("persisted {}", &hash[..12]))
 }
 
 fn sample_contains_graphql_mutation(url: &Url, content_type: Option<&str>, body: &[u8]) -> bool {
-    let path_is_graphql = url.path().to_ascii_lowercase().contains("graphql");
+    let path_is_graphql = is_graphql_path(url);
 
     for (key, val) in url.query_pairs() {
         let key_lower = key.to_ascii_lowercase();
@@ -1097,62 +1349,35 @@ impl BodyMediaAccum {
     }
 }
 
+type MediaSchemas = BTreeMap<String, BodyMediaAccum>;
+
+/// The bodies of one GraphQL operation, or of all exchanges where there is none.
+#[derive(Debug, Clone, Default)]
+struct ExchangeSchemas {
+    request: MediaSchemas,
+    responses: BTreeMap<u16, MediaSchemas>,
+}
+
+/// What was seen of one method on one path of one host.
 #[derive(Debug, Clone)]
 struct OperationAccum {
     path_params: Vec<FoldedPathParam>,
     query_params: BTreeMap<String, InferredSchema>,
     header_params: BTreeSet<String>,
-    request_bodies: BTreeMap<String, BodyMediaAccum>,
-    responses: BTreeMap<u16, BTreeMap<String, BodyMediaAccum>>,
+    /// By GraphQL operation; `None` holds everything else.
+    exchanges: BTreeMap<Option<String>, ExchangeSchemas>,
     observed_statuses: BTreeSet<u16>,
     observed_count: usize,
     saw_graphql_mutation: bool,
 }
 
 impl OperationAccum {
-    fn new(path_params: Vec<FoldedPathParam>) -> Self {
+    const fn new(path_params: Vec<FoldedPathParam>) -> Self {
         Self {
             path_params,
             query_params: BTreeMap::new(),
             header_params: BTreeSet::new(),
-            request_bodies: BTreeMap::new(),
-            responses: BTreeMap::new(),
-            observed_statuses: BTreeSet::new(),
-            observed_count: 0,
-            saw_graphql_mutation: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct PathAccum {
-    operations: BTreeMap<String, OperationAccum>,
-}
-
-impl PathAccum {
-    const fn new() -> Self {
-        Self {
-            operations: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct CatalogOpAccum {
-    path_params: Vec<FoldedPathParam>,
-    query_params: BTreeMap<String, InferredSchema>,
-    safe_headers: BTreeSet<String>,
-    observed_statuses: BTreeSet<u16>,
-    observed_count: usize,
-    saw_graphql_mutation: bool,
-}
-
-impl CatalogOpAccum {
-    fn new(path_params: Vec<FoldedPathParam>) -> Self {
-        Self {
-            path_params,
-            query_params: BTreeMap::new(),
-            safe_headers: BTreeSet::new(),
+            exchanges: BTreeMap::new(),
             observed_statuses: BTreeSet::new(),
             observed_count: 0,
             saw_graphql_mutation: false,
@@ -1183,7 +1408,7 @@ fn find_content_type(headers: &[(String, String)]) -> Option<String> {
 }
 
 fn ingest_body(
-    media_map: &mut BTreeMap<String, BodyMediaAccum>,
+    media_map: &mut MediaSchemas,
     content_type: Option<String>,
     body: &[u8],
     stats: &mut SynthesisStats,
@@ -1326,8 +1551,7 @@ pub fn synthesize_openapi_with_known_secrets(
     };
 
     let mut servers: BTreeSet<String> = BTreeSet::new();
-    let mut paths: BTreeMap<String, PathAccum> = BTreeMap::new();
-    let mut catalog_ops: BTreeMap<(String, String, String), CatalogOpAccum> = BTreeMap::new();
+    let mut routes: Vec<Route<'_>> = Vec::with_capacity(bounded.len());
 
     for sample in bounded {
         stats.exchanges_inspected += 1;
@@ -1346,6 +1570,30 @@ pub fn synthesize_openapi_with_known_secrets(
         if servers.len() < MAX_SERVERS {
             servers.insert(origin.clone());
         }
+        let segments = split_path(url.path());
+        routes.push(Route {
+            sample,
+            method: method_upper,
+            url,
+            origin,
+            segments,
+        });
+    }
+    stats.path_slugs_folded = fold_slugs(&mut routes);
+    unify_path_params(&mut routes);
+
+    // Keyed by (origin, path template, method).
+    let mut operations: BTreeMap<(String, String, String), OperationAccum> = BTreeMap::new();
+    let mut host_paths: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for route in routes {
+        let Route {
+            sample,
+            method,
+            url,
+            origin,
+            segments,
+        } = route;
 
         // Strip all auth/session/secret headers BEFORE synthesis.
         let mut clean_req_headers: Vec<(String, String)> = Vec::new();
@@ -1368,10 +1616,14 @@ pub fn synthesize_openapi_with_known_secrets(
         let req_ct = find_content_type(&clean_req_headers);
         let resp_ct = find_content_type(&clean_resp_headers);
 
-        let folded = fold_path_template(url.path());
-        if !paths.contains_key(&folded.template) && paths.len() >= MAX_PATH_TEMPLATES {
-            stats.path_templates_dropped_by_cap += 1;
-            continue;
+        let folded = render_path(&segments);
+        let host_path = (origin.clone(), folded.template.clone());
+        if !host_paths.contains(&host_path) {
+            if host_paths.len() >= MAX_PATH_TEMPLATES {
+                stats.path_templates_dropped_by_cap += 1;
+                continue;
+            }
+            host_paths.insert(host_path);
         }
 
         let is_gql_mutation =
@@ -1380,14 +1632,10 @@ pub fn synthesize_openapi_with_known_secrets(
             stats.graphql_mutations_rejected += 1;
         }
 
-        let path_entry = paths
-            .entry(folded.template.clone())
-            .or_insert_with(PathAccum::new);
-        let method_key = method_upper.to_ascii_lowercase();
-        let op = path_entry
-            .operations
-            .entry(method_key)
-            .or_insert_with(|| OperationAccum::new(folded.params.clone()));
+        let has_request_schema = !is_read_only_method(&method);
+        let op = operations
+            .entry((origin, folded.template, method))
+            .or_insert_with(|| OperationAccum::new(folded.params));
 
         op.observed_count += 1;
         if is_gql_mutation {
@@ -1420,73 +1668,59 @@ pub fn synthesize_openapi_with_known_secrets(
             }
         }
 
-        // Request body schema (only for methods that conventionally carry bodies).
-        if !sample.request_body.is_empty()
-            && !matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS")
-        {
-            ingest_body(
-                &mut op.request_bodies,
-                req_ct.clone(),
-                &sample.request_body,
-                &mut stats,
-            );
-        }
-
-        // Response status & structural body schema.
         let status = if (100..=599).contains(&sample.response_status) {
             sample.response_status
         } else {
             200
         };
         op.observed_statuses.insert(status);
-        let resp_media = op.responses.entry(status).or_default();
-        ingest_body(resp_media, resp_ct, &sample.response_body, &mut stats);
 
-        // Track per-(origin, path_template, method) state for ReadOnlyActionCatalog.
-        let cat_key = (origin, folded.template, method_upper);
-        let cat_entry = catalog_ops
-            .entry(cat_key)
-            .or_insert_with(|| CatalogOpAccum::new(folded.params));
-        cat_entry.observed_count += 1;
-        cat_entry.observed_statuses.insert(status);
-        if is_gql_mutation {
-            cat_entry.saw_graphql_mutation = true;
+        let label = graphql_operation_label(&url, req_ct.as_deref(), &sample.request_body);
+        if op.exchanges.len() >= MAX_GRAPHQL_OPERATIONS && !op.exchanges.contains_key(&label) {
+            stats.graphql_operations_dropped_by_cap += 1;
+            continue;
         }
-        for (q_name, q_val) in url.query_pairs() {
-            let name = q_name.into_owned();
-            if name.is_empty() {
-                continue;
-            }
-            if let Some(existing) = cat_entry.query_params.get_mut(&name) {
-                existing.observe_query_scalar(&q_val);
-            } else if cat_entry.query_params.len() < MAX_QUERY_PARAMS_PER_OP {
-                let mut schema = InferredSchema::new();
-                schema.observe_query_scalar(&q_val);
-                cat_entry.query_params.insert(name, schema);
-            }
+        let schemas = op.exchanges.entry(label).or_default();
+        // Request body schema (only for methods that conventionally carry bodies).
+        if has_request_schema {
+            ingest_body(
+                &mut schemas.request,
+                req_ct,
+                &sample.request_body,
+                &mut stats,
+            );
         }
-        for (h_name, _) in &clean_req_headers {
-            let lower = h_name.trim().to_ascii_lowercase();
-            if is_standard_transport_header(&lower) || !is_valid_http_header_token(&lower) {
-                continue;
-            }
-            if cat_entry.safe_headers.len() < MAX_HEADERS_PER_OP {
-                cat_entry.safe_headers.insert(lower);
-            }
-        }
+        ingest_body(
+            schemas.responses.entry(status).or_default(),
+            resp_ct,
+            &sample.response_body,
+            &mut stats,
+        );
     }
 
     // Build OpenAPI 3.1.0 JSON Value deterministically.
-    let mut paths_obj = Map::new();
-    for (template, path_acc) in &paths {
-        let mut path_item = Map::new();
-        for (method_key, op) in &path_acc.operations {
-            stats.operations_synthesized += 1;
-            path_item.insert(method_key.clone(), render_openapi_operation(op));
-        }
-        paths_obj.insert(template.clone(), Value::Object(path_item));
+    let mut by_path: BTreeMap<&str, BTreeMap<&str, Vec<HostOperation<'_>>>> = BTreeMap::new();
+    for ((origin, template, method), op) in &operations {
+        by_path
+            .entry(template)
+            .or_default()
+            .entry(method)
+            .or_default()
+            .push((origin, op));
     }
-    stats.path_templates_synthesized = paths.len();
+    let mut paths_obj = Map::new();
+    for (template, methods) in &by_path {
+        let mut path_item = Map::new();
+        for (method, hosts) in methods {
+            stats.operations_synthesized += 1;
+            path_item.insert(
+                method.to_ascii_lowercase(),
+                render_openapi_operation(hosts, servers.len() > 1),
+            );
+        }
+        paths_obj.insert((*template).to_string(), Value::Object(path_item));
+    }
+    stats.path_templates_synthesized = by_path.len();
 
     let servers_arr: Vec<Value> = servers
         .iter()
@@ -1509,7 +1743,7 @@ pub fn synthesize_openapi_with_known_secrets(
     // Build strictly whitelisted ReadOnlyActionCatalog (`GET`, `HEAD`, `OPTIONS` only,
     // excluding any endpoint that observed a GraphQL mutation).
     let mut actions = Vec::new();
-    for ((origin, path_template, method_upper), op) in catalog_ops {
+    for ((origin, path_template, method_upper), op) in operations {
         if !is_read_only_method(&method_upper) {
             stats.mutating_operations_excluded += 1;
             continue;
@@ -1562,7 +1796,7 @@ pub fn synthesize_openapi_with_known_secrets(
             path_template,
             path_params,
             query_params,
-            safe_headers: op.safe_headers.into_iter().collect(),
+            safe_headers: op.header_params.into_iter().collect(),
             observed_statuses: op.observed_statuses.into_iter().collect(),
             observed_count: op.observed_count,
         });
@@ -1609,11 +1843,88 @@ pub fn synthesize_openapi_with_known_secrets(
     })
 }
 
-fn render_openapi_operation(op: &OperationAccum) -> Value {
+/// One method on one path, as seen on the host named first.
+type HostOperation<'a> = (&'a str, &'a OperationAccum);
+
+/// A schema with the GraphQL operation and the host it was seen for.
+type SeenSchema<'a> = (Option<&'a str>, &'a str, Value);
+
+/// One schema for all of `seen`. Schemas that differ, or belong to different GraphQL operations,
+/// become `anyOf` branches titled with the operation and, where it matters, the hosts.
+fn combine_schemas(seen: Vec<SeenSchema<'_>>, many_hosts: bool) -> Value {
+    let mut distinct: Vec<(Option<&str>, Vec<&str>, Value)> = Vec::new();
+    for (operation, host, schema) in seen {
+        match distinct
+            .iter_mut()
+            .find(|(o, _, s)| *o == operation && *s == schema)
+        {
+            Some((_, hosts, _)) => hosts.push(host),
+            None => distinct.push((operation, vec![host], schema)),
+        }
+    }
+    let name_hosts = many_hosts && distinct.len() > 1;
+    let mut branches: Vec<Value> = distinct
+        .into_iter()
+        .map(|(operation, hosts, mut schema)| {
+            let hosts = name_hosts.then(|| hosts.join(", "));
+            let title = match (operation, hosts) {
+                (Some(operation), Some(hosts)) => Some(format!("{operation} at {hosts}")),
+                (Some(operation), None) => Some(operation.to_string()),
+                (None, hosts) => hosts,
+            };
+            if let (Some(title), Value::Object(map)) = (title, &mut schema) {
+                map.insert("title".to_string(), Value::String(title));
+            }
+            schema
+        })
+        .collect();
+    if branches.len() == 1 {
+        branches.remove(0)
+    } else {
+        json!({ "anyOf": branches })
+    }
+}
+
+/// The `content` of a request or response: each media type with its combined schema.
+fn render_content<'a>(
+    bodies: impl Iterator<Item = (Option<&'a str>, &'a str, &'a MediaSchemas)>,
+    many_hosts: bool,
+) -> Map<String, Value> {
+    let mut by_media: BTreeMap<&str, Vec<SeenSchema<'_>>> = BTreeMap::new();
+    for (operation, host, media_map) in bodies {
+        for (media_type, body) in media_map {
+            let schema = if body.has_structured_schema {
+                body.schema.to_openapi_value(0)
+            } else {
+                json!({})
+            };
+            by_media
+                .entry(media_type)
+                .or_default()
+                .push((operation, host, schema));
+        }
+    }
+    by_media
+        .into_iter()
+        .map(|(media_type, seen)| {
+            let schema = combine_schemas(seen, many_hosts);
+            (media_type.to_string(), json!({ "schema": schema }))
+        })
+        .collect()
+}
+
+/// Render one method of one path from every host it was seen on (at least one).
+fn render_openapi_operation(hosts: &[HostOperation<'_>], list_servers: bool) -> Value {
     let mut obj = Map::new();
+    let many_hosts = hosts.len() > 1;
+    if list_servers {
+        let servers: Vec<Value> = hosts.iter().map(|(url, _)| json!({ "url": url })).collect();
+        obj.insert("servers".to_string(), Value::Array(servers));
+    }
 
     let mut params = Vec::new();
-    for p in &op.path_params {
+    // The same template has the same parameters on every host.
+    for p in hosts.iter().take(1).flat_map(|(_, op)| &op.path_params) {
         let mut schema = Map::new();
         schema.insert("type".to_string(), Value::String(p.schema_type.clone()));
         if let Some(fmt) = &p.format {
@@ -1627,16 +1938,27 @@ fn render_openapi_operation(op: &OperationAccum) -> Value {
         }));
     }
 
-    for (q_name, q_schema) in &op.query_params {
+    let mut query_params: BTreeMap<&str, Vec<SeenSchema<'_>>> = BTreeMap::new();
+    for (host, op) in hosts {
+        for (name, schema) in &op.query_params {
+            query_params
+                .entry(name)
+                .or_default()
+                .push((None, host, schema.to_openapi_value(0)));
+        }
+    }
+    for (q_name, seen) in query_params {
         params.push(json!({
             "name": q_name,
             "in": "query",
             "required": false,
-            "schema": q_schema.to_openapi_value(0),
+            "schema": combine_schemas(seen, many_hosts),
         }));
     }
 
-    for h_name in &op.header_params {
+    let header_params: BTreeSet<&String> =
+        hosts.iter().flat_map(|(_, op)| &op.header_params).collect();
+    for h_name in header_params {
         params.push(json!({
             "name": h_name,
             "in": "header",
@@ -1649,49 +1971,42 @@ fn render_openapi_operation(op: &OperationAccum) -> Value {
         obj.insert("parameters".to_string(), Value::Array(params));
     }
 
-    if !op.request_bodies.is_empty() {
-        let mut content = Map::new();
-        for (mt, body_acc) in &op.request_bodies {
-            let schema = if body_acc.has_structured_schema {
-                body_acc.schema.to_openapi_value(0)
-            } else {
-                json!({})
-            };
-            content.insert(mt.clone(), json!({ "schema": schema }));
-        }
-        obj.insert(
-            "requestBody".to_string(),
-            json!({ "content": Value::Object(content) }),
-        );
+    let exchanges = || {
+        hosts.iter().flat_map(|(host, op)| {
+            op.exchanges
+                .iter()
+                .map(move |(operation, schemas)| (operation.as_deref(), *host, schemas))
+        })
+    };
+    let content = render_content(
+        exchanges().map(|(operation, host, schemas)| (operation, host, &schemas.request)),
+        many_hosts,
+    );
+    if !content.is_empty() {
+        obj.insert("requestBody".to_string(), json!({ "content": content }));
     }
 
+    let statuses: BTreeSet<u16> = hosts
+        .iter()
+        .flat_map(|(_, op)| op.observed_statuses.iter().copied())
+        .collect();
     let mut responses = Map::new();
-    for (status, media_map) in &op.responses {
+    for status in statuses {
         let mut resp_obj = Map::new();
         resp_obj.insert(
             "description".to_string(),
-            Value::String(status_phrase(*status).to_string()),
+            Value::String(status_phrase(status).to_string()),
         );
-        if !media_map.is_empty() {
-            let mut content = Map::new();
-            for (mt, body_acc) in media_map {
-                let schema = if body_acc.has_structured_schema {
-                    body_acc.schema.to_openapi_value(0)
-                } else {
-                    json!({})
-                };
-                content.insert(mt.clone(), json!({ "schema": schema }));
-            }
+        let content = render_content(
+            exchanges().filter_map(|(operation, host, schemas)| {
+                Some((operation, host, schemas.responses.get(&status)?))
+            }),
+            many_hosts,
+        );
+        if !content.is_empty() {
             resp_obj.insert("content".to_string(), Value::Object(content));
         }
         responses.insert(status.to_string(), Value::Object(resp_obj));
-    }
-
-    if responses.is_empty() {
-        responses.insert(
-            "200".to_string(),
-            json!({ "description": "Observed response" }),
-        );
     }
     obj.insert("responses".to_string(), Value::Object(responses));
 
@@ -1888,6 +2203,346 @@ mod tests {
         // Base64 opaque token with padding folds cleanly.
         let b64 = fold_path_template("/tokens/YWJjZGVmZ2hpamtsbW5vcDEyMzQ=");
         assert_eq!(b64.template, "/tokens/{token_id}");
+    }
+
+    fn exchange(
+        method: &str,
+        url: &str,
+        request_body: &str,
+        status: u16,
+        response_body: &str,
+    ) -> CapturedHttpSample {
+        let json_type = vec![("Content-Type".to_string(), "application/json".to_string())];
+        CapturedHttpSample {
+            method: method.to_string(),
+            url: url.to_string(),
+            request_headers: json_type.clone(),
+            request_body: request_body.as_bytes().to_vec(),
+            response_status: status,
+            response_headers: json_type,
+            response_body: response_body.as_bytes().to_vec(),
+        }
+    }
+
+    fn path_keys(bundle: &SynthesizedApiBundle) -> Vec<&str> {
+        bundle.openapi["paths"]
+            .as_object()
+            .map(|paths| paths.keys().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// The titled `anyOf` branches of a JSON body schema: title and property names.
+    fn branches(content: &Value) -> Vec<(&str, Vec<&str>)> {
+        content["application/json"]["schema"]["anyOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|branch| {
+                let names = branch["properties"]
+                    .as_object()
+                    .map(|p| p.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                (branch["title"].as_str().unwrap_or("untitled"), names)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn names_answered_with_the_same_record_fold_into_a_slug() -> Result<(), TrafficSchemaError> {
+        // A map in the record has other keys for each user.
+        let user = |name: &str, role: &str| {
+            exchange(
+                "GET",
+                &format!("https://a.example/api/users/{name}"),
+                "",
+                200,
+                &format!(r#"{{"id":1,"bio":"x","roles":{{"{role}":true}}}}"#),
+            )
+        };
+        let mut samples = vec![
+            user("alice", "r1"),
+            user("bob", "r2"),
+            user("me", "r3"),
+            exchange(
+                "GET",
+                "https://a.example/api/users/search",
+                "",
+                200,
+                r#"{"hits":[]}"#,
+            ),
+            // Has an id, but is no user.
+            exchange(
+                "GET",
+                "https://a.example/api/users/settings",
+                "",
+                200,
+                r#"{"id":9,"theme":"dark"}"#,
+            ),
+            exchange("DELETE", "https://a.example/api/users/alice", "", 204, ""),
+            exchange(
+                "GET",
+                "https://a.example/api/users/alice/keys",
+                "",
+                403,
+                "{}",
+            ),
+            // A record with a field of its own.
+            exchange(
+                "GET",
+                "https://a.example/api/users/dave",
+                "",
+                200,
+                r#"{"id":4,"bio":null,"roles":{},"company":{"name":"y"},"tags":[]}"#,
+            ),
+        ];
+        // Two names are not enough.
+        let two = synthesize_openapi(&samples)?;
+        assert_eq!(two.stats.path_slugs_folded, 0);
+        assert!(path_keys(&two).contains(&"/api/users/alice"));
+
+        samples.push(user("carol", "r4"));
+        let three = synthesize_openapi(&samples)?;
+        assert_eq!(
+            path_keys(&three),
+            [
+                "/api/users/me",
+                "/api/users/search",
+                "/api/users/settings",
+                "/api/users/{slug}",
+                "/api/users/{slug}/keys"
+            ]
+        );
+        assert_eq!(three.stats.path_slugs_folded, 4);
+        let item = &three.openapi["paths"]["/api/users/{slug}"];
+        assert_eq!(item["get"]["parameters"][0]["name"], "slug");
+        assert!(item["delete"].is_object());
+        for name in ["alice", "bob", "carol", "dave"] {
+            assert!(!three.openapi_json.contains(name));
+            assert!(
+                three
+                    .read_only_catalog
+                    .actions
+                    .iter()
+                    .all(|a| !a.path_template.contains(name) && !a.action_id.contains(name))
+            );
+        }
+
+        samples.reverse();
+        assert_eq!(
+            synthesize_openapi(&samples)?.digest_blake3,
+            three.digest_blake3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_with_lists_folds_when_it_repeats_its_name() -> Result<(), TrafficSchemaError> {
+        let samples: Vec<_> = ["red-shoe", "blue-hat", "old-bag"]
+            .iter()
+            .map(|slug| {
+                exchange(
+                    "GET",
+                    &format!("https://a.example/shop/{slug}"),
+                    "",
+                    200,
+                    &format!(r#"{{"slug":"{slug}","tags":[]}}"#),
+                )
+            })
+            .collect();
+        assert_eq!(path_keys(&synthesize_openapi(&samples)?), ["/shop/{slug}"]);
+        Ok(())
+    }
+
+    #[test]
+    fn endpoints_that_only_share_a_shape_do_not_fold() -> Result<(), TrafficSchemaError> {
+        let record = r#"{"id":1,"name":"x"}"#;
+        for (method, prefix, status, body) in [
+            ("GET", "/api", 200, record),
+            ("GET", "/v2", 200, record),
+            ("GET", "", 200, record),
+            ("GET", "/orgs/7", 200, record),
+            ("GET", "/admin", 200, r#"{"items":[],"total":0}"#),
+            ("GET", "/admin", 403, r#"{"error":"no","code":1}"#),
+            ("GET", "/health", 200, r#"{"status":"ok"}"#),
+            ("GET", "/admin", 200, r#"{"success":true,"message":"ok"}"#),
+            ("GET", "/org", 200, r#"{"org":{"id":1},"items":[{"id":2}]}"#),
+            ("GET", "/org", 200, r#"{"org":{"id":1},"total":3}"#),
+            ("GET", "/org", 200, r#"{"id":1,"items":[]}"#),
+            ("POST", "/users", 200, record),
+        ] {
+            let samples: Vec<_> = ["users", "roles", "groups"]
+                .iter()
+                .map(|name| {
+                    let url = format!("https://a.example{prefix}/{name}");
+                    exchange(method, &url, "", status, body)
+                })
+                .collect();
+            let bundle = synthesize_openapi(&samples)?;
+            assert_eq!(path_keys(&bundle).len(), 3, "{method} {prefix} {body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paths_that_differ_in_the_kind_of_parameter_are_one() -> Result<(), TrafficSchemaError> {
+        let get = |url: &str| exchange("GET", url, "", 200, r#"{"id":1}"#);
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let bundle = synthesize_openapi(&[
+            get("https://a.example/users/alice"),
+            get("https://a.example/users/bob"),
+            get("https://a.example/users/carol"),
+            get("https://a.example/users/42"),
+            get("https://b.example/users/7"),
+            get("https://a.example/orders/42/lines/1"),
+            get(&format!("https://a.example/orders/{uuid}/lines/2")),
+            get("https://a.example/orders/42"),
+        ])?;
+        assert_eq!(
+            path_keys(&bundle),
+            [
+                "/orders/{id}",
+                "/orders/{token_id}/lines/{id}",
+                "/users/{slug}"
+            ]
+        );
+        let users = &bundle.openapi["paths"]["/users/{slug}"]["get"];
+        assert_eq!(users["servers"].as_array().map(Vec::len), Some(2));
+        assert_eq!(users["parameters"][0]["schema"], json!({"type": "string"}));
+        Ok(())
+    }
+
+    #[test]
+    fn hosts_that_share_a_path_keep_their_own_schemas() -> Result<(), TrafficSchemaError> {
+        let samples = [
+            exchange(
+                "GET",
+                "https://a.example/users?page=1",
+                "",
+                200,
+                r#"{"login":"x"}"#,
+            ),
+            exchange(
+                "GET",
+                "https://b.example/users?page=next",
+                "",
+                200,
+                r#"{"total":1}"#,
+            ),
+            exchange("GET", "https://a.example/ping", "", 200, r#"{"up":true}"#),
+            exchange("GET", "https://b.example/ping", "", 200, r#"{"up":true}"#),
+            exchange("GET", "https://b.example/only", "", 200, r#"{"up":true}"#),
+        ];
+        let bundle = synthesize_openapi(&samples)?;
+        let paths = &bundle.openapi["paths"];
+
+        let users = &paths["/users"]["get"];
+        assert_eq!(
+            branches(&users["responses"]["200"]["content"]),
+            [
+                ("https://a.example", vec!["login"]),
+                ("https://b.example", vec!["total"])
+            ]
+        );
+        assert_eq!(
+            users["parameters"][0]["schema"]["anyOf"][0]["type"],
+            "integer"
+        );
+        assert_eq!(
+            users["servers"],
+            json!([{ "url": "https://a.example" }, { "url": "https://b.example" }])
+        );
+        // The same schema on both hosts stays one plain schema.
+        let ping = &paths["/ping"]["get"]["responses"]["200"]["content"]["application/json"];
+        assert_eq!(ping["schema"]["properties"]["up"]["type"], "boolean");
+        assert!(ping["schema"].get("title").is_none());
+        assert_eq!(
+            paths["/only"]["get"]["servers"],
+            json!([{ "url": "https://b.example" }])
+        );
+        // One host needs no servers of its own on each operation.
+        let single = synthesize_openapi(&samples[..1])?;
+        assert!(
+            single.openapi["paths"]["/users"]["get"]
+                .get("servers")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn graphql_operations_keep_their_own_requests_and_responses() -> Result<(), TrafficSchemaError>
+    {
+        let hash = "ab12cd34ef56".repeat(6)[..64].to_string();
+        let post = |body: &str, response: &str| {
+            exchange("POST", "https://a.example/graphql", body, 200, response)
+        };
+        let samples = [
+            post(
+                r#"{"operationName":"","query":"query GetUser($id: ID) { user(id: $id) { id } }","variables":{"id":"sekret"}}"#,
+                r#"{"user":{}}"#,
+            ),
+            post(
+                r#"{"operationName":"Purge","query":"mutation Purge { purge }"}"#,
+                r#"{"purge":true}"#,
+            ),
+            post(
+                r#"{"query":"{ me: viewer(token: \"sekret\") { id } }"}"#,
+                r#"{"me":{}}"#,
+            ),
+            post(
+                &format!(r#"{{"extensions":{{"persistedQuery":{{"sha256Hash":"{hash}"}}}}}}"#),
+                r#"{"cart":{}}"#,
+            ),
+            post(
+                r#"[{"operationName":"B"},{"operationName":"A"}]"#,
+                r#"[{"a":1},{"b":1}]"#,
+            ),
+        ];
+        let bundle = synthesize_openapi(&samples)?;
+        let op = &bundle.openapi["paths"]["/graphql"]["post"];
+        assert_eq!(
+            branches(&op["responses"]["200"]["content"]),
+            [
+                ("GetUser", vec!["user"]),
+                ("Purge", vec!["purge"]),
+                ("[A, B]", vec![]),
+                ("persisted ab12cd34ef56", vec!["cart"]),
+                ("{ viewer }", vec!["me"]),
+            ]
+        );
+        assert_eq!(
+            branches(&op["requestBody"]["content"])[0],
+            ("GetUser", vec!["operationName", "query", "variables"])
+        );
+        assert!(!bundle.openapi_json.contains("sekret"));
+
+        // A search phrase in a REST body is no GraphQL operation.
+        let rest = synthesize_openapi(&[exchange(
+            "POST",
+            "https://a.example/search",
+            r#"{"query":"red shoes","operationName":"x"}"#,
+            200,
+            r#"{"hits":1}"#,
+        )])?;
+        let content = &rest.openapi["paths"]["/search"]["post"]["requestBody"]["content"];
+        assert!(content["application/json"]["schema"].get("title").is_none());
+
+        // Past the limit an operation's bodies are left out, not mixed into another's.
+        let many: Vec<_> = (0..MAX_GRAPHQL_OPERATIONS + 3)
+            .map(|i| {
+                post(
+                    &format!(r#"{{"operationName":"Op{i}"}}"#),
+                    &format!(r#"{{"f{i}":1}}"#),
+                )
+            })
+            .collect();
+        let capped = synthesize_openapi(&many)?;
+        assert_eq!(capped.stats.graphql_operations_dropped_by_cap, 3);
+        let op = &capped.openapi["paths"]["/graphql"]["post"];
+        let kept = branches(&op["responses"]["200"]["content"]);
+        assert_eq!(kept.len(), MAX_GRAPHQL_OPERATIONS);
+        assert!(kept.iter().all(|(_, properties)| properties.len() == 1));
+        Ok(())
     }
 
     #[test]

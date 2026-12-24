@@ -26,6 +26,7 @@ pub mod discovery;
 pub mod egress;
 pub mod encoding;
 pub mod enrich;
+mod graphql_doc;
 pub mod group_send;
 mod in_flight;
 pub mod intercept;
@@ -173,6 +174,7 @@ pub use encoding::{
     decode_chunked_body, decode_http_body, is_likely_binary, unpack_body, unpack_for_export,
 };
 pub use enrich::{AssetEnrichmentResult, enrich_asset_target};
+pub use graphql_doc::is_graphql_mutation_document;
 pub use intercept::{
     DEFAULT_MAX_PENDING_INTERCEPTS, ExchangeRequest, HeldRequest, InterceptController,
     InterceptDecision, InterceptExchange, InterceptOutcome, InterceptPhase, InterceptResolution,
@@ -267,11 +269,11 @@ pub use tls_profile::{
 };
 pub use traffic_schema::{
     ActionParamSpec, CapturedHttpSample, FoldedPath, FoldedPathParam, MAX_ARRAY_SAMPLE_ITEMS,
-    MAX_BODY_BYTES, MAX_HEADERS_PER_OP, MAX_JSON_NODES_PER_BODY, MAX_JSON_SCHEMA_DEPTH,
-    MAX_OBJECT_PROPS, MAX_PATH_TEMPLATES, MAX_QUERY_PARAMS_PER_OP, MAX_SERVERS,
-    MAX_SYNTH_EXCHANGES, OPENAPI_SYNTH_DIGEST_DOMAIN, READ_ONLY_CATALOG_SCHEMA_VERSION,
-    ReadOnlyAction, ReadOnlyActionCatalog, SynthesisStats, SynthesizedApiBundle,
-    TrafficSchemaError, fold_path_template, is_graphql_mutation_document, is_sensitive_header_name,
+    MAX_BODY_BYTES, MAX_GRAPHQL_OPERATIONS, MAX_HEADERS_PER_OP, MAX_JSON_NODES_PER_BODY,
+    MAX_JSON_SCHEMA_DEPTH, MAX_OBJECT_PROPS, MAX_PATH_TEMPLATES, MAX_QUERY_PARAMS_PER_OP,
+    MAX_SERVERS, MAX_SYNTH_EXCHANGES, OPENAPI_SYNTH_DIGEST_DOMAIN,
+    READ_ONLY_CATALOG_SCHEMA_VERSION, ReadOnlyAction, ReadOnlyActionCatalog, SynthesisStats,
+    SynthesizedApiBundle, TrafficSchemaError, fold_path_template, is_sensitive_header_name,
     synthesize_from_workspace_store, synthesize_openapi, synthesize_openapi_with_known_secrets,
 };
 pub use websocket::{
