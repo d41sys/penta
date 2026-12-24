@@ -425,6 +425,10 @@ impl Browser {
                 // A response that sets cookies must not reach the operator's login keychain.
                 "--use-mock-keychain",
                 "--password-store=basic",
+                // Chrome on macOS copies its app bundle at each start and leaves the copy behind
+                // when killed. Only the last `--disable-features` counts: `extra_args` with one
+                // must name this too.
+                "--disable-features=MacAppCodeSignClone",
             ])
             .args(extra_args)
             .arg("about:blank")
@@ -640,7 +644,7 @@ impl OfflineRenderer {
             "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             // No DNS over HTTPS; and no upgrade of an `http` address, which would take the
             // page out of the origin the attack was sent to.
-            "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable",
+            "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MacAppCodeSignClone",
         ]
         .map(str::to_string);
         match Browser::launch(executable, &profile, &args).await {
