@@ -21,7 +21,7 @@ use crate::api_import::build_repeater_seeds_from_spec;
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
 use crate::replay::{
-    ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options,
+    ForeignHost, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options,
 };
 use crate::suite::ToolSource;
 
@@ -218,6 +218,7 @@ impl Sender<'_, '_> {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
+            foreign_host: ForeignHost::IfInScope,
             ..ReplayOptions::default()
         };
         self.sent += 1;

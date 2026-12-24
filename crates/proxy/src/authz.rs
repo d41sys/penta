@@ -34,7 +34,8 @@ use crate::credential_names::{
 use crate::intruder::{AttackContext, AttackControl};
 use crate::is_withheld_body;
 use crate::replay::{
-    ReplayError, ReplayOptions, ReplayRequest, replay_with_options, token_jaccard_similarity,
+    ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
+    token_jaccard_similarity,
 };
 use crate::suite::ToolSource;
 use crate::traffic_schema::{is_sensitive_header_name, is_standard_transport_header};
@@ -979,6 +980,7 @@ pub async fn check_authorization(
             // Without a session there is nothing for the vault to fill in.
             vault_broker: identity.and(vault),
             actor_label: "authz",
+            foreign_host: ForeignHost::IfInScope,
             ..ReplayOptions::default()
         };
         let resp = match control
@@ -995,6 +997,10 @@ pub async fn check_authorization(
                 continue;
             }
             Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => return Err(err),
+            Err(ReplayError::PolicyDenied(reason)) => {
+                variants.push(not_sent(name, AuthzVerdict::Uncertain, &reason));
+                continue;
+            }
             Err(_) => continue,
         };
         if let Some(host) = &host {

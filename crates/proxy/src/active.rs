@@ -20,7 +20,7 @@ use crate::audit_config::{
     NoiseDecision,
 };
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
 use crate::suite::ToolSource;
 use crate::templates::{ActiveScope, AuditTemplate, evaluate_yaml_template};
 
@@ -741,6 +741,8 @@ pub(crate) struct Scan<'a, 'c> {
     pub(crate) exhausted: bool,
     /// Why an exchange that was sent is missing from History; nothing more is sent after it.
     pub(crate) halted: Option<String>,
+    /// Why the last request that did not go out was refused.
+    refused: Option<String>,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -756,6 +758,7 @@ impl<'a, 'c> Scan<'a, 'c> {
             sent: 0,
             exhausted: false,
             halted: None,
+            refused: None,
         }
     }
 }
@@ -764,6 +767,15 @@ impl Scan<'_, '_> {
     /// No further request goes out: the budget is spent or History is failing.
     pub(crate) const fn halted(&self) -> bool {
         self.exhausted || self.halted.is_some()
+    }
+
+    /// Why nothing could be compared: what stopped or refused the send.
+    pub(crate) fn no_baseline(&mut self) -> String {
+        match (self.halted.take(), self.refused.take()) {
+            (Some(halted), _) => halted,
+            (None, Some(refused)) => format!("The baseline request was not sent: {refused}"),
+            (None, None) => "The baseline request failed or is out of scope".to_string(),
+        }
     }
 
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
@@ -801,6 +813,7 @@ impl Scan<'_, '_> {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
+            foreign_host: ForeignHost::IfInScope,
             ..ReplayOptions::default()
         };
         let resp = match self
@@ -816,6 +829,10 @@ impl Scan<'_, '_> {
             Ok(resp) => resp,
             Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
                 self.halted = Some(err.to_string());
+                return None;
+            }
+            Err(ReplayError::PolicyDenied(reason)) => {
+                self.refused = Some(reason);
                 return None;
             }
             Err(_) => return None,
@@ -1641,10 +1658,7 @@ pub async fn test_custom_check(
     }
     let mut scan = Scan::new(ctx, control, 500);
     let Some(base) = scan.baseline(req).await else {
-        report.error = Some(
-            scan.halted
-                .unwrap_or_else(|| "The baseline request failed or is out of scope".into()),
-        );
+        report.error = Some(scan.no_baseline());
         return report;
     };
     report.baseline_status = Some(base.probe.status);
@@ -1803,6 +1817,8 @@ where
         .filter(|t| t.active.is_some())
         .collect();
     let mut seen_requests = std::collections::BTreeSet::new();
+    // Requests not scanned because they were refused, and the first reason.
+    let mut unsent: Option<(usize, String)> = None;
 
     'items: for (index, req) in requests.iter().enumerate() {
         if control.is_stopped() || scan.halted() {
@@ -1828,7 +1844,11 @@ where
             url: req.url.clone(),
             insertion_points: points.len(),
         });
+        scan.refused = None;
         let Some(base) = scan.baseline(req).await else {
+            if let Some(reason) = scan.refused.take() {
+                unsent.get_or_insert((0_usize, reason)).0 += 1;
+            }
             report.items_done += 1;
             continue;
         };
@@ -1954,7 +1974,9 @@ where
     }
 
     report.requests_sent = scan.sent;
-    report.error = scan.halted;
+    report.error = scan.halted.or_else(|| {
+        unsent.map(|(count, reason)| format!("{count} requests were not scanned: {reason}"))
+    });
     report.suppressed_issues = noise.total_suppressed();
     report.stopped = control.is_stopped();
     on_event(AuditEvent::Progress {

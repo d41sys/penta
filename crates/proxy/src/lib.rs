@@ -69,8 +69,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use domain::blobs::MAX_BODY_BYTES as MAX_ACCEPTED_BODY_BYTES;
 use domain::{
-    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState,
-    TrafficTool, WorkspaceStore,
+    Actor, BlobStore, CUT_BODY_REASON, EventBus, EventKind, HeaderList, TrafficRecord,
+    TrafficScheme, TrafficState, TrafficTool, WorkspaceStore,
 };
 use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::body::Incoming;
@@ -207,12 +207,13 @@ pub use privacy_audit::{
 };
 pub use race::{
     AppFlowJourney, AppFlowStep, MAX_RACE_CONCURRENCY, RaceAttemptOutcome, RaceBurstReport,
-    StepSkipOutcome, probe_workflow_step_skip, run_race_burst,
+    RaceConfig, StepSkipOutcome, probe_workflow_step_skip, run_race_burst,
+    run_race_burst_with_config,
 };
 pub use replay::{
-    HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult,
-    diff_role_replay, replay_request, replay_request_with_vault, replay_traffic_by_id,
-    replay_with_options, replay_with_pipeline, replay_with_tls,
+    ForeignHost, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    RoleDiffResult, diff_role_replay, replay_request, replay_request_with_vault,
+    replay_traffic_by_id, replay_with_options, replay_with_pipeline, replay_with_tls,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -228,7 +229,8 @@ pub use sequencer::{
 };
 pub use session::{
     AuthMacroOutcome, SessionClientProfile, build_cookie_header_for_url, execute_auth_macro,
-    execute_auth_macro_with_profile, extract_macro_token, parse_set_cookie,
+    execute_auth_macro_with_headers, execute_auth_macro_with_profile, extract_macro_token,
+    parse_set_cookie,
 };
 pub use socks5::{
     DEFAULT_SOCKS5_CONNECT_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
@@ -1604,12 +1606,30 @@ async fn forward_http_exchange(
                 }
                 Err(err) => {
                     let reason = format!(
-                        "upstream response body failed after {} bytes (status {status_code}): {err}",
+                        "{CUT_BODY_REASON} after {} bytes (status {status_code}): {err}",
                         out.len()
                     );
-                    if !headers_suffice(status_code, &resp_headers) {
-                        return error_response(StatusCode::BAD_GATEWAY, &reason);
+                    if !headers_suffice(status_code) {
+                        // The cookie was set whatever became of the body.
+                        let shown = match &vault_injected {
+                            Some(inj) => inj.redactor.redact_headers(&resp_headers),
+                            None => resp_headers,
+                        };
+                        let mut failed = error_response(StatusCode::BAD_GATEWAY, &reason);
+                        for value in shown.get_all("set-cookie") {
+                            if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                                failed
+                                    .headers_mut()
+                                    .append(hyper::header::SET_COOKIE, value);
+                            }
+                        }
+                        return failed;
                     }
+                    // An empty body must not be kept or revalidated as the real one.
+                    for name in ["cache-control", "etag", "last-modified"] {
+                        resp_headers.remove(name);
+                    }
+                    resp_headers.push("Cache-Control", "no-store");
                     out.clear();
                     cut = Some(reason);
                     break;
@@ -2469,13 +2489,10 @@ pub(crate) fn capture_headers(headers: &hyper::HeaderMap) -> HeaderList {
         .collect()
 }
 
-/// Whether a response whose body was cut still says enough by its headers: a redirect, a
-/// challenge, a created resource, a cookie.
-fn headers_suffice(status: u16, headers: &HeaderList) -> bool {
-    (300..400).contains(&status)
-        || matches!(status, 201 | 401 | 407)
-        || headers.contains("set-cookie")
-        || headers.contains("location")
+/// Whether a response whose body was cut still says enough by its headers alone: a redirect,
+/// a challenge or a created resource.
+fn headers_suffice(status: u16) -> bool {
+    (300..400).contains(&status) || matches!(status, 201 | 401 | 407)
 }
 
 /// Request framing for a forwarded or edited body: every `Content-Length`/`Transfer-Encoding`

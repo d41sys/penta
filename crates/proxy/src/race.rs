@@ -15,7 +15,9 @@ use url::Url;
 
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
-use crate::replay::{ReplayError, ReplayRequest, replay_request};
+use crate::replay::{
+    ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_request, replay_with_options,
+};
 use crate::routing::ListenerRouting;
 use crate::suite::ToolSource;
 
@@ -27,12 +29,16 @@ pub const DEFAULT_RACE_REQUEST_TIMEOUT_MS: u64 = 10_000;
 pub struct RaceConfig {
     /// Per-worker HTTP request timeout in milliseconds.
     pub request_timeout_ms: u64,
+    /// Whether a person typed the request's `Host`.
+    #[serde(skip)]
+    pub foreign_host: ForeignHost,
 }
 
 impl Default for RaceConfig {
     fn default() -> Self {
         Self {
             request_timeout_ms: DEFAULT_RACE_REQUEST_TIMEOUT_MS,
+            foreign_host: ForeignHost::Refused,
         }
     }
 }
@@ -167,6 +173,7 @@ async fn run_race_burst_with_config_now(
 
     let timeout_dur = Duration::from_millis(config.request_timeout_ms);
     let timeout_ms = config.request_timeout_ms;
+    let foreign_host = config.foreign_host;
     let barrier = Arc::new(Barrier::new(concurrency));
     let started = Instant::now();
 
@@ -183,12 +190,16 @@ async fn run_race_burst_with_config_now(
             let attempt_started = Instant::now();
             match tokio::time::timeout(
                 timeout_dur,
-                replay_request(
+                replay_with_options(
                     &req_clone,
                     &pol_clone,
                     &store_clone,
-                    blobs_clone.as_ref(),
-                    bus_clone.as_ref(),
+                    ReplayOptions {
+                        blobs: blobs_clone.as_ref(),
+                        bus: bus_clone.as_ref(),
+                        foreign_host,
+                        ..ReplayOptions::default()
+                    },
                 ),
             )
             .await
@@ -639,6 +650,7 @@ mod tests {
             2,
             &RaceConfig {
                 request_timeout_ms: 0,
+                ..RaceConfig::default()
             },
             &policy,
             &store,
@@ -875,6 +887,7 @@ mod tests {
             4,
             &RaceConfig {
                 request_timeout_ms: 150,
+                ..RaceConfig::default()
             },
             &policy,
             &store,

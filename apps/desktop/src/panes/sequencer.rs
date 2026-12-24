@@ -821,6 +821,8 @@ fn start_capture(app: &mut App) {
                     blobs: Some(&host.blobs),
                     bus: Some(&host.bus),
                     tool_source: ToolSource::Sequencer,
+                    // The headers box is the operator's, `Host` included.
+                    foreign_host: proxy::ForeignHost::Typed,
                     ..ReplayOptions::default()
                 },
             )

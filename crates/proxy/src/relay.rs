@@ -8,7 +8,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use domain::store::TrafficProvenance;
 use domain::{
-    Actor, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState, TrafficTool,
+    Actor, CUT_BODY_REASON, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState,
+    TrafficTool,
 };
 use http_body_util::{BodyExt, Either, Full};
 use hyper::body::{Body, Frame, Incoming};
@@ -407,7 +408,7 @@ async fn relay(
                 Ok(data) => scrub.push(data),
                 Err(_) => continue,
             },
-            Some(Err(err)) => Err(format!("upstream response body failed: {err}")),
+            Some(Err(err)) => Err(format!("{CUT_BODY_REASON}: {err}")),
             None => {
                 ended = true;
                 Ok(scrub.rest())

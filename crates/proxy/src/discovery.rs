@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
 use crate::suite::ToolSource;
 
 pub const MAX_DISCOVERY_REQUESTS: usize = 100_000;
@@ -298,6 +298,7 @@ async fn fetch(
         blobs: ctx.blobs,
         bus: ctx.bus,
         tool_source: ToolSource::Discovery,
+        foreign_host: ForeignHost::IfInScope,
         ..ReplayOptions::default()
     };
     let resp = match control

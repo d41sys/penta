@@ -502,10 +502,7 @@ pub async fn run_jwt_attack(
         scan.send(&replace_token(request, token, &tampered(token)))
             .await,
     ) else {
-        report.error = Some(
-            scan.halted
-                .unwrap_or_else(|| "The baseline request failed or is out of scope".into()),
-        );
+        report.error = Some(scan.no_baseline());
         return report;
     };
     report.inconclusive = alike(&base, &ctrl);

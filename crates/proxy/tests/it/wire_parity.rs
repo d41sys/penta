@@ -1,10 +1,13 @@
 //! What a person types in Repeater or Intruder reaches the server as typed, and scope judges
 //! that same target.
 
+use domain::store::{AuthMacroRecord, TrafficPage, TrafficQueryFilter, TrafficSearch, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, TrafficRecord, TrafficState, WorkspaceStore};
 use flate2::{Compression, write::GzEncoder};
 use policy::{EgressPacer, PaceConfig, ScopePolicy};
 use protect::{AccessBundle, AgentVaultBroker, SecretVault};
+use proxy::active::{ActiveAuditConfig, AuditRequest, run_active_audit};
+use proxy::authz::{AuthzConfig, AuthzOriginal, AuthzSessions, check_authorization};
 use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
 use proxy::intruder::{
     AttackContext, AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode,
@@ -14,8 +17,10 @@ use proxy::payloads::{PayloadSet, PayloadSource};
 use proxy::race::run_last_byte_race;
 use proxy::replay::RedirectMode;
 use proxy::{
-    ProxyConfig, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RewriteAction,
-    RewriteMatcher, RewritePhase, RewriteRule, replay_with_options, retargeted_host, start_proxy,
+    ForeignHost, ProxyConfig, RaceConfig, ReplayError, ReplayOptions, ReplayRequest,
+    ReplayResponse, RewriteAction, RewriteMatcher, RewritePhase, RewriteRule,
+    execute_auth_macro_with_headers, replay_with_options, retargeted_host,
+    run_race_burst_with_config, start_proxy,
 };
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -284,7 +289,7 @@ async fn an_attack_cut_by_its_limit_says_how_many_of_how_many() -> TestResult {
 async fn cut_response(
     name: &str,
     response: &'static [u8],
-) -> Result<(String, TrafficRecord), Box<dyn std::error::Error>> {
+) -> Result<(String, TrafficRecord, WorkspaceStore), Box<dyn std::error::Error>> {
     let upstream = TcpListener::bind("127.0.0.1:0").await?;
     let addr = upstream.local_addr()?;
     tokio::spawn(async move {
@@ -327,12 +332,12 @@ async fn cut_response(
         "{}",
         row.state_reason
     );
-    Ok((answer, row))
+    Ok((answer, row, store))
 }
 
 #[tokio::test]
 async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResult {
-    let (answer, _) = cut_response(
+    let (answer, _, _) = cut_response(
         "cut-body",
         b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
     )
@@ -343,9 +348,9 @@ async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResul
 
 #[tokio::test]
 async fn a_cut_redirect_still_reaches_the_client_with_its_headers() -> TestResult {
-    let (answer, row) = cut_response(
+    let (answer, row, _) = cut_response(
         "cut-redirect",
-        b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: a=1\r\nContent-Length: 100\r\n\r\nx",
+        b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: a=1\r\nETag: \"v1\"\r\nLast-Modified: x\r\nCache-Control: max-age=9\r\nContent-Length: 100\r\n\r\nx",
     )
     .await?;
     let head = answer.to_ascii_lowercase();
@@ -353,7 +358,40 @@ async fn a_cut_redirect_still_reaches_the_client_with_its_headers() -> TestResul
     assert!(head.contains("location: /next"), "{answer}");
     assert!(head.contains("set-cookie: a=1"), "{answer}");
     assert!(head.contains("content-length: 0"), "{answer}");
+    assert!(head.contains("cache-control: no-store"), "{answer}");
+    for gone in ["etag", "last-modified", "max-age"] {
+        assert!(!head.contains(gone), "{answer}");
+    }
     assert_eq!(row.status_code, 302);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cut_script_is_an_error_that_search_counts_as_unread() -> TestResult {
+    let (answer, _, store) = cut_response(
+        "cut-script",
+        b"HTTP/1.1 200 OK\r\nSet-Cookie: AWSALB=1\r\nCache-Control: max-age=31536000\r\nETag: \"v1\"\r\nContent-Length: 50000\r\n\r\nvar a = 1;",
+    )
+    .await?;
+    let head = answer.to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 502"), "{answer}");
+    assert!(head.contains("set-cookie: awsalb=1"), "{answer}");
+    assert!(
+        !head.contains("max-age") && !head.contains("etag"),
+        "{answer}"
+    );
+    for negate in [false, true] {
+        let filter = TrafficQueryFilter {
+            search: Some(TrafficSearch {
+                term: "needle".to_string(),
+                negate,
+                ..TrafficSearch::default()
+            }),
+            ..TrafficQueryFilter::default()
+        };
+        let found = store.query_traffic(&filter, TrafficSort::default(), TrafficPage::default())?;
+        assert_eq!((found.total, found.unread), (0, 1), "negate {negate}");
+    }
     Ok(())
 }
 
@@ -635,4 +673,213 @@ async fn a_send_error_never_shows_a_filled_in_secret() -> TestResult {
     assert!(shown.contains("control characters"), "{shown}");
     assert!(!shown.contains("s3cretvalue"), "{shown}");
     Ok(())
+}
+
+/// Answers 200 and reports the `Host` of every request, one connection each or kept open.
+async fn hosts() -> std::io::Result<(SocketAddr, mpsc::UnboundedReceiver<String>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                let host = request
+                    .lines()
+                    .find_map(|l| l.strip_prefix("host: "))
+                    .unwrap_or_default();
+                let _ = tx.send(host.to_string());
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok((addr, rx))
+}
+
+/// Scope with the loopback server and, on its port, `also.example`.
+fn two_hosts(addr: SocketAddr) -> ScopePolicy {
+    ScopePolicy::new(
+        vec![addr.to_string(), format!("also.example:{}", addr.port())],
+        vec![],
+        true,
+    )
+}
+
+fn seen(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+#[tokio::test]
+async fn an_automated_send_names_another_host_only_when_scope_allows_it() -> TestResult {
+    let (addr, mut wire) = hosts().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = two_hosts(addr);
+    for (host, foreign_host, sent) in [
+        ("also.example", ForeignHost::IfInScope, true),
+        ("evil.example", ForeignHost::IfInScope, false),
+        // The agent and MCP send with the default, which allows neither.
+        ("also.example", ForeignHost::Refused, false),
+        ("evil.example", ForeignHost::Typed, true),
+    ] {
+        let request = get(format!("http://{addr}/"), &[("Host", host)]);
+        let options = ReplayOptions {
+            foreign_host,
+            ..ReplayOptions::default()
+        };
+        let outcome = replay_with_options(&request, &policy, &store, options).await;
+        assert_eq!(
+            outcome.is_ok(),
+            sent,
+            "{host} {foreign_host:?}: {outcome:?}"
+        );
+        let expected: &[&str] = if sent { &[host] } else { &[] };
+        assert_eq!(seen(&mut wire), expected, "{host} {foreign_host:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_workflow_race_sends_the_host_a_person_typed() -> TestResult {
+    let (addr, mut wire) = hosts().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let request = get(format!("http://{addr}/"), &[("Host", "internal.example")]);
+    let config = RaceConfig {
+        foreign_host: ForeignHost::Typed,
+        ..RaceConfig::default()
+    };
+    let report =
+        run_race_burst_with_config(&request, 2, &config, &loopback(addr), &store, None, None)
+            .await?;
+    assert_eq!(report.outcomes.len(), 2);
+    assert_eq!(seen(&mut wire), ["internal.example"; 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scan_and_an_authz_test_name_the_host_they_refuse() -> TestResult {
+    let (addr, mut wire) = hosts().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = two_hosts(addr);
+    let pacer = fast();
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let control = AttackControl::default();
+    let audit = |host: &str| AuditRequest {
+        method: "GET".to_string(),
+        url: format!("http://{addr}/?q=1"),
+        headers: HeaderList::from_iter([("Host", host)]),
+        body: String::new(),
+    };
+    let config = ActiveAuditConfig {
+        max_requests: 4,
+        ..ActiveAuditConfig::default()
+    };
+    let allowed = run_active_audit(&[audit("also.example")], &config, ctx, &control, |_| {}).await;
+    assert_eq!(allowed.error, None);
+    assert!(seen(&mut wire).iter().any(|h| h == "also.example"));
+    let refused = run_active_audit(&[audit("evil.example")], &config, ctx, &control, |_| {}).await;
+    let why = refused.error.ok_or("the scan says nothing")?;
+    assert!(
+        why.contains("Host header names a host outside scope"),
+        "{why}"
+    );
+    assert!(seen(&mut wire).is_empty());
+
+    let request = get(format!("http://{addr}/"), &[("Host", "evil.example")]);
+    let result = check_authorization(
+        AuthzOriginal {
+            request: &request,
+            status: 200,
+            body: b"ok",
+            traffic_id: None,
+        },
+        &[],
+        None,
+        &AuthzSessions::default(),
+        &AuthzConfig::default(),
+        ctx,
+        &control,
+    )
+    .await?
+    .ok_or("no result")?;
+    let note = result.variants[0].note.clone().unwrap_or_default();
+    assert!(note.contains("Host header"), "{note}");
+    assert!(seen(&mut wire).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_macro_names_another_host_only_when_scope_allows_it() -> TestResult {
+    let (addr, mut wire) = hosts().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = two_hosts(addr);
+    let login = AuthMacroRecord {
+        id: "m".to_string(),
+        name: "m".to_string(),
+        login_method: "GET".to_string(),
+        login_url: format!("http://{addr}/login"),
+        login_body: String::new(),
+        extract_kind: "regex".to_string(),
+        extract_pattern: "(ok)".to_string(),
+        inject_header: "X-Token".to_string(),
+        inject_prefix: String::new(),
+        enabled: true,
+        updated_at_ms: 0,
+    };
+    for (host, sent) in [("also.example", true), ("evil.example", false)] {
+        let headers = HeaderList::from_iter([("Host", host)]);
+        let outcome =
+            execute_auth_macro_with_headers(&login, &headers, &policy, &store, None, None).await;
+        assert_eq!(!seen(&mut wire).is_empty(), sent, "{host}: {outcome:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_url_handle_is_recorded_as_it_was_sent() -> TestResult {
+    let (addr, mut lines) = request_lines().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let broker = broker(addr, "s3cretvalue")?;
+    let request = get(
+        format!("http://{addr}/a/{{x}}?k={{{{vault:e/api/key}}}}"),
+        &[],
+    );
+    let options = ReplayOptions {
+        typed_target: true,
+        vault_broker: Some(&broker),
+        ..ReplayOptions::default()
+    };
+    let sent = replay_with_options(&request, &loopback(addr), &store, options).await?;
+    assert_eq!(
+        lines.recv().await.as_deref(),
+        Some("GET /a/%7Bx%7D?k=s3cretvalue HTTP/1.1")
+    );
+    let row = store.get_traffic_by_id(sent.traffic_id)?.ok_or("no row")?;
+    assert_eq!(row.path, "/a/%7Bx%7D?k={{vault:e/api/key}}");
+    Ok(())
+}
+
+fn fast() -> EgressPacer {
+    EgressPacer::new(PaceConfig {
+        requests_per_second: 10_000.0,
+        burst: 10_000.0,
+    })
 }

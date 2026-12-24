@@ -31,8 +31,8 @@ mod traffic_filter;
 mod traffic_query;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
-    TrafficSort, TrafficSortColumn,
+    CUT_BODY_REASON, MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult,
+    TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
 };
 mod organizer;
 pub use organizer::{

@@ -153,6 +153,19 @@ pub struct RoleDiffResult {
     pub uncertain_reason: Option<String>,
 }
 
+/// Who may send a `Host` header that names another host than the one connected to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ForeignHost {
+    /// Nobody: the agent, MCP and everything not listed below.
+    #[default]
+    Refused,
+    /// Scans, authorization tests and session handling: only a host scope allows too, at the
+    /// same port and path.
+    IfInScope,
+    /// A person typed this `Host`.
+    Typed,
+}
+
 /// Optional execution context for [`replay_with_options`].
 #[derive(Debug, Clone)]
 pub struct ReplayOptions<'a> {
@@ -181,6 +194,9 @@ pub struct ReplayOptions<'a> {
     /// the wire as written instead of in `Url`'s normal form, and History records them so.
     /// Scope judges that same target.
     pub typed_target: bool,
+    /// What becomes of a `Host` header that names another host than the URL. A
+    /// `typed_target` send is a person's own, whatever this says.
+    pub foreign_host: ForeignHost,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -198,6 +214,7 @@ impl Default for ReplayOptions<'_> {
             redirect_cookies: true,
             connection: None,
             typed_target: false,
+            foreign_host: ForeignHost::Refused,
         }
     }
 }
@@ -468,11 +485,22 @@ pub(crate) async fn replay_once(
     } else {
         target_of(wire_url, &parsed)
     };
-    let mut stored_path_and_query = Url::parse(&working_url)
-        .ok()
-        .map_or_else(|| path_and_query.clone(), |u| target_of(&working_url, &u));
+    // What goes on the request line, with each handle where its secret goes.
+    let mut stored_path_and_query = Url::parse(&working_url).ok().map_or_else(
+        || path_and_query.clone(),
+        |u| {
+            if url_filled {
+                match u.query() {
+                    Some(q) => format!("{}?{q}", u.path()),
+                    None => u.path().to_string(),
+                }
+            } else {
+                target_of(&working_url, &u)
+            }
+        },
+    );
     // `Url` encodes the braces of a handle in a path; a resend of this row has to see them.
-    if url_filled && !typed {
+    if url_filled {
         stored_path_and_query = stored_path_and_query
             .replace("%7B%7Bvault:", "{{vault:")
             .replace("%7D%7D", "}}");
@@ -555,16 +583,33 @@ pub(crate) async fn replay_once(
         _ => (path_and_query.clone(), None),
     };
 
-    // A `Host` that names another host is the operator's to send, never an automated send's.
-    if !typed {
-        let foreign = wire_headers
-            .iter()
-            .any(|(name, value)| name.eq_ignore_ascii_case("host") && !names_host(value, &host));
-        if foreign {
-            return Err(ReplayError::PolicyDenied(format!(
-                "the Host header does not name {host}: only your own sends may name another host"
-            )));
+    let foreign_host = if typed {
+        ForeignHost::Typed
+    } else {
+        options.foreign_host
+    };
+    let refused_host = wire_headers.iter().any(|(name, value)| {
+        if !name.eq_ignore_ascii_case("host") || names_host(value, &host) {
+            return false;
         }
+        match foreign_host {
+            ForeignHost::Typed => false,
+            ForeignHost::IfInScope => bare_authority(value.trim()).is_none_or(|named| {
+                let url = format!("{scheme}://{}:{port}{path_and_query}", named.host());
+                !matches!(evaluate(&url, risk), PolicyDecision::Allow)
+            }),
+            ForeignHost::Refused => true,
+        }
+    });
+    if refused_host {
+        return Err(ReplayError::PolicyDenied(match foreign_host {
+            ForeignHost::IfInScope => {
+                format!("the Host header names a host outside scope, sent to {host}")
+            }
+            _ => format!(
+                "the Host header does not name {host}: only your own sends may name another host"
+            ),
+        }));
     }
 
     let build_request = |h2: bool| {

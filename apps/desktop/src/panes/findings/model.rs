@@ -819,9 +819,9 @@ pub fn retest_request(
     // The address is the one that was compared; the path and query are as recorded.
     let url = match url.trim().split_once("://") {
         Some((_, rest)) => {
-            let target = rest
-                .find(['/', '\\', '?', '#'])
-                .map_or("/", |at| &rest[at..]);
+            // A fragment is the browser's own and was never on the wire.
+            let rest = rest.split('#').next().unwrap_or(rest);
+            let target = rest.find(['/', '\\', '?']).map_or("/", |at| &rest[at..]);
             format!("{}{target}", parsed.origin().ascii_serialization())
         }
         None => parsed.to_string(),

@@ -452,7 +452,7 @@ impl WorkspaceStore {
                     t.mime_type, t.page_title, t.extension, t.tool, t.duration_ms, {HAS_PARAMS_SQL},
                     COALESCE(a.color, ''), COALESCE(a.note, ''), COALESCE(a.bookmarked, 0),
                     COALESCE(a.tags_json, ''), t.request_blob_hash, t.response_blob_hash,
-                    t.request_body_missing
+                    t.request_body_missing, instr(t.state_reason, '{CUT_BODY_REASON}') > 0
                  {QUERY_FROM} {where_sql} ORDER BY {order_sql}"
             ))?;
             stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
@@ -477,6 +477,7 @@ impl WorkspaceStore {
                     req_blob: row.get(17)?,
                     resp_blob: row.get(18)?,
                     request_body_missing: row.get::<_, i64>(19)? != 0,
+                    response_cut: row.get::<_, i64>(20)? != 0,
                 })
             })?
             .collect::<Result<Vec<RowFields>, _>>()?
@@ -552,7 +553,12 @@ impl WorkspaceStore {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if cache.len() >= MAX_BODY_VERDICTS {
-                        cache.clear();
+                        // A quarter goes; emptying it would reread every body at once.
+                        let mut nth = 0_u8;
+                        cache.retain(|_, _| {
+                            nth = (nth + 1) % 4;
+                            nth != 0
+                        });
                     }
                     cache.insert(key, (columns, verdict));
                     verdict
@@ -596,6 +602,10 @@ impl WorkspaceStore {
         })
     }
 }
+
+/// How a row's reason starts when the server cut the response body off: what History holds
+/// of that body is never all of it.
+pub const CUT_BODY_REASON: &str = "upstream response body failed";
 
 /// Body verdicts kept before the cache starts again.
 const MAX_BODY_VERDICTS: usize = 200_000;
@@ -656,7 +666,8 @@ impl<'a> Texts<'a> {
             req_body,
             resp_body,
             req_partial: r.req_body_partial(req_body) && !media(req_body, req_headers),
-            resp_partial: r.resp_body_partial(resp_body) && !media(resp_body, resp_headers),
+            resp_partial: r.response_cut
+                || r.resp_body_partial(resp_body) && !media(resp_body, resp_headers),
         })
     }
 }
@@ -747,6 +758,8 @@ struct RowFields {
     req_blob: Option<String>,
     resp_blob: Option<String>,
     request_body_missing: bool,
+    /// The server cut the response body off.
+    response_cut: bool,
 }
 
 impl RowFields {
@@ -824,7 +837,7 @@ impl WorkspaceStore {
             req_headers: &req_headers,
             resp_headers: &resp_headers,
             req_partial: matches!(req_whole, Some(None)),
-            resp_partial: matches!(resp_whole, Some(None)),
+            resp_partial: r.response_cut || matches!(resp_whole, Some(None)),
             req_body: &text(&req_whole, req_indexed),
             resp_body: &text(&resp_whole, resp_indexed),
         };
