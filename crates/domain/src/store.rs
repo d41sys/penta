@@ -2561,6 +2561,20 @@ impl WorkspaceStore {
         Ok(out)
     }
 
+    /// The folder holding the database, where owner-only secret files are kept; `None` for a
+    /// workspace held in memory.
+    #[must_use]
+    pub fn folder(&self) -> Option<std::path::PathBuf> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = conn.path().filter(|p| !p.is_empty())?;
+        std::path::Path::new(path)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    }
+
     pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
         let conn = self
             .conn
@@ -3908,80 +3922,6 @@ impl WorkspaceStore {
         Ok(conn.execute("DELETE FROM custom_tools WHERE id = ?1", params![id])? > 0)
     }
 
-    pub fn upsert_proxy_pool_entry(&self, p: &ProxyPoolRecord) -> Result<(), StoreError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
-        if p.active {
-            tx.execute("UPDATE proxy_pool SET active = 0", [])?;
-        }
-        tx.execute(
-            "INSERT INTO proxy_pool (id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               label = excluded.label,
-               scheme = excluded.scheme,
-               address = excluded.address,
-               enabled = excluded.enabled,
-               active = excluded.active,
-               last_check_ok = excluded.last_check_ok,
-               egress_ip = excluded.egress_ip,
-               updated_at_ms = excluded.updated_at_ms",
-            params![
-                p.id,
-                p.label,
-                p.scheme,
-                p.address,
-                i32::from(p.enabled),
-                i32::from(p.active),
-                i32::from(p.last_check_ok),
-                p.egress_ip,
-                p.updated_at_ms
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn list_proxy_pool(&self) -> Result<Vec<ProxyPoolRecord>, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms
-             FROM proxy_pool ORDER BY active DESC, updated_at_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ProxyPoolRecord {
-                id: row.get(0)?,
-                label: row.get(1)?,
-                scheme: row.get(2)?,
-                address: row.get(3)?,
-                enabled: row.get::<_, i32>(4)? != 0,
-                active: row.get::<_, i32>(5)? != 0,
-                last_check_ok: row.get::<_, i32>(6)? != 0,
-                egress_ip: row.get(7)?,
-                updated_at_ms: row.get(8)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn delete_proxy_pool_entry(&self, id: &str) -> Result<bool, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(conn.execute("DELETE FROM proxy_pool WHERE id = ?1", params![id])? > 0)
-    }
-
     /// Delete every exchange to `host`, as [`WorkspaceStore::delete_traffic`] does; the
     /// exchanges are chosen inside the deleting transaction, so one captured meanwhile goes too.
     pub fn purge_traffic_by_host(
@@ -4568,19 +4508,6 @@ pub struct CustomToolRecord {
     pub schema_json: String,
     pub template_json: String,
     pub enabled: bool,
-    pub updated_at_ms: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyPoolRecord {
-    pub id: String,
-    pub label: String,
-    pub scheme: String,
-    pub address: String,
-    pub enabled: bool,
-    pub active: bool,
-    pub last_check_ok: bool,
-    pub egress_ip: String,
     pub updated_at_ms: i64,
 }
 

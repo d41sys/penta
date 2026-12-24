@@ -46,7 +46,7 @@ async fn start(
         BlobStore::open(dir.join("blobs"))?,
         EventBus::new(),
         tag,
-        ProxyStartOptions::default().with_routing(routing),
+        ProxyStartOptions::default().with_upstream(proxy::Upstream::new(routing)),
     )
     .await?)
 }
@@ -157,7 +157,7 @@ async fn tls_passthrough_host_is_tunneled_without_interception() -> TestResult {
 
     // Remove the entry: the proxy now presents its own CA-signed leaf, which the origin-only
     // trust store rejects.
-    running.update_routing(ListenerRouting::default());
+    running.update_upstream(proxy::Upstream::direct())?;
     assert!(
         connect_tls_through(running.addr, &target, &origin_cert)
             .await
@@ -178,13 +178,13 @@ async fn a_listener_says_whether_it_forwards_to_an_upstream_proxy() -> TestResul
     )
     .await?;
     assert!(!running.chains_upstream());
-    running.update_routing(ListenerRouting {
+    running.update_upstream(proxy::Upstream::new(ListenerRouting {
         upstream_rules: vec![rule(
             "localhost",
             UpstreamHop::Proxy(UpstreamProxy::new(UpstreamProxyKind::Http, "127.0.0.1", 9)?),
         )?],
         ..ListenerRouting::default()
-    });
+    }))?;
     assert!(running.chains_upstream());
     running.shutdown();
     Ok(())

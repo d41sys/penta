@@ -967,7 +967,14 @@ async fn crawler_finds_the_api_endpoints() -> TestResult {
         ..CrawlConfig::default()
     };
     let options = CrawlOptions::default().with_pacer(Arc::new(ws.pacer.clone()));
-    let report = crawl_targets(&[ws.url("/")], &ws.policy, &config, &options).await?;
+    let report = crawl_targets(
+        &[ws.url("/")],
+        &ws.policy,
+        &proxy::Upstream::direct(),
+        &config,
+        &options,
+    )
+    .await?;
     eprintln!(
         "crawl: pages={} urls={} js_endpoints={:?} routes={}",
         report.pages_crawled,

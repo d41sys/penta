@@ -9,13 +9,15 @@ use domain::{
 };
 use policy::{
     AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, AssetMatchKind, EgressPacer,
-    PaceConfig, PinnedResolver, ScopePolicy, StatefulLeaseRegistry,
+    PaceConfig, ScopePolicy, StatefulLeaseRegistry,
 };
 use proxy::{
-    HookHttpRequest, HookHttpResponse, InterceptResolution, ProxyConfig, ProxyPipelineControls,
-    ReplayError, ReplayRequest, RequestResponseHook, SessionJarStore, SiteMapTree, SuiteLogFilter,
-    SuiteLogger, ToolSource, UpstreamProxyEntry, UpstreamProxySelector, analyze_response,
-    replay_with_pipeline, start_proxy, start_proxy_with_pipeline,
+    HookHttpRequest, HookHttpResponse, HostPattern, InterceptResolution, ListenerRouting,
+    ProxyConfig, ProxyPipelineControls, ProxyStartOptions, ReplayError, ReplayOptions,
+    ReplayRequest, RequestResponseHook, SessionJarStore, SiteMapTree, SuiteLogFilter, SuiteLogger,
+    ToolSource, Upstream, UpstreamHop, UpstreamProxy, UpstreamProxyKind, UpstreamRule,
+    analyze_response, replay_with_options, replay_with_pipeline, start_proxy,
+    start_proxy_with_options, start_proxy_with_pipeline,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -831,73 +833,6 @@ async fn an_endless_event_stream_passes_through_is_recorded_in_bounds_and_stops(
     Ok(())
 }
 
-#[tokio::test]
-async fn upstream_proxy_selector_routes_http_and_masks_credentials()
--> Result<(), Box<dyn std::error::Error>> {
-    let fake_upstream_proxy = TcpListener::bind("127.0.0.1:0").await?;
-    let proxy_pool_addr = fake_upstream_proxy.local_addr()?;
-
-    let seen_req = Arc::new(Mutex::new(String::new()));
-    let seen_clone = Arc::clone(&seen_req);
-    tokio::spawn(async move {
-        if let Ok((mut sock, _)) = fake_upstream_proxy.accept().await {
-            let mut buf = [0_u8; 2048];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
-            if let Ok(mut guard) = seen_clone.lock() {
-                *guard = req_text;
-            }
-            let _ = sock
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nvia-upstream")
-                .await;
-        }
-    });
-
-    // Reserve a valid loopback target port (traffic will be routed through upstream proxy instead)
-    let target_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let target_addr = target_listener.local_addr()?;
-
-    let entry = UpstreamProxyEntry::new(
-        "corp-egress",
-        &format!("http://op:secretpass@{proxy_pool_addr}"),
-        true,
-    )?;
-    assert!(!format!("{entry:?}").contains("secretpass"));
-    let selector = Arc::new(UpstreamProxySelector::new(vec![entry]));
-
-    let store = WorkspaceStore::open_in_memory()?;
-    let policy = ScopePolicy::new(vec![target_addr.to_string()], vec![], true);
-    let pipeline = ProxyPipelineControls::default().with_upstream_proxies(selector);
-
-    let resp = replay_with_pipeline(
-        &ReplayRequest {
-            method: "GET".to_string(),
-            url: format!("http://{target_addr}/via-pool"),
-            headers: HeaderList::new(),
-            body: Vec::new(),
-        },
-        &policy,
-        &store,
-        None,
-        None,
-        &pipeline,
-    )
-    .await?;
-    assert_eq!(resp.status_code, 200);
-    assert_eq!(resp.body_utf8, "via-upstream");
-
-    let forwarded = seen_req.lock().map_err(|_| "seen_req poisoned")?.clone();
-    assert!(forwarded.contains(&format!("GET http://{target_addr}/via-pool")));
-    assert!(
-        forwarded
-            .to_ascii_lowercase()
-            .contains("proxy-authorization: basic ")
-    );
-
-    drop(target_listener);
-    Ok(())
-}
-
 #[test]
 fn passive_scanner_flags_missing_and_unsafe_referrer_policy_and_allows_safe_policies() {
     // 1. Missing Referrer-Policy on HTML -> flagged
@@ -1025,60 +960,9 @@ impl RequestResponseHook for CrlfHeaderHook {
 }
 
 #[tokio::test]
-async fn adversarial_upstream_proxy_blocks_ssrf_metadata_ipv6_and_enforces_pinning()
+async fn an_asset_rule_on_the_upstream_proxy_blocks_the_send_before_dialing()
 -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Static SSRF/metadata/link-local/unspecified/embedded-IPv6 rejections at construction time
-    for bad_url in [
-        "http://169.254.169.254:80",
-        "http://[::ffff:169.254.169.254]:80",
-        "http://0.0.0.0:8080",
-        "http://[::]:8080",
-        "http://[fe80::1]:8080",
-        "http://[64:ff9b::a9fe:a9fe]:80",
-        "http://[2002:a9fe:a9fe::1]:80",
-        "http://255.255.255.255:80",
-    ] {
-        assert!(
-            UpstreamProxyEntry::new("bad", bad_url, true).is_err(),
-            "UpstreamProxyEntry::new must reject SSRF/forbidden IP '{bad_url}'"
-        );
-    }
-
-    // 2. IPv6 loopback strips brackets cleanly in dial_target()
-    let v6_entry = UpstreamProxyEntry::new("v6-loop", "http://[::1]:8080", true)?;
-    let (v6_host, v6_port) = v6_entry.dial_target()?;
-    assert_eq!(v6_host, "::1");
-    assert_eq!(v6_port, 8080);
-
-    // 3. Dial-time pinning rejects loopback proxy when allow_loopback_lab == false
-    let resolver = PinnedResolver::from_system()?;
-    let locked_policy = ScopePolicy::new(vec!["example.com:80".to_string()], vec![], false);
-    let lab_proxy_entry = UpstreamProxyEntry::new("loop-ip", "http://127.0.0.1:8089", true)?;
-    let localhost_entry = UpstreamProxyEntry::new("loop-host", "http://localhost:8089", true)?;
-    let empty_pipeline = ProxyPipelineControls::default();
-    assert!(
-        empty_pipeline
-            .resolve_and_pin_upstream_proxy(&resolver, &locked_policy, &lab_proxy_entry)
-            .await
-            .is_err(),
-        "loopback upstream proxy IP must be blocked when allow_loopback_lab == false"
-    );
-    assert!(
-        empty_pipeline
-            .resolve_and_pin_upstream_proxy(&resolver, &locked_policy, &localhost_entry)
-            .await
-            .is_err(),
-        "localhost upstream proxy must be blocked when allow_loopback_lab == false"
-    );
-    assert!(
-        empty_pipeline
-            .resolve_and_pin_upstream_proxy(&resolver, &locked_policy, &v6_entry)
-            .await
-            .is_err(),
-        "IPv6 loopback upstream proxy must be blocked when allow_loopback_lab == false"
-    );
-
-    // 4. Live proxy & replay enforce AssetInterceptRule against upstream proxy before dialing
+    // Live proxy and replay enforce AssetInterceptRule against upstream proxy before dialing
     let proxy_hits = Arc::new(AtomicUsize::new(0));
     let proxy_hits_srv = Arc::clone(&proxy_hits);
     let upstream_proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1101,15 +985,19 @@ async fn adversarial_upstream_proxy_blocks_ssrf_metadata_ipv6_and_enforces_pinni
 
     // Target is `localhost:<port>`, upstream proxy is `127.0.0.1:<proxy_port>`;
     // AssetInterceptRule blocks `127.0.0.1` via Host rule (only matches the upstream proxy host).
-    let entry = UpstreamProxyEntry::new(
-        "blocked-proxy",
-        &format!("http://{upstream_proxy_addr}"),
-        true,
-    )?;
-    let selector = Arc::new(UpstreamProxySelector::new(vec![entry]));
-    let pipeline = ProxyPipelineControls::default()
-        .with_upstream_proxies(selector)
-        .with_intercept_rules(vec![AssetInterceptRule {
+    let upstream = Upstream::new(ListenerRouting {
+        upstream_rules: vec![UpstreamRule {
+            destination: HostPattern::parse("*")?,
+            hop: UpstreamHop::Proxy(UpstreamProxy::new(
+                UpstreamProxyKind::Http,
+                "127.0.0.1",
+                upstream_proxy_addr.port(),
+            )?),
+        }],
+        ..ListenerRouting::default()
+    });
+    let pipeline =
+        ProxyPipelineControls::default().with_intercept_rules(vec![AssetInterceptRule {
             id: "blk-proxy-host".to_string(),
             name: "Block Proxy Host".to_string(),
             enabled: true,
@@ -1123,7 +1011,7 @@ async fn adversarial_upstream_proxy_blocks_ssrf_metadata_ipv6_and_enforces_pinni
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
 
-    let running = start_proxy_with_pipeline(
+    let running = start_proxy_with_options(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             record_bodies: true,
@@ -1134,7 +1022,9 @@ async fn adversarial_upstream_proxy_blocks_ssrf_metadata_ipv6_and_enforces_pinni
         blobs.clone(),
         bus.clone(),
         "ssrf-proxy-test",
-        pipeline.clone(),
+        ProxyStartOptions::default()
+            .with_pipeline(pipeline.clone())
+            .with_upstream(upstream.clone()),
     )
     .await?;
 
@@ -1144,7 +1034,7 @@ async fn adversarial_upstream_proxy_blocks_ssrf_metadata_ipv6_and_enforces_pinni
     let proxy_resp = send_raw_http_via_proxy(running.addr, &raw_req).await?;
     assert!(proxy_resp.contains("403 Forbidden"));
 
-    let replay_err = replay_with_pipeline(
+    let replay_err = replay_with_options(
         &ReplayRequest {
             method: "GET".to_string(),
             url: format!("http://{localhost_target}/check"),
@@ -1153,9 +1043,13 @@ async fn adversarial_upstream_proxy_blocks_ssrf_metadata_ipv6_and_enforces_pinni
         },
         &policy,
         &store,
-        Some(&blobs),
-        Some(&bus),
-        &pipeline,
+        ReplayOptions {
+            blobs: Some(&blobs),
+            bus: Some(&bus),
+            pipeline: Some(&pipeline),
+            upstream: Some(&upstream),
+            ..ReplayOptions::default()
+        },
     )
     .await;
     assert!(matches!(replay_err, Err(ReplayError::PolicyDenied(_))));

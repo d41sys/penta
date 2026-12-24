@@ -21,6 +21,7 @@ pub mod crypto_audit;
 pub mod decoder;
 pub mod decoder_crypto;
 pub mod desync;
+pub mod dial;
 pub mod discovery;
 pub mod egress;
 pub mod encoding;
@@ -58,6 +59,7 @@ pub mod templates;
 pub mod tls_assess;
 pub mod tls_profile;
 pub mod traffic_schema;
+pub mod upstream;
 mod upstream_tls;
 pub mod websocket;
 pub mod wordlists;
@@ -127,7 +129,7 @@ pub use audit_config::{
 pub use ca::{
     CA_CERT_FILE, CA_DOWNLOAD_HOST, CA_DOWNLOAD_URL, CaCertFormat, CaDownload, CaError,
     ClientCertError, ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_CHAIN_LEN,
-    MAX_CLIENT_CERT_INPUT_BYTES, PrivateKeyFormat, UpstreamTlsConfig, WorkspaceCa,
+    MAX_CLIENT_CERT_INPUT_BYTES, PrivateKeyFormat, WorkspaceCa,
 };
 pub use codegen::{SnippetLang, generate_request_snippet};
 pub use comparer::{
@@ -163,9 +165,8 @@ pub use decoder::{
 pub use egress::{
     DEFAULT_LEASE_TTL, HookChain, HookHttpRequest, HookHttpResponse, HostLeaseGuard,
     MAX_SESSION_COOKIES, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION, ProxyPipelineControls,
-    RequestResponseHook, SessionJarStore, SseCaptureResult, UpstreamProxyEntry,
-    UpstreamProxySelector, apply_assessment_identity_ua, is_sse_response, read_sse_body_bounded,
-    validate_request_target_path,
+    RequestResponseHook, SessionJarStore, SseCaptureResult, apply_assessment_identity_ua,
+    is_sse_response, read_sse_body_bounded, validate_request_target_path,
 };
 pub use encoding::{
     DEFAULT_MAX_DECODED_BYTES, DecodedBody, EncodingError, decode_body_for_text,
@@ -215,7 +216,7 @@ pub use race::{
 pub use replay::{
     ForeignHost, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
     RoleDiffResult, asks_for_host, diff_role_replay, replay_request, replay_request_with_vault,
-    replay_traffic_by_id, replay_with_options, replay_with_pipeline, replay_with_tls,
+    replay_traffic_by_id, replay_with_options, replay_with_pipeline,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -304,6 +305,8 @@ pub enum ProxyError {
     Ca(#[from] CaError),
     #[error("DNS/policy error: {0}")]
     Policy(String),
+    #[error("the saved upstream settings cannot be applied: {0}")]
+    Upstream(String),
 }
 
 /// Configuration for the per-workspace local MITM recording proxy.
@@ -334,11 +337,12 @@ pub fn check_proxy_target(policy: &ScopePolicy, host: &str, method: &str) -> Pol
     policy.evaluate_host(host, risk)
 }
 
-pub use upstream_tls::{
-    TLS_UNVERIFIED_TAG, UpstreamTls, connect_upstream_tls, connect_upstream_tls_alpn,
-    connect_upstream_tls_with_config, connect_upstream_tls_with_config_alpn, note_unverified_tls,
-    set_verify_upstream_tls, verify_upstream_tls,
+pub use dial::{Route, RouteError, proxy_may_resolve, route};
+pub use upstream::{
+    ClientCertSetting, LISTENER_SETTINGS_KEY, ListenerSettings, SecretChanges, Upstream,
+    UpstreamKind, UpstreamRuleSetting,
 };
+pub use upstream_tls::{TLS_UNVERIFIED_TAG, UpstreamTls, note_unverified_tls};
 
 /// Optional runtime controls and vault broker attached when launching a local proxy server.
 #[derive(Debug, Default)]
@@ -351,10 +355,9 @@ pub struct ProxyStartOptions {
     /// Forward out-of-scope traffic untouched (blind CONNECT tunnel, plain HTTP relay) instead of
     /// refusing it. Only in-scope traffic is decrypted, intercepted, rewritten, and recorded.
     pub passthrough_out_of_scope: bool,
-    /// TLS pass-through hosts and ordered upstream proxy rules; see [`ListenerRouting`].
-    pub routing: ListenerRouting,
-    /// Optional upstream TLS client certificate (mTLS) and extra trusted root CAs.
-    pub upstream_tls: UpstreamTlsConfig,
+    /// How targets are reached: upstream proxy rules, client certificates, TLS pass-through
+    /// hosts and certificate checking. `None` loads what the workspace saved.
+    pub upstream: Option<Upstream>,
 }
 
 impl ProxyStartOptions {
@@ -383,14 +386,8 @@ impl ProxyStartOptions {
     }
 
     #[must_use]
-    pub fn with_routing(mut self, routing: ListenerRouting) -> Self {
-        self.routing = routing;
-        self
-    }
-
-    #[must_use]
-    pub fn with_upstream_tls(mut self, upstream_tls: UpstreamTlsConfig) -> Self {
-        self.upstream_tls = upstream_tls;
+    pub fn with_upstream(mut self, upstream: Upstream) -> Self {
+        self.upstream = Some(upstream);
         self
     }
 }
@@ -410,8 +407,7 @@ struct ProxyState {
     vault_broker: Option<AgentVaultBroker>,
     pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     passthrough_out_of_scope: bool,
-    routing: Arc<RwLock<Arc<ListenerRouting>>>,
-    upstream_tls: UpstreamTlsConfig,
+    upstream: Arc<RwLock<Arc<Upstream>>>,
     /// The port the listener is bound to, recorded with each exchange.
     listen_port: u16,
 }
@@ -426,10 +422,10 @@ impl ProxyState {
         )
     }
 
-    fn routing_snapshot(&self) -> Arc<ListenerRouting> {
+    fn upstream_snapshot(&self) -> Arc<Upstream> {
         Arc::clone(
             &self
-                .routing
+                .upstream
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
@@ -458,7 +454,7 @@ pub struct RunningProxy {
     pub ws: WsInterceptController,
     pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
-    routing: Arc<RwLock<Arc<ListenerRouting>>>,
+    upstream: Arc<RwLock<Arc<Upstream>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -466,15 +462,10 @@ impl RunningProxy {
     /// Whether some traffic leaves through an upstream proxy rather than straight to its target.
     #[must_use]
     pub fn chains_upstream(&self) -> bool {
-        let routing = self
-            .routing
+        self.upstream
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let pipeline = self
-            .pipeline
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        routing.uses_upstream_proxy() || pipeline.upstream_proxies.is_some()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .chains()
     }
 
     /// Replace the scope for new requests without restarting the listener.
@@ -487,12 +478,20 @@ impl RunningProxy {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     }
 
-    /// Replace TLS pass-through hosts and upstream rules for new connections.
-    pub fn update_routing(&self, routing: ListenerRouting) {
+    /// Replace how targets are reached (upstream rules, client certificates, TLS pass-through
+    /// hosts, certificate checking) for new connections.
+    ///
+    /// # Errors
+    /// A proxy rule names this listener. The running value is left as it was.
+    pub fn update_upstream(&self, upstream: Upstream) -> Result<(), ProxyError> {
+        upstream
+            .check_listener(self.addr)
+            .map_err(ProxyError::Upstream)?;
         *self
-            .routing
+            .upstream
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(routing);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(upstream);
+        Ok(())
     }
 
     /// Replace the runtime pipeline controls (hooks, session jar, identity, asset rules, pacer)
@@ -598,8 +597,15 @@ pub async fn start_proxy_with_options(
     workspace_name: &str,
     options: ProxyStartOptions,
 ) -> Result<RunningProxy, ProxyError> {
+    let upstream = match options.upstream {
+        Some(upstream) => upstream,
+        None => Upstream::load(&store).map_err(ProxyError::Upstream)?,
+    };
     let listener = TcpListener::bind(&config.listen_addr).await?;
     let addr = listener.local_addr()?;
+    upstream
+        .check_listener(addr)
+        .map_err(ProxyError::Upstream)?;
     // Off the async threads: the CA folder's lock may be held by another run for a while.
     let ca = match options.ca_dir.clone() {
         Some(dir) => {
@@ -630,7 +636,7 @@ pub async fn start_proxy_with_options(
     let _ = ws.set_rules(load_ws_rewrite_rules(&store));
     let pipeline = Arc::new(RwLock::new(Arc::new(options.pipeline)));
     let policy = Arc::new(RwLock::new(Arc::new(policy)));
-    let routing = Arc::new(RwLock::new(Arc::new(options.routing)));
+    let upstream = Arc::new(RwLock::new(Arc::new(upstream)));
 
     let state = Arc::new(ProxyState {
         config,
@@ -646,8 +652,7 @@ pub async fn start_proxy_with_options(
         vault_broker: options.vault_broker,
         pipeline: Arc::clone(&pipeline),
         passthrough_out_of_scope: options.passthrough_out_of_scope,
-        routing: Arc::clone(&routing),
-        upstream_tls: options.upstream_tls,
+        upstream: Arc::clone(&upstream),
         listen_port: addr.port(),
     });
 
@@ -673,7 +678,7 @@ pub async fn start_proxy_with_options(
         ws,
         pipeline,
         policy,
-        routing,
+        upstream,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -742,7 +747,7 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
             "the ClientHello has no SNI host name, so the target is unknown",
         );
     };
-    let port = state.routing_snapshot().invisible_tls_port;
+    let port = state.upstream_snapshot().invisible_tls_port();
     match plan_tls_target(&state, &host, port).await {
         Ok(TlsPlan::Tunnel(mut upstream)) => {
             if upstream.write_all(&hello).await.is_ok() {
@@ -930,30 +935,25 @@ async fn forward_http_exchange(
         }
     }
 
-    if let Err(reason) = pipeline.check_asset_intercept(&host_port, None) {
-        return denied_response(&reason);
-    }
-
-    let risk = match method_str.as_str() {
+    let risk_of = |method: &str| match method {
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
-    let pinned_addrs = match state
-        .resolver
-        .resolve_and_pin(&initial_policy, &host, port, risk)
-        .await
+    let upstream = state.upstream_snapshot();
+    let mut route = match dial::route(
+        &initial_policy,
+        &state.resolver,
+        Some(&pipeline),
+        &upstream,
+        &host,
+        port,
+        risk_of(&method_str),
+    )
+    .await
     {
-        Ok(addrs) => addrs,
+        Ok(route) => route,
         Err(err) => return denied_response(&err.to_string()),
     };
-
-    let Some(&target_addr) = pinned_addrs.first() else {
-        return error_response(StatusCode::BAD_GATEWAY, "no pinned target address");
-    };
-
-    if let Err(reason) = pipeline.check_asset_intercept(&host_port, Some(target_addr.ip())) {
-        return denied_response(&reason);
-    }
 
     let is_ws_upgrade = req
         .headers()
@@ -965,8 +965,7 @@ async fn forward_http_exchange(
         return handle_websocket_upgrade(
             &mut req,
             state,
-            target_addr,
-            &host,
+            route,
             &host_port,
             &path_and_query,
             upstream_tls,
@@ -1196,18 +1195,23 @@ async fn forward_http_exchange(
             return denied_response(&reason);
         }
     }
-    if !Arc::ptr_eq(&initial_policy, &policy)
-        && let Some(addr) = pinned_addrs
-            .iter()
-            .find(|addr| !policy.is_dial_ip_allowed(addr.ip()))
-    {
-        return denied_response(
-            &DnsPinError::ForbiddenIp {
-                host,
-                ip: addr.ip(),
-            }
-            .to_string(),
-        );
+    // A scope or upstream setting changed while the request was held applies to this send.
+    let current = state.upstream_snapshot();
+    if !Arc::ptr_eq(&initial_policy, &policy) || !Arc::ptr_eq(&upstream, &current) {
+        route = match dial::route(
+            &policy,
+            &state.resolver,
+            Some(&pipeline),
+            &current,
+            &host,
+            port,
+            risk_of(&method_str),
+        )
+        .await
+        {
+            Ok(route) => route,
+            Err(err) => return denied_response(&err.to_string()),
+        };
     }
     drop(initial_policy);
 
@@ -1265,89 +1269,23 @@ async fn forward_http_exchange(
         }
     }
 
-    let routed_proxy = state.routing_snapshot().upstream_for(&host, port).cloned();
-    let upstream_proxy = if routed_proxy.is_some() {
-        None
-    } else {
-        match pipeline.select_upstream_proxy() {
-            Ok(selected) => selected,
-            Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err),
-        }
-    };
-
     let started = Instant::now();
-    let (stream, wire_uri, proxy_auth_hdr) = if let Some(routed) = &routed_proxy {
-        let pinned = match pipeline
-            .pin_routed_proxy(&state.resolver, &policy, routed)
-            .await
-        {
-            Ok(pinned) => pinned,
-            Err(err) => return denied_response(&err),
-        };
-        let stream = match pinned.dial(&host, port, upstream_tls).await {
-            Ok(s) => s,
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream proxy {routed} failed: {err}"),
-                );
-            }
-        };
-        if routed.forwards_absolute_form(upstream_tls) {
-            (
-                stream,
-                format!("http://{host_port}{wire_path}"),
-                routed.proxy_authorization(),
-            )
-        } else {
-            (stream, wire_path.clone(), None)
-        }
-    } else if let Some(proxy_entry) = &upstream_proxy {
-        if proxy_entry.scheme() != "http" || upstream_tls {
+    let stream = match route.connect(upstream_tls).await {
+        Ok(stream) => stream,
+        Err(err) => {
             return error_response(
                 StatusCode::BAD_GATEWAY,
-                &format!(
-                    "upstream proxy '{}' scheme '{}' is unsupported for this HTTP/1 flow",
-                    proxy_entry.masked_display(),
-                    proxy_entry.scheme()
-                ),
+                &format!("upstream connect failed: {err}"),
             );
         }
-        let pinned_proxy_addr = match pipeline
-            .resolve_and_pin_upstream_proxy(&state.resolver, &policy, proxy_entry)
-            .await
-        {
-            Ok(addr) => addr,
-            Err(err) => return denied_response(&err),
-        };
-        let stream = match TcpStream::connect(pinned_proxy_addr).await {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(ref sel) = pipeline.upstream_proxies {
-                    sel.mark_healthy(proxy_entry.id(), false);
-                }
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream proxy connect failed: {err}"),
-                );
-            }
-        };
-        (
-            stream,
+    };
+    let remote_ip = route.remote_ip(&stream);
+    let (wire_uri, proxy_auth_hdr) = match route.proxy() {
+        Some(proxy) if proxy.forwards_absolute_form(upstream_tls) => (
             format!("http://{host_port}{wire_path}"),
-            proxy_entry.proxy_authorization_header(),
-        )
-    } else {
-        let stream = match TcpStream::connect(target_addr).await {
-            Ok(s) => s,
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream connect failed: {err}"),
-                );
-            }
-        };
-        (stream, wire_path.clone(), None)
+            proxy.proxy_authorization(),
+        ),
+        _ => (wire_path.clone(), None),
     };
 
     let wire_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(parts.method);
@@ -1362,18 +1300,7 @@ async fn forward_http_exchange(
     // also change the body length), and the recorded request matches the wire.
     let mut upstream_cert_error = None;
     let upstream_result = if upstream_tls {
-        let tls_res = if state.upstream_tls.is_empty() {
-            connect_upstream_tls_alpn(stream, &host, &[b"h2", b"http/1.1"]).await
-        } else {
-            connect_upstream_tls_with_config_alpn(
-                stream,
-                &host,
-                &[b"h2", b"http/1.1"],
-                &state.upstream_tls,
-            )
-            .await
-        };
-        let tls = match tls_res {
+        let tls = match route.tls(stream, &[b"h2", b"http/1.1"]).await {
             Ok(tls) => {
                 upstream_cert_error = tls.cert_error;
                 tls.stream
@@ -1572,7 +1499,7 @@ async fn forward_http_exchange(
             tool: traffic_tool,
             http_version,
             edited,
-            remote_ip: target_addr.ip().to_string(),
+            remote_ip,
             upstream_cert_error,
             notes,
         };
@@ -1814,7 +1741,7 @@ async fn forward_http_exchange(
         tool: traffic_tool,
         http_version,
         edited,
-        remote_ip: target_addr.ip().to_string(),
+        remote_ip,
         upstream_cert_error,
         notes: withheld.into_iter().chain(cut).collect(),
     };
@@ -1848,31 +1775,12 @@ async fn forward_http_exchange(
 async fn handle_websocket_upgrade(
     req: &mut Request<Incoming>,
     state: Arc<ProxyState>,
-    target_addr: SocketAddr,
-    host: &str,
+    route: dial::Route,
     host_port: &str,
     path_and_query: &str,
     upstream_tls: bool,
 ) -> Response<ProxyBody> {
-    let routed = state
-        .routing_snapshot()
-        .upstream_for(host, target_addr.port())
-        .cloned();
-    let connected = match routed {
-        Some(proxy) => {
-            let policy = state.scope_snapshot();
-            match state
-                .pipeline_snapshot()
-                .pin_routed_proxy(&state.resolver, &policy, &proxy)
-                .await
-            {
-                Ok(pinned) => pinned.dial(host, target_addr.port(), true).await,
-                Err(err) => return denied_response(&err),
-            }
-        }
-        None => TcpStream::connect(target_addr).await,
-    };
-    let tcp = match connected {
+    let tcp = match route.connect(true).await {
         Ok(s) => s,
         Err(err) => {
             return error_response(
@@ -1898,12 +1806,7 @@ async fn handle_websocket_upgrade(
     raw_handshake.push_str("\r\n");
 
     if upstream_tls {
-        let tls_res = if state.upstream_tls.is_empty() {
-            connect_upstream_tls(tcp, host).await
-        } else {
-            connect_upstream_tls_with_config(tcp, host, &state.upstream_tls).await
-        };
-        let tls = match tls_res {
+        let tls = match route.tls(tcp, &[]).await {
             Ok(tls) => tls,
             Err(err) => {
                 return error_response(
@@ -2136,7 +2039,7 @@ async fn plan_tls_target(state: &ProxyState, host: &str, port: u16) -> Result<Tl
     let pipeline = state.pipeline_snapshot();
     let host_port = format!("{host}:{port}");
     let policy = state.scope_snapshot();
-    let tls_passthrough = state.routing_snapshot().is_tls_passthrough(host, port)
+    let tls_passthrough = state.upstream_snapshot().is_tls_passthrough(host, port)
         && (state.passthrough_out_of_scope
             || matches!(
                 policy.evaluate_host(&host_port, ActionRisk::Active),
@@ -2196,9 +2099,9 @@ async fn serve_mitm<S>(
 }
 
 /// Dial a target whose bytes are relayed untouched: a host outside the scope, or a TLS
-/// pass-through host. The denylist and asset-intercept rules always refuse. Out of scope, a
-/// configured upstream proxy also refuses (a direct dial would leak the real address), and
-/// the address rules of authorized browsing apply.
+/// pass-through host. The denylist and asset-intercept rules always refuse. Out of scope, the
+/// address rules of authorized browsing apply. Either way an upstream proxy whose rule matches
+/// the host carries the connection.
 async fn connect_passthrough(
     state: &ProxyState,
     policy: &ScopePolicy,
@@ -2215,64 +2118,29 @@ async fn connect_passthrough(
     pipeline
         .check_asset_intercept(host_port, None)
         .map_err(Refusal::Denied)?;
-    let routing = state.routing_snapshot();
-    let pooled = pipeline
-        .upstream_proxies
-        .as_ref()
-        .is_some_and(|pool| !pool.is_empty());
-    let out_of_scope = !policy.in_scope(host_port);
-    let behind_proxy = || {
-        Refusal::Denied(format!(
-            "'{host_port}' is not relayed: out-of-scope and unrouted pass-through are off while an upstream proxy is configured"
-        ))
-    };
-    if out_of_scope && (pooled || routing.uses_upstream_proxy()) {
-        return Err(behind_proxy());
-    }
-    if let Some(proxy) = routing.upstream_for(host, port) {
-        // The proxy resolves the name itself; a denied or forbidden address is refused first.
-        state
-            .resolver
-            .resolve_and_pin(policy, host, port, ActionRisk::Passive)
-            .await
-            .map_err(|e| Refusal::Denied(e.to_string()))?;
-        let pinned = pipeline
-            .pin_routed_proxy(&state.resolver, policy, proxy)
-            .await
-            .map_err(Refusal::Denied)?;
-        return pinned.dial(host, port, true).await.map_err(|err| {
-            Refusal::Failed(
-                StatusCode::BAD_GATEWAY,
-                format!("upstream proxy {proxy} failed: {err}"),
-            )
-        });
-    }
-    if pooled {
-        return Err(behind_proxy());
-    }
-    let resolved = if out_of_scope {
-        state
-            .resolver
-            .resolve_for_authorized_browsing(policy, &pipeline.intercept_rules, host, port)
-            .await
+    let upstream = state.upstream_snapshot();
+    let routed = if policy.in_scope(host_port) {
+        dial::route(
+            policy,
+            &state.resolver,
+            Some(&pipeline),
+            &upstream,
+            host,
+            port,
+            ActionRisk::Passive,
+        )
+        .await
     } else {
-        state
-            .resolver
-            .resolve_and_pin(policy, host, port, ActionRisk::Passive)
-            .await
+        dial::browse(policy, &state.resolver, &pipeline, &upstream, host, port).await
     };
-    let addrs = resolved.map_err(|err| match err {
-        DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. } => {
-            Refusal::Failed(StatusCode::BAD_GATEWAY, err.to_string())
-        }
-        _ => Refusal::Denied(err.to_string()),
+    let route = routed.map_err(|err| match err {
+        dial::RouteError::Target(
+            err @ (DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. }),
+        ) => Refusal::Failed(StatusCode::BAD_GATEWAY, err.to_string()),
+        dial::RouteError::Target(err) => Refusal::Denied(err.to_string()),
+        dial::RouteError::Refused(reason) => Refusal::Denied(reason),
     })?;
-    for addr in &addrs {
-        pipeline
-            .check_asset_intercept(host_port, Some(addr.ip()))
-            .map_err(Refusal::Denied)?;
-    }
-    TcpStream::connect(addrs.as_slice()).await.map_err(|err| {
+    route.connect(true).await.map_err(|err| {
         Refusal::Failed(
             StatusCode::BAD_GATEWAY,
             format!("upstream connect failed: {err}"),

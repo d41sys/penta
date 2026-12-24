@@ -1,18 +1,17 @@
 //! Composable live egress pipeline controls for `penta-proxy` and `replay`.
 //!
 //! Wires `penta-policy` controls (`AssetInterceptRule`, `EgressPacer`, `StatefulLeaseRegistry`,
-//! `AssessmentIdentity`), thread-safe `SessionJarStore`, validated `UpstreamProxySelector`,
+//! `AssessmentIdentity`), thread-safe `SessionJarStore`,
 //! pluggable `RequestResponseHook` seams, bounded streaming SSE capture, and live `SuiteLogger` /
 //! `SiteMapTree` recording into a single runtime coordinator.
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
 use bytes::Buf;
 use domain::{HeaderList, SessionCookieRecord};
 use http_body_util::BodyExt;
@@ -22,7 +21,6 @@ use hyper::header::{HeaderName, HeaderValue};
 use policy::{
     ActionRisk, AssessmentIdentity, AssetInterceptRule, EgressPacer, PinnedResolver,
     PolicyDecision, ScopePolicy, StatefulLeaseRegistry, check_asset_intercept_rules,
-    validate_upstream_proxy_url,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -424,198 +422,6 @@ fn merge_cookie_headers(existing: &str, jar: &str) -> String {
     parts.join("; ")
 }
 
-/// Validated upstream proxy pool entry whose `Debug` output strictly masks credentials.
-#[derive(Clone, PartialEq, Eq)]
-pub struct UpstreamProxyEntry {
-    id: String,
-    scheme: String,
-    raw_url: String,
-    masked_display: String,
-    enabled: bool,
-    healthy: bool,
-}
-
-impl fmt::Debug for UpstreamProxyEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UpstreamProxyEntry")
-            .field("id", &self.id)
-            .field("scheme", &self.scheme)
-            .field("url", &self.masked_display)
-            .field("enabled", &self.enabled)
-            .field("healthy", &self.healthy)
-            .finish()
-    }
-}
-
-impl UpstreamProxyEntry {
-    /// Validate `raw_url` via `policy::validate_upstream_proxy_url` and reject statically
-    /// forbidden IP literals (cloud metadata, link-local, unspecified, multicast, broadcast,
-    /// private ranges, and IPv4-mapped / NAT64 / 6to4 equivalents).
-    pub fn new(id: impl Into<String>, raw_url: &str, enabled: bool) -> Result<Self, String> {
-        let trimmed = raw_url.trim();
-        let (scheme, masked_display) = validate_upstream_proxy_url(trimmed)?;
-        let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid proxy URL: {e}"))?;
-        let raw_host = parsed
-            .host_str()
-            .ok_or_else(|| "Upstream proxy URL missing host".to_string())?;
-        let unbracketed = raw_host.trim_matches(['[', ']']);
-        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-            let static_guard = ScopePolicy::new(vec![], vec![], true);
-            if !static_guard.is_dial_ip_allowed(ip) {
-                return Err(format!(
-                    "Upstream proxy IP '{ip}' is forbidden by SSRF/egress policy"
-                ));
-            }
-        }
-        Ok(Self {
-            id: id.into(),
-            scheme,
-            raw_url: trimmed.to_string(),
-            masked_display,
-            enabled,
-            healthy: true,
-        })
-    }
-
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    #[must_use]
-    pub fn scheme(&self) -> &str {
-        &self.scheme
-    }
-
-    #[must_use]
-    pub fn masked_display(&self) -> &str {
-        &self.masked_display
-    }
-
-    #[must_use]
-    pub fn url(&self) -> &str {
-        &self.raw_url
-    }
-
-    #[must_use]
-    pub const fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    #[must_use]
-    pub const fn is_healthy(&self) -> bool {
-        self.healthy
-    }
-
-    /// Extract `(unbracketed_host, port)` for TCP/DNS resolution of the validated upstream proxy.
-    pub fn dial_target(&self) -> Result<(String, u16), String> {
-        let parsed = Url::parse(&self.raw_url).map_err(|e| format!("invalid proxy URL: {e}"))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| "upstream proxy missing host".to_string())?
-            .trim_matches(['[', ']'])
-            .to_string();
-        let port = parsed
-            .port()
-            .ok_or_else(|| "upstream proxy missing port".to_string())?;
-        Ok((host, port))
-    }
-
-    /// Build a `Basic ...` `Proxy-Authorization` header value if credentials are present.
-    #[must_use]
-    pub fn proxy_authorization_header(&self) -> Option<String> {
-        let parsed = Url::parse(&self.raw_url).ok()?;
-        let user = parsed.username();
-        let pass = parsed.password();
-        if user.is_empty() && pass.is_none() {
-            return None;
-        }
-        let creds = format!("{user}:{}", pass.unwrap_or_default());
-        let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
-        Some(format!("Basic {encoded}"))
-    }
-}
-
-/// Thread-safe round-robin selector over enabled, healthy [`UpstreamProxyEntry`] instances.
-#[derive(Debug)]
-pub struct UpstreamProxySelector {
-    entries: Mutex<Vec<UpstreamProxyEntry>>,
-    cursor: AtomicUsize,
-}
-
-impl UpstreamProxySelector {
-    #[must_use]
-    pub fn new(entries: Vec<UpstreamProxyEntry>) -> Self {
-        Self {
-            entries: Mutex::new(entries),
-            cursor: AtomicUsize::new(0),
-        }
-    }
-
-    /// Build a selector from validated proxy URLs (`http://`, `https://`, `socks5://`).
-    pub fn from_urls(urls: &[&str]) -> Result<Self, String> {
-        let mut entries = Vec::with_capacity(urls.len());
-        for (idx, raw) in urls.iter().enumerate() {
-            entries.push(UpstreamProxyEntry::new(format!("proxy-{idx}"), raw, true)?);
-        }
-        Ok(Self::new(entries))
-    }
-
-    /// Select the next enabled and healthy upstream proxy using deterministic round-robin order.
-    #[must_use]
-    pub fn select_next(&self) -> Option<UpstreamProxyEntry> {
-        let guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active: Vec<&UpstreamProxyEntry> =
-            guard.iter().filter(|e| e.enabled && e.healthy).collect();
-        if active.is_empty() {
-            return None;
-        }
-        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % active.len();
-        active.get(idx).copied().cloned()
-    }
-
-    /// Mark an entry healthy or unhealthy by `id`. Returns `true` if the entry was found.
-    pub fn mark_healthy(&self, id: &str, healthy: bool) -> bool {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.iter_mut().find(|e| e.id == id) {
-            entry.healthy = healthy;
-            return true;
-        }
-        false
-    }
-
-    /// Total configured entries (regardless of enabled/healthy state).
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Return credential-masked display URLs for all configured proxies.
-    #[must_use]
-    pub fn snapshot_masked(&self) -> Vec<String> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|e| e.masked_display.clone())
-            .collect()
-    }
-}
-
 /// Apply the first matching per-origin [`AssessmentIdentity`] User-Agent to `headers`.
 ///
 /// `target_origin_or_url` may be either an origin (`http://127.0.0.1:8080`) or a full request URL.
@@ -741,7 +547,6 @@ pub struct ProxyPipelineControls {
     pub leases: Option<Arc<StatefulLeaseRegistry>>,
     pub lease_ttl: Duration,
     pub identity_rules: Vec<AssessmentIdentity>,
-    pub upstream_proxies: Option<Arc<UpstreamProxySelector>>,
     pub session_jar: Option<Arc<SessionJarStore>>,
     /// Whether responses' `Set-Cookie` headers are added to `session_jar`. Off for a jar holding
     /// only operator-saved cookies (see [`Self::with_saved_session_jar`]).
@@ -762,7 +567,6 @@ impl Default for ProxyPipelineControls {
             leases: None,
             lease_ttl: DEFAULT_LEASE_TTL,
             identity_rules: Vec::new(),
-            upstream_proxies: None,
             session_jar: None,
             learn_session_cookies: false,
             hooks: None,
@@ -810,12 +614,6 @@ impl ProxyPipelineControls {
     #[must_use]
     pub fn with_identity_rules(mut self, rules: Vec<AssessmentIdentity>) -> Self {
         self.identity_rules = rules;
-        self
-    }
-
-    #[must_use]
-    pub fn with_upstream_proxies(mut self, selector: Arc<UpstreamProxySelector>) -> Self {
-        self.upstream_proxies = Some(selector);
         self
     }
 
@@ -986,28 +784,8 @@ impl ProxyPipelineControls {
         Ok(())
     }
 
-    /// Resolve and pin a selected [`UpstreamProxyEntry`] through `PinnedResolver`, enforcing
-    /// `ScopePolicy` (`allow_loopback_lab`, `deny_hosts`, SSRF/metadata/link-local blocks) and
-    /// `AssetInterceptRule` on both the hostname and every resolved IP address before dialing.
-    pub async fn resolve_and_pin_upstream_proxy(
-        &self,
-        resolver: &PinnedResolver,
-        policy: &ScopePolicy,
-        entry: &UpstreamProxyEntry,
-    ) -> Result<SocketAddr, String> {
-        let (host, port) = entry.dial_target()?;
-        let shown = entry.masked_display();
-        let pinned = self
-            .pin_proxy_host(resolver, policy, &host, port, shown)
-            .await?;
-        pinned
-            .first()
-            .copied()
-            .ok_or_else(|| format!("no pinned address resolved for upstream proxy '{shown}'"))
-    }
-
-    /// [`Self::resolve_and_pin_upstream_proxy`] for a proxy of the listener's routing rules,
-    /// returning the handle that dials it.
+    /// Resolve and pin a proxy of the upstream rules, enforcing the saved-proxy address rule and
+    /// the asset rules on both the name and every address. Returns the handle that dials it.
     pub(crate) async fn pin_routed_proxy(
         &self,
         resolver: &PinnedResolver,
@@ -1015,46 +793,15 @@ impl ProxyPipelineControls {
         proxy: &UpstreamProxy,
     ) -> Result<PinnedProxy, String> {
         let (host, port) = proxy.endpoint();
-        let addrs = self
-            .pin_proxy_host(resolver, policy, host, port, &proxy.to_string())
-            .await?;
-        Ok(PinnedProxy::new(proxy.clone(), addrs))
-    }
-
-    async fn pin_proxy_host(
-        &self,
-        resolver: &PinnedResolver,
-        policy: &ScopePolicy,
-        host: &str,
-        port: u16,
-        shown: &str,
-    ) -> Result<Vec<SocketAddr>, String> {
         self.check_asset_intercept(host, None)?;
         let pinned = resolver
             .resolve_and_pin_proxy(policy, host, port)
             .await
-            .map_err(|e| format!("upstream proxy SSRF/DNS policy denied '{shown}': {e}"))?;
+            .map_err(|e| format!("upstream proxy SSRF/DNS policy denied '{proxy}': {e}"))?;
         for addr in &pinned {
             self.check_asset_intercept(host, Some(addr.ip()))?;
         }
-        Ok(pinned)
-    }
-
-    /// Select an upstream proxy entry when `upstream_proxies` is configured and non-empty.
-    ///
-    /// Returns `Ok(None)` when no upstream proxy pool is configured (direct egress).
-    /// Returns `Err(...)` fail-closed when proxies are configured but none are enabled & healthy.
-    pub fn select_upstream_proxy(&self) -> Result<Option<UpstreamProxyEntry>, String> {
-        let Some(ref selector) = self.upstream_proxies else {
-            return Ok(None);
-        };
-        if selector.is_empty() {
-            return Ok(None);
-        }
-        selector
-            .select_next()
-            .map(Some)
-            .ok_or_else(|| "no healthy upstream proxy available in configured pool".to_string())
+        Ok(PinnedProxy::new(proxy.clone(), pinned))
     }
 
     /// Record a completed HTTP exchange into attached `SuiteLogger` and `SiteMapTree`.
@@ -1133,39 +880,6 @@ mod tests {
         for part in ["a=1", "b=2", "jar=3"] {
             assert!(cookies[0].contains(part), "{cookies:?}");
         }
-    }
-
-    #[test]
-    fn upstream_proxy_selector_round_robins_and_masks_credentials_in_debug() -> Result<(), String> {
-        let p1 = UpstreamProxyEntry::new("p1", "http://alice:supersecret@127.0.0.1:8081", true)?;
-        let p2 = UpstreamProxyEntry::new("p2", "socks5://bob:topsecret@127.0.0.1:9050", true)?;
-        let dbg1 = format!("{p1:?}");
-        assert!(!dbg1.contains("supersecret"));
-        assert!(!dbg1.contains("alice"));
-        assert!(dbg1.contains("http://•••@127.0.0.1:8081"));
-        assert!(p1.proxy_authorization_header().is_some());
-
-        let selector = UpstreamProxySelector::new(vec![p1, p2]);
-        let dbg_sel = format!("{selector:?}");
-        assert!(!dbg_sel.contains("topsecret"));
-
-        let first = selector
-            .select_next()
-            .ok_or_else(|| "missing first".to_string())?;
-        let second = selector
-            .select_next()
-            .ok_or_else(|| "missing second".to_string())?;
-        assert_eq!(first.id(), "p1");
-        assert_eq!(second.id(), "p2");
-
-        assert!(selector.mark_healthy("p1", false));
-        let third = selector
-            .select_next()
-            .ok_or_else(|| "missing third".to_string())?;
-        assert_eq!(third.id(), "p2");
-
-        assert!(UpstreamProxyEntry::new("bad", "ftp://127.0.0.1:21", true).is_err());
-        Ok(())
     }
 
     #[test]

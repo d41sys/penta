@@ -27,6 +27,23 @@ enum HostMatch {
     Suffix(String),
 }
 
+impl std::fmt::Display for HostPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.host {
+            HostMatch::Any => f.write_str("*")?,
+            HostMatch::Exact(host) if self.port.is_some() && host.contains(':') => {
+                write!(f, "[{host}]")?;
+            }
+            HostMatch::Exact(host) => f.write_str(host)?,
+            HostMatch::Suffix(suffix) => write!(f, "*{suffix}")?,
+        }
+        match self.port {
+            Some(port) => write!(f, ":{port}"),
+            None => Ok(()),
+        }
+    }
+}
+
 impl HostPattern {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim().to_ascii_lowercase();
@@ -192,31 +209,14 @@ impl UpstreamProxy {
         Some(format!("Basic {encoded}"))
     }
 
-    /// The listener proxy for a legacy pool URL (`http`, `socks5` or `socks5h`, credentials in
-    /// the userinfo, which is used as written, like the pool's `Proxy-Authorization`).
-    pub(crate) fn from_url(raw: &str) -> Result<Self, String> {
-        let parsed = url::Url::parse(raw).map_err(|e| format!("invalid proxy URL: {e}"))?;
-        let kind = match parsed.scheme() {
-            "http" => UpstreamProxyKind::Http,
-            "socks5" | "socks5h" => UpstreamProxyKind::Socks5,
-            other => return Err(format!("upstream proxy scheme '{other}' is not supported")),
-        };
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| "upstream proxy URL has no host".to_string())?;
-        let port = parsed
-            .port_or_known_default()
-            .ok_or_else(|| "upstream proxy URL has no port".to_string())?;
-        let proxy = Self::new(kind, host, port)?;
-        if parsed.username().is_empty() && parsed.password().is_none() {
-            return Ok(proxy);
-        }
-        proxy.with_credentials(parsed.username(), parsed.password().unwrap_or_default())
-    }
-
     /// The proxy's own host (unbracketed) and port, to be resolved and pinned before a dial.
     pub(crate) fn endpoint(&self) -> (&str, u16) {
         (&self.host, self.port)
+    }
+
+    pub(crate) fn credentials(&self) -> Option<(&str, &str)> {
+        let (user, password) = self.credentials.as_ref()?;
+        Some((user, password))
     }
 
     async fn handshake(
@@ -227,6 +227,12 @@ impl UpstreamProxy {
         tunnel: bool,
     ) -> std::io::Result<TcpStream> {
         let host = host.trim_matches(['[', ']']);
+        // The host goes into the request as written: nothing but a name or an address.
+        if !is_host_name(host) && host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(proxy_error(&format!(
+                "{host:?} is not a host name or address to ask an upstream proxy for"
+            )));
+        }
         match self.kind {
             UpstreamProxyKind::Http if tunnel => self.http_connect(&mut stream, host, port).await?,
             UpstreamProxyKind::Http => {}
@@ -377,6 +383,10 @@ impl PinnedProxy {
         &self.proxy
     }
 
+    pub(crate) fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+
     /// Connect to the proxy's pinned address and, when `tunnel` is set or the proxy is SOCKS5,
     /// open a tunnel to `host:port`. The destination name is handed to the proxy, which
     /// resolves it.
@@ -397,6 +407,15 @@ impl PinnedProxy {
     }
 }
 
+/// ASCII letters, digits, `.`, `-` and `_` only: a DNS name (IDNs as punycode) or an IPv4
+/// address.
+pub(crate) fn is_host_name(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 fn proxy_error(msg: &str) -> std::io::Error {
     std::io::Error::other(msg.to_string())
 }
@@ -406,6 +425,8 @@ fn proxy_error(msg: &str) -> std::io::Error {
 pub enum UpstreamHop {
     Direct,
     Proxy(UpstreamProxy),
+    /// Nowhere, for this reason: the proxy the rule names cannot be used.
+    Refuse(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,19 +472,22 @@ impl ListenerRouting {
     pub fn uses_upstream_proxy(&self) -> bool {
         self.upstream_rules
             .iter()
-            .any(|rule| matches!(rule.hop, UpstreamHop::Proxy(_)))
+            .any(|rule| matches!(rule.hop, UpstreamHop::Proxy(_) | UpstreamHop::Refuse(_)))
     }
 
     /// The upstream proxy for `host:port`, or `None` to connect directly.
-    #[must_use]
-    pub fn upstream_for(&self, host: &str, port: u16) -> Option<&UpstreamProxy> {
+    ///
+    /// # Errors
+    /// The reason of the matching rule that refuses.
+    pub fn upstream_for(&self, host: &str, port: u16) -> Result<Option<&UpstreamProxy>, &str> {
         let rule = self
             .upstream_rules
             .iter()
-            .find(|rule| rule.destination.matches(host, port))?;
-        match &rule.hop {
-            UpstreamHop::Direct => None,
-            UpstreamHop::Proxy(proxy) => Some(proxy),
+            .find(|rule| rule.destination.matches(host, port));
+        match rule.map(|rule| &rule.hop) {
+            None | Some(UpstreamHop::Direct) => Ok(None),
+            Some(UpstreamHop::Proxy(proxy)) => Ok(Some(proxy)),
+            Some(UpstreamHop::Refuse(reason)) => Err(reason),
         }
     }
 }
@@ -471,6 +495,22 @@ impl ListenerRouting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_proxy_request_is_never_written_for_a_malformed_host() -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let proxy = UpstreamProxy::new(UpstreamProxyKind::Http, "127.0.0.1", addr.port())
+            .map_err(std::io::Error::other)?;
+        let stream = TcpStream::connect(addr).await?;
+        let (mut accepted, _) = listener.accept().await?;
+        let host = "a.test\r\nX-Injected: 1";
+        assert!(proxy.handshake(stream, host, 80, true).await.is_err());
+        let mut sent = Vec::new();
+        accepted.read_to_end(&mut sent).await?;
+        assert!(sent.is_empty(), "{sent:?}");
+        Ok(())
+    }
 
     fn rule(pattern: &str, hop: UpstreamHop) -> UpstreamRule {
         UpstreamRule {
@@ -515,9 +555,9 @@ mod tests {
             ],
             ..ListenerRouting::default()
         };
-        assert_eq!(routing.upstream_for("intranet.corp", 443), None);
-        assert_eq!(routing.upstream_for("git.corp", 443), Some(&corp));
-        assert_eq!(routing.upstream_for("example.com", 443), None);
+        assert_eq!(routing.upstream_for("intranet.corp", 443), Ok(None));
+        assert_eq!(routing.upstream_for("git.corp", 443), Ok(Some(&corp)));
+        assert_eq!(routing.upstream_for("example.com", 443), Ok(None));
         Ok(())
     }
 

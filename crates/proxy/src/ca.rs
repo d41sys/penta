@@ -14,12 +14,12 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
+use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -356,95 +356,32 @@ impl ClientIdentity {
     pub fn to_private_key_der(&self) -> PrivateKeyDer<'static> {
         build_private_key_der(self.key_format, &self.private_key_der)
     }
-}
 
-/// Configuration for upstream TLS client connections, supporting mTLS client certificates
-/// and additional trusted root CAs (e.g., private corporate/lab CAs).
-#[derive(Clone, Default)]
-pub struct UpstreamTlsConfig {
-    pub client_identity: Option<Arc<ClientIdentity>>,
-    pub extra_root_certs: Vec<CertificateDer<'static>>,
-}
-
-impl std::fmt::Debug for UpstreamTlsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UpstreamTlsConfig")
-            .field("client_identity", &self.client_identity)
-            .field("extra_root_cert_count", &self.extra_root_certs.len())
-            .finish()
-    }
-}
-
-impl UpstreamTlsConfig {
+    /// The chain and the unencrypted key in one PEM buffer, as [`Self::from_combined_pem`]
+    /// reads it. It holds the private key: write it only to an owner-only file.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.client_identity.is_none() && self.extra_root_certs.is_empty()
-    }
-
-    #[must_use]
-    pub fn with_client_identity(mut self, identity: Arc<ClientIdentity>) -> Self {
-        self.client_identity = Some(identity);
-        self
-    }
-
-    #[must_use]
-    pub fn with_extra_root_ca_der(mut self, cert_der: CertificateDer<'static>) -> Self {
-        self.extra_root_certs.push(cert_der);
-        self
-    }
-
-    /// Parse one or more PEM-encoded root CA certificates and trust them in addition to
-    /// `webpki-roots` for upstream server verification.
-    pub fn with_extra_root_ca_pem(mut self, ca_pem: &[u8]) -> Result<Self, ClientCertError> {
-        check_input_bounds(ca_pem, "root CA PEM")?;
-        let certs = parse_pem_certificates(ca_pem)?;
-        for cert in &certs {
-            P12Certificate::from_der(cert.as_ref())
-                .map_err(|e| ClientCertError::InvalidCertificate(e.to_string()))?;
-        }
-        self.extra_root_certs.extend(certs);
-        Ok(self)
-    }
-
-    /// Build a `rustls::ClientConfig` enforcing server verification and optional mTLS client auth.
-    pub fn build_rustls_client_config(&self) -> Result<Arc<ClientConfig>, ClientCertError> {
-        self.build_rustls_client_config_alpn(&[])
-    }
-
-    /// Build a `rustls::ClientConfig` enforcing server verification, optional mTLS client auth,
-    /// and custom ALPN protocols (e.g. `&[b"h2", b"http/1.1"]`).
-    pub fn build_rustls_client_config_alpn(
-        &self,
-        alpn: &[&[u8]],
-    ) -> Result<Arc<ClientConfig>, ClientCertError> {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        for cert in &self.extra_root_certs {
-            root_store
-                .add(cert.clone())
-                .map_err(|e| ClientCertError::InvalidCertificate(e.to_string()))?;
-        }
-
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(root_store);
-
-        let mut config = if let Some(ref identity) = self.client_identity {
-            builder.with_client_auth_cert(
-                identity.cert_chain().to_vec(),
-                identity.to_private_key_der(),
-            )?
-        } else {
-            builder.with_no_client_auth()
+    pub fn to_combined_pem(&self) -> Zeroizing<String> {
+        let label = match self.key_format {
+            PrivateKeyFormat::Pkcs8 => "PRIVATE KEY",
+            PrivateKeyFormat::Pkcs1 => "RSA PRIVATE KEY",
+            PrivateKeyFormat::Sec1 => "EC PRIVATE KEY",
         };
-        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-        Ok(Arc::new(config))
+        let blocks = self
+            .cert_chain
+            .iter()
+            .map(|cert| ("CERTIFICATE", cert.as_ref()))
+            .chain(std::iter::once((label, self.private_key_der.as_slice())));
+        let mut out = Zeroizing::new(String::new());
+        for (label, der) in blocks {
+            let body = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(der));
+            out.push_str(&format!("-----BEGIN {label}-----\n"));
+            for line in body.as_bytes().chunks(64) {
+                out.extend(line.iter().map(|b| char::from(*b)));
+                out.push('\n');
+            }
+            out.push_str(&format!("-----END {label}-----\n"));
+        }
+        out
     }
 }
 

@@ -13,8 +13,7 @@ use proxy::replay::{RedirectMode, ReplayInput, ReplayOptions, replay_following_r
 use proxy::{
     ProxyConfig, ReplayError, ReplayRequest, RewriteAction, RewriteMatcher, RewritePhase,
     RewriteRule, RunningProxy, TLS_UNVERIFIED_TAG, WS_NOTICE_OPCODE, compute_ws_accept_key,
-    encode_ws_frame, replay_request_with_vault, set_verify_upstream_tls, start_proxy,
-    start_proxy_with_vault,
+    encode_ws_frame, replay_request_with_vault, start_proxy, start_proxy_with_vault,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -123,9 +122,6 @@ async fn spawn_self_signed_origin()
     Ok((addr, seen))
 }
 
-/// Serialises the tests that depend on the process-wide verification switch.
-static TLS_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// Nothing reaches the origin within a short grace period.
 async fn assert_origin_saw_nothing(seen: &mut mpsc::UnboundedReceiver<String>) {
     let got = tokio::time::timeout(Duration::from_millis(200), seen.recv()).await;
@@ -143,17 +139,14 @@ fn https_client(proxy: &RunningProxy) -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-// The only test in this binary that touches the process-wide verification switch.
 #[tokio::test]
 async fn self_signed_upstream_is_reached_and_flagged_unless_verification_is_on() -> TestResult {
-    let _switch = TLS_SWITCH.lock().await;
     let (origin, _seen) = spawn_self_signed_origin().await?;
     let store = WorkspaceStore::open_in_memory()?;
     let running = proxy("tls-unverified", vec!["localhost".to_string()], &store).await?;
     let client = https_client(&running)?;
     let url = format!("https://localhost:{}/admin", origin.port());
 
-    set_verify_upstream_tls(false);
     let resp = client.get(&url).send().await?;
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(resp.text().await?, "self-ok");
@@ -172,10 +165,8 @@ async fn self_signed_upstream_is_reached_and_flagged_unless_verification_is_on()
         note.note
     );
 
-    set_verify_upstream_tls(true);
-    let refused = client.get(&url).send().await;
-    set_verify_upstream_tls(false);
-    let refused = refused?;
+    running.update_upstream(proxy::Upstream::direct().with_strict_tls(true))?;
+    let refused = client.get(&url).send().await?;
     assert_eq!(refused.status().as_u16(), 502);
     let body = refused.text().await?;
     assert!(body.contains("upstream TLS handshake failed"), "{body}");
@@ -206,7 +197,6 @@ fn vault_for(origin: SocketAddr) -> Result<AgentVaultBroker, Box<dyn std::error:
 
 #[tokio::test]
 async fn vault_secrets_are_never_sent_over_unverified_tls() -> TestResult {
-    let _switch = TLS_SWITCH.lock().await;
     let (origin, mut seen) = spawn_self_signed_origin().await?;
     let broker = vault_for(origin)?;
     let store = WorkspaceStore::open_in_memory()?;
@@ -280,7 +270,6 @@ async fn vault_secrets_are_never_sent_over_unverified_tls() -> TestResult {
 
 #[tokio::test]
 async fn verbatim_send_to_unverified_origin_is_flagged_in_history() -> TestResult {
-    let _switch = TLS_SWITCH.lock().await;
     let (origin, _seen) = spawn_self_signed_origin().await?;
     let store = WorkspaceStore::open_in_memory()?;
     let scope = ScopePolicy::new(vec!["localhost".to_string()], vec![], true).for_operator();

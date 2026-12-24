@@ -44,6 +44,7 @@ mod response_body_cap;
 mod suite_workbench;
 mod tls_profiles;
 mod traffic_lifecycle;
+mod upstream_everywhere;
 mod upstream_pinning;
 mod upstream_tls_rules_ws;
 mod vault_fail_closed;

@@ -1,10 +1,10 @@
 //! The Proxy and TLS section: the recording proxy's listener and CA certificate, SOCKS5, the
-//! assessment identity, and the listener fields only the Penta app can change.
+//! assessment identity, and how targets are reached ([`upstream`]).
 
 use weft::kit::Tone;
 use weft::{Act, Align, Cx, El, FileChoice, OpenOptions, SaveOptions, col, row};
 
-use super::workspace_page;
+use super::{upstream, workspace_page};
 use crate::App;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
@@ -89,6 +89,9 @@ fn save_listener(app: &mut App) {
 
 /// Advanced › Export CA: the save panel's answer.
 pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
+    if upstream::on_file_choice(app, choice) {
+        return;
+    }
     let Some(path) = choice.paths.first().cloned() else {
         return;
     };
@@ -416,7 +419,7 @@ fn trust_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
     rows
 }
 
-pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
+pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let t = cx.theme();
     let s = &app.scope;
     let listener = match (&s.proxy, &s.proxy_error) {
@@ -484,86 +487,21 @@ pub(super) fn groups(app: &App, cx: &Cx, _size: Size) -> Vec<Group<App>> {
             ),
         );
     }
-    if let Some(page) = s.proxy.as_ref().filter(|p| blocks_start(&p.advanced)) {
-        groups.push(Group::new(
-            cx.text("settings.network.saved_by_penta_app"),
-            penta_app_rows(cx, page),
-        ));
-    }
+    // After the listener and its certificate, before SOCKS5.
+    let at = groups.len() - 2;
+    groups.splice(at..at, upstream::groups(app, cx, size));
     groups
 }
 
 /// What the listener row says it is for.
 const LISTENER_HELP: &str = "settings.network.listener_help";
 
-/// Whether a saved listener field this app does not apply keeps it from starting the proxy
-/// (`host::unapplied_settings`).
-fn blocks_start(a: &crate::shell::host::Advanced) -> bool {
-    !a.tls_passthrough.is_empty()
-        || a.invisible_tls_port != 443
-        || a.upstream_rules.iter().any(|r| r.starts_with("on"))
-}
-
-/// The listener fields the Penta app saved and this app cannot apply, read-only: while one is
-/// set, start the proxy from the Penta app or change it there.
-fn penta_app_rows(cx: &Cx, page: &ProxyPage) -> Vec<Row<App>> {
-    let t = cx.theme();
-    let a = &page.advanced;
-    let value = |key: &str, words: String| text::data(t, words).key(key).max_lines(8).selectable();
-    let list_of = |items: &[String]| {
-        if items.is_empty() {
-            cx.text("settings.network.none").to_string()
-        } else {
-            items.join("\n")
-        }
-    };
-    let why = cx.text("settings.network.this_app_cannot_apply_it");
-    vec![
-        Row::stacked(
-            cx,
-            "settings-adv-passthrough",
-            cx.text("settings.network.tls_pass_through"),
-            cx.format(
-                "settings.network.hosts_tunneled_without_interception",
-                &[("why", &why)],
-            ),
-            value(
-                "settings-adv-passthrough-value",
-                list_of(&a.tls_passthrough),
-            ),
-        ),
-        Row::stacked(
-            cx,
-            "settings-adv-invisible",
-            cx.text("settings.network.invisible_tls_target_port"),
-            cx.format(
-                "settings.network.where_tls_client_that_connects",
-                &[("why", &why)],
-            ),
-            value(
-                "settings-adv-invisible-value",
-                a.invisible_tls_port.to_string(),
-            ),
-        ),
-        Row::stacked(
-            cx,
-            "settings-adv-upstream",
-            cx.text("settings.network.upstream_proxy_rules"),
-            cx.format(
-                "settings.network.first_enabled_rule_whose_destination",
-                &[("why", &why)],
-            ),
-            value("settings-adv-upstream-value", list_of(&a.upstream_rules)),
-        ),
-    ]
-}
-
 /// One Save for the listener (applies at the next proxy start) and the Assessment identity.
 pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
     let s = &app.scope;
     let listener = s.listener_dirty();
     let identity = s.workspace_page.identity_dirty();
-    let dirty = listener || identity;
+    let dirty = listener || identity || upstream::port_dirty(app);
     Some(page::footer(
         cx,
         page::status_text(
@@ -589,6 +527,7 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
                 if s.scope.listener_dirty() {
                     save_listener(s);
                 }
+                upstream::save_port(s);
                 workspace_page::save_identity(s);
             })
             .build(cx),

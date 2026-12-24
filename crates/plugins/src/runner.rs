@@ -7,7 +7,7 @@ use std::net::Ipv6Addr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use policy::dns_pin::PinnedResolver;
+use policy::dns_pin::{DnsPinError, PinnedResolver};
 use policy::{
     ActionRisk, ConfinementCapability, OutputCallback, PolicyDecision, SandboxBackend,
     SandboxError, SandboxProfile, ScopePolicy, StreamedOutcome, WorkspaceRoot,
@@ -15,6 +15,7 @@ use policy::{
     proxy_only_enforced, run_sandboxed_command, run_sandboxed_command_streaming,
     validate_upstream_proxy_url,
 };
+use proxy::Upstream;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -128,15 +129,17 @@ pub struct Tier0ProbeResult {
     pub detected_tech: Vec<String>,
 }
 
-/// Run a Tier-0 native Rust HTTP probe strictly gated by `ScopePolicy` and optional `penta-proxy`.
+/// Run a Tier-0 native Rust HTTP probe strictly gated by `ScopePolicy`. With `proxy_url` it goes
+/// through that proxy (Penta's listener); without one, to the target as `upstream` says.
 pub async fn run_tier0_http_probe(
     policy: &ScopePolicy,
+    upstream: &Upstream,
     url: &str,
     proxy_url: Option<&str>,
 ) -> Result<Tier0ProbeResult, RunnerError> {
     policy::stop::run(
         policy::stop::WorkKind::Request,
-        run_tier0_http_probe_now(policy, url, proxy_url),
+        run_tier0_http_probe_now(policy, upstream, url, proxy_url),
     )
     .await
     .unwrap_or_else(|stopped| Err(RunnerError::Invalid(stopped.to_string())))
@@ -144,6 +147,7 @@ pub async fn run_tier0_http_probe(
 
 async fn run_tier0_http_probe_now(
     policy: &ScopePolicy,
+    upstream: &Upstream,
     url: &str,
     proxy_url: Option<&str>,
 ) -> Result<Tier0ProbeResult, RunnerError> {
@@ -169,19 +173,20 @@ async fn run_tier0_http_probe_now(
         .port_or_known_default()
         .ok_or_else(|| RunnerError::Invalid("probe URL missing port".to_string()))?;
 
-    // The target is resolved and checked whether or not a proxy carries the request.
     let resolver =
         PinnedResolver::from_system().map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
-    let pinned = resolver
-        .resolve_and_pin(policy, host, port, ActionRisk::Passive)
-        .await
-        .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
-
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent("Penta/0.1 (Authorized Security Testing)");
-    if let Some(proxy) = proxy_url {
+    let builder = if let Some(proxy) = proxy_url {
+        // The target is resolved and checked even though the proxy carries the request.
+        match resolver
+            .resolve_and_pin(policy, host, port, ActionRisk::Passive)
+            .await
+        {
+            Ok(_) => {}
+            // The proxy decides again, and may hand the name to an upstream proxy that knows it.
+            Err(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
+                if proxy::proxy_may_resolve(host) => {}
+            Err(e) => return Err(RunnerError::PolicyDenied(e.to_string())),
+        }
         let validated_proxy = validate_proxy_url(proxy)?;
         let endpoint = Url::parse(validated_proxy)
             .map_err(|e| RunnerError::Invalid(format!("invalid proxy URL: {e}")))?;
@@ -194,12 +199,28 @@ async fn run_tier0_http_probe_now(
             .resolve_and_pin_client_proxy(policy, proxy_host, proxy_port)
             .await
             .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
-        builder = builder
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .proxy(reqwest::Proxy::all(validated_proxy)?)
-            .resolve_to_addrs(proxy_host, &addrs);
+            .resolve_to_addrs(proxy_host, &addrs)
     } else {
-        builder = builder.no_proxy().resolve_to_addrs(host, &pinned);
-    }
+        proxy::route(
+            policy,
+            &resolver,
+            None,
+            upstream,
+            host,
+            port,
+            ActionRisk::Passive,
+        )
+        .await
+        .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?
+        .http_client()
+        .map_err(RunnerError::Invalid)?
+    };
+    let builder = builder
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("Penta/0.1 (Authorized Security Testing)");
     let client = builder.build()?;
     let mut resp = client.get(url).send().await?;
     let status_code = resp.status().as_u16();

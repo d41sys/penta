@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::dial::{self, RouteError};
+use crate::upstream::Upstream;
 use domain::HeaderList;
 use hyper::header::{HeaderName, HeaderValue};
 use policy::{ActionRisk, DnsPinError, PinnedResolver, PolicyDecision, ScopePolicy};
@@ -1044,6 +1046,7 @@ impl AuthMacroRefreshEngine {
         steps: &[AuthMacroStep],
         jar: &SessionJarStore,
         scope: &ScopePolicy,
+        upstream: &Upstream,
         timeout_ms: u64,
     ) -> Result<RefreshedAuthMaterial, AuditConfigError> {
         if steps.is_empty() {
@@ -1080,6 +1083,7 @@ impl AuthMacroRefreshEngine {
                     &step_headers,
                     &step.body,
                     scope,
+                    upstream,
                     bounded_timeout,
                 )
                 .await?;
@@ -1116,6 +1120,7 @@ impl AuthMacroRefreshEngine {
         macro_steps: &[AuthMacroStep],
         jar: &SessionJarStore,
         scope: &ScopePolicy,
+        upstream: &Upstream,
         timeout_ms: u64,
     ) -> Result<AuthRefreshedResponse, AuditConfigError> {
         let bounded_timeout = Duration::from_millis(
@@ -1132,6 +1137,7 @@ impl AuthMacroRefreshEngine {
                 &initial_headers,
                 &req.body,
                 scope,
+                upstream,
                 bounded_timeout,
             )
             .await?;
@@ -1157,7 +1163,9 @@ impl AuthMacroRefreshEngine {
         let mut refresh_attempts = 0usize;
 
         while refresh_attempts < MAX_REFRESH_RETRIES {
-            let material = self.run_macro(macro_steps, jar, scope, timeout_ms).await?;
+            let material = self
+                .run_macro(macro_steps, jar, scope, upstream, timeout_ms)
+                .await?;
             refresh_attempts = refresh_attempts.saturating_add(1);
 
             let mut retry_headers = validate_request_headers(&req.headers)?;
@@ -1173,6 +1181,7 @@ impl AuthMacroRefreshEngine {
                     &retry_headers,
                     &req.body,
                     scope,
+                    upstream,
                     bounded_timeout,
                 )
                 .await?;
@@ -1198,6 +1207,7 @@ impl AuthMacroRefreshEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_scoped_pinned_request(
         &self,
         raw_method: &str,
@@ -1205,6 +1215,7 @@ impl AuthMacroRefreshEngine {
         headers: &HeaderList,
         body: &[u8],
         scope: &ScopePolicy,
+        upstream: &Upstream,
         timeout: Duration,
     ) -> Result<RawHttpResponse, AuditConfigError> {
         let method_trimmed = raw_method.trim();
@@ -1249,36 +1260,38 @@ impl AuthMacroRefreshEngine {
             }
         }
 
-        let pinned_addrs = self
-            .resolver
-            .resolve_and_pin(scope, &host, port, risk)
+        let route = dial::route(scope, &self.resolver, None, upstream, &host, port, risk)
             .await
             .map_err(|err| match err {
-                DnsPinError::ScopeDenied { reason, .. } => AuditConfigError::ScopeDenied {
-                    url: raw_url.to_string(),
-                    reason,
-                },
-                DnsPinError::ForbiddenIp { host, ip } => AuditConfigError::DnsPinFailed {
-                    host,
-                    reason: format!("resolved IP {ip} is forbidden by SSRF/egress policy"),
-                },
-                other => AuditConfigError::DnsPinFailed {
+                RouteError::Refused(reason)
+                | RouteError::Target(DnsPinError::ScopeDenied { reason, .. }) => {
+                    AuditConfigError::ScopeDenied {
+                        url: raw_url.to_string(),
+                        reason,
+                    }
+                }
+                RouteError::Target(DnsPinError::ForbiddenIp { host, ip }) => {
+                    AuditConfigError::DnsPinFailed {
+                        host,
+                        reason: format!("resolved IP {ip} is forbidden by SSRF/egress policy"),
+                    }
+                }
+                RouteError::Target(other) => AuditConfigError::DnsPinFailed {
                     host: host.clone(),
                     reason: other.to_string(),
                 },
             })?;
 
-        let resolve_host = host.trim_matches(['[', ']']);
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        let transport = |reason: String| AuditConfigError::Transport {
+            url: raw_url.to_string(),
+            reason,
+        };
+        let client = route
+            .http_client()
+            .map_err(transport)?
             .timeout(timeout)
-            .resolve_to_addrs(resolve_host, &pinned_addrs)
             .build()
-            .map_err(|e| AuditConfigError::Transport {
-                url: raw_url.to_string(),
-                reason: e.to_string(),
-            })?;
+            .map_err(|e| transport(e.to_string()))?;
 
         let mut builder = client.request(method, raw_url);
         for (k, v) in headers.iter() {

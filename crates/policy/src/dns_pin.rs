@@ -7,7 +7,7 @@ use hickory_resolver::TokioResolver;
 use thiserror::Error;
 use url::Url;
 
-use crate::host_policy::is_denied_metadata_hostname;
+use crate::host_policy::{is_denied_metadata_hostname, is_denied_metadata_ip};
 use crate::risk::{AssetInterceptRule, check_asset_intercept_rules};
 use crate::scope::{ActionRisk, PolicyDecision, ScopePolicy};
 
@@ -119,9 +119,12 @@ impl PinnedResolver {
         .await
     }
 
-    /// Resolve an upstream proxy the traffic is routed through. Its host needs no allowlist
-    /// entry, but the denylist applies, and private, link-local, metadata and (without the
-    /// loopback lab) loopback addresses are refused, whoever the policy is for.
+    /// Resolve an upstream proxy the workspace saved, which the traffic is routed through. Its
+    /// host needs no allowlist entry, and it may be a private or loopback address: a person
+    /// typed it in, and a proxy on this machine or the office network is the ordinary case.
+    /// The denylist applies, and cloud metadata names and addresses, link-local, unspecified,
+    /// multicast and broadcast addresses are refused. An IPv6 address that embeds an IPv4 one
+    /// follows that address's rule.
     ///
     /// # Errors
     /// The refusal, or [`DnsPinError::ResolveFailed`] when the name does not resolve.
@@ -131,12 +134,29 @@ impl PinnedResolver {
         host: &str,
         port: u16,
     ) -> Result<Vec<SocketAddr>, DnsPinError> {
-        self.pin_proxy(policy, policy.allow_loopback_lab(), host, port)
-            .await
+        let host_port = format_host_port(host, port);
+        if policy.denies(&host_port) || is_denied_metadata_hostname(host.trim_matches(['[', ']'])) {
+            return Err(DnsPinError::ScopeDenied {
+                host: host_port,
+                reason: "host is denylisted or a cloud metadata name".to_string(),
+            });
+        }
+        self.pin(policy, host, port, |ip| {
+            if is_denied_metadata_ip(ip) {
+                Err(DnsPinError::ForbiddenIp {
+                    host: host.to_string(),
+                    ip,
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .await
     }
 
-    /// [`Self::resolve_and_pin_proxy`] for the proxy a client of Penta is told to send through,
-    /// which is normally Penta's own loopback listener: loopback is allowed.
+    /// Resolve the proxy a client of Penta is told to send through, which is normally Penta's
+    /// own loopback listener: loopback is allowed. Its host needs no allowlist entry, but the
+    /// denylist applies, and private, link-local and metadata addresses are refused.
     ///
     /// # Errors
     /// As [`Self::resolve_and_pin_proxy`].
@@ -146,21 +166,11 @@ impl PinnedResolver {
         host: &str,
         port: u16,
     ) -> Result<Vec<SocketAddr>, DnsPinError> {
-        self.pin_proxy(policy, true, host, port).await
-    }
-
-    async fn pin_proxy(
-        &self,
-        policy: &ScopePolicy,
-        allow_loopback: bool,
-        host: &str,
-        port: u16,
-    ) -> Result<Vec<SocketAddr>, DnsPinError> {
         let bare_host = host.trim_matches(['[', ']']);
         let hop = ScopePolicy::new(
             vec![bare_host.to_string()],
             policy.deny_hosts().to_vec(),
-            allow_loopback,
+            true,
         );
         self.resolve_and_pin(&hop, host, port, ActionRisk::Passive)
             .await

@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use agent::{
-    DismissalReason, Oracle, PageScripts, PocProof, PocRequest, ProofLevel, RetestCheck,
-    ScriptHistory, ServedScript, VerifyError, run_proof, run_retest,
+    DismissalReason, Oracle, PageScripts, PocProof, PocRequest, ProofLevel, ProxyRoute,
+    RetestCheck, ScriptHistory, ServedScript, VerifyError, run_proof, run_retest,
 };
 use domain::{BlobStore, RetestVerdict, TrafficRecord, TrafficTool, WorkspaceStore};
 use policy::ScopePolicy;
 use proxy::browser::find_chromium;
-use proxy::{ReplayRequest, replay_request};
+use proxy::{ReplayRequest, Upstream, replay_request};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -106,7 +106,14 @@ async fn a_reflected_payload_that_runs_is_verified_and_an_escaped_one_is_not() -
     }
     let addr = app().await?;
 
-    let report = run_proof(&scope(addr), &proof(addr, "/reflect"), None, None, None).await?;
+    let report = run_proof(
+        &scope(addr),
+        &proof(addr, "/reflect"),
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await?;
     assert_eq!(
         report.level,
         ProofLevel::L3Replayed,
@@ -132,7 +139,14 @@ async fn a_reflected_payload_that_runs_is_verified_and_an_escaped_one_is_not() -
         .attack
         .url
         .replace("{{xss_marker}}", "%7b%7bxss_marker%7D%7D");
-    let report = run_proof(&scope(addr), &encoded, None, None, None).await?;
+    let report = run_proof(
+        &scope(addr),
+        &encoded,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await?;
     assert_eq!(
         report.level,
         ProofLevel::L3Replayed,
@@ -140,7 +154,14 @@ async fn a_reflected_payload_that_runs_is_verified_and_an_escaped_one_is_not() -
         report.dismissal
     );
 
-    let report = run_proof(&scope(addr), &proof(addr, "/safe"), None, None, None).await?;
+    let report = run_proof(
+        &scope(addr),
+        &proof(addr, "/safe"),
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await?;
     assert_eq!(report.level, ProofLevel::L1Claim);
     assert_eq!(
         report.dismissal,
@@ -158,7 +179,14 @@ async fn a_script_proof_without_the_marker_is_refused_before_sending() -> TestRe
     bad.attack = get(format!(
         "http://{addr}/reflect?q=%3Cscript%3Ealert(1)%3C/script%3E"
     ));
-    let err = run_proof(&scope(addr), &bad, None, None, None).await;
+    let err = run_proof(
+        &scope(addr),
+        &bad,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await;
     assert!(
         matches!(&err, Err(VerifyError::InvalidSpec(m)) if m.contains("{{xss_marker}}")),
         "{err:?}"
@@ -167,18 +195,39 @@ async fn a_script_proof_without_the_marker_is_refused_before_sending() -> TestRe
     // Named but not called: a callback parameter would call it with nothing injected.
     let mut named = proof(addr, "/reflect");
     named.attack = get(format!("http://{addr}/jsonp?cb={{{{xss_marker}}}}"));
-    let err = run_proof(&scope(addr), &named, None, None, None).await;
+    let err = run_proof(
+        &scope(addr),
+        &named,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await;
     assert!(matches!(err, Err(VerifyError::InvalidSpec(_))), "{err:?}");
     // A called marker elsewhere does not cover the bare one.
     named.attack = get(format!(
         "http://{addr}/jsonp?cb={{{{xss_marker}}}}&x={{{{xss_marker}}}}()"
     ));
-    let err = run_proof(&scope(addr), &named, None, None, None).await;
+    let err = run_proof(
+        &scope(addr),
+        &named,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await;
     assert!(matches!(err, Err(VerifyError::InvalidSpec(_))), "{err:?}");
 
     let mut stray = proof(addr, "/reflect");
     stray.oracle = Oracle::Status { status: 200 };
-    let err = run_proof(&scope(addr), &stray, None, None, None).await;
+    let err = run_proof(
+        &scope(addr),
+        &stray,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await;
     assert!(matches!(err, Err(VerifyError::InvalidSpec(_))), "{err:?}");
     Ok(())
 }
@@ -191,7 +240,14 @@ async fn a_compressed_response_is_not_verified() -> TestResult {
         return Ok(());
     }
     let addr = app().await?;
-    let result = run_proof(&scope(addr), &proof(addr, "/packed"), None, None, None).await;
+    let result = run_proof(
+        &scope(addr),
+        &proof(addr, "/packed"),
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await;
     assert!(
         matches!(&result, Err(VerifyError::PolicyDenied(m)) if m.contains("compressed")),
         "{result:?}"
@@ -346,7 +402,14 @@ async fn a_dom_xss_in_a_recorded_script_is_verified_and_nothing_is_sent_for_it()
     let url = format!("http://{}/app.js", app.addr);
 
     // Never browsed: the script is refused, and the report says what to do.
-    let report = run_proof(&scope, &proof, None, None, history.scripts()).await?;
+    let report = run_proof(
+        &scope,
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await?;
     assert_eq!(
         report.dismissal,
         Some(DismissalReason::OracleFailedOnAttack)
@@ -358,13 +421,27 @@ async fn a_dom_xss_in_a_recorded_script_is_verified_and_nothing_is_sent_for_it()
             .is_some_and(|note| note.contains("1 of the page's scripts"))
     );
     // Without a History it is as before.
-    let report = run_proof(&scope, &proof, None, None, None).await?;
+    let report = run_proof(
+        &scope,
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await?;
     assert_eq!(report.level, ProofLevel::L1Claim);
     assert_eq!(app.scripts_sent.load(Ordering::SeqCst), 0);
 
     let traffic_id = history.browse(app.addr).await?;
     for _ in 0..2 {
-        let report = run_proof(&scope, &proof, None, None, history.scripts()).await?;
+        let report = run_proof(
+            &scope,
+            &proof,
+            ProxyRoute::Direct(&Upstream::direct()),
+            None,
+            history.scripts(),
+        )
+        .await?;
         assert_eq!(
             report.level,
             ProofLevel::L3Replayed,
@@ -446,7 +523,14 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
     for (name, body, edit) in refused {
         let history = History::new()?;
         history.row(app.addr, body, edit)?;
-        let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
+        let report = run_proof(
+            &scope(app.addr),
+            &proof,
+            ProxyRoute::Direct(&Upstream::direct()),
+            None,
+            history.scripts(),
+        )
+        .await?;
         assert_eq!(report.level, ProofLevel::L1Claim, "{name}");
         assert_eq!(report.attack.scripts.refused.len(), 1, "{name}");
         assert!(report.attack.scripts.served.is_empty(), "{name}");
@@ -462,13 +546,27 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
             ..domain::store::TrafficProvenance::default()
         },
     )?;
-    let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
+    let report = run_proof(
+        &scope(app.addr),
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await?;
     assert_eq!(report.level, ProofLevel::L1Claim);
 
     // Some servers call a script HTML.
     let history = History::new()?;
     history.row(app.addr, sink, html)?;
-    let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
+    let report = run_proof(
+        &scope(app.addr),
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await?;
     assert_eq!(report.level, ProofLevel::L3Replayed);
 
     // The newest that counts is the one that runs.
@@ -476,7 +574,14 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
     history.row(app.addr, sink, |_| {})?;
     let newest = history.row(app.addr, b"/* harmless */", |_| {})?;
     history.row(app.addr, sink, |r| r.tool = TrafficTool::Import)?;
-    let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
+    let report = run_proof(
+        &scope(app.addr),
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await?;
     assert_eq!(report.level, ProofLevel::L1Claim);
     assert_eq!(report.attack.scripts.served[0].traffic_id, newest);
 
@@ -485,7 +590,14 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
     let own = format!(r#"[["host","{}"]]"#, app.addr);
     let sent = history.row(app.addr, sink, |r| r.request_headers_json.clone_from(&own))?;
     history.row(app.addr, b"/* harmless */", elsewhere)?;
-    let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
+    let report = run_proof(
+        &scope(app.addr),
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await?;
     assert_eq!(report.level, ProofLevel::L3Replayed);
     assert_eq!(report.attack.scripts.served[0].traffic_id, sent);
 
@@ -499,7 +611,14 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
         (vec![app.addr.to_string()], ProofLevel::L1Claim),
     ] {
         let scope = ScopePolicy::new(allow, vec![], true);
-        let report = run_proof(&scope, &proof, None, None, history.scripts()).await?;
+        let report = run_proof(
+            &scope,
+            &proof,
+            ProxyRoute::Direct(&Upstream::direct()),
+            None,
+            history.scripts(),
+        )
+        .await?;
         assert_eq!(report.level, level, "{:?}", report.attack.scripts);
     }
     Ok(())
@@ -517,13 +636,27 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
     let history = History::new()?;
     history.browse(app.addr).await?;
     let proof = proof(app.addr, "/");
-    let report = run_proof(&scope, &proof, None, None, history.scripts()).await?;
+    let report = run_proof(
+        &scope,
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await?;
     let control = report.control.ok_or("no control")?;
     let check = RetestCheck::new(proof, &control, &report.attack.scripts);
     let check: RetestCheck = serde_json::from_str(&serde_json::to_string(&check)?)?;
 
     let empty = History::new()?;
-    let retest = run_retest(&scope, &check, None, None, empty.scripts()).await;
+    let retest = run_retest(
+        &scope,
+        &check,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        empty.scripts(),
+    )
+    .await;
     assert_eq!(
         retest.verdict,
         RetestVerdict::Inconclusive,
@@ -537,7 +670,14 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
     );
 
     // The proof's own copy of the script shows neither that it is fixed nor that it is not.
-    let retest = run_retest(&scope, &check, None, None, history.scripts()).await;
+    let retest = run_retest(
+        &scope,
+        &check,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await;
     assert_eq!(
         retest.verdict,
         RetestVerdict::Inconclusive,
@@ -551,7 +691,14 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
     );
 
     history.browse(app.addr).await?;
-    let retest = run_retest(&scope, &check, None, None, history.scripts()).await;
+    let retest = run_retest(
+        &scope,
+        &check,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await;
     assert_eq!(
         retest.verdict,
         RetestVerdict::StillVulnerable,
@@ -563,7 +710,14 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
     history.row(app.addr, b"<!doctype html><title>Sign in</title>", |r| {
         r.response_headers_json = r#"[["content-type","text/html"]]"#.to_string();
     })?;
-    let retest = run_retest(&scope, &check, None, None, history.scripts()).await;
+    let retest = run_retest(
+        &scope,
+        &check,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await;
     assert_eq!(
         retest.verdict,
         RetestVerdict::Inconclusive,
@@ -573,7 +727,14 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
 
     app.fixed.store(true, Ordering::SeqCst);
     history.browse(app.addr).await?;
-    let retest = run_retest(&scope, &check, None, None, history.scripts()).await;
+    let retest = run_retest(
+        &scope,
+        &check,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await;
     assert!(
         retest.summary.contains("History last recorded"),
         "{}",
@@ -596,7 +757,7 @@ async fn a_retest_of_an_inline_bug_does_not_call_a_new_unseen_script_a_fix() -> 
     let report = run_proof(
         &scope(inline),
         &proof(inline, "/reflect"),
-        None,
+        ProxyRoute::Direct(&Upstream::direct()),
         None,
         empty.scripts(),
     )
@@ -606,11 +767,24 @@ async fn a_retest_of_an_inline_bug_does_not_call_a_new_unseen_script_a_fix() -> 
 
     // The page as it is after the move: its control still answers, its script is unknown.
     let after = proof(moved.addr, "/");
-    let control = run_proof(&scope(moved.addr), &after, None, None, None)
-        .await?
-        .attack;
+    let control = run_proof(
+        &scope(moved.addr),
+        &after,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        None,
+    )
+    .await?
+    .attack;
     let check = RetestCheck::new(after, &control, &report.attack.scripts);
-    let retest = run_retest(&scope(moved.addr), &check, None, None, empty.scripts()).await;
+    let retest = run_retest(
+        &scope(moved.addr),
+        &check,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        empty.scripts(),
+    )
+    .await;
     assert_eq!(
         retest.verdict,
         RetestVerdict::Inconclusive,

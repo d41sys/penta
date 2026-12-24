@@ -965,7 +965,7 @@ impl Scan<'_, '_> {
                 });
                 return Err(UntestedReason::Stopped);
             }
-            Err(err @ ReplayError::Vault(_)) => {
+            Err(err @ (ReplayError::Vault(_) | ReplayError::Upstream(_))) => {
                 self.halted = Some(ScanEnding::Refused {
                     reason: err.to_string(),
                 });
