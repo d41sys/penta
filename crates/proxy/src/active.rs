@@ -20,7 +20,9 @@ use crate::audit_config::{
     NoiseDecision,
 };
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
+};
 use crate::suite::ToolSource;
 use crate::templates::{ActiveScope, AuditTemplate, evaluate_yaml_template};
 
@@ -341,6 +343,8 @@ pub struct AuditReport {
     pub suppressed_issues: u64,
     pub stopped: bool,
     pub error: Option<String>,
+    /// Requests left unscanned because they were refused; the scan itself finished.
+    pub warning: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1817,8 +1821,7 @@ where
         .filter(|t| t.active.is_some())
         .collect();
     let mut seen_requests = std::collections::BTreeSet::new();
-    // Requests not scanned because they were refused, and the first reason.
-    let mut unsent: Option<(usize, String)> = None;
+    let unsent = Refusals::default();
 
     'items: for (index, req) in requests.iter().enumerate() {
         if control.is_stopped() || scan.halted() {
@@ -1847,7 +1850,7 @@ where
         scan.refused = None;
         let Some(base) = scan.baseline(req).await else {
             if let Some(reason) = scan.refused.take() {
-                unsent.get_or_insert((0_usize, reason)).0 += 1;
+                unsent.note(reason);
             }
             report.items_done += 1;
             continue;
@@ -1974,9 +1977,8 @@ where
     }
 
     report.requests_sent = scan.sent;
-    report.error = scan.halted.or_else(|| {
-        unsent.map(|(count, reason)| format!("{count} requests were not scanned: {reason}"))
-    });
+    report.error = scan.halted;
+    report.warning = unsent.warning();
     report.suppressed_issues = noise.total_suppressed();
     report.stopped = control.is_stopped();
     on_event(AuditEvent::Progress {

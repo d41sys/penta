@@ -7,7 +7,9 @@ use flate2::{Compression, write::GzEncoder};
 use policy::{EgressPacer, PaceConfig, ScopePolicy};
 use protect::{AccessBundle, AgentVaultBroker, SecretVault};
 use proxy::active::{ActiveAuditConfig, AuditRequest, run_active_audit};
+use proxy::api_scan::{ApiScanOptions, run_api_scan};
 use proxy::authz::{AuthzConfig, AuthzOriginal, AuthzSessions, check_authorization};
+use proxy::discovery::{DiscoveryConfig, run_discovery};
 use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
 use proxy::intruder::{
     AttackContext, AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode,
@@ -763,7 +765,7 @@ async fn a_workflow_race_sends_the_host_a_person_typed() -> TestResult {
     let report =
         run_race_burst_with_config(&request, 2, &config, &loopback(addr), &store, None, None)
             .await?;
-    assert_eq!(report.outcomes.len(), 2);
+    assert_eq!(report.attempts.len(), 2);
     assert_eq!(seen(&mut wire), ["internal.example"; 2]);
     Ok(())
 }
@@ -796,7 +798,8 @@ async fn a_scan_and_an_authz_test_name_the_host_they_refuse() -> TestResult {
     assert_eq!(allowed.error, None);
     assert!(seen(&mut wire).iter().any(|h| h == "also.example"));
     let refused = run_active_audit(&[audit("evil.example")], &config, ctx, &control, |_| {}).await;
-    let why = refused.error.ok_or("the scan says nothing")?;
+    assert_eq!(refused.error, None);
+    let why = refused.warning.ok_or("the scan says nothing")?;
     assert!(
         why.contains("Host header names a host outside scope"),
         "{why}"
@@ -882,4 +885,101 @@ fn fast() -> EgressPacer {
         requests_per_second: 10_000.0,
         burst: 10_000.0,
     })
+}
+
+#[tokio::test]
+async fn a_port_in_the_host_header_is_judged_too() -> TestResult {
+    let (addr, mut wire) = hosts().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = ScopePolicy::new(
+        vec!["127.0.0.1".to_string(), "b.test".to_string()],
+        vec!["b.test:8443".to_string(), "127.0.0.1:9200".to_string()],
+        true,
+    );
+    let own = addr.to_string();
+    for (host, foreign_host, sent) in [
+        // Denied at the port it names, allowed at the one connected to.
+        ("b.test:8443", ForeignHost::IfInScope, false),
+        ("b.test:8444", ForeignHost::IfInScope, true),
+        // The same name at another port is another host.
+        ("127.0.0.1:9200", ForeignHost::IfInScope, false),
+        ("127.0.0.1:9200", ForeignHost::Refused, false),
+        ("127.0.0.1:9201", ForeignHost::Refused, false),
+        ("127.0.0.1:9201", ForeignHost::IfInScope, true),
+        // The port connected to, spelled out or left out.
+        (own.as_str(), ForeignHost::Refused, true),
+        ("127.0.0.1", ForeignHost::Refused, true),
+    ] {
+        let request = get(format!("http://{addr}/"), &[("Host", host)]);
+        let options = ReplayOptions {
+            foreign_host,
+            ..ReplayOptions::default()
+        };
+        let outcome = replay_with_options(&request, &policy, &store, options).await;
+        assert_eq!(
+            outcome.is_ok(),
+            sent,
+            "{host} {foreign_host:?}: {outcome:?}"
+        );
+        let expected: &[&str] = if sent { &[host] } else { &[] };
+        assert_eq!(seen(&mut wire), expected, "{host} {foreign_host:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_excluded_path_warns_and_does_not_fail_a_scan() -> TestResult {
+    let (addr, mut wire) = hosts().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true)
+        .with_deny_paths(vec!["/logout".to_string()]);
+    let pacer = fast();
+    let ctx = AttackContext {
+        policy: &policy,
+        pacer: &pacer,
+        store: &store,
+        blobs: None,
+        bus: None,
+    };
+    let control = AttackControl::default();
+    let requests = ["/logout", "/?q=1"].map(|path| AuditRequest {
+        method: "GET".to_string(),
+        url: format!("http://{addr}{path}"),
+        headers: HeaderList::default(),
+        body: String::new(),
+    });
+    let config = ActiveAuditConfig {
+        max_requests: 4,
+        ..ActiveAuditConfig::default()
+    };
+    let audit = run_active_audit(&requests, &config, ctx, &control, |_| {}).await;
+    assert_eq!(audit.error, None);
+    assert_eq!(audit.items_done, 2);
+    let why = audit.warning.ok_or("the audit says nothing")?;
+    assert!(why.starts_with("1 request(s) were not sent"), "{why}");
+
+    let options = ApiScanOptions {
+        probe_cors: false,
+        probe_graphql: false,
+    };
+    let api = run_api_scan(&requests, options, ctx, &control, |_| {}).await;
+    assert_eq!(api.error, None);
+    assert_eq!(api.not_sent, 1);
+    let why = api.warning.ok_or("the API scan says nothing")?;
+    assert!(why.starts_with("1 request(s) were not sent"), "{why}");
+
+    let discovery = DiscoveryConfig {
+        base_url: format!("http://{addr}/"),
+        wordlist: vec!["logout".to_string()],
+        extensions: Vec::new(),
+        max_depth: 0,
+        max_requests: 10,
+        concurrency: 1,
+    };
+    let found = run_discovery(&discovery, ctx, &control, |_| {}).await;
+    assert_eq!(found.error, None);
+    let why = found.warning.ok_or("discovery says nothing")?;
+    assert!(why.starts_with("1 request(s) were not sent"), "{why}");
+    seen(&mut wire);
+    Ok(())
 }

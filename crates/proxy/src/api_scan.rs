@@ -21,7 +21,8 @@ use crate::api_import::build_repeater_seeds_from_spec;
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
 use crate::replay::{
-    ForeignHost, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options,
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    replay_with_options,
 };
 use crate::suite::ToolSource;
 
@@ -86,6 +87,8 @@ pub struct ApiScanReport {
     pub not_sent: usize,
     /// Why the scan ended early: a request was sent that History could not record.
     pub error: Option<String>,
+    /// How many requests scope or a `Host` rule refused, and why the first one was.
+    pub warning: Option<String>,
 }
 
 /// Requests for every endpoint in `spec` (`base_url` overrides the spec's servers when set),
@@ -184,6 +187,7 @@ struct Sender<'a, 'c> {
     control: &'c AttackControl,
     sent: usize,
     not_sent: usize,
+    refused: Refusals,
     halted: Option<String>,
 }
 
@@ -193,10 +197,10 @@ impl Sender<'_, '_> {
             return None;
         }
         let risk = action_risk_for_method(&req.method);
-        if !matches!(
-            self.ctx.policy.evaluate_url(&req.url, risk),
-            PolicyDecision::Allow
-        ) {
+        if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
+            self.ctx.policy.evaluate_url(&req.url, risk)
+        {
+            self.refused.note(reason);
             self.not_sent += 1;
             return None;
         }
@@ -237,7 +241,10 @@ impl Sender<'_, '_> {
                 self.halted = Some(err.to_string());
                 return None;
             }
-            Err(_) => {
+            Err(err) => {
+                if let ReplayError::PolicyDenied(reason) = err {
+                    self.refused.note(reason);
+                }
                 self.not_sent += 1;
                 return None;
             }
@@ -299,6 +306,7 @@ where
         control,
         sent: 0,
         not_sent: 0,
+        refused: Refusals::default(),
         halted: None,
     };
     let mut report = ApiScanReport::default();
@@ -420,6 +428,7 @@ where
     }
     report.requests_sent = sender.sent;
     report.not_sent = sender.not_sent;
+    report.warning = sender.refused.warning();
     report.error = sender.halted;
     on_event(ApiScanEvent::Progress {
         requests_sent: sender.sent,

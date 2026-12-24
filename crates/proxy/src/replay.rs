@@ -3,7 +3,8 @@
 //! Enforces `ScopePolicy` + `PinnedResolver` dial-time DNS pinning on every replay and persists
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -589,14 +590,21 @@ pub(crate) async fn replay_once(
         options.foreign_host
     };
     let refused_host = wire_headers.iter().any(|(name, value)| {
-        if !name.eq_ignore_ascii_case("host") || names_host(value, &host) {
+        if !name.eq_ignore_ascii_case("host") || names_host(value, &host, port) {
             return false;
         }
         match foreign_host {
             ForeignHost::Typed => false,
+            // The server may route by the name, the port, or both: scope must allow the name
+            // at the port connected to and at the one it gives.
             ForeignHost::IfInScope => bare_authority(value.trim()).is_none_or(|named| {
-                let url = format!("{scheme}://{}:{port}{path_and_query}", named.host());
-                !matches!(evaluate(&url, risk), PolicyDecision::Allow)
+                [Some(port), named.port_u16()]
+                    .into_iter()
+                    .flatten()
+                    .any(|at| {
+                        let url = format!("{scheme}://{}:{at}{path_and_query}", named.host());
+                        !matches!(evaluate(&url, risk), PolicyDecision::Allow)
+                    })
             }),
             ForeignHost::Refused => true,
         }
@@ -604,10 +612,10 @@ pub(crate) async fn replay_once(
     if refused_host {
         return Err(ReplayError::PolicyDenied(match foreign_host {
             ForeignHost::IfInScope => {
-                format!("the Host header names a host outside scope, sent to {host}")
+                format!("the Host header names a host outside scope, sent to {host_port}")
             }
             _ => format!(
-                "the Host header does not name {host}: only your own sends may name another host"
+                "the Host header does not name {host_port}: only your own sends may name another host"
             ),
         }));
     }
@@ -1693,13 +1701,36 @@ fn bare_authority(value: &str) -> Option<hyper::http::uri::Authority> {
         .filter(|_| !value.contains('@'))
 }
 
-/// Whether a `Host` value names `host`, at any port.
-fn names_host(value: &str, host: &str) -> bool {
+/// Whether a `Host` value names `host` at `port`; a value without a port means that one.
+fn names_host(value: &str, host: &str, port: u16) -> bool {
     bare_authority(value.trim()).is_some_and(|a| {
-        a.host()
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case(host.trim_end_matches('.'))
+        a.port_u16().is_none_or(|named| named == port)
+            && a.host()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(host.trim_end_matches('.'))
     })
+}
+
+/// The sends of one run that were refused: how many, and why the first one was.
+#[derive(Debug, Default)]
+pub(crate) struct Refusals {
+    count: AtomicUsize,
+    first: OnceLock<String>,
+}
+
+impl Refusals {
+    pub(crate) fn note(&self, reason: String) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        // The first reason stands for the run.
+        let _ = self.first.set(reason);
+    }
+
+    pub(crate) fn warning(&self) -> Option<String> {
+        self.first.get().map(|reason| {
+            let count = self.count.load(Ordering::Relaxed);
+            format!("{count} request(s) were not sent: {reason}")
+        })
+    }
 }
 
 /// 303, and 301/302 after POST, become a bodiless GET (HEAD stays HEAD); 307/308 resend as-is.
@@ -2677,5 +2708,17 @@ mod connection_tests {
         assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
         assert_eq!(server.sends("/admin"), 0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::names_host;
+
+    #[test]
+    fn a_spelled_out_default_port_is_the_same_host() {
+        assert!(names_host("a.test:443", "a.test", 443));
+        assert!(names_host("A.test.", "a.test", 443));
+        assert!(!names_host("a.test:9200", "a.test", 443));
     }
 }
