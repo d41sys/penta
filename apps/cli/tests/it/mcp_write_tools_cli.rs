@@ -185,7 +185,7 @@ fn xss_submission(id: &str, addr: SocketAddr, traffic_id: i64, control_id: i64) 
 }
 
 #[test]
-fn mcp_verify_poc_verifies_a_reflected_xss_and_dismisses_an_always_matching_page()
+fn mcp_verify_poc_verifies_a_proof_holds_a_text_only_xss_open_and_dismisses_noise()
 -> Result<(), Box<dyn Error>> {
     let ws = temp_dir("poc-ws")?;
     let src = temp_dir("poc-src")?;
@@ -252,6 +252,21 @@ fn mcp_verify_poc_verifies_a_reflected_xss_and_dismisses_an_always_matching_page
         xss_submission("F-XSS-1", real, real_traffic, real_control),
     )?;
     assert!(!err, "{text}");
+    let open: Value = serde_json::from_str(&text)?;
+    assert_eq!(open["stage"], "candidate", "{open}");
+    assert_eq!(open["poe_level"], "L2", "{open}");
+    assert!(
+        open["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("script_executed")),
+        "{open}"
+    );
+
+    // The same proof of a weakness that is about the text itself is enough.
+    let mut unescaped = xss_submission("F-ECHO-1", real, real_traffic, real_control);
+    unescaped["cwe"] = json!("CWE-116");
+    let (err, text) = tool("verify_poc", unescaped)?;
+    assert!(!err, "{text}");
     let verified: Value = serde_json::from_str(&text)?;
     assert_eq!(verified["stage"], "verified", "{verified}");
     assert_eq!(verified["poe_level"], "L3", "{verified}");
@@ -272,7 +287,9 @@ fn mcp_verify_poc_verifies_a_reflected_xss_and_dismisses_an_always_matching_page
 
     let (_, findings) = tool("list_findings", json!({}))?;
     assert!(
-        findings.contains("F-XSS-1") && findings.contains("verified"),
+        findings.contains("F-XSS-1")
+            && findings.contains("F-ECHO-1")
+            && findings.contains("verified"),
         "{findings}"
     );
     assert!(
@@ -287,6 +304,15 @@ fn mcp_verify_poc_verifies_a_reflected_xss_and_dismisses_an_always_matching_page
         .and_then(|tools| tools.iter().find(|t| t["name"] == "verify_poc"))
         .ok_or("verify_poc is not listed")?;
     assert!(verify["inputSchema"]["properties"]["oracle"].is_object());
+    for told in [
+        &verify["description"],
+        &verify["inputSchema"]["properties"]["cwe"]["description"],
+    ] {
+        assert!(
+            told.as_str().is_some_and(|t| t.contains("script_executed")),
+            "{told}"
+        );
+    }
 
     drop(stdin);
     let status = child.wait()?;

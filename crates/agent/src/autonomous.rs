@@ -52,7 +52,7 @@ use crate::pool::{
 use crate::proof_gate::{GateContext, GateError, GateOutcome, parse_submission, submit_finding};
 use crate::skills::{list_playbook_skills, screen_playbook_skills};
 use crate::tool_args;
-use crate::verifier::{ProofReport, ProxyRoute};
+use crate::verifier::{ProofLevel, ProofReport, ProxyRoute};
 
 const MAX_SKILLS_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_TASK_GOALS_PROMPT_BYTES: usize = 4 * 1024;
@@ -957,7 +957,7 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
         "properties": {
             "finding_id": { "type": "string" },
             "title": { "type": "string" },
-            "cwe": { "type": "string", "description": "e.g. CWE-79" },
+            "cwe": { "type": "string", "description": "e.g. CWE-639. For XSS (CWE-79, CWE-80, CWE-83, CWE-87) the oracle must include script_executed; any other proof leaves the finding open at L2." },
             "summary": { "type": "string" },
             "cvss_metrics": {
                 "type": "object",
@@ -985,7 +985,7 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
             },
             "oracle": {
                 "type": "object",
-                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | script_executed (for XSS: the attack's payload calls {{xss_marker}}() with no arguments where its script runs, every {{xss_marker}} written as that call, e.g. <img src=x onerror={{xss_marker}}()>; each response is loaded in an offline browser and must call it; scripts the page loads come from History, so request the page and its script files first) | all {oracles}",
+                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | script_executed (needed to verify an XSS: the attack's payload calls {{xss_marker}}() with no arguments where its script runs, every {{xss_marker}} written as that call, e.g. <img src=x onerror={{xss_marker}}()>; each response is loaded in an offline browser and must call it; scripts the page loads come from History, so request the page and its script files first) | all {oracles}",
                 "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "script_executed", "all"] } },
                 "required": ["type"]
             },
@@ -1089,7 +1089,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "verify_poc".to_string(),
-            description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
+            description: "Submit a finding to the proof gate. The harness checks the cited evidence, then sends the attack request, a control request (the attack with the payload removed) and a fresh replay of the attack. The finding is verified at L3 only if the oracle holds on both attack runs and fails on the control; otherwise it is stored as dismissed with the reason. An XSS is verified only with a script_executed oracle; another proof leaves it open at L2. Severity is computed from cvss_metrics; there is no severity field.".to_string(),
             parameters: verify_poc_input_schema("http_request"),
         },
         ToolSchema {
@@ -2276,6 +2276,10 @@ async fn execute_agent_tool(
                         Some(finding),
                     )
                 }
+                Ok(GateOutcome::Open { note, .. }) => (
+                    ToolOutput::plain(format!("OPEN {}: {note}", ProofLevel::L2Evidence.as_str())),
+                    None,
+                ),
                 Ok(GateOutcome::Dismissed { reason, report, .. }) => (
                     ToolOutput::plain(
                         std::iter::once(format!("DISMISSED: {}", reason.note()))

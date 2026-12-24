@@ -3,7 +3,7 @@
 //! a gate is stored as dismissed with the reason; a draft missing an id, a CWE or CVSS metrics is
 //! an error and stores nothing.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use domain::blobs::{BlobError, BlobStore};
 use domain::{
@@ -12,6 +12,7 @@ use domain::{
     TrafficScheme, TrafficState, WorkspaceStore, compute_finding_fingerprint, severity_label,
 };
 use policy::ScopePolicy;
+use proxy::browser::find_chromium;
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
@@ -19,7 +20,7 @@ use thiserror::Error;
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
-    ProxyRoute, RetestCheck, ScriptHistory, VerifyError, is_framing_header, run_proof,
+    ProxyRoute, RetestCheck, ScriptHistory, VerifyError, is_framing_header, run_proof_in,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -254,6 +255,53 @@ pub fn parse_submission(args: &Value) -> Result<ParsedSubmission, DraftError> {
     }
 }
 
+/// What a proof has to show before findings of a weakness are verified, beyond an oracle that
+/// holds. A CWE that is not in the table needs nothing more.
+const NEEDED_PROOF: [(&str, NeededProof); 4] = [
+    ("CWE-79", NeededProof::ScriptRan),
+    ("CWE-80", NeededProof::ScriptRan),
+    ("CWE-83", NeededProof::ScriptRan),
+    ("CWE-87", NeededProof::ScriptRan),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NeededProof {
+    /// The oracle includes `script_executed`.
+    ScriptRan,
+}
+
+impl NeededProof {
+    fn of(cwe: &str) -> Option<Self> {
+        NEEDED_PROOF
+            .iter()
+            .find(|(of, _)| *of == cwe)
+            .map(|(_, needed)| *needed)
+    }
+
+    fn shown_by(self, report: &ProofReport) -> bool {
+        match self {
+            Self::ScriptRan => report.attack.script_ran == Some(true),
+        }
+    }
+
+    /// Why a finding whose proof held stays open, and what would verify it.
+    const fn note(self) -> &'static str {
+        match self {
+            Self::ScriptRan => {
+                "The oracle held on the attack and its replay and not on the control, but it does \
+                 not show that the script ran. To verify an XSS, submit it with a script_executed \
+                 oracle, which needs Chrome, Chromium, Edge or Brave installed. An XSS that is \
+                 stored first, or that needs a click, cannot be verified this way and stays open."
+            }
+        }
+    }
+}
+
+/// Why a finding stays open when its script oracle had no browser to run in.
+const NO_BROWSER_NOTE: &str = "Whether the script runs was not checked: a script_executed oracle \
+    needs Chrome, Chromium, Edge or Brave, and none is installed. Install one, then submit the \
+    finding again.";
+
 /// What the gate decided, and the stored record.
 #[derive(Debug, Clone)]
 pub enum GateOutcome {
@@ -261,6 +309,14 @@ pub enum GateOutcome {
     Verified {
         finding: FindingRecord,
         report: ProofReport,
+    },
+    /// The proof held but is not of the kind this weakness needs, or that kind could not be run
+    /// here. The finding is stored open at L2, or left as it is when it was already verified or
+    /// decided by hand.
+    Open {
+        finding: FindingRecord,
+        /// What is missing, as stored with the finding.
+        note: &'static str,
     },
     /// A gate failed; the finding is stored as dismissed with `reason`.
     Dismissed {
@@ -276,7 +332,9 @@ impl GateOutcome {
     #[must_use]
     pub const fn finding(&self) -> &FindingRecord {
         match self {
-            Self::Verified { finding, .. } | Self::Dismissed { finding, .. } => finding,
+            Self::Verified { finding, .. }
+            | Self::Open { finding, .. }
+            | Self::Dismissed { finding, .. } => finding,
         }
     }
 
@@ -292,6 +350,12 @@ impl GateOutcome {
                 "attack_status": report.attack.status,
                 "control_status": report.control.as_ref().map(|c| c.status),
                 "curl": report.curl_command,
+            }),
+            Self::Open { finding, note } => serde_json::json!({
+                "stage": FindingStage::Candidate.as_str(),
+                "finding_id": finding.id,
+                "poe_level": ProofLevel::L2Evidence.as_str(),
+                "note": note,
             }),
             Self::Dismissed {
                 finding,
@@ -376,9 +440,21 @@ fn record(
 /// Run the gates for `draft` in order (evidence, counterevidence, PoC) and store the verdict.
 ///
 /// An `Err` means nothing was decided: the draft was invalid, the proof could not run (policy
-/// denial, transport failure, bad spec) or a write failed. The proof's three requests are sent
+/// denial, transport failure, bad spec) or a write failed. An XSS whose script oracle has no
+/// browser to run in is stored open instead. The proof's three requests are sent
 /// only after evidence and counterevidence pass.
 pub async fn submit_finding(
+    ctx: &GateContext<'_>,
+    draft: &FindingDraft,
+    proof: &PocProof,
+    claim: &EvidenceClaim,
+) -> Result<GateOutcome, GateError> {
+    submit_finding_in(find_chromium(), ctx, draft, proof, claim).await
+}
+
+/// [`submit_finding`] with the browser a script oracle loads pages in.
+async fn submit_finding_in(
+    browser: Option<PathBuf>,
     ctx: &GateContext<'_>,
     draft: &FindingDraft,
     proof: &PocProof,
@@ -456,15 +532,58 @@ pub async fn submit_finding(
         return Ok(dismiss(reason, ProofLevel::L1Claim, None)?);
     }
 
-    let report = run_proof(ctx.policy, proof, ctx.proxy, ctx.vault, ctx.scripts()).await?;
+    let id_in_use = existing.as_ref().is_some_and(|f| {
+        f.status != FindingStage::Dismissed.as_str()
+            && existing_fingerprint.as_deref() != Some(fp.as_str())
+    });
+    let hold_open = |note: &'static str| {
+        if id_in_use {
+            return Err(GateError::IdInUse(draft.id.clone()));
+        }
+        if let Some(finding) = &existing
+            && settled(ctx.store, finding)?
+        {
+            return Ok(GateOutcome::Open {
+                finding: finding.clone(),
+                note,
+            });
+        }
+        let finding = record(
+            draft,
+            &severity,
+            FindingStage::Candidate,
+            proof,
+            claim,
+            None,
+            ctx.now_ms,
+        );
+        store_open(ctx, &fp, &finding, &score.vector, claim, note)?;
+        Ok(GateOutcome::Open { finding, note })
+    };
+
+    let needed = NeededProof::of(&draft.cwe);
+    let ran = run_proof_in(
+        browser,
+        ctx.policy,
+        proof,
+        ctx.proxy,
+        ctx.vault,
+        ctx.scripts(),
+    )
+    .await;
+    let report = match ran {
+        Err(VerifyError::NoBrowser) if needed == Some(NeededProof::ScriptRan) => {
+            return hold_open(NO_BROWSER_NOTE);
+        }
+        ran => ran?,
+    };
     if let Some(reason) = report.dismissal.clone() {
         return Ok(dismiss(reason, ProofLevel::L1Claim, Some(report))?);
     }
-
-    if existing.as_ref().is_some_and(|f| {
-        f.status != FindingStage::Dismissed.as_str()
-            && existing_fingerprint.as_deref() != Some(fp.as_str())
-    }) {
+    if let Some(needed) = needed.filter(|needed| !needed.shown_by(&report)) {
+        return hold_open(needed.note());
+    }
+    if id_in_use {
         return Err(GateError::IdInUse(draft.id.clone()));
     }
 
@@ -701,6 +820,69 @@ fn store_dismissed(
     })
 }
 
+/// Whether `finding` was verified, or judged by a person, so that a proof which verifies
+/// nothing must not change it.
+fn settled(store: &WorkspaceStore, finding: &FindingRecord) -> Result<bool, StoreError> {
+    if finding.status == FindingStage::Dismissed.as_str() {
+        return Ok(false);
+    }
+    Ok(finding.status != FindingStage::Candidate.as_str()
+        || store
+            .list_finding_lifecycles()?
+            .iter()
+            .any(|l| l.finding_id == finding.id && l.lane != FindingLane::Candidate))
+}
+
+fn store_open(
+    ctx: &GateContext<'_>,
+    fingerprint: &str,
+    finding: &FindingRecord,
+    vector: &str,
+    claim: &EvidenceClaim,
+    note: &str,
+) -> Result<(), StoreError> {
+    ctx.store.record_proven_finding(&ProvenFinding {
+        finding,
+        cvss4_vector: vector,
+        lane: FindingLane::Candidate,
+        triage: &FindingTriageRecord {
+            finding_id: finding.id.clone(),
+            fingerprint: fingerprint.to_string(),
+            poe_level: ProofLevel::L2Evidence.as_str().to_string(),
+            triage_status: "pending".to_string(),
+            verification_note: note.to_string(),
+            updated_at_ms: ctx.now_ms,
+        },
+        evidence: &cited_evidence(ctx, finding, claim)?,
+        replay: None,
+        retest_check: None,
+    })
+}
+
+/// The exchanges `claim` cites that are not bound to `finding` yet.
+fn cited_evidence(
+    ctx: &GateContext<'_>,
+    finding: &FindingRecord,
+    claim: &EvidenceClaim,
+) -> Result<Vec<FindingEvidenceRecord>, StoreError> {
+    let bound = ctx.store.list_finding_evidence(Some(&finding.id))?;
+    let mut ids = claim.traffic_ids.clone();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.retain(|id| bound.iter().all(|e| e.traffic_id != *id));
+    Ok(ids
+        .into_iter()
+        .map(|traffic_id| FindingEvidenceRecord {
+            id: 0,
+            finding_id: finding.id.clone(),
+            traffic_id,
+            poe_level: ProofLevel::L2Evidence.as_str().to_string(),
+            note: "Cited by the finding and found in the workspace.".to_string(),
+            created_at_ms: ctx.now_ms,
+        })
+        .collect())
+}
+
 /// Write the observation blobs first, then the finding and everything that belongs to it in a
 /// single transaction.
 fn store_verified(
@@ -730,20 +912,7 @@ fn store_verified(
     .map_err(StoreError::from)?;
     let manifest_hash = blobs.put(&manifest, &pin)?;
 
-    let mut ids = claim.traffic_ids.clone();
-    ids.sort_unstable();
-    ids.dedup();
-    let evidence: Vec<FindingEvidenceRecord> = ids
-        .into_iter()
-        .map(|traffic_id| FindingEvidenceRecord {
-            id: 0,
-            finding_id: finding.id.clone(),
-            traffic_id,
-            poe_level: ProofLevel::L2Evidence.as_str().to_string(),
-            note: "Cited by the finding and found in the workspace.".to_string(),
-            created_at_ms: ctx.now_ms,
-        })
-        .collect();
+    let evidence = cited_evidence(ctx, finding, claim)?;
     ctx.store.record_proven_finding(&ProvenFinding {
         finding,
         cvss4_vector: vector,
@@ -836,9 +1005,9 @@ mod tests {
 
     fn base_args(addr: std::net::SocketAddr, traffic_id: i64, control_id: i64) -> Value {
         json!({
-            "finding_id": "F-XSS-1",
-            "title": "Reflected XSS in /search",
-            "cwe": "cwe-79",
+            "finding_id": "F-ECHO-1",
+            "title": "Unescaped output in /search",
+            "cwe": "cwe-116",
             "summary": "q is echoed without encoding",
             "cvss_metrics": {
                 "AV": "N", "AC": "L", "AT": "N", "PR": "N", "UI": "P",
@@ -1111,6 +1280,22 @@ mod tests {
         (hits, fut)
     }
 
+    fn context<'a>(
+        policy: &'a ScopePolicy,
+        store: &'a WorkspaceStore,
+        blobs: &'a BlobStore,
+    ) -> GateContext<'a> {
+        GateContext {
+            policy,
+            store,
+            blobs: Some(blobs),
+            repo_root: None,
+            proxy: None,
+            vault: None,
+            now_ms: 5,
+        }
+    }
+
     fn scratch_dir() -> Result<std::path::PathBuf, std::io::Error> {
         let dir = std::env::temp_dir().join(format!(
             "penta-gate-{}-{}",
@@ -1183,8 +1368,171 @@ mod tests {
         Ok(())
     }
 
+    /// An echoed payload is not a script that ran: a page may escape it or keep it in a comment.
     #[tokio::test]
-    async fn a_real_reflected_xss_reaches_l3_and_is_stored_with_its_proof() -> TestResult {
+    async fn an_xss_shown_only_by_its_text_stays_open_at_l2() -> TestResult {
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        for cwe in ["CWE-79", "cwe-80", "CWE-83", "CWE-87"] {
+            let store = WorkspaceStore::open_in_memory()?;
+            let traffic_id = store.record_traffic(&traffic())?;
+            let mut a = args(&store, addr, traffic_id);
+            a["cwe"] = json!(cwe);
+            let dir = scratch_dir()?;
+            let blobs = BlobStore::open(dir.join("blobs"))?;
+            let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+            let ctx = context(&policy, &store, &blobs);
+            // Twice: the second submission is the same finding, with the same evidence.
+            for _ in 0..2 {
+                let told = submit(&ctx, &a).await?.to_json();
+                assert_eq!(told["stage"], "candidate", "{cwe}: {told}");
+                assert_eq!(told["poe_level"], "L2", "{cwe}: {told}");
+                let note = told["note"].as_str().unwrap_or_default();
+                assert!(
+                    note.contains("script_executed") && note.contains("Chromium"),
+                    "{cwe}: {told}"
+                );
+                let stored = store.list_findings()?;
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[0].status, "candidate");
+                let triage = &store.list_finding_triages()?[0];
+                assert_eq!(triage.poe_level, "L2");
+                assert_eq!(triage.triage_status, "pending");
+                assert_eq!(triage.verification_note, note);
+                assert_eq!(
+                    store.list_finding_lifecycles()?[0].lane,
+                    FindingLane::Candidate
+                );
+                assert_eq!(store.list_finding_evidence(Some("F-ECHO-1"))?.len(), 1);
+            }
+
+            // What a person decided about it stands.
+            store.set_findings_lane(&["F-ECHO-1".to_string()], FindingLane::Refuted)?;
+            submit(&ctx, &a).await?;
+            assert_eq!(
+                store.list_finding_lifecycles()?[0].lane,
+                FindingLane::Refuted
+            );
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    /// Without a browser the finding is kept, and its note says what is missing.
+    #[tokio::test]
+    async fn an_xss_stays_open_at_l2_when_no_browser_is_installed() -> TestResult {
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let dir = scratch_dir()?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let ctx = context(&policy, &store, &blobs);
+        let mut a = args(&store, addr, traffic_id);
+        a["attack"]["url"] = json!(format!(
+            "http://{addr}/search?q=%3Cimg%20src%3Dx%20onerror%3D{{{{xss_marker}}}}()%3E"
+        ));
+        a["oracle"] = json!({ "type": "script_executed" });
+
+        // The oracle is the proof itself for any other weakness, so it could not be run.
+        let parsed = parse_submission(&a)?;
+        let other =
+            submit_finding_in(None, &ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+        assert!(
+            matches!(other, Err(GateError::Verify(VerifyError::NoBrowser))),
+            "{other:?}"
+        );
+        assert!(store.list_findings()?.is_empty());
+
+        a["cwe"] = json!("CWE-79");
+        let parsed = parse_submission(&a)?;
+        let told = submit_finding_in(None, &ctx, &parsed.draft, &parsed.proof, &parsed.evidence)
+            .await?
+            .to_json();
+        assert_eq!(told["stage"], "candidate", "{told}");
+        assert_eq!(told["poe_level"], "L2", "{told}");
+        let note = told["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("Brave") && note.contains("none is installed"),
+            "{note}"
+        );
+        assert_eq!(store.list_findings()?[0].status, "candidate");
+        let triage = &store.list_finding_triages()?[0];
+        assert_eq!(triage.poe_level, "L2");
+        assert_eq!(triage.verification_note, note);
+        assert_eq!(store.list_finding_evidence(Some("F-ECHO-1"))?.len(), 1);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_xss_whose_script_runs_is_verified_and_stays_so() -> TestResult {
+        if proxy::browser::find_chromium().is_none() {
+            eprintln!("no Chromium-family browser installed; skipping");
+            return Ok(());
+        }
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let mut text_only = args(&store, addr, traffic_id);
+        text_only["cwe"] = json!("CWE-79");
+        let mut runs = text_only.clone();
+        runs["attack"]["url"] = json!(format!(
+            "http://{addr}/search?q=%3Cimg%20src%3Dx%20onerror%3D{{{{xss_marker}}}}()%3E"
+        ));
+        runs["oracle"] = json!({ "type": "all", "oracles": [
+            { "type": "script_executed" }, { "type": "status", "status": 200 }
+        ] });
+        let dir = scratch_dir()?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let ctx = context(&policy, &store, &blobs);
+
+        assert_eq!(
+            submit(&ctx, &text_only).await?.to_json()["stage"],
+            "candidate"
+        );
+        let told = submit(&ctx, &runs).await?.to_json();
+        assert_eq!(told["stage"], "verified", "{told}");
+        assert_eq!(told["poe_level"], "L3", "{told}");
+        assert_eq!(store.list_finding_evidence(Some("F-ECHO-1"))?.len(), 1);
+
+        // A weaker proof later says so and takes nothing away.
+        let told = submit(&ctx, &text_only).await?.to_json();
+        assert_eq!(told["stage"], "candidate", "{told}");
+        let stored = store.list_findings()?;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, "verified");
+        assert_eq!(store.list_finding_triages()?[0].poe_level, "L3");
+
+        // An escaped payload does not run.
+        let escaping = serve(|target, _| {
+            let q = target.replace("%3C", "&lt;").replace("%3E", "&gt;");
+            (200, format!("<html>results for {q}</html>"), Duration::ZERO)
+        })
+        .await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let mut escaped = args(&store, escaping, traffic_id);
+        escaped["cwe"] = json!("CWE-79");
+        escaped["attack"]["url"] = json!(format!(
+            "http://{escaping}/search?q=%3Cimg%20src%3Dx%20onerror%3D{{{{xss_marker}}}}()%3E"
+        ));
+        escaped["oracle"] = json!({ "type": "script_executed" });
+        let policy = ScopePolicy::new(vec![escaping.to_string()], vec![], true);
+        let ctx = context(&policy, &store, &blobs);
+        assert_eq!(
+            submit(&ctx, &escaped).await?.to_json()["stage"],
+            "dismissed"
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_proof_that_holds_reaches_l3_and_is_stored_with_its_observations() -> TestResult {
         let (_, server) = reflecting_server();
         let addr = server.await?;
         let store = WorkspaceStore::open_in_memory()?;
@@ -1210,18 +1558,18 @@ mod tests {
         assert_eq!(report.level, ProofLevel::L3Replayed);
         // Severity comes from the metrics (CVSS-B 5.1 is medium), not from the caller.
         assert_eq!(finding.severity, "medium");
-        assert_eq!(finding.vuln_class, "CWE-79");
+        assert_eq!(finding.vuln_class, "CWE-116");
 
         let stored = store.list_findings()?;
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].status, "verified");
         assert_eq!(store.list_finding_triages()?[0].poe_level, "L3");
         assert_eq!(store.list_finding_triages()?[0].triage_status, "confirmed");
-        assert_eq!(store.list_finding_evidence(Some("F-XSS-1"))?.len(), 1);
+        assert_eq!(store.list_finding_evidence(Some("F-ECHO-1"))?.len(), 1);
         assert_eq!(store.list_finding_cvss4_vectors()?.len(), 1);
 
         let saved = store
-            .finding_retest_check("F-XSS-1")?
+            .finding_retest_check("F-ECHO-1")?
             .ok_or("retest check")?;
         assert_eq!(
             serde_json::from_str::<RetestCheck>(&saved)?.proof,
@@ -1229,7 +1577,7 @@ mod tests {
         );
 
         // The replay row names a manifest of the three observations.
-        let replays = store.list_poc_replays("F-XSS-1")?;
+        let replays = store.list_poc_replays("F-ECHO-1")?;
         let manifest_hash = replays[0].evidence_blob_hash.clone().ok_or("manifest")?;
         let manifest: Value = serde_json::from_slice(&blobs.get(&manifest_hash)?)?;
         for key in ["attack", "control", "replay"] {
@@ -1276,7 +1624,7 @@ mod tests {
         // A proof that failed verified nothing, so the record stays a claim.
         assert_eq!(triage.poe_level, "L1");
         assert!(triage.verification_note.contains("control"));
-        assert!(store.list_poc_replays("F-XSS-1")?.is_empty());
+        assert!(store.list_poc_replays("F-ECHO-1")?.is_empty());
         let lanes = store.list_finding_lifecycles()?;
         assert_eq!(lanes[0].lane, FindingLane::Refuted);
         Ok(())
@@ -1499,16 +1847,16 @@ mod tests {
         let GateOutcome::Dismissed { finding, .. } = second else {
             return Err("the always-matching page must be dismissed".into());
         };
-        assert_eq!(finding.id, "F-XSS-1-dismissed-9");
+        assert_eq!(finding.id, "F-ECHO-1-dismissed-9");
 
-        let original = r.store.get_finding("F-XSS-1")?.ok_or("original kept")?;
+        let original = r.store.get_finding("F-ECHO-1")?.ok_or("original kept")?;
         assert_eq!(original.status, "verified");
-        assert_eq!(original.title, "Reflected XSS in /search");
-        assert_eq!(r.store.list_poc_replays("F-XSS-1")?.len(), 1);
+        assert_eq!(original.title, "Unescaped output in /search");
+        assert_eq!(r.store.list_poc_replays("F-ECHO-1")?.len(), 1);
         let triage = r.store.list_finding_triages()?;
         let kept = triage
             .iter()
-            .find(|t| t.finding_id == "F-XSS-1")
+            .find(|t| t.finding_id == "F-ECHO-1")
             .ok_or("triage")?;
         assert_eq!(
             (kept.poe_level.as_str(), kept.triage_status.as_str()),
@@ -1516,7 +1864,7 @@ mod tests {
         );
         assert_eq!(
             r.store
-                .get_finding("F-XSS-1-dismissed-9")?
+                .get_finding("F-ECHO-1-dismissed-9")?
                 .map(|f| f.status),
             Some("dismissed".to_string())
         );
@@ -1550,7 +1898,7 @@ mod tests {
         .await
         .err()
         .ok_or("must refuse")?;
-        assert!(matches!(err, GateError::IdInUse(id) if id == "F-XSS-1"));
+        assert!(matches!(err, GateError::IdInUse(id) if id == "F-ECHO-1"));
         assert_eq!(r.store.list_findings()?.len(), 1);
 
         // The same finding proven again is fine and keeps one row.

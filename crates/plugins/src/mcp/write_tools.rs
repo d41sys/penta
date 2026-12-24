@@ -231,7 +231,8 @@ static WRITE_TOOLS: &[WriteTool] = &[
         description: "Submit a finding to the workspace's proof gate. The gate checks the cited \
                       evidence, then sends the attack request, a control request and a replay of \
                       the attack, and stores the finding as verified (L3) or dismissed with the \
-                      reason. Severity is computed from the CVSS metrics.",
+                      reason. An XSS (CWE-79, CWE-80, CWE-83, CWE-87) is verified only with a \
+                      script_executed oracle; another proof leaves it open at L2. Severity is computed from the CVSS metrics.",
         schema: verify_poc_schema,
         mutating: true,
         needs_verifier: true,

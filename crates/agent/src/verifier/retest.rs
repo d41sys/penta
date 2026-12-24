@@ -235,7 +235,7 @@ pub async fn run_retest(
             "The saved sign-in has expired, so nothing was sent.".to_string(),
         );
     }
-    let mut scripts = ScriptCheck::new(history);
+    let mut scripts = ScriptCheck::new(proxy::browser::find_chromium(), history);
     let report = retest(policy, check, via, vault, &oracle, &mut scripts).await;
     scripts.close().await;
     report

@@ -12,6 +12,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- An XSS finding (CWE-79, 80, 83 or 87) is verified only when its script ran. A proof that only found the payload's text in the page leaves the finding open at L2, with a note that says what would verify it. Without Chrome, Chromium, Edge or Brave installed, every XSS stays at L2 and the note says so. Findings already verified stay as they are.
 - An active scan no longer skips an input because another endpoint has one of the same name. `id` on `/orders/1` and `/orders/2` is one input, `id` on `/users` is another; the strategy's limit counts each. Headers and cookies are still counted per site.
 - An active scan no longer drops issues it confirmed after the fifth of a kind on a site.
 - An active scan no longer reports SQL injection when a quote only causes a type error, as a bound parameter does. The quote must break the query, the same quote closed must not, and both must repeat. A syntax error that both cause is a medium lead, unless the boolean or time check proves the injection.

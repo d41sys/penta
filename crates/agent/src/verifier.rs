@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -68,6 +69,8 @@ pub enum VerifyError {
     Replay(String),
     #[error("the browser for the script oracle failed: {0}")]
     Browser(String),
+    #[error("a script_executed oracle needs Chrome, Chromium, Edge or Brave installed")]
+    NoBrowser,
 }
 
 /// Lifecycle of a finding in the store (`findings.status`).
@@ -739,13 +742,16 @@ fn with_marker(req: &PocRequest, function: &str) -> PocRequest {
 #[derive(Debug)]
 struct ScriptCheck<'a> {
     renderer: Option<OfflineRenderer>,
+    /// The browser to start, when one is installed.
+    browser: Option<PathBuf>,
     history: Option<ScriptHistory<'a>>,
 }
 
 impl<'a> ScriptCheck<'a> {
-    const fn new(history: Option<ScriptHistory<'a>>) -> Self {
+    const fn new(browser: Option<PathBuf>, history: Option<ScriptHistory<'a>>) -> Self {
         Self {
             renderer: None,
+            browser,
             history,
         }
     }
@@ -780,13 +786,8 @@ impl<'a> ScriptCheck<'a> {
             renderer.close().await;
         }
         if self.renderer.is_none() {
-            let exe = find_chromium().ok_or_else(|| {
-                VerifyError::Browser(
-                    "a script_executed oracle needs Chrome, Chromium, Edge or Brave installed"
-                        .to_string(),
-                )
-            })?;
-            let launched = OfflineRenderer::launch(&exe)
+            let exe = self.browser.as_ref().ok_or(VerifyError::NoBrowser)?;
+            let launched = OfflineRenderer::launch(exe)
                 .await
                 .map_err(|e| VerifyError::Browser(e.to_string()))?;
             self.renderer = Some(launched);
@@ -1119,10 +1120,23 @@ pub async fn run_proof(
     vault: Option<&AgentVaultBroker>,
     history: Option<ScriptHistory<'_>>,
 ) -> Result<ProofReport, VerifyError> {
+    run_proof_in(find_chromium(), policy, proof, proxy, vault, history).await
+}
+
+/// [`run_proof`] with the script oracle's browser given: [`VerifyError::NoBrowser`] when the
+/// proof needs one and there is none.
+pub(crate) async fn run_proof_in(
+    browser: Option<PathBuf>,
+    policy: &ScopePolicy,
+    proof: &PocProof,
+    proxy: Option<ProxyRoute<'_>>,
+    vault: Option<&AgentVaultBroker>,
+    history: Option<ScriptHistory<'_>>,
+) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
     // Both take the same route: neither is sent when one could not be.
     let via = route(proof, proxy)?;
-    let mut scripts = ScriptCheck::new(history);
+    let mut scripts = ScriptCheck::new(browser, history);
     let report = prove(policy, proof, via, vault, &oracle, &mut scripts).await;
     scripts.close().await;
     report

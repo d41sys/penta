@@ -51,7 +51,7 @@ const TAXONOMY_PACK: &[StaticEntry] = &[
         framework: "CWE",
         title: "Improper Neutralization of Input During Web Page Generation (XSS)",
         summary: "Untrusted data is rendered into HTML, attributes, or script contexts without context-appropriate encoding.",
-        verification_focus: "Check whether reflected or stored values are HTML-encoded and whether a strict Content-Security-Policy header is present.",
+        verification_focus: "Check whether reflected or stored values are HTML-encoded and whether a strict Content-Security-Policy header is present. Prove it with a script_executed oracle: a payload that is only echoed is not verified.",
         remediation: "Apply context-aware output encoding, use safe framework templating, avoid raw HTML sinks, and deploy a nonce-based CSP.",
         tags: &["xss", "html", "csp", "encoding", "browser"],
     },
