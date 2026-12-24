@@ -6,7 +6,7 @@ use std::io::Read;
 use brotli_decompressor::Decompressor as BrotliDecoder;
 use domain::HeaderList;
 use flate2::bufread;
-use flate2::read::{DeflateDecoder, GzDecoder, MultiGzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -89,7 +89,7 @@ pub fn decode_http_body(
     for enc in encodings.iter().rev() {
         current = match enc.as_str() {
             "gzip" | "x-gzip" => {
-                read_bounded(GzDecoder::new(current.as_slice()), max_decoded_bytes)?
+                read_bounded(MultiGzDecoder::new(current.as_slice()), max_decoded_bytes)?
             }
             "br" | "brotli" => read_bounded(
                 BrotliDecoder::new(current.as_slice(), 4096),
@@ -325,6 +325,22 @@ pub(crate) fn decode_whole_body(
         }
         other => Err(EncodingError::UnsupportedEncoding(other.to_string())),
     }
+}
+
+/// The body reader History search uses: the blob of `hash`, decoded to its last byte.
+#[must_use]
+pub fn stored_body_reader(blobs: domain::BlobStore) -> domain::BodyReader {
+    std::sync::Arc::new(move |hash, content_encoding| {
+        let mut body = blobs.get(hash).ok()?;
+        let codings = content_encoding.unwrap_or_default();
+        // Applied in order, so undone from the last.
+        for coding in codings.rsplit(',').map(str::trim) {
+            if !coding.is_empty() && !coding.eq_ignore_ascii_case("identity") && !body.is_empty() {
+                body = decode_whole_body(coding, &body, domain::blobs::MAX_BODY_BYTES).ok()?;
+            }
+        }
+        Some(body)
+    })
 }
 
 fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, EncodingError> {

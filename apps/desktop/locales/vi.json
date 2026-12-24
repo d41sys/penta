@@ -1278,5 +1278,8 @@
   "settings.profile.all": "Mọi khung",
   "shell.profile.not_read": "Không đọc được hồ sơ của workspace nên mọi khung đều được liệt kê: {e}",
   "shell.profile.not_saved": "Không lưu được hồ sơ: {e}",
-  "shell.tabs.panes_not_in_this_version": "Không đưa vào tab vì phiên bản này không có: {names}. Bố cục cũ được giữ trong workspace."
+  "shell.tabs.panes_not_in_this_version": "Không đưa vào tab vì phiên bản này không có: {names}. Bố cục cũ được giữ trong workspace.",
+  "intruder.requests_of": "{planned} trong {total} yêu cầu",
+  "intruder.requests_of_more": "{planned} trong hơn {total} yêu cầu",
+  "intruder.limit_cut": "Max requests đã cắt cuộc tấn công: {requests}."
 }

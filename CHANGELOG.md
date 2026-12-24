@@ -4,6 +4,16 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ## 0.1.0 - Unreleased
 
+### Changed
+
+- Repeater, Intruder and the proxy send a path as typed: `..`, `%2e`, backslashes and unencoded characters are no longer rewritten before the send. A scope path rule is checked against the path as typed and as a server may normalise it: an include rule must match both, and an exclude rule applies to either.
+- Intruder keeps the template's `Host`, `Transfer-Encoding` and `Connection` headers, and a `Host` that named the old target follows the Target URL. When Max requests cuts an attack, the plan and the results say how many of how many requests are sent. Repeater's Content-Length update leaves `Transfer-Encoding` in place.
+- The proxy passes a `text/event-stream` response to the browser as it arrives. It is not held at Intercept, body rules do not apply to it, History records its start, and Stop all ends it. A response body the server cuts off is now a 502 with the reason, not an empty answer.
+- History search and filters read whole bodies, not only their first 64 KiB, and a bare word searches the request and response. An exchange whose body cannot be read whole is left out of results rather than counted as not matching. Caido's `req.method.eq:"GET"` form is read.
+- Match and replace body rules apply to bodies that are not UTF-8 and to compressed request bodies.
+- Sequencer runs its bit tests on each bit position across all tokens.
+- Decoder reads every member of a gzip stream and every JSON string escape, and refuses a Base32 text of an impossible length.
+
 ### Added
 
 - **Workspace profiles.** A new workspace opens with the WebApi profile: its + menu and group tabs list History, Intercept, Repeater, Intruder, Match and replace, Authorization, Scope, Findings, Notes, Terminal and Agent. Settings › General › Panes switches to Reverse engineering, Blue team, GRC and privacy, or All, and opens any hidden pane; the palette, shortcuts and links always reach every pane. A workspace that already has saved tabs opens with All, so nothing disappears. A saved layout that names a pane this version does not have opens without it, keeps the original in the workspace and says so.

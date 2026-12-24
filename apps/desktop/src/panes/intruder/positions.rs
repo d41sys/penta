@@ -8,7 +8,7 @@ use weft::{Cx, El, col, wrap_row};
 
 use super::{
     MODES, attack_items, auto_markers, clear_markers, insert_marker_in_template, mode_desc,
-    plan_summary, recompute_preview, select_w,
+    plan_summary, recompute_preview, select_w, set_target,
 };
 use crate::App;
 use ui::{self, Item, Kind, Size, Tokens, space, text_w};
@@ -81,7 +81,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let target_field = ui::field(cx, "intruder-target", "Target URL", s.target.clone())
         .placeholder("https://target.example")
         .on_change(|app: &mut App, _, v| {
-            app.intruder.target = v;
+            set_target(&mut app.intruder, v);
             recompute_preview(app);
         })
         .build(cx)
@@ -99,7 +99,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         target_row = target_row.end(item);
     }
 
-    let summary = plan_summary(s);
+    let summary = plan_summary(app);
     let summary_w = text_w(tk.text.label.size, &summary);
     let marker_hint = "Wrap payload positions in §markers§; Content-Length follows each payload";
     let marker_button = |key: &str, label: &str, tip: &'static str, press: fn(&mut App)| {

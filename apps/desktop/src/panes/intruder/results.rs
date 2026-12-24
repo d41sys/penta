@@ -10,7 +10,10 @@ use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Act, ContextEvent, Cx, El, col, el, list};
 
 use super::host::ControlAction;
-use super::{AttackStatus, OPTIONAL_COLUMNS, Panel, ResultSortKey, Tab, attack_items, row_flagged};
+use super::{
+    AttackStatus, OPTIONAL_COLUMNS, Panel, ResultSortKey, Tab, attack_items, cut_requests,
+    row_flagged,
+};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::editor::pair::{Half, Pair, Status, Which};
@@ -43,6 +46,7 @@ pub fn start_attack(app: &mut App) {
     app.intruder.active_control = Some(Arc::clone(&control));
     app.intruder.status = Some(AttackStatus::Running);
     app.intruder.planned_for_run = preview.planned_requests;
+    app.intruder.asked_for_run = preview.asked;
     app.intruder.result_grep = attack.grep.clone();
     app.intruder.rows.clear();
     app.intruder.selected_row = None;
@@ -70,19 +74,23 @@ pub fn start_attack(app: &mut App) {
             } else {
                 Tone::Success
             };
-            app.toast(
-                tone,
-                format!(
-                    "Intruder {} ({} request{} sent).",
-                    if result.stopped {
-                        "cancelled"
-                    } else {
-                        "finished"
-                    },
-                    result.total_sent,
-                    if result.total_sent == 1 { "" } else { "s" }
-                ),
+            let mut words = format!(
+                "Intruder {} ({} request{} sent).",
+                if result.stopped {
+                    "cancelled"
+                } else {
+                    "finished"
+                },
+                result.total_sent,
+                if result.total_sent == 1 { "" } else { "s" }
             );
+            let mut tone = tone;
+            if let Some(requests) = cut_requests(app, app.intruder.planned_for_run, result.asked) {
+                words.push(' ');
+                words.push_str(&app.format("intruder.limit_cut", &[("requests", &requests)]));
+                tone = Tone::Warning;
+            }
+            app.toast(tone, words);
         },
     );
 }
@@ -539,7 +547,12 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let visible = s
         .rows
         .shown(&s.filter_text, s.flagged_only, s.sort_key, s.sort_desc);
-    let count_str = format!("{} of {}", visible.len(), s.rows.len());
+    let mut count_str = format!("{} of {}", visible.len(), s.rows.len());
+    if s.status.is_some()
+        && let Some(requests) = cut_requests(app, s.planned_for_run, s.asked_for_run)
+    {
+        count_str = format!("{count_str} · {requests}");
+    }
     let count_w = text_w(tk.text.label.size, &count_str);
     let (attack, attack_w) = attack_items(app, cx);
     let filter_w =

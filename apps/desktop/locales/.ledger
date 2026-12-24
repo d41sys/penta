@@ -1,5 +1,8 @@
 {
  "vi": {
+  "intruder.limit_cut": "a7b93c1eac36",
+  "intruder.requests_of": "040cf4e481a2",
+  "intruder.requests_of_more": "c9702a4717fe",
   "pane.agent": "aa7e6ee1e235",
   "pane.authz": "c83efc11f324",
   "pane.bench": "1851004f2e2d",

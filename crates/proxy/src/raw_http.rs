@@ -14,7 +14,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::egress::ProxyPipelineControls;
+use crate::egress::{
+    ProxyPipelineControls, evaluate_typed_url, typed_request_target, validate_request_target_path,
+};
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::replay::{HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse};
 use crate::routing::{ListenerRouting, PinnedProxy};
@@ -66,7 +68,7 @@ impl RawTarget {
             .port_or_known_default()
             .ok_or_else(|| ReplayError::InvalidUrl(url.into(), "missing port".into()))?;
         let host_port = format!("{host}:{port}");
-        match policy.evaluate_url(url, risk) {
+        match evaluate_typed_url(policy, url, risk) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
                 return Err(ReplayError::PolicyDenied(reason));
@@ -134,42 +136,51 @@ impl RawTarget {
         } else {
             (Box::new(tcp), None)
         };
-        Ok(RawConn {
-            io,
-            buf: Vec::new(),
-            cert_error,
-            #[cfg(test)]
-            peak_buf: 0,
-        })
+        Ok(RawConn::new(io, cert_error))
     }
 }
 
-/// The request as HTTP/1.1 bytes: origin-form target, `Host` and `Content-Length` added when
-/// missing (unless the headers already frame the body with `Transfer-Encoding`).
+/// The request as HTTP/1.1 bytes: the URL's request-target as written, `Host` and
+/// `Content-Length` added when missing.
 pub(crate) fn serialize_request(
     req: &ReplayRequest,
     target: &RawTarget,
 ) -> Result<Vec<u8>, ReplayError> {
-    let parsed = Url::parse(&req.url)
-        .map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e.to_string()))?;
-    let path = match parsed.query() {
-        Some(q) => format!("{}?{q}", parsed.path()),
-        None => parsed.path().to_string(),
-    };
-    let has = |name: &str| req.headers.contains(name);
-    let mut out = format!("{} {path} HTTP/1.1\r\n", req.method).into_bytes();
+    let path = typed_request_target(&req.url);
+    validate_request_target_path(&path).map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e))?;
+    Ok(request_bytes(
+        &req.method,
+        &path,
+        &host_header(target),
+        &req.headers,
+        &req.body,
+    ))
+}
+
+/// HTTP/1.1 bytes of a request: `uri` on the request line, `host` as its `Host` when the
+/// headers have none, and a `Content-Length` when nothing frames a non-empty body. The
+/// caller has checked that `method`, `uri` and the headers cannot break out of their lines.
+pub(crate) fn request_bytes(
+    method: &str,
+    uri: &str,
+    host: &str,
+    headers: &HeaderList,
+    body: &[u8],
+) -> Vec<u8> {
+    let has = |name: &str| headers.contains(name);
+    let mut out = format!("{method} {uri} HTTP/1.1\r\n").into_bytes();
     if !has("host") {
-        out.extend_from_slice(format!("Host: {}\r\n", host_header(target)).as_bytes());
+        out.extend_from_slice(format!("Host: {host}\r\n").as_bytes());
     }
-    for (k, v) in &req.headers {
+    for (k, v) in headers {
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
-    if !has("content-length") && !has("transfer-encoding") && !req.body.is_empty() {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
+    if !has("content-length") && !has("transfer-encoding") && !body.is_empty() {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(&req.body);
-    Ok(out)
+    out.extend_from_slice(body);
+    out
 }
 
 /// `Host` value: the port is left out when it is the scheme default.
@@ -204,6 +215,18 @@ pub(crate) enum RawReadError {
     Invalid(String),
 }
 
+impl std::fmt::Display for RawReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("upstream response timed out"),
+            Self::Closed => {
+                f.write_str("the server closed the connection before a complete response")
+            }
+            Self::Invalid(why) => write!(f, "invalid response: {why}"),
+        }
+    }
+}
+
 pub(crate) struct RawConn {
     io: Box<dyn RawIo>,
     /// Bytes read past the end of the previous response.
@@ -215,6 +238,16 @@ pub(crate) struct RawConn {
 }
 
 impl RawConn {
+    pub(crate) fn new(io: Box<dyn RawIo>, cert_error: Option<String>) -> Self {
+        Self {
+            io,
+            buf: Vec::new(),
+            cert_error,
+            #[cfg(test)]
+            peak_buf: 0,
+        }
+    }
+
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> Result<(), ReplayError> {
         self.io
             .write_all(bytes)
@@ -647,15 +680,7 @@ pub(crate) async fn send_verbatim(
     let resp = conn
         .read_response(VERBATIM_RESPONSE_TIMEOUT, head_only)
         .await
-        .map_err(|e| {
-            ReplayError::Transport(match e {
-                RawReadError::Timeout => "upstream response timed out".to_string(),
-                RawReadError::Closed => {
-                    "the server closed the connection before a complete response".to_string()
-                }
-                RawReadError::Invalid(why) => format!("invalid response: {why}"),
-            })
-        })?;
+        .map_err(|e| ReplayError::Transport(e.to_string()))?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let traffic_id = record_exchange(
         store,

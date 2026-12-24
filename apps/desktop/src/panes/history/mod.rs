@@ -1041,6 +1041,7 @@ mod tests {
         TrafficQueryResult {
             rows: Vec::new(),
             total,
+            unread: 0,
         }
     }
 

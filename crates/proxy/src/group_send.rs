@@ -11,9 +11,11 @@ use policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use serde::{Deserialize, Serialize};
 use url::{Origin, Url};
 
-use crate::egress::{HookHttpRequest, validate_request_target_path};
+use crate::egress::{
+    HookHttpRequest, evaluate_typed_url, typed_request_target, validate_request_target_path,
+};
 use crate::race::run_last_byte_race;
-use crate::raw_http::{RawConn, RawReadError, RawTarget, record_exchange, serialize_request};
+use crate::raw_http::{RawConn, RawTarget, record_exchange, serialize_request};
 use crate::replay::{
     FollowRules, HttpVersion, MAX_REDIRECT_HOPS, NextHop, RedirectChain, RedirectMode,
     RedirectStop, ReplayError, ReplayInput, ReplayOptions, ReplayRequest, ReplayResponse,
@@ -167,6 +169,11 @@ pub async fn send_group(
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
 ) -> Vec<GroupSendOutcome> {
+    // A group is Repeater tabs: each goes out as typed, on any of the three ways.
+    let options = ReplayOptions {
+        typed_target: true,
+        ..options
+    };
     if mode != GroupSendMode::SingleConnection
         && options.vault_broker.is_some()
         && requests
@@ -343,16 +350,7 @@ async fn exchange(
         .await
     {
         Ok(resp) => resp,
-        Err(e) => {
-            let why = match e {
-                RawReadError::Timeout => "the response timed out".to_string(),
-                RawReadError::Closed => {
-                    "the server closed the connection before a complete response".to_string()
-                }
-                RawReadError::Invalid(why) => format!("invalid response: {why}"),
-            };
-            return (Err(why), ConnAfter::Closed { sent: true });
-        }
+        Err(e) => return (Err(e.to_string()), ConnAfter::Closed { sent: true }),
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut withheld = String::new();
@@ -641,10 +639,7 @@ fn prepare(
 ) -> Result<Prepared, String> {
     let url = Url::parse(&req.url).map_err(|e| format!("'{}' is not a URL: {e}", req.url))?;
     let origin = url.origin();
-    let path = match url.query() {
-        Some(q) => format!("{}?{q}", url.path()),
-        None => url.path().to_string(),
-    };
+    let path = typed_request_target(&req.url);
     let mut out = req.clone();
     out.headers.remove("connection");
     if let Some(pipeline) = options.pipeline {
@@ -673,7 +668,7 @@ fn prepare(
         validate_request_target_path(&path)?;
     }
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
-        policy.evaluate_url(&out.url, risk_of(&out))
+        evaluate_typed_url(policy, &out.url, risk_of(&out))
     {
         return Err(reason);
     }
