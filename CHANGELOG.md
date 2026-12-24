@@ -10,6 +10,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A scan lists the inputs it did not test, by reason, under its issues, and tells how many when it ends. A scan that spent its request budget, or that the server did not answer, ends as Incomplete instead of Finished.
 - A finding of the active scan keeps every request its check compared, each labelled attack, control or repeat. A rescan adds none, and clearing History takes none.
 - The proof of an XSS runs the scripts the page loads, taken from History, so one whose bug is in a script file can be verified. Nothing is sent for them, and only what the target itself answered, in scope, is used. Browse the page through Penta first; when a script is missing the verdict says so.
+- The headless browser crawl reports a referrer, a storage value or a cookie that reaches a DOM sink, and a page script that sends the visitor to an address taken from the page's input. A page that reads storage or cookies is loaded a second time for it.
 
 ### Fixed
 
@@ -26,6 +27,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - The erasure check says "Erased" only when the marker was seen before the deletion and seen gone after it. An address that then answers 401, 403, 429, a redirect or a server error, does not answer, or whose page is not read whole makes the verdict "Not confirmed", with the reason beside the address. Without "Look before erasing" the check still finds kept data but does not claim erasure. Saved checks keep the verdict they were given.
 - A YARA or Falco rule passes its tests only when it caught a case it should catch and stayed quiet on one it should not. A run with no cases, or only one kind, is "Not proven" and says what to add; it was a pass with 100% precision and recall. A percentage with nothing behind it is a dash.
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
+- A page can no longer add DOM findings of its own making to a browser crawl.
 
 ## 0.1.0 - Unreleased
 

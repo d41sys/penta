@@ -5,6 +5,7 @@
 //! The CDP connection is a plain WebSocket on loopback, framed with [`crate::websocket`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,8 +51,20 @@ const MAX_QUEUED_EVENT_BYTES: usize = 2 * MAX_CDP_MESSAGE_BYTES;
 const NETWORK_IDLE: Duration = Duration::from_millis(500);
 const MAX_SETTLE: Duration = Duration::from_secs(4);
 const MAX_CLICKS_PER_PAGE: usize = 15;
-const SINK_BINDING: &str = "__pentaSink";
 const CANARY_PARAM: &str = "penta_canary";
+
+/// Every page source a canary is planted in: the tag written after the canary, and the name a
+/// hit is reported with. [`DOM_HOOKS_JS`] plants under the same tags.
+const SOURCES: [(char, &str); 8] = [
+    ('q', "URL query"),
+    ('h', "URL fragment"),
+    ('n', "window.name"),
+    ('m', "postMessage"),
+    ('r', "referrer"),
+    ('l', "localStorage"),
+    ('s', "sessionStorage"),
+    ('c', "cookie"),
+];
 
 #[derive(Debug, Error)]
 pub enum BrowserError {
@@ -345,6 +358,12 @@ fn dispatch(
             at: Instant::now(),
         });
     }
+}
+
+/// A value a page cannot guess.
+fn secret() -> String {
+    let random = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", random(), random())
 }
 
 fn nonce() -> u128 {
@@ -960,7 +979,7 @@ pub struct PageForm {
 #[serde(rename_all = "camelCase")]
 pub struct DomSinkHit {
     pub sink: String,
-    /// `URL query`, `URL fragment`, `window.name` or `postMessage`.
+    /// One of the names in [`SOURCES`].
     pub source: String,
     pub page_url: String,
     /// Text around the canary as the sink received it.
@@ -1021,7 +1040,17 @@ pub async fn browser_crawl(
     let mut crawl = Crawl {
         cdp,
         session: &session,
+        policy: ctx.policy,
         canary: canary.clone(),
+        binding: format!("b{}", secret()),
+        key: secret(),
+        hooks: None,
+        main_frame: target_id.clone(),
+        origins: BTreeMap::new(),
+        page_origin: None,
+        reads: BTreeSet::new(),
+        tainted: false,
+        destinations: Vec::new(),
         report: BrowserCrawlReport::default(),
         seen_requests: BTreeSet::new(),
         seen_hits: BTreeSet::new(),
@@ -1045,15 +1074,10 @@ pub async fn browser_crawl(
         cdp.call(
             Some(&session),
             "Runtime.addBinding",
-            json!({ "name": SINK_BINDING }),
+            json!({ "name": crawl.binding }),
         )
         .await?;
-        cdp.call(
-            Some(&session),
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": DOM_HOOKS_JS.replace("__CANARY__", &canary) }),
-        )
-        .await?;
+        crawl.install_hooks(&Value::Null).await?;
     }
 
     let page_timeout = Duration::from_millis(config.page_timeout_ms.max(1_000));
@@ -1086,6 +1110,8 @@ pub async fn browser_crawl(
         } else {
             url.clone()
         };
+        crawl.reads.clear();
+        crawl.destinations.clear();
         if let Err(message) = crawl
             .navigate(&target_url, page_timeout, &mut on_event)
             .await
@@ -1131,6 +1157,7 @@ pub async fn browser_crawl(
                     .await,
             );
         }
+        links.append(&mut crawl.destinations);
         let page = CrawledPage {
             url: url.clone(),
             title: extracted["title"].as_str().unwrap_or_default().to_string(),
@@ -1144,6 +1171,17 @@ pub async fn browser_crawl(
                 if !visited.contains(&link) {
                     queue.push_back((link, depth + 1));
                 }
+            }
+        }
+        if let Some(taint) = crawl.taint() {
+            if !control.proceed().await || !control.paced(ctx.pacer, &host).await {
+                break;
+            }
+            if let Err(message) = crawl
+                .visit_tainted(&target_url, &taint, page_timeout, &mut on_event)
+                .await
+            {
+                on_event(BrowserCrawlEvent::Error { url, message });
             }
         }
     }
@@ -1177,7 +1215,27 @@ pub async fn browser_crawl(
 struct Crawl<'a> {
     cdp: &'a Cdp,
     session: &'a str,
+    policy: &'a ScopePolicy,
     canary: String,
+    /// The name the hooks report through, new for every crawl. They take it off the window
+    /// before the page's own script runs.
+    binding: String,
+    /// Sent with every report. A frame that may not run script has the name on its window but
+    /// not the hooks, so the name alone proves nothing.
+    key: String,
+    /// The hooks script now installed.
+    hooks: Option<String>,
+    main_frame: String,
+    /// The origin of each script context.
+    origins: BTreeMap<i64, String>,
+    /// The origin of the page now open; `None` when it is out of scope.
+    page_origin: Option<String>,
+    /// Storage keys and cookies the page read, each with the tag of its source.
+    reads: BTreeSet<(String, String)>,
+    /// The page is being visited with those reads tainted.
+    tainted: bool,
+    /// Where cancelled navigations were going.
+    destinations: Vec<String>,
     report: BrowserCrawlReport,
     seen_requests: BTreeSet<(String, String, String)>,
     seen_hits: BTreeSet<(String, String, String)>,
@@ -1201,6 +1259,70 @@ impl Crawl<'_> {
             )
             .await?;
         Ok(out["result"]["value"].clone())
+    }
+
+    /// Run the hooks in every new document. `taint` names the reads that return a canary.
+    async fn install_hooks(&mut self, taint: &Value) -> Result<(), BrowserError> {
+        if let Some(id) = &self.hooks {
+            self.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": id }),
+            )
+            .await?;
+            self.hooks = None;
+        }
+        let source = DOM_HOOKS_JS
+            .replace("__BINDING__", &self.binding)
+            .replace("__KEY__", &self.key)
+            .replace("__CANARY__", &self.canary)
+            .replace("__TAINT__", &taint.to_string());
+        let added = self
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": source }),
+            )
+            .await?;
+        self.hooks = added["identifier"].as_str().map(str::to_string);
+        Ok(())
+    }
+
+    /// What a second visit taints: the storage keys and cookies the page read, in its own
+    /// origin. `None` when it read none.
+    fn taint(&self) -> Option<Value> {
+        let origin = self.page_origin.as_ref()?;
+        if self.reads.is_empty() {
+            return None;
+        }
+        let mut taint = json!({ "origin": origin, "l": [], "s": [], "c": [] });
+        for (tag, name) in &self.reads {
+            if let Some(names) = taint[tag.as_str()].as_array_mut() {
+                names.push(json!(name));
+            }
+        }
+        Some(taint)
+    }
+
+    /// Visit the page again with its storage and cookie reads tainted.
+    async fn visit_tainted(
+        &mut self,
+        url: &str,
+        taint: &Value,
+        timeout: Duration,
+        on_event: &mut impl FnMut(BrowserCrawlEvent),
+    ) -> Result<(), String> {
+        self.install_hooks(taint).await.map_err(|e| e.to_string())?;
+        // With the planted fragment again the browser would only scroll, not load the page.
+        let url = url.split('#').next().unwrap_or(url);
+        self.tainted = true;
+        let visited = self.navigate(url, timeout, on_event).await;
+        self.tainted = false;
+        // A page can loop for ever on a value it does not know. Stop it, or no later page of its
+        // site loads.
+        let _ = self.call("Runtime.terminateExecution", json!({})).await;
+        self.install_hooks(&Value::Null)
+            .await
+            .map_err(|e| e.to_string())?;
+        visited
     }
 
     /// Say so when events of the current page were lost, so missing calls are not silent.
@@ -1227,8 +1349,16 @@ impl Crawl<'_> {
         self.report_dropped(on_event);
         self.loaded = false;
         self.current_page = strip_canary(url, &self.canary);
+        let mut params = json!({ "url": url });
+        if let Some(referrer) = self
+            .hooks
+            .as_ref()
+            .and_then(|_| tainted_referrer(url, &self.canary))
+        {
+            params["referrer"] = json!(referrer);
+        }
         let nav = self
-            .call("Page.navigate", json!({ "url": url }))
+            .call("Page.navigate", params)
             .await
             .map_err(|e| e.to_string())?;
         if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
@@ -1289,7 +1419,8 @@ impl Crawl<'_> {
             "Network.requestWillBeSent" => {
                 self.last_network = Instant::now();
                 let kind = p["type"].as_str().unwrap_or_default();
-                if matches!(kind, "XHR" | "Fetch") {
+                // A tainted visit only repeats the page's calls, with canaries in them.
+                if matches!(kind, "XHR" | "Fetch") && !self.tainted {
                     let req = &p["request"];
                     let request = ScriptRequest {
                         method: req["method"].as_str().unwrap_or("GET").to_string(),
@@ -1318,12 +1449,38 @@ impl Crawl<'_> {
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 self.last_network = Instant::now();
             }
-            "Runtime.bindingCalled" if p["name"] == SINK_BINDING => {
-                if let Some(hit) = p["payload"]
+            "Runtime.executionContextCreated" => {
+                let context = &p["context"];
+                let origin = context["origin"].as_str().unwrap_or_default().to_string();
+                let aux = &context["auxData"];
+                if aux["isDefault"] == true && aux["frameId"] == self.main_frame.as_str() {
+                    self.origins.clear();
+                    self.page_origin = in_scope_host(&origin, self.policy).map(|_| origin.clone());
+                }
+                if let Some(id) = context["id"].as_i64() {
+                    self.origins.insert(id, origin);
+                }
+            }
+            // Only script in the page's own origin is heard, not a frame of another site.
+            "Runtime.bindingCalled"
+                if p["name"] == self.binding.as_str()
+                    && self.page_origin.is_some()
+                    && p["executionContextId"]
+                        .as_i64()
+                        .and_then(|id| self.origins.get(&id))
+                        == self.page_origin.as_ref() =>
+            {
+                if let Some(said) = p["payload"]
                     .as_str()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(|said| said["key"] == self.key.as_str())
                 {
-                    self.record_hit(&hit);
+                    if let (Some(tag), Some(name)) = (said["read"].as_str(), said["name"].as_str())
+                    {
+                        self.reads.insert((tag.to_string(), name.to_string()));
+                    } else {
+                        self.record_hit(&said);
+                    }
                 }
             }
             _ => {}
@@ -1332,13 +1489,19 @@ impl Crawl<'_> {
     }
 
     fn record_hit(&mut self, hit: &Value) {
-        let source = match hit["source"].as_str().unwrap_or_default() {
-            "q" => "URL query",
-            "h" => "URL fragment",
-            "n" => "window.name",
-            "m" => "postMessage",
-            _ => return,
+        let tag = hit["source"].as_str().unwrap_or_default();
+        let Some((_, source)) = SOURCES.iter().find(|(t, _)| tag.chars().eq([*t])) else {
+            return;
         };
+        let stack = hit["stack"].as_str().unwrap_or_default();
+        // The message line and the hooks' own two frames come first.
+        let frames: Vec<&str> = stack.lines().skip(3).take(6).collect();
+        if let Some(to) = hit["to"]
+            .as_str()
+            .and_then(|to| normalize(to, &self.canary))
+        {
+            self.destinations.push(to);
+        }
         let page_url = strip_canary(hit["url"].as_str().unwrap_or_default(), &self.canary);
         let sink = hit["sink"].as_str().unwrap_or_default().to_string();
         let path =
@@ -1351,11 +1514,11 @@ impl Crawl<'_> {
         }
         self.report.dom_hits.push(DomSinkHit {
             sink,
-            source: source.into(),
+            source: (*source).into(),
             page_url,
             value: hit["value"].as_str().unwrap_or_default().to_string(),
             unencoded: hit["unencoded"].as_str().unwrap_or_default().to_string(),
-            stack: hit["stack"].as_str().unwrap_or_default().to_string(),
+            stack: frames.join("\n"),
         });
     }
 
@@ -1419,21 +1582,35 @@ fn normalize(url: &str, canary: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+/// The canary, the tag of the source it is planted in, and the characters a sink may encode.
+fn planted(canary: &str, tag: char) -> String {
+    format!("{canary}{tag}<>\"'")
+}
+
+/// An address in the page's own origin that holds the canary, sent as the page's referrer.
+fn tainted_referrer(url: &str, canary: &str) -> Option<String> {
+    let mut referrer = Url::parse(url).ok()?.join("/").ok()?;
+    referrer
+        .query_pairs_mut()
+        .append_pair(CANARY_PARAM, &planted(canary, 'r'));
+    Some(referrer.to_string())
+}
+
 /// Plant the canary in every query value (or a dedicated parameter) and in an empty fragment.
 fn with_canary(url: &str, canary: &str) -> String {
     let Ok(mut parsed) = Url::parse(url) else {
         return url.to_string();
     };
-    let planted = format!("{canary}q<>\"'");
+    let value = planted(canary, 'q');
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
-        .map(|(k, v)| (k.into_owned(), format!("{v}{planted}")))
+        .map(|(k, v)| (k.into_owned(), format!("{v}{value}")))
         .collect();
     {
         let mut query = parsed.query_pairs_mut();
         query.clear();
         if pairs.is_empty() {
-            query.append_pair(CANARY_PARAM, &planted);
+            query.append_pair(CANARY_PARAM, &value);
         } else {
             for (k, v) in &pairs {
                 query.append_pair(k, v);
@@ -1441,7 +1618,7 @@ fn with_canary(url: &str, canary: &str) -> String {
         }
     }
     if parsed.fragment().is_none_or(str::is_empty) {
-        parsed.set_fragment(Some(&format!("{canary}h<>\"'")));
+        parsed.set_fragment(Some(&planted(canary, 'h')));
     }
     parsed.to_string()
 }
@@ -1456,7 +1633,10 @@ fn strip_canary(url: &str, canary: &str) -> String {
         const TAIL: [&str; 8] = ["<", ">", "\"", "'", "%3C", "%3E", "%22", "%27"];
         let mut out = v.to_string();
         while let Some(i) = out.find(canary) {
-            let mut end = (i + canary.len() + 1).min(out.len());
+            let mut end = i + canary.len();
+            if out[end..].starts_with(|c| SOURCES.iter().any(|(tag, _)| *tag == c)) {
+                end += 1;
+            }
             while let Some(t) = TAIL
                 .iter()
                 .find(|t| out[end..].to_ascii_uppercase().starts_with(*t))
@@ -1476,6 +1656,10 @@ fn strip_canary(url: &str, canary: &str) -> String {
         parsed.set_query(None);
     } else {
         parsed.query_pairs_mut().clear().extend_pairs(&pairs);
+    }
+    if parsed.path().contains(canary) {
+        let path = clean(parsed.path());
+        parsed.set_path(&path);
     }
     if let Some(fragment) = parsed.fragment().map(clean) {
         parsed.set_fragment((!fragment.is_empty()).then_some(fragment.as_str()));
@@ -1581,27 +1765,74 @@ const CLICKABLES_JS: &str = r##"() => [...document.querySelectorAll(
     !/(delete|remove|log ?out|sign ?out|destroy|drop|revoke|deactivate|unsubscribe|cancel account)/.test(text);
 })"##;
 
-/// Wraps DOM sinks; a value holding the canary followed by a source tag is reported through the
-/// `__pentaSink` binding. Also plants the canary in `window.name` and sends it by `postMessage`.
+/// Wraps DOM sinks; a value holding the canary followed by a source tag is reported. A script
+/// navigation to an address the canary's source decides is reported too, and cancelled. Also
+/// plants the canary in `window.name` and sends it by `postMessage`.
+///
+/// Storage keys and cookies the page reads are reported as well. On a tainted visit those reads
+/// return a canary, and what the page writes stays in the page. On any visit a canary is taken
+/// out of what the page stores, so the browser's storage and cookies never hold one.
+///
+/// The page shares this script's globals and may replace them, so what a report passes through
+/// is taken before the page runs, and strict mode keeps these functions out of its reach.
 const DOM_HOOKS_JS: &str = r#"(() => {
-  if (window.__pentaHooked) return;
+  "use strict";
+  const binding = window["__BINDING__"];
+  delete window["__BINDING__"];
+  if (typeof binding !== "function" || window.__pentaHooked) return;
   Object.defineProperty(window, "__pentaHooked", { value: true });
   const C = "__CANARY__";
-  const report = (sink, value) => {
+  const TAINT = __TAINT__;
+  const KEY = "__KEY__";
+  const { String, Error, URL, URLSearchParams } = window;
+  const tainting = TAINT !== null && TAINT.origin === self.origin;
+  const uncurry = (f) => Function.prototype.call.bind(f);
+  const indexOf = uncurry(String.prototype.indexOf);
+  const slice = uncurry(String.prototype.slice);
+  const charAt = uncurry(String.prototype.charAt);
+  const { stringify } = JSON;
+  const planted = (tag) => C + tag + "<>\"'";
+  const send = (o) => binding(stringify({ __proto__: null, key: KEY, ...o }));
+  // The page may shorten or rewrite stack traces; not this one.
+  const swap = (name, value) => {
+    const had = Object.getOwnPropertyDescriptor(Error, name);
+    try { Error[name] = value; } catch (_) {}
+    return () => {
+      try {
+        if (had) Object.defineProperty(Error, name, had); else delete Error[name];
+      } catch (_) {}
+    };
+  };
+  const trace = () => {
+    const undo = [swap("stackTraceLimit", 12), swap("prepareStackTrace", undefined)];
+    const { stack } = new Error();
+    for (const f of undo) f();
+    return slice(String(stack || ""), 0, 4000);
+  };
+  const holds = (v) => indexOf(String(v), C) >= 0;
+  // Each planted character once, in order: a quote after them is the page's own.
+  const mark = new RegExp(C + `[a-z]?(?:<|%3C)?(?:>|%3E)?(?:\\\\?"|%22)?(?:'|%27)?`, "gi");
+  const strip = (v) => v.replace(mark, "");
+  const report = (sink, value, to) => {
     try {
       if (value === undefined || value === null) return;
       const s = String(value);
-      const i = s.indexOf(C);
-      if (i < 0) return;
-      const binding = window.__pentaSink;
-      if (typeof binding !== "function") return;
-      const after = s.slice(i + C.length + 1, i + C.length + 5);
-      const unencoded = [..."<>\"'"].filter((c) => after.includes(c)).join("");
-      binding(JSON.stringify({
-        sink, source: s.charAt(i + C.length), unencoded,
-        value: s.slice(Math.max(0, i - 120), i + 160), url: location.href,
-        stack: (new Error().stack || "").split("\n").slice(2, 8).join("\n"),
-      }));
+      let seen = "";
+      for (let i = indexOf(s, C); i >= 0; i = indexOf(s, C, i + C.length)) {
+        const source = charAt(s, i + C.length);
+        if (indexOf(seen, source) >= 0) continue;
+        seen += source;
+        const after = slice(s, i + C.length + 1, i + C.length + 5);
+        let unencoded = "";
+        for (let k = 0; k < 4; k++) {
+          const c = charAt("<>\"'", k);
+          if (indexOf(after, c) >= 0) unencoded += c;
+        }
+        send({
+          sink, source, unencoded, to, stack: trace(),
+          value: slice(s, i > 120 ? i - 120 : 0, i + 160), url: location.href,
+        });
+      }
     } catch (_) {}
   };
   const setter = (proto, prop, sink) => {
@@ -1637,12 +1868,179 @@ const DOM_HOOKS_JS: &str = r#"(() => {
     apply(t, self, args) { report("Function", args.join(",")); return Reflect.apply(t, self, args); },
     construct(t, args) { report("Function", args.join(",")); return Reflect.construct(t, args); },
   });
+  // Tainted values the page was given on this visit.
+  const given = new Set();
+  const getter = (type, name) =>
+    uncurry(Object.getOwnPropertyDescriptor(window[type].prototype, name).get);
+  if (window.navigation) {
+    const destination = getter("NavigateEvent", "destination");
+    const address = getter("NavigationDestination", "url");
+    const sameDocument = getter("NavigationDestination", "sameDocument");
+    const place = (u) => { const { origin, pathname } = new URL(u); return origin + pathname; };
+    // The source decides where the page goes: it is in the host or path, or is the whole
+    // address. A query that only carries it along, as a login redirect does, is no redirect.
+    const decides = (to) => holds(place(to)) ||
+      [...new URLSearchParams(location.search).values(), document.referrer, ...given].some((v) => {
+        try { return holds(v) && new URL(v, document.baseURI).href === to; } catch (_) { return false; }
+      });
+    navigation.addEventListener("navigate", (e) => {
+      try {
+        // A link or form has an element, and its address was set through a hooked property.
+        if (!e.isTrusted || !e.cancelable || e.sourceElement) return;
+        const to = address(destination(e));
+        if (sameDocument(destination(e)) || !holds(to) || place(to) === place(location.href)) return;
+        // Below this listener is the script that asked; a refresh the server sent has none.
+        const script = trace().split("\n").length > 3;
+        if (!script || !decides(to)) return;
+        report("location", to, to);
+        e.preventDefault();
+      } catch (_) {}
+    });
+  }
+  const reads = new Set();
+  const read = (tag, name, value) => {
+    if (tainting) {
+      if (!TAINT[tag].includes(name)) return value;
+      const v = (value ?? "") + planted(tag);
+      given.add(tag === "c" ? v.slice(v.indexOf("=") + 1) : v);
+      return v;
+    }
+    const id = tag + name;
+    if (TAINT === null && reads.size < 64 && !reads.has(id)) {
+      reads.add(id);
+      try { send({ read: tag, name }); } catch (_) {}
+    }
+    return value;
+  };
+  const jar = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+  // Cookies as the page wrote them, where the browser holds something else; null is removed.
+  const cookies = new Map();
+  const nameOf = (c) => c.split("=")[0].trim();
+  const getCookie = uncurry(jar.get), setCookie = uncurry(jar.set);
+  Object.defineProperty(Document.prototype, "cookie", {
+    ...jar,
+    get() {
+      const all = getCookie(this);
+      const kept = (all ? all.split("; ") : []).filter((c) => !cookies.has(nameOf(c)));
+      return [...kept.map((c) => read("c", nameOf(c), c)), ...cookies.values()]
+        .filter((c) => c !== null).join("; ");
+    },
+    set(v) {
+      v = `${v}`;
+      const [pair, ...rest] = v.split(";");
+      cookies.delete(nameOf(pair));
+      if (tainting || holds(v)) {
+        const gone = rest.map((a) => a.trim().split("=")).some(([k, at]) =>
+          /^max-age$/i.test(k) ? Number(at) <= 0 : /^expires$/i.test(k) && Date.parse(at) < Date.now());
+        cookies.set(nameOf(pair), gone ? null : pair.trim());
+      }
+      if (!tainting) setCookie(this, strip(v));
+    },
+  });
+  for (const name of ["set", "delete"]) {
+    const orig = window.CookieStore?.prototype[name];
+    if (orig) CookieStore.prototype[name] = function (...args) {
+      const kept = !tainting && !args.some((a) => holds(a?.value ?? a));
+      return kept ? Reflect.apply(orig, this, args) : Promise.resolve();
+    };
+  }
+  // The page gets a view of each storage area, so that `localStorage.key` is seen as well as
+  // `localStorage.getItem("key")`. From the first write the browser is not to hold as it is,
+  // the view shows a copy. `wrote` is what the page put or removed itself.
+  const areas = [];
+  const seenAs = (area) => areas.find((a) => a.area === area)?.view ?? area;
+  const methods = Storage.prototype;
+  const native = { ...Object.getOwnPropertyDescriptors(methods) };
+  const call = (name, area, ...args) => Reflect.apply(native[name].value, area, args);
+  const copy = (a) => {
+    a.copy ??= new Map(Object.keys(a.area).map((k) => [k, call("getItem", a.area, k)]));
+  };
+  const act = {
+    getItem(a, k) {
+      const v = a.copy ? a.copy.get(k) ?? null : call("getItem", a.area, k);
+      return tainting && (a.cleared || a.wrote.has(k)) ? v : read(a.tag, k, v);
+    },
+    setItem(a, k, v) {
+      if (!tainting) call("setItem", a.area, k, strip(v));
+      if (tainting || holds(v)) copy(a);
+      a.copy?.set(k, v);
+      a.wrote.add(k);
+    },
+    removeItem(a, k) {
+      if (tainting) copy(a); else call("removeItem", a.area, k);
+      a.copy?.delete(k);
+      a.wrote.add(k);
+    },
+    clear(a) {
+      if (tainting) copy(a); else call("clear", a.area);
+      a.copy?.clear();
+      a.cleared = true;
+    },
+    key: (a, i) => a.copy ? [...a.copy.keys()][i >>> 0] ?? null : call("key", a.area, i),
+  };
+  const arity = { getItem: 1, setItem: 2, removeItem: 1, clear: 0, key: 1 };
+  for (const name of Object.keys(arity)) {
+    methods[name] = function (...args) {
+      const a = areas.find((a) => a.view === this || a.area === this);
+      // The browser's own method says what is wrong with a call it would refuse.
+      if (!a || args.length < arity[name]) return call(name, a?.area ?? this, ...args);
+      return act[name](a, ...args.slice(0, arity[name]).map((v) => `${v}`));
+    };
+  }
+  for (const [tag, name] of [["l", "localStorage"], ["s", "sessionStorage"]]) {
+    try {
+      const a = { tag, area: window[name], copy: null, wrote: new Set(), cleared: false };
+      const own = (k) => typeof k === "string" && !(k in methods);
+      a.view = new Proxy(a.area, {
+        get(t, k) {
+          if (own(k)) return act.getItem(a, k) ?? undefined;
+          return k === "length" && a.copy ? a.copy.size : Reflect.get(t, k, t);
+        },
+        set(t, k, v) {
+          if (own(k)) act.setItem(a, k, `${v}`); else t[k] = v;
+          return true;
+        },
+        defineProperty(t, k, d) {
+          if (!own(k)) return Reflect.defineProperty(t, k, d);
+          act.setItem(a, k, `${d.value}`);
+          return true;
+        },
+        deleteProperty(t, k) {
+          if (!own(k)) return Reflect.deleteProperty(t, k);
+          act.removeItem(a, k);
+          return true;
+        },
+        has: (t, k) => own(k) && a.copy ? a.copy.has(k) : Reflect.has(t, k),
+        ownKeys: (t) => a.copy ? [...a.copy.keys()] : Reflect.ownKeys(t),
+        getOwnPropertyDescriptor(t, k) {
+          if (!own(k) || !a.copy) return Reflect.getOwnPropertyDescriptor(t, k);
+          return a.copy.has(k)
+            ? { value: a.copy.get(k), writable: true, enumerable: true, configurable: true }
+            : undefined;
+        },
+      });
+      areas.push(a);
+      Object.defineProperty(window, name, { get: () => a.view, enumerable: true, configurable: true });
+    } catch (_) {}
+  }
+  const area = Object.getOwnPropertyDescriptor(StorageEvent.prototype, "storageArea");
+  const getArea = uncurry(area.get);
+  Object.defineProperty(StorageEvent.prototype, "storageArea", {
+    ...area, get() { return seenAs(getArea(this)); },
+  });
+  window.StorageEvent = new Proxy(StorageEvent, {
+    construct(t, [type, init, ...rest], self) {
+      const viewed = areas.find((a) => a.view === init?.storageArea);
+      return Reflect.construct(t, [type, viewed ? { ...init, storageArea: viewed.area } : init, ...rest], self);
+    },
+  });
   if (window === window.top) {
-    try { if (!window.name) window.name = C + "n<>\"'"; } catch (_) {}
+    try { if (!window.name) window.name = planted("n"); } catch (_) {}
     addEventListener("load", () => setTimeout(() => {
       try {
-        postMessage(C + "m<>\"'", "*");
-        postMessage({ data: C + "m<>\"'", message: C + "m<>\"'", url: C + "m<>\"'" }, "*");
+        const m = planted("m");
+        postMessage(m, "*");
+        postMessage({ data: m, message: m, url: m }, "*");
       } catch (_) {}
     }, 50));
   }
@@ -1665,6 +2063,10 @@ mod tests {
         assert_eq!(
             normalize("https://a.test/p?x=1pnt0000abcdq%3C%3E%22%27#frag", canary).as_deref(),
             Some("https://a.test/p?x=1")
+        );
+        assert_eq!(
+            normalize("https://a.test/t/acmepnt0000abcdq%3C%3E%22'/home", canary).as_deref(),
+            Some("https://a.test/t/acme/home")
         );
         assert_eq!(normalize("javascript:alert(1)", canary), None);
     }
