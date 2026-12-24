@@ -2,10 +2,13 @@
 //! `PinnedResolver` SSRF protection with Slowloris timeouts and concurrency bounds.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use crate::ProxyError;
+use crate::dial;
+use crate::upstream::Upstream;
 use domain::{Actor, EventBus, EventKind};
 use policy::{ActionRisk, PinnedResolver, ScopePolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,10 +43,26 @@ impl Default for Socks5Config {
 pub struct RunningSocks5Proxy {
     pub listen_addr: SocketAddr,
     pub connections_total: Arc<AtomicU64>,
+    upstream: Arc<RwLock<Arc<Upstream>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl RunningSocks5Proxy {
+    /// Replace how targets are reached for new connections.
+    ///
+    /// # Errors
+    /// A proxy rule names this listener. The running value is left as it was.
+    pub fn update_upstream(&self, upstream: Upstream) -> Result<(), ProxyError> {
+        upstream
+            .check_listener(self.listen_addr)
+            .map_err(ProxyError::Upstream)?;
+        *self
+            .upstream
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(upstream);
+        Ok(())
+    }
+
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -57,19 +76,22 @@ impl Drop for RunningSocks5Proxy {
     }
 }
 
-/// Bind a loopback-only RFC 1928 SOCKS5 CONNECT listener enforcing `ScopePolicy` + `PinnedResolver`.
+/// Bind a loopback-only RFC 1928 SOCKS5 CONNECT listener enforcing `ScopePolicy` + `PinnedResolver`,
+/// reaching targets the way `upstream` says.
 pub async fn start_socks5_proxy(
     listen_addr: &str,
     scope: Arc<ScopePolicy>,
+    upstream: Upstream,
     bus: EventBus,
 ) -> Result<RunningSocks5Proxy, std::io::Error> {
-    start_socks5_proxy_with_config(listen_addr, scope, bus, Socks5Config::default()).await
+    start_socks5_proxy_with_config(listen_addr, scope, upstream, bus, Socks5Config::default()).await
 }
 
 /// Bind a loopback-only RFC 1928 SOCKS5 CONNECT listener with explicit timeout and concurrency bounds.
 pub async fn start_socks5_proxy_with_config(
     listen_addr: &str,
     scope: Arc<ScopePolicy>,
+    upstream: Upstream,
     bus: EventBus,
     config: Socks5Config,
 ) -> Result<RunningSocks5Proxy, std::io::Error> {
@@ -82,9 +104,15 @@ pub async fn start_socks5_proxy_with_config(
         ));
     }
 
+    upstream
+        .check_listener(bound)
+        .map_err(std::io::Error::other)?;
+
     let resolver =
         Arc::new(PinnedResolver::from_system().map_err(|e| std::io::Error::other(e.to_string()))?);
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
+    let upstream = Arc::new(RwLock::new(Arc::new(upstream)));
+    let current = Arc::clone(&upstream);
 
     let (tx, mut rx) = oneshot::channel::<()>();
     let connections_total = Arc::new(AtomicU64::new(0));
@@ -102,6 +130,8 @@ pub async fn start_socks5_proxy_with_config(
                     };
                     let policy = Arc::clone(&scope);
                     let shared_resolver = Arc::clone(&resolver);
+                    let shared_upstream =
+                        Arc::clone(&current.read().unwrap_or_else(PoisonError::into_inner));
                     let ev_bus = bus.clone();
                     let counter = Arc::clone(&conn_counter);
                     tokio::spawn(async move {
@@ -110,6 +140,7 @@ pub async fn start_socks5_proxy_with_config(
                             stream,
                             policy,
                             shared_resolver,
+                            shared_upstream,
                             ev_bus,
                             counter,
                             config,
@@ -124,6 +155,7 @@ pub async fn start_socks5_proxy_with_config(
     Ok(RunningSocks5Proxy {
         listen_addr: bound,
         connections_total,
+        upstream,
         shutdown_tx: Some(tx),
     })
 }
@@ -206,7 +238,11 @@ async fn read_socks5_handshake(
                 send_reply(client, 0x01).await;
                 return Ok(None);
             };
-            domain_str
+            // A name in another script is checked and sent in its ASCII (punycode) form.
+            match url::Host::parse(&domain_str) {
+                Ok(url::Host::Domain(ascii)) if !domain_str.is_ascii() => ascii,
+                _ => domain_str,
+            }
         }
         0x04 => {
             let mut b = [0_u8; 16];
@@ -236,6 +272,7 @@ async fn handle_socks5_client(
     mut client: TcpStream,
     policy: Arc<ScopePolicy>,
     resolver: Arc<PinnedResolver>,
+    upstream: Arc<Upstream>,
     bus: EventBus,
     counter: Arc<AtomicU64>,
     config: Socks5Config,
@@ -247,14 +284,22 @@ async fn handle_socks5_client(
     let (host, port) = target;
 
     // 3. Enforce ScopePolicy + shared PinnedResolver SSRF guard under connect timeout
-    let pinned = match timeout(
+    let routed = timeout(
         config.connect_timeout,
-        resolver.resolve_and_pin(&policy, &host, port, ActionRisk::Active),
+        dial::route(
+            &policy,
+            &resolver,
+            None,
+            &upstream,
+            &host,
+            port,
+            ActionRisk::Active,
+        ),
     )
-    .await
-    {
-        Ok(Ok(addrs)) if !addrs.is_empty() => addrs[0],
-        Ok(Ok(_)) | Ok(Err(_)) => {
+    .await;
+    let route = match routed {
+        Ok(Ok(route)) => route,
+        Ok(Err(_)) => {
             // 0x02 Connection not allowed by ruleset
             send_reply(&mut client, 0x02).await;
             bus.publish(
@@ -271,7 +316,7 @@ async fn handle_socks5_client(
         }
     };
 
-    let mut upstream = match timeout(config.connect_timeout, TcpStream::connect(pinned)).await {
+    let mut upstream = match timeout(config.connect_timeout, route.connect(true)).await {
         Ok(Ok(s)) => s,
         Ok(Err(_)) => {
             // 0x05 Connection refused
@@ -320,7 +365,7 @@ mod tests {
 
         let scope = Arc::new(ScopePolicy::new(vec![echo_addr.to_string()], vec![], true));
         let bus = EventBus::new();
-        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, bus).await?;
+        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, Upstream::direct(), bus).await?;
 
         // 1. Authorized loopback CONNECT succeeds
         let mut c = TcpStream::connect(socks.listen_addr).await?;
@@ -374,7 +419,7 @@ mod tests {
             true,
         ));
         let bus = EventBus::new();
-        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, bus).await?;
+        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, Upstream::direct(), bus).await?;
 
         // 1. nmethods == 0 -> [0x05, 0xFF]
         let mut c = TcpStream::connect(socks.listen_addr).await?;
@@ -440,7 +485,7 @@ mod tests {
         // ScopePolicy contains bracketed IPv6 literal "[::1]:<port>"
         let scope = Arc::new(ScopePolicy::new(vec![echo_addr.to_string()], vec![], true));
         let bus = EventBus::new();
-        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, bus).await?;
+        let mut socks = start_socks5_proxy("127.0.0.1:0", scope, Upstream::direct(), bus).await?;
 
         // 1. Authorized IPv6 loopback ATYP 0x04 succeeds
         let mut c = TcpStream::connect(socks.listen_addr).await?;
@@ -491,7 +536,9 @@ mod tests {
             connect_timeout: Duration::from_millis(200),
             max_connections: 1,
         };
-        let mut socks = start_socks5_proxy_with_config("127.0.0.1:0", scope, bus, config).await?;
+        let mut socks =
+            start_socks5_proxy_with_config("127.0.0.1:0", scope, Upstream::direct(), bus, config)
+                .await?;
 
         // Slowloris client 1 holds the sole concurrency permit without finishing handshake
         let mut slow = TcpStream::connect(socks.listen_addr).await?;

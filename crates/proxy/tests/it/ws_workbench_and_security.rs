@@ -639,6 +639,7 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
     let err = execute_ws_replay_with_resolver(
         &WsReplayRequest::text(&url, "ping"),
         &locked_policy,
+        &proxy::Upstream::direct(),
         &resolver,
     )
     .await
@@ -651,6 +652,7 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
     let err = execute_ws_replay_with_resolver(
         &WsReplayRequest::text(&url, "ping"),
         &other_scope,
+        &proxy::Upstream::direct(),
         &resolver,
     )
     .await
@@ -663,6 +665,7 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
     let err = execute_ws_replay_with_resolver(
         &WsReplayRequest::text(&url, "ping"),
         &no_loopback,
+        &proxy::Upstream::direct(),
         &resolver,
     )
     .await
@@ -683,6 +686,7 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
         let err = execute_ws_replay_with_resolver(
             &WsReplayRequest::text(ssrf_url, "hi"),
             &ssrf_scope,
+            &proxy::Upstream::direct(),
             &resolver,
         )
         .await
@@ -700,6 +704,7 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
         execute_ws_replay_with_resolver(
             &WsReplayRequest::text(format!("http://{addr}/socket"), "hi"),
             &allow_local,
+            &proxy::Upstream::direct(),
             &resolver,
         )
         .await,
@@ -709,7 +714,13 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
     let mut crlf_origin = WsReplayRequest::text(&url, "hi");
     crlf_origin.origin = Some("https://ok.test\r\nX-Injected: evil".to_string());
     assert_eq!(
-        execute_ws_replay_with_resolver(&crlf_origin, &allow_local, &resolver).await,
+        execute_ws_replay_with_resolver(
+            &crlf_origin,
+            &allow_local,
+            &proxy::Upstream::direct(),
+            &resolver
+        )
+        .await,
         Err(WsWorkbenchError::ForbiddenControlChars)
     );
 
@@ -729,7 +740,13 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
             .push(forbidden.to_string(), "override".to_string());
         assert!(
             matches!(
-                execute_ws_replay_with_resolver(&bad_req, &allow_local, &resolver).await,
+                execute_ws_replay_with_resolver(
+                    &bad_req,
+                    &allow_local,
+                    &proxy::Upstream::direct(),
+                    &resolver
+                )
+                .await,
                 Err(WsWorkbenchError::ForbiddenHeader(_))
             ),
             "expected ForbiddenHeader for {forbidden}"
@@ -741,13 +758,25 @@ async fn replay_blocks_passive_only_lock_out_of_scope_ssrf_and_bad_headers_with_
         .headers
         .push("Bad Header Name".to_string(), "val".to_string());
     assert!(matches!(
-        execute_ws_replay_with_resolver(&bad_name, &allow_local, &resolver).await,
+        execute_ws_replay_with_resolver(
+            &bad_name,
+            &allow_local,
+            &proxy::Upstream::direct(),
+            &resolver
+        )
+        .await,
         Err(WsWorkbenchError::InvalidHeaderName(_))
     ));
 
     let too_big = WsReplayRequest::binary(&url, vec![0x41; MAX_WS_FRAME_PAYLOAD_BYTES + 1]);
     assert_eq!(
-        execute_ws_replay_with_resolver(&too_big, &allow_local, &resolver).await,
+        execute_ws_replay_with_resolver(
+            &too_big,
+            &allow_local,
+            &proxy::Upstream::direct(),
+            &resolver
+        )
+        .await,
         Err(WsWorkbenchError::PayloadTooLarge {
             size: MAX_WS_FRAME_PAYLOAD_BYTES + 1,
             max: MAX_WS_FRAME_PAYLOAD_BYTES,
@@ -830,7 +859,7 @@ async fn replay_live_loopback_rfc6455_text_json_ping_pong_and_audit() -> TestRes
     req.headers
         .push("X-Trace-Id".to_string(), "trace-42".to_string());
 
-    let resp = execute_ws_replay(&req, &scope).await?;
+    let resp = execute_ws_replay(&req, &scope, &proxy::Upstream::direct()).await?;
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
     assert_eq!(resp.handshake_status, 101);
     assert_eq!(
@@ -911,7 +940,7 @@ async fn replay_live_loopback_binary_frame_and_max_response_frame_clamping() -> 
     let mut req = WsReplayRequest::binary(format!("ws://{addr}/bin"), vec![0xDE, 0xAD, 0xBE, 0xEF]);
     req.max_response_frames = 100; // Must clamp to MAX_WS_REPLAY_RESPONSE_FRAMES (16)
 
-    let resp = execute_ws_replay(&req, &scope).await?;
+    let resp = execute_ws_replay(&req, &scope, &proxy::Upstream::direct()).await?;
     assert_eq!(resp.received_frames.len(), MAX_WS_REPLAY_RESPONSE_FRAMES);
     assert_eq!(resp.received_frames[0].opcode, WsOpcode::Binary);
     assert_eq!(
@@ -949,7 +978,8 @@ async fn replay_rejects_bad_accept_key_non_101_oversized_handshake_oversized_fra
     assert!(matches!(
         execute_ws_replay(
             &WsReplayRequest::text(format!("ws://{addr_bad_accept}/"), "hi"),
-            &scope
+            &scope,
+            &proxy::Upstream::direct()
         )
         .await,
         Err(WsWorkbenchError::InvalidAcceptKey { .. })
@@ -967,7 +997,8 @@ async fn replay_rejects_bad_accept_key_non_101_oversized_handshake_oversized_fra
     assert!(matches!(
         execute_ws_replay(
             &WsReplayRequest::text(format!("ws://{addr_403}/"), "hi"),
-            &scope
+            &scope,
+            &proxy::Upstream::direct()
         )
         .await,
         Err(WsWorkbenchError::HandshakeFailed { status: 403, .. })
@@ -987,7 +1018,8 @@ async fn replay_rejects_bad_accept_key_non_101_oversized_handshake_oversized_fra
     assert_eq!(
         execute_ws_replay(
             &WsReplayRequest::text(format!("ws://{addr_big_hs}/"), "hi"),
-            &scope
+            &scope,
+            &proxy::Upstream::direct()
         )
         .await,
         Err(WsWorkbenchError::HandshakeTooLarge {
@@ -1021,7 +1053,8 @@ async fn replay_rejects_bad_accept_key_non_101_oversized_handshake_oversized_fra
     assert!(matches!(
         execute_ws_replay(
             &WsReplayRequest::text(format!("ws://{addr_big_frame}/"), "hi"),
-            &scope
+            &scope,
+            &proxy::Upstream::direct()
         )
         .await,
         Err(WsWorkbenchError::PayloadTooLarge {
@@ -1053,7 +1086,7 @@ async fn replay_rejects_bad_accept_key_non_101_oversized_handshake_oversized_fra
     let mut stall_req = WsReplayRequest::text(format!("ws://{addr_stall}/stall"), "hi");
     stall_req.timeout_ms = 150;
     let started = Instant::now();
-    let res = execute_ws_replay(&stall_req, &scope).await;
+    let res = execute_ws_replay(&stall_req, &scope, &proxy::Upstream::direct()).await;
     assert!(matches!(res, Err(WsWorkbenchError::Timeout { .. })));
     assert!(started.elapsed() < Duration::from_secs(2));
     let _ = sd5.send(());

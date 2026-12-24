@@ -220,7 +220,7 @@ pub use store::{
     MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
     PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
     PkiCertificateRow, PocReplayRecord, ProofManifest, ProtectionAuditRow, ProvenFinding,
-    ProviderTelemetrySummary, ProxyPoolRecord, RESOLVED_FINDING_STATUSES, RUN_HISTORY_TURN_WINDOW,
+    ProviderTelemetrySummary, RESOLVED_FINDING_STATUSES, RUN_HISTORY_TURN_WINDOW,
     RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, RunHistoryHit, RunHistoryKind,
     SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
     TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,

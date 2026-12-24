@@ -748,7 +748,13 @@ pub(crate) async fn run_task_in_registry(
         let options = CrawlOptions::default()
             .with_pacer(Arc::new(pacer.clone()))
             .with_control(Arc::clone(&control));
-        match crawl_targets(&spec.seeds, &policy, &config, &options).await {
+        let crawled = match proxy::Upstream::load(&deps.store) {
+            Ok(upstream) => crawl_targets(&spec.seeds, &policy, &upstream, &config, &options)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match crawled {
             Ok(report) => {
                 if spec.kind == ScanKind::CrawlAndAudit {
                     requests.extend(requests_from_crawl(
@@ -779,7 +785,7 @@ pub(crate) async fn run_task_in_registry(
             }
             Err(err) => {
                 update_and_emit(&registry, &ui, id, |e| {
-                    e.summary.error = Some(err.to_string());
+                    e.summary.error = Some(err.clone());
                     e.log("error", format!("Crawl failed: {err}"));
                 });
                 failed = true;

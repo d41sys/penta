@@ -12,6 +12,7 @@ use domain::{
     TrafficScheme, TrafficState, WorkspaceStore, compute_finding_fingerprint, severity_label,
 };
 use policy::ScopePolicy;
+use proxy::Upstream;
 use proxy::browser::find_chromium;
 use serde::Deserialize;
 use serde_json::Value;
@@ -562,15 +563,16 @@ async fn submit_finding_in(
     };
 
     let needed = NeededProof::of(&draft.cwe);
-    let ran = run_proof_in(
-        browser,
-        ctx.policy,
-        proof,
-        ctx.proxy,
-        ctx.vault,
-        ctx.scripts(),
-    )
-    .await;
+    // With no proxy named, the proof leaves as the workspace saved.
+    let saved;
+    let proxy = match ctx.proxy {
+        Some(proxy) => proxy,
+        None => {
+            saved = Upstream::load(ctx.store).map_err(VerifyError::PolicyDenied)?;
+            ProxyRoute::Direct(&saved)
+        }
+    };
+    let ran = run_proof_in(browser, ctx.policy, proof, proxy, ctx.vault, ctx.scripts()).await;
     let report = match ran {
         Err(VerifyError::NoBrowser) if needed == Some(NeededProof::ScriptRan) => {
             return hold_open(NO_BROWSER_NOTE);

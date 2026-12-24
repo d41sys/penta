@@ -45,7 +45,7 @@ async fn start(
         BlobStore::open(dir.join("blobs"))?,
         bus.clone(),
         tag,
-        ProxyStartOptions::default().with_routing(routing),
+        ProxyStartOptions::default().with_upstream(proxy::Upstream::new(routing)),
     )
     .await?)
 }

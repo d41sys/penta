@@ -393,7 +393,13 @@ async fn auth_macro_refreshes_on_401_injects_cookie_and_bearer_and_masks_debug()
     // Verify Debug masking on AuthMacroStep and RefreshedAuthMaterial directly.
     let direct_jar = SessionJarStore::new();
     let material = engine
-        .run_macro(&macro_steps, &direct_jar, &scope, 3_000)
+        .run_macro(
+            &macro_steps,
+            &direct_jar,
+            &scope,
+            &proxy::Upstream::direct(),
+            3_000,
+        )
         .await?;
     assert_eq!(material.cookies_ingested, 1);
     assert_eq!(material.steps_executed, 1);
@@ -420,7 +426,14 @@ async fn auth_macro_refreshes_on_401_injects_cookie_and_bearer_and_masks_debug()
     };
 
     let resp = engine
-        .execute_with_auth_refresh(&target_req, &macro_steps, &jar, &scope, 3_000)
+        .execute_with_auth_refresh(
+            &target_req,
+            &macro_steps,
+            &jar,
+            &scope,
+            &proxy::Upstream::direct(),
+            3_000,
+        )
         .await?;
 
     assert_eq!(resp.status, 200);
@@ -519,7 +532,14 @@ async fn auth_macro_prefix_suffix_and_multistep_cookie_flow_works() -> TestResul
         body: Vec::new(),
     };
     let resp = engine
-        .execute_with_auth_refresh(&req, &steps, &jar, &scope, 3_000)
+        .execute_with_auth_refresh(
+            &req,
+            &steps,
+            &jar,
+            &scope,
+            &proxy::Upstream::direct(),
+            3_000,
+        )
         .await?;
     assert_eq!(resp.status, 200);
     assert!(resp.refreshed);
@@ -535,7 +555,9 @@ async fn auth_macro_prefix_suffix_and_multistep_cookie_flow_works() -> TestResul
             extractor: TokenExtractor::SetCookieOnly,
         })
         .collect();
-    let err = engine.run_macro(&too_many, &jar, &scope, 3_000).await;
+    let err = engine
+        .run_macro(&too_many, &jar, &scope, &proxy::Upstream::direct(), 3_000)
+        .await;
     assert_eq!(
         err,
         Err(AuditConfigError::TooManyMacroSteps {
@@ -599,7 +621,14 @@ async fn auth_macro_always_401_server_stops_after_single_refresh_attempt() -> Te
     };
 
     let resp = engine
-        .execute_with_auth_refresh(&req, &macro_steps, &jar, &scope, 3_000)
+        .execute_with_auth_refresh(
+            &req,
+            &macro_steps,
+            &jar,
+            &scope,
+            &proxy::Upstream::direct(),
+            3_000,
+        )
         .await?;
 
     assert_eq!(resp.status, 401);
@@ -652,7 +681,14 @@ async fn auth_macro_passive_only_lock_blocks_post_login_before_dialing() -> Test
     };
 
     let err = engine
-        .execute_with_auth_refresh(&req, &macro_steps, &jar, &scope, 3_000)
+        .execute_with_auth_refresh(
+            &req,
+            &macro_steps,
+            &jar,
+            &scope,
+            &proxy::Upstream::direct(),
+            3_000,
+        )
         .await;
     assert!(
         matches!(err, Err(AuditConfigError::ScopeDenied { .. })),
@@ -679,7 +715,13 @@ async fn auth_macro_blocks_cloud_metadata_ssrf_fail_closed() -> TestResult {
     // Blocked by ScopePolicy when metadata host is outside workspace scope.
     let scoped_policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
     let err_scope = engine
-        .run_macro(&metadata_step, &jar, &scoped_policy, 2_000)
+        .run_macro(
+            &metadata_step,
+            &jar,
+            &scoped_policy,
+            &proxy::Upstream::direct(),
+            2_000,
+        )
         .await;
     assert!(
         matches!(err_scope, Err(AuditConfigError::ScopeDenied { .. })),
@@ -689,7 +731,13 @@ async fn auth_macro_blocks_cloud_metadata_ssrf_fail_closed() -> TestResult {
     // Even if explicitly listed in allow_hosts, PinnedResolver blocks link-local metadata IP fail-closed.
     let permissive_scope = ScopePolicy::new(vec!["169.254.169.254".to_string()], vec![], true);
     let err_pin = engine
-        .run_macro(&metadata_step, &jar, &permissive_scope, 2_000)
+        .run_macro(
+            &metadata_step,
+            &jar,
+            &permissive_scope,
+            &proxy::Upstream::direct(),
+            2_000,
+        )
         .await;
     assert!(
         matches!(err_pin, Err(AuditConfigError::DnsPinFailed { .. })),
@@ -737,7 +785,14 @@ async fn auth_macro_caps_256kib_body_does_not_follow_redirects_and_rejects_crlf_
         body: Vec::new(),
     };
     let big_resp = engine
-        .execute_with_auth_refresh(&big_req, &[], &jar, &scope, 3_000)
+        .execute_with_auth_refresh(
+            &big_req,
+            &[],
+            &jar,
+            &scope,
+            &proxy::Upstream::direct(),
+            3_000,
+        )
         .await?;
     assert_eq!(big_resp.status, 200);
     assert_eq!(big_resp.body.len(), proxy::MAX_AUTH_MACRO_RESPONSE_BYTES);
@@ -750,7 +805,14 @@ async fn auth_macro_caps_256kib_body_does_not_follow_redirects_and_rejects_crlf_
         body: Vec::new(),
     };
     let redir_resp = engine
-        .execute_with_auth_refresh(&redir_req, &[], &jar, &scope, 3_000)
+        .execute_with_auth_refresh(
+            &redir_req,
+            &[],
+            &jar,
+            &scope,
+            &proxy::Upstream::direct(),
+            3_000,
+        )
         .await?;
     assert_eq!(redir_resp.status, 302);
 
@@ -766,7 +828,9 @@ async fn auth_macro_caps_256kib_body_does_not_follow_redirects_and_rejects_crlf_
             value_prefix: "Bearer ".to_string(),
         },
     }];
-    let crlf_err = engine.run_macro(&crlf_step, &jar, &scope, 3_000).await;
+    let crlf_err = engine
+        .run_macro(&crlf_step, &jar, &scope, &proxy::Upstream::direct(), 3_000)
+        .await;
     assert_eq!(crlf_err, Err(AuditConfigError::ForbiddenControlChars));
 
     let _ = shutdown_tx.send(());

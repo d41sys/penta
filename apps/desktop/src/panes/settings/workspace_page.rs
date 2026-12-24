@@ -739,7 +739,8 @@ fn toggle_socks5(app: &mut App) {
         async move {
             let scope = Arc::new(host.scope.lock().await.for_operator());
             let listen = format!("127.0.0.1:{port}");
-            let running = proxy::start_socks5_proxy(&listen, scope, host.bus.clone())
+            let upstream = proxy::Upstream::load(&host.store)?;
+            let running = proxy::start_socks5_proxy(&listen, scope, upstream, host.bus.clone())
                 .await
                 .map_err(|e| e.to_string())?;
             let addr = running.listen_addr.to_string();
@@ -1324,8 +1325,8 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
     )
 }
 
-/// The Assessment User-Agent. This app does not send it: while it is on, the proxy will not
-/// start here (`host::unapplied_settings`), so the switch is what turns that back off.
+/// The Assessment User-Agent. The proxy does not send it: while it is on, the proxy will not
+/// start (`host::unapplied_settings`), so the switch is what turns that back off.
 pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);

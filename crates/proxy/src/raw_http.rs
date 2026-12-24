@@ -2,7 +2,6 @@
 //! synchronised races and request-smuggling probes. Every target is scope-checked and DNS-pinned
 //! like a replay, and exchanges are recorded in history.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{
@@ -11,17 +10,17 @@ use domain::{
 use policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use url::Url;
 
+use crate::dial::{self, Route};
 use crate::egress::{
     ProxyPipelineControls, evaluate_typed_url, typed_request_target, validate_header_list,
     validate_request_target_path,
 };
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::replay::{HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse};
-use crate::routing::{ListenerRouting, PinnedProxy};
 use crate::suite::ToolSource;
+use crate::upstream::Upstream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Responses larger than this are cut off (the rest is not needed to judge a probe).
@@ -32,21 +31,21 @@ const MAX_CHUNK_META_BYTES: usize = 64 * 1024;
 pub(crate) trait RawIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RawIo for T {}
 
-/// A scope-approved, DNS-pinned origin.
+/// A scope-approved origin and the pinned way to it.
 #[derive(Debug, Clone)]
 pub(crate) struct RawTarget {
     pub https: bool,
     pub host: String,
     pub host_port: String,
-    pub addr: SocketAddr,
-    /// Upstream proxy the connection tunnels through (CONNECT or SOCKS5), if any.
-    pub via: Option<PinnedProxy>,
+    route: Route,
 }
 
 impl RawTarget {
     pub(crate) async fn resolve(
         url: &str,
         policy: &ScopePolicy,
+        upstream: &Upstream,
+        pipeline: Option<&ProxyPipelineControls>,
         risk: ActionRisk,
     ) -> Result<Self, ReplayError> {
         let parsed =
@@ -77,60 +76,26 @@ impl RawTarget {
         }
         let resolver =
             PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-        let addr = *resolver
-            .resolve_and_pin(policy, &host, port, risk)
-            .await
-            .map_err(|e| ReplayError::Dns(e.to_string()))?
-            .first()
-            .ok_or_else(|| ReplayError::Dns("no pinned IP address".into()))?;
+        let route = dial::route(policy, &resolver, pipeline, upstream, &host, port, risk).await?;
         Ok(Self {
             https,
             host,
             host_port,
-            addr,
-            via: None,
+            route,
         })
     }
 
-    /// Tunnel through the upstream proxy `routing` picks for this origin, as the listener does.
-    /// The proxy's own address is pinned here, under `policy` and the pipeline's asset rules.
-    pub(crate) async fn routed(
-        mut self,
-        policy: &ScopePolicy,
-        routing: Option<&ListenerRouting>,
-        pipeline: Option<&ProxyPipelineControls>,
-    ) -> Result<Self, ReplayError> {
-        if let Some(proxy) = routing.and_then(|r| r.upstream_for(&self.host, self.addr.port())) {
-            let resolver =
-                PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-            let pinned = pipeline
-                .unwrap_or(&ProxyPipelineControls::default())
-                .pin_routed_proxy(&resolver, policy, proxy)
-                .await
-                .map_err(ReplayError::PolicyDenied)?;
-            self.via = Some(pinned);
-        }
-        Ok(self)
-    }
-
     pub(crate) async fn connect(&self) -> Result<RawConn, ReplayError> {
-        let tcp = match &self.via {
-            Some(pinned) => pinned
-                .dial(&self.host, self.addr.port(), true)
-                .await
-                .map_err(|e| {
-                    let proxy = pinned.proxy();
-                    ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}"))
-                })?,
-            None => tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
-                .await
-                .map_err(|_| ReplayError::Transport("connect timed out".into()))?
-                .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?,
-        };
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, self.route.connect(true))
+            .await
+            .map_err(|_| ReplayError::Transport("connect timed out".into()))?
+            .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
         tcp.set_nodelay(true)
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
         let (io, cert_error): (Box<dyn RawIo>, _) = if self.https {
-            let tls = crate::connect_upstream_tls_alpn(tcp, &self.host, &[b"http/1.1"])
+            let tls = self
+                .route
+                .tls(tcp, &[b"http/1.1"])
                 .await
                 .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
             (Box::new(tls.stream), tls.cert_error)
@@ -666,15 +631,9 @@ pub(crate) async fn send_verbatim(
             )));
         }
     }
-    let target = RawTarget::resolve(url, policy, risk)
-        .await?
-        .routed(policy, options.routing, options.pipeline)
-        .await?;
-    if let Some(pipeline) = options.pipeline {
-        pipeline
-            .check_asset_intercept(&target.host_port, Some(target.addr.ip()))
-            .map_err(ReplayError::PolicyDenied)?;
-    }
+    let upstream =
+        Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
+    let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk).await?;
     let started = Instant::now();
     let mut conn = target.connect().await?;
     conn.write(raw).await?;
@@ -718,6 +677,7 @@ pub(crate) async fn send_verbatim(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpStream;
 
     fn conn(bytes: &[u8]) -> RawConn {
         let (client, mut server) = tokio::io::duplex(1 << 16);

@@ -3,8 +3,8 @@
 //! Every connection goes through the same two gates as the scanners: the workspace scope
 //! (`PinnedResolver::resolve_and_pin` checks the host against the scope and every address it
 //! resolves to against the egress rules before anything is dialled) and the egress pacer
-//! (a token before every connect and every write). Nothing here reads a file or runs a
-//! program.
+//! (a token before every connect and every write). A connection goes through the workspace's
+//! saved upstream proxy. Nothing here reads a file or runs a program.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::run::FuzzApproval;
 use policy::{ActionRisk, EgressPacer, PinnedResolver, ScopePolicy};
+use proxy::Upstream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -24,11 +25,12 @@ pub const MAX_REPLY: usize = 64 * 1024;
 /// How many messages one sequence may send.
 pub const MAX_SEQUENCE: usize = 64;
 
-/// Where bytes go, and the two gates in the way.
+/// Where bytes go, the two gates in the way, and the saved way there.
 #[derive(Clone)]
 pub struct Egress {
     pub policy: ScopePolicy,
     pub pacer: EgressPacer,
+    pub upstream: Upstream,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,19 +85,23 @@ pub struct Row {
 /// dial.
 async fn connect(egress: &Egress, target: &Target, risk: ActionRisk) -> Result<TcpStream, String> {
     let resolver = PinnedResolver::from_system().map_err(|e| e.to_string())?;
-    let addrs = resolver
-        .resolve_and_pin(&egress.policy, &target.host, target.port, risk)
-        .await
-        .map_err(|e| e.to_string())?;
+    let route = proxy::route(
+        &egress.policy,
+        &resolver,
+        None,
+        &egress.upstream,
+        &target.host,
+        target.port,
+        risk,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     egress
         .pacer
         .acquire_checked(&target.host_port())
         .await
         .map_err(|e| e.to_string())?;
-    let addr = addrs
-        .first()
-        .ok_or_else(|| format!("{} has no address", target.host))?;
-    match tokio::time::timeout(CONNECT_WAIT, TcpStream::connect(addr)).await {
+    match tokio::time::timeout(CONNECT_WAIT, route.connect(true)).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => {
             egress.pacer.record_outcome(&target.host_port(), 503, 0);
@@ -350,6 +356,7 @@ mod tests {
                 true,
             ),
             pacer: EgressPacer::new(pace),
+            upstream: Upstream::direct(),
         }
     }
 
@@ -365,6 +372,59 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
         }
+    }
+
+    #[tokio::test]
+    async fn a_replay_goes_through_the_upstream_proxy_and_never_dials_the_target() {
+        let (port, seen) = echo().await;
+        let hop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop_port = hop.local_addr().unwrap().port();
+        let asked = tokio::spawn(async move {
+            let (mut stream, _) = hop.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\nfrom the proxy")
+                .await
+                .unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        let mut e = egress(&["127.0.0.1"], fast());
+        e.upstream = Upstream::new(proxy::ListenerRouting {
+            upstream_rules: vec![proxy::UpstreamRule {
+                destination: proxy::HostPattern::parse("*").unwrap(),
+                hop: proxy::UpstreamHop::Proxy(
+                    proxy::UpstreamProxy::new(
+                        proxy::UpstreamProxyKind::Http,
+                        "127.0.0.1",
+                        hop_port,
+                    )
+                    .unwrap(),
+                ),
+            }],
+            ..Default::default()
+        });
+        let mut rows = Vec::new();
+        replay(
+            &e,
+            &target(port),
+            &[b"ping".to_vec()],
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |row| rows.push(row),
+        )
+        .await
+        .unwrap();
+        assert!(
+            asked
+                .await
+                .unwrap()
+                .starts_with(&format!("CONNECT 127.0.0.1:{port} "))
+        );
+        assert_eq!(rows[0].reply, b"from the proxy");
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

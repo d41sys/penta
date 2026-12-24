@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent::{PocRequest, VerifyError, send_once};
+use agent::{PocRequest, SendVia, VerifyError, send_once};
 use policy::ScopePolicy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -46,7 +46,7 @@ async fn a_forbidden_proxy_or_target_is_refused_before_a_dial()
         // A private target, which the proxy would otherwise be asked to reach.
         ("http://10.0.0.1/", proxy.as_str()),
     ] {
-        let sent = send_once(&policy, &get(url), Some(proxy)).await;
+        let sent = send_once(&policy, &get(url), SendVia::Proxy(proxy)).await;
         assert!(
             matches!(sent, Err(VerifyError::PolicyDenied(_))),
             "{url} via {proxy}: {:?}",
@@ -56,7 +56,12 @@ async fn a_forbidden_proxy_or_target_is_refused_before_a_dial()
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     // Penta's own loopback listener is still used, with the loopback lab off.
-    let seen = send_once(&policy, &get("http://93.184.216.34/"), Some(&proxy)).await?;
+    let seen = send_once(
+        &policy,
+        &get("http://93.184.216.34/"),
+        SendVia::Proxy(&proxy),
+    )
+    .await?;
     assert_eq!(seen.body, b"ok");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     Ok(())

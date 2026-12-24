@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use domain::{AssetGraph, AssetKind, AssetNode};
 use policy::{ActionRisk, PinnedResolver, ScopePolicy};
+use proxy::Upstream;
 use regex::Regex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -19,7 +20,6 @@ use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
@@ -1993,6 +1993,7 @@ pub async fn probe_tls_endpoint_cbom(
     host: &str,
     port: u16,
     policy: &ScopePolicy,
+    upstream: &Upstream,
 ) -> Result<TlsEndpointInspection, TlsProbeError> {
     let clean_host = host.trim().trim_end_matches('.');
     if clean_host.is_empty() || port == 0 {
@@ -2004,13 +2005,17 @@ pub async fn probe_tls_endpoint_cbom(
 
     let resolver =
         PinnedResolver::from_system().map_err(|e| TlsProbeError::PolicyDenied(e.to_string()))?;
-    let pinned_addrs = resolver
-        .resolve_and_pin(policy, clean_host, port, ActionRisk::Passive)
-        .await
-        .map_err(|e| TlsProbeError::PolicyDenied(e.to_string()))?;
-    let dial_addr = pinned_addrs.first().copied().ok_or_else(|| {
-        TlsProbeError::PolicyDenied("DNS pinning returned zero allowed addresses".to_string())
-    })?;
+    let route = proxy::route(
+        policy,
+        &resolver,
+        None,
+        upstream,
+        clean_host,
+        port,
+        ActionRisk::Passive,
+    )
+    .await
+    .map_err(|e| TlsProbeError::PolicyDenied(e.to_string()))?;
 
     let server_name = if let Ok(ip) = clean_host.parse::<IpAddr>() {
         ServerName::from(ip)
@@ -2020,20 +2025,29 @@ pub async fn probe_tls_endpoint_cbom(
     };
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsProbeError::HandshakeFailed(e.to_string()))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(InspectionCertVerifier { provider }))
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(Arc::new(InspectionCertVerifier { provider }));
+    let mut cfg = match upstream.client_identity_for(clean_host, port) {
+        Some(identity) => builder
+            .with_client_auth_cert(
+                identity.cert_chain().to_vec(),
+                identity.to_private_key_der(),
+            )
+            .map_err(|e| TlsProbeError::HandshakeFailed(e.to_string()))?,
+        None => builder.with_no_client_auth(),
+    };
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     let connector = TlsConnector::from(Arc::new(cfg));
     let timeout_dur = Duration::from_secs(10);
 
-    let tcp = tokio::time::timeout(timeout_dur, TcpStream::connect(dial_addr))
+    let tcp = tokio::time::timeout(timeout_dur, route.connect(true))
         .await
         .map_err(|_| TlsProbeError::Timeout)??;
+    let resolved_ip = route.remote_ip(&tcp);
     let tls_stream = tokio::time::timeout(timeout_dur, connector.connect(server_name, tcp))
         .await
         .map_err(|_| TlsProbeError::Timeout)?
@@ -2144,7 +2158,7 @@ pub async fn probe_tls_endpoint_cbom(
     Ok(TlsEndpointInspection {
         host: clean_host.to_string(),
         port,
-        resolved_ip: dial_addr.ip().to_string(),
+        resolved_ip,
         protocol_version,
         cipher_suite,
         key_exchange_group,
@@ -2560,11 +2574,12 @@ roleRef:
         let denied_policy =
             ScopePolicy::new(vec!["allowed.example.com".to_string()], vec![], false);
         assert!(matches!(
-            probe_tls_endpoint_cbom("127.0.0.1", 443, &denied_policy).await,
+            probe_tls_endpoint_cbom("127.0.0.1", 443, &denied_policy, &Upstream::direct()).await,
             Err(TlsProbeError::PolicyDenied(_))
         ));
         assert!(matches!(
-            probe_tls_endpoint_cbom("169.254.169.254", 443, &denied_policy).await,
+            probe_tls_endpoint_cbom("169.254.169.254", 443, &denied_policy, &Upstream::direct())
+                .await,
             Err(TlsProbeError::PolicyDenied(_))
         ));
 
@@ -2591,7 +2606,9 @@ roleRef:
         });
 
         let lab_policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
-        let inspection = probe_tls_endpoint_cbom("127.0.0.1", addr.port(), &lab_policy).await?;
+        let inspection =
+            probe_tls_endpoint_cbom("127.0.0.1", addr.port(), &lab_policy, &Upstream::direct())
+                .await?;
         let _ = server_task.await;
 
         assert_eq!(inspection.resolved_ip, "127.0.0.1");

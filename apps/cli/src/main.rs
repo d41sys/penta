@@ -56,8 +56,8 @@ use protect::{
     verify_audit_entries,
 };
 use proxy::{
-    ForeignHost, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, replay_with_options,
-    run_race_burst_with_config, start_proxy,
+    ForeignHost, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, Upstream,
+    replay_with_options, run_race_burst_with_config, start_proxy,
 };
 use serde_json::Value;
 use workflow::{
@@ -3949,8 +3949,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             } => {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-                let policy = scope_policy(&manifest, &open_reader(&layout)?)?;
-                let inspection = probe_tls_endpoint_cbom(&host, port, &policy)
+                let store = open_reader(&layout)?;
+                let policy = scope_policy(&manifest, &store)?;
+                let upstream = Upstream::load(&store)?;
+                let inspection = probe_tls_endpoint_cbom(&host, port, &policy, &upstream)
                     .await
                     .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&inspection).map_err(|e| e.to_string())?;

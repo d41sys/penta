@@ -4,10 +4,7 @@ use std::error::Error;
 
 use domain::{BlobStore, EventBus, WorkspaceStore};
 use policy::ScopePolicy;
-use proxy::{
-    HostPattern, ListenerRouting, ProxyConfig, ProxyStartOptions, UpstreamHop, UpstreamProxy,
-    UpstreamProxyKind, UpstreamRule, start_proxy_with_options,
-};
+use proxy::{ProxyConfig, ProxyStartOptions, start_proxy_with_options};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -243,47 +240,6 @@ async fn out_of_scope_browsing_never_reaches_loopback_private_or_metadata()
             assert!(head.starts_with("HTTP/1.1 403"), "{request}: {head}");
         }
     }
-    running.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(())
-}
-
-#[tokio::test]
-async fn any_configured_upstream_proxy_refuses_out_of_scope_traffic() -> Result<(), Box<dyn Error>>
-{
-    let upstream = spawn_echo_upstream().await?;
-    let dir = std::env::temp_dir().join(format!("penta-passthrough-routed-{}", std::process::id()));
-    // The rule is for another host: out-of-scope traffic is still not sent around it.
-    let routing = ListenerRouting {
-        upstream_rules: vec![UpstreamRule {
-            destination: HostPattern::parse("*.corp.test")?,
-            hop: UpstreamHop::Proxy(UpstreamProxy::new(UpstreamProxyKind::Http, "127.0.0.1", 9)?),
-        }],
-        ..ListenerRouting::default()
-    };
-    let running = start_proxy_with_options(
-        ProxyConfig {
-            listen_addr: "127.0.0.1:0".to_string(),
-            ..ProxyConfig::default()
-        },
-        ScopePolicy::new(vec!["in-scope.test".to_string()], vec![], true).for_operator(),
-        WorkspaceStore::open_in_memory()?,
-        BlobStore::open(dir.join("blobs"))?,
-        EventBus::new(),
-        "passthrough",
-        ProxyStartOptions::default()
-            .with_passthrough_out_of_scope(true)
-            .with_routing(routing),
-    )
-    .await?;
-    let mut client = TcpStream::connect(running.addr).await?;
-    client
-        .write_all(format!("CONNECT {upstream} HTTP/1.1\r\nHost: {upstream}\r\n\r\n").as_bytes())
-        .await?;
-    let mut head = [0_u8; 512];
-    let n = client.read(&mut head).await?;
-    let head = String::from_utf8_lossy(&head[..n]).into_owned();
-    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
     running.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

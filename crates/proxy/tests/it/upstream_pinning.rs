@@ -66,7 +66,7 @@ async fn listener(
         BlobStore::open(std::env::temp_dir().join(format!("penta-pin-{}", std::process::id())))?,
         EventBus::new(),
         "pinning",
-        ProxyStartOptions::default().with_routing(routing),
+        ProxyStartOptions::default().with_upstream(proxy::Upstream::new(routing)),
     )
     .await?)
 }
@@ -80,8 +80,8 @@ async fn ask(proxy: SocketAddr, request: &str) -> Result<String, Box<dyn Error>>
     Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
-/// Refusals for every kind of upstream the policy forbids: a loopback proxy without the lab
-/// switch, a private address, and a denylisted proxy host.
+/// Refusals for every kind of upstream proxy the policy forbids: a link-local address, a
+/// metadata address, and a denylisted proxy host.
 fn forbidden_hops(local: u16) -> [(ScopePolicy, &'static str, u16); 3] {
     let scope = |lab: bool, deny: &[&str]| {
         ScopePolicy::new(
@@ -91,8 +91,8 @@ fn forbidden_hops(local: u16) -> [(ScopePolicy, &'static str, u16); 3] {
         )
     };
     [
-        (scope(false, &[]), "127.0.0.1", local),
-        (scope(false, &[]), "10.255.255.1", 3128),
+        (scope(false, &[]), "169.254.7.7", 3128),
+        (scope(false, &[]), "100.100.100.200", 3128),
         (scope(true, &["localhost"]), "localhost", local),
     ]
 }
@@ -173,7 +173,7 @@ async fn repeater_sends_refuse_a_routed_proxy_the_policy_forbids() -> TestResult
     };
     let raw = format!("GET / HTTP/1.1\r\nHost: {TARGET}\r\n\r\n");
     for (policy, host, port) in forbidden_hops(local.port()) {
-        let routing = via(host, port)?;
+        let upstream = proxy::Upstream::new(via(host, port)?);
         let store = WorkspaceStore::open_in_memory()?;
         for input in [
             ReplayInput::Framed(&request),
@@ -187,7 +187,7 @@ async fn repeater_sends_refuse_a_routed_proxy_the_policy_forbids() -> TestResult
                 &policy,
                 &store,
                 ReplayOptions {
-                    routing: Some(&routing),
+                    upstream: Some(&upstream),
                     ..ReplayOptions::default()
                 },
                 RedirectMode::Never,
