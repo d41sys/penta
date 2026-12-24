@@ -574,8 +574,8 @@ enum PluginCommands {
 #[derive(Debug, Subcommand)]
 enum McpCommands {
     /// Serve workspace tools over stdio JSON-RPC 2.0: the read-only ones (`list_assets`,
-    /// `query_traffic`, `list_findings`, `query_binary_re`, `get_workspace_summary`, `re_*`) and
-    /// the ones behind the workspace's scope, passive lock and approval rules (`send_http`,
+    /// `query_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
+    /// `re_*`) and the ones behind the workspace's scope, passive lock and approval rules (`send_http`,
     /// `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
     /// `record_finding`). A call that needs approval is refused unless an approval rule allows
     /// it.

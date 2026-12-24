@@ -12,6 +12,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - The proof of an XSS runs the scripts the page loads, taken from History, so one whose bug is in a script file can be verified. Nothing is sent for them, and only what the target itself answered, in scope, is used; a sign-in page at a script's address is not a script. Browse the page through Penta first; when a script is missing the verdict says so.
 - The headless browser crawl reports a referrer, a storage value or a cookie that reaches a DOM sink, and a page script that sends the visitor to an address taken from the page's input. A page that reads storage or cookies is loaded a second time for it; what that visit makes the page send to the server holds the marker.
 - Settings › Proxy and TLS edits how Penta reaches targets: upstream proxies (HTTP, SOCKS5 or direct, first match wins), client certificates from PEM or PKCS#12, hosts that are not decrypted and the port for invisible TLS. A change applies to the running proxy at once, and Repeater and the proxy no longer refuse a workspace that has these saved. A saved password is never shown again; changing a proxy's host or port asks for it again.
+- **The agent and `penta mcp serve` can read a map of the captured API.** The `api_map` tool lists the endpoints with their parameters, statuses and GraphQL operations, then shows the schemas of one. It holds no values, and a name in a path is masked when the response is that name's record.
 - `just juice` starts a practice target in Docker: OWASP Juice Shop with extra pages, servers and sample files for Penta's tools to find. `/lab/` on it lists them.
 
 ### Changed
@@ -53,6 +54,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - TLS assessment covers servers with a 1024-bit RSA key and reports the weak key, instead of failing to connect.
 - The compressed WebSocket check now reports a server that accepts messages that expand far beyond their size on the wire.
 - Imports of PE, ELF and Mach-O files are listed instead of staying empty.
+- `penta export-openapi` reads compressed bodies. A gzip, deflate or Brotli response came out without a schema.
 
 ### Removed
 

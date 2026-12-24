@@ -28,6 +28,7 @@ use policy::{
     StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
 };
 use proxy::active::parameter_fingerprint;
+use proxy::api_map::API_MAP_TOOL;
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
 use regex::RegexBuilder;
@@ -321,6 +322,7 @@ pub(super) fn authorize_re(
 const WORKSPACE_READ_TOOLS: &[&str] = &[
     "list_assets",
     "query_traffic",
+    API_MAP_TOOL,
     "list_findings",
     "query_binary_re",
     "get_workspace_summary",

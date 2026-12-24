@@ -529,11 +529,13 @@ fn a_run_without_prices_reports_no_dollar_amount() {
 fn every_attempt_is_completed_stopped_by_the_budget_or_not_run() {
     // Dollars, tokens, whether one reply ends an attempt, and what follows: requests sent,
     // attempts stopped, attempts not run. Four cases by three repetitions.
+    // A request is priced at about 0.051 dollars before it is sent, mostly for the tool schemas,
+    // and a reply costs 0.006.
     for (usd, tokens, one_reply, requests, stopped, not_run) in [
         (0.001, 0, true, 0, 0, 12),
-        (0.05, 0, true, 1, 0, 11),
-        (0.08, 0, true, 6, 0, 6),
-        (0.05, 0, false, 1, 1, 11),
+        (0.054, 0, true, 1, 0, 11),
+        (0.084, 0, true, 6, 0, 6),
+        (0.054, 0, false, 1, 1, 11),
         (0.0, 2_400, true, 2, 0, 10),
         (0.0, 2_400, false, 2, 1, 11),
     ] {

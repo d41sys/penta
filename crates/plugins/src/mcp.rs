@@ -4,7 +4,8 @@
 //!    secret brokering, bounded RPC framing, and nonce framing.
 //! 2. **MCP Server:** serves Penta's scoped workspace tools for `penta mcp serve` with bounded
 //!    limits, strict hash validation, and credential scrubbing. Read-only: `list_assets`,
-//!    `query_traffic`, `list_findings`, `query_binary_re`, `get_workspace_summary`, `re_*`.
+//!    `query_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
+//!    `re_*`.
 //!    Behind `penta-policy` (scope, passive lock, approval rules): `send_http`,
 //!    `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
 //!    `record_finding` (candidates only) and `verify_poc` (only with a proof gate attached).
@@ -21,6 +22,9 @@ use domain::static_re::{
 };
 use domain::{BlobError, BlobStore, WorkspaceStore};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy, frame_untrusted_output};
+use proxy::api_map::{
+    API_MAP_DESCRIPTION, API_MAP_TOOL, ApiMapQuery, api_map, api_map_input_schema,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -934,6 +938,11 @@ pub fn handle_mcp_server_request_with_re(
                         }
                     },
                     {
+                        "name": API_MAP_TOOL,
+                        "description": API_MAP_DESCRIPTION,
+                        "inputSchema": api_map_input_schema()
+                    },
+                    {
                         "name": "list_findings",
                         "description": "List candidate and PoC-verified findings in the active workspace.",
                         "inputSchema": { "type": "object", "properties": {} }
@@ -1027,6 +1036,13 @@ pub fn handle_mcp_server_request_with_re(
                         })
                         .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string()))
                 }
+                API_MAP_TOOL => ApiMapQuery::from_arguments(req.params.get("arguments"))
+                    .map_err(|e| (JSONRPC_INVALID_PARAMS, e))
+                    .and_then(|query| {
+                        api_map(store, blobs, &query)
+                            .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string()))
+                    })
+                    .map(|map| json!({ "content": [{ "type": "text", "text": map }] })),
                 "list_findings" => store
                     .list_findings()
                     .map(|rows| {
@@ -2412,6 +2428,7 @@ done
             vec![
                 "list_assets",
                 "query_traffic",
+                "api_map",
                 "list_findings",
                 "query_binary_re",
                 "get_workspace_summary",

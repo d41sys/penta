@@ -29,8 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
 use domain::{
-    BlobStore, ExportRedactionGate, ExportRedactor, HeaderList, PrivacyExportError, WorkspaceStore,
-    assert_no_raw_pii_or_secrets,
+    BlobStore, ExportRedactionGate, ExportRedactor, HeaderList, PrivacyExportError, TrafficRecord,
+    WorkspaceStore, assert_no_raw_pii_or_secrets,
 };
 use protect::SecretScanner;
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ use url::Url;
 
 use crate::api_import::is_valid_graphql_name;
 use crate::credential_names::is_credential_name;
+use crate::encoding::{DEFAULT_MAX_DECODED_BYTES, decode_http_body};
 use crate::graphql_doc::{graphql_operations, is_graphql_mutation_document};
 
 /// Maximum number of HTTP exchanges inspected in a single synthesis pass.
@@ -920,6 +921,9 @@ struct Route<'a> {
 
 const ID_KEYS: [&str; 3] = ["id", "_id", "uuid"];
 
+/// Fields that hold what a record is called.
+const NAME_KEYS: [&str; 7] = ["name", "slug", "username", "login", "handle", "user", "key"];
+
 /// The structure of a JSON object response, for telling the records of one collection from
 /// endpoints that only share a prefix.
 struct RecordShape {
@@ -929,6 +933,8 @@ struct RecordShape {
     has_id: bool,
     /// Bit `i`: a field of the record is the path's segment `i`.
     named_segments: u32,
+    /// Whether the record's id or name is the path's last segment.
+    is_called_last_segment: bool,
     /// The record's own keys, without its id.
     fields: BTreeSet<String>,
 }
@@ -942,6 +948,15 @@ impl RecordShape {
         let value: Value = serde_json::from_slice(body).ok()?;
         let record = record_in(value.as_object()?);
         let mut named_segments = 0;
+        let last = route.segments.last().and_then(Segment::literal);
+        let is_called_last_segment = last.is_some_and(|last| {
+            ID_KEYS.iter().chain(&NAME_KEYS).any(|key| {
+                record
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.eq_ignore_ascii_case(last))
+            })
+        });
         for (key, field) in record {
             // `"type": "members"` says what is listed, not which record this is.
             let Some(text) = field.as_str() else { continue };
@@ -961,6 +976,7 @@ impl RecordShape {
             has_list: has_listing(&value),
             has_id: has_id(record),
             named_segments,
+            is_called_last_segment,
             fields: record
                 .keys()
                 .filter(|key| !ID_KEYS.contains(&key.as_str()))
@@ -1054,7 +1070,9 @@ type Siblings<'a> =
 /// this way is one on every route below the same prefix, whatever the method or status. An
 /// endpoint that answers with no such record (`/users/search`, `/users/settings`) stays apart.
 /// Returns how many names were folded.
-fn fold_slugs(routes: &mut [Route<'_>]) -> usize {
+///
+/// With `mask_lone_names`, one `/users/alice` is enough when its response is called `alice`.
+fn fold_slugs(routes: &mut [Route<'_>], mask_lone_names: bool) -> usize {
     let mut shapes: Vec<Option<Option<RecordShape>>> = Vec::new();
     shapes.resize_with(routes.len(), || None);
     let mut folded = 0;
@@ -1076,8 +1094,9 @@ fn fold_slugs(routes: &mut [Route<'_>]) -> usize {
         }
 
         let mut slugs: BTreeSet<(&str, &[Segment], &str)> = BTreeSet::new();
-        for ((origin, before, _), names) in siblings {
-            if names.len() < MIN_SLUG_VALUES {
+        for ((origin, before, after), names) in siblings {
+            let mask_lone_names = mask_lone_names && after.is_empty();
+            if names.len() < MIN_SLUG_VALUES && !mask_lone_names {
                 continue;
             }
             for &i in names.values().flatten() {
@@ -1104,6 +1123,7 @@ fn fold_slugs(routes: &mut [Route<'_>]) -> usize {
                     .get(&shape.fields)
                     .is_some_and(|same| same.contains(name))
                     || largest.iter().any(|fields| shape.has_most_of(fields))
+                    || (mask_lone_names && shape.is_called_last_segment)
                 {
                     slugs.insert((origin, before, name));
                 }
@@ -1509,7 +1529,10 @@ fn build_action_id(method: &str, origin: &str, path_template: &str) -> String {
     format!("{slug}_{suffix}")
 }
 
-fn verify_zero_leak_gate(text: &str, known_secrets: &[String]) -> Result<(), TrafficSchemaError> {
+pub(crate) fn verify_zero_leak_gate(
+    text: &str,
+    known_secrets: &[String],
+) -> Result<(), TrafficSchemaError> {
     let gate = ExportRedactionGate::with_known_secrets(known_secrets.iter().cloned());
     let (_, gate_hits) = gate.redact(text);
     if gate_hits > 0 {
@@ -1533,12 +1556,16 @@ pub fn synthesize_openapi(
     synthesize_openapi_with_known_secrets(samples, &[])
 }
 
-/// Synthesize a deterministic OpenAPI 3.1.0 specification and strictly read-only action
-/// catalog while also enforcing zero leakage of caller-supplied `known_secrets`.
-pub fn synthesize_openapi_with_known_secrets(
+/// Operations keyed by origin, path template and method.
+type Operations = BTreeMap<(String, String, String), OperationAccum>;
+
+/// Build the OpenAPI 3.1.0 document of `samples`, which no redaction gate has passed yet. Paths
+/// are folded over all of them; only the origins `keep_origin` accepts are then described.
+fn build_openapi(
     samples: &[CapturedHttpSample],
-    known_secrets: &[String],
-) -> Result<SynthesizedApiBundle, TrafficSchemaError> {
+    mask_lone_names: bool,
+    keep_origin: impl Fn(&str) -> bool,
+) -> (Value, Operations, SynthesisStats) {
     // What is built from a URL keeps its path segments and parameter names, so the URL goes
     // through safe mode first: the gate below knows fewer forms.
     let scanner = SecretScanner::new();
@@ -1567,7 +1594,7 @@ pub fn synthesize_openapi_with_known_secrets(
             continue;
         };
 
-        if servers.len() < MAX_SERVERS {
+        if servers.len() < MAX_SERVERS && keep_origin(&origin) {
             servers.insert(origin.clone());
         }
         let segments = split_path(url.path());
@@ -1579,11 +1606,11 @@ pub fn synthesize_openapi_with_known_secrets(
             segments,
         });
     }
-    stats.path_slugs_folded = fold_slugs(&mut routes);
+    stats.path_slugs_folded = fold_slugs(&mut routes, mask_lone_names);
     unify_path_params(&mut routes);
+    routes.retain(|route| keep_origin(&route.origin));
 
-    // Keyed by (origin, path template, method).
-    let mut operations: BTreeMap<(String, String, String), OperationAccum> = BTreeMap::new();
+    let mut operations = Operations::new();
     let mut host_paths: BTreeSet<(String, String)> = BTreeSet::new();
 
     for route in routes {
@@ -1736,7 +1763,26 @@ pub fn synthesize_openapi_with_known_secrets(
         "servers": servers_arr,
         "paths": Value::Object(paths_obj)
     });
+    (openapi, operations, stats)
+}
 
+/// The document for a reader who is not the operator: lone names in paths are masked too (see
+/// [`fold_slugs`]). The caller masks the other names and passes the redaction gate.
+pub(crate) fn openapi_for_model(
+    samples: &[CapturedHttpSample],
+    keep_origin: impl Fn(&str) -> bool,
+) -> (Value, SynthesisStats) {
+    let (openapi, _, stats) = build_openapi(samples, true, keep_origin);
+    (openapi, stats)
+}
+
+/// Synthesize a deterministic OpenAPI 3.1.0 specification and strictly read-only action
+/// catalog while also enforcing zero leakage of caller-supplied `known_secrets`.
+pub fn synthesize_openapi_with_known_secrets(
+    samples: &[CapturedHttpSample],
+    known_secrets: &[String],
+) -> Result<SynthesizedApiBundle, TrafficSchemaError> {
+    let (openapi, operations, mut stats) = build_openapi(samples, false, |_| true);
     let openapi_json = serde_json::to_string_pretty(&openapi)
         .map_err(|e| TrafficSchemaError::Serialization(e.to_string()))?;
 
@@ -1921,6 +1967,13 @@ fn render_openapi_operation(hosts: &[HostOperation<'_>], list_servers: bool) -> 
         let servers: Vec<Value> = hosts.iter().map(|(url, _)| json!({ "url": url })).collect();
         obj.insert("servers".to_string(), Value::Array(servers));
     }
+    let graphql: BTreeSet<&String> = hosts
+        .iter()
+        .flat_map(|(_, op)| op.exchanges.keys().flatten())
+        .collect();
+    if !graphql.is_empty() {
+        obj.insert("x-graphql-operations".to_string(), json!(graphql));
+    }
 
     let mut params = Vec::new();
     // The same template has the same parameters on every host.
@@ -2051,52 +2104,79 @@ pub fn synthesize_from_workspace_store(
     let records = store
         .list_traffic(effective_limit)
         .map_err(|e| TrafficSchemaError::Store(e.to_string()))?;
+    synthesize_openapi(&samples_from_records(records, blobs, usize::MAX).0)
+}
 
-    let mut samples = Vec::with_capacity(records.len());
-    for rec in records {
-        let scheme = rec.scheme.as_http_str().unwrap_or_else(|| {
-            if rec.host.ends_with(":443") {
-                "https"
-            } else {
-                "http"
-            }
-        });
-        let url = if rec.path.starts_with('/') {
-            format!("{scheme}://{}{}", rec.host, rec.path)
+fn record_url(record: &TrafficRecord) -> String {
+    let scheme = record.scheme.as_http_str().unwrap_or_else(|| {
+        if record.host.ends_with(":443") {
+            "https"
         } else {
-            format!("{scheme}://{}/{}", rec.host, rec.path)
+            "http"
+        }
+    });
+    let slash = if record.path.starts_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    format!("{scheme}://{}{slash}{}", record.host, record.path)
+}
+
+/// Load `records` with their bodies decoded, until those hold `max_body_bytes`; the exchanges
+/// after that come without bodies, and their count is returned too.
+pub(crate) fn samples_from_records(
+    records: Vec<TrafficRecord>,
+    blobs: Option<&BlobStore>,
+    max_body_bytes: usize,
+) -> (Vec<CapturedHttpSample>, usize) {
+    let load = |hash: Option<&str>, headers: &HeaderList| {
+        let raw = blobs
+            .zip(hash)
+            .and_then(|(blobs, hash)| blobs.get(hash).ok())
+            .unwrap_or_default();
+        let mut body = match headers.get_joined("content-encoding") {
+            Some(encoding) => decode_http_body(Some(&encoding), &raw, DEFAULT_MAX_DECODED_BYTES)
+                .map_or(raw, |decoded| decoded.bytes),
+            None => raw,
         };
-
-        let request_headers = HeaderList::from_json(&rec.request_headers_json)
-            .map(|h| h.into_iter().collect())
-            .unwrap_or_default();
-        let response_headers = HeaderList::from_json(&rec.response_headers_json)
-            .map(|h| h.into_iter().collect())
-            .unwrap_or_default();
-
-        let request_body = rec
-            .request_blob_hash
-            .as_deref()
-            .and_then(|hash| blobs.and_then(|b| b.get(hash).ok()))
-            .unwrap_or_default();
-        let response_body = rec
-            .response_blob_hash
-            .as_deref()
-            .and_then(|hash| blobs.and_then(|b| b.get(hash).ok()))
-            .unwrap_or_default();
-
+        // Enough to be counted as too large; the rest would only be held in memory.
+        if body.len() > MAX_BODY_BYTES + 1 {
+            body.truncate(MAX_BODY_BYTES + 1);
+            body.shrink_to_fit();
+        }
+        body
+    };
+    let mut held = 0;
+    let mut without_bodies = 0;
+    let mut samples = Vec::with_capacity(records.len());
+    for record in records {
+        let url = record_url(&record);
+        let request_headers =
+            HeaderList::from_json(&record.request_headers_json).unwrap_or_default();
+        let response_headers =
+            HeaderList::from_json(&record.response_headers_json).unwrap_or_default();
+        let (request_body, response_body) = if held < max_body_bytes {
+            (
+                load(record.request_blob_hash.as_deref(), &request_headers),
+                load(record.response_blob_hash.as_deref(), &response_headers),
+            )
+        } else {
+            without_bodies += 1;
+            (Vec::new(), Vec::new())
+        };
+        held += request_body.len() + response_body.len();
         samples.push(CapturedHttpSample {
-            method: rec.method,
+            method: record.method,
             url,
-            request_headers,
+            request_headers: request_headers.into_iter().collect(),
             request_body,
-            response_status: rec.status_code,
-            response_headers,
+            response_status: record.status_code,
+            response_headers: response_headers.into_iter().collect(),
             response_body,
         });
     }
-
-    synthesize_openapi(&samples)
+    (samples, without_bodies)
 }
 
 #[cfg(test)]

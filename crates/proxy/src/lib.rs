@@ -7,6 +7,7 @@ pub mod active;
 pub mod alerts;
 pub mod api_audit;
 pub mod api_import;
+pub mod api_map;
 pub mod api_scan;
 pub mod audit_config;
 pub mod authz;
