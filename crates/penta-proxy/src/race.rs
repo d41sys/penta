@@ -130,9 +130,8 @@ pub async fn run_race_burst_with_config(
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| ReplayError::InvalidUrl(req.url.clone(), "missing port".to_string()))?;
-    let host_port = format!("{host}:{port}");
 
-    match policy.evaluate_host(&host_port, ActionRisk::Active) {
+    match policy.evaluate_url(&req.url, ActionRisk::Active) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return Err(ReplayError::PolicyDenied(reason));
@@ -525,6 +524,111 @@ mod tests {
             run_race_burst(&lb_req, 2, &no_loopback_policy, &store, None, None).await,
             Err(ReplayError::Dns(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_out_of_scope_paths_before_dns_resolution_with_zero_upstream_hits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true)
+            .with_allow_paths(vec!["/api/v1".to_string()])
+            .with_deny_paths(vec!["/api/v1/admin".to_string()]);
+
+        for denied_path in ["/api/v1/%2e%2e/admin", "/api/v1/admin/users"] {
+            let req = ReplayRequest {
+                method: "POST".to_string(),
+                url: format!("http://{addr}{denied_path}"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            };
+            let res = run_race_burst(&req, 3, &policy, &store, None, None).await;
+            assert!(
+                matches!(res, Err(ReplayError::PolicyDenied(_))),
+                "expected PolicyDenied for {denied_path}, got {res:?}"
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "zero connections may be dialed when path scope denies a race burst"
+        );
+
+        // Verify fail-fast happens BEFORE resolve_and_pin: with loopback dialing disabled,
+        // an out-of-scope path must return PolicyDenied rather than reaching Dns pinning.
+        let no_loopback_path_policy =
+            ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], false)
+                .with_allow_paths(vec!["/api/v1".to_string()]);
+        let traversal_req = ReplayRequest {
+            method: "POST".to_string(),
+            url: format!("http://{addr}/api/v1/%2e%2e/admin"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        assert!(matches!(
+            run_race_burst(
+                &traversal_req,
+                2,
+                &no_loopback_path_policy,
+                &store,
+                None,
+                None
+            )
+            .await,
+            Err(ReplayError::PolicyDenied(_))
+        ));
+
+        let in_scope_blocked_dns_req = ReplayRequest {
+            method: "POST".to_string(),
+            url: format!("http://{addr}/api/v1/coupon"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        assert!(matches!(
+            run_race_burst(
+                &in_scope_blocked_dns_req,
+                2,
+                &no_loopback_path_policy,
+                &store,
+                None,
+                None
+            )
+            .await,
+            Err(ReplayError::Dns(_))
+        ));
+
+        // Positive control: an allowed path on the permitted loopback policy succeeds.
+        let allowed_req = ReplayRequest {
+            method: "POST".to_string(),
+            url: format!("http://{addr}/api/v1/coupon"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let report = run_race_burst(&allowed_req, 2, &policy, &store, None, None).await?;
+        assert_eq!(report.success_2xx_count, 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        srv.abort();
         Ok(())
     }
 

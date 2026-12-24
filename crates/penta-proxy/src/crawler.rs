@@ -302,6 +302,10 @@ pub async fn crawl_targets(
         if trimmed.is_empty() {
             continue;
         }
+        if !is_raw_url_in_scope(policy, trimmed) {
+            state.record_out_of_scope(trimmed);
+            continue;
+        }
         let Ok(mut parsed) = Url::parse(trimmed) else {
             state.record_out_of_scope(trimmed);
             continue;
@@ -618,6 +622,10 @@ impl<'a> CrawlState<'a> {
                 let next_depth = current_depth.saturating_add(1);
                 let mut candidates = Vec::new();
                 for raw_loc in locs {
+                    if !is_raw_redirect_target_in_scope(self.policy, &resp.final_url, &raw_loc) {
+                        self.record_out_of_scope(&raw_loc);
+                        continue;
+                    }
                     let Ok(mut loc_url) = resp.final_url.join(&raw_loc) else {
                         continue;
                     };
@@ -642,6 +650,12 @@ impl<'a> CrawlState<'a> {
 
     fn validate_redirect_target(&mut self, current_url: &Url, location: &str) -> Option<Url> {
         let trimmed_loc = location.lines().next().unwrap_or("").trim();
+        if trimmed_loc.is_empty()
+            || !is_raw_redirect_target_in_scope(self.policy, current_url, trimmed_loc)
+        {
+            self.record_out_of_scope(trimmed_loc);
+            return None;
+        }
         let Ok(mut next_url) = current_url.join(trimmed_loc) else {
             self.record_out_of_scope(trimmed_loc);
             return None;
@@ -1006,6 +1020,65 @@ fn is_url_in_scope(policy: &ScopePolicy, url: &Url) -> bool {
             policy.evaluate_url(url.as_str(), ActionRisk::Passive),
             PolicyDecision::Allow
         )
+}
+
+/// Evaluate a raw URL string against `ScopePolicy` BEFORE `Url::parse` normalizes dot segments,
+/// backslashes, or strips control characters.
+fn is_raw_url_in_scope(policy: &ScopePolicy, raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    is_http_scheme(parsed.scheme())
+        && matches!(
+            policy.evaluate_url(raw_url, ActionRisk::Passive),
+            PolicyDecision::Allow
+        )
+}
+
+/// Evaluate a raw relative or absolute redirect/sitemap reference against `ScopePolicy` BEFORE
+/// `Url::join` normalizes traversal sequences or strips control characters.
+fn is_raw_redirect_target_in_scope(policy: &ScopePolicy, base_url: &Url, raw_ref: &str) -> bool {
+    let candidate = if has_explicit_url_scheme(raw_ref) {
+        raw_ref.to_string()
+    } else if raw_ref.starts_with("//") {
+        format!("{}:{raw_ref}", base_url.scheme())
+    } else {
+        let Some(origin) = canonical_origin(base_url) else {
+            return false;
+        };
+        if raw_ref.starts_with('/') || raw_ref.starts_with('\\') {
+            format!("{origin}{raw_ref}")
+        } else if raw_ref.starts_with('?') || raw_ref.starts_with('#') {
+            format!("{origin}{}{raw_ref}", base_url.path())
+        } else {
+            let base_path = base_url.path();
+            let base_dir = match base_path.rfind('/') {
+                Some(pos) => &base_path[..=pos],
+                None => "/",
+            };
+            format!("{origin}{base_dir}{raw_ref}")
+        }
+    };
+    is_raw_url_in_scope(policy, &candidate)
+}
+
+fn has_explicit_url_scheme(raw_ref: &str) -> bool {
+    let bytes = raw_ref.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for &b in &bytes[1..] {
+        if b == b':' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+            return false;
+        }
+    }
+    false
 }
 
 fn canonical_origin(url: &Url) -> Option<String> {
@@ -2414,5 +2487,119 @@ mod tests {
         assert!(eps.contains(&"/custom/healthz".to_string()));
         assert!(!eps.contains(&"/api/should-not-match".to_string()));
         assert!(!eps.contains(&"/api/nope".to_string()));
+    }
+
+    #[tokio::test]
+    async fn live_loopback_crawler_enforces_path_scope_on_seeds_links_and_redirects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hit_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hits_clone = Arc::clone(&hit_paths);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    if let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let req_path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_string();
+                        hits.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(req_path.clone());
+
+                        let resp = match req_path.as_str() {
+                            "/api/v1/users" => {
+                                let body = concat!(
+                                    "<html><body>",
+                                    "<a href=\"/api/v1/items\">items</a>",
+                                    "<a href=\"/api/v1/%2e%2e/admin\">trav1</a>",
+                                    "<a href=\"/api/v1/%252e%252e/admin\">trav2</a>",
+                                    "<a href=\"/api/v1/..%2fadmin\">trav3</a>",
+                                    "<a href=\"/api/v10/users\">seg</a>",
+                                    "<a href=\"/api/v1/SECRET/keys\">case-deny</a>",
+                                    "<a href=\"/api/v1/redir\">redir</a>",
+                                    "</body></html>"
+                                );
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            "/api/v1/items" => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                    .to_string()
+                            }
+                            "/api/v1/redir" => {
+                                "HTTP/1.1 302 Found\r\nLocation: /api/v1/%2e%2e/admin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_string()
+                            }
+                            _ => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nreached"
+                                    .to_string()
+                            }
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true).with_path_rules(
+            vec!["/api/v1".to_string()],
+            vec!["/api/v1/secret".to_string()],
+        );
+        let crawler = Crawler::new(policy, CrawlConfig::default());
+        let report = crawler
+            .crawl([
+                format!("http://{addr}/api/v1/users"),
+                format!("http://{addr}/api/v1/%2e%2e/admin"),
+                format!("http://{addr}/api/v1/%252e%252e/admin"),
+            ])
+            .await?;
+
+        server.abort();
+
+        assert!(
+            report
+                .discovered_urls
+                .contains(&format!("http://{addr}/api/v1/users"))
+        );
+        assert!(
+            report
+                .discovered_urls
+                .contains(&format!("http://{addr}/api/v1/items"))
+        );
+        assert!(report.skipped_out_of_scope >= 4);
+
+        let recorded = hit_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(recorded.contains(&"/api/v1/users".to_string()));
+        assert!(recorded.contains(&"/api/v1/items".to_string()));
+        assert!(recorded.contains(&"/api/v1/redir".to_string()));
+        for path in &recorded {
+            assert!(
+                !path.to_ascii_lowercase().contains("admin")
+                    && !path.to_ascii_lowercase().contains("secret")
+                    && !path.starts_with("/api/v10")
+                    && path != "/robots.txt"
+                    && path != "/sitemap.xml",
+                "out-of-scope path unexpectedly hit loopback server: `{path}` (all hits: {recorded:?})"
+            );
+        }
+        Ok(())
     }
 }

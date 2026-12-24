@@ -21,8 +21,8 @@ use hyper::header::{HeaderName, HeaderValue};
 use penta_core::SessionCookieRecord;
 use penta_policy::{
     ActionRisk, AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, EgressPacer,
-    PinnedResolver, ScopePolicy, StatefulLeaseRegistry, evaluate_asset_intercept_rules,
-    validate_upstream_proxy_url,
+    PinnedResolver, PolicyDecision, ScopePolicy, StatefulLeaseRegistry,
+    evaluate_asset_intercept_rules, validate_upstream_proxy_url,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -708,6 +708,7 @@ where
 /// backward compatibility with existing proxy and replay callers.
 #[derive(Debug, Clone)]
 pub struct ProxyPipelineControls {
+    pub scope_policy: Option<ScopePolicy>,
     pub pacer: Option<Arc<EgressPacer>>,
     pub intercept_rules: Vec<AssetInterceptRule>,
     pub leases: Option<Arc<StatefulLeaseRegistry>>,
@@ -725,6 +726,7 @@ pub struct ProxyPipelineControls {
 impl Default for ProxyPipelineControls {
     fn default() -> Self {
         Self {
+            scope_policy: None,
             pacer: None,
             intercept_rules: Vec::new(),
             leases: None,
@@ -742,6 +744,14 @@ impl Default for ProxyPipelineControls {
 }
 
 impl ProxyPipelineControls {
+    /// Attach a [`ScopePolicy`] enforced fail-closed (including normalized URL path prefix
+    /// allow/deny rules) before and after outgoing request hooks.
+    #[must_use]
+    pub fn with_scope_policy(mut self, policy: ScopePolicy) -> Self {
+        self.scope_policy = Some(policy);
+        self
+    }
+
     #[must_use]
     pub fn with_pacer(mut self, pacer: Arc<EgressPacer>) -> Self {
         self.pacer = Some(pacer);
@@ -867,13 +877,30 @@ impl ProxyPipelineControls {
         }
     }
 
-    /// Apply per-origin identity User-Agent, scoped session cookies, and request hooks,
-    /// strictly validating hook-mutated method, origin-form path, and headers.
+    /// Enforce attached [`ScopePolicy`] (host, normalized path allow/deny prefixes, and HTTP
+    /// method risk) fail-closed before egress.
+    pub fn check_url_scope(&self, target_url: &str, method: &str) -> Result<(), String> {
+        let Some(ref policy) = self.scope_policy else {
+            return Ok(());
+        };
+        let risk = ActionRisk::from_http_method(method);
+        match policy.evaluate_url(target_url, risk) {
+            PolicyDecision::Allow => Ok(()),
+            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                Err(reason)
+            }
+        }
+    }
+
+    /// Apply scope enforcement, per-origin identity User-Agent, scoped session cookies, and
+    /// request hooks, strictly validating hook-mutated method, origin-form path, headers, and
+    /// post-hook URL path scope.
     pub fn prepare_outgoing_request(
         &self,
         target_url: &str,
         req: &mut HookHttpRequest,
     ) -> Result<(), String> {
+        self.check_url_scope(target_url, &req.method)?;
         apply_assessment_identity_ua(&mut req.headers, target_url, &self.identity_rules);
         if let Some(ref jar) = self.session_jar {
             jar.inject_cookie_header(target_url, &mut req.headers);
@@ -881,7 +908,12 @@ impl ProxyPipelineControls {
         if let Some(ref hook) = self.hooks {
             hook.on_request(req)?;
         }
-        validate_hook_request(req)
+        validate_hook_request(req)?;
+        if self.scope_policy.is_some() {
+            let final_url = rebuild_url_with_path(target_url, &req.path)?;
+            self.check_url_scope(&final_url, &req.method)?;
+        }
+        Ok(())
     }
 
     /// Run response hooks, validate mutated headers, and ingest `Set-Cookie` headers into
@@ -982,6 +1014,19 @@ impl ProxyPipelineControls {
             guard.ingest_exchange(exchange, policy);
         }
     }
+}
+
+fn rebuild_url_with_path(target_url: &str, path: &str) -> Result<String, String> {
+    let parsed = Url::parse(target_url).map_err(|e| format!("invalid target URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "target URL missing host".to_string())?;
+    let authority = match parsed.port() {
+        Some(p) if host.contains(':') && !host.starts_with('[') => format!("[{host}]:{p}"),
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    Ok(format!("{}://{authority}{path}", parsed.scheme()))
 }
 
 fn normalize_host_only(raw_host: &str) -> String {
@@ -1090,5 +1135,526 @@ mod tests {
             other.get("User-Agent").map(String::as_str),
             Some("curl/8.0")
         );
+    }
+
+    #[test]
+    fn scope_policy_json_and_yaml_backwards_compatibility_and_path_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Legacy JSON/YAML without path rule fields deserialize cleanly
+        let legacy_json =
+            r#"{"allow_hosts":["127.0.0.1:8080"],"deny_hosts":[],"allow_loopback_lab":true}"#;
+        let from_json: ScopePolicy = serde_json::from_str(legacy_json)?;
+        assert!(!from_json.has_path_rules());
+        assert_eq!(
+            from_json.evaluate_url("http://127.0.0.1:8080/anything", ActionRisk::Passive),
+            PolicyDecision::Allow
+        );
+        let reserialized = serde_json::to_string(&from_json)?;
+        assert!(!reserialized.contains("allow_paths"));
+        assert!(!reserialized.contains("deny_paths"));
+
+        let yaml_with_paths = "\
+allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallow_paths:\n  - /api/v1/\ndeny_paths:\n  - /api/v1/admin\n";
+        let from_yaml: ScopePolicy = serde_yaml_ng::from_str(yaml_with_paths)?;
+        assert!(from_yaml.has_path_rules());
+        assert_eq!(
+            from_yaml.evaluate_url("http://127.0.0.1:8080/api/v1/users", ActionRisk::Passive),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            from_yaml.evaluate_url(
+                "http://127.0.0.1:8080/api/v1/%2e%2e/admin",
+                ActionRisk::Passive
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            from_yaml.evaluate_url("http://127.0.0.1:8080/api/v1/ADMIN", ActionRisk::Passive),
+            PolicyDecision::Deny { .. }
+        ));
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct PathRewriteBypassHook {
+        target_path: String,
+    }
+
+    impl RequestResponseHook for PathRewriteBypassHook {
+        fn on_request(&self, req: &mut HookHttpRequest) -> Result<(), String> {
+            req.path = self.target_path.clone();
+            Ok(())
+        }
+
+        fn on_response(&self, _resp: &mut HookHttpResponse) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn live_loopback_proxy_repeater_and_intruder_enforce_path_scope_before_upstream()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use penta_core::{BlobStore, EventBus, WorkspaceStore};
+        use penta_policy::PaceConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::intruder::{IntruderConfig, IntruderMode, run_intruder_batch};
+        use crate::replay::{ReplayRequest, replay_with_pipeline};
+        use crate::{ProxyConfig, start_proxy_with_pipeline};
+
+        let hit_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hits_clone = Arc::clone(&hit_paths);
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+
+        let server_handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    if let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let req_path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_string();
+                        hits.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(req_path);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-path-scope-live-{nanos}"));
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+
+        let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true)
+            .with_path_rules(
+                vec!["/api/v1".to_string()],
+                vec!["/api/v1/admin".to_string()],
+            );
+        let pipeline = ProxyPipelineControls::default().with_scope_policy(policy.clone());
+
+        let running = start_proxy_with_pipeline(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                record_bodies: true,
+                max_body_bytes: 64 * 1024,
+            },
+            policy.clone(),
+            store.clone(),
+            blobs.clone(),
+            bus.clone(),
+            "path-scope-test",
+            pipeline.clone(),
+        )
+        .await?;
+
+        let send_via_proxy = |raw_req: String| {
+            let proxy_addr = running.addr;
+            async move {
+                let mut client = TcpStream::connect(proxy_addr).await?;
+                client.write_all(raw_req.as_bytes()).await?;
+                let mut out = Vec::new();
+                client.read_to_end(&mut out).await?;
+                Ok::<String, std::io::Error>(String::from_utf8_lossy(&out).into_owned())
+            }
+        };
+
+        // 1. Live Proxy: /api/v1/users is allowed and reaches loopback server
+        let allowed_resp = send_via_proxy(format!(
+            "GET http://{upstream_addr}/api/v1/users HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        ))
+        .await?;
+        assert!(
+            allowed_resp.contains("200 OK"),
+            "unexpected: {allowed_resp}"
+        );
+
+        // 2. Live Proxy: traversal, double-encoding, segment-boundary, and case-bypass denied BEFORE upstream dial
+        for blocked_path in [
+            "/api/v1/%2e%2e/admin",
+            "/api/v1/%252e%252e/admin",
+            "/api/v1/..%2fadmin",
+            "/api/v10/users",
+            "/api/v1/ADMIN/keys",
+        ] {
+            let resp = send_via_proxy(format!(
+                "GET http://{upstream_addr}{blocked_path} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+            ))
+            .await?;
+            assert!(
+                !resp.contains("200 OK"),
+                "proxy must hard-block `{blocked_path}`, got: {resp}"
+            );
+        }
+
+        // 3. Live Repeater (`replay_with_pipeline`): /api/v1/users allowed; /api/v1/%2e%2e/admin blocked
+        let ok_replay = replay_with_pipeline(
+            &ReplayRequest {
+                method: "GET".to_string(),
+                url: format!("http://{upstream_addr}/api/v1/users"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            },
+            &policy,
+            &store,
+            Some(&blobs),
+            Some(&bus),
+            &pipeline,
+        )
+        .await?;
+        assert_eq!(ok_replay.status_code, 200);
+
+        let blocked_replay = replay_with_pipeline(
+            &ReplayRequest {
+                method: "GET".to_string(),
+                url: format!("http://{upstream_addr}/api/v1/%2e%2e/admin"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            },
+            &policy,
+            &store,
+            Some(&blobs),
+            Some(&bus),
+            &pipeline,
+        )
+        .await;
+        assert!(blocked_replay.is_err());
+
+        // 4. Hook mutation bypass attempt: hook rewrites /api/v1/users -> /api/v1/%2e%2e/admin
+        let hook_pipeline = ProxyPipelineControls::default()
+            .with_scope_policy(policy.clone())
+            .with_hooks(Arc::new(PathRewriteBypassHook {
+                target_path: "/api/v1/%2e%2e/admin".to_string(),
+            }));
+        let hook_blocked = replay_with_pipeline(
+            &ReplayRequest {
+                method: "GET".to_string(),
+                url: format!("http://{upstream_addr}/api/v1/users"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            },
+            &policy,
+            &store,
+            Some(&blobs),
+            Some(&bus),
+            &hook_pipeline,
+        )
+        .await;
+        assert!(hook_blocked.is_err());
+
+        // 5. Live Intruder (`run_intruder_batch`): only in-scope payload hits loopback server
+        let pacer = EgressPacer::new(PaceConfig {
+            requests_per_second: 100.0,
+            burst: 100.0,
+        });
+        let intruder_cfg = IntruderConfig {
+            method: "GET".to_string(),
+            url_template: format!("http://{upstream_addr}/api/v1/§target§"),
+            headers: BTreeMap::new(),
+            body_template: String::new(),
+            mode: IntruderMode::Sniper,
+            payload_lists: vec![vec![
+                "users".to_string(),
+                "%2e%2e/admin".to_string(),
+                "%252e%252e/admin".to_string(),
+                "ADMIN".to_string(),
+            ]],
+            max_requests: 10,
+        };
+        let intruder_res = run_intruder_batch(
+            &intruder_cfg,
+            &policy,
+            &pacer,
+            &store,
+            Some(&blobs),
+            Some(&bus),
+        )
+        .await;
+        assert_eq!(intruder_res.total_sent, 1);
+        assert_eq!(intruder_res.rows.len(), 4);
+        assert_eq!(intruder_res.rows[0].status_code, Some(200));
+        assert!(intruder_res.rows[1].error.is_some());
+        assert!(intruder_res.rows[2].error.is_some());
+        assert!(intruder_res.rows[3].error.is_some());
+
+        // Verify loopback upstream NEVER received any blocked path
+        let recorded = hit_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "/api/v1/users".to_string(),
+                "/api/v1/users".to_string(),
+                "/api/v1/users".to_string(),
+            ]
+        );
+
+        running.shutdown();
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_proxy_websocket_and_replay_enforce_path_scope_without_pipeline_opt_in()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use penta_core::{BlobStore, EventBus, WorkspaceStore};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::replay::{ReplayError, ReplayRequest, replay_request};
+        use crate::rewrite::{RewriteAction, RewriteMatcher, RewritePhase, RewriteRule};
+        use crate::{ProxyConfig, start_proxy};
+
+        let hit_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hits_clone = Arc::clone(&hit_paths);
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+
+        let server_handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    if let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let req_path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_string();
+                        hits.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(req_path.clone());
+                        let response = if req_path == "/api/v1/ws" {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .as_slice()
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                .as_slice()
+                        };
+                        let _ = sock.write_all(response).await;
+                    }
+                });
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("penta-default-path-scope-{nanos}"));
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let bus = EventBus::new();
+
+        let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true)
+            .with_path_rules(
+                vec!["/api/v1".to_string()],
+                vec!["/api/v1/admin".to_string()],
+            );
+
+        // Default `start_proxy` without explicit `pipeline.with_scope_policy(...)`
+        let running = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                record_bodies: true,
+                max_body_bytes: 64 * 1024,
+            },
+            policy.clone(),
+            store.clone(),
+            blobs.clone(),
+            bus.clone(),
+            "default-path-scope-test",
+        )
+        .await?;
+
+        let send_via_proxy = |raw_req: String| {
+            let proxy_addr = running.addr;
+            async move {
+                let mut client = TcpStream::connect(proxy_addr).await?;
+                client.write_all(raw_req.as_bytes()).await?;
+                let mut out = Vec::new();
+                client.read_to_end(&mut out).await?;
+                Ok::<String, std::io::Error>(String::from_utf8_lossy(&out).into_owned())
+            }
+        };
+
+        // 1. Default `start_proxy`: /api/v1/users allowed; traversal/matrix/deny paths blocked with 403
+        let ok_proxy = send_via_proxy(format!(
+            "GET http://{upstream_addr}/api/v1/users HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        ))
+        .await?;
+        assert!(ok_proxy.contains("200 OK"), "unexpected: {ok_proxy}");
+
+        for blocked_path in [
+            "/api/v1/%2e%2e/admin",
+            "/api/v1/;foo/admin",
+            "/api/v1/..%3f/admin",
+            "/api/v1/admin",
+        ] {
+            let resp = send_via_proxy(format!(
+                "GET http://{upstream_addr}{blocked_path} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+            ))
+            .await?;
+            assert!(
+                resp.contains("403 Forbidden"),
+                "default proxy must return 403 Forbidden for `{blocked_path}`, got: {resp}"
+            );
+        }
+
+        let send_upgrade_via_proxy = |raw_req: String| {
+            let proxy_addr = running.addr;
+            async move {
+                let mut client = TcpStream::connect(proxy_addr).await?;
+                client.write_all(raw_req.as_bytes()).await?;
+                let mut out = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while !out.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tokio::time::timeout_at(deadline, client.read(&mut tmp)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => out.extend_from_slice(&tmp[..n]),
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out reading upgrade response headers",
+                            ));
+                        }
+                    }
+                }
+                Ok::<String, std::io::Error>(String::from_utf8_lossy(&out).into_owned())
+            }
+        };
+
+        // 2. WebSocket upgrade: blocked path returns 403 before upstream dial; allowed path reaches upstream
+        for blocked_ws_path in ["/api/v1/%2e%2e/admin", "/api/v1/admin"] {
+            let ws_blocked = send_upgrade_via_proxy(format!(
+                "GET http://{upstream_addr}{blocked_ws_path} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            ))
+            .await?;
+            assert!(
+                ws_blocked.contains("403 Forbidden"),
+                "websocket upgrade must return 403 Forbidden for `{blocked_ws_path}`, got: {ws_blocked}"
+            );
+        }
+
+        let ws_allowed = send_upgrade_via_proxy(format!(
+            "GET http://{upstream_addr}/api/v1/ws HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        ))
+        .await?;
+        assert!(
+            ws_allowed.contains("200 OK"),
+            "in-scope websocket upgrade should reach upstream, got: {ws_allowed}"
+        );
+
+        // 3. Rewrite rule redirecting /api/v1/users -> /api/v1/admin must be blocked post-mutation
+        running.rewrite.upsert_rule(RewriteRule {
+            id: "redirect-admin".to_string(),
+            name: "Attempt path escape".to_string(),
+            enabled: true,
+            priority: 1,
+            phase: RewritePhase::Request,
+            matcher: RewriteMatcher::default(),
+            actions: vec![RewriteAction::ReplacePathRegex {
+                pattern: "/api/v1/users".to_string(),
+                replacement: "/api/v1/admin".to_string(),
+            }],
+        })?;
+        let rewrite_blocked = send_via_proxy(format!(
+            "GET http://{upstream_addr}/api/v1/users HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+        ))
+        .await?;
+        assert!(
+            rewrite_blocked.contains("403 Forbidden"),
+            "rewrite path escape must return 403 Forbidden, got: {rewrite_blocked}"
+        );
+
+        // 4. Default `replay_request` (without pipeline): /api/v1/users allowed; disallowed paths denied
+        let ok_replay = replay_request(
+            &ReplayRequest {
+                method: "GET".to_string(),
+                url: format!("http://{upstream_addr}/api/v1/users"),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            },
+            &policy,
+            &store,
+            Some(&blobs),
+            Some(&bus),
+        )
+        .await?;
+        assert_eq!(ok_replay.status_code, 200);
+
+        for blocked_path in [
+            "/api/v1/%2e%2e/admin",
+            "/api/v1/;foo/admin",
+            "/api/v1/..%23/admin",
+            "/api/v1/admin",
+        ] {
+            let blocked = replay_request(
+                &ReplayRequest {
+                    method: "GET".to_string(),
+                    url: format!("http://{upstream_addr}{blocked_path}"),
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                },
+                &policy,
+                &store,
+                Some(&blobs),
+                Some(&bus),
+            )
+            .await;
+            assert!(
+                matches!(blocked, Err(ReplayError::PolicyDenied(_))),
+                "default replay_request must return PolicyDenied for `{blocked_path}`, got: {blocked:?}"
+            );
+        }
+
+        // Verify loopback upstream ONLY ever received the 3 allowed requests (0 blocked hits)
+        let recorded = hit_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "/api/v1/users".to_string(),
+                "/api/v1/ws".to_string(),
+                "/api/v1/users".to_string(),
+            ]
+        );
+
+        running.shutdown();
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
