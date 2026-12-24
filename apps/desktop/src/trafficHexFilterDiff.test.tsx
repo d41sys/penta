@@ -1,14 +1,33 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  bindTrafficKeyboardShortcuts,
+  buildTrafficGridTemplate,
+  computeExchangeResponseBytes,
   computeJsonRoleFieldDiff,
+  DEFAULT_TRAFFIC_COLUMN_VISIBILITY,
+  extractExchangeTimingLabel,
+  filterExchangesByColorTag,
   formatHexDump,
+  formatTrafficBytes,
   HttpMessageView,
+  isActiveRequestColorTag,
   JsonRoleDiffSummary,
+  loadRequestColorTags,
+  loadTrafficColumnVisibility,
   MAX_HEX_DUMP_BYTES,
+  MAX_PERSISTED_COLOR_TAGS,
   MAX_ROLE_DIFF_DEPTH,
   MAX_ROLE_DIFF_NODES,
+  REQUEST_COLOR_TAGS,
+  REQUEST_COLOR_TAGS_STORAGE_KEY,
   resolveHistoryFilterShortcut,
+  resolveTrafficKeyboardAction,
+  saveRequestColorTags,
+  saveTrafficColumnVisibility,
+  setRequestColorTagInMap,
+  TRAFFIC_COLUMNS,
+  TRAFFIC_COLUMNS_STORAGE_KEY,
   TrafficPane,
 } from "./components/TrafficPane";
 import { getI18nDictionary, getSupportedI18nKeys, tr } from "./lib/i18n";
@@ -365,5 +384,462 @@ describe("TrafficPane rendering, XSS safety, and EN/VI i18n parity (#179)", () =
       expect(enDict[key]?.trim().length, `missing EN key ${key}`).toBeGreaterThan(0);
       expect(viDict[key]?.trim().length, `missing VI key ${key}`).toBeGreaterThan(0);
     }
+  });
+});
+
+function createMemoryStorage(): Storage {
+  const backing = new Map<string, string>();
+  return {
+    get length() {
+      return backing.size;
+    },
+    clear() {
+      backing.clear();
+    },
+    getItem(key: string) {
+      return backing.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(backing.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      backing.delete(key);
+    },
+    setItem(key: string, value: string) {
+      backing.set(key, value);
+    },
+  };
+}
+
+describe("S1-4 — Toggleable Traffic Columns & Persisted Request Color Tags (caido#372, #1552)", () => {
+  const originalWindow = globalThis.window;
+
+  afterEach(() => {
+    if (originalWindow === undefined) {
+      Reflect.deleteProperty(globalThis, "window");
+    } else {
+      Object.defineProperty(globalThis, "window", {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  const baseProps = {
+    exchanges: LAB_SAMPLE_TRAFFIC,
+    pendingIntercepts: [],
+    rewriteRules: [],
+    wsFrames: [],
+    interceptEnabled: false,
+    defaultTargetUrl: "http://127.0.0.1:3000",
+    spinnerStyle: "orbit" as const,
+    repeaterSeed: null,
+    onConsumeRepeaterSeed: () => {},
+    onOpenInRepeater: () => {},
+    onToggleIntercept: () => {},
+    onResolveIntercept: () => {},
+    onUpsertRewriteRule: () => {},
+    onDeleteRewriteRule: () => {},
+    onRefreshTraffic: () => {},
+  };
+
+  it("persists column visibility in localStorage with safe JSON fallback and builds aligned CSS grid tracks", () => {
+    const storage = createMemoryStorage();
+    expect(loadTrafficColumnVisibility(storage)).toEqual(DEFAULT_TRAFFIC_COLUMN_VISIBILITY);
+
+    const customized = {
+      ...DEFAULT_TRAFFIC_COLUMN_VISIBILITY,
+      host: false,
+      size: false,
+      time: true,
+    };
+    saveTrafficColumnVisibility(customized, storage);
+    expect(loadTrafficColumnVisibility(storage)).toEqual(customized);
+
+    const grid = buildTrafficGridTemplate(customized);
+    expect(grid.startsWith("52px ")).toBe(true);
+    expect(grid).toContain("68px"); // Time enabled
+    expect(grid).not.toContain("72px"); // Size disabled
+
+    // Malformed JSON and hostile shapes safely fall back to defaults
+    storage.setItem(TRAFFIC_COLUMNS_STORAGE_KEY, "{broken-json");
+    expect(loadTrafficColumnVisibility(storage)).toEqual(DEFAULT_TRAFFIC_COLUMN_VISIBILITY);
+
+    storage.setItem(TRAFFIC_COLUMNS_STORAGE_KEY, JSON.stringify(["not", "an", "object"]));
+    expect(loadTrafficColumnVisibility(storage)).toEqual(DEFAULT_TRAFFIC_COLUMN_VISIBILITY);
+
+    storage.setItem(
+      TRAFFIC_COLUMNS_STORAGE_KEY,
+      JSON.stringify({ method: "yes", time: true, __proto__: { polluted: true } }),
+    );
+    expect(loadTrafficColumnVisibility(storage)).toEqual({
+      ...DEFAULT_TRAFFIC_COLUMN_VISIBILITY,
+      time: true,
+    });
+  });
+
+  it("persists bounded request color tags, filters exchanges by tag, and survives corrupt storage", () => {
+    expect(REQUEST_COLOR_TAGS.map((t) => t.value)).toEqual([
+      "none",
+      "red",
+      "amber",
+      "green",
+      "blue",
+      "purple",
+    ]);
+    expect(isActiveRequestColorTag("red")).toBe(true);
+    expect(isActiveRequestColorTag("none")).toBe(false);
+    expect(isActiveRequestColorTag("neon-pink")).toBe(false);
+
+    const storage = createMemoryStorage();
+    let tags = setRequestColorTagInMap({}, 1, "red");
+    tags = setRequestColorTagInMap(tags, 2, "amber");
+    tags = setRequestColorTagInMap(tags, 3, "purple");
+    saveRequestColorTags(tags, storage);
+
+    const reloaded = loadRequestColorTags(storage);
+    expect(reloaded).toEqual({ 1: "red", 2: "amber", 3: "purple" });
+
+    // Clearing a tag with "none" removes it cleanly
+    const cleared = setRequestColorTagInMap(reloaded, 2, "none");
+    saveRequestColorTags(cleared, storage);
+    expect(loadRequestColorTags(storage)).toEqual({ 1: "red", 3: "purple" });
+
+    // Tag filtering supports all, tagged, and specific semantic colors
+    const sample = LAB_SAMPLE_TRAFFIC.slice(0, 3);
+    const taggedMap = {
+      [sample[0]?.id ?? 1]: "red" as const,
+      [sample[2]?.id ?? 3]: "blue" as const,
+    };
+    expect(filterExchangesByColorTag(sample, taggedMap, "all")).toHaveLength(sample.length);
+    expect(filterExchangesByColorTag(sample, taggedMap, "tagged").map((e) => e.id)).toEqual([
+      sample[0]?.id,
+      sample[2]?.id,
+    ]);
+    expect(filterExchangesByColorTag(sample, taggedMap, "red").map((e) => e.id)).toEqual([
+      sample[0]?.id,
+    ]);
+    expect(filterExchangesByColorTag(sample, taggedMap, "green")).toEqual([]);
+
+    // Bounded storage drops oldest entries deterministically
+    expect(MAX_PERSISTED_COLOR_TAGS).toBe(2_000);
+    let bounded: Record<number, "red" | "amber" | "green" | "blue" | "purple"> = {};
+    for (let id = 1; id <= 5; id += 1) {
+      bounded = setRequestColorTagInMap(bounded, id, "green", 3);
+    }
+    expect(Object.keys(bounded).map(Number)).toEqual([3, 4, 5]);
+    saveRequestColorTags(bounded, storage, 3);
+    expect(loadRequestColorTags(storage, 3)).toEqual({ 3: "green", 4: "green", 5: "green" });
+
+    // Safe fallback on corrupt JSON and invalid entries
+    storage.setItem(REQUEST_COLOR_TAGS_STORAGE_KEY, "{not-valid");
+    expect(loadRequestColorTags(storage)).toEqual({});
+    storage.setItem(
+      REQUEST_COLOR_TAGS_STORAGE_KEY,
+      JSON.stringify({
+        entries: [
+          [10, "blue"],
+          [-5, "red"],
+          [11, "invalid"],
+          ["bad", "green"],
+        ],
+      }),
+    );
+    expect(loadRequestColorTags(storage)).toEqual({ 10: "blue" });
+  });
+
+  it("formats response bytes and extracts timing headers cleanly", () => {
+    expect(formatTrafficBytes(0)).toBe("0 B");
+    expect(formatTrafficBytes(512)).toBe("512 B");
+    expect(formatTrafficBytes(2_048)).toBe("2.0 KB");
+    expect(formatTrafficBytes(2 * 1024 * 1024)).toBe("2.00 MB");
+
+    expect(
+      computeExchangeResponseBytes({ responseRaw: 'HTTP/1.1 200 OK\n\n{"ok":true}' }),
+    ).toBeGreaterThan(0);
+    expect(extractExchangeTimingLabel("HTTP/1.1 200 OK\nX-Response-Time: 18ms\n\nok")).toBe("18ms");
+    expect(extractExchangeTimingLabel("HTTP/1.1 200 OK\nServer-Timing: app;dur=42.6\n\nok")).toBe(
+      "43 ms",
+    );
+    expect(extractExchangeTimingLabel("HTTP/1.1 200 OK\n\nok")).toBe("—");
+  });
+
+  it("rehydrates persisted column toggles and request color tags across TrafficPane remount", () => {
+    const storage = createMemoryStorage();
+    saveTrafficColumnVisibility(
+      { ...DEFAULT_TRAFFIC_COLUMN_VISIBILITY, host: false, time: true },
+      storage,
+    );
+    const firstId = LAB_SAMPLE_TRAFFIC[0]?.id ?? 1;
+    saveRequestColorTags({ [firstId]: "purple" }, storage);
+
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
+
+    // First mount reads persisted columns and color tags
+    const firstMountHtml = renderToStaticMarkup(
+      <TrafficPane {...baseProps} section="history" initialColumnsMenuOpen />,
+    );
+    expect(firstMountHtml).toContain(`Columns (6/${TRAFFIC_COLUMNS.length})`);
+    expect(firstMountHtml).toContain('aria-label="Traffic history columns"');
+    expect(firstMountHtml).toContain('role="menuitemcheckbox"');
+    expect(firstMountHtml).toContain("<span>Time</span>");
+    expect(firstMountHtml).toContain(`aria-label="Tag request #${firstId} Purple"`);
+    expect(firstMountHtml).toContain('aria-label="Filter purple tagged requests"');
+
+    // Remount with tagFilter="purple" keeps only matching tagged exchange selected
+    const remountHtml = renderToStaticMarkup(
+      <TrafficPane {...baseProps} section="history" initialTagFilter="purple" />,
+    );
+    expect(remountHtml).toContain(`#${firstId}`);
+    expect(remountHtml).toContain('aria-label="Filter purple tagged requests" aria-pressed="true"');
+  });
+});
+
+function createFakeKeyWindow() {
+  const listeners = new Set<EventListenerOrEventListenerObject>();
+  const target: Pick<Window, "addEventListener" | "removeEventListener"> = {
+    addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+      if (type === "keydown") {
+        listeners.add(listener);
+      }
+    },
+    removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+      if (type === "keydown") {
+        listeners.delete(listener);
+      }
+    },
+  };
+  const dispatchKeyDown = (init: {
+    key: string;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    shiftKey?: boolean;
+    defaultPrevented?: boolean;
+    target?: unknown;
+  }) => {
+    let prevented = Boolean(init.defaultPrevented);
+    const preventDefault = vi.fn(() => {
+      prevented = true;
+    });
+    const event = {
+      key: init.key,
+      metaKey: Boolean(init.metaKey),
+      ctrlKey: Boolean(init.ctrlKey),
+      altKey: Boolean(init.altKey),
+      shiftKey: Boolean(init.shiftKey),
+      target: init.target ?? { tagName: "DIV", isContentEditable: false },
+      get defaultPrevented() {
+        return prevented;
+      },
+      preventDefault,
+    } as unknown as KeyboardEvent;
+    for (const listener of [...listeners]) {
+      if (typeof listener === "function") {
+        listener(event);
+      } else {
+        listener.handleEvent(event);
+      }
+    }
+    return { preventDefault, defaultPrevented: prevented };
+  };
+  return {
+    target,
+    dispatchKeyDown,
+    listenerCount: () => listeners.size,
+  };
+}
+
+describe("S1-4 — TrafficPane Active-Pane & Overlay Shortcut Gating", () => {
+  const baseProps = {
+    exchanges: LAB_SAMPLE_TRAFFIC,
+    pendingIntercepts: [],
+    rewriteRules: [],
+    wsFrames: [],
+    interceptEnabled: false,
+    defaultTargetUrl: "http://127.0.0.1:3000",
+    spinnerStyle: "orbit" as const,
+    repeaterSeed: null,
+    onConsumeRepeaterSeed: () => {},
+    onOpenInRepeater: () => {},
+    onToggleIntercept: () => {},
+    onResolveIntercept: () => {},
+    onUpsertRewriteRule: () => {},
+    onDeleteRewriteRule: () => {},
+    onRefreshTraffic: () => {},
+  };
+
+  it("skips window keydown binding and fires zero shortcuts when TrafficPane is inactive (isActive={false})", () => {
+    for (const section of ["history", "repeater", "intercept"] as const) {
+      const html = renderToStaticMarkup(
+        <TrafficPane {...baseProps} section={section} isActive={false} />,
+      );
+      expect(html.length).toBeGreaterThan(0);
+
+      const fakeWin = createFakeKeyWindow();
+      const callbacks = {
+        onFocusFilter: vi.fn(),
+        onCloseColumnsMenu: vi.fn(),
+        onClearFilter: vi.fn(),
+        onNavNext: vi.fn(),
+        onNavPrev: vi.fn(),
+        onSendToRepeater: vi.fn(),
+        onExecuteRepeater: vi.fn(),
+        onExecuteIntercept: vi.fn(),
+      };
+
+      const cleanup = bindTrafficKeyboardShortcuts(fakeWin.target, {
+        isActive: false,
+        section,
+        hasActiveFilter: true,
+        columnsMenuOpen: false,
+        isFilterInputFocused: () => false,
+        hasSelection: true,
+        canExecuteRepeater: true,
+        canExecuteIntercept: true,
+        ...callbacks,
+      });
+
+      expect(fakeWin.listenerCount()).toBe(0);
+
+      const chords = [
+        { key: "Enter", metaKey: true },
+        { key: "r", metaKey: true },
+        { key: "f", metaKey: true },
+        { key: "j" },
+        { key: "k" },
+        { key: "Escape" },
+      ];
+
+      for (const chord of chords) {
+        const result = fakeWin.dispatchKeyDown(chord);
+        expect(result.preventDefault).not.toHaveBeenCalled();
+        expect(
+          resolveTrafficKeyboardAction(chord, {
+            section,
+            isActive: false,
+            hasActiveFilter: true,
+            columnsMenuOpen: false,
+            isFilterInputFocused: false,
+            hasSelection: true,
+            canExecuteRepeater: true,
+            canExecuteIntercept: true,
+          }),
+        ).toEqual({ kind: "none" });
+      }
+
+      for (const fn of Object.values(callbacks)) {
+        expect(fn).not.toHaveBeenCalled();
+      }
+      cleanup();
+    }
+  });
+
+  it("ignores defaultPrevented Esc from an app overlay to preserve search and tag filters, while active unprevented shortcuts fire normally", () => {
+    const fakeWin = createFakeKeyWindow();
+    let activeSearchQuery = "invoice";
+    let activeTagFilter: "all" | "red" = "red";
+
+    const callbacks = {
+      onFocusFilter: vi.fn(),
+      onCloseColumnsMenu: vi.fn(),
+      onClearFilter: vi.fn(() => {
+        activeSearchQuery = "";
+        activeTagFilter = "all";
+      }),
+      onNavNext: vi.fn(),
+      onNavPrev: vi.fn(),
+      onSendToRepeater: vi.fn(),
+      onExecuteRepeater: vi.fn(),
+      onExecuteIntercept: vi.fn(),
+    };
+
+    const cleanupHistory = bindTrafficKeyboardShortcuts(fakeWin.target, {
+      isActive: true,
+      section: "history",
+      hasActiveFilter: true,
+      columnsMenuOpen: false,
+      isFilterInputFocused: () => false,
+      hasSelection: true,
+      canExecuteRepeater: false,
+      canExecuteIntercept: false,
+      ...callbacks,
+    });
+
+    expect(fakeWin.listenerCount()).toBe(1);
+
+    // Overlay already handled Esc and called preventDefault() -> filters must remain intact
+    const handledEsc = fakeWin.dispatchKeyDown({ key: "Escape", defaultPrevented: true });
+    expect(handledEsc.preventDefault).not.toHaveBeenCalled();
+    expect(callbacks.onClearFilter).not.toHaveBeenCalled();
+    expect(activeSearchQuery).toBe("invoice");
+    expect(activeTagFilter).toBe("red");
+    expect(
+      resolveTrafficKeyboardAction(
+        { key: "Escape", defaultPrevented: true },
+        { section: "history", isActive: true, hasActiveFilter: true, hasSelection: true },
+      ),
+    ).toEqual({ kind: "none" });
+
+    // Unprevented shortcuts on active history pane execute as expected
+    fakeWin.dispatchKeyDown({ key: "j" });
+    fakeWin.dispatchKeyDown({ key: "k" });
+    fakeWin.dispatchKeyDown({ key: "f", metaKey: true });
+    fakeWin.dispatchKeyDown({ key: "r", metaKey: true });
+    expect(callbacks.onNavNext).toHaveBeenCalledTimes(1);
+    expect(callbacks.onNavPrev).toHaveBeenCalledTimes(1);
+    expect(callbacks.onFocusFilter).toHaveBeenCalledTimes(1);
+    expect(callbacks.onSendToRepeater).toHaveBeenCalledTimes(1);
+
+    // Unprevented Esc clears active search and tag filters
+    const plainEsc = fakeWin.dispatchKeyDown({ key: "Escape", defaultPrevented: false });
+    expect(plainEsc.preventDefault).toHaveBeenCalledTimes(1);
+    expect(callbacks.onClearFilter).toHaveBeenCalledTimes(1);
+    expect(activeSearchQuery).toBe("");
+    expect(activeTagFilter).toBe("all");
+
+    cleanupHistory();
+    expect(fakeWin.listenerCount()).toBe(0);
+
+    // Active repeater and intercept panes fire Cmd+Enter only when active and unprevented
+    const cleanupRepeater = bindTrafficKeyboardShortcuts(fakeWin.target, {
+      isActive: true,
+      section: "repeater",
+      hasActiveFilter: false,
+      columnsMenuOpen: false,
+      isFilterInputFocused: () => false,
+      hasSelection: false,
+      canExecuteRepeater: true,
+      canExecuteIntercept: false,
+      ...callbacks,
+    });
+    fakeWin.dispatchKeyDown({ key: "Enter", metaKey: true, defaultPrevented: true });
+    expect(callbacks.onExecuteRepeater).not.toHaveBeenCalled();
+    fakeWin.dispatchKeyDown({ key: "Enter", metaKey: true });
+    expect(callbacks.onExecuteRepeater).toHaveBeenCalledTimes(1);
+    cleanupRepeater();
+
+    const cleanupIntercept = bindTrafficKeyboardShortcuts(fakeWin.target, {
+      isActive: true,
+      section: "intercept",
+      hasActiveFilter: false,
+      columnsMenuOpen: false,
+      isFilterInputFocused: () => false,
+      hasSelection: false,
+      canExecuteRepeater: false,
+      canExecuteIntercept: true,
+      ...callbacks,
+    });
+    fakeWin.dispatchKeyDown({ key: "Enter", metaKey: true, defaultPrevented: true });
+    expect(callbacks.onExecuteIntercept).not.toHaveBeenCalled();
+    fakeWin.dispatchKeyDown({ key: "Enter", metaKey: true });
+    expect(callbacks.onExecuteIntercept).toHaveBeenCalledTimes(1);
+    cleanupIntercept();
+    expect(fakeWin.listenerCount()).toBe(0);
   });
 });
