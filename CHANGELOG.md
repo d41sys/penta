@@ -17,6 +17,9 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A blind finding of the active scan names the request that carried the payload, and keeps it. Before, it kept no request.
 - An agent's reports over MCP are kept apart by endpoint, parameter and source line. Before, two of one CWE on one host, or in one file, became one finding. `record_finding` takes a `parameter`, and a report that joins an existing finding returns that finding's title and place. Findings already stored are not changed, so a bug reported before and after the upgrade appears once more.
 - An exported report no longer merges findings that have no fingerprint and name only a host.
+- The Coverage ledger keeps every imported row. ffuf results of one host no longer replace another's, and a SARIF row belongs to the tool and what it scanned, which the row names. The first import after the upgrade adds rows beside the old ones of the same target.
+- A SARIF run that failed, logged an error, or does not say it ran is Needs follow-up with the reason, not No issue found; one that failed after finding something is marked partial. An import that stopped at Penta's limit of 2,000 records says so in its rows.
+- Recording coverage by hand needs a note. An empty one was stored as "Verified manually".
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
 
 ## 0.1.0 - Unreleased

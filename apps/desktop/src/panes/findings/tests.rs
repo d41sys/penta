@@ -765,6 +765,21 @@ fn coverage_entry_validation_enforces_canonical_outcomes() {
         String::new(),
     );
     assert!(empty_surface.is_err());
+
+    // No outcome is recorded without saying how it was tested.
+    for outcome in agent::CANONICAL_COVERAGE_OUTCOMES {
+        for note in ["", "  \n"] {
+            let entry = validate_coverage_entry(
+                "cov-4".into(),
+                "/api/orders".into(),
+                "IDOR".into(),
+                outcome,
+                String::new(),
+                note.into(),
+            );
+            assert!(entry.is_err(), "{outcome}");
+        }
+    }
 }
 
 #[test]

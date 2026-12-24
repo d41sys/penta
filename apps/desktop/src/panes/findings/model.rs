@@ -1149,6 +1149,9 @@ pub fn validate_coverage_entry(
     if surface.trim().is_empty() {
         return Err("coverage surface must not be empty".to_string());
     }
+    if reason.trim().is_empty() {
+        return Err("Say in the note how it was tested.".to_string());
+    }
     let risk_area = if risk_area.trim().is_empty() {
         "General".to_string()
     } else {
