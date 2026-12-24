@@ -74,6 +74,141 @@ fn build_valid_tar_gz(
     Ok(out)
 }
 
+/// A tier 1 bundle staged in a workspace, and its manifest with the program's https address
+/// (the only kind a manifest may name) replaced by the loopback `url` serving it.
+fn staged_tier1(
+    ws: &Path,
+    url: &str,
+    sha256: &str,
+) -> Result<
+    (
+        plugins::installer::IncomingInstall,
+        plugins::PluginManifest,
+        plugins::PluginManifest,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let bundle = ws.join("bundle");
+    fs::create_dir_all(&bundle)?;
+    fs::write(bundle.join("GUIDE.md"), "# Guide\n")?;
+    fs::write(
+        bundle.join("plugin.yaml"),
+        format!(
+            "apiVersion: penta/v1\nid: mock-tool\nname: Mock\nversion: 1.0.0\nsummary: A tool.\nlicense: MIT\nrisk: passive\nguide: GUIDE.md\nruntime:\n  tier: 1\n  network: none\n  binary:\n    entrypoint: mock-tool\n    artifacts:\n      {}:\n        url: https://example.com/mock-tool\n        sha256: \"{sha256}\"\nactions:\n  - name: scan\n    description: Scan.\n    risk: passive\n    args_template: []\n",
+            plugins::current_platform_key()
+        ),
+    )?;
+    let incoming = plugins::installer::stage_install(ws)?;
+    let manifest = plugins::installer::stage_bundle_files(&incoming, &bundle)?;
+    let mut served = manifest.clone();
+    for artifact in served
+        .runtime
+        .binary
+        .iter_mut()
+        .flat_map(|b| b.artifacts.values_mut())
+    {
+        artifact.url = url.to_string();
+    }
+    Ok((incoming, manifest, served))
+}
+
+/// Folders under `<ws>/plugins`, staging ones included.
+fn plugin_folders(ws: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(ws.join("plugins"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn an_install_publishes_the_program_its_manifest_pins()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut archive = Vec::new();
+    {
+        let mut tb = tar::Builder::new(GzEncoder::new(&mut archive, Compression::default()));
+        for (path, mode) in [
+            ("tool-1.0/bin/mock-tool", 0o755),
+            ("tool-1.0/bin/helper", 0o755),
+            ("tool-1.0/README.md", 0o644),
+        ] {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(2);
+            hdr.set_mode(mode);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, path, &b"hi"[..])?;
+        }
+        tb.finish()?;
+    }
+    let sha256 = sha256_hex(&archive);
+    let (addr, server) = spawn_single_response_server(archive, "application/gzip", None).await?;
+    let temp = EphemeralPluginDir::create(&std::env::temp_dir(), "fetch-program")?;
+    let ws = fs::canonicalize(temp.path())?;
+    // `.gzip` is how YARA-X names its tar archives.
+    let (mut incoming, manifest, served) =
+        staged_tier1(&ws, &format!("http://{addr}/mock-tool.gzip"), &sha256)?;
+    let check = unsigned(&sha256).check;
+    let loopback = ArtifactDownloadPolicy::allowing_loopback();
+    plugins::installer::fetch_program(&ws, &mut incoming, &served, check, loopback).await?;
+    let dir = plugins::installer::finalize_install(&ws, &incoming, &manifest, false, check)?;
+    let _ = server.await;
+
+    let program = plugins::installed_program(&dir, &manifest).ok_or("no program")?;
+    assert_eq!(fs::read(&program)?, b"hi");
+    let mode = |name: &str| -> std::io::Result<u32> {
+        let file = dir.join("program/tool-1.0").join(name);
+        Ok(fs::metadata(file)?.permissions().mode() & 0o111)
+    };
+    assert_ne!(mode("bin/mock-tool")?, 0);
+    assert_ne!(mode("bin/helper")?, 0, "a program its entrypoint starts");
+    assert_eq!(mode("README.md")?, 0);
+    assert_eq!(plugin_folders(&ws), ["mock-tool"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_program_with_other_bytes_or_a_refused_bundle_installs_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = EphemeralPluginDir::create(&std::env::temp_dir(), "fetch-program-bad")?;
+    let ws = fs::canonicalize(temp.path())?;
+    let loopback = ArtifactDownloadPolicy::allowing_loopback();
+    let pinned = sha256_hex(b"the pinned program");
+    let (addr, server) =
+        spawn_single_response_server(b"other bytes".to_vec(), "application/octet-stream", None)
+            .await?;
+    let url = format!("http://{addr}/mock-tool");
+
+    // Unsigned and not allowed: refused before anything is fetched.
+    let (mut incoming, _, served) = staged_tier1(&ws, &url, &pinned)?;
+    let allow = unsigned(&pinned).check;
+    let refuse = plugins::ProvenanceCheck {
+        trust: allow.trust,
+        unsigned: plugins::Unsigned::Refuse,
+    };
+    let refused =
+        plugins::installer::fetch_program(&ws, &mut incoming, &served, refuse, loopback).await;
+    assert!(
+        matches!(refused, Err(InstallError::Provenance(_))),
+        "{refused:?}"
+    );
+    assert!(
+        !server.is_finished(),
+        "the refused bundle was still fetched"
+    );
+
+    let wrong =
+        plugins::installer::fetch_program(&ws, &mut incoming, &served, allow, loopback).await;
+    assert!(matches!(wrong, Err(InstallError::Checksum(_))), "{wrong:?}");
+    let _ = server.await;
+    plugins::installer::discard_incoming(&ws, &incoming);
+    assert!(plugin_folders(&ws).is_empty());
+    Ok(())
+}
+
 fn build_zip_with_zip_slip() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut buf = Cursor::new(Vec::new());
     {
@@ -590,7 +725,7 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
 
     let registry = PluginRegistry::load(&registry_path)?;
     validate_registry_digests(&registry)?;
-    assert_eq!(registry.plugins.len(), 36);
+    assert_eq!(registry.plugins.len(), 35);
     assert_eq!(registry.plugins_in_suite("infra-ad-cloud").len(), 5);
 
     // Preserve single-match tech suggestions across existing suites.
@@ -734,9 +869,9 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
             .as_ref()
             .ok_or_else(|| format!("plugin '{plugin_id}' missing runtime.container"))?;
         assert!(
-            container
-                .image
-                .starts_with(&format!("ghcr.io/penta-plugins/{plugin_id}@sha256:"))
+            !container.image.starts_with("ghcr.io/penta-plugins/"),
+            "'{plugin_id}' pins an image nobody can pull: {}",
+            container.image
         );
         validate_oci_image_digest(&container.image)?;
         let (_, digest) = container
@@ -863,7 +998,7 @@ fn track7_policy_as_code_plugins_pass_conformance_digests_sandbox_and_passive_lo
         "plugin collection conformance failed: registry_issues={:?}",
         collection.registry_issues
     );
-    assert_eq!(collection.plugin_reports.len(), 36);
+    assert_eq!(collection.plugin_reports.len(), 35);
     assert!(collection.duplicate_ids.is_empty());
     assert!(collection.registry_issues.is_empty());
 

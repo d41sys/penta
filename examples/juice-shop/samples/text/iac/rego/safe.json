@@ -1,0 +1,8 @@
+{
+  "buckets": [
+    {
+      "name": "citrus-lab-backups",
+      "acl": "private"
+    }
+  ]
+}

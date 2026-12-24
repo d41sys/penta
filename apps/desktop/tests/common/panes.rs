@@ -112,6 +112,7 @@ fn seed_ws(folder: &Path) {
                 payload_blob_hash: Some(hash),
                 connection_id,
                 payload_len: Some(payload.len() as i64),
+                compressed_len: None,
                 edited: i == 2,
             })
             .unwrap();

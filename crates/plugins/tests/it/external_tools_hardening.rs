@@ -734,8 +734,8 @@ fn a_host_tool_reads_the_workspace_only_when_the_manifest_asks() -> TestResult {
             "  network: direct\n  filesystem: workspace_ro\n",
         ),
     )?;
-    assert!(workspace_readable(&ro));
-    let (denied, allowed) = sandbox_read_rules(&ro, &dirs);
+    assert!(workspace_readable(&ro, "poke"));
+    let (denied, allowed) = sandbox_read_rules(&ro, "poke", &dirs);
     assert!(!denied.contains(&ws));
     assert!(allowed.contains(&ws));
     let _ = std::fs::remove_dir_all(&ws);

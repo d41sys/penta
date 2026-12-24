@@ -685,17 +685,8 @@ fn audit_manifest_and_references(
             "runtime.container.entrypoint",
             issues,
         );
-        for token in &container.entrypoint {
-            if token_looks_like_path(token) {
-                audit_entrypoint_reference(
-                    bundle_dir,
-                    token,
-                    "runtime.container.entrypoint",
-                    walk,
-                    issues,
-                );
-            }
-        }
+        // Paths here name files inside the image, not in the bundle, so they are not
+        // checked against the bundle's files.
     }
 
     if let Some(host) = &manifest.runtime.host {

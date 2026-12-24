@@ -1,0 +1,102 @@
+[
+  {
+    "file": "server.js",
+    "tool": "code-review",
+    "expect": "SQL, command, code injection, path traversal, SSRF, weak hash and a hardcoded secret."
+  },
+  {
+    "file": "server.js",
+    "tool": "opengrep",
+    "expect": "Injection and weak-crypto patterns in the Express app."
+  },
+  {
+    "file": "server.js",
+    "tool": "security-audit",
+    "expect": "Exploitable taint flows in the Express routes."
+  },
+  {
+    "file": "public/search.js",
+    "tool": "code-review",
+    "expect": "DOM cross-site scripting from location.hash."
+  },
+  {
+    "file": "orders.ts",
+    "tool": "code-review",
+    "expect": "SQL injection and SSRF in the TypeScript router."
+  },
+  {
+    "file": "app.py",
+    "tool": "code-review",
+    "expect": "SQL, command injection, path traversal, SSRF, unsafe deserialization, template injection, XSS and md5."
+  },
+  {
+    "file": "app.py",
+    "tool": "security-audit",
+    "expect": "Exploitable taint flows in the Flask routes."
+  },
+  {
+    "file": "safe.js",
+    "tool": "code-review",
+    "expect": "No findings."
+  },
+  {
+    "file": "safe.ts",
+    "tool": "code-review",
+    "expect": "No findings."
+  },
+  {
+    "file": "safe.py",
+    "tool": "code-review",
+    "expect": "No findings."
+  },
+  {
+    "file": "session_token.c",
+    "tool": "crypto-audit",
+    "expect": "An elidable memset and a key that is never zeroized."
+  },
+  {
+    "file": "safe.c",
+    "tool": "crypto-audit",
+    "expect": "No findings."
+  },
+  {
+    "file": "package.json",
+    "tool": "trivy",
+    "expect": "Declares old packages."
+  },
+  {
+    "file": "package-lock.json",
+    "tool": "trivy",
+    "expect": "Vulnerable axios, express, jsonwebtoken and lodash versions."
+  },
+  {
+    "file": "requirements.txt",
+    "tool": "trivy",
+    "expect": "Vulnerable Flask, PyYAML and requests versions."
+  },
+  {
+    "file": "safe.requirements.txt",
+    "tool": "trivy",
+    "expect": "Current versions."
+  },
+  {
+    "file": "Dockerfile",
+    "tool": "trivy",
+    "expect": "Image runs as root."
+  },
+  {
+    "file": "safe.Dockerfile",
+    "tool": "trivy",
+    "expect": "Image drops to a non-root user."
+  },
+  {
+    "file": "deploy.js",
+    "tool": "trivy",
+    "expect": "A fake deploy token matched by the rule in trivy-secret.yaml."
+  },
+  {
+    "file": "trivy-secret.yaml",
+    "tool": "trivy",
+    "expect": "Custom secret rule, read when trivy runs in this folder."
+  }
+]

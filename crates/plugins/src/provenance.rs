@@ -41,7 +41,8 @@ pub const SIGNATURE_FILE: &str = "penta.sig";
 /// Marker of an install being staged; never part of a plugin.
 pub(crate) const STAGING_MARKER: &str = ".penta-incoming";
 const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
-const MAX_SIGNED_ENTRIES: usize = 4_096;
+/// Most entries of a plugin folder or pinned Git checkout.
+pub(crate) const MAX_SIGNED_ENTRIES: usize = 4_096;
 const MAX_SIGNED_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -326,7 +327,9 @@ pub(crate) fn tree_digest(dir: &Path, skip_dir: Option<&str>) -> Result<String, 
 
 /// The digest a bundle's signature covers: the files an install copies out of it.
 pub fn bundle_digest(dir: &Path, manifest: &PluginManifest) -> Result<String, ProvenanceError> {
-    files_digest(dir, vec!["plugin.yaml".to_string(), manifest.guide.clone()])
+    let mut files = vec!["plugin.yaml".to_string(), manifest.guide.clone()];
+    files.extend(manifest.files.iter().cloned());
+    files_digest(dir, files)
 }
 
 /// Sign the plugin bundle in `dir` and write its [`SIGNATURE_FILE`].

