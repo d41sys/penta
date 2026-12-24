@@ -489,7 +489,7 @@ async fn a_failed_tool_write_ends_the_run() -> TestResult {
             vec![call(
                 "c1",
                 "record_coverage",
-                json!({ "surface": "/login", "risk_area": "auth", "outcome": "no_issue_found" }),
+                json!({ "surface": "/login", "risk_area": "auth", "outcome": "needs_followup" }),
             )],
         )
     });

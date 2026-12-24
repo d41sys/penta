@@ -550,7 +550,8 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
             }
 
             let resp_json = match turn {
-                // Turn 0: test all 5 canonical coverage states + 1 invalid coverage state
+                // Turn 0: all 5 canonical coverage states, one that is none, and a clean
+                // verdict with nothing to show for it
                 0 => {
                     let mut calls = Vec::new();
                     for (idx, state) in CANONICAL_COVERAGE_OUTCOMES.iter().enumerate() {
@@ -563,7 +564,10 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
                                     "surface": format!("/api/v{idx}"),
                                     "risk_area": "Authorization",
                                     "outcome": state,
-                                    "evidence": format!("evidence-{state}")
+                                    "traffic_ids": [idx + 1],
+                                    "finding_id": "F-1",
+                                    "evidence": format!("evidence-{state}"),
+                                    "reason": "no such feature"
                                 }).to_string()
                             }
                         }));
@@ -577,6 +581,19 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
                                 "surface": "/api/bad",
                                 "risk_area": "Authorization",
                                 "outcome": "tested"
+                            }).to_string()
+                        }
+                    }));
+                    calls.push(json!({
+                        "id": "cov_unproven",
+                        "type": "function",
+                        "function": {
+                            "name": "record_coverage",
+                            "arguments": json!({
+                                "surface": "/api/unproven",
+                                "risk_area": "Authorization",
+                                "outcome": "no_issue_found",
+                                "traffic_ids": [1]
                             }).to_string()
                         }
                     }));
@@ -728,6 +745,29 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
     );
 
     let store = WorkspaceStore::open_in_memory()?;
+    for idx in 0..CANONICAL_COVERAGE_OUTCOMES.len() {
+        store.record_traffic(&domain::TrafficRecord {
+            method: "GET".to_string(),
+            host: "127.0.0.1:3000".to_string(),
+            path: format!("/api/v{idx}"),
+            status_code: 200,
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..domain::TrafficRecord::default()
+        })?;
+    }
+    store.upsert_finding(&domain::FindingRecord {
+        id: "F-1".to_string(),
+        title: "IDOR".to_string(),
+        severity: "high".to_string(),
+        vuln_class: "CWE-639".to_string(),
+        status: "verified".to_string(),
+        asset_id: None,
+        traffic_id: Some(1),
+        summary: String::new(),
+        poc_script: None,
+        created_at_ms: 1,
+    })?;
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
     let vault = AgentVaultBroker::ephemeral();
@@ -751,7 +791,8 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
     .await?;
     assert_eq!(summary.turns_executed, 4);
 
-    // Exactly the 5 valid canonical coverage states were saved; "tested" was rejected.
+    // Exactly the 5 valid canonical coverage states were saved; "tested" and the verdict on a
+    // path no cited exchange is with were rejected.
     let cov = store.list_coverage_entries()?;
     assert_eq!(cov.len(), 5);
     let outcomes: Vec<&str> = cov.iter().map(|c| c.outcome.as_str()).collect();
@@ -759,6 +800,11 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         assert!(outcomes.contains(expected));
     }
     assert!(!outcomes.contains(&"tested"));
+    let clean = cov.iter().find(|c| c.outcome == "no_issue_found");
+    assert_eq!(
+        clean.map(|c| c.evidence.as_str()),
+        Some("traffic_id=2; finding_id=F-1; evidence-no_issue_found")
+    );
 
     // Hypothesis was reopened only after providing both new_evidence and reopen_reason.
     let hyps = store.list_hypotheses()?;
@@ -777,6 +823,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         .map_err(|_| "mutex poisoned")?
         .clone();
     assert!(bodies[1].contains("field 'outcome' must be one of"));
+    assert!(bodies[1].contains("no completed exchange behind this is with '/api/unproven'"));
     assert!(bodies[2].contains("requires a non-empty 'close_reason'"));
     assert!(
         bodies[3].contains("requires both non-empty 'new_evidence' and non-empty 'reopen_reason'")

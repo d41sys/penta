@@ -7,6 +7,7 @@ pub mod attack_chain;
 pub mod autonomous;
 pub mod budget;
 pub mod compaction;
+mod coverage_claim;
 pub mod cti_refresh;
 pub mod evidence;
 pub mod fingerprint;

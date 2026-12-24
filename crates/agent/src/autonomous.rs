@@ -42,6 +42,7 @@ use url::Url;
 
 use crate::budget::{self, BudgetLedger, Usage};
 use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
+use crate::coverage_claim::{CoverageClaim, check_coverage};
 use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector, Verdict,
 };
@@ -1149,17 +1150,19 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "record_coverage".to_string(),
-            description: "Record assessment surface coverage in the workspace Coverage Ledger using one of the 5 canonical outcomes: reported, no_issue_found, ruled_out, not_applicable, needs_followup.".to_string(),
+            description: "Record what was tested in the workspace Coverage Ledger. 'no_issue_found' and 'ruled_out' need 'traffic_ids', at least one a completed exchange with each path or URL that 'surface' names. 'reported' needs the 'finding_id' of a finding on it that was not dismissed. 'not_applicable' needs a 'reason'. What was not tested, or left no exchange in History, is 'needs_followup'.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "surface": { "type": "string" },
+                    "surface": { "type": "string", "description": "What was tested, such as `POST /login` or `https://host/users/{id}`; a path stands for everything below it too." },
                     "risk_area": { "type": "string" },
                     "outcome": {
                         "type": "string",
                         "enum": ["reported", "no_issue_found", "ruled_out", "not_applicable", "needs_followup"]
                     },
-                    "evidence": { "type": "string" },
+                    "traffic_ids": { "type": "array", "items": { "type": "integer" }, "description": "History ids: 'traffic_id' of http_request, 'baseline_traffic_id' and 'test_traffic_id' of diff_auth_roles, 'id' of search_traffic." },
+                    "finding_id": { "type": "string" },
+                    "evidence": { "type": "string", "description": "What those exchanges showed." },
                     "reason": { "type": "string" }
                 },
                 "required": ["surface", "risk_area", "outcome"]
@@ -2576,11 +2579,45 @@ async fn execute_agent_tool(
                     None,
                 );
             };
-            let evidence = call.arguments["evidence"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            let reason = call.arguments["reason"].as_str().unwrap_or("").to_string();
+            let text = |name: &str| call.arguments[name].as_str().map_or("", str::trim);
+            let traffic_ids: Vec<i64> = match call.arguments.get("traffic_ids") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(ids) => match serde_json::from_value(ids.clone()) {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        return (
+                            ToolOutput::plain(format!("record_coverage error: 'traffic_ids': {e}")),
+                            None,
+                        );
+                    }
+                },
+            };
+            let claim = CoverageClaim {
+                surface: &surface,
+                outcome: canonical_outcome,
+                traffic_ids,
+                finding_id: text("finding_id"),
+                reason: text("reason"),
+            };
+            if let Err(e) = check_coverage(store, &claim) {
+                return (
+                    ToolOutput::plain(format!("record_coverage error: {e}.")),
+                    None,
+                );
+            }
+            // The ledger has one text for evidence, so what was checked goes first in it.
+            let cited: Vec<String> = claim
+                .traffic_ids
+                .iter()
+                .map(|id| format!("traffic_id={id}"))
+                .chain(
+                    (!claim.finding_id.is_empty())
+                        .then(|| format!("finding_id={}", claim.finding_id)),
+                )
+                .chain((!text("evidence").is_empty()).then(|| text("evidence").to_string()))
+                .collect();
+            let evidence = cited.join("; ");
+            let reason = claim.reason.to_string();
             // One current row per (surface, risk area), as in the ARTEX coverage ledger: a later
             // verdict on the same pair replaces the earlier one instead of leaving it counted.
             let id = format!(
@@ -4852,7 +4889,7 @@ mod tests {
                 arguments: json!({
                     "surface": format!("/api/ep/{idx}"),
                     "risk_area": "IDOR",
-                    "outcome": "no_issue_found",
+                    "outcome": "needs_followup",
                 }),
             };
             let _ = execute_agent_tool(
@@ -4874,7 +4911,8 @@ mod tests {
             arguments: json!({
                 "surface": "/api/ep/0",
                 "risk_area": "idor",
-                "outcome": "needs_followup",
+                "outcome": "not_applicable",
+                "reason": "the endpoint takes no id",
             }),
         };
         let _ = execute_agent_tool(
@@ -4898,7 +4936,7 @@ mod tests {
             .filter(|c| c.surface == "/api/ep/0")
             .map(|c| c.outcome.as_str())
             .collect();
-        assert_eq!(ep0, ["needs_followup"]);
+        assert_eq!(ep0, ["not_applicable"]);
 
         let backend = HttpLlmBackend::new(
             ModelProfile {
