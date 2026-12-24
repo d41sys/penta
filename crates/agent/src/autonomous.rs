@@ -2074,16 +2074,11 @@ const RUN_HISTORY_SNIPPET_CHARS: usize = 300;
 const MAX_RUN_HISTORY_BYTES: usize = 16 * 1024;
 
 /// One line per hit: what it is, where it is from, its date and the text around the match.
-fn run_history_lines(
-    hits: Vec<RunHistoryHit>,
-    query: &str,
-    scrubber: &ModelVisibleScrubber<'_>,
-) -> String {
+fn run_history_lines(hits: Vec<RunHistoryHit>, query: &str) -> String {
     let mut out = String::new();
     for hit in hits {
-        // Scrub before cutting, so the cut cannot leave half of a secret behind.
-        let text = scrubber.scrub(&hit.text);
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Already masked, so the cut cannot leave half of a secret behind.
+        let text = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
         let (source, snippet) = match hit.kind {
             // Its status and note come first, and say more than the words around the match.
             RunHistoryKind::Finding => (String::new(), text.as_str()),
@@ -2300,7 +2295,7 @@ async fn execute_agent_tool(
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| *n > 0)
                 .map_or(10, |n| n.min(MAX_RUN_HISTORY_HITS));
-            match store.search_run_history(query, run.own_turns, limit) {
+            match store.search_run_history(query, run.own_turns, limit, |t| scrubber.scrub(t)) {
                 Ok(hits) if hits.is_empty() => (
                     ToolOutput::plain(
                         "Nothing from earlier runs holds all of those words.".to_string(),
@@ -2308,7 +2303,7 @@ async fn execute_agent_tool(
                     None,
                 ),
                 Ok(hits) => (
-                    ToolOutput::framed("run_history", run_history_lines(hits, query, scrubber)),
+                    ToolOutput::framed("run_history", run_history_lines(hits, query)),
                     None,
                 ),
                 Err(e) => (

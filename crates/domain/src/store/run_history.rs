@@ -29,7 +29,7 @@ impl RunHistoryKind {
     }
 }
 
-/// One record that holds every keyword. Its text is as stored: whoever shows it scrubs it.
+/// One record that holds every keyword, with its text as it may be shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunHistoryHit {
     pub kind: RunHistoryKind,
@@ -53,11 +53,16 @@ impl WorkspaceStore {
     /// The newest of each kind come first, then the second newest of each, and so on, so that
     /// many of one kind do not push out the others. Only the newest [`RUN_HISTORY_TURN_WINDOW`]
     /// turns are read.
+    ///
+    /// `shown` masks what the reader must not see. A record is a hit only when what is left
+    /// still holds every word; otherwise a search could confirm a masked secret piece by piece.
+    /// It runs while the store is locked, so it must not use the store.
     pub fn search_run_history(
         &self,
         query: &str,
         hidden: HiddenTurns<'_>,
         limit: usize,
+        shown: impl Fn(&str) -> String,
     ) -> Result<Vec<RunHistoryHit>, StoreError> {
         let terms: Vec<String> = search_terms(query)
             .iter()
@@ -72,6 +77,10 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let holds_all = |text: &str| {
+            let lower = text.to_lowercase();
+            terms.iter().all(|term| lower.contains(term))
+        };
         let search = |kind: RunHistoryKind, sql: &str, args: &[&dyn rusqlite::ToSql]| {
             let mut stmt = conn.prepare(sql)?;
             let rows = stmt.query_map(args, |row: &Row<'_>| {
@@ -85,9 +94,12 @@ impl WorkspaceStore {
             })?;
             let mut hits = Vec::new();
             for hit in rows {
-                let hit = hit?;
-                let lower = hit.text.to_lowercase();
-                if terms.iter().all(|term| lower.contains(term)) {
+                let mut hit = hit?;
+                if !holds_all(&hit.text) {
+                    continue;
+                }
+                hit.text = shown(&hit.text);
+                if holds_all(&hit.text) {
                     hits.push(hit);
                     if hits.len() == limit {
                         break;

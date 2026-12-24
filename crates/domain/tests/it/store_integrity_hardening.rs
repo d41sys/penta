@@ -767,7 +767,7 @@ fn run_history_search_is_bounded_and_takes_query_syntax_as_words() -> Result<(),
             session_id: "now",
             from_ms: 0,
         };
-        store.search_run_history(query, hidden, limit)
+        store.search_run_history(query, hidden, limit, str::to_string)
     };
     turn("the oldest lead: 100% of ids_leak")?;
     assert_eq!(search("oldest", 10)?.len(), 1);

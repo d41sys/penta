@@ -1184,6 +1184,12 @@ async fn an_agent_finds_what_earlier_runs_left_and_not_its_own_words() -> TestRe
             json!({ "query": "requestonly" }),
         ),
         call("blank", "search_run_history", json!({ "query": " " })),
+        // Guessing a secret bit by bit: an answer here would confirm the guess.
+        call(
+            "guess",
+            "search_run_history",
+            json!({ "query": format!("export {}", &ROLE_TOKEN[..6]) }),
+        ),
     ]);
     env.run(&backend, "Go on.").await?;
 
@@ -1224,5 +1230,7 @@ async fn an_agent_finds_what_earlier_runs_left_and_not_its_own_words() -> TestRe
             .result_of("blank")?
             .contains("missing required 'query'")
     );
+    let guess = backend.result_of("guess")?;
+    assert!(guess.contains("Nothing from earlier runs"), "{guess}");
     Ok(())
 }
