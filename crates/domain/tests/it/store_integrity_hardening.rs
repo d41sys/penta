@@ -708,3 +708,39 @@ fn migration_checksum_tampering_is_detected_and_migrations_remain_atomic()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn a_page_is_found_with_or_without_its_schemes_own_port() -> Result<(), StoreError> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let record = |host: &str, scheme: &str| {
+        store.record_traffic(&TrafficRecord {
+            timestamp_ms: 1,
+            method: "GET".to_string(),
+            host: host.to_string(),
+            path: "/app.js?v=1".to_string(),
+            status_code: 200,
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            scheme: domain::TrafficScheme::from_scheme(scheme),
+            tool: domain::TrafficTool::Proxy,
+            ..TrafficRecord::default()
+        })
+    };
+    let bare = record("a.example", "https")?;
+    let named = record("b.example:443", "https")?;
+    record("c.example", "http")?;
+    let find = |scheme, host, port| {
+        Ok::<_, StoreError>(
+            store
+                .newest_page_as_sent(scheme, host, port, "/app.js?v=1")?
+                .map(|row| row.id),
+        )
+    };
+    assert_eq!(find("https", "a.example", 443)?, Some(bare));
+    assert_eq!(find("https", "b.example", 443)?, Some(named));
+    // A row without a port does not stand for any other port, nor for the other scheme.
+    assert_eq!(find("https", "a.example", 8443)?, None);
+    assert_eq!(find("http", "a.example", 80)?, None);
+    assert_eq!(find("http", "c.example", 8080)?, None);
+    Ok(())
+}

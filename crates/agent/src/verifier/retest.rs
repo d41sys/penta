@@ -10,9 +10,9 @@ use protect::AgentVaultBroker;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CompiledOracle, Observation, PocProof, PocRequest, ProxyRoute, ScriptCheck, VerifyError, Via,
-    check_proof, extract_vault_handles, holds_handle, is_sensitive_header, is_success, route,
-    sample, served_from_cache, uncached,
+    CompiledOracle, Observation, PageScripts, PocProof, PocRequest, ProxyRoute, ScriptCheck,
+    ScriptHistory, VerifyError, Via, check_proof, extract_vault_handles, holds_handle,
+    is_sensitive_header, is_success, route, sample, served_from_cache, uncached,
 };
 
 /// Words of an answer that asks to sign in.
@@ -60,6 +60,10 @@ pub struct RetestCheck {
     /// The control's answer when the finding was proven. A control that no longer reads like
     /// it says nothing about the session the retest relies on.
     pub control_then: RecordedControl,
+    /// The scripts the attack's page asked for when the finding was proven; `None` in a check
+    /// saved before pages were given any.
+    #[serde(default)]
+    pub scripts_then: Option<PageScripts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +78,7 @@ pub struct RecordedControl {
 
 impl RetestCheck {
     #[must_use]
-    pub fn new(proof: PocProof, control: &Observation) -> Self {
+    pub fn new(proof: PocProof, control: &Observation, scripts: &PageScripts) -> Self {
         let (control, _) = decoded(control.clone());
         Self {
             proof,
@@ -83,6 +87,7 @@ impl RetestCheck {
                 body: String::from_utf8_lossy(comparable(&control.body)).into_owned(),
                 key_paths: key_paths(&control.body),
             },
+            scripts_then: Some(scripts.clone()),
         }
     }
 }
@@ -192,6 +197,7 @@ pub async fn run_retest(
     check: &RetestCheck,
     proxy: Option<ProxyRoute<'_>>,
     vault: Option<&AgentVaultBroker>,
+    history: Option<ScriptHistory<'_>>,
 ) -> RetestReport {
     let proof = &check.proof;
     let oracle = match check_proof(proof) {
@@ -229,7 +235,7 @@ pub async fn run_retest(
             "The saved sign-in has expired, so nothing was sent.".to_string(),
         );
     }
-    let mut scripts = ScriptCheck::default();
+    let mut scripts = ScriptCheck::new(history);
     let report = retest(policy, check, via, vault, &oracle, &mut scripts).await;
     scripts.close().await;
     report
@@ -241,7 +247,7 @@ async fn retest(
     via: Via<'_>,
     vault: Option<&AgentVaultBroker>,
     oracle: &CompiledOracle,
-    scripts: &mut ScriptCheck,
+    scripts: &mut ScriptCheck<'_>,
 ) -> RetestReport {
     let proof = &saved.proof;
     let sent = sample(policy, &proof.control, via, vault, oracle, scripts).await;
@@ -525,9 +531,24 @@ fn read_attack(
             "The request was sent on to another page, whose headers the check does not know",
         );
     }
+    // The proof's own copy of a script cannot show that anything changed since.
+    let scripts_then = saved.scripts_then.as_ref();
+    let from_history = !seen.scripts.served.is_empty();
+    let old_scripts = scripts_then.is_some_and(|then| seen.scripts.reuses(then));
+    let old_scripts_why = "History holds a script of the page only as it was at the proof; reload the \
+                           page without its cache through Penta's proxy, then retest";
     if oracle.holds(seen) {
-        return if is_success(status) || oracle.names_status() {
-            answered(AttackCheck::Reproduced, "The problem still happens")
+        return if old_scripts {
+            answered(AttackCheck::Ambiguous, old_scripts_why)
+        } else if is_success(status) || oracle.names_status() {
+            answered(
+                AttackCheck::Reproduced,
+                if from_history {
+                    "The problem still happens, with the page's scripts as History last recorded them"
+                } else {
+                    "The problem still happens"
+                },
+            )
         } else {
             answered(
                 AttackCheck::Ambiguous,
@@ -581,6 +602,17 @@ fn read_attack(
         if seen.body.is_empty() && !oracle.reads_headers() {
             return answered(AttackCheck::Ambiguous, "The answer was empty");
         }
+        if old_scripts {
+            return answered(AttackCheck::Ambiguous, old_scripts_why);
+        }
+        // One of them may be the script that holds the problem.
+        if scripts_then.is_some_and(|then| seen.scripts.lacks_more_than(then)) {
+            return answered(
+                AttackCheck::Ambiguous,
+                "The page now loads scripts that are out of scope or not in History; reload it \
+                 through Penta's proxy, then retest",
+            );
+        }
     }
     if !carried.is_subset(&credentials(&proof.control)) {
         return answered(
@@ -591,7 +623,12 @@ fn read_attack(
     }
     answered(
         AttackCheck::NotReproduced,
-        "The control passed and the problem no longer happens",
+        if from_history {
+            "The control passed and the problem no longer happens, with the page's scripts as \
+             History last recorded them"
+        } else {
+            "The control passed and the problem no longer happens"
+        },
     )
 }
 

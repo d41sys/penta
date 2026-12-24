@@ -81,7 +81,8 @@ struct HeaderBinding {
     retired: bool,
 }
 
-const REDACTED_MARKER: &str = "[REDACTED_VAULT_SECRET]";
+/// Stands in stored text where a vault secret was.
+pub const REDACTED_MARKER: &str = "[REDACTED_VAULT_SECRET]";
 const REDACTED_HEADER_NAME_MARKER: &str = "REDACTED_VAULT_SECRET";
 
 #[derive(Debug, Error)]

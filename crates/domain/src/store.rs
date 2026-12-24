@@ -1665,6 +1665,40 @@ impl WorkspaceStore {
         }
     }
 
+    /// The newest exchange in which the target itself answered a GET of exactly
+    /// `scheme://host:port` + `path` (with its query) with 200:
+    /// one Penta's proxy, crawler, Repeater or agent sent, not an imported one, and not one a
+    /// rewrite rule or the operator changed on the way.
+    pub fn newest_page_as_sent(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Option<TrafficRecord>, StoreError> {
+        // A row names its port, but one without a port means the scheme's own.
+        let with_port = format!("{host}:{port}");
+        let bare = match (scheme, port) {
+            ("http", 80) | ("https", 443) => host,
+            _ => &with_port,
+        };
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing
+             FROM traffic_exchanges
+             WHERE host IN (?1, ?2) AND status_code = 200 AND path = ?3 AND scheme = ?4
+               AND method = 'GET' AND edited = 0
+               AND tool IN ('proxy', 'crawler', 'repeater', 'agent')
+             ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![with_port, bare, path, scheme], map_traffic_row)?;
+        rows.next().transpose().map_err(StoreError::from)
+    }
+
     /// Full-text search across HTTP traffic (URLs, headers, request & response bodies) using SQLite FTS5.
     pub fn search_traffic_fts(
         &self,

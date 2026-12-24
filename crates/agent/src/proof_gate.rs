@@ -19,7 +19,7 @@ use thiserror::Error;
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::{
     DismissalReason, FindingStage, Oracle, PocProof, PocRequest, ProofLevel, ProofReport,
-    ProxyRoute, RetestCheck, VerifyError, is_framing_header, run_proof,
+    ProxyRoute, RetestCheck, ScriptHistory, VerifyError, is_framing_header, run_proof,
 };
 
 const MAX_ID_CHARS: usize = 128;
@@ -294,12 +294,15 @@ impl GateOutcome {
                 "curl": report.curl_command,
             }),
             Self::Dismissed {
-                finding, reason, ..
+                finding,
+                reason,
+                report,
             } => serde_json::json!({
                 "stage": FindingStage::Dismissed.as_str(),
                 "finding_id": finding.id,
                 "reason": reason,
                 "note": reason.note(),
+                "scripts_note": report.as_ref().and_then(ProofReport::scripts_note),
             }),
         }
     }
@@ -337,6 +340,14 @@ pub struct GateContext<'a> {
     /// Fills in the `{{vault:...}}` handles of the proof's requests.
     pub vault: Option<&'a protect::AgentVaultBroker>,
     pub now_ms: i64,
+}
+
+impl<'a> GateContext<'a> {
+    /// Where the page of a script oracle gets the scripts it loads.
+    fn scripts(&self) -> Option<ScriptHistory<'a>> {
+        let store = self.store;
+        self.blobs.map(|blobs| ScriptHistory { store, blobs })
+    }
 }
 
 fn record(
@@ -445,7 +456,7 @@ pub async fn submit_finding(
         return Ok(dismiss(reason, ProofLevel::L1Claim, None)?);
     }
 
-    let report = run_proof(ctx.policy, proof, ctx.proxy, ctx.vault).await?;
+    let report = run_proof(ctx.policy, proof, ctx.proxy, ctx.vault, ctx.scripts()).await?;
     if let Some(reason) = report.dismissal.clone() {
         return Ok(dismiss(reason, ProofLevel::L1Claim, Some(report))?);
     }
@@ -470,7 +481,13 @@ pub async fn submit_finding(
     let check = report
         .control
         .as_ref()
-        .map(|control| serde_json::to_string(&RetestCheck::new(proof.clone(), control)))
+        .map(|control| {
+            serde_json::to_string(&RetestCheck::new(
+                proof.clone(),
+                control,
+                &report.attack.scripts,
+            ))
+        })
         .transpose()
         .map_err(StoreError::from)?;
     store_verified(
@@ -1104,6 +1121,66 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    /// The gate gives the page's scripts from its own History, through the same path the agent,
+    /// the CLI and MCP take.
+    #[tokio::test]
+    async fn the_gate_runs_a_pages_recorded_script_and_says_when_it_lacks_one() -> TestResult {
+        if proxy::browser::find_chromium().is_none() {
+            eprintln!("no Chromium-family browser installed; skipping");
+            return Ok(());
+        }
+        let page = "<body><script src=/app.js></script>";
+        let addr = serve(move |_, _| (200, page.to_string(), Duration::ZERO)).await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let dir = scratch_dir()?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let ctx = GateContext {
+            policy: &policy,
+            store: &store,
+            blobs: Some(&blobs),
+            repo_root: None,
+            proxy: None,
+            vault: None,
+            now_ms: 5,
+        };
+        let mut a = args(&store, addr, traffic_id);
+        a["attack"]["url"] = json!(format!(
+            "http://{addr}/search?q=%3Cimg%20src%3Dx%20onerror%3D{{{{xss_marker}}}}()%3E"
+        ));
+        a["oracle"] = json!({ "type": "script_executed" });
+        let parsed = parse_submission(&a)?;
+
+        let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
+        let told = outcome.to_json();
+        assert_eq!(told["stage"], "dismissed", "{told}");
+        assert!(
+            told["scripts_note"]
+                .as_str()
+                .is_some_and(|note| note.starts_with("1 of the page's scripts")),
+            "{told}"
+        );
+
+        let pin = domain::blobs::pin();
+        let script = b"const d = document.createElement('div'); d.innerHTML = new URLSearchParams(location.search).get('q'); document.body.append(d);";
+        let script_id = store.record_traffic(&TrafficRecord {
+            host: addr.to_string(),
+            path: "/app.js".to_string(),
+            response_blob_hash: Some(blobs.put(script, &pin)?),
+            tool: TrafficTool::Proxy,
+            state: TrafficState::Complete,
+            ..traffic()
+        })?;
+        let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await?;
+        let GateOutcome::Verified { report, .. } = &outcome else {
+            return Err(format!("expected Verified, got {}", outcome.to_json()).into());
+        };
+        assert_eq!(report.attack.scripts.served[0].traffic_id, script_id);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]

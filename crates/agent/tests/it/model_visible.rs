@@ -948,7 +948,7 @@ async fn a_proof_keeps_no_echo_of_the_credential_it_sent() -> TestResult {
     let (addr, wire) = server("a=b", format!("echoed {ROLE_TOKEN}")).await?;
     let env = Env::new(addr, "echo")?;
     let proof = role_proof(&env, addr)?;
-    let report = agent::run_proof(&env.policy, &proof, None, Some(&env.vault)).await?;
+    let report = agent::run_proof(&env.policy, &proof, None, Some(&env.vault), None).await?;
     assert!(
         wire.lock().map_err(|_| "poisoned")?[0].contains(ROLE_TOKEN),
         "the credential was not sent"
@@ -971,7 +971,7 @@ async fn a_proof_is_not_judged_on_a_response_that_had_to_be_withheld() -> TestRe
         blobs: Some(&env.blobs),
     };
     for route in [None, Some(listener)] {
-        let outcome = agent::run_proof(&env.policy, &proof, route, Some(&env.vault)).await;
+        let outcome = agent::run_proof(&env.policy, &proof, route, Some(&env.vault), None).await;
         let Err(error) = outcome else {
             return Err(format!("{route:?} judged a withheld body").into());
         };

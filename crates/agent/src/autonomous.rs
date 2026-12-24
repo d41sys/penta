@@ -52,7 +52,7 @@ use crate::pool::{
 use crate::proof_gate::{GateContext, GateError, GateOutcome, parse_submission, submit_finding};
 use crate::skills::{list_playbook_skills, screen_playbook_skills};
 use crate::tool_args;
-use crate::verifier::ProxyRoute;
+use crate::verifier::{ProofReport, ProxyRoute};
 
 const MAX_SKILLS_PROMPT_BYTES: usize = 8 * 1024;
 const MAX_TASK_GOALS_PROMPT_BYTES: usize = 4 * 1024;
@@ -985,7 +985,7 @@ pub fn verify_poc_input_schema(send_tool: &str) -> Value {
             },
             "oracle": {
                 "type": "object",
-                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | script_executed (for XSS: the attack's payload calls {{xss_marker}}() with no arguments where its script runs, every {{xss_marker}} written as that call, e.g. <img src=x onerror={{xss_marker}}()>; each response is loaded in an offline browser and must call it; only the response's own HTML runs) | all {oracles}",
+                "description": "What must hold on the attack and fail on the control. type: status {status} | body_regex {pattern} | header_regex {name, pattern} | time_at_least_ms {ms} | script_executed (for XSS: the attack's payload calls {{xss_marker}}() with no arguments where its script runs, every {{xss_marker}} written as that call, e.g. <img src=x onerror={{xss_marker}}()>; each response is loaded in an offline browser and must call it; scripts the page loads come from History, so request the page and its script files first) | all {oracles}",
                 "properties": { "type": { "enum": ["status", "body_regex", "header_regex", "time_at_least_ms", "script_executed", "all"] } },
                 "required": ["type"]
             },
@@ -2276,8 +2276,13 @@ async fn execute_agent_tool(
                         Some(finding),
                     )
                 }
-                Ok(GateOutcome::Dismissed { reason, .. }) => (
-                    ToolOutput::plain(format!("DISMISSED: {}", reason.note())),
+                Ok(GateOutcome::Dismissed { reason, report, .. }) => (
+                    ToolOutput::plain(
+                        std::iter::once(format!("DISMISSED: {}", reason.note()))
+                            .chain(report.as_ref().and_then(ProofReport::scripts_note))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
                     None,
                 ),
                 Err(e @ (GateError::Store(_) | GateError::Blob(_) | GateError::Serde(_))) => (

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent::{ProxyRoute, RetestCheck, run_retest};
+use agent::{ProxyRoute, RetestCheck, ScriptHistory, run_retest};
 use domain::{
     CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestInput,
     FindingRetestRecord, HeaderList, LinkedReport, PassiveAlertRecord, ReportFormat, RetestVerdict,
@@ -260,7 +260,17 @@ impl Host {
                         store: &store,
                         blobs: Some(&blobs),
                     };
-                    let report = run_retest(&policy, &check, Some(route), Some(&vault)).await;
+                    let report = run_retest(
+                        &policy,
+                        &check,
+                        Some(route),
+                        Some(&vault),
+                        Some(ScriptHistory {
+                            store: &store,
+                            blobs: &blobs,
+                        }),
+                    )
+                    .await;
                     RetestRun {
                         verdict: report.verdict,
                         status_code: report.status_code(),

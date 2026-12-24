@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use proxy::browser::{OfflineRenderer, RecordedPage, find_chromium};
+use proxy::browser::{OfflineRenderer, RecordedPage, RecordedScript, ScriptSource, find_chromium};
 use proxy::websocket::{WsFrameDecoder, encode_ws_frame};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -95,6 +95,7 @@ async fn answer(
                 headers,
                 body: body.as_bytes(),
             },
+            None,
             "pnt_abc123",
             TIMEOUT,
         )
@@ -206,6 +207,7 @@ async fn a_page_that_never_finishes_loading_is_an_error_not_a_false() -> TestRes
                 headers: &html(),
                 body: busy.as_bytes(),
             },
+            None,
             "pnt_abc123",
             Duration::from_secs(2),
         )
@@ -278,6 +280,7 @@ async fn a_content_security_policy_on_the_response_is_kept() -> TestResult {
                 headers: &headers,
                 body: b"<img src=x onerror=pnt_abc123()>",
             },
+            None,
             "pnt_abc123",
             TIMEOUT,
         )
@@ -343,6 +346,7 @@ async fn the_page_reaches_no_network() -> TestResult {
                 headers: &html(),
                 body: body.as_bytes(),
             },
+            None,
             "pnt_abc123",
             TIMEOUT,
         )
@@ -383,6 +387,7 @@ async fn a_port_80_host_keeps_its_http_origin() -> TestResult {
                     headers: &html(),
                     body: b"<script>pnt_abc123()</script>",
                 },
+                None,
                 "pnt_abc123",
                 TIMEOUT,
             )
@@ -454,7 +459,7 @@ async fn the_deadline_holds_and_stops_the_browser_however_much_a_page_logs() -> 
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(20),
-            renderer.page_calls(page, "pnt_abc123", Duration::from_secs(4)),
+            renderer.page_calls(page, None, "pnt_abc123", Duration::from_secs(4)),
         )
         .await
         .map_err(|_| "the deadline did not hold")?;
@@ -761,5 +766,144 @@ async fn what_one_page_left_queued_does_not_crowd_out_the_next() -> TestResult {
     assert!(calls(&mut renderer, "").await?);
     renderer.close().await;
     remove_scratch(&dir).await;
+    Ok(())
+}
+
+/// Scripts by address, and every address asked for.
+#[derive(Default)]
+struct Scripts {
+    held: Vec<(String, String)>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Scripts {
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.asked.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl ScriptSource for Scripts {
+    fn script(&self, url: &str) -> Result<Option<RecordedScript>, String> {
+        self.asked
+            .lock()
+            .map_err(|e| e.to_string())?
+            .push(url.to_string());
+        Ok(self
+            .held
+            .iter()
+            .find(|(held, _)| held == url)
+            .map(|(_, body)| RecordedScript {
+                headers: vec![
+                    header("content-type", "text/javascript"),
+                    header("cache-control", "max-age=3600"),
+                    header("content-encoding", "gzip"),
+                ],
+                body: body.clone().into_bytes(),
+            }))
+    }
+}
+
+/// A sink as a bundle has it: it writes the query's `q` into the page as HTML.
+const SINK: &str = "const d = document.createElement('div'); d.innerHTML = new URLSearchParams(location.search).get('q'); document.body.append(d);";
+
+async fn dom_page(
+    renderer: &mut OfflineRenderer,
+    origin: &str,
+    headers: &[(String, String)],
+    body: &str,
+    scripts: Option<&Scripts>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(renderer
+        .page_calls(
+            RecordedPage {
+                url: &format!("{origin}/?q=%3Cimg%20src%3Dx%20onerror%3Dpnt_abc123()%3E"),
+                status: 200,
+                headers,
+                body: body.as_bytes(),
+            },
+            scripts.map(|scripts| scripts as &dyn ScriptSource),
+            "pnt_abc123",
+            TIMEOUT,
+        )
+        .await?)
+}
+
+#[tokio::test]
+async fn a_page_runs_the_scripts_it_is_given_and_no_others() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    // The page's own address is live, so a request that got out would be seen.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let app = format!("{origin}/app.js?v=1");
+    let mut renderer = OfflineRenderer::launch(&chrome).await?;
+    let page = "<body><script src=\"/app.js?v=1\"></script>";
+
+    assert!(!dom_page(&mut renderer, &origin, &html(), page, None).await?);
+    let other = Scripts {
+        held: vec![(format!("{origin}/app.js?v=2"), SINK.to_string())],
+        ..Scripts::default()
+    };
+    assert!(!dom_page(&mut renderer, &origin, &html(), page, Some(&other)).await?);
+    assert_eq!(other.asked(), std::slice::from_ref(&app));
+
+    let held = Scripts {
+        held: vec![(app.clone(), SINK.to_string())],
+        ..Scripts::default()
+    };
+    // Twice: the browser must not keep the script and run it unasked.
+    for _ in 0..2 {
+        assert!(dom_page(&mut renderer, &origin, &html(), page, Some(&held)).await?);
+        assert_eq!(held.asked(), std::slice::from_ref(&app));
+    }
+
+    // The page's policy decides which scripts may load.
+    let mut forbids = html();
+    forbids.push(header(
+        "content-security-policy",
+        "script-src https://cdn.example 'unsafe-inline'",
+    ));
+    assert!(!dom_page(&mut renderer, &origin, &forbids, page, Some(&held)).await?);
+    assert!(held.asked().is_empty());
+
+    // Only scripts are asked for, whatever else the page or a script it was given loads.
+    let loader =
+        "for (const [tag, at] of [['link', '/style.css'], ['iframe', '/frame'], ['img', '/img']]) {
+        const e = document.createElement(tag); e.rel = 'stylesheet';
+        e[tag === 'link' ? 'href' : 'src'] = at; document.body.append(e);
+      }
+      fetch('/fetch').catch(() => {}); new Worker('/worker.js');
+      navigator.serviceWorker && navigator.serviceWorker.register('/service.js').catch(() => {});
+      fetch('/post.js', { method: 'POST' }).catch(() => {});
+      const s = document.createElement('script'); s.src = '/second.js'; document.body.append(s);";
+    let wide = Scripts {
+        held: vec![
+            (app.clone(), loader.to_string()),
+            (
+                format!("{origin}/frame"),
+                "<script>parent.pnt_abc123()</script>".to_string(),
+            ),
+        ],
+        ..Scripts::default()
+    };
+    assert!(!dom_page(&mut renderer, &origin, &html(), page, Some(&wide)).await?);
+    assert_eq!(wide.asked(), [app, format!("{origin}/second.js")]);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "the page reached the network"
+    );
+    renderer.close().await;
     Ok(())
 }

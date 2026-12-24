@@ -467,16 +467,29 @@ pub struct RecordedPage<'a> {
     pub body: &'a [u8],
 }
 
+/// A script the target sent before, to run as part of a [`RecordedPage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedScript {
+    pub headers: Vec<(String, String)>,
+    /// The body, not compressed.
+    pub body: Vec<u8>,
+}
+
+/// Where [`OfflineRenderer`] gets the scripts a page loads. It is asked for the exact address,
+/// for a GET of a script only; `None` refuses the request, and an error ends the load.
+pub trait ScriptSource: Sync {
+    fn script(&self, url: &str) -> Result<Option<RecordedScript>, String>;
+}
+
 /// How long a loaded page may keep running scripts after its load event.
 const OFFLINE_SETTLE: Duration = Duration::from_secs(1);
 
 /// A headless browser that reaches no network: it loads a [`RecordedPage`] from memory and says
 /// whether the page's scripts called a function the caller named.
 ///
-/// Every request the page makes is refused at the DevTools layer, and under it the browser has
-/// a dead proxy, no DNS and no UDP outside a proxy, so a WebSocket or WebRTC peer reaches nothing
-/// either. Only the response's own HTML runs: scripts the page would load from elsewhere are not
-/// fetched.
+/// Every request the page makes is refused at the DevTools layer, except a script its
+/// [`ScriptSource`] has, which is answered from there. Under it the browser has a dead proxy, no
+/// DNS and no UDP outside a proxy, so a WebSocket or WebRTC peer reaches nothing either.
 pub struct OfflineRenderer {
     browser: Browser,
     profile: PathBuf,
@@ -560,6 +573,36 @@ fn may_run_script(page: &RecordedPage<'_>) -> bool {
     !inert
 }
 
+/// `headers` for a body handed over whole and not compressed.
+fn fulfilled_headers(headers: &[(String, String)]) -> Vec<Value> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "content-length" | "content-encoding" | "transfer-encoding" | "connection"
+            )
+        })
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect()
+}
+
+/// What `scripts` has for the request a `Fetch.requestPaused` event tells of, if that is a GET
+/// of a script.
+fn recorded_script(
+    paused: &Value,
+    scripts: Option<&dyn ScriptSource>,
+) -> Result<Option<RecordedScript>, BrowserError> {
+    let request = &paused["request"];
+    let (Some(scripts), Some(url)) = (scripts, request["url"].as_str()) else {
+        return Ok(None);
+    };
+    if paused["resourceType"] != "Script" || request["method"] != "GET" {
+        return Ok(None);
+    }
+    scripts.script(url).map_err(BrowserError::Protocol)
+}
+
 impl OfflineRenderer {
     /// Start `executable` headless with a fresh profile and no network.
     pub async fn launch(executable: &Path) -> Result<Self, BrowserError> {
@@ -629,9 +672,11 @@ impl OfflineRenderer {
     /// that has not before `timeout` is an error, not a `false`. A response known to run nothing
     /// (a redirect, 204, download or inert type) is `false` without loading. Dialogs are
     /// accepted so they do not hold the page. A browser still busy at `timeout` is killed.
+    /// Scripts the page loads come from `scripts`; without it none does.
     pub async fn page_calls(
         &mut self,
         page: RecordedPage<'_>,
+        scripts: Option<&dyn ScriptSource>,
         function: &str,
         timeout: Duration,
     ) -> Result<bool, BrowserError> {
@@ -661,7 +706,7 @@ impl OfflineRenderer {
                 .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
                 .await?;
             let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
-            let answer = self.load(&target_id, page, function).await;
+            let answer = self.load(&target_id, page, scripts, function).await;
             Ok::<_, BrowserError>((target_id, answer))
         };
         // One clock over everything the page can slow down, however many events it sends.
@@ -687,6 +732,7 @@ impl OfflineRenderer {
         &self,
         target_id: &str,
         page: RecordedPage<'_>,
+        scripts: Option<&dyn ScriptSource>,
         function: &str,
     ) -> Result<bool, BrowserError> {
         let cdp = &self.browser.cdp;
@@ -733,17 +779,7 @@ impl OfflineRenderer {
         ] {
             cdp.call(Some(session), method, params).await?;
         }
-        let headers: Vec<Value> = page
-            .headers
-            .iter()
-            .filter(|(name, _)| {
-                !matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "content-length" | "content-encoding" | "transfer-encoding" | "connection"
-                )
-            })
-            .map(|(name, value)| json!({ "name": name, "value": value }))
-            .collect();
+        let headers = fulfilled_headers(page.headers);
         let body = base64::engine::general_purpose::STANDARD.encode(page.body);
         // The navigation's answer and the page's events are awaited together: the browser
         // pauses the document request until it is fulfilled below.
@@ -797,6 +833,22 @@ impl OfflineRenderer {
                                 "responseCode": page.status,
                                 "responseHeaders": headers,
                                 "body": body,
+                            }),
+                        )
+                        .await?;
+                    } else if let Some(script) = recorded_script(p, scripts)? {
+                        let mut headers = fulfilled_headers(&script.headers);
+                        // Kept out of the browser's cache, so that every page asks for it and
+                        // every run says what it was given.
+                        headers.push(json!({ "name": "cache-control", "value": "no-store" }));
+                        cdp.call(
+                            Some(session),
+                            "Fetch.fulfillRequest",
+                            json!({
+                                "requestId": id,
+                                "responseCode": 200,
+                                "responseHeaders": headers,
+                                "body": base64::engine::general_purpose::STANDARD.encode(script.body),
                             }),
                         )
                         .await?;

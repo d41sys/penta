@@ -8,6 +8,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 - A scan lists the inputs it did not test, by reason, under its issues, and tells how many when it ends. A scan that spent its request budget, or that the server did not answer, ends as Incomplete instead of Finished.
 - A finding of the active scan keeps every request its check compared, each labelled attack, control or repeat. A rescan adds none, and clearing History takes none.
+- The proof of an XSS runs the scripts the page loads, taken from History, so one whose bug is in a script file can be verified. Nothing is sent for them, and only what the target itself answered, in scope, is used. Browse the page through Penta first; when a script is missing the verdict says so.
 
 ### Fixed
 
