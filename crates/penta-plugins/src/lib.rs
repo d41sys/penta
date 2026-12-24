@@ -8,6 +8,7 @@ pub mod luau;
 pub mod manifest;
 pub mod mcp;
 pub mod mcp_http;
+pub mod mobile_wizard;
 pub mod registry;
 pub mod runner;
 
@@ -34,6 +35,12 @@ pub use mcp::{
 pub use mcp_http::{
     McpHttpError, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,
     RemoteMcpToolInfo, call_remote_mcp_tool, probe_remote_mcp_tools,
+};
+pub use mobile_wizard::{
+    AndroidSetupGuide, ExportedCaBundle, IosSetupGuide, MAX_CA_DER_BYTES, MAX_CA_PEM_BYTES,
+    MAX_WORKSPACE_NAME_CHARS, MobileInterceptWizard, MobileWizardConfig, MobileWizardError,
+    PlaywrightLaunchConfig, ProxyEndpoint, WorkspaceCaSummary, build_playwright_launch_args,
+    escape_xml, export_mobile_ca_bundle, generate_mobile_intercept_wizard,
 };
 pub use registry::{
     DataPackEntry, DomainSuiteMeta, PluginRegistry, RegistryEntry, RegistryError, sha256_hex,
@@ -124,7 +131,7 @@ mod tests {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let examples_dir = repo_root.join("examples/plugins");
         let reg = PluginRegistry::load(repo_root.join("registry/registry.json"))?;
-        assert_eq!(reg.plugins.len(), 14);
+        assert_eq!(reg.plugins.len(), 15);
         assert_eq!(reg.suites.len(), 6);
         let valid_suites: std::collections::BTreeSet<&str> =
             reg.suites.iter().map(|s| s.id.as_str()).collect();
@@ -148,7 +155,7 @@ mod tests {
                 loaded_manifests.insert(manifest.id.clone(), (manifest, guide));
             }
         }
-        assert_eq!(loaded_manifests.len(), 14);
+        assert_eq!(loaded_manifests.len(), 15);
 
         // Cross-validate every registry entry against its example manifest and GUIDE.md
         for reg_entry in &reg.plugins {
@@ -351,7 +358,7 @@ guide: GUIDE.md
         let sig = kp.sign_hex(&raw_reg);
 
         let verified = verify_and_load_signed_registry(&raw_reg, &kp.public_key_hex(), &sig)?;
-        assert_eq!(verified.plugins.len(), 14);
+        assert_eq!(verified.plugins.len(), 15);
         assert!(matches!(
             verify_and_load_signed_registry(b"{}", &kp.public_key_hex(), &sig),
             Err(InstallError::Signature(_))

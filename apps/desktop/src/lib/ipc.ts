@@ -289,6 +289,20 @@ export const STARTER_PLUGINS: PluginItem[] = [
     guideMarkdown:
       "# Plugin guide: `capa`\n\n**Tier 1 offline CLI (passive)**\n\nExtracts binary capabilities and maps them to MITRE ATT&CK and MBC behaviors for Penta findings and Purple Team graphs.\n\n```bash\ncapa -j ./workspace/artifacts/sample.exe\n```",
   },
+  {
+    id: "playwright",
+    name: "playwright",
+    version: "1.50.1",
+    summary:
+      "Pre-proxied Chromium browser via Playwright with workspace CA SPKI pin for SPA and auth capture.",
+    tier: 2,
+    risk: "active",
+    capabilities: ["browser-intercept", "spa-crawl", "mobile-emulation"],
+    installed: false,
+    ephemeralSupported: true,
+    guideMarkdown:
+      "# Plugin guide: `playwright`\n\n**Tier 2 ephemeral container (active)**\n\nLaunches a pre-proxied, isolated Chromium session routed through Penta's MITM proxy using an ephemeral `--user-data-dir` and a strict workspace CA SPKI pin (`--ignore-certificate-errors-spki-list`).\n\n```bash\nplaywright-chromium --proxy-server=http://127.0.0.1:8788 --ignore-certificate-errors-spki-list=<workspace-ca-spki-sha256-base64> --user-data-dir=/tmp/penta-pw-profile --no-first-run --no-default-browser-check --disable-background-networking http://127.0.0.1:3000/\n```",
+  },
 ];
 
 export const LAB_SAMPLE_TRAFFIC: TrafficExchangeItem[] = [

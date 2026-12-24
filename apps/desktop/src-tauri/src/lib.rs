@@ -5602,7 +5602,7 @@ mod tests {
         let parsed: PluginRegistry =
             serde_json::from_value(value).expect("valid PluginRegistry JSON shape");
         assert_eq!(parsed.suites.len(), 6);
-        assert_eq!(parsed.plugins.len(), 14);
+        assert_eq!(parsed.plugins.len(), 15);
 
         let fallback = build_fallback_registry();
         assert_eq!(fallback.suites.len(), 6);
