@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::cell::RefCell;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -947,4 +947,108 @@ fn the_erasure_check_asks_first_and_never_calls_outside_the_workspace_scope() {
         "outside the scope nothing is called or saved"
     );
     assert!(w.on_screen("privacy-check-error"));
+}
+
+/// Whoever deletes the account loses the session: the page answers 401 from then on, and that
+/// is not erasure.
+#[test]
+fn a_page_that_refuses_after_the_deletion_shows_as_not_confirmed_with_the_reason() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut deleted = false;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            deleted |= buf[..n].starts_with(b"DELETE");
+            let (status, body) = match (buf[..n].starts_with(b"DELETE"), deleted) {
+                (true, _) => ("200 OK", "ok"),
+                (false, true) => ("401 Unauthorized", "log in"),
+                (false, false) => ("200 OK", "made-up-marker"),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut w = window(|_, _| {});
+    let host = w.rt.state().host.clone().unwrap();
+    *host.scope.try_lock().unwrap() =
+        policy::ScopePolicy::new(vec!["127.0.0.1".into()], vec![], true);
+    w.press("privacy-tabs:2");
+    w.press("privacy-req-new-empty");
+    w.press("privacy-new-kind");
+    w.press("privacy-new-kind:list:1");
+    w.fill("privacy-new-subject", "CASE-8");
+    w.press("privacy-new-primary");
+    w.fill(
+        "privacy-check-url",
+        &format!("http://127.0.0.1:{port}/erase"),
+    );
+    w.fill("privacy-check-canary", "made-up-marker");
+    w.rt.focus("privacy-check-verify:area");
+    assert!(w.rt.type_text(&format!("http://127.0.0.1:{port}/profile")));
+    w.settle();
+    w.press("privacy-check-run");
+    w.press("privacy-check-dialog-primary");
+    let end = Instant::now() + Duration::from_secs(20);
+    while w.p().saved.requests[0].erasure.is_none() && Instant::now() < end {
+        w.settle();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let check = w.p().saved.requests[0].erasure.clone().unwrap();
+    assert_eq!(check.verdict, proxy::DsarVerdict::Unconfirmed);
+    assert_eq!(
+        super::evidence::dsar_verdict_tone(check.verdict),
+        weft::kit::Tone::Warning
+    );
+    assert!(w.on_screen("privacy-check-saved"));
+    assert!(w.on_screen("privacy-check-url-0"));
+    let surface = proxy::DsarSurfaceStatus {
+        url: "https://app.test/me".into(),
+        pre_erasure_status: Some(200),
+        pre_erasure_canary_found: Some(true),
+        post_erasure_status: Some(401),
+        post_erasure_canary_found: false,
+        traffic_ids: vec![1, 2],
+        result: Some(proxy::DsarSurfaceResult::Unconfirmed),
+        reason: "answered 401; read it with another account".into(),
+    };
+    assert_eq!(
+        super::evidence::endpoint_status_line(&surface),
+        "https://app.test/me: Not confirmed, answered 401; read it with another account. Before: 200 with the marker. After: 401."
+    );
+}
+
+#[test]
+fn a_saved_check_keeps_the_verdict_it_was_given() {
+    use super::model::ErasureCheck;
+    for (words, verdict) in [
+        ("Erased", proxy::DsarVerdict::Erased),
+        ("Retained PII", proxy::DsarVerdict::RetainedPii),
+        ("Erasure failed", proxy::DsarVerdict::ErasureRequestFailed),
+        (
+            "Canary not found first",
+            proxy::DsarVerdict::PreCheckNotFound,
+        ),
+        ("Not confirmed", proxy::DsarVerdict::Unconfirmed),
+    ] {
+        let check = ErasureCheck {
+            on: today(),
+            verdict,
+            receipt: "r".into(),
+            retained: 0,
+        };
+        let saved = serde_json::to_value(&check).unwrap();
+        assert_eq!(saved["verdict"], words);
+        assert_eq!(
+            serde_json::from_value::<ErasureCheck>(saved).unwrap(),
+            check
+        );
+    }
 }

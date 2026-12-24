@@ -194,8 +194,8 @@ pub use passive::{
     scan_and_persist_passive_alerts_with_context, scan_exchange_passively,
 };
 pub use privacy_audit::{
-    DSAR_CANARY_HASH_DOMAIN, DSAR_RECEIPT_DOMAIN, DsarRetainedLocation, DsarSurfaceStatus,
-    DsarVerdict, DsarVerificationReport, DsarVerifyConfig, MAX_DSAR_CANARY_LEN,
+    DSAR_CANARY_HASH_DOMAIN, DSAR_RECEIPT_DOMAIN, DsarRetainedLocation, DsarSurfaceResult,
+    DsarSurfaceStatus, DsarVerdict, DsarVerificationReport, DsarVerifyConfig, MAX_DSAR_CANARY_LEN,
     MAX_DSAR_EXTRA_CANARIES, MAX_DSAR_SUBJECT_ID_LEN, MAX_DSAR_VERIFY_URLS,
     MAX_PRE_CONSENT_EXCHANGES, MAX_PRIVACY_AUDIT_BODY_BYTES, MAX_PRIVACY_AUDIT_FINDINGS,
     NON_ESSENTIAL_COOKIE_MAX_AGE_SECS, PreConsentAuditConfig, PreConsentAuditReport,

@@ -20,6 +20,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - The Coverage ledger keeps every imported row. ffuf results of one host no longer replace another's, and a SARIF row belongs to the tool and what it scanned, which the row names. The first import after the upgrade adds rows beside the old ones of the same target.
 - A SARIF run that failed, logged an error, or does not say it ran is Needs follow-up with the reason, not No issue found; one that failed after finding something is marked partial. An import that stopped at Penta's limit of 2,000 records says so in its rows.
 - Recording coverage by hand needs a note. An empty one was stored as "Verified manually".
+- The erasure check says "Erased" only when the marker was seen before the deletion and seen gone after it. An address that then answers 401, 403, 429, a redirect or a server error, does not answer, or whose page is not read whole makes the verdict "Not confirmed", with the reason beside the address. Without "Look before erasing" the check still finds kept data but does not claim erasure. Saved checks keep the verdict they were given.
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
 
 ## 0.1.0 - Unreleased

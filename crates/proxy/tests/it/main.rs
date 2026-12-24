@@ -20,6 +20,7 @@ mod content_discovery;
 mod crawler_discovery;
 mod custom_checks;
 mod desync_race;
+mod erasure_proof;
 mod global_stop;
 mod http2_invisible;
 mod http2_replay;
