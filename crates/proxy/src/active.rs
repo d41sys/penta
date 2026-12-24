@@ -1966,17 +1966,24 @@ fn with_external_entity(body: &str, point: &InsertionPoint, system_id: &str) -> 
     })
 }
 
+/// Fingerprint of a finding in one parameter of a page. The parameter rides in the query, so two
+/// vulnerable parameters on one path stay separate; the query the page was asked with does not
+/// count. `host` is without its port.
+#[must_use]
+pub fn parameter_fingerprint(class: &str, host: &str, path: &str, parameter: &str) -> String {
+    let path = path.split('?').next().unwrap_or(path);
+    let parameter: String = url::form_urlencoded::byte_serialize(parameter.as_bytes()).collect();
+    compute_finding_fingerprint(class, host, &format!("{path}?{parameter}="))
+}
+
 /// Store `issue` as a finding, or as one more sighting of the finding it repeats, and attach its
 /// exchanges. The finding's id, and whether its evidence could be stored.
 fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result<(), StoreError>)> {
     let parsed = Url::parse(&issue.url).ok()?;
     let asset = parsed.host_str().unwrap_or_default().to_string();
-    // The parameter rides in the query so two vulnerable parameters on one path stay separate.
-    let param: String =
-        url::form_urlencoded::byte_serialize(issue.insertion_point.name.as_bytes()).collect();
-    let endpoint = format!("{}?{param}=", parsed.path());
     let class = issue.class();
-    let fingerprint = compute_finding_fingerprint(&class, &asset, &endpoint);
+    let fingerprint =
+        parameter_fingerprint(&class, &asset, parsed.path(), &issue.insertion_point.name);
     let id = format!("scan-{}", fingerprint.chars().take(16).collect::<String>());
     let title = format!("{} in `{}`", issue.title, issue.insertion_point.name);
     let lead_title = format!("{SQL_LEAD_TITLE} in `{}`", issue.insertion_point.name);

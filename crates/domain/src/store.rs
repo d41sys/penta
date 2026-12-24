@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::events::{Actor, EventKind, WorkspaceEvent};
-use crate::fingerprint::compute_finding_fingerprint;
 use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus,
@@ -1990,26 +1989,6 @@ impl WorkspaceStore {
             ],
         )?;
         Ok(())
-    }
-
-    /// Atomically deduplicate and persist a finding inside a `BEGIN IMMEDIATE` transaction.
-    ///
-    /// Computes the canonical deduplication fingerprint from `(vuln_class, asset_id, endpoint)`
-    /// via [`compute_finding_fingerprint`] and delegates to
-    /// [`Self::upsert_finding_dedup_with_fingerprint`].
-    ///
-    /// Returns `(finding_id, was_deduplicated)`.
-    pub fn upsert_finding_dedup(
-        &self,
-        finding: &FindingRecord,
-    ) -> Result<(String, bool), StoreError> {
-        let asset = finding.asset_id.as_deref().unwrap_or("");
-        let endpoint = finding
-            .asset_id
-            .as_deref()
-            .unwrap_or(finding.title.as_str());
-        let fp = compute_finding_fingerprint(&finding.vuln_class, asset, endpoint);
-        self.upsert_finding_dedup_with_fingerprint(finding, &fp)
     }
 
     /// Atomically deduplicate and persist a finding using an explicit canonical `fingerprint`

@@ -15,6 +15,8 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - An active scan no longer drops issues it confirmed after the fifth of a kind on a site.
 - An active scan no longer reports SQL injection when a quote only causes a type error, as a bound parameter does. The quote must break the query, the same quote closed must not, and both must repeat. A syntax error that both cause is a medium lead, unless the boolean or time check proves the injection.
 - A blind finding of the active scan names the request that carried the payload, and keeps it. Before, it kept no request.
+- An agent's reports over MCP are kept apart by endpoint, parameter and source line. Before, two of one CWE on one host, or in one file, became one finding. `record_finding` takes a `parameter`, and a report that joins an existing finding returns that finding's title and place. Findings already stored are not changed, so a bug reported before and after the upgrade appears once more.
+- An exported report no longer merges findings that have no fingerprint and name only a host.
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
 
 ## 0.1.0 - Unreleased

@@ -26,7 +26,7 @@ pub use report::{
     Exported, ReportError, Screenshots, export_workspace_attestation, export_workspace_pdf,
 };
 
-use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
+use crate::fingerprint::{compute_finding_fingerprint, names_a_place, normalize_vuln_class};
 use crate::screenshot::Screenshot;
 use crate::store::{
     CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingRecord,
@@ -1740,9 +1740,12 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
 }
 
 /// Cross-tool fingerprint deduplication: collapses duplicate findings sharing the same normalized
-/// triage fingerprint (or canonical `compute_finding_fingerprint` fallback), keeping the highest
+/// triage fingerprint, keeping the highest
 /// severity, CVSS v4.0 score, lifecycle status, PoE level (`L1` to `L5`), and triage status while
 /// merging all distinct bound evidence receipts, verification notes, and retest history.
+///
+/// A finding without a fingerprint merges by its asset when that names a place, by its title when
+/// it has no asset, and otherwise stands alone.
 #[must_use]
 pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedFinding> {
     let mut order: Vec<String> = Vec::new();
@@ -1755,13 +1758,14 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
             .map(|t| t.fingerprint.trim().to_ascii_lowercase())
             .filter(|fp| !fp.is_empty())
             .unwrap_or_else(|| {
-                let asset = item.finding.asset_id.as_deref().unwrap_or("");
-                let endpoint = item
-                    .finding
-                    .asset_id
-                    .as_deref()
-                    .unwrap_or(item.finding.title.as_str());
-                compute_finding_fingerprint(&item.finding.vuln_class, asset, endpoint)
+                let finding = &item.finding;
+                match finding.asset_id.as_deref() {
+                    Some(asset) if names_a_place(asset) => {
+                        compute_finding_fingerprint(&finding.vuln_class, asset, asset)
+                    }
+                    Some(_) => format!("finding:{}", finding.id),
+                    None => compute_finding_fingerprint(&finding.vuln_class, "", &finding.title),
+                }
             });
 
         if let Some(existing) = merged.get_mut(&key) {
@@ -3515,6 +3519,48 @@ fn extract_controls_from_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn findings_without_a_fingerprint_merge_only_where_they_name_one_place() {
+        let mk = |id: &str, title: &str, asset: Option<&str>| EnrichedFinding {
+            screenshots: Vec::new(),
+            finding: FindingRecord {
+                id: id.to_string(),
+                title: title.to_string(),
+                severity: "medium".to_string(),
+                vuln_class: "CWE-79".to_string(),
+                status: "candidate".to_string(),
+                asset_id: asset.map(ToString::to_string),
+                traffic_id: None,
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            triage: None,
+            evidence: Vec::new(),
+            cvss4: None,
+            retests: Vec::new(),
+        };
+        let kept = |asset: Option<&str>, titles: [&str; 2]| {
+            deduplicate_enriched_findings(&[mk("a", titles[0], asset), mk("b", titles[1], asset)])
+                .len()
+        };
+        // A host or a file does not say where in it.
+        for asset in [
+            "host:app.test",
+            "app.test:8443",
+            "origin:https://app.test",
+            "https://app.test/",
+            "file:src/app.js",
+        ] {
+            assert_eq!(kept(Some(asset), ["XSS", "XSS"]), 2, "{asset}");
+        }
+        for asset in ["https://app.test/search?q=1", "endpoint:/api/orders/1"] {
+            assert_eq!(kept(Some(asset), ["XSS in q", "Echoed q"]), 1, "{asset}");
+        }
+        assert_eq!(kept(None, ["XSS", "XSS"]), 1);
+        assert_eq!(kept(None, ["XSS in search", "XSS in profile"]), 2);
+    }
 
     #[test]
     fn deduplicates_cross_tool_findings_and_resolves_living_remediation() {

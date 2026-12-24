@@ -1095,17 +1095,20 @@ fn a_description_is_text_in_the_html_report() {
 #[test]
 fn findings_merged_as_duplicates_keep_all_their_screenshots() {
     let ws = Workspace::new("merged");
-    // The same class at the same asset: one finding in a report.
-    ws.store
-        .upsert_finding(&FindingRecord {
-            id: "F-2".into(),
-            ..finding("F-1", "Invoice leak")
-        })
-        .unwrap();
-    ws.attach("F-1", "one.png", &planted_png());
-    ws.attach("F-2", "two.jpg", BLOCKS_444);
+    // The same class at the same endpoint: one finding in a report.
+    for id in ["F-2", "F-3"] {
+        ws.store
+            .upsert_finding(&FindingRecord {
+                asset_id: Some("endpoint:https://shop.lab/api/invoices/1".into()),
+                ..finding(id, "Invoice leak")
+            })
+            .unwrap();
+    }
+    ws.attach("F-2", "one.png", &planted_png());
+    ws.attach("F-3", "two.jpg", BLOCKS_444);
     let report = ws.linked(false).unwrap();
-    assert_eq!(report.text().matches("<article").count(), 1, "merged");
+    // Beside the workspace's own F-1.
+    assert_eq!(report.text().matches("<article").count(), 2, "merged");
     assert_eq!(report.screenshot_count(), 2);
     assert_eq!(inline_images(&report.inline()).len(), 2);
 }
