@@ -240,6 +240,40 @@ async fn h2_and_h1_clients_share_the_listener_and_history_records_the_version() 
     Ok(())
 }
 
+/// An HTTP/2 client can ask a server for another site; its row must not read as this one's.
+#[tokio::test]
+async fn history_names_the_other_host_an_h2_client_asked_for() -> TestResult {
+    let origin = spawn_origin(H2_AND_H1).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = start(
+        "h2-foreign",
+        &store,
+        &EventBus::new(),
+        ListenerRouting::default(),
+    )
+    .await?;
+    let own = format!("localhost:{}", origin.port());
+    for (path, authority, host_line) in [
+        ("/own", own.as_str(), None),
+        ("/foreign", "other.example", Some("other.example")),
+    ] {
+        let tls = connect_mitm(&proxy, origin.port(), &[b"h2"]).await?;
+        let req = Request::get(format!("https://{authority}{path}")).body(Full::default())?;
+        let (_, body) = send(tls, true, req).await?;
+        assert_eq!(body, format!("HTTP/2.0 GET {path} body=0 host={authority}"));
+        let record = recorded(&store, path)?;
+        assert_eq!(record.host, own);
+        let headers = domain::HeaderList::from_json(&record.request_headers_json)?;
+        assert_eq!(headers.get("host"), host_line, "{path}");
+        assert_eq!(
+            proxy::asks_for_host(&headers, "localhost", origin.port()),
+            host_line.is_none()
+        );
+    }
+    proxy.shutdown();
+    Ok(())
+}
+
 #[tokio::test]
 async fn h2_only_upstream_is_reached_from_an_h1_client() -> TestResult {
     let origin = spawn_origin(H2_ONLY).await?;

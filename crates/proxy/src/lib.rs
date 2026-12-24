@@ -213,7 +213,7 @@ pub use race::{
 };
 pub use replay::{
     ForeignHost, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
-    RoleDiffResult, diff_role_replay, replay_request, replay_request_with_vault,
+    RoleDiffResult, asks_for_host, diff_role_replay, replay_request, replay_request_with_vault,
     replay_traffic_by_id, replay_with_options, replay_with_pipeline, replay_with_tls,
 };
 pub use rewrite::{
@@ -984,6 +984,16 @@ async fn forward_http_exchange(
         .get_all(CRAWLER_TOOL_HEADER)
         .any(|v| v == CRAWLER_TOKEN.as_str());
     req_headers.remove(CRAWLER_TOOL_HEADER);
+    // An HTTP/2 client names the site in `:authority`. One that asks this server for another
+    // host is written as the `Host` line it stands for, or History would show this host's page.
+    if !req_headers.contains("host")
+        && let Some(authority) = req.uri().authority()
+    {
+        let named = HeaderList::from_iter([("host", authority.as_str())]);
+        if !asks_for_host(&named, &host, port) {
+            req_headers.push("host", authority.as_str());
+        }
+    }
     let (parts, body) = req.into_parts();
     let mut req_bytes =
         match read_incoming_body_bounded(&parts.headers, body, MAX_ACCEPTED_BODY_BYTES).await {

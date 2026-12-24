@@ -1711,6 +1711,15 @@ fn names_host(value: &str, host: &str, port: u16) -> bool {
     })
 }
 
+/// Whether a request with `headers`, sent to `host` at `port`, asked for that host and not for
+/// another one the same server answers for. One without a `Host` header did.
+#[must_use]
+pub fn asks_for_host(headers: &HeaderList, host: &str, port: u16) -> bool {
+    headers
+        .get_all("host")
+        .all(|value| names_host(value, host, port))
+}
+
 /// The sends of one run that were refused: how many, and why the first one was.
 #[derive(Debug, Default)]
 pub(crate) struct Refusals {
