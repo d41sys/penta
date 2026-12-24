@@ -21,6 +21,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A SARIF run that failed, logged an error, or does not say it ran is Needs follow-up with the reason, not No issue found; one that failed after finding something is marked partial. An import that stopped at Penta's limit of 2,000 records says so in its rows.
 - Recording coverage by hand needs a note. An empty one was stored as "Verified manually".
 - The erasure check says "Erased" only when the marker was seen before the deletion and seen gone after it. An address that then answers 401, 403, 429, a redirect or a server error, does not answer, or whose page is not read whole makes the verdict "Not confirmed", with the reason beside the address. Without "Look before erasing" the check still finds kept data but does not claim erasure. Saved checks keep the verdict they were given.
+- A YARA or Falco rule passes its tests only when it caught a case it should catch and stayed quiet on one it should not. A run with no cases, or only one kind, is "Not proven" and says what to add; it was a pass with 100% precision and recall. A percentage with nothing behind it is a dash.
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
 
 ## 0.1.0 - Unreleased

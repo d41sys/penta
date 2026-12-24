@@ -56,7 +56,7 @@ pub use detection_runner::{
     DetectionCaseResult, DetectionError, DetectionRuleInput, DetectionRuleKind, DetectionRulePack,
     DetectionTestCase, DetectionTestReport, MAX_CONDITION_DEPTH, MAX_CONDITION_TOKENS,
     MAX_DETECTION_CASES, MAX_DETECTION_FIXTURE_BYTES, MAX_DETECTION_RULE_BYTES, MAX_YARA_STRINGS,
-    export_detection_rule_pack, run_detection_test_suite,
+    MissingCases, RuleOutcome, export_detection_rule_pack, run_detection_test_suite,
 };
 pub use diff::{
     HostObservation, JsBundleChange, ReconDeltaReport, ReconSnapshot, StatusFlip, TechChange,

@@ -87,13 +87,17 @@ fn detection_runner_evaluates_yara_sigma_falco_and_exports_packs()
         };
         let cases: Vec<DetectionTestCase> = serde_json::from_str(&fixtures_json)?;
         let report = run_detection_test_suite(&rule, &cases)?;
-        assert!(report.passed, "built-in {kind:?} rule suite must pass");
+        assert_eq!(
+            report.outcome,
+            workflow::RuleOutcome::Passed,
+            "built-in {kind:?} rule suite must pass"
+        );
         assert_eq!(report.tp, 1);
         assert_eq!(report.fp, 0);
         assert_eq!(report.tn, 2);
         assert_eq!(report.fn_count, 0);
-        assert!((report.precision - 1.0).abs() < 1e-9);
-        assert!((report.recall - 1.0).abs() < 1e-9);
+        assert_eq!(report.precision, Some(1.0));
+        assert_eq!(report.recall, Some(1.0));
 
         let pack = export_detection_rule_pack(&rule)?;
         assert!(pack.sigma_yaml.contains("title:"));
@@ -567,4 +571,50 @@ fn certificate_strings_are_cleaned_and_cut_before_they_are_shown() {
     assert_eq!(out.chars().count(), MAX_CERT_TEXT + 1);
     assert!(out.ends_with('…'));
     assert_eq!(shown("CN=example.com"), "CN=example.com");
+}
+
+#[test]
+fn an_untested_rule_reads_as_not_proven_and_says_what_to_add() {
+    use super::detection::subset_summary;
+    use weft::kit::Tone;
+    let rule = DetectionRuleInput {
+        kind: DetectionRuleKind::Yara,
+        source: r#"rule Evil { strings: $a = "evil" condition: $a }"#.into(),
+    };
+    let said = |cases: &str| {
+        let cases: Vec<DetectionTestCase> = serde_json::from_str(cases).unwrap();
+        subset_summary(&run_detection_test_suite(&rule, &cases).unwrap())
+    };
+    let evil = r#"{"id":"a","expected_match":true,"payload":"evil"}"#;
+    let good = r#"{"id":"b","expected_match":false,"payload":"good"}"#;
+    let missed = r#"{"id":"c","expected_match":true,"payload":"good"}"#;
+    for (cases, tone, words) in [
+        (
+            "[]".to_string(),
+            Tone::Warning,
+            "Not proven: add a case the rule should match and one it should not. Evil: 0 of 0 cases, precision —, recall —",
+        ),
+        (
+            format!("[{good}]"),
+            Tone::Warning,
+            "Not proven: add a case the rule should match. Evil: 1 of 1 cases, precision —, recall —",
+        ),
+        (
+            format!("[{evil}]"),
+            Tone::Warning,
+            "Not proven: add a case the rule should not match. Evil: 1 of 1 cases, precision 100%, recall 100%",
+        ),
+        (
+            format!("[{evil},{good}]"),
+            Tone::Success,
+            "Evil: 2 of 2 cases, precision 100%, recall 100%",
+        ),
+        (
+            format!("[{missed}]"),
+            Tone::Danger,
+            "Evil: 0 of 1 cases, precision —, recall 0%",
+        ),
+    ] {
+        assert_eq!(said(&cases), (tone, words.to_string()));
+    }
 }
