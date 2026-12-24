@@ -691,7 +691,7 @@ fn a_page_is_found_with_or_without_its_schemes_own_port() -> Result<(), StoreErr
     let find = |scheme, host, port| {
         Ok::<_, StoreError>(
             store
-                .newest_page_as_sent(scheme, host, port, "/app.js?v=1")?
+                .newest_page_as_sent(scheme, host, port, "/app.js?v=1", |_| true)?
                 .map(|row| row.id),
         )
     };

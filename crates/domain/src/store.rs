@@ -1702,13 +1702,15 @@ impl WorkspaceStore {
     /// The newest exchange in which the target itself answered a GET of exactly
     /// `scheme://host:port` + `path` (with its query) with 200:
     /// one Penta's proxy, crawler, Repeater or agent sent, not an imported one, and not one a
-    /// rewrite rule or the operator changed on the way.
+    /// rewrite rule or the operator changed on the way. One whose request headers `asked` turns
+    /// down is passed over: a `Host` header can ask that address for another site's page.
     pub fn newest_page_as_sent(
         &self,
         scheme: &str,
         host: &str,
         port: u16,
         path: &str,
+        asked: impl Fn(&HeaderList) -> bool,
     ) -> Result<Option<TrafficRecord>, StoreError> {
         // A row names its port, but one without a port means the scheme's own.
         let with_port = format!("{host}:{port}");
@@ -1727,10 +1729,15 @@ impl WorkspaceStore {
              WHERE host IN (?1, ?2) AND status_code = 200 AND path = ?3 AND scheme = ?4
                AND method = 'GET' AND edited = 0
                AND tool IN ('proxy', 'crawler', 'repeater', 'agent')
-             ORDER BY id DESC LIMIT 1",
+             ORDER BY id DESC",
         )?;
-        let mut rows = stmt.query_map(params![with_port, bare, path, scheme], map_traffic_row)?;
-        rows.next().transpose().map_err(StoreError::from)
+        for row in stmt.query_map(params![with_port, bare, path, scheme], map_traffic_row)? {
+            let row = row?;
+            if asked(&HeaderList::from_json(&row.request_headers_json)?) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
     }
 
     /// Full-text search across HTTP traffic (URLs, headers, request & response bodies) using SQLite FTS5.

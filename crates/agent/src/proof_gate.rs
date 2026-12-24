@@ -17,6 +17,7 @@ use proxy::browser::find_chromium;
 use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
+use url::Position;
 
 use crate::evidence::{EvidenceClaim, check_evidence, check_traffic_matches_target};
 use crate::verifier::{
@@ -699,6 +700,12 @@ impl Sent<'_> {
     fn differences(&self, request: &PocRequest, other: &PocRequest) -> Vec<&'static str> {
         let method = self.row.method.eq_ignore_ascii_case(&request.method);
         let url = self.has_url(&request.url);
+        // The gate leaves a stated `Host` out and asks for the URL's own.
+        let host = url::Url::parse(&request.url).is_ok_and(|url| {
+            url.host_str()
+                .zip(url.port_or_known_default())
+                .is_some_and(|(host, port)| proxy::asks_for_host(&self.headers, host, port))
+        });
         let headers = request
             .headers
             .keys()
@@ -725,6 +732,7 @@ impl Sent<'_> {
         [
             (method, "method"),
             (url, "URL"),
+            (host, "Host"),
             (headers, "headers"),
             (body, "body"),
         ]
@@ -733,27 +741,37 @@ impl Sent<'_> {
         .collect()
     }
 
+    /// Whether this went to `wanted` as the gate sends it. The row's path is compared as it was
+    /// sent: `/a/../b` is not the request for `/b`.
     fn has_url(&self, wanted: &str) -> bool {
-        let Ok(mut wanted) = url::Url::parse(wanted) else {
+        let Ok(wanted) = url::Url::parse(wanted) else {
             return false;
         };
-        wanted.set_fragment(None);
         let scheme = match self.row.scheme {
             TrafficScheme::Http => "http",
             TrafficScheme::Https => "https",
             // Rows that never recorded a scheme cannot disagree about it.
             TrafficScheme::Unknown => wanted.scheme(),
         };
-        let url = format!("{scheme}://{}{}", self.row.host, self.row.path);
-        let Ok(mut url) = url::Url::parse(&url) else {
+        let Ok(server) = url::Url::parse(&format!("{scheme}://{}", self.row.host)) else {
             return false;
         };
-        url.set_fragment(None);
-        same_value(
-            &upper_percent_hex(url.as_str()),
-            &upper_percent_hex(wanted.as_str()),
-        )
+        server[..Position::BeforePath] == wanted[..Position::BeforePath]
+            && same_value(
+                &comparable_path(&self.row.path),
+                &comparable_path(&wanted[Position::BeforePath..Position::AfterQuery]),
+            )
     }
+}
+
+/// `path` with vault handles as `Url` writes them (History keeps their braces) and percent
+/// escapes in one case.
+fn comparable_path(path: &str) -> String {
+    upper_percent_hex(
+        &path
+            .replace("{{vault:", "%7B%7Bvault:")
+            .replace("}}", "%7D%7D"),
+    )
 }
 
 /// `url` with the two digits of every percent escape in upper case: `%c3` and `%C3` are the
@@ -1243,6 +1261,37 @@ mod tests {
             ..sent("GET", &[])
         };
         assert!(take(&as_a, &encoded, (canonical, ""), other).await?);
+
+        // The gate resolves dot segments and asks for the URL's own host, so an exchange that
+        // sent anything else is another request.
+        let own = sent("GET", &[("Host", &addr.to_string())]);
+        assert!(
+            take(&as_a, &anonymous, (own, ""), other).await?,
+            "its own Host"
+        );
+        let foreign = sent("GET", &[("Host", "other.example")]);
+        assert!(
+            !take(&as_a, &anonymous, (foreign, ""), other).await?,
+            "another virtual host"
+        );
+        for typed in ["/app/../search", "/app/%2e%2e/search", "/search#f"] {
+            let row = TrafficRecord {
+                path: typed.into(),
+                ..sent("GET", &[])
+            };
+            assert!(!take(&as_a, &anonymous, (row, ""), other).await?, "{typed}");
+        }
+
+        // History keeps the braces of a handle that `Url` encodes in a path.
+        let keyed = json!({ "method": "GET", "url": format!("http://{addr}/u/{{{{vault:a}}}}/x?k={{{{vault:a}}}}") });
+        let row = TrafficRecord {
+            path: "/u/{{vault:a}}/x?k={{vault:a}}".into(),
+            ..sent("GET", &[])
+        };
+        assert!(
+            take(&as_a, &keyed, (row, ""), other).await?,
+            "a handle in the path"
+        );
 
         // The refusal names what differed, and none of the values.
         let wrong = TrafficRecord {

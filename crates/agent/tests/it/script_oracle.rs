@@ -487,7 +487,10 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
     let html: Edit = |r| {
         r.response_headers_json = r#"[["content-type","text/html; charset=utf-8"]]"#.to_string();
     };
-    let refused: [(&str, &[u8], Edit); 13] = [
+    let elsewhere: Edit = |r| {
+        r.request_headers_json = r#"[["Host","other.example"]]"#.to_string();
+    };
+    let refused: [(&str, &[u8], Edit); 14] = [
         (
             "a sign-in page",
             b"\n<!doctype html><title>Sign in</title>",
@@ -510,6 +513,7 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
         ("a POST", sink, |r| r.method = "POST".to_string()),
         ("not a 200", sink, |r| r.status_code = 206),
         ("https", sink, |r| r.scheme = domain::TrafficScheme::Https),
+        ("from another virtual host", sink, elsewhere),
         ("not kept", sink, |r| r.response_blob_hash = None),
         ("withheld", withheld, |_| {}),
         ("not finished", sink, |r| {
@@ -580,6 +584,15 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
     .await?;
     assert_eq!(report.level, ProofLevel::L1Claim);
     assert_eq!(report.attack.scripts.served[0].traffic_id, newest);
+
+    // One another virtual host sent later does not hide it.
+    let history = History::new()?;
+    let own = format!(r#"[["host","{}"]]"#, app.addr);
+    let sent = history.row(app.addr, sink, |r| r.request_headers_json.clone_from(&own))?;
+    history.row(app.addr, b"/* harmless */", elsewhere)?;
+    let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
+    assert_eq!(report.level, ProofLevel::L3Replayed);
+    assert_eq!(report.attack.scripts.served[0].traffic_id, sent);
 
     // On another host: it runs when that host is in scope, and not when it is not.
     let proof = self::proof(app.addr, "/cross");
