@@ -16,6 +16,7 @@ use proxy::active::{
 };
 use proxy::intruder::{AttackContext, AttackControl};
 use proxy::scan_report::{MAX_LISTED_UNTESTED, ScanEnding, UntestedReason};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -355,6 +356,42 @@ async fn an_unanswered_try_leaves_the_input_to_the_next_request() -> TestResult 
     assert_eq!(report.untested.count(UntestedReason::Repeated), 0);
     assert_eq!(report.untested.count(UntestedReason::NoAnswer), 7 * 3);
     assert_eq!(report.items_done, 1);
+    Ok(())
+}
+
+/// A firewall that drops one kind of probe must not lift the limit for each route.
+#[tokio::test]
+async fn an_input_answered_in_part_counts_as_a_try() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if !head.contains('\'') && !head.contains("%27") {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        }
+    });
+    let store = WorkspaceStore::open_in_memory()?;
+    let requests: Vec<_> = (1..=7)
+        .map(|n| get(addr, &format!("/orders/{n}?id=1")))
+        .collect();
+    let cfg = ActiveAuditConfig {
+        checks: vec![CheckId::SqlError, CheckId::XssReflected],
+        ..xss_only()
+    };
+    let report = audit(&store, &requests, &cfg).await;
+    let repeated = listed(&report, UntestedReason::Repeated);
+    assert!(
+        repeated.iter().any(|(_, name)| name == "id"),
+        "{repeated:?}"
+    );
     Ok(())
 }
 

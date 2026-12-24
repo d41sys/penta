@@ -105,7 +105,16 @@ async fn start_app(dns: Option<SocketAddr>) -> Result<SocketAddr, Box<dyn std::e
                                 lookup(dns, &host).await;
                             }
                         }
-                        let body = query(req.uri().path(), &id, &quoted);
+                        // A shell that is given the header inside double quotes.
+                        let agent = req.headers().get("user-agent");
+                        let runs = agent
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.contains("$(echo pnt$((7*191)))"));
+                        let body = if runs && req.uri().path() == "/log" {
+                            "pnt1337".to_string()
+                        } else {
+                            query(req.uri().path(), &id, &quoted)
+                        };
                         Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
                             body,
                         ))))
@@ -144,16 +153,13 @@ async fn audit(
             body: String::new(),
         })
         .collect();
-    let cfg = ActiveAuditConfig {
-        test_headers: Vec::new(),
-        ..cfg
-    };
     run_active_audit(&requests, &cfg, ctx, &AttackControl::default(), |_| {}).await
 }
 
 fn only(checks: &[CheckId]) -> ActiveAuditConfig {
     ActiveAuditConfig {
         checks: checks.to_vec(),
+        test_headers: Vec::new(),
         ..ActiveAuditConfig::default()
     }
 }
@@ -289,6 +295,45 @@ async fn an_error_the_control_also_causes_waits_for_the_other_sql_checks() -> Te
     assert_eq!(kept.title, proven.title);
     assert_eq!(kept.summary, proven.summary);
     assert_eq!(kept.traffic_id, proven.traffic_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rescan_leaves_the_text_an_agent_gave_a_scans_finding() -> TestResult {
+    let addr = start_app(None).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let cfg = only(&[CheckId::SqlError]);
+    audit(&store, addr, &["/string?id=7"], cfg.clone()).await;
+    let scanned = finding(&store)?;
+    for status in ["candidate", "fixed"] {
+        let told = FindingRecord {
+            title: "Login bypass".into(),
+            severity: "low".into(),
+            summary: "What the agent saw.".into(),
+            status: status.into(),
+            ..scanned.clone()
+        };
+        store.upsert_finding(&told)?;
+        audit(&store, addr, &["/string?id=7"], cfg.clone()).await;
+        let kept = finding(&store)?;
+        assert_eq!(kept.title, told.title);
+        assert_eq!(kept.severity, told.severity);
+        assert_eq!(kept.summary, told.summary);
+        assert_eq!(kept.status, status);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_header_is_tried_with_every_shell_payload_it_can_carry() -> TestResult {
+    let addr = start_app(None).await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let cfg = ActiveAuditConfig {
+        test_headers: vec!["User-Agent".into()],
+        ..only(&[CheckId::CommandInjection])
+    };
+    let report = audit(&store, addr, &["/log"], cfg).await;
+    assert_eq!(report.issues.len(), 1, "{:#?}", report.issues);
     Ok(())
 }
 

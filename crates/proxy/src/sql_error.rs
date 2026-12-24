@@ -108,11 +108,17 @@ fn oracle(code: &str) -> SqlErrorKind {
         "00900" | "00907" | "00911" | "00905" | "00921" | "00923" | "00933" | "00936" | "01740"
         | "01756" => SqlErrorKind::Syntax,
         // Inconsistent types, invalid number, and values that do not fit a date's format.
-        "00932" | "01722" | "01830" | "01841" | "01843" | "01847" | "01858" | "01861" | "06502" => {
-            SqlErrorKind::Conversion
-        }
+        // Then a bound LIKE or regular expression pattern.
+        "01424" | "01425" | "12725" | "12726" | "12727" | "12728" | "00932" | "01722" | "01830"
+        | "01841" | "01843" | "01847" | "01858" | "01861" | "06502" => SqlErrorKind::Conversion,
         _ => SqlErrorKind::Generic,
     }
+}
+
+/// Whether the error is MySQL's 1139, of a bound `REGEXP` pattern it cannot read. It comes with the
+/// state of a syntax error.
+fn names_a_bad_regexp(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("' from regexp")
 }
 
 /// The most telling database error in `body` that `baseline` does not show, with its text.
@@ -123,7 +129,12 @@ pub(crate) fn find(body: &str, baseline: &str) -> Option<(SqlErrorKind, String)>
             pattern.regex.captures_iter(body).filter_map(|found| {
                 let text = found.get(0)?.as_str();
                 let code = found.get(1).map_or("", |code| code.as_str());
-                Some(((pattern.kind_of)(&code.to_ascii_uppercase()), text))
+                let kind = if code == "42000" && names_a_bad_regexp(body) {
+                    SqlErrorKind::Conversion
+                } else {
+                    (pattern.kind_of)(&code.to_ascii_uppercase())
+                };
+                Some((kind, text))
             })
         })
         .filter(|(_, text)| !baseline.contains(text))
@@ -167,6 +178,35 @@ mod tests {
             (
                 "sqlite3.OperationalError: near \"''\": syntax error",
                 Some(Syntax),
+            ),
+            // What a bound LIKE or REGEXP pattern answers a stray character with.
+            (
+                "java.sql.SQLException: ORA-01424: missing or illegal character following the escape character",
+                Some(Conversion),
+            ),
+            (
+                "ORA-01425: escape character must be character string of length 1",
+                Some(Conversion),
+            ),
+            (
+                "ORA-12725: unmatched parentheses in regular expression",
+                Some(Conversion),
+            ),
+            (
+                "SQLSTATE[42000]: Syntax error or access violation: 1139 Got error 'nothing to repeat at offset 0' from regexp",
+                Some(Conversion),
+            ),
+            (
+                "SQLSTATE[42000]: Syntax error or access violation: 1064 You have an error in your SQL syntax",
+                Some(Syntax),
+            ),
+            (
+                "SQL state [42000]; error code [1139]; Got error 'nothing to repeat' from regexp",
+                Some(Conversion),
+            ),
+            (
+                "SQL Error: 1139, SQLState: 42000\nGot error 'nothing to repeat' from regexp",
+                Some(Conversion),
             ),
             ("invalid input, please try again", None),
         ] {

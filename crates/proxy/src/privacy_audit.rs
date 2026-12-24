@@ -741,10 +741,10 @@ async fn check_erasure(
 
     // Step 1: Optional pre-erasure canary confirmation
     let mut pre_erasure_found = false;
-    // The surfaces whose first read may have missed the marker.
-    let mut first_read_cut = vec![false; endpoint_statuses.len()];
+    // Why the first look at a surface may have missed the marker.
+    let mut first_look_missed = vec![None; endpoint_statuses.len()];
     if config.run_pre_check {
-        for (status, cut) in endpoint_statuses.iter_mut().zip(&mut first_read_cut) {
+        for (status, missed) in endpoint_statuses.iter_mut().zip(&mut first_look_missed) {
             let probe = ReplayRequest {
                 method: "GET".to_string(),
                 url: status.url.clone(),
@@ -764,7 +764,16 @@ async fn check_erasure(
             .is_some();
             status.pre_erasure_status = Some(resp.status_code);
             status.pre_erasure_canary_found = Some(found);
-            *cut = !found && body.unread.is_some();
+            if !found {
+                *missed = match resp.status_code {
+                    200..=299 | 404 | 410 => body
+                        .unread
+                        .map(|_| "not read whole before the erasure".to_string()),
+                    code => Some(format!(
+                        "answered {code} before the erasure, so not known to be clean"
+                    )),
+                };
+            }
             status.traffic_ids.push(resp.traffic_id);
             if found {
                 pre_erasure_found = true;
@@ -835,7 +844,7 @@ async fn check_erasure(
 
     // Step 3: Re-query every verification surface post-erasure
     let mut retained_locations = Vec::new();
-    for (status, first_read_cut) in endpoint_statuses.iter_mut().zip(first_read_cut) {
+    for (status, missed) in endpoint_statuses.iter_mut().zip(first_look_missed) {
         let probe = ReplayRequest {
             method: "GET".to_string(),
             url: status.url.clone(),
@@ -861,7 +870,7 @@ async fn check_erasure(
         );
         let (result, reason) = judge_surface(
             status.pre_erasure_canary_found,
-            first_read_cut,
+            missed,
             resp.status_code,
             retained_where,
             body.unread,
@@ -981,7 +990,7 @@ fn map_replay_error(err: ReplayError) -> PrivacyAuditError {
 /// What a surface that answered after the erasure request says about it, and why.
 fn judge_surface(
     seen_before: Option<bool>,
-    first_read_cut: bool,
+    first_look_missed: Option<String>,
     status: u16,
     found: Option<&str>,
     unread: Option<String>,
@@ -991,14 +1000,14 @@ fn judge_surface(
         let location = location.replace('+', " and ");
         return (Kept, format!("the marker is still in the {location}"));
     }
-    match seen_before {
-        None => return (Unproven, "not read before the erasure".to_string()),
-        // It may have held the marker in the part that was not read, and may hold it still.
-        Some(false) if first_read_cut && !matches!(status, 404 | 410) => {
-            return (Unconfirmed, "not read whole before the erasure".to_string());
+    match (seen_before, first_look_missed) {
+        (None, _) => return (Unproven, "not read before the erasure".to_string()),
+        // It may have held the marker unseen, and may hold it still.
+        (Some(false), Some(missed)) if !matches!(status, 404 | 410) => {
+            return (Unconfirmed, missed);
         }
-        Some(false) => return (Unproven, "the marker was not here before".to_string()),
-        Some(true) => {}
+        (Some(false), _) => return (Unproven, "the marker was not here before".to_string()),
+        (Some(true), _) => {}
     }
     match (status, unread) {
         (404 | 410, _) => (Gone, format!("answered {status}")),
@@ -2204,7 +2213,7 @@ mod tests {
             withheld: Some("response body withheld: made up".to_string()),
         };
         let body = SearchedBody::of(&resp);
-        let (result, reason) = judge_surface(Some(true), false, 200, None, body.unread);
+        let (result, reason) = judge_surface(Some(true), None, 200, None, body.unread);
         assert_eq!(result, DsarSurfaceResult::Unconfirmed);
         assert!(reason.contains("withheld"));
     }

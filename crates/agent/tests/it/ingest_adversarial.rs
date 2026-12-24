@@ -683,6 +683,33 @@ fn ffuf(host: &str, count: usize) -> String {
         .to_string()
 }
 
+#[test]
+fn ffuf_results_of_one_address_are_kept_apart_by_host_and_input()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open_in_memory()?;
+    // ffuf gives every result a hash of its own run.
+    for run in ["aa", "bb"] {
+        let found = |host: &str, word: &str, n: usize| {
+            serde_json::json!({ "url": "http://a.test/", "status": 200, "length": 1, "host": host,
+                "input": { "FFUFHASH": format!("{run}{n}"), "FUZZ": word } })
+        };
+        let file = serde_json::json!({ "results": [
+            found("dev.a.test", "dev", 1), found("old.a.test", "old", 2),
+            found("a.test", "id=1", 3), found("a.test", "id=2", 4),
+        ] });
+        let report = ingest_scan_output(ScanFormat::FfufJson, &file.to_string(), &store)?;
+        assert_eq!(report.coverage_added, 4);
+    }
+    let rows = ledger(&store)?;
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows.iter().any(|r| r.evidence.contains("dev.a.test")),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|r| r.evidence.contains("id=2")), "{rows:?}");
+    Ok(())
+}
+
 /// A SARIF file with one run of `scanner`, with `extra` beside its tool.
 fn sarif(extra: serde_json::Value) -> String {
     let mut run = serde_json::json!({ "tool": { "driver": { "name": "scanner" } } });

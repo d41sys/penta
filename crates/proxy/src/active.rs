@@ -827,6 +827,8 @@ pub(crate) struct Scan<'a, 'c> {
     control: &'c AttackControl,
     budget: usize,
     pub(crate) sent: usize,
+    /// Requests that got a response.
+    answered: usize,
     /// A request was due and the budget had none left.
     exhausted: bool,
     /// What ended the scan early: History failed or a refusal. Nothing more is sent after it.
@@ -847,6 +849,7 @@ impl<'a, 'c> Scan<'a, 'c> {
             control,
             budget,
             sent: 0,
+            answered: 0,
             exhausted: false,
             halted: None,
             missed: None,
@@ -883,7 +886,10 @@ impl Scan<'_, '_> {
     /// Send `req`; without a response, `missed` says why.
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
         match self.answer(req).await {
-            Ok(probe) => Some(probe),
+            Ok(probe) => {
+                self.answered += 1;
+                Some(probe)
+            }
             Err(reason) => {
                 self.missed = Some(reason);
                 None
@@ -1233,6 +1239,10 @@ async fn run_check(
                     "`" => format!("{v}`{command}`"),
                     _ => format!("{v}{sep}{command}{sep}"),
                 };
+                // A header cannot hold a line break; the other payloads still can run in one.
+                if inject(req, point, &payload).is_none() {
+                    continue;
+                }
                 let probe = scan.probe(req, point, &payload).await?;
                 if probe.body.contains(expected) && !base.probe.body.contains(expected) {
                     return Some(Found {
@@ -1976,6 +1986,9 @@ pub fn parameter_fingerprint(class: &str, host: &str, path: &str, parameter: &st
     compute_finding_fingerprint(class, host, &format!("{path}?{parameter}="))
 }
 
+/// In the summary of every finding this scan writes, and of no other.
+const SCAN_SUMMARY: &str = "\nInsertion point: ";
+
 /// Store `issue` as a finding, or as one more sighting of the finding it repeats, and attach its
 /// exchanges. The finding's id, and whether its evidence could be stored.
 fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result<(), StoreError>)> {
@@ -1999,9 +2012,12 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         .flatten()
         .and_then(|id| ctx.store.get_finding(&id).ok().flatten());
     // What an agent or a proof wrote stays as it is, and so does a severity set on it: the scan
-    // only adds its evidence. One that nobody but the proof gate dismissed is reopened below.
+    // only adds its evidence. An agent may have written over a scan's own finding, which keeps
+    // its id. One that nobody but the proof gate dismissed is reopened below.
     if let Some(known) = &known
-        && (!known.id.starts_with("scan-") || known.status == "verified")
+        && (!known.id.starts_with("scan-")
+            || !known.summary.contains(SCAN_SUMMARY)
+            || known.status == "verified")
         && !ctx.store.dismissed_by_gate(&known.id).ok()?
     {
         let stored = attach_evidence(ctx.store, &known.id, issue, now_ms);
@@ -2017,7 +2033,7 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result
         return Some((proven.id, Ok(())));
     }
     let summary = format!(
-        "{}\n\nURL: {} {}\nInsertion point: {:?} `{}`\nPayload: {}\nConfidence: {:?}\nEvidence: {}\nProof traffic: {}",
+        "{}\n\nURL: {} {}{SCAN_SUMMARY}{:?} `{}`\nPayload: {}\nConfidence: {:?}\nEvidence: {}\nProof traffic: {}",
         issue.detail,
         issue.method,
         issue.url,
@@ -2269,6 +2285,7 @@ where
                 report.untested.add(req, &points[at..], reason);
                 break;
             }
+            let answered = scan.answered;
             // A lead waits for the checks that may prove it.
             let mut lead = None;
             for &check in &checks {
@@ -2306,7 +2323,11 @@ where
                 report
                     .untested
                     .add(req, std::slice::from_ref(point), reason);
-                if let Some(route) = &route {
+                // One answered in part was a try, or a target that drops some probes would lift
+                // the limit.
+                if scan.answered == answered
+                    && let Some(route) = &route
+                {
                     frequent.not_tested(route, point);
                 }
             }

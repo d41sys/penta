@@ -497,6 +497,18 @@ fn source_page(path: &str) -> &'static str {
             "<script>const v = localStorage.getItem('spin');
              setTimeout(() => { if (v) for (;;); }, 200);</script>"
         }
+        // Each drops a value it cannot read and starts over, as apps do.
+        "/reset" => {
+            "<script>if (localStorage.getItem('user')) {
+               localStorage.removeItem('user'); location.reload();
+             }</script>"
+        }
+        "/bounce" => {
+            "<script>if (localStorage.getItem('user')) location.href = '/bounced';</script>"
+        }
+        "/bounced" => {
+            "<script>if (localStorage.getItem('user')) location.href = '/bounce';</script>"
+        }
         "/spin" => "<script>if (localStorage.getItem('spin')) for (;;);</script>",
         "/state" => {
             "<script>fetch('/save?' + new URLSearchParams({ cookie: document.cookie,
@@ -558,6 +570,16 @@ async fn crawl_seeds(
     paths: &[&str],
     config: BrowserCrawlConfig,
 ) -> Result<proxy::browser::BrowserCrawlReport, Box<dyn std::error::Error>> {
+    crawl_seeds_with(browser, addr, paths, config, |_| {}).await
+}
+
+async fn crawl_seeds_with(
+    browser: &Browser,
+    addr: SocketAddr,
+    paths: &[&str],
+    config: BrowserCrawlConfig,
+    on_event: impl FnMut(BrowserCrawlEvent),
+) -> Result<proxy::browser::BrowserCrawlReport, Box<dyn std::error::Error>> {
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
@@ -574,7 +596,7 @@ async fn crawl_seeds(
             bus: None,
         },
         &AttackControl::default(),
-        |_| {},
+        on_event,
     )
     .await?)
 }
@@ -797,6 +819,53 @@ async fn a_page_that_hangs_on_a_tainted_value_does_not_stop_the_crawl() -> TestR
     drop(browser);
     let _ = std::fs::remove_dir_all(&profile);
     assert_eq!(report.pages.len(), 4, "{:?}", report.pages);
+    let sources: Vec<&str> = report.dom_hits.iter().map(|h| h.source.as_str()).collect();
+    assert_eq!(sources, ["referrer"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_that_starts_over_on_a_tainted_value_is_not_loaded_without_end() -> TestResult {
+    let Some(chrome) = find_chromium() else {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    };
+    let (addr, asked) = source_app().await?;
+    let profile = std::env::temp_dir().join(format!("penta-reload-test-{}", addr.port()));
+    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let config = BrowserCrawlConfig {
+        page_timeout_ms: 5_000,
+        ..BrowserCrawlConfig::default()
+    };
+    let mut ended = Vec::new();
+    let paths = ["/reset", "/bounce", "/ref"];
+    let report = crawl_seeds_with(&browser, addr, &paths, config, |event| {
+        if let BrowserCrawlEvent::Error { url, message } = event {
+            ended.push((url, message));
+        }
+    })
+    .await?;
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&profile);
+    let asked = asked.lock().map_err(|_| "poisoned")?;
+    let loads = |path: &str| {
+        asked
+            .iter()
+            .filter(|(target, _)| target.split('?').next() == Some(path))
+            .count()
+    };
+    // The first visit and the second.
+    assert_eq!(loads("/reset"), 2);
+    let bounces = loads("/bounce") + loads("/bounced");
+    // On a slow machine the visit ends late, but never at the page's own speed.
+    assert!(bounces < 80, "{bounces}");
+    assert!(
+        !ended.is_empty()
+            && ended
+                .iter()
+                .all(|(url, m)| url.contains("/bounce") && m.contains("kept loading")),
+        "{ended:?}"
+    );
     let sources: Vec<&str> = report.dom_hits.iter().map(|h| h.source.as_str()).collect();
     assert_eq!(sources, ["referrer"]);
     Ok(())

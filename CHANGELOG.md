@@ -7,29 +7,31 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Added
 
 - The agent can search what earlier runs left in the workspace: findings with why they were dismissed or stay open, notes on their evidence, and its own earlier replies. The search reads the workspace only, so it is there in Ask and Plan too.
-- A scan lists the inputs it did not test, by reason, under its issues, and tells how many when it ends. A scan that spent its request budget, or that the server did not answer, ends as Incomplete instead of Finished.
+- An active audit lists the inputs it left out, by reason, under its issues, and tells how many when it ends. An active audit that spent its request budget, or whose requests the server did not answer, ends as Incomplete instead of Finished.
 - A finding of the active scan keeps every request its check compared, each labelled attack, control or repeat. A rescan adds none, and clearing History takes none.
-- The proof of an XSS runs the scripts the page loads, taken from History, so one whose bug is in a script file can be verified. Nothing is sent for them, and only what the target itself answered, in scope, is used. Browse the page through Penta first; when a script is missing the verdict says so.
-- The headless browser crawl reports a referrer, a storage value or a cookie that reaches a DOM sink, and a page script that sends the visitor to an address taken from the page's input. A page that reads storage or cookies is loaded a second time for it.
+- The proof of an XSS runs the scripts the page loads, taken from History, so one whose bug is in a script file can be verified. Nothing is sent for them, and only what the target itself answered, in scope, is used; a sign-in page at a script's address is not a script. Browse the page through Penta first; when a script is missing the verdict says so.
+- The headless browser crawl reports a referrer, a storage value or a cookie that reaches a DOM sink, and a page script that sends the visitor to an address taken from the page's input. A page that reads storage or cookies is loaded a second time for it; what that visit makes the page send to the server holds the marker.
 
 ### Fixed
 
 - An XSS finding (CWE-79, 80, 83 or 87) is verified only when its script ran. A proof that only found the payload's text in the page leaves the finding open at L2, with a note that says what would verify it. Without Chrome, Chromium, Edge or Brave installed, every XSS stays at L2 and the note says so. Findings already verified stay as they are.
 - An active scan no longer skips an input because another endpoint has one of the same name. `id` on `/orders/1` and `/orders/2` is one input, `id` on `/users` is another; the strategy's limit counts each. Headers and cookies are still counted per site.
 - An active scan no longer drops issues it confirmed after the fifth of a kind on a site.
-- An active scan no longer reports SQL injection when a quote only causes a type error, as a bound parameter does. The quote must break the query, the same quote closed must not, and both must repeat. A syntax error that both cause is a medium lead, unless the boolean or time check proves the injection.
+- An active scan no longer reports SQL injection when a quote only causes a type error, as a bound parameter does, or an error in a bound `LIKE` or `REGEXP` pattern. The quote must break the query, the same quote closed must not, and both must repeat. A syntax error that both cause is a medium lead, unless the boolean or time check proves the injection.
 - A blind finding of the active scan names the request that carried the payload, and keeps it. Before, it kept no request.
 - An agent's reports over MCP are kept apart by endpoint, parameter and source line. Before, two of one CWE on one host, or in one file, became one finding. `record_finding` takes a `parameter`, and a report that joins an existing finding returns that finding's title and place. Findings already stored are not changed, so a bug reported before and after the upgrade appears once more.
-- A finding that only the proof gate dismissed is reopened as a candidate when an agent reports it again or a scan finds it. The new report's text and severity replace the old, and the note keeps why the proof failed. Before, the report disappeared into the dismissed finding. One you closed yourself stays closed.
-- An active scan adds its evidence to a finding an agent reported or a proof verified, and leaves its text and severity alone. Before, it wrote over them.
-- An exported report no longer merges findings that have no fingerprint and name only a host.
-- The Coverage ledger keeps every imported row. ffuf results of one host no longer replace another's, and a SARIF row belongs to the tool and what it scanned, which the row names. The first import after the upgrade adds rows beside the old ones of the same target.
+- A finding that only the proof gate dismissed is reopened as a candidate when an agent reports it again or a scan confirms it; a database error that is only a lead does not. The new report's text and severity replace the old, and the note keeps why the proof failed. Before, the report disappeared into the dismissed finding. One you closed yourself stays closed.
+- An active scan adds its evidence to a finding an agent reported or a proof verified, and leaves its text and severity alone. Before, it wrote over them, also where an agent had rewritten a finding the scan made.
+- An exported report no longer merges findings that have no fingerprint and name only a host. A finding whose proof failed no longer takes the place of an open or verified one with the same fingerprint; it is listed beside it.
+- A proof that fails, or that leaves the finding open, no longer rewrites a finding the gate had dismissed once you have judged it yourself.
+- An active scan tries the remaining shell payloads on a header after the one a header cannot carry. Before, it stopped there and did not say so.
+- The Coverage ledger keeps ffuf results apart by address, Host header and input, so those of one host no longer replace another's, and a SARIF row belongs to the tool and what it scanned, which the row names. The first import after the upgrade adds rows beside the old ones of the same target.
 - A SARIF run that failed, logged an error, or does not say it ran is Needs follow-up with the reason, not No issue found; one that failed after finding something is marked partial. An import that stopped at Penta's limit of 2,000 records says so in its rows.
 - Recording coverage by hand needs a note. An empty one was stored as "Verified manually".
-- The erasure check says "Erased" only when the marker was seen before the deletion and seen gone after it. An address that then answers 401, 403, 429, a redirect or a server error, does not answer, or whose page is not read whole makes the verdict "Not confirmed", with the reason beside the address. Without "Look before erasing" the check still finds kept data but does not claim erasure. Saved checks keep the verdict they were given.
+- The erasure check says "Erased" only when the marker was seen before the deletion and seen gone after it. An address that showed the marker and then answers 401, 403, 429, a redirect or a server error, does not answer, or whose page is not read whole makes the verdict "Not confirmed", with the reason beside the address. So does one that refused the first look, unless it answers 404 or 410 after the deletion. Without "Look before erasing" the check still finds kept data but does not claim erasure. Saved checks keep the verdict they were given.
 - A YARA or Falco rule passes its tests only when it caught a case it should catch and stayed quiet on one it should not. A run with no cases, or only one kind, is "Not proven" and says what to add; it was a pass with 100% precision and recall. A percentage with nothing behind it is a dash.
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
-- A page can no longer add DOM findings of its own making to a browser crawl.
+- A page can no longer call the browser crawl's own report to add a DOM finding.
 
 ## 0.1.0 - Unreleased
 

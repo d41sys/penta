@@ -122,12 +122,29 @@ impl<'a> PageScriptSource<'a> {
         if String::from_utf8_lossy(&body).contains(protect::REDACTED_MARKER) {
             return Ok(None);
         }
+        if is_not_script(headers.get("content-type").unwrap_or_default(), &body) {
+            return Ok(None);
+        }
         let headers = headers
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         Ok(Some((row.id, RecordedScript { headers, body })))
     }
+}
+
+/// Whether an answer at a script's address is a page or data: a sign-in page or an error sent
+/// with status 200. Some servers call their scripts HTML, so the type alone does not tell; a
+/// script may open with `<!--`, but with no other `<`.
+fn is_not_script(content_type: &str, body: &[u8]) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim();
+    let is = |name: &str| kind.eq_ignore_ascii_case(name);
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    let body = body.trim_ascii_start();
+    // Data alone does nothing as a script.
+    serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
+        || (body.starts_with(b"<")
+            && (!body.starts_with(b"<!--") || is("text/html") || is("application/xhtml+xml")))
 }
 
 impl ScriptSource for PageScriptSource<'_> {

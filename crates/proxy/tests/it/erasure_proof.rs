@@ -293,6 +293,39 @@ async fn the_verdict_follows_the_worst_address() -> TestResult {
             DsarVerdict::Erased,
             vec![Gone, Unproven],
         ),
+        // An address that refused the first look was not looked at.
+        (
+            vec![
+                gone(),
+                (
+                    status("429 Too Many Requests"),
+                    status("429 Too Many Requests"),
+                ),
+            ],
+            DsarVerdict::Unconfirmed,
+            vec![Gone, Unconfirmed],
+        ),
+        (
+            vec![
+                gone(),
+                (status("302 Found\r\nlocation: /login"), status("200 OK")),
+            ],
+            DsarVerdict::Unconfirmed,
+            vec![Gone, Unconfirmed],
+        ),
+        (
+            vec![
+                gone(),
+                (status("401 Unauthorized"), status("404 Not Found")),
+            ],
+            DsarVerdict::Erased,
+            vec![Gone, Unproven],
+        ),
+        (
+            vec![gone(), (status("404 Not Found"), status("503 Busy"))],
+            DsarVerdict::Erased,
+            vec![Gone, Unproven],
+        ),
         // The marker turned up where it was not before.
         (
             vec![gone(), (status("200 OK"), holds())],

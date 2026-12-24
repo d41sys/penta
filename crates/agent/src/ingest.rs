@@ -6,7 +6,8 @@
 //! (using `compute_finding_fingerprint`), and canonical 5-state Coverage Ledger entries without
 //! passing untrusted tool output through an LLM parser.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -685,6 +686,17 @@ fn ingest_ffuf_json(
             };
             let status = item["status"].as_i64();
             let length = item["length"].as_i64();
+            // Results of one address differ by the Host header or by what was put in the request.
+            let mut told_by = String::new();
+            if let Some(host) = item["host"].as_str().filter(|host| !host.is_empty()) {
+                let _ = write!(told_by, " host={host}");
+            }
+            let words: BTreeMap<_, _> = item["input"].as_object().into_iter().flatten().collect();
+            // The hash is new in every run.
+            for (name, word) in words.into_iter().filter(|(name, _)| *name != "FFUFHASH") {
+                let word = word.as_str().unwrap_or_default();
+                let _ = write!(told_by, " {name}={word}");
+            }
             let ep_id = format!("endpoint:ffuf:{url}");
             if store
                 .upsert_asset(
@@ -705,11 +717,11 @@ fn ingest_ffuf_json(
             {
                 assets_added += 1;
                 rows.push(CoverageEntryRecord {
-                    id: format!("cov-ffuf-{}", short_digest(url)),
+                    id: format!("cov-ffuf-{}", short_digest(&format!("{url}{told_by}"))),
                     surface: url.to_string(),
                     risk_area: "Content Discovery".to_string(),
                     outcome: CoverageOutcome::Reported.as_str().to_string(),
-                    evidence: format!("ffuf status={status:?} bytes={length:?}"),
+                    evidence: format!("ffuf status={status:?} bytes={length:?}{told_by}"),
                     reason: String::new(),
                     updated_at_ms: ts,
                 });

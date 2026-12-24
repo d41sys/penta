@@ -478,11 +478,12 @@ async fn submit_finding_in(
             .map(|t| t.fingerprint),
         None => None,
     };
-    let dismissed_id = match &existing {
-        Some(f) if f.status != FindingStage::Dismissed.as_str() => {
-            format!("{}-dismissed-{}", draft.id, ctx.now_ms)
-        }
-        _ => draft.id.clone(),
+    // What only the gate dismissed may be written over; the rest is somebody's.
+    let taken = existing.is_some() && !ctx.store.dismissed_by_gate(&draft.id)?;
+    let dismissed_id = if taken {
+        format!("{}-dismissed-{}", draft.id, ctx.now_ms)
+    } else {
+        draft.id.clone()
     };
     let dismiss = |reason: DismissalReason, level: ProofLevel, report: Option<ProofReport>| {
         let mut finding = record(
@@ -532,10 +533,7 @@ async fn submit_finding_in(
         return Ok(dismiss(reason, ProofLevel::L1Claim, None)?);
     }
 
-    let id_in_use = existing.as_ref().is_some_and(|f| {
-        f.status != FindingStage::Dismissed.as_str()
-            && existing_fingerprint.as_deref() != Some(fp.as_str())
-    });
+    let id_in_use = taken && existing_fingerprint.as_deref() != Some(fp.as_str());
     let hold_open = |note: &'static str| {
         if id_in_use {
             return Err(GateError::IdInUse(draft.id.clone()));
@@ -823,14 +821,18 @@ fn store_dismissed(
 /// Whether `finding` was verified, or judged by a person, so that a proof which verifies
 /// nothing must not change it.
 fn settled(store: &WorkspaceStore, finding: &FindingRecord) -> Result<bool, StoreError> {
-    if finding.status == FindingStage::Dismissed.as_str() {
+    if store.dismissed_by_gate(&finding.id)? {
         return Ok(false);
     }
     Ok(finding.status != FindingStage::Candidate.as_str()
         || store
             .list_finding_lifecycles()?
             .iter()
-            .any(|l| l.finding_id == finding.id && l.lane != FindingLane::Candidate))
+            .any(|l| l.finding_id == finding.id && l.lane != FindingLane::Candidate)
+        || store
+            .list_finding_triages()?
+            .iter()
+            .any(|t| t.finding_id == finding.id && t.triage_status != "pending"))
 }
 
 fn store_open(
@@ -1415,6 +1417,48 @@ mod tests {
             );
             std::fs::remove_dir_all(dir)?;
         }
+        Ok(())
+    }
+
+    /// A person who reproduced what the gate had dismissed has the last word.
+    #[tokio::test]
+    async fn a_dismissed_finding_a_person_judged_is_not_rewritten() -> TestResult {
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let mut xss = args(&store, addr, traffic_id);
+        xss["cwe"] = json!("CWE-79");
+        let mut fails = xss.clone();
+        fails["oracle"] = json!({ "type": "body_regex", "pattern": "never there" });
+        let dir = scratch_dir()?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let ctx = context(&policy, &store, &blobs);
+        assert_eq!(submit(&ctx, &fails).await?.to_json()["stage"], "dismissed");
+        store.set_findings_lane(&["F-ECHO-1".to_string()], FindingLane::Exploited)?;
+        let judged = store.get_finding("F-ECHO-1")?.ok_or("stored")?;
+
+        // Another bug under its id is refused, not lost in it.
+        let mut other = xss.clone();
+        other["cwe"] = json!("CWE-80");
+        let parsed = parse_submission(&other)?;
+        let refused = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+        assert!(matches!(refused, Err(GateError::IdInUse(id)) if id == "F-ECHO-1"));
+
+        for mut again in [xss, fails] {
+            again["title"] = json!("Another title");
+            submit(&ctx, &again).await?;
+            let kept = store.get_finding("F-ECHO-1")?.ok_or("kept")?;
+            assert_eq!(
+                (kept.title, kept.status),
+                (judged.title.clone(), judged.status.clone())
+            );
+            let lanes = store.list_finding_lifecycles()?;
+            let lane = lanes.iter().find(|l| l.finding_id == "F-ECHO-1");
+            assert_eq!(lane.map(|l| l.lane), Some(FindingLane::Exploited));
+        }
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 

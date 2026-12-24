@@ -407,7 +407,21 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
         "{SINK} window.cfg = {{ token: \"{}\" }};",
         protect::REDACTED_MARKER
     );
-    let refused: [(&str, &[u8], Edit); 10] = [
+    let html: Edit = |r| {
+        r.response_headers_json = r#"[["content-type","text/html; charset=utf-8"]]"#.to_string();
+    };
+    let refused: [(&str, &[u8], Edit); 13] = [
+        (
+            "a sign-in page",
+            b"\n<!doctype html><title>Sign in</title>",
+            html,
+        ),
+        (
+            "a page that opens with a comment",
+            b"<!-- app --><html></html>",
+            html,
+        ),
+        ("an error in JSON", br#"{"error":"sign in"}"#, html),
         ("with a secret taken out", redacted.as_bytes(), |_| {}),
         ("imported", sink, |r| r.tool = TrafficTool::Import),
         ("made by the scanner", sink, |r| {
@@ -447,7 +461,14 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
     let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
     assert_eq!(report.level, ProofLevel::L1Claim);
 
+    // Some servers call a script HTML.
+    let history = History::new()?;
+    history.row(app.addr, sink, html)?;
+    let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
+    assert_eq!(report.level, ProofLevel::L3Replayed);
+
     // The newest that counts is the one that runs.
+    let history = History::new()?;
     history.row(app.addr, sink, |_| {})?;
     let newest = history.row(app.addr, b"/* harmless */", |_| {})?;
     history.row(app.addr, sink, |r| r.tool = TrafficTool::Import)?;
@@ -521,6 +542,18 @@ async fn a_retest_without_the_scripts_of_the_proof_is_inconclusive() -> TestResu
     assert_eq!(
         retest.verdict,
         RetestVerdict::StillVulnerable,
+        "{}",
+        retest.summary
+    );
+
+    // Asked for without the session, the script's address gives a sign-in page.
+    history.row(app.addr, b"<!doctype html><title>Sign in</title>", |r| {
+        r.response_headers_json = r#"[["content-type","text/html"]]"#.to_string();
+    })?;
+    let retest = run_retest(&scope, &check, None, None, history.scripts()).await;
+    assert_eq!(
+        retest.verdict,
+        RetestVerdict::Inconclusive,
         "{}",
         retest.summary
     );

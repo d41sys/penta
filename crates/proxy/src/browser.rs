@@ -50,6 +50,13 @@ const MAX_QUEUED_EVENT_BYTES: usize = 2 * MAX_CDP_MESSAGE_BYTES;
 /// Quiet period after which a page counts as settled.
 const NETWORK_IDLE: Duration = Duration::from_millis(500);
 const MAX_SETTLE: Duration = Duration::from_secs(4);
+/// Quiet period after which a page that was left sends nothing more.
+const LEFT_PAGE_IDLE: Duration = Duration::from_millis(100);
+/// Pages a second visit may go through, server redirects included.
+const MAX_TAINTED_LOADS: usize = 10;
+/// What every request of a second visit waits, so that a page which goes round in a circle does
+/// so slowly even when the crawl is late to stop it.
+const TAINTED_LATENCY: Duration = Duration::from_millis(100);
 const MAX_CLICKS_PER_PAGE: usize = 15;
 const CANARY_PARAM: &str = "penta_canary";
 
@@ -1050,6 +1057,7 @@ pub async fn browser_crawl(
         page_origin: None,
         reads: BTreeSet::new(),
         tainted: false,
+        tainted_loads: 0,
         destinations: Vec::new(),
         report: BrowserCrawlReport::default(),
         seen_requests: BTreeSet::new(),
@@ -1234,6 +1242,8 @@ struct Crawl<'a> {
     reads: BTreeSet<(String, String)>,
     /// The page is being visited with those reads tainted.
     tainted: bool,
+    /// Requests for a page in the main frame during that visit.
+    tainted_loads: usize,
     /// Where cancelled navigations were going.
     destinations: Vec<String>,
     report: BrowserCrawlReport,
@@ -1313,16 +1323,49 @@ impl Crawl<'_> {
         self.install_hooks(taint).await.map_err(|e| e.to_string())?;
         // With the planted fragment again the browser would only scroll, not load the page.
         let url = url.split('#').next().unwrap_or(url);
+        self.set_latency(TAINTED_LATENCY).await?;
         self.tainted = true;
+        self.tainted_loads = 0;
         let visited = self.navigate(url, timeout, on_event).await;
-        self.tainted = false;
         // A page can loop for ever on a value it does not know. Stop it, or no later page of its
-        // site loads.
+        // site loads; and leave it, or it goes on sending the canary.
         let _ = self.call("Runtime.terminateExecution", json!({})).await;
+        self.loaded = false;
+        let _ = self
+            .call("Page.navigate", json!({ "url": "about:blank" }))
+            .await;
+        // What it sent until then is part of this visit, and so is the blank page's load.
+        let end = Instant::now() + MAX_SETTLE;
+        loop {
+            let quiet = if self.loaded {
+                Instant::now() + LEFT_PAGE_IDLE
+            } else {
+                end
+            };
+            if !self.pump_one(quiet.min(end), on_event).await {
+                break;
+            }
+        }
+        self.tainted = false;
+        self.set_latency(Duration::ZERO).await?;
         self.install_hooks(&Value::Null)
             .await
             .map_err(|e| e.to_string())?;
         visited
+    }
+
+    /// Make every request of the page wait `latency` first.
+    async fn set_latency(&self, latency: Duration) -> Result<(), String> {
+        let conditions = json!({
+            "offline": false,
+            "latency": u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
+            "downloadThroughput": -1,
+            "uploadThroughput": -1,
+        });
+        self.call("Network.emulateNetworkConditions", conditions)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// Say so when events of the current page were lost, so missing calls are not silent.
@@ -1369,9 +1412,19 @@ impl Crawl<'_> {
             if Instant::now() >= deadline {
                 return Err("page load timed out".into());
             }
+            if self.loads_without_end() {
+                break;
+            }
             self.pump_one(deadline, on_event).await;
         }
         self.settle(on_event).await;
+        if self.loads_without_end() {
+            return Err(
+                "the page kept loading pages when its storage or cookies held a value it \
+                        does not know; that visit was ended"
+                    .into(),
+            );
+        }
         Ok(())
     }
 
@@ -1381,15 +1434,20 @@ impl Crawl<'_> {
         loop {
             let quiet_at = self.last_network + NETWORK_IDLE;
             let now = Instant::now();
-            if now >= quiet_at || now >= hard_stop {
+            if now >= quiet_at || now >= hard_stop || self.loads_without_end() {
                 break;
             }
             self.pump(quiet_at.min(hard_stop), on_event).await;
         }
     }
 
+    /// Whether a tainted visit went from page to page more often than an app does to open one.
+    fn loads_without_end(&self) -> bool {
+        self.tainted && self.tainted_loads > MAX_TAINTED_LOADS
+    }
+
     async fn pump(&mut self, until: Instant, on_event: &mut impl FnMut(BrowserCrawlEvent)) {
-        while Instant::now() < until {
+        while Instant::now() < until && !self.loads_without_end() {
             if !self.pump_one(until, on_event).await {
                 break;
             }
@@ -1419,6 +1477,9 @@ impl Crawl<'_> {
             "Network.requestWillBeSent" => {
                 self.last_network = Instant::now();
                 let kind = p["type"].as_str().unwrap_or_default();
+                if kind == "Document" && p["frameId"].as_str() == Some(&self.main_frame) {
+                    self.tainted_loads += usize::from(self.tainted);
+                }
                 // A tainted visit only repeats the page's calls, with canaries in them.
                 if matches!(kind, "XHR" | "Fetch") && !self.tainted {
                     let req = &p["request"];
@@ -1876,6 +1937,7 @@ const DOM_HOOKS_JS: &str = r#"(() => {
     const destination = getter("NavigateEvent", "destination");
     const address = getter("NavigationDestination", "url");
     const sameDocument = getter("NavigationDestination", "sameDocument");
+    const bare = (u) => { const { origin, pathname, search } = new URL(u); return origin + pathname + search; };
     const place = (u) => { const { origin, pathname } = new URL(u); return origin + pathname; };
     // The source decides where the page goes: it is in the host or path, or is the whole
     // address. A query that only carries it along, as a login redirect does, is no redirect.
@@ -1888,6 +1950,11 @@ const DOM_HOOKS_JS: &str = r#"(() => {
         // A link or form has an element, and its address was set through a hooked property.
         if (!e.isTrusted || !e.cancelable || e.sourceElement) return;
         const to = address(destination(e));
+        // A page may start over on a value it does not know, and would get the same one again.
+        if (tainting && !sameDocument(destination(e)) && bare(to) === bare(location.href)) {
+          e.preventDefault();
+          return;
+        }
         if (sameDocument(destination(e)) || !holds(to) || place(to) === place(location.href)) return;
         // Below this listener is the script that asked; a refresh the server sent has none.
         const script = trace().split("\n").length > 3;
