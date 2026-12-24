@@ -286,6 +286,7 @@ mod tests {
                 .iter()
                 .all(|p| PLUGIN_IDS.contains(&p.id.to_lowercase().as_str()))
         );
-        assert!(plugins.iter().all(|p| p.tier == 2));
+        // A plugin with no pullable image runs from a pinned source (tier 3).
+        assert!(plugins.iter().all(|p| matches!(p.tier, 2 | 3)));
     }
 }

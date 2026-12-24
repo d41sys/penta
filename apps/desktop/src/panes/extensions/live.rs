@@ -120,17 +120,17 @@ fn install(rt: &mut Runtime<App>, shots: &Path, id: &str) {
 fn an_example_plugin_installs_after_confirming_and_removes_after_confirming() {
     let folder = workspace();
     let (mut rt, shots) = open(&folder);
-    let dir = plugin_dir(&folder, "httpx");
+    let dir = plugin_dir(&folder, "nmap");
     assert!(!dir.exists());
-    assert!(ids_available(&rt).contains(&"httpx".to_string()));
-    assert!(!names_installed(&rt).contains(&"httpx".to_string()));
+    assert!(ids_available(&rt).contains(&"nmap".to_string()));
+    assert!(!names_installed(&rt).contains(&"nmap".to_string()));
 
     // Install asks first: nothing is written until the dialog is confirmed.
     step(
         &mut rt,
         &shots,
         "press extensions-subtab:1\ntick 100\nsettle\n\
-         press extensions-available-row-httpx\ntick 100\nsettle\n\
+         press extensions-available-row-nmap\ntick 100\nsettle\n\
          press extensions-detail-install\ntick 100\nsettle\n\
          expect extensions-install-primary w > 0\n\
          expect extensions-install-permissions-0 w > 0",
@@ -147,18 +147,18 @@ fn an_example_plugin_installs_after_confirming_and_removes_after_confirming() {
     );
     assert!(!rt.state().extensions.plugins.has_dialog());
     assert!(!dir.exists(), "dismissing the dialog installed it");
-    assert!(ids_available(&rt).contains(&"httpx".to_string()));
+    assert!(ids_available(&rt).contains(&"nmap".to_string()));
 
     // Confirming installs: the row leaves Available for Installed and its files appear.
-    install(&mut rt, &shots, "httpx");
+    install(&mut rt, &shots, "nmap");
     assert!(dir.join("plugin.yaml").is_file());
-    assert!(!ids_available(&rt).contains(&"httpx".to_string()));
-    assert!(names_installed(&rt).contains(&"httpx".to_string()));
+    assert!(!ids_available(&rt).contains(&"nmap".to_string()));
+    assert!(names_installed(&rt).contains(&"nmap".to_string()));
     step(
         &mut rt,
         &shots,
         "press extensions-subtab:0\ntick 100\nsettle\n\
-         expect extensions-installed-row-plugin-httpx w > 0\n\
+         expect extensions-installed-row-plugin-nmap w > 0\n\
          expect extensions-detail-remove w > 0",
     );
 
@@ -189,24 +189,24 @@ fn an_example_plugin_installs_after_confirming_and_removes_after_confirming() {
          press extensions-remove-primary\ntick 100\nsettle",
     );
     until(&mut rt, "the removal", |a| {
-        a.extensions.plugins.find("httpx").is_none() && a.extensions.plugins.work.is_empty()
+        a.extensions.plugins.find("nmap").is_none() && a.extensions.plugins.work.is_empty()
     });
     assert!(!dir.exists(), "its folder is still there");
-    assert!(ids_available(&rt).contains(&"httpx".to_string()));
-    assert!(!names_installed(&rt).contains(&"httpx".to_string()));
+    assert!(ids_available(&rt).contains(&"nmap".to_string()));
+    assert!(!names_installed(&rt).contains(&"nmap".to_string()));
 }
 
 #[test]
 fn an_update_that_asks_for_more_lists_the_new_permissions_in_its_confirmation() {
     let folder = workspace();
     let (mut rt, shots) = open(&folder);
-    install(&mut rt, &shots, "httpx");
+    install(&mut rt, &shots, "nmap");
 
     // The installed copy is an older release that asked for no network and no files.
-    let manifest = plugin_dir(&folder, "httpx").join("plugin.yaml");
+    let manifest = plugin_dir(&folder, "nmap").join("plugin.yaml");
     let text = std::fs::read_to_string(&manifest).unwrap();
     let older = text
-        .replace("version: 1.6.10", "version: 1.0.0")
+        .replace("version: 7.95.0", "version: 1.0.0")
         .replace("network: proxy_required", "network: none")
         .replace("filesystem: workspace_ro", "filesystem: none");
     assert_ne!(older, text);
@@ -219,7 +219,7 @@ fn an_update_that_asks_for_more_lists_the_new_permissions_in_its_confirmation() 
     until(&mut rt, "the older version", |a| {
         a.extensions
             .plugins
-            .find("httpx")
+            .find("nmap")
             .is_some_and(|p| p.manifest.version == "1.0.0")
     });
 
@@ -227,7 +227,7 @@ fn an_update_that_asks_for_more_lists_the_new_permissions_in_its_confirmation() 
         &mut rt,
         &shots,
         "press extensions-subtab:0\ntick 100\nsettle\n\
-         press extensions-installed-row-plugin-httpx\ntick 100\nsettle\n\
+         press extensions-installed-row-plugin-nmap\ntick 100\nsettle\n\
          press extensions-detail-update\ntick 100\nsettle\n\
          expect extensions-install-primary w > 0\n\
          expect extensions-install-more w > 0",
@@ -248,7 +248,7 @@ fn an_update_that_asks_for_more_lists_the_new_permissions_in_its_confirmation() 
         .map(|i| format!("expect extensions-install-permissions-{i} w > 0\n"))
         .collect();
     step(&mut rt, &shots, &format!("{marked}{plain}settle"));
-    assert_eq!(id, "httpx");
+    assert_eq!(id, "nmap");
     assert!(!added.is_empty());
     assert!(
         added.len() < all.len(),
@@ -275,33 +275,33 @@ fn an_update_that_asks_for_more_lists_the_new_permissions_in_its_confirmation() 
 #[test]
 fn a_failed_install_stays_on_its_row_with_a_way_to_try_again() {
     let folder = workspace();
-    // plugins/httpx is a symlink: the installer refuses to write through it.
+    // plugins/nmap is a symlink: the installer refuses to write through it.
     let plugins = folder.join(".penta/workspace/plugins");
     std::fs::create_dir_all(&plugins).unwrap();
     let elsewhere = folder.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, plugins.join("httpx")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, plugins.join("nmap")).unwrap();
     let (mut rt, shots) = open(&folder);
 
     step(
         &mut rt,
         &shots,
         "press extensions-subtab:1\ntick 100\nsettle\n\
-         press extensions-available-row-httpx\ntick 100\nsettle\n\
+         press extensions-available-row-nmap\ntick 100\nsettle\n\
          press extensions-detail-install\ntick 100\nsettle\n\
          press extensions-install-primary\ntick 100\nsettle",
     );
     until(&mut rt, "the failure", |a| {
-        a.extensions.plugins.failed.contains_key("httpx") && a.extensions.plugins.work.is_empty()
+        a.extensions.plugins.failed.contains_key("nmap") && a.extensions.plugins.work.is_empty()
     });
     step(
         &mut rt,
         &shots,
         "settle\nexpect extensions-detail-error w > 0\nexpect extensions-detail-error-retry w > 0\n\
-         expect extensions-available-row-httpx w > 0",
+         expect extensions-available-row-nmap w > 0",
     );
     assert!(
-        ids_available(&rt).contains(&"httpx".to_string()),
+        ids_available(&rt).contains(&"nmap".to_string()),
         "a failed install does not move the row"
     );
     assert_eq!(
@@ -468,10 +468,10 @@ fn a_removal_that_leaves_the_skill_folder_keeps_its_failure_until_a_retry_finish
 fn an_update_is_refused_while_a_run_of_the_plugin_is_going() {
     let folder = workspace();
     let (mut rt, shots) = open(&folder);
-    install(&mut rt, &shots, "httpx");
-    let manifest = plugin_dir(&folder, "httpx").join("plugin.yaml");
+    install(&mut rt, &shots, "nmap");
+    let manifest = plugin_dir(&folder, "nmap").join("plugin.yaml");
     let text = std::fs::read_to_string(&manifest).unwrap();
-    std::fs::write(&manifest, text.replace("version: 1.6.10", "version: 1.0.0")).unwrap();
+    std::fs::write(&manifest, text.replace("version: 7.95.0", "version: 1.0.0")).unwrap();
     step(
         &mut rt,
         &shots,
@@ -480,14 +480,14 @@ fn an_update_is_refused_while_a_run_of_the_plugin_is_going() {
     until(&mut rt, "the older version", |a| {
         a.extensions
             .plugins
-            .find("httpx")
+            .find("nmap")
             .is_some_and(|p| p.manifest.version == "1.0.0")
     });
     step(
         &mut rt,
         &shots,
         "press extensions-subtab:0\ntick 100\nsettle\n\
-         press extensions-installed-row-plugin-httpx\ntick 100\nsettle\n\
+         press extensions-installed-row-plugin-nmap\ntick 100\nsettle\n\
          press extensions-detail-update\ntick 100\nsettle\n\
          expect extensions-install-primary w > 0\n\
          expect-missing extensions-install-running",
@@ -498,7 +498,7 @@ fn an_update_is_refused_while_a_run_of_the_plugin_is_going() {
         app.extensions
             .plugins
             .jobs
-            .push(super::plugins::running_job_of("httpx"));
+            .push(super::plugins::running_job_of("nmap"));
     });
     step(
         &mut rt,
@@ -512,7 +512,7 @@ fn an_update_is_refused_while_a_run_of_the_plugin_is_going() {
         .extensions
         .plugins
         .failed
-        .get("httpx")
+        .get("nmap")
         .map(|f| f.message.clone());
     assert!(
         failure.is_some_and(|m| m.contains("still going")),
@@ -530,21 +530,21 @@ fn an_update_is_refused_while_a_run_of_the_plugin_is_going() {
 fn no_run_starts_for_a_plugin_whose_install_update_or_removal_is_going() {
     let folder = workspace();
     let (mut rt, shots) = open(&folder);
-    install(&mut rt, &shots, "httpx");
+    install(&mut rt, &shots, "nmap");
     rt.update(|app, _| {
         app.extensions
             .plugins
             .work
-            .insert("httpx".to_string(), super::plugins::Work::Updating);
-        super::plugins::request_run(app, "httpx");
+            .insert("nmap".to_string(), super::plugins::Work::Updating);
+        super::plugins::request_run(app, "nmap");
     });
     assert!(
         rt.state().extensions.plugins.busy.is_none(),
         "a run was planned during the update"
     );
     rt.update(|app, _| {
-        app.extensions.plugins.work.remove("httpx");
-        super::plugins::request_run(app, "httpx");
+        app.extensions.plugins.work.remove("nmap");
+        super::plugins::request_run(app, "nmap");
     });
     assert!(
         rt.state().extensions.plugins.busy.is_some(),

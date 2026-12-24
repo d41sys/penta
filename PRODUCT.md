@@ -48,7 +48,7 @@ A native, memory-safe Rust + GPU-rendered security workbench where every network
 
 ## Evidence on Hand
 
-- Verified repository code, CLI subcommands (`apps/cli/src/main.rs`), desktop panes (`apps/desktop/src/panes/`), and 36 plugins in `registry/registry.json` and `examples/plugins/`.
+- Verified repository code, CLI subcommands (`apps/cli/src/main.rs`), desktop panes (`apps/desktop/src/panes/`), and 35 plugins in `registry/registry.json` and `examples/plugins/`.
 - Interactive HTML demonstrations (MITM Intercept, Repeater, CLI) will be built at full fidelity with clearly labeled synthetic target traffic (`127.0.0.1` / example targets), plus an optional slot ready for real `apps/desktop` screenshots.
 - **Absences (never fabricate):** customer logos, user counts, benchmark speedups, testimonials, quotes, or Wave 1 seat counters.
 

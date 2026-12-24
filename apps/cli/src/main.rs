@@ -40,9 +40,9 @@ use domain::{
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
-    JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginManifest, PluginRegistry,
-    ProvenanceCheck, ReSession, TrustRoots, Unsigned, handle_mcp_server_request_with_ctx,
-    installer,
+    ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginManifest,
+    PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
+    handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
     MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind, SigningKeyPair,
@@ -3110,6 +3110,15 @@ async fn install_plugin_bundle(
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        installer::fetch_program(
+            workspace,
+            &mut incoming,
+            &manifest,
+            check,
+            ArtifactDownloadPolicy::strict(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         installer::finalize_install(workspace, &incoming, &manifest, replace, check)
             .map_err(|e| e.to_string())
     }

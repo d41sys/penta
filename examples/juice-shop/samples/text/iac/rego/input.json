@@ -1,0 +1,12 @@
+{
+  "buckets": [
+    {
+      "name": "citrus-lab-receipts",
+      "acl": "public-read"
+    },
+    {
+      "name": "citrus-lab-backups",
+      "acl": "private"
+    }
+  ]
+}

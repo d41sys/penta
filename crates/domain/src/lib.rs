@@ -344,6 +344,7 @@ mod tests {
                 "0031_evidence_is_a_claim_until_proven",
                 "0032_finding_attachments",
                 "0033_retest_oracle",
+                "0034_ws_frame_compressed_len",
             ]
         );
 
@@ -501,6 +502,7 @@ mod tests {
             payload_blob_hash: None,
             connection_id: None,
             payload_len: None,
+            compressed_len: None,
             edited: false,
         })?;
         assert_eq!(store.list_ws_frames(Some(tid), 10)?.len(), 1);

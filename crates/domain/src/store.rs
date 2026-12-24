@@ -759,6 +759,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         attachments::MIGRATION_0032_SQL,
     ),
     (retest::MIGRATION_0033_NAME, retest::MIGRATION_0033_SQL),
+    (
+        ws_history::MIGRATION_0034_NAME,
+        ws_history::MIGRATION_0034_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (

@@ -63,6 +63,7 @@ pub mod upstream;
 mod upstream_tls;
 pub mod websocket;
 pub mod wordlists;
+mod ws_deflate;
 pub mod ws_workbench;
 
 use std::net::SocketAddr;

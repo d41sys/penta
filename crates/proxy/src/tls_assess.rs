@@ -350,11 +350,19 @@ struct Seen {
 }
 
 /// Accepts every chain and records it with what the WebPKI verification said. Handshake
-/// signatures are still verified, so the session is bound to the presented key.
+/// signatures are still verified, so the session is bound to the presented key, unless that is
+/// an RSA key too short for a signature to be verified with here: such a key is a finding, and
+/// the probe sends nothing that depends on the peer.
 #[derive(Debug)]
 struct ProbeVerifier {
     inner: Arc<WebPkiServerVerifier>,
     seen: Arc<Mutex<Seen>>,
+}
+
+/// Whether the key of `cert` is RSA too short for aws-lc-rs, which reports every signature of
+/// such a key as bad.
+fn unverifiable_rsa_key(cert: &CertificateDer<'_>) -> bool {
+    cert_facts(cert).is_some_and(|c| c.key_algorithm == "RSA" && (1..2048).contains(&c.key_bits))
 }
 
 impl std::fmt::Debug for Seen {
@@ -399,7 +407,13 @@ impl ServerCertVerifier for ProbeVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
+        self.inner
+            .verify_tls12_signature(message, cert, dss)
+            .or_else(|err| {
+                unverifiable_rsa_key(cert)
+                    .then(HandshakeSignatureValid::assertion)
+                    .ok_or(err)
+            })
     }
 
     fn verify_tls13_signature(
@@ -408,7 +422,13 @@ impl ServerCertVerifier for ProbeVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
+        self.inner
+            .verify_tls13_signature(message, cert, dss)
+            .or_else(|err| {
+                unverifiable_rsa_key(cert)
+                    .then(HandshakeSignatureValid::assertion)
+                    .ok_or(err)
+            })
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -1096,7 +1116,7 @@ pub fn findings(a: &TlsAssessment, now_secs: i64) -> Vec<TlsFinding> {
                 },
                 "CWE-326",
                 format!("The certificate has a {}-bit RSA key", leaf.key_bits),
-                "RSA keys under 2048 bits can be factored with modest resources.".to_string(),
+                "RSA keys under 2048 bits can be factored with modest resources. The handshake signature was not checked: no signature of a key this short can be verified here.".to_string(),
                 "Issue a certificate with an RSA key of 2048 bits or more, or an ECDSA P-256 key.",
             );
         }
@@ -1499,6 +1519,31 @@ mod tests {
             .iter()
             .find(|p| p.version == version)
             .map(|p| &p.outcome)
+    }
+
+    /// Only a key no signature can be verified with is let past a failed signature.
+    #[test]
+    fn a_short_rsa_key_is_unverifiable_and_a_sound_key_is_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use base64::Engine as _;
+        // Self-signed with a 1024-bit RSA key that was thrown away.
+        let der = base64::engine::general_purpose::STANDARD.decode(concat!(
+            "MIIB2DCCAUGgAwIBAgITAwci0qZ4CAK3NZRLHC3pYEMVzzANBgkqhkiG9w0BAQsFADAPMQ0wCwYD",
+            "VQQDDAR3ZWFrMB4XDTI2MTIyNDE3NTM1M1oXDTI2MTIyNTE3NTM1M1owDzENMAsGA1UEAwwEd2Vh",
+            "azCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAvHVBa+pUbVq1r7A+cTUPI9zi7RvOKDfysMyr",
+            "SKQRNYVDs/i47qVV6DVxh5zzE4gCIMsiWl7g+erc271b132rUH1dgB2nPjV9W18QH03HzDiBh84b",
+            "3s9bexblD7kfGDba5T+KWCSAjrASmC9A4nwN8jm1Vtag21BlYQasiPJBXTkCAwEAAaMyMDAwHQYD",
+            "VR0OBBYEFHlL7sfNMGWa9UhQswfvsnOLgc9oMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEL",
+            "BQADgYEAiI4aUheYhqDuazjJDrYwlBKci6LKRscZrw1xa/RL9MheZt/tmRgN8bIeoMPCMHieMI0c",
+            "o6RYzRsumIqZQ4G4K/eiAKZXh+tBVX3tc1YAe9O3Dv7UMQLTOWr6ly3Sm8YLuPtJgFcRHvr47Qop",
+            "H/GlMz2pMXSWg5iipK54jI1PoPg=",
+        ))?;
+        assert!(unverifiable_rsa_key(&CertificateDer::from(der)));
+        assert!(!unverifiable_rsa_key(
+            &certificate(&["127.0.0.1"], (2020, 2040))?.0
+        ));
+        assert!(!unverifiable_rsa_key(&CertificateDer::from(vec![0; 8])));
+        Ok(())
     }
 
     /// Control, bidi and zero-width characters become U+FFFD, and the cut is marked.

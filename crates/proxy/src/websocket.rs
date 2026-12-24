@@ -55,6 +55,8 @@ pub struct ParsedWsFrame {
     pub fin: bool,
     pub opcode: u8,
     pub masked: bool,
+    /// RSV1 of the message's first frame: the payload is a `permessage-deflate` message.
+    pub compressed: bool,
     pub payload: Vec<u8>,
 }
 
@@ -77,6 +79,7 @@ impl ParsedWsFrame {
 struct FragmentState {
     opcode: u8,
     masked: bool,
+    compressed: bool,
     payload: Vec<u8>,
 }
 
@@ -224,6 +227,7 @@ impl WsFrameDecoder {
                     fin: true,
                     opcode: done.opcode,
                     masked: done.masked,
+                    compressed: done.compressed,
                     payload: done.payload,
                 }));
             }
@@ -248,6 +252,7 @@ impl WsFrameDecoder {
             self.fragment = Some(FragmentState {
                 opcode: frame.opcode,
                 masked: frame.masked,
+                compressed: frame.compressed,
                 payload: frame.payload,
             });
             Ok(None)
@@ -275,6 +280,14 @@ pub struct WireWsFrame {
     pub wire_len: usize,
 }
 
+impl WireWsFrame {
+    /// Whether RSV1 marks this frame as the start of a compressed message.
+    #[must_use]
+    pub const fn is_compressed(&self) -> bool {
+        self.rsv & 0x40 != 0
+    }
+}
+
 fn parse_one_frame(
     data: &[u8],
     max_frame_bytes: usize,
@@ -285,6 +298,7 @@ fn parse_one_frame(
                 fin: wire.fin,
                 opcode: wire.opcode,
                 masked: wire.mask_key.is_some(),
+                compressed: wire.is_compressed(),
                 payload: wire.payload,
             },
             wire.wire_len,
@@ -482,6 +496,7 @@ pub(crate) fn record_ws_notice(
         payload_blob_hash: put_ws_payload(blobs, bus, direction, text.as_bytes(), &pin),
         connection_id: owner.connection_id,
         payload_len: i64::try_from(text.len()).ok(),
+        compressed_len: None,
         edited: false,
     });
 }
@@ -513,6 +528,15 @@ fn put_ws_payload(
         .ok()
 }
 
+/// Sizes of a message that crossed the wire compressed; its recorded payload is the inflated one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsCompressedSize {
+    /// Payload bytes on the wire.
+    pub wire: usize,
+    /// Bytes it inflates to, which may be more than were kept.
+    pub inflated: usize,
+}
+
 /// Persist one WebSocket message into SQLite + BLAKE3 blobs and announce it on the `EventBus`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_ws_frame(
@@ -523,6 +547,7 @@ pub fn record_ws_frame(
     direction: WsDirection,
     opcode: u8,
     payload: &[u8],
+    compressed: Option<WsCompressedSize>,
     edited: bool,
 ) -> Option<i64> {
     let preview: String = String::from_utf8_lossy(payload).chars().take(240).collect();
@@ -530,6 +555,7 @@ pub fn record_ws_frame(
     let blob_pin = domain::blobs::pin();
     let blob_hash = put_ws_payload(blobs, bus, direction.as_str(), payload, &blob_pin);
     let label = opcode_label(opcode);
+    let payload_len = compressed.map_or(payload.len(), |c| c.inflated);
     let rec = WebSocketFrameRecord {
         id: 0,
         traffic_id: owner.traffic_id,
@@ -539,7 +565,8 @@ pub fn record_ws_frame(
         payload_preview: preview,
         payload_blob_hash: blob_hash,
         connection_id: owner.connection_id,
-        payload_len: i64::try_from(payload.len()).ok(),
+        payload_len: i64::try_from(payload_len).ok(),
+        compressed_len: compressed.and_then(|c| i64::try_from(c.wire).ok()),
         edited,
     };
     let frame_id = store.record_ws_frame(&rec).ok();
@@ -548,18 +575,14 @@ pub fn record_ws_frame(
     bus.publish_with_payload(
         Actor::System,
         EventKind::WebSocketFrameCaptured,
-        format!(
-            "WS {} [{label}] {} bytes",
-            direction.as_str(),
-            payload.len()
-        ),
+        format!("WS {} [{label}] {payload_len} bytes", direction.as_str(),),
         json!({
             "frame_id": frame_id,
             "connection_id": owner.connection_id,
             "traffic_id": owner.traffic_id,
             "direction": direction,
             "opcode": label,
-            "bytes": payload.len(),
+            "bytes": payload_len,
             "edited": edited,
         }),
     );
@@ -1163,6 +1186,8 @@ impl PumpState {
             self.direction,
             opcode,
             payload,
+            // The proxy takes the extension offer out of the handshake.
+            None,
             edited,
         );
     }
@@ -1202,6 +1227,7 @@ impl PumpState {
                 fin: frame.fin,
                 opcode: frame.opcode,
                 masked: frame.mask_key.is_some(),
+                compressed: frame.is_compressed(),
                 payload: frame.payload,
             };
             if !assembler.is_poisoned()

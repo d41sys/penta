@@ -7,7 +7,7 @@ use std::io::{self, Cursor, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::{Actor, EventBus, EventKind, WorkspaceEvent};
 use flate2::read::GzDecoder;
@@ -26,7 +26,7 @@ use crate::provenance::{
     self, Content, PluginSignature, Provenance, ProvenanceCheck, ProvenanceError, TrustRoots,
 };
 use crate::registry::{PluginRegistry, RegistryError, verify_sha256};
-use crate::runner::{RunnerError, render_and_gate_action_args};
+use crate::runner::{ParamValue, RunnerError, render_tier1_argv};
 
 /// Maximum compressed artifact download size (128 MiB).
 pub const MAX_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
@@ -34,10 +34,16 @@ pub const MAX_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_ARTIFACT_REDIRECTS: usize = 5;
 /// Maximum number of entries allowed inside a plugin archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 4_096;
-/// Maximum uncompressed size of any single extracted file (64 MiB).
-pub const MAX_SINGLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum cumulative uncompressed bytes extracted from a single archive (256 MiB).
-pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum uncompressed size of any single extracted file (256 MiB; the largest program the
+/// catalog pins is trivy's, 170 MiB).
+pub const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes extracted from a single archive (512 MiB; the largest
+/// the catalog pins is kraftwerk's, 300 MiB).
+pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+/// How long one download request may take, body included.
+const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Folder of `plugins/<id>` holding the program [`fetch_program`] downloaded.
+const PROGRAM_DIR: &str = "program";
 /// Maximum allowed uncompressed-to-compressed expansion ratio (100:1) to block zip/gzip bombs.
 pub const MAX_DECOMPRESSION_RATIO: u64 = 100;
 /// Minimum extracted byte threshold before enforcing decompression ratio (avoids tiny-file false positives).
@@ -164,8 +170,6 @@ pub enum InstallError {
     Io(#[from] std::io::Error),
     #[error("entrypoint '{0}' not found in extracted artifact")]
     EntrypointNotFound(String),
-    #[error("no artifact published for current platform '{0}'")]
-    UnsupportedPlatform(String),
     #[error("plugins/{0} is already installed; confirm to replace it")]
     AlreadyInstalled(String),
     #[error("'{0}' is not a plugin id")]
@@ -364,7 +368,8 @@ async fn download_artifact_bytes_with_progress(
             resolve_and_pin_artifact_host(&resolver, &current_url, download_policy).await?;
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(ARTIFACT_TIMEOUT)
             .user_agent("Penta-JIT-Installer/0.2")
             .redirect(reqwest::redirect::Policy::none())
             .resolve(&bare_host, pinned_addr)
@@ -635,7 +640,11 @@ fn detect_artifact_format(source_name: &str) -> ArtifactFormat {
         .split_once('?')
         .map_or(without_fragment, |(before, _)| before);
     let lower = path_only.to_ascii_lowercase();
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+    // YARA-X names its tar archives `.gzip`.
+    if [".tar.gz", ".tgz", ".gzip"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
         ArtifactFormat::TarGz
     } else if lower.ends_with(".zip") {
         ArtifactFormat::Zip
@@ -695,9 +704,10 @@ fn ensure_no_symlinks_in_existing_tree(root: &Path) -> Result<(), InstallError> 
     while let Some(dir) = stack.pop() {
         for entry_res in fs::read_dir(&dir)? {
             visited += 1;
-            if visited > MAX_ARCHIVE_ENTRIES {
+            if visited > provenance::MAX_SIGNED_ENTRIES {
                 return Err(InstallError::ArchiveLimitExceeded(format!(
-                    "destination directory exceeds safety traversal cap of {MAX_ARCHIVE_ENTRIES} entries"
+                    "destination directory exceeds safety traversal cap of {} entries",
+                    provenance::MAX_SIGNED_ENTRIES
                 )));
             }
             let entry = entry_res?;
@@ -882,56 +892,62 @@ fn install_verified_bytes_staged(
     })
 }
 
-/// Install the platform-appropriate binary declared in a `PluginManifest`.
-pub async fn install_plugin_from_manifest(
+/// Download the program `manifest` pins for this platform and hold it beside the staged
+/// plugin, for [`finalize_install`] to publish as `plugins/<id>/program`. Call it last: the
+/// provenance of everything staged is checked before a byte is fetched, and the manifest it
+/// covers names the SHA-256 the program must have, so the program needs no signature of its
+/// own. A manifest without a program, or without one for this platform, downloads nothing.
+pub async fn fetch_program(
+    workspace: &Path,
+    incoming: &mut IncomingInstall,
     manifest: &PluginManifest,
-    dest_dir: &Path,
-    bus: Option<&EventBus>,
     check: ProvenanceCheck<'_>,
-) -> Result<InstalledArtifact, InstallError> {
-    let bin = manifest
-        .runtime
-        .binary
-        .as_ref()
-        .ok_or_else(|| InstallError::Archive("manifest has no runtime.binary".to_string()))?;
-    let plat = current_platform_key();
-    let artifact = bin
-        .artifacts
-        .get(&plat)
-        .ok_or_else(|| InstallError::UnsupportedPlatform(plat.clone()))?;
-
-    let installed = install_artifact_from_url_with_progress(
-        &manifest.id,
+    download: ArtifactDownloadPolicy,
+) -> Result<(), InstallError> {
+    let Some(binary) = &manifest.runtime.binary else {
+        return Ok(());
+    };
+    let Some(artifact) = binary.artifacts.get(&current_platform_key()) else {
+        return Ok(());
+    };
+    provenance::require(
+        inspect_staged(incoming, manifest, check.trust)?,
+        check.unsigned,
+    )?;
+    let staged = stage_install(workspace)?;
+    let dir = staged.dir.join(PROGRAM_DIR);
+    let fetched = install_artifact_from_url_with_policy(
         &artifact.url,
         ExpectedArtifact {
             sha256: &artifact.sha256,
             signature: artifact.signature.as_ref(),
-            check,
+            check: ProvenanceCheck {
+                trust: check.trust,
+                unsigned: provenance::Unsigned::Allow,
+            },
         },
-        dest_dir,
-        &bin.entrypoint,
-        ArtifactDownloadPolicy::strict(),
-        bus,
+        &dir,
+        &binary.entrypoint,
+        download,
     )
-    .await?;
-
-    if let Some(bus) = bus {
-        bus.publish_with_payload(
-            Actor::Plugin,
-            EventKind::PluginInstalled,
-            format!(
-                "Installed verified plugin '{}' ({plat}, {} bytes)",
-                manifest.id, installed.bytes_downloaded
-            ),
-            json!({
-                "plugin_id": manifest.id,
-                "platform": plat,
-                "sha256": installed.sha256,
-                "entrypoint": installed.entrypoint_path.display().to_string(),
-            }),
-        );
+    .await;
+    match fetched {
+        Ok(_) => {
+            incoming.program = Some(staged.dir);
+            Ok(())
+        }
+        Err(e) => {
+            discard_incoming(workspace, &staged);
+            Err(e)
+        }
     }
-    Ok(installed)
+}
+
+/// The program [`fetch_program`] installed with the plugin in `plugin_dir`, if there is one.
+#[must_use]
+pub fn installed_program(plugin_dir: &Path, manifest: &PluginManifest) -> Option<PathBuf> {
+    let binary = manifest.runtime.binary.as_ref()?;
+    find_entrypoint(&plugin_dir.join(PROGRAM_DIR), &binary.entrypoint).ok()
 }
 
 const ARCHIVE_LIMIT_IO_MARKER: &str = "archive decompression limit exceeded";
@@ -992,6 +1008,7 @@ fn map_archive_io_err(err: io::Error) -> InstallError {
 fn write_bounded_entry<R: Read>(
     reader: R,
     out_path: &Path,
+    mode: Option<u32>,
     total_extracted: &mut u64,
     compressed_len: u64,
 ) -> Result<(), InstallError> {
@@ -1050,7 +1067,10 @@ fn write_bounded_entry<R: Read>(
         }
         *total_extracted = new_total;
     }
-
+    // Keep only "this is a program" of the archive's mode: one tool may start another beside it.
+    if mode.is_some_and(|m| m & 0o111 != 0) {
+        mark_executable(out_path)?;
+    }
     Ok(())
 }
 
@@ -1103,7 +1123,14 @@ pub fn extract_tar_gz_safe(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            write_bounded_entry(&mut entry, &out_path, &mut total_extracted, compressed_len)?;
+            let mode = entry.header().mode().ok();
+            write_bounded_entry(
+                &mut entry,
+                &out_path,
+                mode,
+                &mut total_extracted,
+                compressed_len,
+            )?;
             extracted.push(out_path);
         }
     }
@@ -1161,7 +1188,14 @@ pub fn extract_zip_safe(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            write_bounded_entry(&mut file, &out_path, &mut total_extracted, compressed_len)?;
+            let mode = file.unix_mode();
+            write_bounded_entry(
+                &mut file,
+                &out_path,
+                mode,
+                &mut total_extracted,
+                compressed_len,
+            )?;
             extracted.push(out_path);
         }
     }
@@ -1181,7 +1215,18 @@ pub async fn execute_tier1_plugin_action(
     luau_parser_source: Option<&str>,
     bus: Option<&EventBus>,
 ) -> Result<PluginExecutionReport, RunnerError> {
-    let args = render_and_gate_action_args(manifest, action_name, params, policy, approved)?;
+    let values = params
+        .iter()
+        .map(|(k, v)| (k.clone(), ParamValue::Text(v.clone())))
+        .collect();
+    let args = render_tier1_argv(
+        manifest,
+        action_name,
+        &values,
+        sandbox_profile.proxy_url.as_deref(),
+        policy,
+        approved,
+    )?;
     let prog = executable_path.to_string_lossy().into_owned();
     let outcome = run_sandboxed_command(&prog, &args, sandbox_profile)
         .await
@@ -1245,6 +1290,8 @@ pub struct IncomingInstall {
     pub dir: PathBuf,
     /// What [`clone_git_source`] checked out into `src/`.
     pub checkout: Option<Checkout>,
+    /// The staging directory holding what [`fetch_program`] downloaded.
+    program: Option<PathBuf>,
 }
 
 /// A pinned Git checkout as it was fetched.
@@ -1272,6 +1319,7 @@ pub fn stage_install(workspace: &Path) -> Result<IncomingInstall, InstallError> 
         rel,
         dir,
         checkout: None,
+        program: None,
     })
 }
 
@@ -1379,12 +1427,18 @@ fn hash_tree(hasher: &mut sha2::Sha256, plugin_dir: &Path, seen: &mut usize) -> 
 
 /// Remove a staging directory that will not be installed.
 pub fn discard_incoming(workspace: &Path, incoming: &IncomingInstall) {
-    if crate::runner::confine_dir(workspace, &incoming.dir).is_ok() {
-        let _ = fs::remove_dir_all(&incoming.dir);
+    for dir in std::iter::once(&incoming.dir).chain(&incoming.program) {
+        if crate::runner::confine_dir(workspace, dir).is_ok() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
-/// Copy a plugin bundle's `plugin.yaml`, guide and signature into the staging directory.
+/// The largest file a manifest's `files` may list (2 MiB).
+const MAX_EXTRA_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Copy a plugin bundle's `plugin.yaml`, guide, listed files and signature into the staging
+/// directory.
 pub fn stage_bundle_files(
     incoming: &IncomingInstall,
     bundle_dir: &Path,
@@ -1398,12 +1452,45 @@ pub fn stage_bundle_files(
         fs::create_dir_all(parent)?;
     }
     write_new_file(&guide_path, guide.as_bytes())?;
+    copy_extra_files(incoming, bundle_dir, &manifest)?;
     if let Some(signature) = provenance::read_signature(bundle_dir)? {
         let json = serde_json::to_vec_pretty(&signature)
             .map_err(|e| InstallError::Archive(e.to_string()))?;
         write_new_file(&incoming.dir.join(provenance::SIGNATURE_FILE), &json)?;
     }
     Ok(manifest)
+}
+
+/// Copy the files `manifest` lists from `from` to the staging directory. Links are refused.
+fn copy_extra_files(
+    incoming: &IncomingInstall,
+    from: &Path,
+    manifest: &PluginManifest,
+) -> Result<(), InstallError> {
+    for rel in &manifest.files {
+        ensure_no_symlink_components(from, Path::new(rel))?;
+        let path = from.join(rel);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return Err(InstallError::Archive(format!(
+                "the plugin lists '{rel}', which is not a file in its folder"
+            )));
+        }
+        let mut bytes = Vec::new();
+        File::open(&path)?
+            .take(MAX_EXTRA_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_EXTRA_FILE_BYTES {
+            return Err(InstallError::Archive(format!(
+                "'{rel}' is larger than {MAX_EXTRA_FILE_BYTES} bytes"
+            )));
+        }
+        let to = incoming.dir.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_new_file(&to, &bytes)?;
+    }
+    Ok(())
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
@@ -1506,6 +1593,7 @@ pub async fn clone_git_source(
         proxy_only: false,
         deny_read: Vec::new(),
         allow_read: Vec::new(),
+        sysv_semaphores: false,
     };
     let mut head = String::new();
     for step in git_clone_steps(source) {
@@ -1551,6 +1639,7 @@ pub fn checkout_manifest(
     if fs::symlink_metadata(src.join("plugin.yaml")).is_ok_and(|m| m.is_file()) {
         let (mut manifest, _) = PluginManifest::load_from_dir(&src)
             .map_err(|e| InstallError::Archive(e.to_string()))?;
+        copy_extra_files(incoming, &src, &manifest)?;
         manifest.guide = format!("src/{}", manifest.guide);
         manifest.source = Some(source.clone());
         manifest
@@ -1750,6 +1839,7 @@ fn synthesize_skill_manifest(
         parser: None,
         actions: Vec::new(),
         guide,
+        files: Vec::new(),
         env: BTreeMap::new(),
         source: Some(source.clone()),
     };
@@ -1825,6 +1915,12 @@ pub fn finalize_install(
             fs::remove_file(&yaml_path)?;
         }
         write_new_file(&yaml_path, yaml.as_bytes())?;
+    }
+    if let Some(program) = &incoming.program {
+        let program = crate::runner::confine_dir(workspace, program)
+            .map_err(|e| InstallError::ArchiveEscape(e.to_string()))?;
+        fs::rename(program.join(PROGRAM_DIR), staged.join(PROGRAM_DIR))?;
+        let _ = fs::remove_dir_all(&program);
     }
     let _ = fs::remove_file(staged.join(provenance::STAGING_MARKER));
     let plugins = crate::runner::confine_dir(workspace, &workspace.join("plugins"))

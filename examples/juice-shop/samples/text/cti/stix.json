@@ -1,0 +1,71 @@
+{
+  "type": "bundle",
+  "id": "bundle--1c6a0f52-6c0e-4b9d-9f55-000000000001",
+  "objects": [
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--1c6a0f52-6c0e-4b9d-9f55-000000000002",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "name": "Attacker address",
+      "pattern": "[ipv4-addr:value = '198.51.100.23']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z",
+      "labels": [
+        "malicious-activity"
+      ]
+    },
+    {
+      "type": "indicator",
+      "spec_version": "2.1",
+      "id": "indicator--1c6a0f52-6c0e-4b9d-9f55-000000000003",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "name": "Staging domain",
+      "pattern": "[domain-name:value = 'updates.citrus-cdn.example']",
+      "pattern_type": "stix",
+      "valid_from": "2026-03-01T00:00:00Z",
+      "labels": [
+        "malicious-activity"
+      ]
+    },
+    {
+      "type": "vulnerability",
+      "spec_version": "2.1",
+      "id": "vulnerability--1c6a0f52-6c0e-4b9d-9f55-000000000004",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "name": "CVE-2021-44228",
+      "external_references": [
+        {
+          "source_name": "cve",
+          "external_id": "CVE-2021-44228"
+        }
+      ]
+    },
+    {
+      "type": "malware",
+      "spec_version": "2.1",
+      "id": "malware--1c6a0f52-6c0e-4b9d-9f55-000000000005",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "name": "LabLoader",
+      "is_family": false,
+      "malware_types": [
+        "downloader"
+      ]
+    },
+    {
+      "type": "threat-actor",
+      "spec_version": "2.1",
+      "id": "threat-actor--1c6a0f52-6c0e-4b9d-9f55-000000000006",
+      "created": "2026-03-01T00:00:00Z",
+      "modified": "2026-03-01T00:00:00Z",
+      "name": "Sour Lemon",
+      "threat_actor_types": [
+        "criminal"
+      ]
+    }
+  ]
+}

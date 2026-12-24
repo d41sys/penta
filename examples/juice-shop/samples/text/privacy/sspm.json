@@ -1,0 +1,52 @@
+[
+  {
+    "provider": "okta",
+    "tenant_id": "citrus-lab-okta",
+    "mfa_enforced": false,
+    "legacy_auth_disabled": false,
+    "privileged_admin_count": 12,
+    "oauth_app_consent_restricted": false,
+    "sso_saml_enforced": false,
+    "session_max_lifetime_hours": 0,
+    "device_trust": {
+      "mdm_enrollment_pct": 40,
+      "disk_encryption_pct": 55,
+      "os_patch_compliance_pct": 30,
+      "unmanaged_device_blocked": false
+    }
+  },
+  {
+    "provider": "git_hub_org",
+    "tenant_id": "citrus-lab-git_hub_org",
+    "mfa_enforced": false,
+    "legacy_auth_disabled": false,
+    "privileged_admin_count": 12,
+    "oauth_app_consent_restricted": false,
+    "sso_saml_enforced": false,
+    "session_max_lifetime_hours": 0,
+    "secret_scanning_enabled": false,
+    "branch_protection_enabled": false,
+    "device_trust": {
+      "mdm_enrollment_pct": 40,
+      "disk_encryption_pct": 55,
+      "os_patch_compliance_pct": 30,
+      "unmanaged_device_blocked": false
+    }
+  },
+  {
+    "provider": "entra_id",
+    "tenant_id": "citrus-lab-entra_id",
+    "mfa_enforced": false,
+    "legacy_auth_disabled": false,
+    "privileged_admin_count": 12,
+    "oauth_app_consent_restricted": false,
+    "sso_saml_enforced": false,
+    "session_max_lifetime_hours": 0,
+    "device_trust": {
+      "mdm_enrollment_pct": 40,
+      "disk_encryption_pct": 55,
+      "os_patch_compliance_pct": 30,
+      "unmanaged_device_blocked": false
+    }
+  }
+]

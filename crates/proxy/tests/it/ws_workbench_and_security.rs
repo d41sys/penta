@@ -383,6 +383,16 @@ fn passive_clean_wss_handshake_and_frames_produce_zero_findings() {
             br#"{"type":"ack","ok":true}"#,
         )
         .with_compression(100, 1_900),
+        // A heartbeat sent again shrinks to a few bytes; that is no bomb.
+        WsLoggedFrame::from_raw(
+            3,
+            "c1",
+            1002,
+            WsDirection::ServerToClient,
+            WsOpcode::Text,
+            br#"{"type":"heartbeat"}"#,
+        )
+        .with_compression(10, 500),
     ];
 
     let findings = analyze_ws_security(&handshake, &frames);
@@ -494,7 +504,7 @@ fn passive_detects_query_tokens_cleartext_ws_deflate_bomb_and_server_leakage() {
             WsOpcode::Text,
             b"Internal error: SQLSTATE[42P01] at java.lang.RuntimeException: traceback line 42",
         )
-        .with_compression(100, 2_500),
+        .with_compression(3_000, 75_000),
         WsLoggedFrame::from_raw(
             2,
             "c-audit",

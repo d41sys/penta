@@ -121,6 +121,54 @@ fn a_signed_bundle_is_published_with_the_signed_manifest() -> TestResult {
     Ok(())
 }
 
+/// A tool's config ships with the plugin, is published and is covered by the signature.
+#[test]
+fn files_a_manifest_lists_are_signed_and_published() -> TestResult {
+    let f = Fixture::new()?;
+    let config = f.bundle().join("tool.yaml");
+    fs::write(
+        f.bundle().join("plugin.yaml"),
+        format!("{MANIFEST}files: [tool.yaml]\n"),
+    )?;
+    let incoming = installer::stage_install(&f.ws())?;
+    assert!(installer::stage_bundle_files(&incoming, &f.bundle()).is_err());
+    installer::discard_incoming(&f.ws(), &incoming);
+
+    std::os::unix::fs::symlink("/etc/hosts", &config)?;
+    let incoming = installer::stage_install(&f.ws())?;
+    assert!(installer::stage_bundle_files(&incoming, &f.bundle()).is_err());
+    installer::discard_incoming(&f.ws(), &incoming);
+
+    fs::remove_file(&config)?;
+    fs::write(&config, "a: 1\n")?;
+    f.sign()?;
+    let result = f.install(&f.trust, Unsigned::Allow, |dir| {
+        fs::write(dir.join("tool.yaml"), "a: 2\n")
+    })?;
+    assert!(matches!(
+        refused(result),
+        ProvenanceError::DigestMismatch { .. }
+    ));
+    f.published_nothing()?;
+    let dir = f.install(&f.trust, Unsigned::Refuse, |_| Ok(()))??;
+    assert_eq!(fs::read_to_string(dir.join("tool.yaml"))?, "a: 1\n");
+
+    for bad in [
+        "../x",
+        "/etc/hosts",
+        "Plugin.yaml",
+        "guide.md",
+        "src/x",
+        "program/x",
+        ".penta-run",
+    ] {
+        let mut manifest = f.manifest()?;
+        manifest.files = vec![bad.to_string()];
+        assert!(manifest.validate().is_err(), "{bad}");
+    }
+    Ok(())
+}
+
 #[test]
 fn finalize_install_refuses_an_unsigned_bundle_unless_allowed() -> TestResult {
     let f = Fixture::new()?;

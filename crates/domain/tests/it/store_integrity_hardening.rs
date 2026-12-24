@@ -194,6 +194,7 @@ fn referenced_blob_hashes_propagates_sqlite_errors_instead_of_returning_empty()
         payload_blob_hash: Some("hash_ws_1".to_string()),
         connection_id: None,
         payload_len: None,
+        compressed_len: None,
         edited: false,
     })?;
     store.record_finding_retest(
@@ -369,6 +370,7 @@ fn verify_workspace_integrity_checks_all_four_evidence_tables_and_pragmas()
         payload_blob_hash: Some(ws_hash.clone()),
         connection_id: None,
         payload_len: None,
+        compressed_len: None,
         edited: false,
     })?;
     store.record_finding_retest(

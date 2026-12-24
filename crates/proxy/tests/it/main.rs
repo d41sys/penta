@@ -28,6 +28,7 @@ mod intercept_flow;
 mod intercept_rules;
 mod intruder_modes;
 mod intruder_redirects;
+mod juice_lab;
 mod juice_shop_e2e;
 mod jwt_attack;
 mod listener_options;

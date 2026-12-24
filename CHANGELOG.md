@@ -12,6 +12,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - The proof of an XSS runs the scripts the page loads, taken from History, so one whose bug is in a script file can be verified. Nothing is sent for them, and only what the target itself answered, in scope, is used; a sign-in page at a script's address is not a script. Browse the page through Penta first; when a script is missing the verdict says so.
 - The headless browser crawl reports a referrer, a storage value or a cookie that reaches a DOM sink, and a page script that sends the visitor to an address taken from the page's input. A page that reads storage or cookies is loaded a second time for it; what that visit makes the page send to the server holds the marker.
 - Settings › Proxy and TLS edits how Penta reaches targets: upstream proxies (HTTP, SOCKS5 or direct, first match wins), client certificates from PEM or PKCS#12, hosts that are not decrypted and the port for invisible TLS. A change applies to the running proxy at once, and Repeater and the proxy no longer refuse a workspace that has these saved. A saved password is never shown again; changing a proxy's host or port asks for it again.
+- `just juice` starts a practice target in Docker: OWASP Juice Shop with extra pages, servers and sample files for Penta's tools to find. `/lab/` on it lists them.
 
 ### Changed
 
@@ -46,6 +47,16 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A YARA or Falco rule passes its tests only when it caught a case it should catch and stayed quiet on one it should not. A run with no cases, or only one kind, is "Not proven" and says what to add; it was a pass with 100% precision and recall. A percentage with nothing behind it is a dash.
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
 - A page can no longer call the browser crawl's own report to add a DOM finding.
+- **The bundled plugins can be installed.** Most of them could not be. Installing a plugin now also downloads its program when it has one, checks it against the SHA-256 in the manifest and runs that copy; a tool with no build for your platform still has to be on your PATH. Setup steps of Python plugins (`create_venv`, `install_requirements`) download their packages directly instead of being refused by the proxy; they get no vault secret and the approval dialog says so. Some still cannot do their whole job: `nmap`, `playwright` and `promptfoo` run in a container without a network, so they cannot reach a target; on macOS, Frida cannot attach from inside Penta's sandbox, and FLOSS has no Apple Silicon build.
+- With the home folder as the workspace, a sandboxed tool can no longer read Penta's own settings in `~/.penta`.
+- A JWT attack no longer reads inconclusive for about one HS256 token in sixteen.
+- TLS assessment covers servers with a 1024-bit RSA key and reports the weak key, instead of failing to connect.
+- The compressed WebSocket check now reports a server that accepts messages that expand far beyond their size on the wire.
+- Imports of PE, ELF and Mach-O files are listed instead of staying empty.
+
+### Removed
+
+- The PyRIT plugin. It needed over a gigabyte of packages and a second model, and was the only one that had to open a network port on your machine. `garak`, `promptfoo` and `inspect-ai` still test AI targets.
 
 ## 0.1.0 - Unreleased
 
