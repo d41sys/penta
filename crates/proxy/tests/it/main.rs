@@ -8,6 +8,7 @@ mod alone;
 mod api_and_graphql_audit;
 mod api_scan;
 mod audit_cache_ssti;
+mod audit_proof;
 mod audit_strategy_and_macros;
 mod audit_untested;
 mod authz;

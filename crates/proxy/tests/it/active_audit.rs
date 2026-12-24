@@ -301,6 +301,6 @@ async fn time_delay_is_confirmed_against_a_zero_delay_control()
         .collect();
     let slow_url = format!("http://{addr}/slow?id=7");
     assert_eq!(hits, [(slow_url.as_str(), "id")]);
-    assert_eq!(report.issues[0].traffic_ids.len(), 3);
+    assert_eq!(report.issues[0].exchanges.len(), 3);
     Ok(())
 }

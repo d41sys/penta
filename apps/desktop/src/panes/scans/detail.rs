@@ -715,7 +715,7 @@ fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32
                 return col();
             };
             let sel = SelectedFinding::AuditIssue(at);
-            let proof = issue.traffic_ids.first().copied();
+            let proof = issue.proof();
             let cells = [
                 severity(&issue.severity),
                 grid::words(&ink, issue.title.clone(), ink.body),
@@ -885,7 +885,7 @@ fn finding_area(
             }
             (
                 "Issue",
-                issue.traffic_ids.first().copied(),
+                issue.proof(),
                 issue.method.clone(),
                 issue.url.clone(),
             )

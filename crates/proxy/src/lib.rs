@@ -51,6 +51,7 @@ pub mod session;
 pub mod session_rules;
 pub mod show;
 pub mod socks5;
+mod sql_error;
 pub mod suite;
 pub mod templates;
 pub mod tls_assess;

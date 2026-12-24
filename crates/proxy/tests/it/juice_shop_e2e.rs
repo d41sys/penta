@@ -902,7 +902,7 @@ async fn active_scan_confirms_search_sql_injection() -> TestResult {
     assert!(sqli.iter().all(|i| i.insertion_point.name == "q"));
     assert!(
         sqli.iter()
-            .all(|i| !i.traffic_ids.is_empty() && i.finding_id.is_some())
+            .all(|i| !i.exchanges.is_empty() && i.finding_id.is_some())
     );
     Ok(())
 }

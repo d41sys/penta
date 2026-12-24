@@ -1134,6 +1134,14 @@ pub(crate) async fn run_task_in_registry(
                     ),
                 );
             }),
+            AuditEvent::EvidenceNotStored { finding_id, reason } => {
+                update_and_emit(&registry, &ui, id, |e| {
+                    e.log(
+                        "warn",
+                        format!("{finding_id}: its requests are not attached: {reason}"),
+                    );
+                });
+            }
             AuditEvent::Progress { requests_sent } => update_and_emit(&registry, &ui, id, |e| {
                 e.summary.requests_sent = api_sent + requests_sent;
             }),

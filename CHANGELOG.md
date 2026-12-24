@@ -7,11 +7,14 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Added
 
 - A scan lists the inputs it did not test, by reason, under its issues, and tells how many when it ends. A scan that spent its request budget, or that the server did not answer, ends as Incomplete instead of Finished.
+- A finding of the active scan keeps every request its check compared, each labelled attack, control or repeat. A rescan adds none, and clearing History takes none.
 
 ### Fixed
 
 - An active scan no longer skips an input because another endpoint has one of the same name. `id` on `/orders/1` and `/orders/2` is one input, `id` on `/users` is another; the strategy's limit counts each. Headers and cookies are still counted per site.
 - An active scan no longer drops issues it confirmed after the fifth of a kind on a site.
+- An active scan no longer reports SQL injection when a quote only causes a type error, as a bound parameter does. The quote must break the query, the same quote closed must not, and both must repeat. A syntax error that both cause is a medium lead, unless the boolean or time check proves the injection.
+- A blind finding of the active scan names the request that carried the payload, and keeps it. Before, it kept no request.
 - Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
 
 ## 0.1.0 - Unreleased
