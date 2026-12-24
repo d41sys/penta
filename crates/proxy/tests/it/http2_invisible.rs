@@ -40,7 +40,12 @@ async fn start(
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
-        ScopePolicy::new(vec!["localhost".to_string()], vec![], true).for_operator(),
+        ScopePolicy::new(
+            vec!["localhost".to_string(), "other.example".to_string()],
+            vec!["denied.example".to_string()],
+            true,
+        )
+        .for_operator(),
         store.clone(),
         BlobStore::open(dir.join("blobs"))?,
         bus.clone(),
@@ -270,6 +275,38 @@ async fn history_names_the_other_host_an_h2_client_asked_for() -> TestResult {
             host_line.is_none()
         );
     }
+    let tls = connect_mitm(&proxy, origin.port(), &[b"h2"]).await?;
+    let req = Request::get("https://denied.example/denied").body(Full::default())?;
+    let (_, body) = send(tls, true, req).await?;
+    assert!(body.contains("denylist"), "{body}");
+    assert!(recorded(&store, "/denied").is_err());
+
+    // The same over HTTP/1.1 in the tunnel.
+    let tls = connect_mitm(&proxy, origin.port(), H1_ONLY).await?;
+    let req = Request::get("/denied")
+        .header(hyper::header::HOST, "denied.example")
+        .body(Full::default())?;
+    let (status, body) = send_status(tls, req).await?;
+    assert_eq!(status, 403, "{body}");
+
+    // A target that names another host is not used once a rule took the `Host` line away.
+    proxy.rewrite.upsert_rule(proxy::RewriteRule {
+        id: "r".to_string(),
+        name: "no host".to_string(),
+        enabled: true,
+        priority: 1,
+        phase: proxy::RewritePhase::Request,
+        matcher: proxy::RewriteMatcher::default(),
+        actions: vec![proxy::RewriteAction::RemoveHeader {
+            name: "Host".to_string(),
+        }],
+    })?;
+    let tls = connect_mitm(&proxy, origin.port(), H1_ONLY).await?;
+    let req = Request::get("https://denied.example/bare")
+        .header(hyper::header::HOST, &own)
+        .body(Full::default())?;
+    let (_, body) = send_status(tls, req).await?;
+    assert_eq!(body, format!("HTTP/2.0 GET /bare body=0 host={own}"));
     proxy.shutdown();
     Ok(())
 }

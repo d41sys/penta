@@ -7,6 +7,7 @@ mod alerts_import_enrich;
 mod alone;
 mod api_and_graphql_audit;
 mod api_scan;
+mod asked_host;
 mod audit_cache_ssti;
 mod audit_proof;
 mod audit_strategy_and_macros;

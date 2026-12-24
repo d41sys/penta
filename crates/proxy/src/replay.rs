@@ -1694,7 +1694,7 @@ pub(crate) fn is_redirect_status(status: u16) -> bool {
 /// Build the request for the next hop and report whether it keeps the origin (scheme, host
 /// and port all the same).
 /// `value` as a `host[:port]` with nothing else in it.
-fn bare_authority(value: &str) -> Option<hyper::http::uri::Authority> {
+pub(crate) fn bare_authority(value: &str) -> Option<hyper::http::uri::Authority> {
     value
         .parse::<hyper::http::uri::Authority>()
         .ok()
@@ -1702,7 +1702,7 @@ fn bare_authority(value: &str) -> Option<hyper::http::uri::Authority> {
 }
 
 /// Whether a `Host` value names `host` at `port`; a value without a port means that one.
-fn names_host(value: &str, host: &str, port: u16) -> bool {
+pub(crate) fn names_host(value: &str, host: &str, port: u16) -> bool {
     bare_authority(value.trim()).is_some_and(|a| {
         a.port_u16().is_none_or(|named| named == port)
             && a.host()
