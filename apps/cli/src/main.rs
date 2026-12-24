@@ -55,7 +55,10 @@ use protect::{
     ProtectionAuditEntry, SecretScanner, SecretVault, map_secret_blast_radius,
     verify_audit_entries,
 };
-use proxy::{ProxyConfig, ReplayRequest, replay_request, run_race_burst, start_proxy};
+use proxy::{
+    ForeignHost, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, replay_with_options,
+    run_race_burst_with_config, start_proxy,
+};
 use serde_json::Value;
 use workflow::{
     DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, DEFAULT_CONFIDENCE_LEVEL,
@@ -3519,7 +3522,13 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 headers: hdr_map,
                 body: body.unwrap_or_default().into_bytes(),
             };
-            let resp = replay_request(&req, &policy, &store, Some(&blobs), Some(&bus))
+            let options = ReplayOptions {
+                blobs: Some(&blobs),
+                bus: Some(&bus),
+                foreign_host: ForeignHost::Typed,
+                ..ReplayOptions::default()
+            };
+            let resp = replay_with_options(&req, &policy, &store, options)
                 .await
                 .map_err(|e| e.to_string())?;
             println!(
@@ -3903,10 +3912,21 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     headers: hdr_map,
                     body: body.unwrap_or_default().into_bytes(),
                 };
-                let report =
-                    run_race_burst(&req, count, &policy, &store, blobs.as_ref(), Some(&bus))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                let config = RaceConfig {
+                    foreign_host: ForeignHost::Typed,
+                    ..RaceConfig::default()
+                };
+                let report = run_race_burst_with_config(
+                    &req,
+                    count,
+                    &config,
+                    &policy,
+                    &store,
+                    blobs.as_ref(),
+                    Some(&bus),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
                 // An error beside a status: the request was answered but not recorded.

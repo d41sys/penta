@@ -1,4 +1,5 @@
 {
+  "history.unread": "{count} could not be read",
   "settings.default_session": "Default session",
   "settings.local": "Local",
   "settings.settings": "Settings",
@@ -1228,5 +1229,8 @@
   "settings.profile.all": "All panes",
   "shell.profile.not_read": "The workspace's profile was not read, so every pane is listed: {e}",
   "shell.profile.not_saved": "The profile was not saved: {e}",
-  "shell.tabs.panes_not_in_this_version": "Left out of the tabs, not in this version: {names}. The layout as it was is kept in the workspace."
+  "shell.tabs.panes_not_in_this_version": "Left out of the tabs, not in this version: {names}. The layout as it was is kept in the workspace.",
+  "intruder.requests_of": "{planned} of {total} requests",
+  "intruder.requests_of_more": "{planned} of more than {total} requests",
+  "intruder.limit_cut": "Max requests cut the attack: {requests}."
 }

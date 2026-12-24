@@ -271,6 +271,11 @@ pub struct State {
     pub active_control: Option<Arc<AttackControl>>,
     pub status: Option<AttackStatus>,
     pub planned_for_run: usize,
+    /// What the run's attack asked for; more than it planned when Max requests cut it.
+    pub asked_for_run: proxy::RequestTotal,
+    /// The authority of the last target that read as one; a `Host` header naming it follows
+    /// the Target URL.
+    target_origin: String,
     /// Positions in the template, from [`template_positions`].
     positions: usize,
     pub result_grep: GrepSettings,
@@ -353,6 +358,8 @@ impl Default for State {
             active_control: None,
             status: None,
             planned_for_run: 0,
+            asked_for_run: proxy::RequestTotal::default(),
+            target_origin: "http://127.0.0.1:3000".to_string(),
             positions: 0,
             result_grep: GrepSettings::default(),
             rows: Results::default(),
@@ -539,6 +546,9 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     } else if !msg.host.is_empty() {
         s.target = format!("http://{}", msg.host);
     }
+    if let Ok(origin) = parse_target_origin(&s.target) {
+        s.target_origin = origin;
+    }
     s.raw = auto_markers(&request);
     s.tab = Tab::Positions;
     s.refresh_preview();
@@ -590,16 +600,31 @@ fn can_start(s: &State) -> bool {
             .is_some_and(|p| p.error.is_none() && p.planned_requests > 0)
 }
 
+/// `500 of 1000 requests` when Max requests cuts an attack that asks for `asked` down to
+/// `planned`; `None` when nothing is cut.
+fn cut_requests(app: &App, planned: usize, asked: proxy::RequestTotal) -> Option<String> {
+    let key = if asked.at_least {
+        "intruder.requests_of_more"
+    } else if asked.count > planned {
+        "intruder.requests_of"
+    } else {
+        return None;
+    };
+    Some(app.format(key, &[("planned", &planned), ("total", &asked.count)]))
+}
+
 /// `2 positions, 10 requests`: what the attack as configured would do.
-pub(super) fn plan_summary(s: &State) -> String {
+pub(super) fn plan_summary(app: &App) -> String {
+    let s = &app.intruder;
     let positions = s.position_count();
     let planned = s.preview.as_ref().map_or(0, |p| p.planned_requests);
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let asked = s.preview.as_ref().map(|p| p.asked).unwrap_or_default();
     format!(
         "{}, {}",
         plural(positions, "position", "positions"),
-        plural(planned, "request", "requests")
+        cut_requests(app, planned, asked).unwrap_or_else(|| plural(planned, "request", "requests"))
     )
 }
 
@@ -915,6 +940,36 @@ fn parse_target_origin(raw: &str) -> Result<String, String> {
     Ok(format!("{}{host_part}", &trimmed[..scheme_len]))
 }
 
+/// Set the Target URL. A `Host` header that named the old target names the new one; any other
+/// is the operator's and stays.
+fn set_target(s: &mut State, target: String) {
+    s.target = target;
+    let Ok(origin) = parse_target_origin(&s.target) else {
+        return;
+    };
+    let old = std::mem::replace(&mut s.target_origin, origin);
+    let mut at = 0;
+    let mut followed = None;
+    for line in s.raw.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = text.split_once(':')
+            && name.eq_ignore_ascii_case("host")
+            && let Some(host) = proxy::retargeted_host(value, &old, &s.target_origin)
+        {
+            let start = at + text.len() - value.trim_start().len();
+            followed = Some((start..start + value.trim().len(), host));
+            break;
+        }
+        at += line.len();
+    }
+    if let Some((range, host)) = followed {
+        s.raw.replace_range(range, &host);
+    }
+}
+
 pub fn parse_throttle_list(raw: &str) -> Vec<u16> {
     raw.split(|c: char| c == ',' || c.is_whitespace())
         .filter_map(|tok| tok.trim().parse::<u16>().ok())
@@ -964,11 +1019,8 @@ fn request_config(
     }
     let mut headers = HeaderList::new();
     for (name, val) in parsed.headers.iter() {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host" | "content-length" | "transfer-encoding" | "connection"
-        ) {
+        // Content-Length is worked out from each request's body, unless the operator marked it.
+        if name.eq_ignore_ascii_case("content-length") && !val.contains('§') {
             continue;
         }
         headers.push(name, val);
@@ -1107,6 +1159,50 @@ mod tests {
     }
 
     #[test]
+    fn framing_and_host_headers_of_the_template_reach_the_attack() {
+        let state = state_with(
+            "POST / HTTP/1.1\nHost: §a.example§\nTransfer-Encoding: chunked\nConnection: close\nContent-Length: 9\n\n§x§",
+            IntruderMode::Sniper,
+        );
+        let request = build_attack(&state).unwrap().request;
+        assert_eq!(request.headers.get("host"), Some("§a.example§"));
+        assert_eq!(request.headers.get("transfer-encoding"), Some("chunked"));
+        assert_eq!(request.headers.get("connection"), Some("close"));
+        assert!(!request.headers.contains("content-length"));
+        assert_eq!(state.preview.unwrap().positions.len(), 2);
+    }
+
+    #[test]
+    fn a_host_naming_the_target_follows_it_and_another_stays() {
+        let mut s = state_with(
+            "GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::Sniper,
+        );
+        for typed in [
+            "http://a",
+            "http://a.example",
+            "http://",
+            "https://b.example:8443",
+        ] {
+            set_target(&mut s, typed.to_string());
+        }
+        assert_eq!(s.raw, "GET / HTTP/1.1\nHost: b.example:8443\n\n");
+        s.raw = "GET / HTTP/1.1\nHost: evil.example\n\n".to_string();
+        set_target(&mut s, "http://c.example".to_string());
+        assert_eq!(s.raw, "GET / HTTP/1.1\nHost: evil.example\n\n");
+    }
+
+    #[test]
+    fn a_plan_cut_by_max_requests_says_how_many_of_how_many() {
+        let mut app = App::new(&tempfile::tempdir().unwrap().keep(), true);
+        let items: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
+        let items: Vec<&str> = items.iter().map(String::as_str).collect();
+        app.intruder.payload_sets = vec![EditablePayloadSet::new(&items)];
+        app.intruder.refresh_preview();
+        assert_eq!(plan_summary(&app), "1 position, 500 of 1000 requests");
+    }
+
+    #[test]
     fn recursive_grep_runs_one_at_a_time_and_cluster_bomb_needs_it_last() {
         use super::sets::PayloadKind;
         let mut s = state_with(
@@ -1150,9 +1246,9 @@ mod tests {
         assert_eq!(s.position_count(), 1);
         assert_eq!(s.set_count(), 1);
 
-        // A marker in Host, which the attack drops, is no position either.
+        // A marker in Host is a position: the header is sent.
         let s = state_with("GET /a HTTP/1.1\nHost: §h§\n\n", IntruderMode::ClusterBomb);
-        assert_eq!(s.position_count(), 0);
+        assert_eq!(s.position_count(), 1);
 
         // Multi-byte text around and inside markers.
         let s = state_with(

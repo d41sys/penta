@@ -816,7 +816,16 @@ pub fn retest_request(
 ) -> Result<RetestRequest, String> {
     let parsed = parse_target(url)?;
     let same = recorded.is_some_and(|r| origin_of_url(&parsed).as_ref() == Some(r));
-    let url = parsed.to_string();
+    // The address is the one that was compared; the path and query are as recorded.
+    let url = match url.trim().split_once("://") {
+        Some((_, rest)) => {
+            // A fragment is the browser's own and was never on the wire.
+            let rest = rest.split('#').next().unwrap_or(rest);
+            let target = rest.find(['/', '\\', '?']).map_or("/", |at| &rest[at..]);
+            format!("{}{target}", parsed.origin().ascii_serialization())
+        }
+        None => parsed.to_string(),
+    };
     if same {
         return Ok(RetestRequest {
             url,

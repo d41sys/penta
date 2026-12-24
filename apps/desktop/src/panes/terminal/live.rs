@@ -49,6 +49,20 @@ fn step(rt: &mut Runtime<App>, folder: &Path, source: &str) {
     }
 }
 
+/// Waits until the window's text search finds `text` `count` times. A shell's echo, and its
+/// redraw after a resize, reach the screen a moment after the state that asked for them.
+fn until_found(rt: &mut Runtime<App>, folder: &Path, text: &str, count: usize) {
+    let mut opts = Options::new("terminal-live", folder);
+    opts.pictures = false;
+    let source = format!("settle\nfind {text}\nexpect-match-count {count}\nfind-clear\n");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while let Err(e) = run(rt, &source, &opts) {
+        assert!(Instant::now() < deadline, "{e}\nin:\n{source}");
+        std::thread::sleep(Duration::from_millis(20));
+        rt.run_proxied();
+    }
+}
+
 fn until(rt: &mut Runtime<App>, what: &str, done: impl FnMut(&App) -> bool) {
     until_for(rt, what, Duration::from_secs(45), done);
 }
@@ -2211,19 +2225,12 @@ fn the_approval_banner_shows_a_long_command_whole_and_selectable() {
     // It is selectable text: the window's text search takes it in, once more than without the
     // banner (the typed line is on the screen too).
     let last = "w057-";
-    step(
-        &mut rt,
-        &folder,
-        &format!("find {last}\nexpect-match-count 2\nfind-clear\npress terminal-approval-cancel\n"),
-    );
+    until_found(&mut rt, &folder, last, 2);
+    step(&mut rt, &folder, "press terminal-approval-cancel\n");
     until(&mut rt, "the refusal", |app| {
         blocks(app).iter().any(|b| b.refused.is_some())
     });
-    step(
-        &mut rt,
-        &folder,
-        &format!("tick 100\nsettle\nfind {last}\nexpect-match-count 1\nfind-clear\n"),
-    );
+    until_found(&mut rt, &folder, last, 1);
 }
 
 #[test]

@@ -896,6 +896,9 @@ pub(crate) async fn run_task_in_registry(
             update_and_emit(&registry, &ui, id, |e| {
                 e.summary.items_done += 1;
                 e.summary.requests_sent = sent_before;
+                if let Some(warning) = &report.warning {
+                    e.log("warn", format!("{base}: {warning}"));
+                }
                 if let Some(err) = &report.error {
                     e.log("error", format!("{base}: {err}"));
                     e.summary.error = Some(err.clone());
@@ -943,6 +946,9 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = report.requests_sent;
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
+            }
             if let Some(err) = &report.error {
                 e.summary.error = Some(err.clone());
                 e.log("error", err.clone());
@@ -1164,6 +1170,9 @@ pub(crate) async fn run_task_in_registry(
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.items_done = report.items_done;
             e.summary.requests_sent = api_sent + report.requests_sent;
+            if let Some(warning) = &report.warning {
+                e.log("warn", warning.clone());
+            }
             e.end(report.ending, report.untested);
         });
     }

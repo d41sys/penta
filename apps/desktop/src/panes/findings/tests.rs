@@ -909,8 +909,8 @@ fn a_retest_goes_to_the_address_that_was_compared_and_refuses_one_that_does_not_
         Vec::new(),
     )
     .unwrap();
-    // The text the request is built from is the parsed address, which the client reads alike.
-    assert_eq!(sent.url, "https://evil.target.com/@app.target.com/x");
+    // The request goes to the parsed origin, with the path as it was written.
+    assert_eq!(sent.url, "https://evil.target.com\\@app.target.com/x");
     for bad in ["garbage", "ftp://app.target.com/", "https://"] {
         let refused = retest_request(recorded.as_ref(), bad, HeaderList::new(), Vec::new());
         assert!(refused.unwrap_err().contains(bad), "{bad}");

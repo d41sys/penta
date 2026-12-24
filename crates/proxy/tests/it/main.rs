@@ -47,5 +47,6 @@ mod upstream_pinning;
 mod upstream_tls_rules_ws;
 mod vault_fail_closed;
 mod wire_fidelity;
+mod wire_parity;
 mod ws_history;
 mod ws_workbench_and_security;

@@ -41,6 +41,7 @@ pub mod payloads;
 pub mod privacy_audit;
 pub mod race;
 mod raw_http;
+mod relay;
 pub mod replay;
 pub mod rewrite;
 pub mod routing;
@@ -69,12 +70,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use domain::blobs::MAX_BODY_BYTES as MAX_ACCEPTED_BODY_BYTES;
-use domain::store::TrafficProvenance;
 use domain::{
-    Actor, BlobStore, EventBus, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState,
-    TrafficTool, WorkspaceStore,
+    Actor, BlobStore, CUT_BODY_REASON, EventBus, EventKind, HeaderList, TrafficRecord,
+    TrafficScheme, TrafficState, TrafficTool, WorkspaceStore,
 };
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Either, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -88,6 +88,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
+
+use relay::{ProxyBody, full};
 
 use crate::in_flight::{ExchangeStart, InFlightSlot};
 
@@ -180,8 +182,9 @@ pub use intercept::{
 pub use intruder::{
     AttackContext, AttackControl, ExtractRule, GrepSettings, IntruderAttack, IntruderConfig,
     IntruderMode, IntruderPreview, IntruderRow, IntruderRunResult, MAX_INTRUDER_CONCURRENCY,
-    MAX_INTRUDER_REQUESTS, ResourcePool, builtin_intruder_presets, expand_intruder_requests,
-    preview_intruder_attack, run_intruder_attack, run_intruder_batch,
+    MAX_INTRUDER_REQUESTS, RequestTotal, ResourcePool, builtin_intruder_presets,
+    expand_intruder_requests, preview_intruder_attack, retargeted_host, run_intruder_attack,
+    run_intruder_batch,
 };
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
@@ -205,12 +208,13 @@ pub use privacy_audit::{
 };
 pub use race::{
     AppFlowJourney, AppFlowStep, MAX_RACE_CONCURRENCY, RaceAttemptOutcome, RaceBurstReport,
-    StepSkipOutcome, probe_workflow_step_skip, run_race_burst,
+    RaceConfig, StepSkipOutcome, probe_workflow_step_skip, run_race_burst,
+    run_race_burst_with_config,
 };
 pub use replay::{
-    HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse, RoleDiffResult,
-    diff_role_replay, replay_request, replay_request_with_vault, replay_traffic_by_id,
-    replay_with_options, replay_with_pipeline, replay_with_tls,
+    ForeignHost, HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    RoleDiffResult, diff_role_replay, replay_request, replay_request_with_vault,
+    replay_traffic_by_id, replay_with_options, replay_with_pipeline, replay_with_tls,
 };
 pub use rewrite::{
     RewriteAction, RewriteEngine, RewriteError, RewriteMatcher, RewritePhase, RewriteRule,
@@ -226,7 +230,8 @@ pub use sequencer::{
 };
 pub use session::{
     AuthMacroOutcome, SessionClientProfile, build_cookie_header_for_url, execute_auth_macro,
-    execute_auth_macro_with_profile, extract_macro_token, parse_set_cookie,
+    execute_auth_macro_with_headers, execute_auth_macro_with_profile, extract_macro_token,
+    parse_set_cookie,
 };
 pub use socks5::{
     DEFAULT_SOCKS5_CONNECT_TIMEOUT, DEFAULT_SOCKS5_HANDSHAKE_TIMEOUT,
@@ -703,7 +708,7 @@ async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: A
 async fn handle_proxy_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
-) -> Result<Response<Full<Bytes>>, hyper::Error> {
+) -> Result<Response<ProxyBody>, hyper::Error> {
     if req.method() == Method::CONNECT {
         return Ok(handle_connect(req, state).await);
     }
@@ -875,7 +880,7 @@ async fn forward_http_request(
     state: Arc<ProxyState>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
-) -> Response<Full<Bytes>> {
+) -> Response<ProxyBody> {
     let mut in_flight = InFlightSlot::default();
     let resp = forward_http_exchange(req, state, mitm_host, upstream_tls, &mut in_flight).await;
     in_flight.fail_with_response(resp).await
@@ -887,7 +892,7 @@ async fn forward_http_exchange(
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
     in_flight: &mut InFlightSlot,
-) -> Response<Full<Bytes>> {
+) -> Response<ProxyBody> {
     let mut method_str = req.method().as_str().to_string();
     let (host, port, mut path_and_query) =
         match extract_target(req.uri(), req.headers(), mitm_host.as_ref()) {
@@ -900,7 +905,7 @@ async fn forward_http_exchange(
         return ca_download_response(&state.ca, &path_and_query);
     }
     if mitm_host.is_none() && host.eq_ignore_ascii_case(show::SHOW_HOST) {
-        return show::response(&path_and_query);
+        return show::response(&path_and_query).map(Either::Left);
     }
 
     let host_port = format!("{host}:{port}");
@@ -1004,6 +1009,22 @@ async fn forward_http_exchange(
         "{}://{host_port}{path_and_query}",
         if upstream_tls { "https" } else { "http" }
     ));
+    // A body rule reads the plain bytes, so a compressed request is unpacked for it.
+    if req_headers.contains("content-encoding")
+        && state.rewrite.request_body_rule_applies(
+            &method_str,
+            &host_port,
+            &path_and_query,
+            rewrite_in_scope,
+        )
+        && !encoding::unpack_body(&mut req_headers, &mut req_bytes, MAX_ACCEPTED_BODY_BYTES)
+    {
+        state.bus.publish(
+            Actor::System,
+            EventKind::AssetUpdated,
+            format!("{host_port}{path_and_query}: request body rules skipped, the body could not be decoded"),
+        );
+    }
     let req_trace = state.rewrite.apply_request(
         &mut method_str,
         &host_port,
@@ -1055,6 +1076,12 @@ async fn forward_http_exchange(
         TrafficTool::Proxy
     };
     let client_http_version = in_flight::version_label(parts.version);
+    // The body here is already out of its chunks: the row says how it is framed now.
+    let reframed = req_headers.contains("transfer-encoding").then(|| {
+        let mut headers = req_headers.clone();
+        frame_request(&mut headers, &method_str, req_bytes.len(), parts.version);
+        headers
+    });
     if record_this {
         in_flight.begin(
             &state,
@@ -1063,7 +1090,7 @@ async fn forward_http_exchange(
                 host_port: &host_port,
                 method: &method_str,
                 path_and_query: &path_and_query,
-                headers: &req_headers,
+                headers: reframed.as_ref().unwrap_or(&req_headers),
                 body: &req_bytes,
                 tool: traffic_tool,
                 http_version: client_http_version,
@@ -1196,8 +1223,10 @@ async fn forward_http_exchange(
         None
     };
 
+    // Only a URL the vault filled in is re-written; any other goes on as the client sent it.
     let wire_path = vault_injected
         .as_ref()
+        .filter(|inj| inj.url != full_target_url)
         .and_then(|inj| url::Url::parse(&inj.url).ok())
         .map_or_else(
             || path_and_query.clone(),
@@ -1422,17 +1451,130 @@ async fn forward_http_exchange(
     let mut status_code = upstream_resp.status().as_u16();
     let mut resp_headers = capture_headers(upstream_resp.headers());
     let (_, resp_body) = upstream_resp.into_parts();
-    let mut resp_bytes = if egress::is_sse_response(&resp_headers) {
-        match egress::read_sse_body_bounded(
-            resp_body,
-            pipeline.sse_capture_max_bytes,
-            pipeline.sse_capture_duration,
-        )
-        .await
-        {
-            Ok(cap) => cap.bytes,
-            Err(_) => Vec::new(),
+    // An event stream is relayed as it arrives: see `relay`.
+    let stream = egress::is_sse_response(&resp_headers)
+        && !method_str.eq_ignore_ascii_case("HEAD")
+        && !matches!(status_code, 204 | 304);
+    // An injected secret is searched for line by line, which an encoded stream, or a secret
+    // with a line break in it, defeats.
+    let injected = vault_injected
+        .as_ref()
+        .filter(|inj| !inj.injected_handles.is_empty());
+    let withheld_stream = stream
+        && injected.is_some_and(|inj| {
+            resp_headers.contains("content-encoding") || inj.redactor.spans_lines()
+        });
+    if stream && !withheld_stream {
+        pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
+        let ts_ms = now_ms();
+        let mut head = HookHttpResponse {
+            method: method_str.clone(),
+            host: host_port.clone(),
+            path: path_and_query.clone(),
+            status_code,
+            headers: match &vault_injected {
+                Some(inj) => inj.redactor.redact_headers(&resp_headers),
+                None => resp_headers,
+            },
+            body: Vec::new(),
+        };
+        if let Err(err) = pipeline.process_incoming_response(&host, &mut head, ts_ms) {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("response hook error: {err}"),
+            );
         }
+        status_code = head.status_code;
+        let mut resp_headers = head.headers;
+        let resp_trace = state.rewrite.apply_response(
+            &method_str,
+            &host_port,
+            &path_and_query,
+            &mut status_code,
+            &mut resp_headers,
+            &mut Vec::new(),
+            rewrite_in_scope,
+        );
+        emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &resp_trace);
+        edited |= !resp_trace.is_empty();
+        resp_headers.remove("transfer-encoding");
+        resp_headers.remove("content-length");
+        let mut client_headers = resp_headers.clone();
+        if parts.version == Version::HTTP_2 {
+            strip_connection_specific(&mut client_headers);
+        }
+        let mut notes = Vec::new();
+        if state.rewrite.response_body_rule_applies(
+            &method_str,
+            &host_port,
+            &path_and_query,
+            status_code,
+            rewrite_in_scope,
+        ) {
+            notes.push("body rules are not applied to an event stream".to_string());
+        }
+        let held = InterceptExchange {
+            method: &method_str,
+            host: &host_port,
+            path: &path_and_query,
+            scheme: scheme_str,
+            in_scope: intercept_in_scope,
+            has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
+            request_intercepted,
+            intercept_response,
+            http_version,
+            request: Some(ExchangeRequest {
+                headers: &req_headers,
+                body: &req_bytes,
+            }),
+        };
+        if !from_crawler
+            && state.intercept.will_hold(
+                InterceptPhase::Response,
+                &held,
+                Some(status_code),
+                &resp_headers,
+            )
+        {
+            notes.push("an event stream is not held at Intercept".to_string());
+        }
+        let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
+        let exchange = relay::Exchange {
+            state: Arc::clone(&state),
+            pipeline,
+            policy,
+            pending: in_flight.take(),
+            record_this,
+            started,
+            ts_ms,
+            scheme: scheme_str,
+            upstream_tls,
+            host,
+            host_port,
+            port,
+            method: method_str,
+            path_and_query,
+            status_code,
+            request_headers: req_headers,
+            request_body: Bytes::from(req_bytes),
+            response_headers: resp_headers,
+            tool: traffic_tool,
+            http_version,
+            edited,
+            remote_ip: target_addr.ip().to_string(),
+            upstream_cert_error,
+            notes,
+        };
+        let redactor = vault_injected
+            .filter(|inj| !inj.injected_handles.is_empty())
+            .map(|mut inj| std::mem::take(&mut inj.redactor));
+        return relay::stream(exchange, resp_body, redactor, status, &client_headers);
+    }
+    // Why the body the upstream cut short is not here, when the answer still goes on.
+    let mut cut = None;
+    let mut resp_bytes = if withheld_stream {
+        resp_headers.remove("content-encoding");
+        WITHHELD_BODY.as_bytes().to_vec()
     } else {
         if resp_headers.get_all("content-length").any(|v| {
             v.trim()
@@ -1463,8 +1605,34 @@ async fn forward_http_exchange(
                         out.extend_from_slice(&data);
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    let reason = format!(
+                        "{CUT_BODY_REASON} after {} bytes (status {status_code}): {err}",
+                        out.len()
+                    );
+                    if !headers_suffice(status_code) {
+                        // The cookie was set whatever became of the body.
+                        let shown = match &vault_injected {
+                            Some(inj) => inj.redactor.redact_headers(&resp_headers),
+                            None => resp_headers,
+                        };
+                        let mut failed = error_response(StatusCode::BAD_GATEWAY, &reason);
+                        for value in shown.get_all("set-cookie") {
+                            if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                                failed
+                                    .headers_mut()
+                                    .append(hyper::header::SET_COOKIE, value);
+                            }
+                        }
+                        return failed;
+                    }
+                    // An empty body must not be kept or revalidated as the real one.
+                    for name in ["cache-control", "etag", "last-modified"] {
+                        resp_headers.remove(name);
+                    }
+                    resp_headers.push("Cache-Control", "no-store");
                     out.clear();
+                    cut = Some(reason);
                     break;
                 }
             }
@@ -1513,6 +1681,12 @@ async fn forward_http_exchange(
     // 2c. Zero-Leak response echo redaction before hooks/rewrite/intercept/storage/client return
     let withheld = vault_injected.as_ref().and_then(|inj| {
         redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
+    });
+    let withheld = withheld.or_else(|| {
+        withheld_stream.then(|| {
+            "response body withheld: this event stream cannot be searched for injected secrets"
+                .to_string()
+        })
     });
 
     // 2d. Pipeline response controls: response hooks and Set-Cookie ingestion into SessionJar
@@ -1596,31 +1770,7 @@ async fn forward_http_exchange(
         upstream_version,
     );
 
-    // 5. Persist evidence receipt (metadata -> SQLite + FTS5, raw bodies -> BLAKE3 blobs)
-    let req_bytes_obj = Bytes::from(req_bytes);
-    let resp_bytes_obj = Bytes::from(resp_bytes);
-    // Bodies are written only for an exchange History records (one with a pending row);
-    // pass-through traffic leaves none on disk.
-    let pending = in_flight.take();
-    // Pinned from writing the bodies until the row names them: a History delete running
-    // meanwhile cannot remove a body it found unreferenced a moment before.
-    let blob_pin = domain::blobs::pin();
-    let mut unstored = replay::Unstored::default();
-    let mut store_body = |which: &str, body: &Bytes| {
-        maybe_store_blob(&state, body, &blob_pin).unwrap_or_else(|err| {
-            unstored.add(which, &err);
-            None
-        })
-    };
-    let (req_hash, resp_hash) = if pending.is_some() {
-        (
-            store_body("request", &req_bytes_obj),
-            store_body("response", &resp_bytes_obj),
-        )
-    } else {
-        (None, None)
-    };
-    let req_hash_missing = req_hash.is_none();
+    // 5. Persist the exchange, and feed the Logger and site map.
     let dropped = dropped_reason.as_deref().map(|reason| {
         let reason = reason.trim();
         if reason.is_empty() {
@@ -1629,147 +1779,36 @@ async fn forward_http_exchange(
             format!("response dropped at Intercept: {reason}")
         }
     });
-    // A row missing a body says why. It fails when the store could not take it, and stays
-    // complete when the body is over a size limit.
-    let exchange_state = match (&dropped, unstored.failed.is_empty()) {
-        (Some(_), _) => TrafficState::Dropped,
-        (None, false) => TrafficState::Failed,
-        (None, true) => TrafficState::Complete,
-    };
-    let state_reason = dropped
-        .into_iter()
-        .chain(withheld)
-        .chain(unstored.notes.iter().cloned())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let record = TrafficRecord {
-        id: 0,
-        timestamp_ms: ts_ms,
-        method: method_str.clone(),
-        host: host_port.clone(),
-        path: path_and_query.clone(),
+    let resp_bytes_obj = Bytes::from(resp_bytes);
+    let failed = cut.is_some();
+    let exchange = relay::Exchange {
+        state: Arc::clone(&state),
+        pipeline,
+        policy,
+        pending: in_flight.take(),
+        record_this,
+        started,
+        ts_ms,
+        scheme: scheme_str,
+        upstream_tls,
+        host,
+        host_port,
+        port,
+        method: method_str,
+        path_and_query,
         status_code,
-        request_blob_hash: req_hash,
-        response_blob_hash: resp_hash,
-        request_headers_json: req_headers.to_json(),
-        response_headers_json: resp_headers.to_json(),
-        scheme: TrafficScheme::from_scheme(scheme_str),
+        request_headers: req_headers,
+        request_body: Bytes::from(req_bytes),
+        response_headers: resp_headers,
         tool: traffic_tool,
-        http_version: http_version.to_string(),
-        state: exchange_state,
-        state_reason,
-        request_body_missing: pending.is_some() && req_hash_missing && !req_bytes_obj.is_empty(),
+        http_version,
+        edited,
+        remote_ip: target_addr.ip().to_string(),
+        upstream_cert_error,
+        notes: withheld.into_iter().chain(cut).collect(),
     };
-    let req_text = encoding::decode_body_for_text(
-        req_headers.get_joined("content-encoding").as_deref(),
-        &req_bytes_obj,
-    );
-    let resp_text = encoding::decode_body_for_text(
-        resp_headers.get_joined("content-encoding").as_deref(),
-        &resp_bytes_obj,
-    );
-    let req_origin = req_headers.get("origin");
-    let passive_ctx = passive::PassiveScanContext {
-        status_code: Some(status_code),
-        request_origin: req_origin,
-        is_https: upstream_tls,
-        set_cookie_headers: &[],
-        timestamp_ms: ts_ms,
-    };
-    let completion = pending.map(|p| p.complete(&record, &req_text, &resp_text, duration_ms));
-    drop(blob_pin);
-    let completed = match completion {
-        Some(in_flight::Completion::Recorded(id)) => Some(id),
-        Some(in_flight::Completion::Gone) => {
-            // The pending row was deleted meanwhile: nothing names the bodies just written.
-            let written: Vec<String> = record
-                .request_blob_hash
-                .iter()
-                .chain(&record.response_blob_hash)
-                .cloned()
-                .collect();
-            if !written.is_empty() {
-                let _ = state.store.discard_blobs(&written, &state.blobs);
-            }
-            None
-        }
-        Some(in_flight::Completion::Failed) | None => None,
-    };
-    let recorded_traffic_id = if let Some(traffic_id) = completed {
-        let _ = state.store.set_traffic_provenance(
-            traffic_id,
-            &TrafficProvenance {
-                edited,
-                remote_ip: target_addr.ip().to_string(),
-                listener_port: Some(state.listen_port),
-            },
-        );
-        let _ = passive::scan_and_persist_passive_alerts_with_context(
-            &state.store,
-            traffic_id,
-            &host_port,
-            &path_and_query,
-            &resp_headers,
-            &resp_text,
-            &passive_ctx,
-        );
-        let _ = passive::extract_and_persist_sse_events(
-            &state.store,
-            traffic_id,
-            &resp_headers,
-            &resp_text,
-            ts_ms,
-        );
-        state.bus.publish_with_payload(
-            Actor::System,
-            EventKind::TrafficExchangeCaptured,
-            format!("{method_str} {host_port}{path_and_query} -> {status_code}"),
-            json!({
-                "traffic_id": traffic_id,
-                "method": method_str,
-                "host": host_port,
-                "path": path_and_query,
-                "status": status_code,
-                "state": record.state,
-            }),
-        );
-        if !unstored.notes.is_empty() {
-            state.bus.publish(
-                Actor::System,
-                EventKind::AssetUpdated,
-                format!(
-                    "{method_str} {host_port}{path_and_query}: {}",
-                    record.state_reason
-                ),
-            );
-        }
-        Some(traffic_id)
-    } else {
-        None
-    };
-    if let (Some(id), Some(err)) = (recorded_traffic_id, upstream_cert_error.as_deref()) {
-        note_unverified_tls(&state.store, id, err);
-    }
-
-    // 6. Record live exchange into attached SuiteLogger (Proxy) and SiteMapTree
-    if record_this && (pipeline.suite_logger.is_some() || pipeline.site_map.is_some()) {
-        let exchange = HttpExchange {
-            id: recorded_traffic_id.map(|id| id.to_string()),
-            timestamp_ms: ts_ms,
-            scheme: scheme_str.to_string(),
-            host: host.clone(),
-            port,
-            method: method_str.to_ascii_uppercase(),
-            path: path_and_query.clone(),
-            request_headers: req_headers,
-            request_body: req_bytes_obj.to_vec(),
-            status_code: Some(status_code),
-            response_headers: resp_headers.clone(),
-            response_body: resp_bytes_obj.to_vec(),
-            duration_ms,
-        };
-        pipeline.record_suite_exchange(ToolSource::Proxy, &exchange, &policy, None);
-    }
+    let (method_str, mut resp_headers) =
+        exchange.record(&resp_bytes_obj, dropped, failed, duration_ms);
 
     if let Some(reason) = dropped_reason {
         return intercept_dropped_response(&reason);
@@ -1790,11 +1829,9 @@ async fn forward_http_exchange(
     for (name, value) in resp_headers.iter() {
         client_resp = client_resp.header(name, value);
     }
-    client_resp
-        .body(Full::new(resp_bytes_obj))
-        .unwrap_or_else(|_| {
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
-        })
+    client_resp.body(full(resp_bytes_obj)).unwrap_or_else(|_| {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "response build failed")
+    })
 }
 
 async fn handle_websocket_upgrade(
@@ -1805,7 +1842,7 @@ async fn handle_websocket_upgrade(
     host_port: &str,
     path_and_query: &str,
     upstream_tls: bool,
-) -> Response<Full<Bytes>> {
+) -> Response<ProxyBody> {
     let routed = state
         .routing_snapshot()
         .upstream_for(host, target_addr.port())
@@ -1896,7 +1933,7 @@ async fn complete_ws_tunnel<S>(
     (host_port, scheme, cert_error): (&str, TrafficScheme, Option<String>),
     path_and_query: &str,
     req_headers: HeaderList,
-) -> Response<Full<Bytes>>
+) -> Response<ProxyBody>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -2017,11 +2054,11 @@ where
     }
 
     resp_builder
-        .body(Full::new(Bytes::new()))
+        .body(full(Bytes::new()))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "ws upgrade response failed"))
 }
 
-async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Full<Bytes>> {
+async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<ProxyBody> {
     let Some(authority) = req.uri().authority() else {
         return error_response(StatusCode::BAD_REQUEST, "CONNECT missing authority");
     };
@@ -2047,7 +2084,7 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
 
     Response::builder()
         .status(StatusCode::OK)
-        .body(Full::new(Bytes::new()))
+        .body(full(Bytes::new()))
         .unwrap_or_else(|_| {
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "connect response failed")
         })
@@ -2074,7 +2111,7 @@ impl Refusal {
         }
     }
 
-    fn into_response(self) -> Response<Full<Bytes>> {
+    fn into_response(self) -> Response<ProxyBody> {
         match self {
             Self::Denied(reason) => denied_response(&reason),
             Self::Failed(status, reason) => error_response(status, &reason),
@@ -2238,7 +2275,7 @@ async fn passthrough_http(
     stream: TcpStream,
     host_port: &str,
     path_and_query: &str,
-) -> Response<Full<Bytes>> {
+) -> Response<ProxyBody> {
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
     {
         Ok(pair) => pair,
@@ -2275,7 +2312,7 @@ async fn passthrough_http(
     };
     let (parts, body) = resp.into_parts();
     match Limited::new(body, MAX_ACCEPTED_BODY_BYTES).collect().await {
-        Ok(collected) => Response::from_parts(parts, Full::new(collected.to_bytes())),
+        Ok(collected) => Response::from_parts(parts, full(collected.to_bytes())),
         Err(err) => error_response(
             StatusCode::BAD_GATEWAY,
             &format!("upstream response failed: {err}"),
@@ -2453,6 +2490,12 @@ pub(crate) fn capture_headers(headers: &hyper::HeaderMap) -> HeaderList {
         .collect()
 }
 
+/// Whether a response whose body was cut still says enough by its headers alone: a redirect,
+/// a challenge or a created resource.
+fn headers_suffice(status: u16) -> bool {
+    (300..400).contains(&status) || matches!(status, 201 | 401 | 407)
+}
+
 /// Request framing for a forwarded or edited body: every `Content-Length`/`Transfer-Encoding`
 /// line goes; on HTTP/1 `Content-Length` is set when there is a body or the method carries one.
 /// HTTP/2 frames bodies itself, so it gets no length line and no connection-specific headers;
@@ -2617,25 +2660,23 @@ where
     }
 }
 
-fn denied_response(reason: &str) -> Response<Full<Bytes>> {
+fn denied_response(reason: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(StatusCode::FORBIDDEN)
         .header("X-Penta-Policy", "denied")
-        .body(Full::new(Bytes::from(format!(
-            "Penta Policy Denied: {reason}"
-        ))))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Forbidden"))))
+        .body(full(Bytes::from(format!("Penta Policy Denied: {reason}"))))
+        .unwrap_or_else(|_| Response::new(full(Bytes::from_static(b"Forbidden"))))
 }
 
-fn error_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+fn error_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
-        .body(Full::new(Bytes::from(msg.to_string())))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Error"))))
+        .body(full(Bytes::from(msg.to_string())))
+        .unwrap_or_else(|_| Response::new(full(Bytes::from_static(b"Error"))))
 }
 
 /// What the client gets for a message the operator dropped at Intercept.
-fn intercept_dropped_response(reason: &str) -> Response<Full<Bytes>> {
+fn intercept_dropped_response(reason: &str) -> Response<ProxyBody> {
     let reason = reason.trim();
     let detail = if reason.is_empty() {
         String::new()
@@ -2655,12 +2696,12 @@ fn intercept_dropped_response(reason: &str) -> Response<Full<Bytes>> {
         .header(hyper::header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(hyper::header::CONTENT_LENGTH, body.len())
         .header(hyper::header::CACHE_CONTROL, "no-store")
-        .body(Full::new(Bytes::from(body)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Dropped"))))
+        .body(full(Bytes::from(body)))
+        .unwrap_or_else(|_| Response::new(full(Bytes::from_static(b"Dropped"))))
 }
 
 /// Answer a request to [`CA_DOWNLOAD_HOST`] from the proxy itself.
-fn ca_download_response(ca: &WorkspaceCa, path_and_query: &str) -> Response<Full<Bytes>> {
+fn ca_download_response(ca: &WorkspaceCa, path_and_query: &str) -> Response<ProxyBody> {
     let download = ca.download(path_and_query);
     let mut builder = Response::builder()
         .status(StatusCode::from_u16(download.status).unwrap_or(StatusCode::OK))
@@ -2671,7 +2712,7 @@ fn ca_download_response(ca: &WorkspaceCa, path_and_query: &str) -> Response<Full
         builder = builder.header(hyper::header::CONTENT_DISPOSITION, disposition);
     }
     builder
-        .body(Full::new(Bytes::from(download.body)))
+        .body(full(Bytes::from(download.body)))
         .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "CA download failed"))
 }
 

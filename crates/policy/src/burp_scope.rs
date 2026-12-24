@@ -12,7 +12,7 @@
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::scope::{RuleTarget, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
+use crate::scope::{RulePath, RuleTarget, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
 
 /// Largest options file read.
 pub const MAX_BURP_SCOPE_BYTES: u64 = 8 * 1024 * 1024;
@@ -259,7 +259,7 @@ fn blocks_every_host(rule: &ScopeRule) -> Option<String> {
                     scheme: Some(scheme),
                     host,
                     port: Some(spec.port.unwrap_or(default_port)),
-                    path: Some(path),
+                    path: Some(&RulePath::plain(path)),
                 })
             })
         });

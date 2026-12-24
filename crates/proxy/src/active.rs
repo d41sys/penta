@@ -23,7 +23,9 @@ use crate::audit_config::{
     AuditExecutionConfig, AuditRoute, AuditStrategy, FrequentInsertionPointTracker,
 };
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
+};
 use crate::scan_report::{ScanEnding, Untested, UntestedReason};
 use crate::sql_error::{self, SqlErrorKind};
 use crate::suite::ToolSource;
@@ -428,6 +430,8 @@ pub struct AuditReport {
     pub issues: Vec<AuditIssue>,
     pub untested: Untested,
     pub ending: ScanEnding,
+    /// Requests left unscanned because they were refused; the scan itself finished.
+    pub warning: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -818,9 +822,6 @@ fn similar(a: &Probe, a_payload: &str, b: &Probe, b_payload: &str) -> bool {
     a.status == b.status && la.abs_diff(lb) <= SIMILARITY_SLACK_BYTES.max(la.max(lb) / 50)
 }
 
-/// What an engine reports when its baseline got no answer and the run itself did not fail.
-pub(crate) const BASELINE_FAILED: &str = "The baseline request failed or is out of scope";
-
 /// Budgeted, scope-checked, paced sender shared by the audit-style engines.
 pub(crate) struct Scan<'a, 'c> {
     ctx: AttackContext<'a>,
@@ -836,6 +837,8 @@ pub(crate) struct Scan<'a, 'c> {
     /// Why the last request that got no response got none. Whoever works through the inputs
     /// takes it after each one.
     pub(crate) missed: Option<UntestedReason>,
+    /// Why the last request that did not go out was refused.
+    refused: Option<String>,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -853,6 +856,7 @@ impl<'a, 'c> Scan<'a, 'c> {
             exhausted: false,
             halted: None,
             missed: None,
+            refused: None,
         }
     }
 }
@@ -883,6 +887,15 @@ impl Scan<'_, '_> {
         self.ending().error().map(str::to_string)
     }
 
+    /// Why nothing could be compared: what stopped or refused the send.
+    pub(crate) fn no_baseline(&self) -> String {
+        match (self.failure(), &self.refused) {
+            (Some(failure), _) => failure,
+            (None, Some(refused)) => format!("The baseline request was not sent: {refused}"),
+            (None, None) => "The baseline request failed or is out of scope".to_string(),
+        }
+    }
+
     /// Send `req`; without a response, `missed` says why.
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
         match self.answer(req).await {
@@ -908,10 +921,10 @@ impl Scan<'_, '_> {
         if !self.control.proceed().await {
             return Err(UntestedReason::Stopped);
         }
-        if !matches!(
-            self.ctx.policy.evaluate_url(&req.url, ActionRisk::Active),
-            PolicyDecision::Allow
-        ) {
+        if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
+            self.ctx.policy.evaluate_url(&req.url, ActionRisk::Active)
+        {
+            self.refused = Some(reason);
             return Err(UntestedReason::NotSent);
         }
         if let Some(host) = Url::parse(&req.url)
@@ -932,6 +945,7 @@ impl Scan<'_, '_> {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
+            foreign_host: ForeignHost::IfInScope,
             ..ReplayOptions::default()
         };
         let resp = match self
@@ -958,9 +972,13 @@ impl Scan<'_, '_> {
                 return Err(UntestedReason::NotSent);
             }
             Err(_) if self.control.is_stopped() => return Err(UntestedReason::Stopped),
-            Err(
-                ReplayError::InvalidUrl(..) | ReplayError::PolicyDenied(_) | ReplayError::Store(_),
-            ) => return Err(UntestedReason::NotSent),
+            Err(ReplayError::PolicyDenied(reason)) => {
+                self.refused = Some(reason);
+                return Err(UntestedReason::NotSent);
+            }
+            Err(ReplayError::InvalidUrl(..) | ReplayError::Store(_)) => {
+                return Err(UntestedReason::NotSent);
+            }
             Err(ReplayError::Dns(_) | ReplayError::Transport(_)) => {
                 return Err(UntestedReason::NoAnswer);
             }
@@ -1913,7 +1931,7 @@ pub async fn test_custom_check(
     }
     let mut scan = Scan::new(ctx, control, 500);
     let Some(base) = scan.baseline(req).await else {
-        report.error = Some(scan.failure().unwrap_or_else(|| BASELINE_FAILED.into()));
+        report.error = Some(scan.no_baseline());
         return report;
     };
     report.baseline_status = Some(base.probe.status);
@@ -2144,6 +2162,7 @@ where
         issues: Vec::new(),
         untested: Untested::default(),
         ending: ScanEnding::Completed,
+        warning: None,
     };
     let exec = AuditExecutionConfig::for_strategy(cfg.strategy).clamped();
     let mut frequent = FrequentInsertionPointTracker::new(exec.max_frequent_param_occurrences);
@@ -2166,6 +2185,7 @@ where
         .filter(|t| t.active.is_some())
         .partition(|t| scope_of(t) == ActiveScope::Request);
     let mut audited: BTreeMap<(&str, &str, &str), Audited> = BTreeMap::new();
+    let unsent = Refusals::default();
 
     // Once the scan is over, the requests left are still gone through, to list their inputs.
     for (index, req) in requests.iter().enumerate() {
@@ -2240,7 +2260,11 @@ where
             insertion_points: points.len(),
         });
         scan.missed = None;
+        scan.refused = None;
         let Some(base) = scan.baseline(req).await else {
+            if let Some(refused) = scan.refused.take() {
+                unsent.note(refused);
+            }
             let reason = scan.missed.take().unwrap_or(UntestedReason::NoAnswer);
             if points.is_empty() {
                 report.untested.add_request(req, reason);
@@ -2394,6 +2418,7 @@ where
 
     report.requests_sent = scan.sent;
     report.ending = scan.ending();
+    report.warning = unsent.warning();
     on_event(AuditEvent::Progress {
         requests_sent: scan.sent,
     });

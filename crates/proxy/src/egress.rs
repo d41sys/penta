@@ -315,7 +315,47 @@ pub fn validate_request_target_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_hook_headers(headers: &HeaderList) -> Result<(), String> {
+/// The request-target of `url` as it is written: path, query and `#` part, with nothing
+/// resolved, re-encoded or cut off. Only a space or tab, which would end the request line's
+/// target, is percent-encoded; other control characters stay, for
+/// [`validate_request_target_path`] to refuse.
+pub(crate) fn typed_request_target(url: &str) -> String {
+    let url = url.trim_matches(|c: char| c <= ' ');
+    let after_scheme = url.find("://").map_or(url, |at| &url[at + 3..]);
+    let target = after_scheme
+        .find(['/', '\\', '?', '#'])
+        .map_or("", |at| &after_scheme[at..]);
+    let slash = if target.starts_with(['/', '\\']) {
+        ""
+    } else {
+        "/"
+    };
+    format!("{slash}{target}")
+        .replace(' ', "%20")
+        .replace('\t', "%09")
+}
+
+/// Whether `http::Uri`, and so hyper, writes `target` byte for byte: it cuts a `#` part off
+/// and refuses `<`, `>` and a backtick.
+pub(crate) fn uri_carries(target: &str) -> bool {
+    !target.contains(['#', '<', '>', '`'])
+}
+
+/// [`ScopePolicy::evaluate_url`] for a URL whose path goes out as written. There a `#` is on
+/// the wire, where a server may read it as part of the path, so that reading is judged too.
+pub(crate) fn evaluate_typed_url(
+    policy: &ScopePolicy,
+    url: &str,
+    risk: ActionRisk,
+) -> PolicyDecision {
+    let decision = policy.evaluate_url(url, risk);
+    if !url.contains('#') {
+        return decision;
+    }
+    decision.strictest(policy.evaluate_url(&url.replace('#', "%23"), risk))
+}
+
+pub(crate) fn validate_header_list(headers: &HeaderList) -> Result<(), String> {
     for (name, value) in headers.iter() {
         if name.is_empty()
             || name.bytes().any(|b| b <= 0x20 || b == 0x7f)
@@ -344,11 +384,11 @@ fn validate_hook_request(req: &HookHttpRequest) -> Result<(), String> {
         return Err(format!("invalid HTTP method '{}'", req.method));
     }
     validate_request_target_path(&req.path)?;
-    validate_hook_headers(&req.headers)
+    validate_header_list(&req.headers)
 }
 
 fn validate_hook_response(resp: &HookHttpResponse) -> Result<(), String> {
-    validate_hook_headers(&resp.headers)
+    validate_header_list(&resp.headers)
 }
 
 fn merge_cookie_headers(existing: &str, jar: &str) -> String {

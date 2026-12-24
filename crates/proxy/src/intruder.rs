@@ -22,7 +22,7 @@ use url::Url;
 
 use crate::payloads::{
     GrepMiss, MAX_RECURSIVE_GREP_BYTES, PayloadProcessor, PayloadSet, PayloadSource,
-    RecursiveGrepRule, build_payload_lists, build_payloads, uses_base,
+    RecursiveGrepRule, build_payload_lists, build_payloads, count_payloads, uses_base,
 };
 use crate::replay::{
     FollowRules, MAX_REDIRECT_HOPS, NextHop, RedirectMode, RedirectStop, ReplayError,
@@ -126,9 +126,21 @@ impl IntruderRow {
     }
 }
 
+/// How many requests an attack's positions and payloads ask for, whatever its request limit
+/// lets it send; a baseline request is not among them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestTotal {
+    pub count: usize,
+    /// There are more than `count`: counting the payloads stopped there.
+    pub at_least: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntruderRunResult {
     pub total_sent: usize,
+    /// What the attack asked for; more than were sent when the request limit cut it.
+    #[serde(default)]
+    pub asked: RequestTotal,
     pub baseline_status: Option<u16>,
     pub baseline_bytes: usize,
     pub rows: Vec<IntruderRow>,
@@ -232,6 +244,9 @@ pub struct IntruderPreview {
     pub positions: Vec<String>,
     pub payload_counts: Vec<usize>,
     pub planned_requests: usize,
+    /// The requests the attack asks for, of which `planned_requests` are sent.
+    #[serde(default)]
+    pub asked: RequestTotal,
     pub error: Option<String>,
     /// The attack sends one request at a time whatever the pool's concurrency, because a
     /// payload set uses recursive grep.
@@ -1216,6 +1231,7 @@ pub fn preview_intruder_attack(attack: &IntruderAttack) -> IntruderPreview {
                 positions,
                 payload_counts: Vec::new(),
                 planned_requests: 0,
+                asked: RequestTotal::default(),
                 error: Some(reason),
                 one_at_a_time: is_recursive(attack),
             };
@@ -1228,13 +1244,75 @@ pub fn preview_intruder_attack(attack: &IntruderAttack) -> IntruderPreview {
             (Ok(Some(plan)), Ok(_)) => (plan.planned(), None),
             (Ok(None), Ok(items)) => (items.len(), None),
         };
+    let (asked, error) = match error {
+        Some(error) => (RequestTotal::default(), Some(error)),
+        None => match request_total(attack, &cfg, planned_requests) {
+            Ok(asked) => (asked, None),
+            Err(error) => (RequestTotal::default(), Some(error)),
+        },
+    };
     IntruderPreview {
         positions,
         payload_counts,
         planned_requests,
+        asked,
         error,
         one_at_a_time: is_recursive(attack),
     }
+}
+
+/// What the attack asks for when `planned` of it are sent. Only an attack that reaches its
+/// request limit can have been cut, so only then are the payloads counted again. A Cluster
+/// bomb over the limit is refused, and a recursive grep chain has no size of its own.
+fn request_total(
+    attack: &IntruderAttack,
+    cfg: &IntruderConfig,
+    planned: usize,
+) -> Result<RequestTotal, String> {
+    let as_planned = RequestTotal {
+        count: planned,
+        at_least: false,
+    };
+    let cap = cfg.max_requests.clamp(1, MAX_INTRUDER_REQUESTS);
+    if planned < cap || cfg.mode == IntruderMode::ClusterBomb || is_recursive(attack) {
+        return Ok(as_planned);
+    }
+    let bases = CompiledTemplates::compile(cfg).defaults();
+    let sets = &attack.payload_sets;
+    let size = |k: usize, position: usize| -> Result<(usize, bool), String> {
+        if sets.is_empty() {
+            return Ok((cfg.payload_lists.get(k).map_or(0, Vec::len), false));
+        }
+        count_payloads(sets, k, bases.get(position).map(String::as_str)).map_err(|e| e.to_string())
+    };
+    let positions = bases.len();
+    let (count, at_least) = match cfg.mode {
+        _ if positions == 0 => (planned, false),
+        IntruderMode::Sniper => {
+            let per_position = positions > 1 && cfg.payload_lists.len() == positions;
+            let by_base = sets.first().is_some_and(uses_base);
+            let mut total = (0_usize, false);
+            for position in 0..positions {
+                let set = if per_position && !by_base {
+                    position
+                } else {
+                    0
+                };
+                let (count, more) = size(set, position)?;
+                total = (total.0.saturating_add(count), total.1 || more);
+            }
+            total
+        }
+        IntruderMode::Pitchfork => {
+            let mut least = size(0, 0)?;
+            for position in 1..positions {
+                least = least.min(size(position, position)?);
+            }
+            least
+        }
+        IntruderMode::BatteringRam | IntruderMode::ClusterBomb => size(0, 0)?,
+    };
+    Ok(RequestTotal { count, at_least })
 }
 
 /// Whether a payload set of the attack uses recursive grep.
@@ -1338,6 +1416,8 @@ struct AttackShared<'a> {
     baseline: Mutex<Option<(u16, usize)>>,
     throttle_ms: AtomicU64,
     sent: AtomicUsize,
+    /// What the attack asked for, reported with its result.
+    asked: RequestTotal,
     /// The most requests the attack may put on the wire, redirect hops included.
     ceiling: usize,
     /// How many redirect hops may be sent in all. Concurrent sends reserve the payload requests
@@ -1473,6 +1553,7 @@ async fn follow_redirects(
             blobs: ctx.blobs,
             bus: ctx.bus,
             tool_source: ToolSource::Intruder,
+            typed_target: true,
             ..ReplayOptions::default()
         };
         match shared
@@ -1536,6 +1617,7 @@ async fn send_one_keeping(
             blobs: ctx.blobs,
             bus: ctx.bus,
             tool_source: ToolSource::Intruder,
+            typed_target: true,
             ..ReplayOptions::default()
         };
         match shared
@@ -1620,6 +1702,23 @@ async fn send_one_keeping(
     (row, Some(resp))
 }
 
+/// The `Host` a template takes when its target moves from the origin `old` to `new` (both
+/// `scheme://host[:port]`); `None` when `value` did not name `old`.
+#[must_use]
+pub fn retargeted_host(value: &str, old: &str, new: &str) -> Option<String> {
+    let bare = |scheme: &str, authority: &str| {
+        let default = if scheme == "https" { ":443" } else { ":80" };
+        authority
+            .strip_suffix(default)
+            .unwrap_or(authority)
+            .to_ascii_lowercase()
+    };
+    let (old_scheme, old_authority) = old.split_once("://")?;
+    let (new_scheme, new_authority) = new.split_once("://")?;
+    (bare(old_scheme, value.trim()) == bare(old_scheme, old_authority))
+        .then(|| bare(new_scheme, new_authority))
+}
+
 /// Run an authorized attack: every request is scope-checked, paced by the workspace egress
 /// pacer plus the attack's resource pool, and recorded as Intruder traffic. `on_row` sees each
 /// row as it completes (out of order when `pool.concurrency > 1`); the result is sorted.
@@ -1635,6 +1734,7 @@ where
     let _work = policy::stop::begin(policy::stop::WorkKind::Intruder);
     let failed_run = |rows: Vec<IntruderRow>| IntruderRunResult {
         total_sent: 0,
+        asked: RequestTotal::default(),
         baseline_status: None,
         baseline_bytes: 0,
         rows,
@@ -1684,6 +1784,13 @@ where
         baseline: Mutex::new(None),
         throttle_ms: AtomicU64::new(0),
         sent: AtomicUsize::new(0),
+        asked: {
+            let planned = chain.as_ref().map_or(items.len(), ChainPlan::planned);
+            request_total(attack, &cfg, planned).unwrap_or(RequestTotal {
+                count: planned,
+                at_least: true,
+            })
+        },
         ceiling,
         hop_cap: if chain.is_some() {
             ceiling
@@ -1827,6 +1934,7 @@ fn finish_run(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     IntruderRunResult {
         total_sent: shared.sent.load(Ordering::Relaxed),
+        asked: shared.asked,
         baseline_status: baseline.map(|(status, _)| status),
         baseline_bytes: baseline.map_or(0, |(_, bytes)| bytes),
         rows,

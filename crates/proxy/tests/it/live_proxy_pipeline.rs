@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use domain::{BlobStore, EventBus, EventKind, HeaderList, SessionCookieRecord, WorkspaceStore};
+use domain::{
+    BlobStore, EventBus, EventKind, HeaderList, SessionCookieRecord, TrafficState, WorkspaceStore,
+};
 use policy::{
     AssessmentIdentity, AssetInterceptAction, AssetInterceptRule, AssetMatchKind, EgressPacer,
     PaceConfig, PinnedResolver, ScopePolicy, StatefulLeaseRegistry,
@@ -25,6 +27,19 @@ fn unique_temp_dir(label: &str) -> std::path::PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!("penta-117-{label}-{nanos}"))
+}
+
+async fn read_until(client: &mut TcpStream, needle: &str) -> std::io::Result<String> {
+    let mut seen = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    while !String::from_utf8_lossy(&seen).contains(needle) {
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut chunk)).await??;
+        if read == 0 {
+            break;
+        }
+        seen.extend_from_slice(&chunk[..read]);
+    }
+    Ok(String::from_utf8_lossy(&seen).into_owned())
 }
 
 async fn send_raw_http_via_proxy(
@@ -693,7 +708,7 @@ async fn request_response_hooks_and_suite_logger_sitemap_wire_live()
 }
 
 #[tokio::test]
-async fn streaming_sse_never_closing_server_returns_bounded_frames_without_hanging()
+async fn an_endless_event_stream_passes_through_is_recorded_in_bounds_and_stops()
 -> Result<(), Box<dyn std::error::Error>> {
     let upstream = TcpListener::bind("127.0.0.1:0").await?;
     let upstream_addr = upstream.local_addr()?;
@@ -755,19 +770,32 @@ async fn streaming_sse_never_closing_server_returns_bounded_frames_without_hangi
     )
     .await?;
 
-    // 1. Live proxy SSE capture returns cleanly within bounded time
-    let t0 = Instant::now();
+    // 1. The browser gets each event as it arrives, and the stream stays open.
     let raw_req = format!(
         "GET http://{upstream_addr}/events HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
     );
-    let proxy_resp = send_raw_http_via_proxy(running.addr, &raw_req).await?;
-    assert!(
-        t0.elapsed() < Duration::from_secs(2),
-        "proxy SSE capture must complete within bounded window, elapsed={:?}",
-        t0.elapsed()
+    let mut client = TcpStream::connect(running.addr).await?;
+    client.write_all(raw_req.as_bytes()).await?;
+    let mut seen = read_until(&mut client, "beta").await?;
+    assert!(seen.contains("alpha"), "{seen}");
+    // Past the capture window the row is complete and the client is still being served.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let row = store.list_traffic(1)?.remove(0);
+    assert_eq!(row.state, TrafficState::Complete);
+    assert_eq!(
+        row.state_reason,
+        "event stream: what arrived later is not recorded"
     );
-    assert!(proxy_resp.contains("alpha"));
-    assert!(proxy_resp.contains("beta"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), client.read(&mut [0; 16]))
+            .await
+            .is_err(),
+        "the stream is not ended by the capture"
+    );
+    // Stop all ends it, without the final chunk that would say it arrived whole.
+    policy::stop::stop_all(Duration::from_secs(5)).await;
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut seen)).await??;
+    assert!(!seen.ends_with("0\r\n\r\n"), "{seen}");
 
     // 2. Live replay SSE capture also returns cleanly within bounded time
     let t1 = Instant::now();

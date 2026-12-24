@@ -30,8 +30,8 @@ mod traffic_filter;
 mod traffic_query;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
-    TrafficSort, TrafficSortColumn,
+    CUT_BODY_REASON, MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult,
+    TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
 };
 mod organizer;
 pub use organizer::{
@@ -1208,12 +1208,38 @@ pub struct IntegrityReport {
 }
 
 /// Serialized SQLite WAL ledger for a single Penta workspace.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkspaceStore {
     conn: Arc<Mutex<Connection>>,
+    /// Reads a stored body whole, for searches past the indexed start of one.
+    body_reader: Option<BodyReader>,
+    /// What reading bodies answered, by query and exchange.
+    body_verdicts: BodyVerdicts,
+}
+
+/// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
+type BodyVerdicts = Arc<Mutex<HashMap<(u64, i64), (u64, Option<bool>)>>>;
+
+/// Given a stored body's blob hash and its `Content-Encoding`: the whole decoded body, or
+/// `None` when it cannot be read to its last byte.
+pub type BodyReader = Arc<dyn Fn(&str, Option<&str>) -> Option<Vec<u8>> + Send + Sync>;
+
+impl std::fmt::Debug for WorkspaceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceStore").finish_non_exhaustive()
+    }
 }
 
 impl WorkspaceStore {
+    /// Search and filter expressions read whole bodies through `reader`; without one, an
+    /// exchange whose indexed text is only the start of a body is counted as unread.
+    #[must_use]
+    pub fn with_body_reader(mut self, reader: BodyReader) -> Self {
+        self.body_reader = Some(reader);
+        self.body_verdicts = BodyVerdicts::default();
+        self
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         #[cfg(unix)]
@@ -1243,6 +1269,8 @@ impl WorkspaceStore {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         })
     }
 
@@ -1251,6 +1279,8 @@ impl WorkspaceStore {
     pub fn peek_kv(path: impl AsRef<Path>, key: &str) -> Result<Option<String>, StoreError> {
         Self {
             conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         }
         .get_kv(key)
     }
@@ -1300,6 +1330,8 @@ impl WorkspaceStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         })
     }
 
