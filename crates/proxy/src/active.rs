@@ -793,10 +793,10 @@ impl Scan<'_, '_> {
         if !self.control.proceed().await {
             return None;
         }
-        if !matches!(
-            self.ctx.policy.evaluate_url(&req.url, ActionRisk::Active),
-            PolicyDecision::Allow
-        ) {
+        if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
+            self.ctx.policy.evaluate_url(&req.url, ActionRisk::Active)
+        {
+            self.refused = Some(reason);
             return None;
         }
         if let Some(host) = Url::parse(&req.url)

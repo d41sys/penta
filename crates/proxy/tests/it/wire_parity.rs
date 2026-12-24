@@ -9,7 +9,7 @@ use protect::{AccessBundle, AgentVaultBroker, SecretVault};
 use proxy::active::{ActiveAuditConfig, AuditRequest, run_active_audit};
 use proxy::api_scan::{ApiScanOptions, run_api_scan};
 use proxy::authz::{AuthzConfig, AuthzOriginal, AuthzSessions, check_authorization};
-use proxy::discovery::{DiscoveryConfig, run_discovery};
+use proxy::discovery::{DiscoveryConfig, run_content_discovery};
 use proxy::group_send::{GroupRequest, GroupSendMode, send_group};
 use proxy::intruder::{
     AttackContext, AttackControl, GrepSettings, IntruderAttack, IntruderConfig, IntruderMode,
@@ -948,10 +948,7 @@ async fn one_excluded_path_warns_and_does_not_fail_a_scan() -> TestResult {
         headers: HeaderList::default(),
         body: String::new(),
     });
-    let config = ActiveAuditConfig {
-        max_requests: 4,
-        ..ActiveAuditConfig::default()
-    };
+    let config = ActiveAuditConfig::default();
     let audit = run_active_audit(&requests, &config, ctx, &control, |_| {}).await;
     assert_eq!(audit.error, None);
     assert_eq!(audit.items_done, 2);
@@ -976,7 +973,7 @@ async fn one_excluded_path_warns_and_does_not_fail_a_scan() -> TestResult {
         max_requests: 10,
         concurrency: 1,
     };
-    let found = run_discovery(&discovery, ctx, &control, |_| {}).await;
+    let found = run_content_discovery(&discovery, ctx, &control, |_| {}).await;
     assert_eq!(found.error, None);
     let why = found.warning.ok_or("discovery says nothing")?;
     assert!(why.starts_with("1 request(s) were not sent"), "{why}");
