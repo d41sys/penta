@@ -44,6 +44,8 @@ pub struct PendingIntercept {
     pub status_code: Option<u16>,
     pub headers: BTreeMap<String, String>,
     pub body_utf8: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
 }
 
 /// Operator resolution for a paused HTTP message.
@@ -306,6 +308,26 @@ impl InterceptController {
         headers: &BTreeMap<String, String>,
         body: &[u8],
     ) -> InterceptResolution {
+        self.maybe_pause_with_protocol(phase, method, host, path, status_code, headers, body, None)
+            .await
+    }
+
+    /// Pause a matching exchange with optional protocol metadata (e.g. `"HTTP/2"` or `"HTTP/1.1"`).
+    ///
+    /// When `protocol` is `"HTTP/2"`, pseudo-headers are omitted from the editable header snapshot
+    /// and any operator `Modify` resolution is normalized for RFC 9113 header hygiene.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn maybe_pause_with_protocol(
+        &self,
+        phase: InterceptPhase,
+        method: &str,
+        host: &str,
+        path: &str,
+        status_code: Option<u16>,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+        protocol: Option<&str>,
+    ) -> InterceptResolution {
         if !self.is_enabled() {
             return InterceptResolution::Forward;
         }
@@ -320,6 +342,13 @@ impl InterceptController {
             return InterceptResolution::Forward;
         }
 
+        let is_h2 = protocol.is_some_and(|p| p.eq_ignore_ascii_case("HTTP/2"));
+        let snapshot_headers = if is_h2 {
+            sanitize_h2_intercept_headers(headers)
+        } else {
+            headers.clone()
+        };
+
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let snapshot = PendingIntercept {
             id,
@@ -328,8 +357,9 @@ impl InterceptController {
             host: host.to_string(),
             path: path.to_string(),
             status_code,
-            headers: headers.clone(),
+            headers: snapshot_headers,
             body_utf8: String::from_utf8_lossy(body).into_owned(),
+            protocol: protocol.map(str::to_string),
         };
         let (tx, rx) = oneshot::channel();
         {
@@ -361,24 +391,30 @@ impl InterceptController {
             map.insert(id, PendingEntry { snapshot, tx });
         }
 
+        let mut payload = json!({
+            "intercept_id": id,
+            "phase": phase,
+            "method": method,
+            "host": host,
+            "path": path,
+        });
+        if let Some(proto) = protocol
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("protocol".to_string(), json!(proto));
+        }
         self.bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficInterceptPaused,
             format!("Intercept #{id} paused {phase:?}: {method} {host}{path}"),
-            json!({
-                "intercept_id": id,
-                "phase": phase,
-                "method": method,
-                "host": host,
-                "path": path,
-            }),
+            payload,
         );
 
         let pause_timeout = *self
             .pause_timeout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match pause_timeout {
+        let raw_resolution = match pause_timeout {
             Some(dur) => match tokio::time::timeout(dur, rx).await {
                 Ok(res) => res.unwrap_or(InterceptResolution::Forward),
                 Err(_) => {
@@ -404,7 +440,38 @@ impl InterceptController {
                 }
             },
             None => rx.await.unwrap_or(InterceptResolution::Forward),
+        };
+
+        if is_h2 {
+            sanitize_h2_resolution(raw_resolution)
+        } else {
+            raw_resolution
         }
+    }
+}
+
+fn sanitize_h2_intercept_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    crate::h2_transport::sanitize_h2_header_map(headers)
+}
+
+fn sanitize_h2_resolution(resolution: InterceptResolution) -> InterceptResolution {
+    match resolution {
+        InterceptResolution::Modify {
+            path,
+            status_code,
+            headers,
+            body_utf8,
+        } => {
+            let safe_status =
+                status_code.filter(|&code| code != 101 && (100..=599).contains(&code));
+            InterceptResolution::Modify {
+                path,
+                status_code: safe_status,
+                headers: sanitize_h2_intercept_headers(&headers),
+                body_utf8,
+            }
+        }
+        other => other,
     }
 }
 
