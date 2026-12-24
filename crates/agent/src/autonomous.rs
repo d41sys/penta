@@ -17,7 +17,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use domain::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
-    HypothesisRecord, LlmTurnRecord, TrafficSearchHit, WorkspaceStore,
+    HiddenTurns, HypothesisRecord, LlmTurnRecord, RunHistoryHit, RunHistoryKind, TrafficSearchHit,
+    WorkspaceStore,
 };
 use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_tool_pin};
 use plugins::mcp_http::RemoteMcpServerConfig;
@@ -659,12 +660,14 @@ pub enum RunMode {
 /// The tools `Ask` and `Plan` keep: the ones that only read the workspace.
 const READ_ONLY_TOOLS: &[&str] = &[
     "search_traffic",
+    SEARCH_RUN_HISTORY_TOOL,
     "list_assets",
     "knowledge_lookup",
     LIST_PLUGINS_TOOL,
     DESCRIBE_PLUGIN_TOOL,
 ];
 
+const SEARCH_RUN_HISTORY_TOOL: &str = "search_run_history";
 const LIST_PLUGINS_TOOL: &str = "list_plugins";
 const DESCRIBE_PLUGIN_TOOL: &str = "describe_plugin";
 const RUN_PLUGIN_ACTION_TOOL: &str = "run_plugin_action";
@@ -758,6 +761,7 @@ const GOAL_NUDGE: &str = "Keep working toward the goal. Call `finish_goal` with 
 /// can send traffic to the target.
 const WORKSPACE_ONLY_TOOLS: &[&str] = &[
     "search_traffic",
+    SEARCH_RUN_HISTORY_TOOL,
     "list_assets",
     "knowledge_lookup",
     "upsert_hypothesis",
@@ -1078,6 +1082,18 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
                 "properties": {
                     "query": { "type": "string" },
                     "limit": { "type": "integer", "default": 10 }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSchema {
+            name: SEARCH_RUN_HISTORY_TOOL.to_string(),
+            description: "Search what earlier runs left in this workspace: findings with their status and why they were dismissed or stay open, notes on their evidence, and what the agent said in earlier runs. A record matches when it holds every word of the query. Look here before testing an endpoint or submitting a finding again.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Words that must all appear, e.g. a path, a CWE or a parameter." },
+                    "limit": { "type": "integer", "default": 10, "maximum": MAX_RUN_HISTORY_HITS }
                 },
                 "required": ["query"]
             }),
@@ -1437,6 +1453,16 @@ pub async fn run_autonomous_loop_with_options(
     options: &AutonomousRunOptions,
 ) -> Result<AutonomousRunSummary, AgentLoopError> {
     let run_nonce = generate_run_nonce();
+    let own_turns = HiddenTurns {
+        session_id: &config.session_id,
+        // Earlier turns of a chat are in the conversation already. A run that starts without
+        // one may share its session's name with earlier runs, as the CLI's do.
+        from_ms: if options.history.is_empty() {
+            now_ms()
+        } else {
+            i64::MIN
+        },
+    };
     // Everything that enters a prompt from here on passes through this.
     let mut scrubber = ModelVisibleScrubber::new(Some(ctx.vault));
     let pacer = options
@@ -1457,6 +1483,10 @@ pub async fn run_autonomous_loop_with_options(
         .workspace_dir
         .as_deref()
         .or(config.workspace_dir.as_deref());
+    let run = RunScope {
+        workspace_dir,
+        own_turns,
+    };
     let goal = effective_goal(options);
     // A Global Stop cancels the run the same way the person cancelling it does.
     let work = policy::stop::begin(policy::stop::WorkKind::Agent);
@@ -1779,7 +1809,7 @@ pub async fn run_autonomous_loop_with_options(
                     pacer.as_ref(),
                     ctx,
                     options,
-                    workspace_dir,
+                    &run,
                     &mut store_fault,
                     &mut scrubber,
                 ) => Some(outcome),
@@ -2013,28 +2043,76 @@ fn model_visible_hit(
 
 /// The text around the first term of the full-text `query` found in `parts`; "" when none is.
 fn excerpt(parts: &[Option<&str>], query: &str) -> String {
-    let terms: Vec<String> = query
+    parts
+        .iter()
+        .flatten()
+        .find_map(|part| Some(&part[first_term(part, query)?..]))
+        .map(|text| text.chars().take(2 * EXCERPT_CONTEXT_CHARS).collect())
+        .unwrap_or_default()
+}
+
+/// Where an excerpt of `text` starts: a little before the first term of `query` in it.
+fn first_term(text: &str, query: &str) -> Option<usize> {
+    // ASCII lowering keeps byte offsets, so a position in `lower` is one in `text`.
+    let lower = text.to_ascii_lowercase();
+    let at = query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2 && !matches!(*t, "AND" | "OR" | "NOT" | "NEAR"))
-        .map(str::to_ascii_lowercase)
-        .collect();
-    for part in parts.iter().flatten() {
-        // ASCII lowering keeps byte offsets, so a position in `lower` is one in `part`.
-        let lower = part.to_ascii_lowercase();
-        let Some(at) = terms.iter().filter_map(|term| lower.find(term)).min() else {
-            continue;
-        };
-        let start = part[..at]
+        .filter_map(|term| lower.find(&term.to_ascii_lowercase()))
+        .min()?;
+    Some(
+        text[..at]
             .char_indices()
             .rev()
             .nth(EXCERPT_CONTEXT_CHARS - 1)
-            .map_or(0, |(i, _)| i);
-        return part[start..]
-            .chars()
-            .take(2 * EXCERPT_CONTEXT_CHARS)
-            .collect();
+            .map_or(0, |(i, _)| i),
+    )
+}
+
+const MAX_RUN_HISTORY_HITS: usize = 20;
+const RUN_HISTORY_SNIPPET_CHARS: usize = 300;
+const MAX_RUN_HISTORY_BYTES: usize = 16 * 1024;
+
+/// One line per hit: what it is, where it is from, its date and the text around the match.
+fn run_history_lines(
+    hits: Vec<RunHistoryHit>,
+    query: &str,
+    scrubber: &ModelVisibleScrubber<'_>,
+) -> String {
+    let mut out = String::new();
+    for hit in hits {
+        // Scrub before cutting, so the cut cannot leave half of a secret behind.
+        let text = scrubber.scrub(&hit.text);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (source, snippet) = match hit.kind {
+            // Its status and note come first, and say more than the words around the match.
+            RunHistoryKind::Finding => (String::new(), text.as_str()),
+            RunHistoryKind::Note => (format!(" on finding {}", hit.parent), text.as_str()),
+            RunHistoryKind::Reply => (
+                format!(" in session {}", hit.parent),
+                &text[first_term(&text, query).unwrap_or(0)..],
+            ),
+        };
+        let snippet: String = snippet.chars().take(RUN_HISTORY_SNIPPET_CHARS).collect();
+        let line = format!(
+            "{} {}{source} ({}): {snippet}\n",
+            hit.kind.as_str(),
+            hit.id,
+            domain::grc::posture::date_of_ms(hit.timestamp_ms),
+        );
+        if out.len() + line.len() > MAX_RUN_HISTORY_BYTES {
+            break;
+        }
+        out.push_str(&line);
     }
-    String::new()
+    out
+}
+
+/// The run a tool call belongs to.
+struct RunScope<'a> {
+    workspace_dir: Option<&'a Path>,
+    /// This run's own turns, which a search of earlier runs leaves out.
+    own_turns: HiddenTurns<'a>,
 }
 
 async fn execute_agent_tool(
@@ -2042,7 +2120,7 @@ async fn execute_agent_tool(
     pacer: &EgressPacer,
     ctx: &AutonomousContext<'_>,
     options: &AutonomousRunOptions,
-    workspace_dir: Option<&Path>,
+    run: &RunScope<'_>,
     store_fault: &mut Option<String>,
     scrubber: &mut ModelVisibleScrubber<'_>,
 ) -> (ToolOutput, Option<FindingRecord>) {
@@ -2052,6 +2130,7 @@ async fn execute_agent_tool(
     let bus = ctx.bus;
     let vault = ctx.vault;
     let proxy = ctx.proxy;
+    let workspace_dir = run.workspace_dir;
     match call.name.as_str() {
         "http_request" => {
             let method = call.arguments["method"]
@@ -2204,6 +2283,36 @@ async fn execute_agent_tool(
                 }
                 Err(e) => (
                     ToolOutput::framed("tool_error", format!("search_traffic error: {e}")),
+                    None,
+                ),
+            }
+        }
+        SEARCH_RUN_HISTORY_TOOL => {
+            let query = call.arguments["query"].as_str().unwrap_or("").trim();
+            if query.is_empty() {
+                return (
+                    ToolOutput::plain("error: missing required 'query'".to_string()),
+                    None,
+                );
+            }
+            let limit = call.arguments["limit"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .map_or(10, |n| n.min(MAX_RUN_HISTORY_HITS));
+            match store.search_run_history(query, run.own_turns, limit) {
+                Ok(hits) if hits.is_empty() => (
+                    ToolOutput::plain(
+                        "Nothing from earlier runs holds all of those words.".to_string(),
+                    ),
+                    None,
+                ),
+                Ok(hits) => (
+                    ToolOutput::framed("run_history", run_history_lines(hits, query, scrubber)),
+                    None,
+                ),
+                Err(e) => (
+                    ToolOutput::framed("tool_error", format!("search_run_history error: {e}")),
                     None,
                 ),
             }
@@ -4680,12 +4789,19 @@ mod tests {
                 "test_role": "user_a",
             }),
         };
+        let no_run = RunScope {
+            workspace_dir: None,
+            own_turns: HiddenTurns {
+                session_id: "",
+                from_ms: 0,
+            },
+        };
         let (diff_out, _) = execute_agent_tool(
             &diff_call,
             &pacer,
             &ctx,
             &AutonomousRunOptions::default(),
-            None,
+            &no_run,
             &mut None,
             &mut ModelVisibleScrubber::new(Some(&vault)),
         )
@@ -4704,7 +4820,7 @@ mod tests {
             &pacer,
             &ctx,
             &AutonomousRunOptions::default(),
-            None,
+            &no_run,
             &mut None,
             &mut ModelVisibleScrubber::new(Some(&vault)),
         )
@@ -4728,7 +4844,7 @@ mod tests {
                 &pacer,
                 &ctx,
                 &AutonomousRunOptions::default(),
-                None,
+                &no_run,
                 &mut None,
                 &mut ModelVisibleScrubber::new(Some(&vault)),
             )
@@ -4750,7 +4866,7 @@ mod tests {
             &pacer,
             &ctx,
             &AutonomousRunOptions::default(),
-            None,
+            &no_run,
             &mut None,
             &mut ModelVisibleScrubber::new(Some(&vault)),
         )

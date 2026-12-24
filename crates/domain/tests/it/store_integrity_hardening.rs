@@ -744,3 +744,67 @@ fn a_page_is_found_with_or_without_its_schemes_own_port() -> Result<(), StoreErr
     assert_eq!(find("http", "c.example", 8080)?, None);
     Ok(())
 }
+
+#[test]
+fn run_history_search_is_bounded_and_takes_query_syntax_as_words() -> Result<(), StoreError> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let turn = |reply: &str| {
+        store.record_llm_turn(&domain::LlmTurnRecord {
+            id: 0,
+            session_id: "old".to_string(),
+            turn_index: 0,
+            timestamp_ms: 1,
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            request_json: "[]".to_string(),
+            response_json: serde_json::json!({ "content": reply }).to_string(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        })
+    };
+    let search = |query: &str, limit: usize| {
+        let hidden = domain::HiddenTurns {
+            session_id: "now",
+            from_ms: 0,
+        };
+        store.search_run_history(query, hidden, limit)
+    };
+    turn("the oldest lead: 100% of ids_leak")?;
+    assert_eq!(search("oldest", 10)?.len(), 1);
+    // Neither FTS5 operators nor LIKE wildcards mean anything.
+    assert_eq!(search("\"oldest\" (lead:)", 10)?.len(), 1);
+    assert_eq!(search("oldest OR nothing", 10)?.len(), 0);
+    assert_eq!(search("o%t", 10)?.len(), 0);
+    assert_eq!(search("idsXleak", 10)?.len(), 0);
+    assert_eq!(search("100% ids_leak", 10)?.len(), 1);
+    for blank in ["", " \0 ", "\"* ()"] {
+        assert!(search(blank, 10)?.is_empty(), "{blank:?}");
+    }
+
+    for n in 0..domain::RUN_HISTORY_TURN_WINDOW {
+        turn(&format!("newer {n}"))?;
+    }
+    assert!(search("oldest", 10)?.is_empty(), "read past the window");
+    let newest = search("newer", 3)?;
+    let texts: Vec<&str> = newest.iter().map(|h| h.text.as_str()).collect();
+    assert_eq!(texts, ["newer 499", "newer 498", "newer 497"]);
+    assert!(search("newer", 0)?.is_empty());
+
+    // Many replies do not push out the one finding.
+    store.upsert_finding(&FindingRecord {
+        id: "F-1".to_string(),
+        title: "newer than none".to_string(),
+        severity: "low".to_string(),
+        vuln_class: "CWE-200".to_string(),
+        status: "candidate".to_string(),
+        asset_id: None,
+        traffic_id: None,
+        summary: String::new(),
+        poc_script: None,
+        created_at_ms: 0,
+    })?;
+    let mixed = search("newer", 2)?;
+    assert_eq!(mixed[0].kind, domain::RunHistoryKind::Finding);
+    assert_eq!(mixed[1].kind, domain::RunHistoryKind::Reply);
+    Ok(())
+}

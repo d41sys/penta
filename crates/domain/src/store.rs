@@ -48,6 +48,7 @@ pub use retest::{
     VerdictBy, given_by_words,
 };
 mod review;
+mod run_history;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
@@ -58,6 +59,7 @@ pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
     finding_is_open, finding_is_resolved,
 };
+pub use run_history::{HiddenTurns, RUN_HISTORY_TURN_WINDOW, RunHistoryHit, RunHistoryKind};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -5959,15 +5961,21 @@ fn truncate_fts_body(body: &str, max_bytes: usize) -> &str {
 /// input bytes to `MAX_FTS_QUERY_BYTES` on a UTF-8 char boundary, and caps token count to
 /// `MAX_FTS_QUERY_TOKENS` so punctuation or oversized token floods never DoS SQLite FTS5.
 fn sanitize_fts5_query(raw: &str) -> String {
-    let bounded = truncate_fts_body(raw.trim(), MAX_FTS_QUERY_BYTES);
-    let cleaned = bounded.replace('\0', "");
-    let tokens: Vec<String> = cleaned
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .take(MAX_FTS_QUERY_TOKENS)
-        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+    let quoted: Vec<String> = search_terms(raw)
+        .iter()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect();
-    tokens.join(" ")
+    quoted.join(" ")
+}
+
+/// The words of a search, without NUL bytes and within the byte and count limits above.
+fn search_terms(raw: &str) -> Vec<String> {
+    truncate_fts_body(raw.trim(), MAX_FTS_QUERY_BYTES)
+        .replace('\0', "")
+        .split_whitespace()
+        .take(MAX_FTS_QUERY_TOKENS)
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
