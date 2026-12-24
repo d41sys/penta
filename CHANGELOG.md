@@ -14,6 +14,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - Settings › Proxy and TLS edits how Penta reaches targets: upstream proxies (HTTP, SOCKS5 or direct, first match wins), client certificates from PEM or PKCS#12, hosts that are not decrypted and the port for invisible TLS. A change applies to the running proxy at once, and Repeater and the proxy no longer refuse a workspace that has these saved. A saved password is never shown again; changing a proxy's host or port asks for it again.
 - **The agent and `penta mcp serve` can read a map of the captured API.** The `api_map` tool lists the endpoints with their parameters, statuses and GraphQL operations, then shows the schemas of one. It holds no values, and a name in a path is masked when the response is that name's record.
 - `just juice` starts a practice target in Docker: OWASP Juice Shop with extra pages, servers and sample files for Penta's tools to find. `/lab/` on it lists them.
+- `penta export-openapi` and the `api_map` tool read the data in Next.js pages. The schema of an HTML page that carries a `__NEXT_DATA__` element has the schema of its `props` under `x-next-data`, also when the page is over 256 KiB, and a name in the page's path that its route calls a parameter (`/users/[name]`) is one. Pages of the App Router carry no such element.
 
 ### Changed
 

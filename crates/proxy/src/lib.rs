@@ -36,6 +36,7 @@ pub mod intruder;
 pub mod issue_defs;
 pub mod jwt_attack;
 pub mod linkfinder;
+mod next_data;
 pub mod oast;
 pub mod oast_dns;
 pub mod oast_smtp;
