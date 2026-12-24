@@ -425,6 +425,8 @@ fn proxy_error(msg: &str) -> std::io::Error {
 pub enum UpstreamHop {
     Direct,
     Proxy(UpstreamProxy),
+    /// Nowhere, for this reason: the proxy the rule names cannot be used.
+    Refuse(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,19 +472,22 @@ impl ListenerRouting {
     pub fn uses_upstream_proxy(&self) -> bool {
         self.upstream_rules
             .iter()
-            .any(|rule| matches!(rule.hop, UpstreamHop::Proxy(_)))
+            .any(|rule| matches!(rule.hop, UpstreamHop::Proxy(_) | UpstreamHop::Refuse(_)))
     }
 
     /// The upstream proxy for `host:port`, or `None` to connect directly.
-    #[must_use]
-    pub fn upstream_for(&self, host: &str, port: u16) -> Option<&UpstreamProxy> {
+    ///
+    /// # Errors
+    /// The reason of the matching rule that refuses.
+    pub fn upstream_for(&self, host: &str, port: u16) -> Result<Option<&UpstreamProxy>, &str> {
         let rule = self
             .upstream_rules
             .iter()
-            .find(|rule| rule.destination.matches(host, port))?;
-        match &rule.hop {
-            UpstreamHop::Direct => None,
-            UpstreamHop::Proxy(proxy) => Some(proxy),
+            .find(|rule| rule.destination.matches(host, port));
+        match rule.map(|rule| &rule.hop) {
+            None | Some(UpstreamHop::Direct) => Ok(None),
+            Some(UpstreamHop::Proxy(proxy)) => Ok(Some(proxy)),
+            Some(UpstreamHop::Refuse(reason)) => Err(reason),
         }
     }
 }
@@ -550,9 +555,9 @@ mod tests {
             ],
             ..ListenerRouting::default()
         };
-        assert_eq!(routing.upstream_for("intranet.corp", 443), None);
-        assert_eq!(routing.upstream_for("git.corp", 443), Some(&corp));
-        assert_eq!(routing.upstream_for("example.com", 443), None);
+        assert_eq!(routing.upstream_for("intranet.corp", 443), Ok(None));
+        assert_eq!(routing.upstream_for("git.corp", 443), Ok(Some(&corp)));
+        assert_eq!(routing.upstream_for("example.com", 443), Ok(None));
         Ok(())
     }
 

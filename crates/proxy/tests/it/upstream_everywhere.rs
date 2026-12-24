@@ -735,7 +735,10 @@ fn secrets_stay_in_owner_only_files() -> TestResult {
         assert!(!shown.contains("hunter2-secret"), "{shown}");
         assert!(!shown.contains(&key_line), "{shown}");
     }
-    assert!(loaded.client_identity_for("any.host", 443).is_some());
+    assert!(matches!(
+        loaded.client_identity_for("any.host", 443),
+        Ok(Some(_))
+    ));
 
     #[cfg(unix)]
     {
@@ -862,8 +865,8 @@ fn with_saved_password()
     Ok((dir, store, settings))
 }
 
-#[test]
-fn a_password_is_only_sent_to_the_proxy_it_was_typed_for() -> TestResult {
+#[tokio::test]
+async fn a_password_is_only_sent_to_the_proxy_it_was_typed_for() -> TestResult {
     let (dir, store, settings) = with_saved_password()?;
     for (host, port) in [("proxy.two.invalid", 3128), ("proxy.one.invalid", 8080)] {
         let mut moved = settings.clone();
@@ -875,8 +878,8 @@ fn a_password_is_only_sent_to_the_proxy_it_was_typed_for() -> TestResult {
             &serde_json::to_string(&moved)?,
             1,
         )?;
-        let loaded = Upstream::load(&store).err().ok_or("loaded")?;
-        assert!(loaded.contains("again"), "{loaded}");
+        let sent = refused(&store).await?;
+        assert!(sent.contains("again"), "{sent}");
         store.set_kv(
             proxy::LISTENER_SETTINGS_KEY,
             &serde_json::to_string(&settings)?,
@@ -900,7 +903,7 @@ fn a_password_is_only_sent_to_the_proxy_it_was_typed_for() -> TestResult {
         dir.join(".penta-vault-proxy-auth.json"),
         r#"{"corp":"first-secret"}"#,
     )?;
-    let old = Upstream::load(&store).err().ok_or("loaded")?;
+    let old = refused(&store).await?;
     assert!(
         old.contains("again") && !old.contains("first-secret"),
         "{old}"
@@ -943,5 +946,184 @@ fn ids_that_differ_only_in_case_are_refused() -> TestResult {
     settings.upstream_rules.push(second);
     let store = WorkspaceStore::open_in_memory()?;
     assert!(settings.save(&store, SecretChanges::default()).is_err());
+    Ok(())
+}
+
+/// Send a request to `target` with what the workspace saved; the reason when it is refused.
+/// An allowed send that the fake proxy or origin leaves unanswered is `None`.
+async fn attempt(store: &WorkspaceStore, target: SocketAddr) -> Option<String> {
+    let policy = ScopePolicy::new(vec![target.to_string()], vec![], true);
+    let sent = proxy::replay_request(
+        &get(format!("http://{target}/x")),
+        &policy,
+        store,
+        None,
+        None,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sent.err()
+        .map(|e| e.to_string())
+        .filter(|e| e.contains("again") || e.contains("client certificate"))
+}
+
+/// Settings as a workspace restored without its secret files brings them.
+fn restored(store: &WorkspaceStore, settings: &ListenerSettings) -> TestResult {
+    store.set_kv(
+        proxy::LISTENER_SETTINGS_KEY,
+        &serde_json::to_string(settings)?,
+        1,
+    )?;
+    Ok(())
+}
+
+fn password(id: &str) -> SecretChanges {
+    SecretChanges {
+        passwords: BTreeMap::from([(id.to_string(), "typed-secret".to_string())]),
+        client_certs: BTreeMap::new(),
+    }
+}
+
+fn signed_in(id: &str, to: SocketAddr, proxy: SocketAddr) -> UpstreamRuleSetting {
+    UpstreamRuleSetting {
+        id: id.to_string(),
+        destination: to.to_string(),
+        username: "operator".to_string(),
+        ..rule(UpstreamKind::Http, "127.0.0.1", proxy.port())
+    }
+}
+
+#[tokio::test]
+async fn a_rule_missing_its_password_refuses_only_its_own_destinations() -> TestResult {
+    let dir = scratch("two-rules");
+    std::fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let (proxy, log) = upstream_proxy().await?;
+    let (a, a_direct) = origin().await?;
+    let (b, b_direct) = origin().await?;
+    let (other, other_direct) = origin().await?;
+    let settings = ListenerSettings {
+        upstream_rules: vec![
+            signed_in("a", a, proxy),
+            signed_in("b", b, proxy),
+            // A later rule must not take over what an incomplete one matches.
+            UpstreamRuleSetting {
+                id: "rest".to_string(),
+                ..rule(UpstreamKind::Direct, "", 0)
+            },
+        ],
+        ..ListenerSettings::default()
+    };
+    restored(&store, &settings)?;
+    for target in [a, b] {
+        let reason = attempt(&store, target).await.ok_or("sent")?;
+        assert!(reason.contains("again"), "{reason}");
+    }
+    assert_eq!(attempt(&store, other).await, None);
+    assert!(other_direct.load(Ordering::SeqCst) > 0);
+    assert_eq!(logged(&log), Vec::<String>::new());
+
+    settings.save(&store, password("a"))?;
+    assert_eq!(attempt(&store, a).await, None);
+    assert!(!logged(&log).is_empty());
+    assert!(attempt(&store, b).await.is_some());
+
+    let mut disabled = settings.clone();
+    disabled.upstream_rules[1].enabled = false;
+    let mut removed = settings.clone();
+    removed.upstream_rules.remove(1);
+    let mut reordered = settings.clone();
+    reordered.upstream_rules.swap(0, 1);
+    for edit in [&reordered, &disabled, &removed] {
+        restored(&store, &settings)?;
+        edit.save(&store, SecretChanges::default())?;
+    }
+    // Switching an incomplete rule on, or editing it, needs the password.
+    restored(&store, &disabled)?;
+    let mut edited = settings.clone();
+    edited.upstream_rules[1].username = "someone".to_string();
+    for edit in [&settings, &edited] {
+        let refused = edit
+            .save(&store, SecretChanges::default())
+            .err()
+            .ok_or("saved")?;
+        assert!(refused.contains("again"), "{refused}");
+    }
+    assert_eq!(
+        a_direct.load(Ordering::SeqCst) + b_direct.load(Ordering::SeqCst),
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_certificate_missing_its_key_refuses_only_its_own_destinations() -> TestResult {
+    let dir = scratch("cert-and-rule");
+    std::fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let (proxy, log) = upstream_proxy().await?;
+    let (a, a_direct) = origin().await?;
+    let (b, b_direct) = origin().await?;
+    let (other, other_direct) = origin().await?;
+    let settings = ListenerSettings {
+        upstream_rules: vec![signed_in("a", a, proxy)],
+        client_certs: vec![proxy::ClientCertSetting {
+            id: "lab".to_string(),
+            enabled: true,
+            destination: b.to_string(),
+            subject: "client".to_string(),
+        }],
+        ..ListenerSettings::default()
+    };
+    restored(&store, &settings)?;
+    let reason = attempt(&store, a).await.ok_or("sent")?;
+    assert!(reason.contains("again"), "{reason}");
+    let reason = attempt(&store, b).await.ok_or("sent")?;
+    assert!(reason.contains("client certificate"), "{reason}");
+    assert_eq!(attempt(&store, other).await, None);
+    assert!(other_direct.load(Ordering::SeqCst) > 0);
+    assert_eq!(logged(&log), Vec::<String>::new());
+
+    settings.save(&store, password("a"))?;
+    assert_eq!(attempt(&store, a).await, None);
+    assert!(attempt(&store, b).await.is_some());
+
+    let mut disabled = settings.clone();
+    disabled.client_certs[0].enabled = false;
+    let mut removed = settings.clone();
+    removed.client_certs.clear();
+    for edit in [&disabled, &removed] {
+        restored(&store, &settings)?;
+        edit.save(&store, SecretChanges::default())?;
+    }
+    restored(&store, &disabled)?;
+    let refused = settings
+        .save(&store, SecretChanges::default())
+        .err()
+        .ok_or("saved")?;
+    assert!(refused.contains("client certificate"), "{refused}");
+    assert_eq!(
+        a_direct.load(Ordering::SeqCst) + b_direct.load(Ordering::SeqCst),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn spaces_around_the_listener_address_do_not_hide_it() {
+    let bound = SocketAddr::from(([127, 0, 0, 1], 8788));
+    for host in [" 127.0.0.1 ", "localhost\t", " [::1] "] {
+        let settings = through(UpstreamKind::Http, host, 8788);
+        assert!(settings.check_listener(bound).is_err(), "{host:?}");
+    }
+}
+
+#[test]
+fn a_leftover_that_cannot_be_removed_does_not_fail_a_saved_change() -> TestResult {
+    let (dir, store, mut settings) = with_saved_password()?;
+    std::fs::create_dir(dir.join(".penta-vault-client-cert-stuck.pem"))?;
+    settings.tls_passthrough = vec!["pinned.example".to_string()];
+    settings.save(&store, SecretChanges::default())?;
+    assert_eq!(ListenerSettings::load(&store)?, settings);
     Ok(())
 }

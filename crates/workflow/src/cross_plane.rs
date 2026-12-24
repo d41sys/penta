@@ -2030,7 +2030,10 @@ pub async fn probe_tls_endpoint_cbom(
         .map_err(|e| TlsProbeError::HandshakeFailed(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(InspectionCertVerifier { provider }));
-    let mut cfg = match upstream.client_identity_for(clean_host, port) {
+    let identity = upstream
+        .client_identity_for(clean_host, port)
+        .map_err(|reason| TlsProbeError::PolicyDenied(reason.to_string()))?;
+    let mut cfg = match identity {
         Some(identity) => builder
             .with_client_auth_cert(
                 identity.cert_chain().to_vec(),

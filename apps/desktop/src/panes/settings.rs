@@ -1028,7 +1028,10 @@ mod tests {
         let kept = store.folder().unwrap().join(".penta-vault-proxy-auth.json");
         assert!(std::fs::read_to_string(kept).unwrap().contains(PASSWORD));
         let upstream = proxy::Upstream::load(&store).unwrap();
-        assert!(upstream.proxy_for("a.corp.example", 443).is_some());
+        assert!(matches!(
+            upstream.proxy_for("a.corp.example", 443),
+            Ok(Some(_))
+        ));
 
         assert!(rt.press_key("settings-upstream-rule-0-edit"));
         settle(&mut rt);

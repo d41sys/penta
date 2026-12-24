@@ -460,6 +460,34 @@ impl Host {
         }
     }
 
+    /// Start a SOCKS5 listener on loopback `port` with the saved upstream settings, in place
+    /// of the one running; resolves to the address it listens on.
+    pub fn start_socks5(
+        &self,
+        port: u16,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let store = self.store.clone();
+        let scope = Arc::clone(&self.scope);
+        let bus = self.bus.clone();
+        let socks5 = Arc::clone(&self.active_socks5);
+        async move {
+            let scope = Arc::new(scope.lock().await.for_operator());
+            // Held from the load until the listener is stored, so no change falls between.
+            let mut guard = socks5.lock().await;
+            let upstream = proxy::Upstream::load(&store)?;
+            let running =
+                proxy::start_socks5_proxy(&format!("127.0.0.1:{port}"), scope, upstream, bus)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let addr = running.listen_addr.to_string();
+            if let Some(mut prev) = guard.take() {
+                prev.shutdown();
+            }
+            *guard = Some(running);
+            Ok(addr)
+        }
+    }
+
     /// Change the saved listener settings with `edit` and hand them to the running proxy and
     /// SOCKS5 proxy at once; resolves to what is saved. A refused change saves and applies
     /// nothing. `edit` runs off the async threads, so it may read files.
@@ -1369,6 +1397,42 @@ mod upstream_tests {
         let addr = host.runtime.block_on(host.start_proxy()).unwrap();
         assert!(through(&addr, origin).ends_with("upstream"));
         assert_eq!(direct.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_rule_saved_while_socks5_starts_reaches_it() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        let (upstream, proxied) = server("upstream");
+        let addr = host.runtime.block_on(async {
+            // What `change_listener` holds while it saves.
+            let held = host.active_socks5.lock().await;
+            let start = tokio::spawn(host.start_socks5(0));
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let mut settings = ListenerSettings::load(&host.store).unwrap();
+            settings.upstream_rules = vec![UpstreamRuleSetting {
+                id: "rule-1".to_string(),
+                enabled: true,
+                destination: "*".to_string(),
+                kind: UpstreamKind::Http,
+                proxy_host: "127.0.0.1".to_string(),
+                proxy_port: upstream,
+                username: String::new(),
+            }];
+            settings
+                .save(&host.store, SecretChanges::default())
+                .unwrap();
+            drop(held);
+            start.await.unwrap().unwrap()
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&[5, 1, 0]).unwrap();
+        client.read_exact(&mut [0; 2]).unwrap();
+        client.write_all(&[5, 1, 0, 1, 127, 0, 0, 1]).unwrap();
+        client.write_all(&origin.to_be_bytes()).unwrap();
+        client.read_exact(&mut [0; 10]).unwrap();
+        assert_eq!(proxied.lock().unwrap().len(), 1, "sent direct");
+        assert!(direct.lock().unwrap().is_empty());
     }
 
     #[test]

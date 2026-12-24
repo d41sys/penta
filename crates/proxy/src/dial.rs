@@ -69,12 +69,11 @@ pub async fn route(
             .map_err(RouteError::Refused)
     };
     asset(None)?;
-
-    let proxy = upstream.proxy_for(bare, port);
+    let way = Way::to(upstream, bare, port)?;
     let addrs = match resolver.resolve_and_pin(policy, host, port, risk).await {
         Ok(addrs) => addrs,
         Err(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
-            if proxy.is_some() && proxy_may_resolve(bare) =>
+            if way.proxy.is_some() && proxy_may_resolve(bare) =>
         {
             Vec::new()
         }
@@ -83,7 +82,7 @@ pub async fn route(
     for addr in &addrs {
         asset(Some(addr.ip()))?;
     }
-    finish(policy, resolver, pipeline, upstream, bare, port, addrs).await
+    finish(policy, resolver, pipeline, way, bare, port, addrs).await
 }
 
 /// Where the traffic of a host outside the scope goes when it is only relayed, never recorded:
@@ -100,6 +99,7 @@ pub(crate) async fn browse(
 ) -> Result<Route, RouteError> {
     let bare = host.trim_matches(['[', ']']);
     let host_port = host_port(bare, port);
+    let way = Way::to(upstream, bare, port)?;
     let addrs = resolver
         .resolve_for_authorized_browsing(policy, &pipeline.intercept_rules, host, port)
         .await?;
@@ -108,7 +108,25 @@ pub(crate) async fn browse(
             .check_asset_intercept(&host_port, Some(addr.ip()))
             .map_err(RouteError::Refused)?;
     }
-    finish(policy, resolver, pipeline, upstream, bare, port, addrs).await
+    finish(policy, resolver, pipeline, way, bare, port, addrs).await
+}
+
+/// What [`Upstream`] saves for one destination, read before anything is resolved or sent.
+struct Way<'a> {
+    proxy: Option<&'a UpstreamProxy>,
+    identity: Option<&'a Arc<ClientIdentity>>,
+    strict_tls: bool,
+}
+
+impl<'a> Way<'a> {
+    fn to(upstream: &'a Upstream, bare: &str, port: u16) -> Result<Self, RouteError> {
+        let refused = |reason: &str| RouteError::Refused(reason.to_string());
+        Ok(Self {
+            proxy: upstream.proxy_for(bare, port).map_err(refused)?,
+            identity: upstream.client_identity_for(bare, port).map_err(refused)?,
+            strict_tls: upstream.verifies_tls(),
+        })
+    }
 }
 
 fn host_port(bare: &str, port: u16) -> String {
@@ -124,12 +142,12 @@ async fn finish(
     policy: &ScopePolicy,
     resolver: &PinnedResolver,
     pipeline: &ProxyPipelineControls,
-    upstream: &Upstream,
+    way: Way<'_>,
     bare: &str,
     port: u16,
     addrs: Vec<SocketAddr>,
 ) -> Result<Route, RouteError> {
-    let via = match upstream.proxy_for(bare, port) {
+    let via = match way.proxy {
         Some(proxy) => Some(
             pipeline
                 .pin_routed_proxy(resolver, policy, proxy)
@@ -143,8 +161,8 @@ async fn finish(
         port,
         addrs,
         via,
-        identity: upstream.client_identity_for(bare, port).cloned(),
-        strict_tls: upstream.verifies_tls(),
+        identity: way.identity.cloned(),
+        strict_tls: way.strict_tls,
     })
 }
 

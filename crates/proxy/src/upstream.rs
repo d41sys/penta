@@ -1,8 +1,10 @@
 //! How a workspace reaches its targets: the upstream proxy rules, client certificates, TLS
 //! passthrough hosts and upstream certificate checking saved in the workspace.
 //!
-//! Every sender takes an [`Upstream`] or loads one from its [`WorkspaceStore`]. Anything saved
-//! that cannot be read, or is invalid, is an error: a send never falls back to going direct.
+//! Every sender takes an [`Upstream`] or loads one from its [`WorkspaceStore`]. Settings that
+//! cannot be read, or are invalid, are an error. A rule or certificate that misses its secret
+//! refuses the destinations it matches: a send never falls back to going direct, or without its
+//! certificate.
 //! Proxy passwords and client keys live in owner-only files beside the database, not in it.
 
 use std::borrow::Cow;
@@ -195,6 +197,9 @@ impl ListenerSettings {
     /// Check everything, write the secrets to their owner-only files, save the settings and
     /// return what they make. Fields another version saved are kept.
     ///
+    /// A rule or certificate that this save adds or changes, its secret included, must have its
+    /// secret. One left as it was does not stop the save, and goes on refusing what it matches.
+    ///
     /// # Errors
     /// Invalid settings (nothing is written), or a failed write.
     pub fn save(&self, store: &WorkspaceStore, secrets: SecretChanges) -> Result<Upstream, String> {
@@ -208,6 +213,9 @@ impl ListenerSettings {
             HostPattern::parse(&cert.destination)?;
         }
 
+        // What is saved now; unreadable settings make every item a new one.
+        let before = Self::load(store).unwrap_or_default();
+        let retyped: HashSet<String> = secrets.passwords.keys().cloned().collect();
         let root = secret_root(store)?;
         let old_passwords = root.as_ref().map(read_passwords).transpose();
         let mut passwords = old_passwords.unwrap_or_default().unwrap_or_default();
@@ -231,7 +239,14 @@ impl ListenerSettings {
         let changed_passwords = changed_passwords || listed != passwords.len();
         // A password does not follow its rule to another proxy, switched on or not.
         if let Some(moved) = self.upstream_rules.iter().find(|r| {
-            r.kind != UpstreamKind::Direct && passwords.get(&r.id).is_some_and(|s| !s.is_for(r))
+            r.kind != UpstreamKind::Direct
+                && passwords.get(&r.id).is_some_and(|s| !s.is_for(r))
+                && !before.upstream_rules.iter().any(|old| {
+                    old.id == r.id
+                        && old.kind == r.kind
+                        && old.proxy_port == r.proxy_port
+                        && proxy_host_key(&old.proxy_host) == proxy_host_key(&r.proxy_host)
+                })
         }) {
             return Err(type_password_again(moved));
         }
@@ -248,6 +263,8 @@ impl ListenerSettings {
                 Some(identity) => Ok(Arc::clone(identity)),
                 None => read_identity(root.as_ref(), id),
             },
+            |rule| retyped.contains(&rule.id) || !before.upstream_rules.contains(rule),
+            |cert| !before.client_certs.contains(cert),
         )?;
 
         let Some(root) = root else {
@@ -276,32 +293,33 @@ impl ListenerSettings {
         for (id, identity) in &imported {
             write_secret(&root, &cert_file(id), identity.to_combined_pem().as_bytes())?;
         }
-        self.remove_unlisted_secrets(&root)?;
+        self.remove_unlisted_secrets(&root);
         Ok(upstream)
     }
 
     /// Remove every certificate file, and every unfinished secret file, that these settings do
-    /// not list: what an earlier save that was cut short left behind.
-    fn remove_unlisted_secrets(&self, root: &WorkspaceRoot) -> Result<(), String> {
+    /// not list: what an earlier save that was cut short, or a removed certificate, left behind.
+    /// Best effort, since the settings are saved by now: the next save tries again.
+    fn remove_unlisted_secrets(&self, root: &WorkspaceRoot) {
         let listed: HashSet<String> = self
             .client_certs
             .iter()
             .map(|c| cert_file(&c.id).to_ascii_lowercase())
             .collect();
         let unfinished_passwords = format!("{PASSWORDS_FILE}.tmp-");
-        let entries = root
-            .read_dir(None, usize::MAX)
-            .map_err(|e| format!("cannot list the workspace folder: {e}"))?;
+        let Ok(entries) = root.read_dir(None, usize::MAX) else {
+            return;
+        };
         for entry in entries {
             let name = entry.name;
             let left_over = (name.starts_with(CERT_PREFIX)
                 && !listed.contains(&name.to_ascii_lowercase()))
                 || name.starts_with(&unfinished_passwords);
             if left_over {
-                remove_secret(root, &name)?;
+                // The crate keeps no log to report a failure in.
+                let _ = root.remove_file(&name);
             }
         }
-        Ok(())
     }
 
     fn write_kv(&self, store: &WorkspaceStore) -> Result<(), String> {
@@ -327,10 +345,14 @@ impl ListenerSettings {
             .map_err(|e| failed(e.to_string()))
     }
 
+    /// What the settings make. An enabled rule or certificate without its secret is an error
+    /// where `rule_needed` or `cert_needed` says so, and otherwise refuses what it matches.
     fn build(
         &self,
         passwords: impl Fn() -> Result<BTreeMap<String, SavedPassword>, String>,
         identity: impl Fn(&str) -> Result<Arc<ClientIdentity>, String>,
+        rule_needed: impl Fn(&UpstreamRuleSetting) -> bool,
+        cert_needed: impl Fn(&ClientCertSetting) -> bool,
     ) -> Result<Upstream, String> {
         if self.invisible_tls_port == 0 {
             return Err("the invisible TLS port must be between 1 and 65535".to_string());
@@ -354,20 +376,27 @@ impl ListenerSettings {
             let hop = match kind {
                 None => UpstreamHop::Direct,
                 Some(kind) => {
-                    let mut proxy = UpstreamProxy::new(kind, &rule.proxy_host, rule.proxy_port)?;
-                    if !rule.username.is_empty() {
+                    let proxy = UpstreamProxy::new(kind, &rule.proxy_host, rule.proxy_port)?;
+                    if rule.username.is_empty() {
+                        UpstreamHop::Proxy(proxy)
+                    } else {
                         check_id(&rule.id)?;
-                        if saved_passwords.is_none() {
-                            saved_passwords = Some(passwords()?);
+                        let signed_in = match saved_passwords.get_or_insert_with(&passwords) {
+                            Ok(all) => all
+                                .get(&rule.id)
+                                .filter(|saved| saved.is_for(rule))
+                                .ok_or_else(|| type_password_again(rule))
+                                .and_then(|saved| {
+                                    proxy.with_credentials(&rule.username, &saved.password)
+                                }),
+                            Err(reason) => Err(reason.clone()),
+                        };
+                        match signed_in {
+                            Ok(proxy) => UpstreamHop::Proxy(proxy),
+                            Err(reason) if rule_needed(rule) => return Err(reason),
+                            Err(reason) => UpstreamHop::Refuse(reason),
                         }
-                        let saved = saved_passwords
-                            .as_ref()
-                            .and_then(|all| all.get(&rule.id))
-                            .filter(|saved| saved.is_for(rule))
-                            .ok_or_else(|| type_password_again(rule))?;
-                        proxy = proxy.with_credentials(&rule.username, &saved.password)?;
                     }
-                    UpstreamHop::Proxy(proxy)
                 }
             };
             routing
@@ -377,8 +406,12 @@ impl ListenerSettings {
         let mut upstream = Upstream::new(routing).with_strict_tls(self.verify_upstream_tls);
         for cert in self.client_certs.iter().filter(|c| c.enabled) {
             check_id(&cert.id)?;
-            upstream = upstream
-                .with_client_identity(HostPattern::parse(&cert.destination)?, identity(&cert.id)?);
+            let pattern = HostPattern::parse(&cert.destination)?;
+            let identity = identity(&cert.id);
+            match &identity {
+                Err(reason) if cert_needed(cert) => return Err(reason.clone()),
+                _ => upstream.client_certs.push((pattern, identity)),
+            }
         }
         self.check_listener(self.listen_addr()?)?;
         Ok(upstream)
@@ -390,7 +423,8 @@ impl ListenerSettings {
 #[derive(Debug, Clone, Default)]
 pub struct Upstream {
     routing: ListenerRouting,
-    client_certs: Vec<(HostPattern, Arc<ClientIdentity>)>,
+    /// The identity to present, or why the destinations it matches are refused.
+    client_certs: Vec<(HostPattern, Result<Arc<ClientIdentity>, String>)>,
     strict_tls: bool,
 }
 
@@ -415,7 +449,7 @@ impl Upstream {
         pattern: HostPattern,
         identity: Arc<ClientIdentity>,
     ) -> Self {
-        self.client_certs.push((pattern, identity));
+        self.client_certs.push((pattern, Ok(identity)));
         self
     }
 
@@ -437,10 +471,11 @@ impl Upstream {
         Ok(())
     }
 
-    /// What the workspace saved.
+    /// What the workspace saved. A rule or certificate whose secret is missing, unreadable or
+    /// typed for another proxy refuses the destinations it matches.
     ///
     /// # Errors
-    /// The settings or a secret they need are unreadable or invalid. Send nothing then.
+    /// The settings are unreadable or invalid. Send nothing then.
     pub fn load(store: &WorkspaceStore) -> Result<Self, String> {
         let settings = ListenerSettings::load(store)?;
         settings.build(
@@ -449,6 +484,8 @@ impl Upstream {
                 None => Ok(BTreeMap::new()),
             },
             |id| read_identity(secret_root(store)?.as_ref(), id),
+            |_| false,
+            |_| false,
         )
     }
 
@@ -467,18 +504,31 @@ impl Upstream {
     }
 
     /// The upstream proxy that carries traffic to `host:port`, or `None` to go direct.
-    #[must_use]
-    pub fn proxy_for(&self, host: &str, port: u16) -> Option<&UpstreamProxy> {
+    ///
+    /// # Errors
+    /// Why nothing may be sent there: the rule that matches misses its password.
+    pub fn proxy_for(&self, host: &str, port: u16) -> Result<Option<&UpstreamProxy>, &str> {
         self.routing.upstream_for(host, port)
     }
 
     /// The client certificate to present to `host:port`.
-    #[must_use]
-    pub fn client_identity_for(&self, host: &str, port: u16) -> Option<&Arc<ClientIdentity>> {
-        self.client_certs
+    ///
+    /// # Errors
+    /// Why nothing may be sent there: the certificate that matches cannot be read.
+    pub fn client_identity_for(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Option<&Arc<ClientIdentity>>, &str> {
+        match self
+            .client_certs
             .iter()
             .find(|(pattern, _)| pattern.matches(host, port))
-            .map(|(_, identity)| identity)
+        {
+            None => Ok(None),
+            Some((_, Ok(identity))) => Ok(Some(identity)),
+            Some((_, Err(reason))) => Err(reason),
+        }
     }
 
     #[must_use]
@@ -520,7 +570,7 @@ fn refuse_own_listener(
 /// Whether `host` is this machine as a listener bound to `bind` sees it: a loopback or
 /// unspecified address in any spelling, `localhost`, or `bind` itself.
 fn is_this_machine(host: &str, bind: IpAddr) -> bool {
-    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    let host = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     let name = host.to_ascii_lowercase();
     if name == "localhost" || name.ends_with(".localhost") {
         return true;

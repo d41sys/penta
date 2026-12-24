@@ -2,7 +2,6 @@
 //! (Advanced), the credential vault, noise governor and approval rules (Agents), and the
 //! loopback SOCKS5 proxy and the Assessment identity (Proxy and TLS).
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use domain::{ApprovalRuleRecord, export_workspace_archive};
@@ -735,46 +734,29 @@ fn toggle_socks5(app: &mut App) {
         return;
     }
     app.scope.workspace_page.socks5_busy = true;
-    app.spawn(
-        async move {
-            let scope = Arc::new(host.scope.lock().await.for_operator());
-            let listen = format!("127.0.0.1:{port}");
-            let upstream = proxy::Upstream::load(&host.store)?;
-            let running = proxy::start_socks5_proxy(&listen, scope, upstream, host.bus.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let addr = running.listen_addr.to_string();
-            let mut guard = host.active_socks5.lock().await;
-            if let Some(mut prev) = guard.take() {
-                prev.shutdown();
-            }
-            *guard = Some(running);
-            Ok::<_, String>(addr)
-        },
-        |app, _, res| {
-            app.scope.workspace_page.socks5_busy = false;
-            match res {
-                Ok(addr) => {
-                    app.scope.workspace_page.socks5_addr = Some(addr.clone());
-                    app.scope.workspace_page.socks5_conns = 0;
-                    app.toast(
-                        Tone::Success,
-                        app.format(
-                            "settings.workspace_page.loopback_socks5_listening_on",
-                            &[("addr", &addr)],
-                        ),
-                    );
-                }
-                Err(e) => app.toast(
-                    Tone::Danger,
+    app.spawn(host.start_socks5(port), |app, _, res| {
+        app.scope.workspace_page.socks5_busy = false;
+        match res {
+            Ok(addr) => {
+                app.scope.workspace_page.socks5_addr = Some(addr.clone());
+                app.scope.workspace_page.socks5_conns = 0;
+                app.toast(
+                    Tone::Success,
                     app.format(
-                        "settings.workspace_page.socks5_failed_to_start",
-                        &[("e", &e)],
+                        "settings.workspace_page.loopback_socks5_listening_on",
+                        &[("addr", &addr)],
                     ),
-                ),
+                );
             }
-        },
-    );
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format(
+                    "settings.workspace_page.socks5_failed_to_start",
+                    &[("e", &e)],
+                ),
+            ),
+        }
+    });
 }
 
 // ---- Sections -----------------------------------------------------------------------------

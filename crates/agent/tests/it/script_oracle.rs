@@ -590,7 +590,14 @@ async fn a_script_runs_only_as_the_target_sent_it() -> TestResult {
     let own = format!(r#"[["host","{}"]]"#, app.addr);
     let sent = history.row(app.addr, sink, |r| r.request_headers_json.clone_from(&own))?;
     history.row(app.addr, b"/* harmless */", elsewhere)?;
-    let report = run_proof(&scope(app.addr), &proof, None, None, history.scripts()).await?;
+    let report = run_proof(
+        &scope(app.addr),
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        None,
+        history.scripts(),
+    )
+    .await?;
     assert_eq!(report.level, ProofLevel::L3Replayed);
     assert_eq!(report.attack.scripts.served[0].traffic_id, sent);
 
