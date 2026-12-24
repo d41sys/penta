@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use weft::kit::{Banner, CodeEditor, MenuOption, Tone};
+use weft::kit::{CodeEditor, MenuOption};
 use weft::{Act, Align, Builtin, Cross, Cx, El, Justify, Role, Side, Theme, col, el, row};
 use weft_text::{FontFeatures, FontSystem, LayoutOptions, TextRun, TextStyle};
 
 use super::UiState;
 use super::controls::icon_button;
+use super::illustration::{Art, illustration};
 use super::scroll::{FadeScroll, Surface};
 use super::text;
 use super::tokens::{Tokens, color, space};
@@ -180,17 +181,39 @@ pub fn toolbar<S: 'static>(key: &str, width: f32) -> Toolbar<S> {
     }
 }
 
+/// Where an icon button sits: in a pane body (32) or in a bar (28).
+#[derive(Clone, Copy)]
+pub(super) enum IconBtnSize {
+    Body,
+    Chrome,
+}
+
+impl IconBtnSize {
+    fn of<S: 'static>(
+        size: IconBtnSize,
+        cx: &Cx,
+        key: &str,
+        label: &str,
+        glyph: impl Into<weft::Icon>,
+    ) -> super::IconBtn<S> {
+        match size {
+            IconBtnSize::Body => icon_button(cx, key, label, glyph),
+            IconBtnSize::Chrome => super::chrome_button(key, label, glyph),
+        }
+    }
+}
+
 /// A toolbar button that opens a panel ([`super::popover_panel`]): an icon button keyed
 /// `key`, with `count` (when not 0) as a small numeral on its corner, pressed and with
 /// `panel` hung under it while the panel is open (`Some`).
-fn panel_button<S: 'static>(
+pub(super) fn panel_button<S: 'static>(
     cx: &Cx,
     key: &str,
-    label: &str,
-    glyph: impl Into<weft::Icon>,
+    (label, glyph): (&str, impl Into<weft::Icon>),
     count: usize,
     on_open: impl Fn(&mut S, bool) + 'static,
     panel: Option<El<S>>,
+    chrome: IconBtnSize,
 ) -> El<S> {
     let t = cx.theme();
     let open = panel.is_some();
@@ -199,7 +222,7 @@ fn panel_button<S: 'static>(
     } else {
         label.to_string()
     };
-    let mut b = icon_button(cx, key, &name, glyph)
+    let mut b = IconBtnSize::of(chrome, cx, key, &name, glyph)
         .selected(open)
         .expanded(open)
         .on_press(move |s: &mut S, _| on_open(s, !open))
@@ -252,7 +275,16 @@ impl<S: UiState> Toolbar<S> {
         on_open: impl Fn(&mut S, bool) + 'static,
         panel: Option<El<S>>,
     ) -> Self {
-        let b = panel_button(cx, key, "Filter", Builtin::Filter, active, on_open, panel);
+        let size = IconBtnSize::Body;
+        let b = panel_button(
+            cx,
+            key,
+            ("Filter", Builtin::Filter),
+            active,
+            on_open,
+            panel,
+            size,
+        );
         let w = Tokens::of(cx.theme()).control_h;
         self.end(Item::new(b, w))
     }
@@ -269,11 +301,11 @@ impl<S: UiState> Toolbar<S> {
         let b = panel_button(
             cx,
             key,
-            "Table settings",
-            Builtin::Sliders,
+            ("Table settings", Builtin::Sliders),
             0,
             on_open,
             panel,
+            IconBtnSize::Body,
         );
         let w = Tokens::of(cx.theme()).control_h;
         self.end(Item::new(b, w))
@@ -401,7 +433,15 @@ pub fn vdivider<S>(t: &Theme) -> El<S> {
     el().w(1.0).shrink(0.0).h_full().fill(color::hairline(t))
 }
 
-/// An empty region: what belongs here, and the one thing that fills it.
+/// The width of an empty state's picture; it is three quarters as high.
+const ART_W: f32 = 128.0;
+
+/// The least height of a region that gets the picture: under it the picture would push the
+/// words or the action out of sight.
+const ART_MIN_H: f32 = 300.0;
+
+/// An empty region: a picture, what belongs here, one sentence, and the one thing that fills
+/// it. It takes the region by itself: no table head, search, filter or count over it.
 pub fn empty_state<S: 'static>(
     cx: &Cx,
     key: &str,
@@ -409,19 +449,72 @@ pub fn empty_state<S: 'static>(
     message: Option<&str>,
     action: Option<El<S>>,
 ) -> El<S> {
+    empty_scene(cx, key, Art::NothingHere, title, message, action)
+}
+
+/// [`empty_state`] with its own picture: [`Art::NoResults`] for a search with no match.
+pub fn empty_scene<S: 'static>(
+    cx: &Cx,
+    key: &str,
+    art: Art,
+    title: &str,
+    message: Option<&str>,
+    action: Option<El<S>>,
+) -> El<S> {
+    // An empty scroll view laid over the region tells its height, one frame late.
+    let probe = format!("{key}-probe");
+    let picture = cx
+        .scroll(&probe)
+        .is_none_or(|s| s.viewport.h >= ART_MIN_H)
+        .then(|| illustration(cx, &format!("{key}-art"), art, ART_W));
+    // Under the words, so it takes no press from the action.
+    let under = weft::el()
+        .key(probe)
+        .absolute()
+        .left(0.0)
+        .top(0.0)
+        .w_full()
+        .h_full()
+        .scroll_y();
+    centred(cx, key, Some(under), picture, title, message, action)
+}
+
+/// Why a viewer has nothing to draw: the words alone, since a picture does not fit its box.
+pub fn empty_words<S: 'static>(cx: &Cx, key: &str, title: &str, message: &str) -> El<S> {
+    centred(cx, key, None, None, title, Some(message), None)
+}
+
+fn centred<S: 'static>(
+    cx: &Cx,
+    key: &str,
+    under: Option<El<S>>,
+    art: Option<El<S>>,
+    title: &str,
+    message: Option<&str>,
+    action: Option<El<S>>,
+) -> El<S> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    // With a picture there is room to stand the action `LG` under the words, the gap included;
+    // a region too short for one keeps the plain gap.
+    let apart = if art.is_some() {
+        space::LG - space::SM
+    } else {
+        0.0
+    };
     col()
         .key(key)
         .grow(1.0)
         .pad(tk.inset)
         .align(Align::Center)
         .justify(Justify::Center)
+        .children(under)
         .child(
             col()
                 .max_w(360.0)
                 .gap(space::SM)
                 .align(Align::Center)
+                .children(art)
                 // A narrow region wraps the title rather than cutting it.
                 .child(
                     text::title(t, title)
@@ -433,7 +526,17 @@ pub fn empty_state<S: 'static>(
                         .color(t.colors.text_muted)
                         .text_align(weft::TextAlign::Center)
                 }))
-                .children(action),
+                .children(action.map(|a| {
+                    col()
+                        .align(Align::Center)
+                        .pad_edges(weft::Edges {
+                            top: apart,
+                            right: 0.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        })
+                        .child(a)
+                })),
         )
 }
 
@@ -490,10 +593,10 @@ pub fn dialog_footer<S: 'static>(cx: &Cx, actions: Vec<El<S>>) -> El<S> {
 
 /// A region's loading state: what it waits for, as one line in the middle.
 pub fn loading_state<S: 'static>(cx: &Cx, key: &str, words: &str) -> El<S> {
-    empty_state(cx, key, words, None, None)
+    centred(cx, key, None, None, words, None, None)
 }
 
-/// A region's error state in place of its content: what failed, the message, and Try again
+/// A region that failed, in place of its content: what failed in red and Try again
 /// (`<key>-retry`).
 pub fn error_state<S: 'static>(
     cx: &Cx,
@@ -501,34 +604,48 @@ pub fn error_state<S: 'static>(
     message: &str,
     retry: impl Fn(&mut S, &mut Act) + 'static,
 ) -> El<S> {
-    empty_state(
-        cx,
-        key,
-        "This did not finish",
-        Some(message),
-        Some(retry_button(cx, key, retry)),
-    )
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    col()
+        .key(key)
+        .grow(1.0)
+        .pad(tk.inset)
+        .gap(tk.block)
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .child(
+            failed_words(t, message)
+                .max_w(480.0)
+                .text_align(weft::TextAlign::Center),
+        )
+        .child(retry_button(cx, key, retry))
 }
 
-/// An error inside a region that keeps its other content: the danger callout, Try again
-/// (`<key>-retry`) beside it.
+/// A part that failed inside a region that keeps its other content: the words in red and Try
+/// again (`<key>-retry`) beside them.
 pub fn error_line<S: 'static>(
     cx: &Cx,
     key: &str,
     message: impl Into<String>,
     retry: impl Fn(&mut S, &mut Act) + 'static,
 ) -> El<S> {
+    let t = cx.theme();
     row()
+        .key(key)
         .w_full()
         .gap(space::SM)
         .align(Align::Center)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(Banner::callout(key, Tone::Danger, message.into()).build(cx)),
-        )
+        .child(failed_words(t, &message.into()).grow(1.0).min_w(0.0))
         .child(retry_button(cx, key, retry).shrink(0.0))
+}
+
+/// The red words of something that failed: up to three lines, all of them in the tooltip.
+fn failed_words<S: 'static>(t: &Theme, message: &str) -> El<S> {
+    text::body(t, message)
+        .color(t.colors.danger)
+        .role(Role::Alert)
+        .max_lines(3)
+        .tooltip(message)
 }
 
 fn retry_button<S: 'static>(

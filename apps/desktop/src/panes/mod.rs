@@ -528,23 +528,23 @@ pub fn subtabs(app: &App, pane: impl Into<Block>) -> Vec<SubTab> {
     }
 }
 
-/// The actions `pane` puts in its island's header, after its sub-tabs and before the grip:
-/// 28 px chrome icon buttons ([`ui::chrome_button`]) with tooltips, its few primary actions.
-/// A pane's toolbar keeps the controls that act on what the toolbar filters.
-pub fn header_actions(app: &App, cx: &Cx, pane: impl Into<Block>) -> Vec<El<App>> {
+/// The tools `pane` puts in its island's header, after its sub-tabs and before the grip
+/// ([`ui::HeaderTools`] keeps their order and what folds when the island is narrow). A pane
+/// that has only buttons gives them as they are.
+pub fn header_actions(app: &App, cx: &Cx, pane: impl Into<Block>) -> ui::HeaderTools<App> {
     let block = pane.into();
-    match block.kind {
+    let buttons = match block.kind {
         Pane::History => history::header_actions(app, cx, history::Log::History),
         Pane::Intercept => intercept::header_actions(app, cx),
         Pane::Repeater => repeater::header_actions(app, cx),
         Pane::SiteMap => sitemap::header_actions(app, cx),
         Pane::WebSockets => websockets::header_actions(app, cx),
-        Pane::MatchReplace => Vec::new(),
+        Pane::MatchReplace => return match_replace::header_tools(app, cx),
         Pane::Intruder => intruder::header_actions(app, cx),
         Pane::Decoder => decoder::header_actions(app, cx),
         Pane::Comparer => comparer::header_actions(app, cx),
         Pane::Sequencer => sequencer::header_actions(app, cx),
-        Pane::Organizer => organizer::header_actions(app, cx),
+        Pane::Organizer => return organizer::header_tools(app, cx),
         Pane::Sessions => sessions::header_actions(app, cx),
         Pane::Authz => authz::header_actions(app, cx),
         Pane::Collaborator => collaborator::header_actions(app, cx),
@@ -571,7 +571,8 @@ pub fn header_actions(app: &App, cx: &Cx, pane: impl Into<Block>) -> Vec<El<App>
         Pane::Reverse => reverse::header_actions(app, cx),
         Pane::File => files::header_actions(app, cx),
         Pane::Note => note::header_actions(app, cx),
-    }
+    };
+    buttons.into()
 }
 
 /// The sub-tab at `index` of `pane`'s header was chosen.

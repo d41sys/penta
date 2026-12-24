@@ -58,6 +58,9 @@ pub struct Radius {
     pub island: f32,
     pub control: f32,
     pub tag: f32,
+    /// Every popup (menu, select list, panel): the kit's row radius plus its 4 px inset, so a
+    /// popup's corner is concentric with what it holds.
+    pub popup: f32,
 }
 
 /// How a window's parts (see [`super::part`]) are told apart: the Appearance › Parts setting.
@@ -209,6 +212,7 @@ impl Tokens {
                 island: t.radii.large,
                 control: t.radii.medium,
                 tag: t.radii.small,
+                popup: popup_radius(t),
             },
             text: Type {
                 caption: step(CAPTION),
@@ -222,6 +226,15 @@ impl Tokens {
     }
 }
 
+/// Outer radius = gap + inner radius (the kit's [`Inset`]); square when the look is.
+fn popup_radius(t: &Theme) -> f32 {
+    if t.radii.small > 0.0 {
+        t.radii.small + weft::kit::foundations::Inset::GAP
+    } else {
+        0.0
+    }
+}
+
 /// The surface ladder and the few colours that are not data colours.
 pub mod color {
     use super::*;
@@ -232,6 +245,38 @@ pub mod color {
             Scheme::Dark => Color::hex(0x151820),
             Scheme::Light => Color::hex(0xFFFFFF),
         }
+    }
+
+    /// The fill of a grouped form ([`crate::form::group`]): a white card on the light
+    /// theme's surface, else a step off the canvas.
+    pub fn group(t: &Theme) -> Color {
+        match (Parts::of(t), t.scheme) {
+            (Parts::Surfaces, Scheme::Light) => Color::hex(0xFFFFFF),
+            _ => head(t),
+        }
+    }
+
+    /// The list column of [`crate::master_detail`]: clearly darker than the page, a grey step
+    /// in the light theme.
+    pub fn rail(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => Color::hex(0x0B0D12),
+            Scheme::Light => Color::hex(0xE4E8EE),
+        }
+    }
+
+    /// The bar of actions under a form ([`crate::action_bar`]): [`head`], with the light
+    /// theme's grey in [`rail`]'s hue.
+    pub fn action_bar(t: &Theme) -> Color {
+        match t.scheme {
+            Scheme::Dark => head(t),
+            Scheme::Light => Color::hex(0xECEFF4),
+        }
+    }
+
+    /// A bar of actions under a form, and a grouped form: a step off the island.
+    pub fn bar(t: &Theme) -> Color {
+        surface(t)
     }
 
     /// The focused island's edge: the accent, 1 px.
@@ -373,5 +418,32 @@ pub mod color {
             (Hue::Pink, false) => 0xFF2D55,
             (Hue::Pink, true) => 0xFF375F,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use weft::CornerStyle;
+    use weft::kit::foundations::Inset;
+
+    use super::*;
+    use crate::theme::{Look, penta_pair};
+
+    #[test]
+    fn a_popups_corner_is_concentric_with_the_rows_in_it_in_every_corner_style() {
+        for corners in [CornerStyle::Round, CornerStyle::Soft, CornerStyle::Sharp] {
+            let t = penta_pair(Look {
+                corners,
+                ..Look::default()
+            })
+            .1;
+            let tk = Tokens::of(&t);
+            let want = if corners == CornerStyle::Sharp {
+                0.0
+            } else {
+                Inset::of(&t).outer()
+            };
+            assert_eq!(tk.radius.popup, want, "{corners:?}");
+        }
     }
 }

@@ -1228,5 +1228,9 @@
   "settings.profile.all": "All panes",
   "shell.profile.not_read": "The workspace's profile was not read, so every pane is listed: {e}",
   "shell.profile.not_saved": "The profile was not saved: {e}",
-  "shell.tabs.panes_not_in_this_version": "Left out of the tabs, not in this version: {names}. The layout as it was is kept in the workspace."
+  "shell.tabs.panes_not_in_this_version": "Left out of the tabs, not in this version: {names}. The layout as it was is kept in the workspace.",
+  "match_replace.rule_count": {
+    "one": "{count} rule",
+    "other": "{count} rules"
+  }
 }

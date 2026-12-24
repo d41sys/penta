@@ -154,7 +154,13 @@ pub fn title_strip<S: 'static>(
         .w_full()
         .shrink(0.0)
         .h(tk.control_h + 2.0 * space::XS)
-        .pad_xy(tk.inset, 0.0)
+        // Trailing icons of every bar end on one line, 8 px from the edge.
+        .pad_edges(Edges {
+            top: 0.0,
+            right: space::SM,
+            bottom: 0.0,
+            left: tk.inset,
+        })
         .gap(tk.gap)
         .align(Align::Center)
         .fill(color::strip(t));
@@ -563,5 +569,33 @@ mod tests {
             assert_eq!(Tokens::of(&light).parts, parts);
             assert_eq!(Tokens::of(&dark).parts, parts);
         }
+    }
+
+    /// The last icon of a rail title and of a part's strip end on one line, so a column of bars
+    /// shares one icon edge.
+    #[test]
+    fn trailing_icons_end_on_one_line() {
+        fn view(_: &Demo, cx: &Cx) -> El<Demo> {
+            let icon =
+                |key: &str| crate::icon_button(cx, key, "Copy", weft::Builtin::Copy).build(cx);
+            col()
+                .w(400.0)
+                .child(crate::rail_head(cx, "head", "Rules", [icon("in-head")]))
+                .child(
+                    part("strip")
+                        .title("Request")
+                        .actions([icon("in-strip")])
+                        .body([el().h(40.0)])
+                        .build(cx.theme()),
+                )
+        }
+        let mut rt = Runtime::new(Demo::default(), view, (600.0, 300.0), 1.0, false);
+        rt.frame();
+        let head = rt.rect_of("in-head").expect("the rail's icon");
+        let strip = rt.rect_of("in-strip").expect("the strip's icon");
+        assert!(
+            (head.x + head.w - strip.x - strip.w).abs() < 0.5,
+            "{head:?} {strip:?}"
+        );
     }
 }

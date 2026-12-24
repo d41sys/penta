@@ -986,6 +986,8 @@ struct Ctx {
     frame: Option<Rect>,
     /// Inside a checkbox, a switch or a radio.
     in_check: bool,
+    /// Under a form field (keyed `…-field`): a select there fills its column of the grid.
+    in_field: bool,
 }
 
 struct Lint {
@@ -1144,6 +1146,9 @@ impl Lint {
         }
         if matches!(n.role.as_str(), "checkbox" | "switch" | "radio") {
             ctx.in_check = true;
+        }
+        if n.key.ends_with("-field") {
+            ctx.in_field = true;
         }
         if n.role == "cell" || n.role == "columnheader" {
             ctx.in_cell = true;
@@ -1605,7 +1610,7 @@ impl Lint {
                 }
             }
         }
-        if n.role == "combobox" {
+        if n.role == "combobox" && !ctx.in_field {
             let Some(body) = n.kids.iter().find(|k| k.key.ends_with(":body")) else {
                 return;
             };
@@ -1733,6 +1738,7 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     let mut centred = Vec::new();
     collect_centred(body, &mut centred);
@@ -1962,8 +1968,13 @@ fn lint_shot(shot: &Shot) -> Vec<Finding> {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     lint.walk(&shot.tree, &ctx);
+    // Under the window's least size a dialog is not expected to fit.
+    if window.w >= ui::MIN_WINDOW.0 && window.h >= ui::MIN_WINDOW.1 {
+        dialog_buttons(&mut lint, &shot.tree, &ctx, window, false);
+    }
     let mut bodies = Vec::new();
     find(
         &shot.tree,
@@ -1989,6 +2000,32 @@ fn lint_shot(shot: &Shot) -> Vec<Finding> {
         }
     }
     lint.out
+}
+
+/// Every button of a dialog that is not scrolled is inside the window: one that is not can be
+/// neither seen nor pressed, and the clip rule takes what is wholly outside for scrolled away.
+fn dialog_buttons(lint: &mut Lint, n: &Node, ctx: &Ctx, window: Rect, in_dialog: bool) {
+    if n.leaving || n.scroll.is_some() {
+        return;
+    }
+    let in_dialog = in_dialog || n.role == "dialog";
+    if in_dialog
+        && n.role == "button"
+        && (n.b.x < window.x - EPS
+            || n.b.y < window.y - EPS
+            || n.b.right() > window.right() + EPS
+            || n.b.bottom() > window.bottom() + EPS)
+    {
+        lint.report(
+            ctx,
+            Rule::Clip,
+            n,
+            "a dialog button outside the window".to_string(),
+        );
+    }
+    for k in &n.kids {
+        dialog_buttons(lint, k, ctx, window, in_dialog);
+    }
 }
 
 /// What rule 7 looks at as one piece: an island (its header, toolbar and body) or an overlay (a
@@ -2050,6 +2087,11 @@ fn has_control(n: &Node) -> bool {
     !n.b.nothing() && (n.control() || n.kids.iter().any(has_control))
 }
 
+/// Whether `n`, or the one thing it wraps, is keyed `key`.
+fn holds(n: &Node, key: &str) -> bool {
+    n.key == key || matches!(n.kids.as_slice(), [only] if holds(only, key))
+}
+
 /// The part `n` is or opens with: through wrappers that hold one thing, to a depth of five. A
 /// nested split (three regions: one beside two) counts when both its sides do; the gutter round
 /// it is the split's own, a rule in Lines and the gap in Surfaces.
@@ -2091,6 +2133,7 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     fn walk(lint: &mut Lint, n: &Node, ctx: &Ctx) {
         if n.leaving || n.b.empty() {
@@ -2110,7 +2153,10 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
                 .flatten()
                 .filter_map(|j| n.kids.get(j))
             {
-                if opening_part(side).is_none() {
+                // A master-detail split's two sides are the pane's own: the rail and the detail.
+                let split = bar.key.trim_end_matches(":divider");
+                let own = [format!("{split}-rail"), format!("{split}-detail")];
+                if !own.iter().any(|k| holds(side, k)) && opening_part(side).is_none() {
                     lint.report(
                         ctx,
                         Rule::Parts,
@@ -2524,7 +2570,7 @@ fn room_round(b: &Rect, region: &Rect) -> ([f32; 4], usize) {
 }
 
 /// What the kit calls what it frames as a box: a part's well, a group of settings rows, a card.
-const CARD_SUFFIXES: [&str; 3] = ["-well", "-group", "-card"];
+const CARD_SUFFIXES: [&str; 2] = ["-well", "-card"];
 
 /// The least a box is to be a card: wider than 160 px and taller than 96.
 const CARD_MIN: (f32, f32) = (160.0, 96.0);
@@ -2604,6 +2650,7 @@ fn cards(lint: &mut Lint, scope: &Node, owner: &str) {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     walk(lint, scope, &mut Vec::new(), &ctx);
 }
@@ -2687,6 +2734,7 @@ fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     for (i, (a, an)) in sorted.iter().enumerate() {
         for (b, bn) in &sorted[i + 1..] {
@@ -2931,6 +2979,7 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
                     in_select: false,
                     frame: None,
                     in_check: false,
+                    in_field: false,
                 };
                 lint.report(&ctx, Rule::Clip, bn, format!("drawn over {}", an.name()));
             }
@@ -2942,7 +2991,14 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
 fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &'a Node, String)>) {
     // A tab's hover copy of its words sits exactly over the words it replaces.
     // A held element follows the pointer over whatever it passes; it covers things by design.
-    if n.overlay || n.leaving || n.held || n.b.empty() || n.key.starts_with("tab-ink:") {
+    // An illustration is layers drawn one over another.
+    if n.overlay
+        || n.leaving
+        || n.held
+        || n.b.empty()
+        || n.key.starts_with("tab-ink:")
+        || n.key.ends_with("-art")
+    {
         return;
     }
     let owner = n
@@ -2963,6 +3019,7 @@ fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &
         || code_editor(n)
         || markdown(n)
         || canvas(n)
+        || n.role == "image"
         || (n.kit() && unwrap_control(n).is_some())
         || pill(n);
     if unit || n.content() {
@@ -3604,6 +3661,7 @@ mod rules_self {
             in_select: false,
             frame: None,
             in_check: false,
+            in_field: false,
         }
     }
 

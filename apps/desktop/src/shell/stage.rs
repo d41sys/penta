@@ -26,6 +26,8 @@ const GRIP_H: f32 = 10.0;
 const GRIP_ABOVE: f32 = 4.0;
 /// An island narrower than this leaves its header's icon and section rule out.
 const HEADER_TIGHT_W: f32 = 180.0;
+/// How much wider a name is set semibold than [`ui::text_w`] measures it.
+const BOLD_ROOM: f32 = 1.06;
 /// What a pane's grip carries: this and the pane's id.
 const PANE_PAYLOAD: &str = "pane:";
 /// The share of an island's width or height each edge drop target takes.
@@ -585,6 +587,12 @@ impl App {
         ui::Size::of(self.pane_width(cx, pane))
     }
 
+    /// The box of `pane`'s body (width, height), (0, 0) when it is not shown: the span of a
+    /// pane whose tools are in its header.
+    pub fn body_box(&self, cx: &Cx, pane: impl Into<Block>) -> (f32, f32) {
+        pane_body_size(self, cx, pane.into()).unwrap_or((0.0, 0.0))
+    }
+
     /// The height of `pane`'s body under a one-row toolbar (0 when it is not
     /// shown): the span of a split that fills the rest of the pane.
     pub fn below_toolbar(&self, cx: &Cx, pane: impl Into<Block>) -> f32 {
@@ -860,9 +868,22 @@ fn island(
             + if icon { tk.icon + tk.gap } else { 0.0 }
             + if closes { tk.chrome_h + tk.gap } else { 0.0 }
     };
-    let wanted = actions.len() as f32 * (tk.chrome_h + tk.gap);
     let tight = header == Header::Full && size.0 < HEADER_TIGHT_W;
-    let with_actions = kept(header == Header::Full && !tight) + wanted <= size.0;
+    let shown_icon = header == Header::Full && !tight;
+    let with_actions = kept(shown_icon) + actions.min_width(t) <= size.0;
+    // What the tools have: the island less the icon, the name, the sections and the close.
+    let tabs = panes::subtabs(app, pane);
+    let title_w = if header == Header::Full && !(tight && !tabs.is_empty()) {
+        ui::text_w(tk.text.body.size * BOLD_ROOM, head_title) + tk.gap
+    } else {
+        0.0
+    };
+    let tabs_w = if tabs.is_empty() {
+        0.0
+    } else {
+        ui::subtabs_width(t, &tabs) + 2.0 * tk.gap + 1.0
+    };
+    let room = size.0 - kept(shown_icon) - title_w - tabs_w - tk.gap;
     let strip = subtab_strip(app, cx, pane);
     if header == Header::Full {
         if !tight {
@@ -900,7 +921,7 @@ fn island(
     }
     bar = bar.child(el().grow(1.0).min_w(0.0));
     if with_actions {
-        bar = bar.children(actions.into_iter().map(|a| a.shrink(0.0)));
+        bar = bar.children(actions.build(app, cx, room.max(0.0)));
     }
     if closes {
         bar = bar.child(

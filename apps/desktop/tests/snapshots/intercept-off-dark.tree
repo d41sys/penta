@@ -98,12 +98,13 @@ generic #shell @0,0,1280,800
         button #intercept-forward-all @320.99,90,90.43,32 lb="Forward all" dis
          text @332.99,98,66.43,16 t="Forward all" dis
         generic @419.42,106,612.58,0
-        radiogroup #intercept-mode @1040,90,144,32 lb="Queue view"
-         radio #intercept-mode:0 @1044,94,56,24 lb="Held" ck tab
-          generic #intercept-mode:pill:0 @1044,94,56,24
-          text @1057.36,98,29.28,16 t="Held"
-         radio #intercept-mode:1 @1101,94,79,24 lb="Handled" ck=false tab
-          text @1115.22,98,50.56,16 t="Handled"
+        generic @1040,90,144,32
+         radiogroup #intercept-mode @1040,90,144,32 lb="Queue view"
+          radio #intercept-mode:0 @1044,94,56,24 lb="Held" ck tab
+           generic #intercept-mode:pill:0 @1044,94,56,24
+           text @1057.36,98,29.28,16 t="Held"
+          radio #intercept-mode:1 @1101,94,79,24 lb="Handled" ck=false tab
+           text @1115.22,98,50.56,16 t="Handled"
         button #intercept-rules-open @1192,90,32,32 lb="Intercept rules" ck=false tab tip="Intercept rules"
          image @1201,99,14,14 deco
         generic @1232,90,32,32
@@ -111,11 +112,23 @@ generic #shell @0,0,1280,800
           image @1241,99,14,14 deco
        region #intercept-body-queue @0,130,1280,648
         status #intercept-empty @0,130,1280,648 lb="The proxy is not running"
-         generic @481.68,411,316.65,86
-          text @553.72,411,172.56,20 t="The proxy is not running"
-          text @481.68,439,316.65,18 t="Start it, then turn Intercept on to hold requests here."
-          button #intercept-start-proxy @594.63,465,90.73,32 lb="Start proxy" tab
-           text @606.63,473,66.73,16 t="Start proxy"
+         generic #intercept-empty-probe @0,130,1280,648 sc=0,0,0,0 end
+         generic @481.68,355,316.65,198
+          generic #intercept-empty-art @576,355,128,96
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+           image @576,355,128,96 deco trim_end=1 trim_start=0
+          text @553.72,459,172.56,20 t="The proxy is not running"
+          text @481.68,487,316.65,18 t="Start it, then turn Intercept on to hold requests here."
+          generic @594.63,513,90.73,40
+           button #intercept-start-proxy @594.63,521,90.73,32 lb="Start proxy" tab
+            text @606.63,529,66.73,16 t="Start proxy"
  status #shell-footer @0,778,1280,22 lb="Status bar"
   generic #shell-footer-path @16,782,90.05,14
    image @16,782,14,14 deco

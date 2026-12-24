@@ -17,8 +17,7 @@ use domain::store::{
 use domain::{BlobStore, HeaderList, TrafficTool, WorkspaceStore};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, SortOrder, TextAlign, Theme, col, el,
-    icon, list, row,
+    Act, Builtin, ContextEvent, Cursor, Cx, El, SortOrder, TextAlign, col, el, icon, list, row,
 };
 
 use crate::App;
@@ -27,11 +26,10 @@ use crate::http_text::parse_request;
 use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::{Pane, editor, repeater};
 use ui::theme;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use ui::{self, FadeScroll, Kind, Tokens, form, grid, space};
 
 /// Most items one listing returns (`organizer_cmds.rs`).
 const ORGANIZER_LIST_LIMIT: usize = 5_000;
-const SIDEBAR_W: f32 = 224.0;
 const MANUAL_PANEL_W: f32 = 520.0;
 const TOOLBAR: &str = "organizer-toolbar";
 const NEW_BTN: &str = "organizer-new-collection-btn";
@@ -642,7 +640,6 @@ enum ConfirmAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenSelect {
-    CompactCollection,
     ItemStatus,
     MoveCollection,
 }
@@ -665,6 +662,8 @@ enum MenuTarget {
 }
 
 pub struct State {
+    /// The collections rail's width, as last dragged.
+    rail: ui::SplitState,
     collections: Vec<OrganizerCollection>,
     collection_id: i64,
     items: Vec<OrganizerItem>,
@@ -715,6 +714,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            rail: ui::SplitState::default(),
             collections: Vec::new(),
             collection_id: ORGANIZER_DEFAULT_COLLECTION_ID,
             items: Vec::new(),
@@ -1035,7 +1035,13 @@ fn clear_collection(app: &mut App) {
         host.organizer_clear_collection(id),
         move |app, _, result| match result {
             Ok(n) => {
-                app.toast(Tone::Neutral, format!("Cleared {n} item(s) from {name}."));
+                app.toast(
+                    Tone::Neutral,
+                    format!(
+                        "Cleared {} from {name}.",
+                        ui::count_label(n, "item", "items")
+                    ),
+                );
                 reload_all(app);
             }
             Err(e) => app.toast(Tone::Danger, format!("Clear failed: {e}")),
@@ -1066,7 +1072,10 @@ fn delete_collection(app: &mut App) {
             Ok(moved) => {
                 app.toast(
                     Tone::Neutral,
-                    format!("Deleted {name}; moved {moved} item(s) to Default."),
+                    format!(
+                        "Deleted {name}; moved {} to Default.",
+                        ui::count_label(moved, "item", "items")
+                    ),
                 );
                 reload_all(app);
             }
@@ -1321,18 +1330,10 @@ fn open_menu(app: &mut App, target: MenuTarget, at: weft::Point) {
     app.organizer.menu.open_at(at);
 }
 
-// ---- Sizing helpers ----------------------------------------------------------------------
-
-fn control_w(t: &Theme, words: &str, has_icon: bool) -> f32 {
-    let tk = Tokens::of(t);
-    ui::text_w(tk.text.body.size, words)
-        + 2.0 * tk.block
-        + if has_icon { tk.icon + tk.gap } else { 0.0 }
-}
-
 // ---- Collections -------------------------------------------------------------------------
 
-fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
+/// The rail of collections: its title with New and Edit, then each with its item count.
+fn collections_rail(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let o = &app.organizer;
@@ -1345,142 +1346,59 @@ fn sidebar_view(app: &App, cx: &Cx) -> El<App> {
         .on_press(|s: &mut App, _| set_panel(s, Panel::EditCollection, true))
         .build(cx);
 
-    let mut list_col = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
-        cx,
-        "organizer-collections",
-        ui::Surface::Island,
-    );
-    if !o.loaded && app.host.is_some() {
-        list_col = list_col.child(
-            row()
-                .w_full()
-                .h(tk.row_h)
-                .pad_xy(tk.inset, 0.0)
-                .align(Align::Center)
-                .child(ui::text::label(t, "Loading collections…").color(t.colors.text_muted)),
-        );
+    let note = if !o.loaded && app.host.is_some() {
+        Some(("Loading collections…", t.colors.text_muted))
     } else if o.collections.is_empty() && o.list_error.is_some() {
-        list_col = list_col.child(
-            row()
-                .w_full()
-                .h(tk.row_h)
-                .pad_xy(tk.inset, 0.0)
-                .align(Align::Center)
-                .child(ui::text::label(t, "Collections could not be read.").color(t.colors.danger)),
-        );
-    }
-    for c in &o.collections {
-        let active = c.id == o.collection_id;
+        Some(("Collections could not be read.", t.colors.danger))
+    } else {
+        None
+    };
+    let rows = o.collections.iter().map(|c| {
         let id = c.id;
-        let mut item = row()
-            .key(format!("organizer-col-{id}"))
-            .role(Role::Row)
-            .w_full()
-            .h(tk.row_h)
-            .pad_xy(tk.inset, 0.0)
-            .gap(tk.gap)
-            .align(Align::Center)
-            .cursor(Cursor::Pointer)
-            .selected(active)
-            .hover_fill(if active {
-                ui::color::selection(t)
-            } else {
-                ui::color::hover(t)
-            })
-            .on_press(move |app: &mut App| select_collection(app, id))
-            .child(
-                ui::text::body(t, c.name.clone())
-                    .color(if active {
-                        t.colors.text_strong
-                    } else {
-                        t.colors.text_body
-                    })
-                    .max_lines(1)
-                    .tooltip(c.name.clone())
-                    .w(0.0)
-                    .min_w(0.0)
-                    .grow(1.0),
-            )
-            .child(
+        ui::rail_row(format!("organizer-col-{id}"), c.name.clone())
+            .trail(
                 ui::text::figure(t, c.item_count.to_string())
                     .color(t.colors.text_muted)
                     .shrink(0.0),
-            );
-        if active {
-            item = item.fill(ui::color::selection(t));
-        }
-        list_col = list_col.child(item);
-    }
+            )
+            .selected(id == o.collection_id)
+            .on_press(move |app: &mut App, _| select_collection(app, id))
+    });
 
-    ui::part("organizer-sidebar")
-        .bar(ui::section_header(
+    col()
+        .key("organizer-sidebar")
+        .w_full()
+        .h_full()
+        .child(ui::rail_head(
             cx,
             "organizer-collections-head",
             "Collections",
             [new_btn, edit_btn],
         ))
-        .body([list_col])
-        .build(t)
-        .w(SIDEBAR_W)
-        .shrink(0.0)
-        .h_full()
+        .children(note.map(|(words, color)| {
+            ui::text::label(t, words)
+                .color(color)
+                .pad_xy(tk.inset, space::XS)
+        }))
+        .child(ui::rail_list(
+            cx,
+            "organizer-collections",
+            "Collections",
+            rows,
+        ))
 }
 
 // ---- Toolbar & panels --------------------------------------------------------------------
 
-fn main_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
+/// Whether a search or a status filter is narrowing the list.
+fn filtering(o: &State) -> bool {
+    !o.search.trim().is_empty() || !o.statuses.is_empty()
+}
+
+/// The island header's tools: search, count, filter and table settings while there is
+/// something to narrow, Send to Repeater and Reload, More, and Stash latest exchange.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let o = &app.organizer;
-    let compact = Size::of(width) == Size::Compact;
-
-    let search_w = if compact {
-        let tk = Tokens::of(t);
-        (width - 2.0 * tk.inset - 140.0 - 3.0 * tk.control_h - 4.0 * tk.gap).clamp(96.0, 200.0)
-    } else {
-        control_w(t, "Search method, URL or notes", true).clamp(170.0, 260.0)
-    };
-    let search = ui::field(
-        cx,
-        "organizer-search",
-        "Search Organizer items",
-        o.search.clone(),
-    )
-    .placeholder(if compact {
-        "Search items"
-    } else {
-        "Search method, URL or notes"
-    })
-    .leading_icon(Builtin::Search)
-    .clearable(true)
-    .on_change(|app: &mut App, _, v| {
-        app.organizer.search = v;
-        reload_items(app);
-    })
-    .build(cx)
-    .w(search_w);
-
-    let mut bar = ui::toolbar(TOOLBAR, width);
-    if compact {
-        let selected_idx = o.collections.iter().position(|c| c.id == o.collection_id);
-        let col_ids: Vec<i64> = o.collections.iter().map(|c| c.id).collect();
-        let sel = ui::select("organizer-compact-col", "Collection")
-            .options(o.collections.iter().map(|c| c.name.clone()))
-            .selected(selected_idx)
-            .open(o.open_select == Some(OpenSelect::CompactCollection))
-            .on_open(|app: &mut App, open| {
-                app.organizer.open_select = open.then_some(OpenSelect::CompactCollection);
-            })
-            .on_choose(move |app: &mut App, idx| {
-                if let Some(&id) = col_ids.get(idx) {
-                    select_collection(app, id);
-                }
-            })
-            .max_w(140.0)
-            .build(cx);
-        bar = bar.start(Item::new(sel, 140.0));
-    }
-    bar = bar.start(Item::new(search, search_w));
-
     let filter = (o.panel == Some(Panel::Filter)).then(|| {
         let mut opts = ui::option_list("organizer-status", "Item status");
         for (st, label) in ALL_STATUSES {
@@ -1555,19 +1473,20 @@ fn main_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
     });
 
     let selected = o.detail.as_ref().map(|d| d.item.id);
-    bar = bar
-        .filter(
-            cx,
-            "organizer-filter",
-            o.statuses.len(),
-            |s, on| set_panel(s, Panel::Filter, on),
-            filter,
+    let mut tools = ui::header_tools(TOOLBAR)
+        .tool(
+            "organizer-send-repeater",
+            "Send to Repeater",
+            Builtin::Send,
+            selected.is_none(),
+            send_to_repeater,
         )
-        .table_settings(
-            cx,
-            "organizer-columns",
-            |s, on| set_panel(s, Panel::Columns, on),
-            columns,
+        .tool(
+            "organizer-refresh",
+            "Reload Organizer",
+            Builtin::Refresh,
+            false,
+            |s, _| reload_all(s),
         )
         .more(
             MenuOption::new("Manual stash…")
@@ -1584,24 +1503,42 @@ fn main_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
                     }
                 }),
         );
-    if compact {
-        bar = bar
-            .more(
-                MenuOption::new("New collection…")
-                    .on_press(|s: &mut App, _| set_panel(s, Panel::NewCollection, true)),
+    // Nothing listed: no search, count or filter over the empty state, which holds the
+    // primary.
+    if !o.items.is_empty() || filtering(o) {
+        tools = tools.primary(
+            "organizer-stash-latest",
+            "Stash latest exchange",
+            Some(Builtin::Download),
+            false,
+            |s, _| stash_latest_traffic(s),
+        );
+        tools = tools
+            .search(
+                "organizer-search",
+                "Search items",
+                &o.search,
+                |app: &mut App, v| {
+                    app.organizer.search = v;
+                    reload_items(app);
+                },
             )
-            .more(
-                MenuOption::new("Edit collection…")
-                    .on_press(|s: &mut App, _| set_panel(s, Panel::EditCollection, true)),
+            .filter(
+                "organizer-filter",
+                o.statuses.len(),
+                |s, on| set_panel(s, Panel::Filter, on),
+                filter,
+            )
+            .table_settings(
+                "organizer-columns",
+                |s, on| set_panel(s, Panel::Columns, on),
+                columns,
             );
+        if !o.items.is_empty() {
+            tools = tools.count(ui::count_label(o.items.len(), "item", "items"));
+        }
     }
-    let mut out = bar.build(app, cx);
-    // Panels opened from More hang under its button.
-    let more = format!("{TOOLBAR}-more");
-    if o.panel == Some(Panel::Manual) {
-        out = out.child(manual_stash_panel(app, cx, &more));
-    }
-    out
+    tools
 }
 
 fn manual_stash_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
@@ -1626,7 +1563,7 @@ fn manual_stash_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
                     .placeholder("GET")
                     .on_change(|app: &mut App, _, v| app.organizer.manual_method = v)
                     .build(cx)
-                    .w(88.0),
+                    .w(form::Width::Short.min()),
                 ))
                 .child(
                     form::field(
@@ -1828,27 +1765,42 @@ fn items_table(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(t);
     }
     if sorted.is_empty() {
-        let filtering = !o.search.trim().is_empty() || !o.statuses.is_empty();
-        let (title, msg) = if filtering {
-            (
-                "No matching items",
-                "Clear the search, or the status filter.",
-            )
-        } else {
-            (
-                "No items in this collection",
-                "In History or Repeater, open a message's menu and choose Send to, then Organizer. Stash latest exchange in the header takes the newest one.",
-            )
-        };
-        return ui::part("organizer-table-region")
-            .body([ui::empty_state(
+        let empty = if filtering(o) {
+            let clear = ui::button(cx, "organizer-items-clear", "Clear", Kind::Quiet)
+                .on_press(|s: &mut App, _| {
+                    s.organizer.search.clear();
+                    s.organizer.statuses.clear();
+                    reload_items(s);
+                })
+                .build(cx);
+            ui::empty_scene(
                 cx,
                 "organizer-items-empty",
-                title,
-                Some(msg),
-                None,
-            )])
-            .build(t);
+                ui::Art::NoResults,
+                "No matching items",
+                Some("Clear the search, or the status filter."),
+                Some(clear),
+            )
+        } else {
+            let stash = ui::button(
+                cx,
+                "organizer-stash-latest",
+                "Stash latest exchange",
+                Kind::Primary,
+            )
+            .on_press(|s: &mut App, _| stash_latest_traffic(s))
+            .build(cx);
+            ui::empty_state(
+                cx,
+                "organizer-items-empty",
+                "No items in this collection",
+                Some(
+                    "In History or Repeater, open a message's menu and choose Send to, then Organizer.",
+                ),
+                Some(stash),
+            )
+        };
+        return ui::part("organizer-table-region").body([empty]).build(t);
     }
 
     let cols: Rc<[(usize, f32)]> = Rc::from(fit_cols(width.max(260.0), &o.hidden_cols));
@@ -2083,16 +2035,7 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 message,
                 move |s: &mut App, _| load_detail(s, id),
             ),
-            (Some(_), _) => {
-                ui::empty_state(cx, "organizer-detail-loading", "Loading item…", None, None)
-            }
-            (None, _) => ui::empty_state(
-                cx,
-                "organizer-detail-empty",
-                "Select an item",
-                Some("Its request and response, notes and status show here."),
-                None,
-            ),
+            _ => ui::loading_state(cx, "organizer-detail-loading", "Loading item…"),
         };
         return ui::part("organizer-detail").body([body]).build(t);
     };
@@ -2180,89 +2123,55 @@ pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
 /// The header's sub-tab at `index` was chosen.
 pub fn select_section(_app: &mut App, _index: usize) {}
 
-/// The island header's actions (`panes::header_actions`): send the shown item to Repeater,
-/// stash the newest exchange, read the collections again.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let has_detail = app.organizer.detail.is_some();
-    vec![
-        ui::chrome_button("organizer-send-repeater", "Send to Repeater", Builtin::Send)
-            .disabled(!has_detail)
-            .on_press(|s: &mut App, act| send_to_repeater(s, act))
-            .build(cx)
-            .tooltip("Send to Repeater"),
-        ui::chrome_button(
-            "organizer-stash-latest",
-            "Stash latest exchange",
-            Builtin::Download,
-        )
-        .on_press(|s: &mut App, _| stash_latest_traffic(s))
-        .build(cx)
-        .tooltip("Stash latest exchange"),
-        ui::chrome_button("organizer-refresh", "Reload Organizer", Builtin::Refresh)
-            .on_press(|s: &mut App, _| reload_all(s))
-            .build(cx)
-            .tooltip("Reload Organizer"),
-    ]
-}
-
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Organizer);
-    let compact = Size::of(width) == Size::Compact;
-    let main_w = if compact {
-        width
+    let o = &app.organizer;
+    let split = ui::master_detail(
+        "organizer-master",
+        "Resize collections and items",
+        &o.rail,
+        app.body_box(cx, Pane::Organizer),
+    );
+    let (main_w, main_h) = split.layout().second;
+    let table = items_table(app, cx, main_w);
+    // The detail opens under the table once a row is chosen; until then the table has it all.
+    let main = if o.selected_id.is_none() {
+        table.w_full().h_full()
     } else {
-        (width - SIDEBAR_W - 1.0).max(260.0)
+        ui::split(
+            "organizer-split",
+            "Resize items and detail",
+            &o.split_ratio,
+            (main_w, main_h),
+        )
+        .axis(ui::Axis::Vertical)
+        .bounds(0.2, 0.8)
+        .build(cx, table, detail_region(app, cx, main_w), |s| {
+            &mut s.organizer.split_ratio
+        })
+        .w_full()
+        .h_full()
     };
-
-    let split = ui::split(
-        "organizer-split",
-        "Resize items and detail",
-        &app.organizer.split_ratio,
-        (main_w, app.below_toolbar(cx, Pane::Organizer)),
-    )
-    .axis(ui::Axis::Vertical)
-    .bounds(0.2, 0.8)
-    .build(
-        cx,
-        items_table(app, cx, main_w),
-        detail_region(app, cx, main_w),
-        |s| &mut s.organizer.split_ratio,
-    )
-    .w_full()
-    .grow(1.0)
-    .h(0.0);
-    let split = ContextMenu::new("organizer-menu", split)
+    let main = ContextMenu::new("organizer-menu", main)
         .items(message_menu(app, cx))
         .bind(&app.organizer.menu, |s: &mut App| &mut s.organizer.menu)
         .build(cx)
         .w_full()
-        .grow(1.0)
-        .h(0.0);
-
-    let main_col = col()
-        .key("organizer-main")
-        .w(0.0)
-        .grow(1.0)
+        .h_full();
+    let main = col().key("organizer-main").w_full().h_full().child(main);
+    let body = split.build(cx, collections_rail(app, cx), main, |s| {
+        &mut s.organizer.rail
+    });
+    let mut pane = col()
+        .key("organizer-pane")
+        .w_full()
         .h_full()
-        .child(main_toolbar(app, cx, main_w))
-        .child(split);
-
-    let pane = if compact {
-        col()
-            .key("organizer-pane")
-            .w_full()
-            .h_full()
-            .child(main_col.w_full())
-    } else {
-        row()
-            .key("organizer-pane")
-            .w_full()
-            .h_full()
-            .child(sidebar_view(app, cx))
-            .child(ui::vdivider(cx.theme()))
-            .child(main_col)
-    };
-    pane.children(dialogs::open(&app.organizer, cx))
+        .child(body)
+        .children(dialogs::open(&app.organizer, cx));
+    // Panels opened from More hang under its button.
+    if o.panel == Some(Panel::Manual) {
+        pane = pane.child(manual_stash_panel(app, cx, &format!("{TOOLBAR}-more")));
+    }
+    pane
 }
 
 #[cfg(test)]

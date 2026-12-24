@@ -894,23 +894,24 @@ generic #shell @0,0,1512,949 hov
             generic #history-request @0,481,755.5,446 hov
              generic #history-request-strip @0,481,755.5,40
               heading @16,492,51.85,18 t="Request"
-              generic @75.85,501,3.06,0
-              generic #history-request-facts @86.91,493,305.59,16 tip="shop.example:443   HTTP/2"
-               text #history-request-summary @86.91,493,185.45,16 t="shop.example:443   HTTP/2"
-              radiogroup #history-request-mode @400.5,485,259,32 lb="Request view"
-               radio #history-request-mode:0 @404.5,489,65,24 lb="Pretty" ck=false tab
-                text @418.75,493,36.49,16 t="Pretty"
-               radio #history-request-mode:1 @470.5,489,79,24 lb="Headers" ck=false tab
-                text @484.62,493,50.76,16 t="Headers"
-               radio #history-request-mode:2 @550.5,489,53,24 lb="Raw" ck tab
-                generic #history-request-mode:pill:2 @550.5,489,53,24
-                text @563.76,493,26.48,16 t="Raw"
-               radio #history-request-mode:3 @604.5,489,51,24 lb="Hex" ck=false tab
-                text @618.29,493,23.41,16 t="Hex"
-              button #history-request-wrap @667.5,485,32,32 lb="Wrap lines" ck=false tab tip="Wrap lines"
-               image @676.5,494,14,14 deco
-              button #history-request-copy @707.5,485,32,32 lb="Copy request" tab tip="Copy request"
-               image @716.5,494,14,14 deco
+              generic @75.85,501,3.14,0
+              generic #history-request-facts @86.99,493,313.51,16 tip="shop.example:443   HTTP/2"
+               text #history-request-summary @86.99,493,185.45,16 t="shop.example:443   HTTP/2"
+              generic @408.5,485,259,32
+               radiogroup #history-request-mode @408.5,485,259,32 lb="Request view"
+                radio #history-request-mode:0 @412.5,489,65,24 lb="Pretty" ck=false tab
+                 text @426.75,493,36.49,16 t="Pretty"
+                radio #history-request-mode:1 @478.5,489,79,24 lb="Headers" ck=false tab
+                 text @492.62,493,50.76,16 t="Headers"
+                radio #history-request-mode:2 @558.5,489,53,24 lb="Raw" ck tab
+                 generic #history-request-mode:pill:2 @558.5,489,53,24
+                 text @571.76,493,26.48,16 t="Raw"
+                radio #history-request-mode:3 @612.5,489,51,24 lb="Hex" ck=false tab
+                 text @626.29,493,23.41,16 t="Hex"
+              button #history-request-wrap @675.5,485,32,32 lb="Wrap lines" ck=false tab tip="Wrap lines"
+               image @684.5,494,14,14 deco
+              button #history-request-copy @715.5,485,32,32 lb="Copy request" tab tip="Copy request"
+               image @724.5,494,14,14 deco
              generic #history-request-body @0,521,755.5,406 hov
               generic @0,521,755.5,1
               generic #history-request-view @0,522,755.5,405 hov
@@ -930,26 +931,27 @@ generic #shell @0,0,1512,949 hov
             generic #history-response @756.5,481,755.5,446
              generic #history-response-strip @756.5,481,755.5,40
               heading @772.5,492,61.77,18 t="Response"
-              generic @842.27,501,2.56,0
-              generic #history-response-facts @852.83,493,256.17,16 tip="1 ms   HTTP/2   88"
-               text #history-response-status @852.83,493,59.34,16 lb="HTTP 200" t="HTTP 200"
-               text #history-response-summary @924.17,493,133.52,16 t="1 ms   HTTP/2   88"
-              radiogroup #history-response-mode @1117,485,259,32 lb="Response view"
-               radio #history-response-mode:0 @1121,489,65,24 lb="Pretty" ck=false tab
-                text @1135.25,493,36.49,16 t="Pretty"
-               radio #history-response-mode:1 @1187,489,79,24 lb="Headers" ck=false tab
-                text @1201.12,493,50.76,16 t="Headers"
-               radio #history-response-mode:2 @1267,489,53,24 lb="Raw" ck tab
-                generic #history-response-mode:pill:2 @1267,489,53,24
-                text @1280.26,493,26.48,16 t="Raw"
-               radio #history-response-mode:3 @1321,489,51,24 lb="Hex" ck=false tab
-                text @1334.79,493,23.41,16 t="Hex"
-              button #history-response-wrap @1384,485,32,32 lb="Wrap lines" ck=false tab tip="Wrap lines"
-               image @1393,494,14,14 deco
-              button #history-response-copy @1424,485,32,32 lb="Copy response" tab tip="Copy response"
-               image @1433,494,14,14 deco
-              button #history-hide @1464,485,32,32 lb="Hide request and response" tab tip="Hide request and response"
-               image @1473,494,14,14 deco
+              generic @842.27,501,2.64,0
+              generic #history-response-facts @852.91,493,264.09,16 tip="1 ms   HTTP/2   88"
+               text #history-response-status @852.91,493,59.34,16 lb="HTTP 200" t="HTTP 200"
+               text #history-response-summary @924.25,493,133.52,16 t="1 ms   HTTP/2   88"
+              generic @1125,485,259,32
+               radiogroup #history-response-mode @1125,485,259,32 lb="Response view"
+                radio #history-response-mode:0 @1129,489,65,24 lb="Pretty" ck=false tab
+                 text @1143.25,493,36.49,16 t="Pretty"
+                radio #history-response-mode:1 @1195,489,79,24 lb="Headers" ck=false tab
+                 text @1209.12,493,50.76,16 t="Headers"
+                radio #history-response-mode:2 @1275,489,53,24 lb="Raw" ck tab
+                 generic #history-response-mode:pill:2 @1275,489,53,24
+                 text @1288.26,493,26.48,16 t="Raw"
+                radio #history-response-mode:3 @1329,489,51,24 lb="Hex" ck=false tab
+                 text @1342.79,493,23.41,16 t="Hex"
+              button #history-response-wrap @1392,485,32,32 lb="Wrap lines" ck=false tab tip="Wrap lines"
+               image @1401,494,14,14 deco
+              button #history-response-copy @1432,485,32,32 lb="Copy response" tab tip="Copy response"
+               image @1441,494,14,14 deco
+              button #history-hide @1472,485,32,32 lb="Hide request and response" tab tip="Hide request and response"
+               image @1481,494,14,14 deco
              generic #history-response-body @756.5,521,755.5,406
               generic @756.5,521,755.5,1
               generic #history-response-view @756.5,522,755.5,405
@@ -980,11 +982,11 @@ generic #shell @0,0,1512,949 hov
   generic #shell-footer-proxy @1430.88,931,65.12,14
    image @1430.88,931,14,14 deco
    text @1448.88,931,47.12,14 t="Proxy off"
- group #shell-toasts @1136,865,360,46 lb="Notifications" ovl side="top"
-  generic @1136,865,360,46
-   status #shell-toasts:4 @1136,865,360,46 lb="Copied as Python, auth headers redacted"
-    generic @1149,878,16,18
-     image @1149,879,16,16 deco
-    text @1173,878,286,18 t="Copied as Python, auth headers redacted"
-    button #shell-toasts:4:close @1467,878,20,20 lb="Close notification" tab
-     image @1471,882,12,12 deco
+ group #shell-toasts @1136,809,360,46 lb="Notifications" ovl side="top"
+  generic @1136,809,360,46
+   status #shell-toasts:4 @1136,809,360,46 lb="Copied as Python, auth headers redacted"
+    generic @1149,822,16,18
+     image @1149,823,16,16 deco
+    text @1173,822,286,18 t="Copied as Python, auth headers redacted"
+    button #shell-toasts:4:close @1467,822,20,20 lb="Close notification" tab
+     image @1471,826,12,12 deco

@@ -907,8 +907,8 @@ impl ToastQueue {
     }
 }
 
-/// The toasts, bottom right above the status bar, newest at the bottom: each wraps its words to
-/// as many lines as they need and has a close button.
+/// The toasts, bottom right above the status bar and the room of a pane's action bar, newest at
+/// the bottom: each wraps its words to as many lines as they need and has a close button.
 fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
     let shown = app.toasts.shown();
     if shown.is_empty() {
@@ -992,7 +992,7 @@ fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
             .press_through(true)
             .anchor_rect(weft::Rect::new(
                 w - tk.inset,
-                h - shell::footer::height(app, cx) - tk.inset,
+                h - shell::footer::height(app, cx) - ui::action_bar_h(t) - tk.inset,
                 0.0,
                 0.0,
             ))

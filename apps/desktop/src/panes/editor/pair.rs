@@ -1207,4 +1207,39 @@ mod tests {
         assert!(rt.press_key("t-response-mode:2"));
         assert!(rt.rect_of("t-response-edit").is_none());
     }
+
+    /// Pretty, Headers, Raw and Hex start their words at the same place, so switching views
+    /// moves nothing.
+    #[test]
+    fn every_view_starts_at_the_same_inset() {
+        let (_temp, mut rt) = window(false);
+        let inset = ui::Tokens::of(rt.theme()).inset;
+        let mut tops = Vec::new();
+        // The views in their order; Headers splits a line into a padded name and value.
+        for (mode, (line, pad)) in [
+            ("t-request-t1", 0.0),
+            ("t-request-t1-n", 0.0),
+            ("t-request-t1", 0.0),
+            ("t-request-t1", 0.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(rt.press_key(&format!("t-request-mode:{mode}")));
+            for _ in 0..4 {
+                rt.frame();
+            }
+            let words = rt.rect_of(line).unwrap();
+            assert!(
+                (words.x + pad - inset).abs() < 0.5,
+                "view {mode} starts at {}, not {inset}",
+                words.x + pad
+            );
+            tops.push(words.y);
+        }
+        assert!(
+            tops.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+            "{tops:?}"
+        );
+    }
 }

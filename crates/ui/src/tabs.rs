@@ -99,6 +99,21 @@ pub fn tab_cell<S: 'static>(cx: &Cx, key: &str, label: &str, active: bool) -> El
     )
 }
 
+/// The short line between two neighbouring document tabs; `quiet` (one of them is the chosen
+/// tab) keeps its room and draws nothing, so choosing moves nothing.
+pub fn tab_divider<S: 'static>(t: &Theme, quiet: bool) -> El<S> {
+    let line = el()
+        .w(1.0)
+        .h(space::LG)
+        .shrink(0.0)
+        .align_self(Align::Center);
+    if quiet {
+        line
+    } else {
+        line.fill(super::tokens::color::hairline(t))
+    }
+}
+
 /// A strip of document `tabs` named `label`: `height` px of tabs over a full-width 1 px rule
 /// (`<key>-rule`) that the chosen tab's underline sits on. The strip is keyed `key`, its tabs start one
 /// inset from the edge; scrolling it is the caller's.
@@ -125,6 +140,22 @@ pub fn tab_strip<S: 'static>(
                 .children(tabs),
         )
         .child(super::divider(cx.theme()).key(format!("{key}-rule")))
+}
+
+/// How wide [`subtab_bar`] draws `tabs` when they all fit.
+pub fn subtabs_width(t: &Theme, tabs: &[SubTab]) -> f32 {
+    let cells: f32 = tabs
+        .iter()
+        .map(|tab| (subtab_room(t, tab) + 2.0 * space::SM).max(MIN_W))
+        .sum();
+    cells + tabs.len().saturating_sub(1) as f32 * space::XS
+}
+
+fn subtab_room(t: &Theme, tab: &SubTab) -> f32 {
+    tab_room(t, &tab.label)
+        + tab
+            .count
+            .map_or(0.0, |n| space::XS + tab_room(t, &n.to_string()))
 }
 
 /// `tabs` as a tab list named `label`, as high as the island's header, a row that scrolls
@@ -159,10 +190,7 @@ pub fn subtab_bar<S: 'static>(
                     .tabular_nums(),
             );
         }
-        let room = tab_room(t, &tab.label)
-            + tab
-                .count
-                .map_or(0.0, |n| space::XS + tab_room(t, &n.to_string()));
+        let room = subtab_room(t, &tab);
         let press = Rc::clone(&on_select);
         strip = strip.child(
             tab_cell(cx, &tab.key, &tab.label, tab.active)

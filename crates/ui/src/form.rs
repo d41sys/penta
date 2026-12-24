@@ -1,23 +1,18 @@
-//! Forms: a [`section`] of rows with hairlines between them, a [`row`] for a single-line
+//! Forms: a [`group`] is a filled, rounded box with its title inside; a [`grid`] gives its fields
+//! equal columns by their [`Width`] class. A [`section`] is a group of rows, a [`row`] for a single-line
 //! control (its label and help on the left, the control at the end) and a [`stacked`] row for a
 //! multi-line one (label, help, then the well across the row). Settings is the reference.
 //!
 //! Type is fixed here: a row's label is `body_strong` (13/600), its help `label` (12, muted,
-//! up to four lines), a section's title `title` (15/600) and its description `body`, muted.
-//! A section's rows are a group with hairlines between the rows, its title over it and its notes
-//! under it: in Surfaces the group is a card; in Lines it is the rows alone, on the title's
-//! line, with no rule under the title. A switch or a select stays on its label's line
-//! ([`inline`]), never alone under it. The [`actions`] that end a form sit under its rows,
-//! parted by a gap, not a rule. A form is at most [`COLUMN_W`] wide, so a control stays near its
-//! label on a wide pane.
+//! up to four lines), a group's title `title` (15/600) and its description `body`, muted.
+//! A switch or a select stays on its label's line ([`inline`]), never alone under it. The
+//! actions that end a form go in [`super::action_bar`]. A form is at most [`COLUMN_W`] wide.
 
 use weft::{Align, Cx, El, Theme, col, el};
 
 use super::Size;
-use super::layout::divider;
-use super::part::frame;
 use super::text;
-use super::tokens::{Parts, Tokens, space};
+use super::tokens::{Tokens, color, space};
 
 /// The least width a row keeps for its words beside its control.
 pub const LABEL_MIN_W: f32 = 200.0;
@@ -160,21 +155,138 @@ pub fn actions<S: 'static>(key: &str, buttons: impl IntoIterator<Item = El<S>>) 
         )
 }
 
-/// Rows with a hairline between them, none above the first or below the last.
-pub fn rows<S: 'static>(cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<S>>) -> El<S> {
+/// Rows of a group, told apart by their own room, not by lines.
+pub fn rows<S: 'static>(_cx: &Cx, key: &str, rows: impl IntoIterator<Item = El<S>>) -> El<S> {
+    col().key(key).w_full().max_w(COLUMN_W).children(rows)
+}
+
+/// A grouped form: a filled, rounded box with its title inside (`title`, and `help` behind an
+/// icon beside it), then `body`, rows told apart by space. Keyed `<key>`.
+pub fn group<S: 'static>(
+    cx: &Cx,
+    key: &str,
+    title: &str,
+    help: Option<El<S>>,
+    body: impl IntoIterator<Item = El<S>>,
+) -> El<S> {
     let t = cx.theme();
-    let mut c = col().key(key).w_full().max_w(COLUMN_W);
-    for (i, r) in rows.into_iter().enumerate() {
-        if i > 0 {
-            c = c.child(divider(t));
+    let tk = Tokens::of(t);
+    let head = (!title.is_empty()).then(|| {
+        weft::row()
+            .w_full()
+            .gap(space::XS)
+            .align(Align::Center)
+            .child(text::title(t, title))
+            .children(help)
+    });
+    col()
+        .key(format!("{key}-group"))
+        .w_full()
+        .max_w(COLUMN_W)
+        .shrink(0.0)
+        .pad(tk.inset)
+        .gap(tk.block)
+        .radius(tk.radius.island)
+        .fill(color::group(t))
+        .children(head)
+        .children(body)
+}
+
+/// What a control's width follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Width {
+    /// A number, a verb, a switch: a quarter of the form.
+    Short,
+    /// A name, a select of sentences: half of the form.
+    Medium,
+    /// A URL, a pattern: the whole line.
+    Full,
+}
+
+impl Width {
+    /// The least px a control of the class is drawn in.
+    pub const fn min(self) -> f32 {
+        match self {
+            Width::Short => 96.0,
+            Width::Medium => 200.0,
+            Width::Full => 240.0,
         }
-        c = c.child(r);
     }
-    c
+}
+
+/// The rows the cells of a `width` px [`grid`] land in, each cell's width: four equal columns
+/// (two, then one, when a column would be narrower than a short control), a cell as many
+/// columns as its class needs, and the last cell of a line up to the grid's right edge.
+pub fn grid_rows(width: f32, gap: f32, cells: &[Width]) -> Vec<Vec<f32>> {
+    let columns: usize = [4, 2]
+        .into_iter()
+        .find(|&n| unit(width, gap, n) >= Width::Short.min())
+        .unwrap_or(1);
+    let unit = unit(width, gap, columns);
+    let span_w = |n: usize| unit * n as f32 + gap * (n - 1) as f32;
+    let mut lines: Vec<Vec<f32>> = Vec::new();
+    let mut used = columns;
+    for class in cells {
+        let mut span = match class {
+            Width::Short => 1,
+            Width::Medium => (columns / 2).max(1),
+            Width::Full => columns,
+        };
+        while span < columns && span_w(span) < class.min() {
+            span += 1;
+        }
+        if used + span > columns {
+            lines.push(Vec::new());
+            used = 0;
+        }
+        used += span;
+        if let Some(line) = lines.last_mut() {
+            line.push(span_w(span));
+        }
+    }
+    for line in &mut lines {
+        let taken: f32 = line.iter().sum::<f32>() + gap * line.len().saturating_sub(1) as f32;
+        if let Some(last) = line.last_mut() {
+            *last += (width - taken).max(0.0);
+        }
+    }
+    lines
+}
+
+fn unit(width: f32, gap: f32, columns: usize) -> f32 {
+    ((width - gap * (columns - 1) as f32) / columns as f32).floor()
+}
+
+/// Fields in equal columns, `width` px wide (the box they sit in): each cell is a labelled
+/// control ([`field`]) with the class that says how wide it is.
+pub fn grid<S: 'static>(cx: &Cx, width: f32, cells: Vec<(Width, El<S>)>) -> El<S> {
+    let tk = Tokens::of(cx.theme());
+    let classes: Vec<Width> = cells.iter().map(|c| c.0).collect();
+    let mut cells = cells.into_iter();
+    let mut out = col().w_full().gap(tk.block);
+    for line in grid_rows(width, tk.gap, &classes) {
+        let mut r = weft::row().w_full().gap(tk.gap).align(Align::Start);
+        for w in line {
+            if let Some((_, el)) = cells.next() {
+                r = r.child(el.w(w).shrink(0.0));
+            }
+        }
+        out = out.child(r);
+    }
+    out
+}
+
+/// What is wrong with a field, in red under it. Keyed `key`.
+pub fn error<S: 'static>(t: &Theme, key: &str, words: &str) -> El<S> {
+    text::label(t, words)
+        .key(key)
+        .color(t.colors.danger)
+        .role(weft::Role::Alert)
+        .max_lines(3)
 }
 
 /// A titled group of rows: `title`, a one-line `description` when there is one, then the rows in
-/// a group with hairlines between them. Its rows are keyed `<key>-rows`.
+/// a [`group`]. Its rows are keyed `<key>-rows`.
 pub fn section<S: 'static>(
     cx: &Cx,
     key: &str,
@@ -196,36 +308,18 @@ pub fn section_notes<'a, S: 'static>(
 ) -> El<S> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let mut head = col().w_full().gap(space::XXS).child(text::title(t, title));
-    if let Some(d) = description {
-        head = head.child(text::body(t, d).color(t.colors.text_muted));
-    }
-    // Surfaces: a card, its rows inset in it. Lines: the rows alone, on the title's line.
-    let inset = match tk.parts {
-        Parts::Lines => 0.0,
-        Parts::Surfaces => tk.inset,
-    };
-    let rows = rows(cx, &format!("{key}-rows"), body);
-    // Only a card is a group (`-group`, what the kit frames); Lines draws the rows alone.
-    let group = match tk.parts {
-        Parts::Lines => rows,
-        Parts::Surfaces => frame(
-            col()
-                .key(format!("{key}-group"))
-                .w_full()
-                .pad_xy(inset, 0.0)
-                .child(rows),
-            t,
-            None,
-        ),
-    };
+    let about = description.map(|d| text::body(t, d).color(t.colors.text_muted));
+    let inside = about
+        .into_iter()
+        .chain([rows(cx, &format!("{key}-rows"), body)]);
+    let group = group(cx, key, title, None, inside);
     let mut notes = notes.into_iter().peekable();
     let notes = notes.peek().is_some().then(|| {
         col()
             .key(format!("{key}-notes"))
             .w_full()
             .gap(space::XS)
-            .pad_xy(inset, 0.0)
+            .pad_xy(tk.inset, 0.0)
             .children(notes.map(|n| text::label(t, n).color(t.colors.text_muted).max_lines(6)))
     });
     col()
@@ -233,7 +327,6 @@ pub fn section_notes<'a, S: 'static>(
         .w_full()
         .max_w(COLUMN_W)
         .gap(tk.gap)
-        .child(head)
         .child(group)
         .children(notes)
 }
@@ -241,4 +334,32 @@ pub fn section_notes<'a, S: 'static>(
 /// Sections one under the other, a large gap between them.
 pub fn sections<S: 'static>(key: &str, parts: impl IntoIterator<Item = El<S>>) -> El<S> {
     col().key(key).w_full().gap(space::XL).children(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_field_of_a_grid_is_narrower_than_its_class_and_full_lines_end_together() {
+        use Width::{Full, Medium, Short};
+        let cells = [Short, Short, Medium, Full, Medium, Short];
+        let gap = 8.0;
+        for width in (240..=900).step_by(4) {
+            let width = width as f32;
+            let lines = grid_rows(width, gap, &cells);
+            let widths: Vec<f32> = lines.iter().flatten().copied().collect();
+            assert_eq!(widths.len(), cells.len());
+            for (w, class) in widths.iter().zip(cells) {
+                assert!(*w >= class.min(), "{class:?} is {w} px in {width}");
+            }
+            for line in &lines {
+                let end = line.iter().sum::<f32>() + gap * (line.len() - 1) as f32;
+                assert!(
+                    (end - width).abs() < 0.5,
+                    "{line:?} ends at {end} of {width}"
+                );
+            }
+        }
+    }
 }

@@ -27,6 +27,8 @@ pub(super) fn tab_strip(app: &App, cx: &Cx) -> El<App> {
         .gap(space::XS)
         .align(Align::Center);
     let mut last_group: Option<&str> = None;
+    // The tab drawn just before, if a tab (not a group's chip) was: whether it is the active one.
+    let mut before: Option<bool> = None;
     for (at, tab) in r.tabs.iter().enumerate() {
         let group = tab
             .group
@@ -36,11 +38,16 @@ pub(super) fn tab_strip(app: &App, cx: &Cx) -> El<App> {
             && last_group != Some(g.id.as_str())
         {
             tabs = tabs.child(group_chip(app, g, cx));
+            before = None;
         }
         last_group = group.map(|g| g.id.as_str());
         if group.is_some_and(|g| g.collapsed) && at != r.active {
             continue;
         }
+        if let Some(prev) = before {
+            tabs = tabs.child(ui::tab_divider(t, prev || at == r.active));
+        }
+        before = Some(at == r.active);
         tabs = tabs.child(tab_pill_el(app, at, tab, many, cx));
     }
     let sc = &r.strip;

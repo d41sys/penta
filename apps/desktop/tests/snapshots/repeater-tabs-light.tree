@@ -68,7 +68,7 @@ generic #shell @0,0,1512,949
        generic #repeater-tab-strip @0,82,1512,41
         tablist @0,82,1512,40 lb="Repeater tabs"
          generic #repeater-tab-scroll @16,82,1480,40 sc=0,0,0,0 end
-          generic @16,82,413.18,40
+          generic @16,82,423.18,40
            tab #repeater-tab-rep-1 @16,82,123.25,40 lb="Request 1" tip="Double-click to rename; right-click for tab actions"
             text @16,94,22.25,16 t="GET"
             generic @46.25,94,57,16
@@ -77,21 +77,23 @@ generic #shell @0,0,1512,949
               text #"tab-ink:Request 1" @47.15,94,55.21,16 t="Request 1"
             button #repeater-tab-rep-1-close @111.25,90,24,24 lb="Close Request 1" tab
              image @117.25,96,12,12 deco
-           tab #repeater-tab-rep-2 @143.25,82,144.67,40 lb="Request 2" tip="Double-click to rename; right-click for tab actions"
-            text @155.25,94,29.67,16 t="POST"
-            generic @192.93,94,59,16
-             generic @193.98,94,56.89,16
-              text @193.98,94,56.89,16 t="Request 2"
-              text #"tab-ink:Request 2" @193.98,94,56.89,16 t="Request 2"
-            button #repeater-tab-rep-2-close @259.93,90,24,24 lb="Close Request 2" tab
-             image @265.93,96,12,12 deco
-           tab #repeater-tab-rep-3 @291.93,82,137.25,40 lb="Request 3" tab tip="Double-click to rename; right-click for tab actions"
-            generic #repeater-tab-rep-3:underline @291.93,120,137.25,2
-            text @303.93,94,22.25,16 t="GET"
-            generic @334.18,94,59,16
-             text @334.45,94,58.46,16 t="Request 3"
-            button #repeater-tab-rep-3-close @401.18,90,24,24 lb="Close Request 3" tab
-             image @407.18,96,12,12 deco
+           generic @143.25,94,1,16
+           tab #repeater-tab-rep-2 @148.25,82,144.67,40 lb="Request 2" tip="Double-click to rename; right-click for tab actions"
+            text @160.25,94,29.67,16 t="POST"
+            generic @197.93,94,59,16
+             generic @198.98,94,56.89,16
+              text @198.98,94,56.89,16 t="Request 2"
+              text #"tab-ink:Request 2" @198.98,94,56.89,16 t="Request 2"
+            button #repeater-tab-rep-2-close @264.93,90,24,24 lb="Close Request 2" tab
+             image @270.93,96,12,12 deco
+           generic @296.93,94,1,16
+           tab #repeater-tab-rep-3 @301.93,82,137.25,40 lb="Request 3" tab tip="Double-click to rename; right-click for tab actions"
+            generic #repeater-tab-rep-3:underline @301.93,120,137.25,2
+            text @313.93,94,22.25,16 t="GET"
+            generic @344.18,94,59,16
+             text @344.45,94,58.46,16 t="Request 3"
+            button #repeater-tab-rep-3-close @411.18,90,24,24 lb="Close Request 3" tab
+             image @417.18,96,12,12 deco
         generic #repeater-tab-strip-rule @0,122,1512,1
        toolbar #repeater-toolbar @0,123,1512,48
         generic #repeater-target @16,131,200,32 tip="Origin a request line with a path is sent to"
@@ -123,20 +125,21 @@ generic #shell @0,0,1512,949
           generic #repeater-request @0,171,755.5,756
            generic #repeater-request-strip @0,171,755.5,40
             heading @16,182,51.85,18 t="Request"
-            generic @75.85,191,3.45,0
-            generic #repeater-request-facts @87.3,191,345.2,0 tip=""
-            radiogroup #repeater-request-mode @440.5,175,259,32 lb="Request view"
-             radio #repeater-request-mode:0 @444.5,179,65,24 lb="Pretty" ck=false tab
-              text @458.75,183,36.49,16 t="Pretty"
-             radio #repeater-request-mode:1 @510.5,179,79,24 lb="Headers" ck=false tab
-              text @524.62,183,50.76,16 t="Headers"
-             radio #repeater-request-mode:2 @590.5,179,53,24 lb="Raw" ck tab
-              generic #repeater-request-mode:pill:2 @590.5,179,53,24
-              text @603.76,183,26.48,16 t="Raw"
-             radio #repeater-request-mode:3 @644.5,179,51,24 lb="Hex" ck=false tab
-              text @658.29,183,23.41,16 t="Hex"
-            button #repeater-request-copy @707.5,175,32,32 lb="Copy request" tab tip="Copy request"
-             image @716.5,184,14,14 deco
+            generic @75.85,191,3.53,0
+            generic #repeater-request-facts @87.38,191,353.12,0 tip=""
+            generic @448.5,175,259,32
+             radiogroup #repeater-request-mode @448.5,175,259,32 lb="Request view"
+              radio #repeater-request-mode:0 @452.5,179,65,24 lb="Pretty" ck=false tab
+               text @466.75,183,36.49,16 t="Pretty"
+              radio #repeater-request-mode:1 @518.5,179,79,24 lb="Headers" ck=false tab
+               text @532.62,183,50.76,16 t="Headers"
+              radio #repeater-request-mode:2 @598.5,179,53,24 lb="Raw" ck tab
+               generic #repeater-request-mode:pill:2 @598.5,179,53,24
+               text @611.76,183,26.48,16 t="Raw"
+              radio #repeater-request-mode:3 @652.5,179,51,24 lb="Hex" ck=false tab
+               text @666.29,183,23.41,16 t="Hex"
+            button #repeater-request-copy @715.5,175,32,32 lb="Copy request" tab tip="Copy request"
+             image @724.5,184,14,14 deco
            generic #repeater-request-body @0,211,755.5,716
             generic @0,211,755.5,1
             textbox #repeater-request-edit:area @0,212,755.5,715 lb="Request text" v="GET /admin HTTP/1.1\nHost: blocked.example\n\n" sel=[43,43] caret=43 multi tab sc=0,0,0,0 end
@@ -144,20 +147,21 @@ generic #shell @0,0,1512,949
           generic #repeater-response @756.5,171,755.5,756
            generic #repeater-response-strip @756.5,171,755.5,40
             heading @772.5,182,61.77,18 t="Response"
-            generic @842.27,191,3.35,0
-            generic #repeater-response-facts @853.62,191,335.38,0 tip=""
-            radiogroup #repeater-response-mode @1197,175,259,32 lb="Response view"
-             radio #repeater-response-mode:0 @1201,179,65,24 lb="Pretty" ck tab
-              generic #repeater-response-mode:pill:0 @1201,179,65,24
-              text @1214.09,183,38.82,16 t="Pretty"
-             radio #repeater-response-mode:1 @1267,179,79,24 lb="Headers" ck=false tab
-              text @1281.12,183,50.76,16 t="Headers"
-             radio #repeater-response-mode:2 @1347,179,53,24 lb="Raw" ck=false tab
-              text @1360.91,183,25.19,16 t="Raw"
-             radio #repeater-response-mode:3 @1401,179,51,24 lb="Hex" ck=false tab
-              text @1414.79,183,23.41,16 t="Hex"
-            button #repeater-response-wrap @1464,175,32,32 lb="Wrap lines" ck=false tab tip="Wrap lines"
-             image @1473,184,14,14 deco
+            generic @842.27,191,3.43,0
+            generic #repeater-response-facts @853.7,191,343.3,0 tip=""
+            generic @1205,175,259,32
+             radiogroup #repeater-response-mode @1205,175,259,32 lb="Response view"
+              radio #repeater-response-mode:0 @1209,179,65,24 lb="Pretty" ck tab
+               generic #repeater-response-mode:pill:0 @1209,179,65,24
+               text @1222.09,183,38.82,16 t="Pretty"
+              radio #repeater-response-mode:1 @1275,179,79,24 lb="Headers" ck=false tab
+               text @1289.12,183,50.76,16 t="Headers"
+              radio #repeater-response-mode:2 @1355,179,53,24 lb="Raw" ck=false tab
+               text @1368.91,183,25.19,16 t="Raw"
+              radio #repeater-response-mode:3 @1409,179,51,24 lb="Hex" ck=false tab
+               text @1422.79,183,23.41,16 t="Hex"
+            button #repeater-response-wrap @1472,175,32,32 lb="Wrap lines" ck=false tab tip="Wrap lines"
+             image @1481,184,14,14 deco
            generic #repeater-response-body @756.5,211,755.5,716
             generic @756.5,211,755.5,1
             generic #repeater-response-view @756.5,212,755.5,715
