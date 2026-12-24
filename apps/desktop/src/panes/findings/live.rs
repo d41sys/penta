@@ -716,3 +716,31 @@ fn saving_over_a_report_that_exists_asks_first() {
     assert!(!w.on_screen("findings-overwrite-dialog"));
     assert_ne!(std::fs::read_to_string(&path).unwrap(), "old report");
 }
+
+#[test]
+fn coverage_is_recorded_only_with_a_note() {
+    let mut w = window(|_| {});
+    w.press("findings-tabs:3");
+    w.rt.update(|app, _| app.findings.cov_surface = "/api/orders".into());
+    w.settle();
+    for note in ["", "   "] {
+        w.rt.update(|app, _| app.findings.cov_reason = note.into());
+        w.settle();
+        // Record is disabled; Enter in the note says what is missing.
+        w.rt.press_key("findings-cov-record");
+        w.settle();
+        assert!(
+            w.rt.state().toasts.shown().is_empty(),
+            "Record did something"
+        );
+        w.rt.update(|app, _| coverage::add_coverage(app));
+        w.settle();
+        assert!(w.f().coverage.is_empty(), "{note:?} was stored");
+        w.rt.update(|app, _| app.toasts = crate::ToastQueue::default());
+    }
+    w.rt.update(|app, _| app.findings.cov_reason = "Two tenants, 403 each".into());
+    w.settle();
+    w.press("findings-cov-record");
+    assert_eq!(w.f().coverage.len(), 1);
+    assert_eq!(w.f().coverage[0].reason, "Two tenants, 403 each");
+}

@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::events::{Actor, EventKind, WorkspaceEvent};
-use crate::fingerprint::compute_finding_fingerprint;
 use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus,
@@ -31,8 +30,8 @@ mod traffic_filter;
 mod traffic_query;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
-    TrafficSort, TrafficSortColumn,
+    CUT_BODY_REASON, MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult,
+    TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
 };
 mod organizer;
 pub use organizer::{
@@ -49,6 +48,7 @@ pub use retest::{
     VerdictBy, given_by_words,
 };
 mod review;
+mod run_history;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
@@ -59,6 +59,7 @@ pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
     finding_is_open, finding_is_resolved,
 };
+pub use run_history::{HiddenTurns, RUN_HISTORY_TURN_WINDOW, RunHistoryHit, RunHistoryKind};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -1207,12 +1208,38 @@ pub struct IntegrityReport {
 }
 
 /// Serialized SQLite WAL ledger for a single Penta workspace.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkspaceStore {
     conn: Arc<Mutex<Connection>>,
+    /// Reads a stored body whole, for searches past the indexed start of one.
+    body_reader: Option<BodyReader>,
+    /// What reading bodies answered, by query and exchange.
+    body_verdicts: BodyVerdicts,
+}
+
+/// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
+type BodyVerdicts = Arc<Mutex<HashMap<(u64, i64), (u64, Option<bool>)>>>;
+
+/// Given a stored body's blob hash and its `Content-Encoding`: the whole decoded body, or
+/// `None` when it cannot be read to its last byte.
+pub type BodyReader = Arc<dyn Fn(&str, Option<&str>) -> Option<Vec<u8>> + Send + Sync>;
+
+impl std::fmt::Debug for WorkspaceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceStore").finish_non_exhaustive()
+    }
 }
 
 impl WorkspaceStore {
+    /// Search and filter expressions read whole bodies through `reader`; without one, an
+    /// exchange whose indexed text is only the start of a body is counted as unread.
+    #[must_use]
+    pub fn with_body_reader(mut self, reader: BodyReader) -> Self {
+        self.body_reader = Some(reader);
+        self.body_verdicts = BodyVerdicts::default();
+        self
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         #[cfg(unix)]
@@ -1242,6 +1269,8 @@ impl WorkspaceStore {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         })
     }
 
@@ -1250,6 +1279,8 @@ impl WorkspaceStore {
     pub fn peek_kv(path: impl AsRef<Path>, key: &str) -> Result<Option<String>, StoreError> {
         Self {
             conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         }
         .get_kv(key)
     }
@@ -1299,6 +1330,8 @@ impl WorkspaceStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
         })
     }
 
@@ -1666,6 +1699,40 @@ impl WorkspaceStore {
         }
     }
 
+    /// The newest exchange in which the target itself answered a GET of exactly
+    /// `scheme://host:port` + `path` (with its query) with 200:
+    /// one Penta's proxy, crawler, Repeater or agent sent, not an imported one, and not one a
+    /// rewrite rule or the operator changed on the way.
+    pub fn newest_page_as_sent(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+    ) -> Result<Option<TrafficRecord>, StoreError> {
+        // A row names its port, but one without a port means the scheme's own.
+        let with_port = format!("{host}:{port}");
+        let bare = match (scheme, port) {
+            ("http", 80) | ("https", 443) => host,
+            _ => &with_port,
+        };
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing
+             FROM traffic_exchanges
+             WHERE host IN (?1, ?2) AND status_code = 200 AND path = ?3 AND scheme = ?4
+               AND method = 'GET' AND edited = 0
+               AND tool IN ('proxy', 'crawler', 'repeater', 'agent')
+             ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![with_port, bare, path, scheme], map_traffic_row)?;
+        rows.next().transpose().map_err(StoreError::from)
+    }
+
     /// Full-text search across HTTP traffic (URLs, headers, request & response bodies) using SQLite FTS5.
     pub fn search_traffic_fts(
         &self,
@@ -1992,24 +2059,14 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// Atomically deduplicate and persist a finding inside a `BEGIN IMMEDIATE` transaction.
-    ///
-    /// Computes the canonical deduplication fingerprint from `(vuln_class, asset_id, endpoint)`
-    /// via [`compute_finding_fingerprint`] and delegates to
-    /// [`Self::upsert_finding_dedup_with_fingerprint`].
-    ///
-    /// Returns `(finding_id, was_deduplicated)`.
-    pub fn upsert_finding_dedup(
-        &self,
-        finding: &FindingRecord,
-    ) -> Result<(String, bool), StoreError> {
-        let asset = finding.asset_id.as_deref().unwrap_or("");
-        let endpoint = finding
-            .asset_id
-            .as_deref()
-            .unwrap_or(finding.title.as_str());
-        let fp = compute_finding_fingerprint(&finding.vuln_class, asset, endpoint);
-        self.upsert_finding_dedup_with_fingerprint(finding, &fp)
+    /// Whether the proof gate alone dismissed the finding: a proof of it did not hold, and
+    /// nobody has judged it since.
+    pub fn dismissed_by_gate(&self, finding_id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        is_dismissed_by_gate(&conn, finding_id)
     }
 
     /// Atomically deduplicate and persist a finding using an explicit canonical `fingerprint`
@@ -2019,7 +2076,8 @@ impl WorkspaceStore {
     /// parent finding row exists, mutable fields on the existing finding are merged in place
     /// (elevating severity/status when higher and updating `summary`, `poc_script`, `traffic_id`,
     /// and triage `updated_at_ms`) without wiping `fingerprint` or creating a duplicate row,
-    /// returning `(existing_id, true)`.
+    /// returning `(existing_id, true)`. One only the proof gate dismissed is reopened with the
+    /// new report's text instead, keeping why it was dismissed as its note.
     ///
     /// Otherwise inserts (or updates by primary key) the finding, records `fingerprint` in
     /// `finding_triage` when non-empty, and returns `(finding.id.clone(), false)`.
@@ -2043,16 +2101,26 @@ impl WorkspaceStore {
         if !fp.is_empty() {
             let existing: Option<FindingRecord> = tx
                 .query_row(
-                    "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
-                     FROM finding_triage ft
-                     JOIN findings f ON f.id = ft.finding_id
-                     WHERE ft.fingerprint = ?1
-                     LIMIT 1",
+                    &format!(
+                        "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
+                         FROM finding_triage ft
+                         JOIN findings f ON f.id = ft.finding_id
+                         WHERE ft.fingerprint = ?1
+                         ORDER BY {DISMISSED_BY_GATE}, f.created_at_ms, f.id
+                         LIMIT 1"
+                    ),
                     params![fp],
                     map_finding_row,
                 )
                 .optional()?;
 
+            if let Some(cur) = &existing
+                && is_dismissed_by_gate(&tx, &cur.id)?
+            {
+                reopen_dismissed(&tx, &cur.id, finding)?;
+                tx.commit()?;
+                return Ok((cur.id.clone(), true));
+            }
             if let Some(cur) = existing {
                 let merged_severity =
                     if severity_rank(&finding.severity) > severity_rank(&cur.severity) {
@@ -3119,6 +3187,8 @@ impl WorkspaceStore {
         Ok(out)
     }
 
+    /// The finding with this fingerprint. One the proof gate dismissed comes last: a failed
+    /// proof of an open finding is stored beside it under the same fingerprint.
     pub fn find_finding_by_fingerprint(&self, fp: &str) -> Result<Option<String>, StoreError> {
         let conn = self
             .conn
@@ -3126,7 +3196,13 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = conn
             .query_row(
-                "SELECT finding_id FROM finding_triage WHERE fingerprint = ?1 LIMIT 1",
+                &format!(
+                    "SELECT ft.finding_id FROM finding_triage ft
+                     LEFT JOIN findings f ON f.id = ft.finding_id
+                     WHERE ft.fingerprint = ?1
+                     ORDER BY COALESCE({DISMISSED_BY_GATE}, 0), f.created_at_ms, ft.finding_id
+                     LIMIT 1"
+                ),
                 params![fp],
                 |row| row.get::<_, String>(0),
             )
@@ -5631,6 +5707,54 @@ fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBina
     })
 }
 
+/// SQL for a finding `f` with triage row `ft` that the proof gate dismissed and nobody has
+/// judged since. Only the gate writes the status `dismissed`.
+const DISMISSED_BY_GATE: &str =
+    "(f.status = 'dismissed' AND f.lane = 'refuted' AND ft.triage_status = 'pending')";
+
+fn is_dismissed_by_gate(conn: &Connection, finding_id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM findings f JOIN finding_triage ft ON ft.finding_id = f.id
+             WHERE f.id = ?1 AND {DISMISSED_BY_GATE})"
+        ),
+        params![finding_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Make the dismissed finding `id` the one `report` tells of. The CVSS vector of the failed proof
+/// goes, since the report brings its own severity.
+fn reopen_dismissed(conn: &Connection, id: &str, report: &FindingRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE findings SET title = ?2, severity = ?3, status = ?4, lane = 'candidate',
+             asset_id = COALESCE(?5, asset_id), traffic_id = COALESCE(?6, traffic_id),
+             summary = ?7, poc_script = ?8
+         WHERE id = ?1",
+        params![
+            id,
+            report.title,
+            report.severity,
+            report.status,
+            report.asset_id,
+            report.traffic_id,
+            report.summary,
+            report.poc_script,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE finding_triage SET updated_at_ms = ?2, poe_level = 'L1',
+             verification_note = 'Reported again after a proof did not hold. ' || verification_note
+         WHERE finding_id = ?1",
+        params![id, report.created_at_ms.max(current_epoch_ms())],
+    )?;
+    conn.execute(
+        "DELETE FROM finding_cvss4 WHERE finding_id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
 fn finding_status_rank(status: &str) -> u8 {
     match status.trim().to_ascii_lowercase().as_str() {
         "verified" => 3,
@@ -5946,15 +6070,21 @@ fn truncate_fts_body(body: &str, max_bytes: usize) -> &str {
 /// input bytes to `MAX_FTS_QUERY_BYTES` on a UTF-8 char boundary, and caps token count to
 /// `MAX_FTS_QUERY_TOKENS` so punctuation or oversized token floods never DoS SQLite FTS5.
 fn sanitize_fts5_query(raw: &str) -> String {
-    let bounded = truncate_fts_body(raw.trim(), MAX_FTS_QUERY_BYTES);
-    let cleaned = bounded.replace('\0', "");
-    let tokens: Vec<String> = cleaned
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .take(MAX_FTS_QUERY_TOKENS)
-        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+    let quoted: Vec<String> = search_terms(raw)
+        .iter()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect();
-    tokens.join(" ")
+    quoted.join(" ")
+}
+
+/// The words of a search, without NUL bytes and within the byte and count limits above.
+fn search_terms(raw: &str) -> Vec<String> {
+    truncate_fts_body(raw.trim(), MAX_FTS_QUERY_BYTES)
+        .replace('\0', "")
+        .split_whitespace()
+        .take(MAX_FTS_QUERY_TOKENS)
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]

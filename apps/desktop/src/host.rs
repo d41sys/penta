@@ -182,6 +182,7 @@ impl Host {
         // Bodies deleted traffic left behind (kept while just written, or a removal the last
         // session did not finish) go now; one that fails stays for the next deletion or clean-up.
         let _ = store.finish_blob_removals(&blobs);
+        let store = store.with_body_reader(proxy::encoding::stored_body_reader(blobs.clone()));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("penta-weft")
@@ -584,6 +585,7 @@ impl Host {
                     connection: settings.connection.as_deref(),
                     // A recorded row names credentials by handle.
                     vault_broker: Some(&vault),
+                    typed_target: true,
                     ..ReplayOptions::default()
                 },
                 settings.redirect,

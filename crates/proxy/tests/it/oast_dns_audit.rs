@@ -53,7 +53,7 @@ async fn start_app(dns: SocketAddr) -> Result<SocketAddr, Box<dyn std::error::Er
                     let query = req.uri().query().unwrap_or_default().to_string();
                     match req.uri().path() {
                         // Fetches the URL it is given (the response is not shown).
-                        "/fetch" => {
+                        "/fetch" | "/fetch/again" => {
                             if let Some(host) = url::Url::parse(&param(&query, "url"))
                                 .ok()
                                 .and_then(|u| u.host_str().map(str::to_string))
@@ -130,6 +130,10 @@ async fn dns_lookups_confirm_blind_ssrf_and_command_injection() -> TestResult {
         get(format!(
             "http://{addr}/fetch?url=https%3A%2F%2Fexample.com%2F"
         )),
+        // The same input with the same value on another endpoint is its own issue.
+        get(format!(
+            "http://{addr}/fetch/again?url=https%3A%2F%2Fexample.com%2F"
+        )),
         get(format!("http://{addr}/ping?host=example.com")),
         get(format!("http://{addr}/safe?name=ann")),
     ];
@@ -148,6 +152,7 @@ async fn dns_lookups_confirm_blind_ssrf_and_command_injection() -> TestResult {
         found,
         [
             ("/fetch".to_string(), "url", CheckId::OutOfBand),
+            ("/fetch/again".to_string(), "url", CheckId::OutOfBand),
             ("/ping".to_string(), "host", CheckId::CommandInjection),
         ]
     );

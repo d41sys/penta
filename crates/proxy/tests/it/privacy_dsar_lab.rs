@@ -119,7 +119,8 @@ async fn dsar_verifier_detects_retained_cache_pii_and_passes_after_purge() -> Te
         assert!(!ev_json.contains(canary_phone));
     }
 
-    // 3. Explicitly purge the secondary cache, then re-verify with run_pre_check: false -> Erased
+    // 3. Explicitly purge the secondary cache, then re-verify with run_pre_check: false. Nothing
+    //    is retained, but the marker was not seen before, so erasure is not claimed.
     let purge_resp = replay_request(
         &ReplayRequest {
             method: "POST".to_string(),
@@ -141,7 +142,7 @@ async fn dsar_verifier_detects_retained_cache_pii_and_passes_after_purge() -> Te
     };
     let post_purge_report =
         verify_dsar_erasure(&post_purge_cfg, &policy, &store, None, Some(&bus)).await?;
-    assert_eq!(post_purge_report.verdict, DsarVerdict::Erased);
+    assert_eq!(post_purge_report.verdict, DsarVerdict::Unconfirmed);
     assert!(post_purge_report.retained_locations.is_empty());
     assert!(
         post_purge_report

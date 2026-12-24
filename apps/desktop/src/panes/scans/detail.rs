@@ -1,15 +1,18 @@
 //! The selected scan: a summary row with its controls, the progress line, then Issues (with
 //! the chosen issue's evidence and proof exchange), Requests and Log.
 
+use std::rc::Rc;
+
 use proxy::active::{AuditIssue, Confidence};
 use proxy::api_scan::EndpointFinding;
+use proxy::scan_report::UntestedReason;
 use weft::kit::{Banner, ContextMenu, MenuOption, ProgressBar, Tone};
-use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
+use weft::{Act, Align, Builtin, ContextEvent, Cx, El, ScrollState, col, list, row};
 
 use super::model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSummary,
-    SelectedFinding, evidence_snippets, format_param_location, issue_total, progress_fraction,
-    severity_name_from_api, state_tone,
+    SelectedFinding, evidence_snippets, format_param_location, insertion_kind_label, issue_total,
+    progress_fraction, severity_name_from_api, state_tone, untested_label,
 };
 use crate::App;
 use crate::panes::editor::pair::{Half, Pair, Which};
@@ -477,7 +480,7 @@ fn scan_part(
 
     let table_w = width;
     let body = match s.detail_tab {
-        DetailTab::Overview => issues_view(app, cx, detail, table_w),
+        DetailTab::Overview => issues_view(cx, detail, table_w),
         DetailTab::Discovered => requests_view(cx, requests, table_w),
         DetailTab::Log => log_view(cx, detail),
     };
@@ -542,16 +545,16 @@ fn rename_bar(cx: &Cx, draft: &str) -> El<App> {
         )
 }
 
-/// The Issues tab: the scan's issues and endpoint findings on the shared table.
-fn issues_view(app: &App, cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> {
+/// The Issues tab: the scan's issues and endpoint findings, then the inputs it did not test.
+fn issues_view(cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) -> El<App> {
     let t = cx.theme();
-    let s = &app.scans;
-    let issues: &[AuditIssue] = detail.map_or(&[], |d| d.issues.as_slice());
-    let endpoints: &[EndpointFinding] = detail.map_or(&[], |d| d.endpoint_findings.as_slice());
-    if detail.is_none() {
+    let Some(detail) = detail else {
         return ui::loading_state(cx, "scans-issues-loading", "Reading the scan…");
-    }
-    if issues.is_empty() && endpoints.is_empty() {
+    };
+    if detail.issues.is_empty()
+        && detail.endpoint_findings.is_empty()
+        && detail.untested.total() == 0
+    {
         return ui::empty_state(
             cx,
             "scans-issues-empty",
@@ -561,69 +564,238 @@ fn issues_view(app: &App, cx: &Cx, detail: Option<&ScanTaskDetail>, width: f32) 
         );
     }
 
+    let row_h = grid::Ink::of(t).row_h;
+    let lines: Rc<[Line]> = lines_of(detail).into();
+    let count = lines.len();
+    // Each table's head stays over its own rows.
+    let heads: Vec<usize> = (0..count)
+        .filter(|&i| matches!(lines[i], Line::IssuesHead | Line::UntestedHead))
+        .collect();
+    let fade_from = if heads.is_empty() { 0.0 } else { row_h };
+    let keys = Rc::clone(&lines);
+    let table = list(
+        ISSUES_LIST,
+        count,
+        move |i| keys[i].key(),
+        move |app: &App, cx: &Cx, i| match app.scans.detail.as_ref() {
+            Some(detail) => line_view(app, cx, detail, lines[i], width),
+            None => col(),
+        },
+    )
+    .estimate(move |_| row_h)
+    .sticky_header_rows(heads.len(), move |k| heads[k])
+    .w_full()
+    .h_full()
+    .scroll()
+    .hide_bar_x()
+    .hide_bar_y()
+    .on_scroll_with(|_: &mut App, act: &mut Act, st: ScrollState| {
+        if !ui::track(ISSUES_LIST, &st) {
+            act.view_unchanged();
+        }
+    });
+    col()
+        .key("scans-issues-table")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(table)
+        .children(ui::fades_over(
+            cx,
+            ISSUES_LIST,
+            ui::Surface::Island,
+            fade_from,
+        ))
+}
+
+const ISSUES_LIST: &str = "scans-issues-list";
+
+/// A line of the Issues tab: the scan's issues, then what it did not test, by reason. A place
+/// is an index in the task's detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    IssuesHead,
+    Issue(usize),
+    Endpoint(usize),
+    NoIssues,
+    UntestedTitle,
+    UntestedHead,
+    Reason(UntestedReason),
+    Untested(usize),
+    /// How many inputs of the reason above the list does not hold.
+    Unlisted(UntestedReason, usize),
+}
+
+impl Line {
+    fn key(self) -> String {
+        match self {
+            Line::IssuesHead => "scans-issues-head".to_string(),
+            Line::Issue(at) => format!("scans-issue-{at}"),
+            Line::Endpoint(at) => format!("scans-ep-finding-{at}"),
+            Line::NoIssues => "scans-issues-none".to_string(),
+            Line::UntestedTitle => "scans-untested-title".to_string(),
+            Line::UntestedHead => "scans-untested-head".to_string(),
+            Line::Reason(reason) => format!("scans-untested-{reason:?}"),
+            Line::Untested(at) => format!("scans-untested-{at}"),
+            Line::Unlisted(reason, _) => format!("scans-untested-more-{reason:?}"),
+        }
+    }
+}
+
+fn lines_of(detail: &ScanTaskDetail) -> Vec<Line> {
+    let (issues, endpoints) = (detail.issues.len(), detail.endpoint_findings.len());
+    let mut lines = Vec::new();
+    if issues + endpoints == 0 {
+        lines.push(Line::NoIssues);
+    } else {
+        lines.push(Line::IssuesHead);
+        lines.extend((0..issues).map(Line::Issue));
+        lines.extend((0..endpoints).map(Line::Endpoint));
+    }
+    let untested = &detail.untested;
+    if untested.total() == 0 {
+        return lines;
+    }
+    lines.extend([Line::UntestedTitle, Line::UntestedHead]);
+    for reason in UntestedReason::ALL {
+        let count = untested.count(reason);
+        if count == 0 {
+            continue;
+        }
+        lines.push(Line::Reason(reason));
+        let before = lines.len();
+        lines.extend(
+            untested
+                .listed()
+                .iter()
+                .enumerate()
+                .filter(|(_, input)| input.reason == reason)
+                .map(|(at, _)| Line::Untested(at)),
+        );
+        let unlisted = count - (lines.len() - before);
+        if unlisted > 0 {
+            lines.push(Line::Unlisted(reason, unlisted));
+        }
+    }
+    lines
+}
+
+const ISSUE_COLS: [grid::Col; 4] = [
+    grid::Col::text("Severity", 96.0),
+    grid::Col::fill("Issue", 180.0),
+    grid::Col::text("Confidence", 120.0).drops(1),
+    grid::Col::fill("Where", 200.0),
+];
+
+const UNTESTED_COLS: [grid::Col; 3] = [
+    grid::Col::fill("Input", 120.0),
+    grid::Col::text("Kind", 72.0),
+    grid::Col::fill("Request", 160.0),
+];
+
+fn line_view(app: &App, cx: &Cx, detail: &ScanTaskDetail, line: Line, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
     let ink = grid::Ink::of(t);
-    let cols = [
-        grid::Col::text("Severity", 96.0),
-        grid::Col::fill("Issue", 180.0),
-        grid::Col::text("Confidence", 120.0).drops(1),
-        grid::Col::fill("Where", 200.0),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
-
-    let sev_color = |sev: &str| match sev.to_ascii_lowercase().as_str() {
-        "critical" | "high" => t.colors.danger,
-        "medium" => t.colors.warning,
-        _ => ink.body,
+    let issues = || grid::Table::new(&ink, &ISSUE_COLS).fit(width);
+    let untested = || grid::Table::new(&ink, &UNTESTED_COLS).fit(width);
+    let severity = |sev: &str| {
+        let color = match sev.to_ascii_lowercase().as_str() {
+            "critical" | "high" => t.colors.danger,
+            "medium" => t.colors.warning,
+            _ => ink.body,
+        };
+        grid::words(&ink, ui::text::capitalize(sev), color)
     };
-
-    let mut rows = Vec::new();
-    for (idx, issue) in issues.iter().enumerate() {
-        let sel = SelectedFinding::AuditIssue(idx);
-        let proof = issue.traffic_ids.first().copied();
-        let cells = [
-            grid::words(
-                &ink,
-                ui::text::capitalize(&issue.severity),
-                sev_color(&issue.severity),
-            ),
-            grid::words(&ink, issue.title.clone(), ink.body),
-            grid::words(&ink, confidence_label(issue.confidence), ink.body),
-            grid::mono(
-                &ink,
-                format!(
-                    "{} {} ({})",
-                    issue.method, issue.url, issue.insertion_point.name
+    let selected = |sel| app.scans.selected_finding == Some(sel);
+    match line {
+        Line::IssuesHead => issues().head(),
+        Line::Issue(at) => {
+            let Some(issue) = detail.issues.get(at) else {
+                return col();
+            };
+            let sel = SelectedFinding::AuditIssue(at);
+            let proof = issue.proof();
+            let cells = [
+                severity(&issue.severity),
+                grid::words(&ink, issue.title.clone(), ink.body),
+                grid::words(&ink, confidence_label(issue.confidence), ink.body),
+                grid::mono(
+                    &ink,
+                    format!(
+                        "{} {} ({})",
+                        issue.method, issue.url, issue.insertion_point.name
+                    ),
+                    ink.muted,
                 ),
-                ink.muted,
+            ];
+            let row = issues()
+                .row(selected(sel), cells.into_iter().map(Some))
+                .on_press(move |app: &mut App| select_finding(app, sel, proof));
+            row_menu(row, &issue.method, &issue.url, proof)
+        }
+        Line::Endpoint(at) => {
+            let Some(finding) = detail.endpoint_findings.get(at) else {
+                return col();
+            };
+            let sel = SelectedFinding::EndpointFinding(at);
+            let proof = finding.traffic_id;
+            let cells = [
+                severity(&severity_name_from_api(finding.severity)),
+                grid::words(&ink, finding.title.clone(), ink.body),
+                grid::words(&ink, finding.category.clone(), ink.body),
+                grid::mono(
+                    &ink,
+                    format!("{} {}", finding.method, finding.url),
+                    ink.muted,
+                ),
+            ];
+            let row = issues()
+                .row(selected(sel), cells.into_iter().map(Some))
+                .on_press(move |app: &mut App| select_finding(app, sel, proof));
+            row_menu(row, &finding.method, &finding.url, proof)
+        }
+        Line::NoIssues => grid::note(cx, "No issues found."),
+        Line::UntestedTitle => ui::section_header(
+            cx,
+            "scans-untested-title-strip",
+            &format!("Not tested {}", detail.untested.total()),
+            std::iter::empty::<El<App>>(),
+        ),
+        Line::UntestedHead => untested().head(),
+        Line::Reason(reason) => row()
+            .w_full()
+            .shrink(0.0)
+            .h(tk.row_h)
+            .pad_xy(tk.inset, 0.0)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(role::label(t, untested_label(reason)))
+            .child(
+                role::label(t, detail.untested.count(reason).to_string())
+                    .color(t.colors.text_muted),
             ),
-        ];
-        let row = table
-            .row(s.selected_finding == Some(sel), cells.into_iter().map(Some))
-            .key(format!("scans-issue-{idx}"))
-            .on_press(move |app: &mut App| select_finding(app, sel, proof));
-        rows.push(row_menu(row, &issue.method, &issue.url, proof));
+        Line::Untested(at) => {
+            let Some(left) = detail.untested.listed().get(at) else {
+                return col();
+            };
+            let (name, kind) = match &left.input {
+                Some((kind, name)) => (
+                    grid::mono(&ink, name.clone(), ink.body),
+                    insertion_kind_label(*kind),
+                ),
+                None => (grid::words(&ink, "Whole request", ink.body), ""),
+            };
+            let cells = [
+                name,
+                grid::words(&ink, kind, ink.muted),
+                grid::mono(&ink, format!("{} {}", left.method, left.url), ink.muted),
+            ];
+            let row = untested().row(false, cells.into_iter().map(Some));
+            row_menu(row, &left.method, &left.url, None)
+        }
+        Line::Unlisted(_, more) => grid::note(cx, format!("And {more} more")),
     }
-    for (idx, finding) in endpoints.iter().enumerate() {
-        let sel = SelectedFinding::EndpointFinding(idx);
-        let sev = severity_name_from_api(finding.severity);
-        let proof = finding.traffic_id;
-        let cells = [
-            grid::words(&ink, ui::text::capitalize(&sev), sev_color(&sev)),
-            grid::words(&ink, finding.title.clone(), ink.body),
-            grid::words(&ink, finding.category.clone(), ink.body),
-            grid::mono(
-                &ink,
-                format!("{} {}", finding.method, finding.url),
-                ink.muted,
-            ),
-        ];
-        let row = table
-            .row(s.selected_finding == Some(sel), cells.into_iter().map(Some))
-            .key(format!("scans-ep-finding-{idx}"))
-            .on_press(move |app: &mut App| select_finding(app, sel, proof));
-        rows.push(row_menu(row, &finding.method, &finding.url, proof));
-    }
-    table.list(cx, "scans-issues-table", "scans-issues-list", rows, None)
 }
 
 /// A labelled line of the inspector: the name muted on the left, the words after it.
@@ -713,7 +885,7 @@ fn finding_area(
             }
             (
                 "Issue",
-                issue.traffic_ids.first().copied(),
+                issue.proof(),
                 issue.method.clone(),
                 issue.url.clone(),
             )

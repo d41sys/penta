@@ -20,12 +20,14 @@ use base64::Engine as _;
 use domain::code_review::MAX_REPO_LIST_FILES;
 use domain::{
     BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, HeaderList, TrafficRecord,
-    TrafficScheme, WorkspaceStore, compute_finding_fingerprint, validate_confined_relative_path,
+    TrafficScheme, WorkspaceStore, compute_finding_fingerprint, compute_source_fingerprint,
+    validate_confined_relative_path,
 };
 use policy::{
     ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, PolicyDecision, ScopePolicy,
     StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
 };
+use proxy::active::parameter_fingerprint;
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
 use regex::RegexBuilder;
@@ -56,6 +58,7 @@ const MAX_GREP_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const GREP_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const MAX_REDIRECT_FOLLOW: usize = 5;
 const MAX_TITLE_CHARS: usize = 200;
+const MAX_PARAMETER_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 4_000;
 const MAX_COUNTEREVIDENCE_CHARS: usize = 2_000;
 const MAX_EVIDENCE_ITEMS: usize = 20;
@@ -211,8 +214,12 @@ static WRITE_TOOLS: &[WriteTool] = &[
     WriteTool {
         name: "record_finding",
         description: "Record a finding as a candidate with its evidence (History IDs or \
-                      file:line) and what would show it is a false positive. A finding is never \
-                      confirmed by this tool.",
+                      file:line) and what would show it is a false positive. A finding is one \
+                      weakness in one place: report each endpoint, parameter or source line on \
+                      its own. The first evidence item says where it is, so cite the vulnerable \
+                      request first. When that place already has a finding of the same CWE, \
+                      your evidence joins it and the reply gives its title and place. A finding \
+                      is never confirmed by this tool.",
         schema: record_finding_schema,
         mutating: true,
         needs_verifier: false,
@@ -224,7 +231,8 @@ static WRITE_TOOLS: &[WriteTool] = &[
         description: "Submit a finding to the workspace's proof gate. The gate checks the cited \
                       evidence, then sends the attack request, a control request and a replay of \
                       the attack, and stores the finding as verified (L3) or dismissed with the \
-                      reason. Severity is computed from the CVSS metrics.",
+                      reason. An XSS (CWE-79, CWE-80, CWE-83, CWE-87) is verified only with a \
+                      script_executed oracle; another proof leaves it open at L2. Severity is computed from the CVSS metrics.",
         schema: verify_poc_schema,
         mutating: true,
         needs_verifier: true,
@@ -1213,6 +1221,7 @@ fn record_finding_schema() -> Value {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_EVIDENCE_ITEMS,
+                "description": "The first item is the place of the finding: cite the vulnerable request, or the vulnerable line, first.",
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1222,6 +1231,12 @@ fn record_finding_schema() -> Value {
                         "line": { "type": "integer", "minimum": 1 }
                     }
                 }
+            },
+            "parameter": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_PARAMETER_CHARS,
+                "description": "The vulnerable parameter of the first cited request, named as in the request. Give it whenever one parameter is at fault."
             },
             "counterevidence": {
                 "type": "string",
@@ -1286,6 +1301,27 @@ fn parse_evidence(args: &Value) -> Result<Vec<Evidence>, String> {
         .collect()
 }
 
+/// `host` of a History row without its port, as the scanner names a host in a fingerprint.
+fn host_without_port(host: &str) -> String {
+    url::Url::parse(&format!("http://{host}"))
+        .ok()
+        .and_then(|url| url.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| host.to_string())
+}
+
+/// Where an exchange went, without the values of its query.
+fn exchange_place(record: &TrafficRecord) -> String {
+    let path = record.path.split('?').next().unwrap_or(&record.path);
+    scrub_sensitive_text(&format!("{}{path}", record.host))
+}
+
+/// Where a finding is: its asset, its fingerprint and the words for it.
+struct FindingPlace {
+    asset: String,
+    fingerprint: String,
+    text: String,
+}
+
 fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String> {
     let title = str_arg(args, "title")?.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
@@ -1312,11 +1348,23 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
             "'counterevidence' must be 1 to {MAX_COUNTEREVIDENCE_CHARS} characters; write 'none found' when there is none"
         ));
     }
+    let parameter = match args.get("parameter") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let name = value.as_str().unwrap_or_default().trim();
+            if name.is_empty() || name.chars().count() > MAX_PARAMETER_CHARS {
+                return Err(format!(
+                    "'parameter' must be a name of 1 to {MAX_PARAMETER_CHARS} characters"
+                ));
+            }
+            Some(name)
+        }
+    };
     // The evidence is checked against the workspace, never trusted as given.
     let evidence = parse_evidence(args)?;
     let mut lines = Vec::new();
     let mut traffic_ids = Vec::new();
-    let mut asset: Option<String> = None;
+    let mut place: Option<FindingPlace> = None;
     for item in &evidence {
         match item {
             Evidence::Traffic(id) => {
@@ -1325,7 +1373,17 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                     .get_traffic_by_id(*id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("evidence: no History item with id {id}"))?;
-                asset.get_or_insert_with(|| format!("host:{}", record.host));
+                place.get_or_insert_with(|| {
+                    let host = host_without_port(&record.host);
+                    FindingPlace {
+                        asset: format!("host:{}", record.host),
+                        fingerprint: match parameter {
+                            Some(name) => parameter_fingerprint(&cwe, &host, &record.path, name),
+                            None => compute_finding_fingerprint(&cwe, &host, &record.path),
+                        },
+                        text: exchange_place(&record),
+                    }
+                });
                 traffic_ids.push(*id);
                 lines.push(format!("- traffic #{id}"));
             }
@@ -1339,13 +1397,18 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                         text.lines().count()
                     ));
                 }
-                asset.get_or_insert_with(|| format!("file:{file}"));
+                place.get_or_insert_with(|| FindingPlace {
+                    asset: format!("file:{file}"),
+                    fingerprint: compute_source_fingerprint(&cwe, file, *line),
+                    text: format!("{file}:{line}"),
+                });
                 lines.push(format!("- {file}:{line}"));
             }
         }
     }
+    let place = place.ok_or("'evidence' must cite at least one item")?;
     let mut key = blake3::Hasher::new();
-    key.update(cwe.as_bytes());
+    key.update(place.fingerprint.as_bytes());
     key.update(title.as_bytes());
     for line in &lines {
         key.update(line.as_bytes());
@@ -1361,26 +1424,28 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         severity,
         vuln_class: cwe,
         status: "candidate".to_string(),
-        asset_id: asset,
+        asset_id: Some(place.asset),
         traffic_id: traffic_ids.first().copied(),
         summary: body,
         poc_script: None,
         created_at_ms: now_ms(),
     };
-    // A finding this report matches is never rewritten, whatever its status: the caller's text
-    // and severity must not replace a triaged or verified finding's. The new evidence is
-    // attached to it instead.
-    let asset_key = record.asset_id.clone().unwrap_or_default();
-    let fingerprint = compute_finding_fingerprint(&record.vuln_class, &asset_key, &asset_key);
+    // A finding this report matches is not rewritten: the caller's text and severity must not
+    // replace a triaged or verified finding's. The new evidence is attached to it instead. Only
+    // one that nobody but the proof gate dismissed is reopened as this report.
     let existing = ctx
         .store
-        .find_finding_by_fingerprint(&fingerprint)
+        .find_finding_by_fingerprint(&place.fingerprint)
         .map_err(|e| e.to_string())?;
+    let dismissed_by_gate = match &existing {
+        Some(id) => ctx.store.dismissed_by_gate(id).map_err(|e| e.to_string())?,
+        None => false,
+    };
     let (finding_id, deduplicated) = match existing {
-        Some(id) => (id, true),
-        None => ctx
+        Some(id) if !dismissed_by_gate => (id, true),
+        _ => ctx
             .store
-            .upsert_finding_dedup(&record)
+            .upsert_finding_dedup_with_fingerprint(&record, &place.fingerprint)
             .map_err(|e| e.to_string())?,
     };
     let bound: Vec<i64> = ctx
@@ -1405,16 +1470,26 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
             })
             .map_err(|e| e.to_string())?;
     }
-    let status = ctx
+    let stored = ctx
         .store
         .get_finding(&finding_id)
         .map_err(|e| e.to_string())?
-        .map_or_else(|| "candidate".to_string(), |f| f.status);
-    Ok(json!({
+        .unwrap_or(record);
+    let mut reply = json!({
         "finding_id": finding_id,
-        "status": status,
+        "status": stored.status,
         "deduplicated": deduplicated,
-    }))
+    });
+    if deduplicated {
+        // The caller sees which finding took its report, so it can tell a wrong match.
+        let exchange = match stored.traffic_id {
+            Some(id) => ctx.store.get_traffic_by_id(id).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        reply["title"] = json!(scrub_sensitive_text(&stored.title));
+        reply["place"] = json!(exchange.as_ref().map_or(place.text, exchange_place));
+    }
+    Ok(reply)
 }
 
 // ---------------------------------------------------------------------------

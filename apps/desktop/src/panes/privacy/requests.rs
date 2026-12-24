@@ -289,14 +289,15 @@ fn run_check(app: &mut App, id: u32) {
                     let (on, tone) = (today(), dsar_verdict_tone(report.verdict));
                     let check = ErasureCheck {
                         on,
-                        verdict: dsar_verdict_label(report.verdict).to_string(),
+                        verdict: report.verdict,
                         receipt: report.verification_receipt.clone(),
                         retained: u32::try_from(report.retained_locations.len())
                             .unwrap_or(u32::MAX),
                     };
                     let words = format!(
                         "Erasure check: {} ({} retained).",
-                        check.verdict, check.retained
+                        dsar_verdict_label(check.verdict),
+                        check.retained
                     );
                     if let Some(r) = request_mut(app, id) {
                         r.erasure = Some(check);
@@ -832,18 +833,17 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
         ));
     }
     if let Some(done) = &r.erasure {
-        let tone = if done.retained == 0 && done.verdict == "Erased" {
-            Tone::Success
-        } else {
-            Tone::Danger
-        };
         tail = tail.child(
             row()
                 .key("privacy-check-saved")
                 .w_full()
                 .gap(ui::space::SM)
                 .align(Align::Center)
-                .child(ui::tag(cx, done.verdict.clone(), tone))
+                .child(ui::tag(
+                    cx,
+                    dsar_verdict_label(done.verdict),
+                    dsar_verdict_tone(done.verdict),
+                ))
                 .child(
                     ui::text::label(
                         t,
@@ -860,16 +860,14 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
     if let Some((rid, report)) = &c.report
         && *rid == id
     {
-        let lines: Vec<String> = report
-            .endpoint_statuses
-            .iter()
-            .map(endpoint_status_line)
-            .collect();
-        for (i, line) in lines.iter().enumerate() {
+        for (i, surface) in report.endpoint_statuses.iter().enumerate() {
+            let line = endpoint_status_line(surface);
             tail = tail.child(
-                ui::text::label(t, format!("{}: {line}", report.endpoint_statuses[i].url))
-                    .max_lines(2)
-                    .min_w(0.0),
+                ui::text::label(t, line.clone())
+                    .key(format!("privacy-check-url-{i}"))
+                    .max_lines(4)
+                    .min_w(0.0)
+                    .tooltip(line),
             );
         }
     }
@@ -882,7 +880,7 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
             "privacy-check",
             "Erasure check",
             Some(
-                "Calls the erasure endpoint through the workspace scope, then looks for the canary in the checked URLs and in stored traffic. Only the verdict and receipt are kept with the request.",
+                "Calls the erasure endpoint through the workspace scope, then looks for the canary in the checked URLs. Only the verdict and receipt are kept with the request.",
             ),
             rows,
         ))

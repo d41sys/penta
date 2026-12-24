@@ -931,13 +931,13 @@ async fn record_finding_never_rewrites_a_finding_it_matches() -> TestResult {
     let (_, a) = call(
         &ctx,
         "send_http",
-        json!({ "url": format!("http://127.0.0.1:{port}/a") }),
+        json!({ "url": format!("http://127.0.0.1:{port}/orders/1") }),
     )
     .await;
     let (_, b) = call(
         &ctx,
         "send_http",
-        json!({ "url": format!("http://127.0.0.1:{port}/b") }),
+        json!({ "url": format!("http://127.0.0.1:{port}/orders/2") }),
     )
     .await;
     let (first, second) = (
@@ -963,6 +963,8 @@ async fn record_finding_never_rewrites_a_finding_it_matches() -> TestResult {
     assert!(!err, "{again}");
     assert_eq!(again["finding_id"], id.as_str());
     assert_eq!(again["deduplicated"], true);
+    assert_eq!(again["title"], "Original");
+    assert_eq!(again["place"], format!("127.0.0.1:{port}/orders/1"));
     assert_eq!(again["status"], "confirmed");
     let after = h.store.get_finding(&id)?.ok_or("finding")?;
     assert_eq!(after.severity, "low");
@@ -1278,5 +1280,348 @@ async fn a_stop_ends_requests_to_a_remote_mcp_server() -> Result<(), Box<dyn Err
     assert!(tokio::time::timeout(within, probe).await??);
     let said = tokio::time::timeout(within, call).await??;
     assert!(said.is_some_and(|said| said.contains("Stopped by Stop all.")));
+    Ok(())
+}
+
+/// Sends a GET to each target and returns the History ids.
+async fn exchanges(
+    ctx: &McpWriteContext<'_>,
+    port: u16,
+    targets: &[&str],
+) -> Result<Vec<i64>, Box<dyn Error>> {
+    let mut ids = Vec::new();
+    for path in targets {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let (err, out) = call(ctx, "send_http", json!({ "url": url })).await;
+        assert!(!err, "{out}");
+        ids.push(out["traffic_id"].as_i64().ok_or("traffic_id")?);
+    }
+    Ok(ids)
+}
+
+/// Reports XSS with `evidence`, naming `parameter` when given, and returns the reply.
+async fn report_xss(
+    ctx: &McpWriteContext<'_>,
+    evidence: Value,
+    parameter: Option<&str>,
+) -> Result<Value, Box<dyn Error>> {
+    let mut args = json!({
+        "title": "Reflected XSS", "cwe": "CWE-79", "severity": "medium", "summary": "echoed",
+        "evidence": [evidence], "counterevidence": "none found"
+    });
+    if let Some(parameter) = parameter {
+        args["parameter"] = json!(parameter);
+    }
+    let (err, out) = call(ctx, "record_finding", args).await;
+    assert!(!err, "{out}");
+    Ok(out)
+}
+
+#[tokio::test]
+async fn a_finding_is_where_its_first_exchange_went() -> TestResult {
+    let h = Harness::new("place")?;
+    let (port, _) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let sent = exchanges(
+        &ctx,
+        port,
+        &[
+            "/search?q=1",
+            "/profile?q=1",
+            "/orders/1",
+            "/orders/2",
+            "/list?q=1&sort=2",
+        ],
+    )
+    .await?;
+    let at = |id: i64| json!({ "traffic_id": id });
+
+    // Two endpoints of one host are two findings.
+    let search = report_xss(&ctx, at(sent[0]), None).await?;
+    let profile = report_xss(&ctx, at(sent[1]), None).await?;
+    assert_eq!(profile["deduplicated"], false);
+    assert_ne!(search["finding_id"], profile["finding_id"]);
+
+    // Two ids of one route are one.
+    let first = report_xss(&ctx, at(sent[2]), None).await?;
+    let second = report_xss(&ctx, at(sent[3]), None).await?;
+    assert_eq!(first["finding_id"], second["finding_id"]);
+    assert_eq!(second["deduplicated"], true);
+
+    // One exchange, one title, two parameters: two findings, each found again.
+    let q = report_xss(&ctx, at(sent[4]), Some("q")).await?;
+    let sort = report_xss(&ctx, at(sent[4]), Some("sort")).await?;
+    assert_eq!(sort["deduplicated"], false);
+    assert_ne!(q["finding_id"], sort["finding_id"]);
+    let again = report_xss(&ctx, at(sent[4]), Some("q")).await?;
+    assert_eq!(again["finding_id"], q["finding_id"]);
+    assert_eq!(h.store.list_findings()?.len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_lines_of_a_file_are_two_findings() -> TestResult {
+    let h = Harness::new("lines")?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let at = |file: &str, line: usize| json!({ "file": file, "line": line });
+    let first = report_xss(&ctx, at("app/main.rs", 1), None).await?;
+    let second = report_xss(&ctx, at("app/main.rs", 2), None).await?;
+    assert_eq!(second["deduplicated"], false);
+    assert_ne!(first["finding_id"], second["finding_id"]);
+    let again = report_xss(&ctx, at("app/main.rs", 1), None).await?;
+    assert_eq!(again["finding_id"], first["finding_id"]);
+    assert_eq!(again["place"], "app/main.rs:1");
+    Ok(())
+}
+
+/// A page that echoes its query unescaped.
+async fn echoing_target() -> Result<u16, Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let target = request.split(' ').nth(1).unwrap_or_default();
+                let query = target.split_once('?').map_or("", |(_, query)| query);
+                let body: String = url::form_urlencoded::parse(query.as_bytes())
+                    .map(|(_, value)| value.into_owned())
+                    .collect();
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok(port)
+}
+
+/// Scan `/search` of the echoing app for reflected XSS; the finding of `item[name]`.
+async fn scan_for_xss(h: &Harness, port: u16) -> Result<String, Box<dyn Error>> {
+    use proxy::active::{ActiveAuditConfig, AuditRequest, CheckId, run_active_audit};
+    use proxy::intruder::{AttackContext, AttackControl};
+
+    let policy = lab_scope();
+    let pacer = policy::EgressPacer::from_profile(policy::NoiseProfile::Off);
+    let scan = run_active_audit(
+        &[AuditRequest {
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{port}/search?item[name]=shoes&page=1"),
+            headers: domain::HeaderList::new(),
+            body: String::new(),
+        }],
+        &ActiveAuditConfig {
+            checks: vec![CheckId::XssReflected],
+            test_headers: Vec::new(),
+            ..ActiveAuditConfig::default()
+        },
+        AttackContext {
+            policy: &policy,
+            pacer: &pacer,
+            store: &h.store,
+            blobs: None,
+            bus: None,
+        },
+        &AttackControl::default(),
+        |_| {},
+    )
+    .await;
+    let found = scan
+        .issues
+        .iter()
+        .find(|issue| issue.insertion_point.name == "item[name]")
+        .ok_or("the scanner found nothing")?;
+    Ok(found.finding_id.clone().ok_or("not stored")?)
+}
+
+fn evidence_notes(h: &Harness, id: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(h.store
+        .list_finding_evidence(Some(id))?
+        .into_iter()
+        .map(|row| row.note)
+        .collect())
+}
+
+#[tokio::test]
+async fn a_report_of_what_the_scanner_found_joins_its_finding() -> TestResult {
+    let h = Harness::new("join")?;
+    let port = echoing_target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let id = scan_for_xss(&h, port).await?;
+
+    let sent = exchanges(&ctx, port, &["/search?item[name]=x&page=2&lang=en"]).await?;
+    let evidence = json!({ "traffic_id": sent[0] });
+    let out = report_xss(&ctx, evidence, Some("item[name]")).await?;
+    assert_eq!(out["finding_id"], id.as_str());
+    assert_eq!(out["deduplicated"], true);
+    let notes = evidence_notes(&h, &id)?;
+    assert!(notes.iter().any(|n| n.ends_with(": attack")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with("reported by an agent")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scan_adds_its_evidence_to_an_agents_finding_and_keeps_its_words() -> TestResult {
+    let h = Harness::new("scan-joins")?;
+    let port = echoing_target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let sent = exchanges(&ctx, port, &["/search?item[name]=x"]).await?;
+    let evidence = json!({ "traffic_id": sent[0] });
+    let out = report_xss(&ctx, evidence, Some("item[name]")).await?;
+    let id = out["finding_id"].as_str().ok_or("id")?.to_string();
+    // The tester thinks less of it than the scanner will.
+    let mut reported = h.store.get_finding(&id)?.ok_or("finding")?;
+    reported.severity = "low".into();
+    h.store.upsert_finding(&reported)?;
+
+    assert_eq!(scan_for_xss(&h, port).await?, id);
+    assert_eq!(h.store.get_finding(&id)?.ok_or("finding")?, reported);
+    let notes = evidence_notes(&h, &id)?;
+    assert!(notes.iter().any(|n| n.ends_with(": attack")), "{notes:?}");
+    Ok(())
+}
+
+/// Stores what the proof gate leaves of a proof on `/search` that did not hold.
+fn gate_dismissed(h: &Harness, id: &str, parameter: &str) -> TestResult {
+    h.store.record_proven_finding(&domain::ProvenFinding {
+        finding: &domain::FindingRecord {
+            id: id.into(),
+            title: "First try".into(),
+            severity: "critical".into(),
+            vuln_class: "CWE-79".into(),
+            status: "dismissed".into(),
+            asset_id: None,
+            traffic_id: None,
+            summary: "a proof that did not hold".into(),
+            poc_script: None,
+            created_at_ms: 1,
+        },
+        cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+        lane: domain::FindingLane::Refuted,
+        triage: &domain::FindingTriageRecord {
+            finding_id: id.into(),
+            fingerprint: proxy::active::parameter_fingerprint(
+                "CWE-79",
+                "127.0.0.1",
+                "/search",
+                parameter,
+            ),
+            poe_level: "L1".into(),
+            triage_status: "pending".into(),
+            verification_note: "Dismissed: the control matched too".into(),
+            updated_at_ms: 1,
+        },
+        evidence: &[],
+        replay: None,
+        retest_check: None,
+    })?;
+    Ok(())
+}
+
+fn lane_of(h: &Harness, id: &str) -> Result<domain::FindingLane, Box<dyn Error>> {
+    Ok(h.store
+        .list_finding_lifecycles()?
+        .into_iter()
+        .find(|l| l.finding_id == id)
+        .ok_or("no such finding")?
+        .lane)
+}
+
+#[tokio::test]
+async fn a_new_report_reopens_what_only_the_gate_dismissed() -> TestResult {
+    let h = Harness::new("reopen")?;
+    let (port, _) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let sent = exchanges(&ctx, port, &["/search?q=1&sort=2&page=3"]).await?;
+    let at = json!({ "traffic_id": sent[0] });
+
+    gate_dismissed(&h, "F-gate", "q")?;
+    let out = report_xss(&ctx, at.clone(), Some("q")).await?;
+    assert_eq!(
+        (&out["finding_id"], &out["status"], &out["title"]),
+        (
+            &json!("F-gate"),
+            &json!("candidate"),
+            &json!("Reflected XSS")
+        )
+    );
+    let stored = h.store.get_finding("F-gate")?.ok_or("finding")?;
+    assert_eq!(stored.severity, "medium");
+    assert!(stored.summary.starts_with("echoed"), "{}", stored.summary);
+    assert_eq!(lane_of(&h, "F-gate")?, domain::FindingLane::Candidate);
+    // The severity is the report's: the vector of the failed proof no longer stands for it.
+    assert!(h.store.list_finding_cvss4_vectors()?.is_empty());
+    let triage = h.store.list_finding_triages()?;
+    assert!(
+        triage[0]
+            .verification_note
+            .contains("the control matched too")
+            && !triage[0].verification_note.starts_with("Dismissed"),
+        "{triage:?}"
+    );
+
+    // One a person closed stays closed.
+    gate_dismissed(&h, "F-person", "sort")?;
+    h.store
+        .set_findings_triage_state(&["F-person".into()], "false_positive")?;
+    let out = report_xss(&ctx, at.clone(), Some("sort")).await?;
+    assert_eq!(
+        (&out["finding_id"], &out["status"]),
+        (&json!("F-person"), &json!("false_positive"))
+    );
+    assert_eq!(
+        h.store.get_finding("F-person")?.ok_or("f")?.title,
+        "First try"
+    );
+
+    // A failed proof of an open finding leaves a second row; the report joins the open one.
+    gate_dismissed(&h, "F-open-dismissed-1", "page")?;
+    let mut open = h
+        .store
+        .get_finding("F-open-dismissed-1")?
+        .ok_or("finding")?;
+    open.id = "F-open".into();
+    open.status = "candidate".into();
+    h.store.upsert_finding(&open)?;
+    h.store
+        .upsert_finding_triage(&domain::FindingTriageRecord {
+            finding_id: "F-open".into(),
+            fingerprint: proxy::active::parameter_fingerprint(
+                "CWE-79",
+                "127.0.0.1",
+                "/search",
+                "page",
+            ),
+            poe_level: "L1".into(),
+            triage_status: "pending".into(),
+            verification_note: String::new(),
+            updated_at_ms: 2,
+        })?;
+    let out = report_xss(&ctx, at, Some("page")).await?;
+    assert_eq!(out["finding_id"], "F-open");
+    assert_eq!(
+        lane_of(&h, "F-open-dismissed-1")?,
+        domain::FindingLane::Refuted
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scan_reopens_what_only_the_gate_dismissed() -> TestResult {
+    let h = Harness::new("scan-reopens")?;
+    let port = echoing_target().await?;
+    gate_dismissed(&h, "F-gate", "item[name]")?;
+    assert_eq!(scan_for_xss(&h, port).await?, "F-gate");
+    let stored = h.store.get_finding("F-gate")?.ok_or("finding")?;
+    assert_eq!(stored.status, "candidate");
+    assert!(stored.title.contains("item[name]"), "{}", stored.title);
     Ok(())
 }

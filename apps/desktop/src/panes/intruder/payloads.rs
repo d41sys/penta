@@ -182,7 +182,7 @@ fn add_payload(app: &mut App) {
 fn bar(app: &App, cx: &Cx, key: &str, width: f32, start: Vec<Item<App>>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let summary = plan_summary(&app.intruder);
+    let summary = plan_summary(app);
     let mut tb = ui::toolbar(key, width);
     for item in start {
         tb = tb.start(item);

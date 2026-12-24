@@ -650,7 +650,8 @@ pub struct Extension {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErasureCheck {
     pub on: Date,
-    pub verdict: String,
+    #[serde(with = "super::evidence::saved_verdict")]
+    pub verdict: proxy::DsarVerdict,
     pub receipt: String,
     pub retained: u32,
 }

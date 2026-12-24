@@ -112,7 +112,30 @@ pub struct DetectionCaseResult {
     pub matched_indicators: Vec<String>,
 }
 
-/// Confusion-matrix and pass/fail report returned by [`run_detection_test_suite`].
+/// Which kind of case a suite lacks to show anything about its rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingCases {
+    /// No case the rule should match, so nothing shows it can fire.
+    Match,
+    /// No case the rule should not match, so nothing shows it can stay quiet.
+    Benign,
+    Both,
+}
+
+/// What a suite says about its rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOutcome {
+    /// It caught a case it should catch, stayed quiet on one it should not, and got none wrong.
+    Passed,
+    /// It got a case wrong.
+    Failed,
+    /// It got no case wrong, but a kind of case was not there to be got wrong.
+    NotProven(MissingCases),
+}
+
+/// Confusion-matrix and outcome report returned by [`run_detection_test_suite`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DetectionTestReport {
     pub rule_name: String,
@@ -124,9 +147,11 @@ pub struct DetectionTestReport {
     pub fp: usize,
     pub tn: usize,
     pub fn_count: usize,
-    pub precision: f64,
-    pub recall: f64,
-    pub passed: bool,
+    /// `None` when the rule matched nothing.
+    pub precision: Option<f64>,
+    /// `None` when no match was expected.
+    pub recall: Option<f64>,
+    pub outcome: RuleOutcome,
     pub case_results: Vec<DetectionCaseResult>,
 }
 
@@ -146,7 +171,7 @@ pub struct DetectionRulePack {
 // ============================================================================
 
 /// Evaluate a YARA, Sigma, or Falco detection rule deterministically against positive and benign
-/// test fixtures, computing precision, recall, confusion counts, and pass/fail status.
+/// test fixtures, computing precision, recall, confusion counts, and the outcome.
 pub fn run_detection_test_suite(
     rule: &DetectionRuleInput,
     cases: &[DetectionTestCase],
@@ -209,17 +234,19 @@ pub fn run_detection_test_suite(
         });
     }
 
-    let precision = if tp + fp == 0 {
-        if expected_positives == 0 { 1.0 } else { 0.0 }
+    let share = |part: usize, whole: usize| (whole > 0).then(|| part as f64 / whole as f64);
+    let precision = share(tp, tp + fp);
+    let recall = share(tp, expected_positives);
+    let outcome = if fp + fn_count > 0 {
+        RuleOutcome::Failed
     } else {
-        tp as f64 / (tp + fp) as f64
+        match (expected_positives, expected_negatives) {
+            (0, 0) => RuleOutcome::NotProven(MissingCases::Both),
+            (0, _) => RuleOutcome::NotProven(MissingCases::Match),
+            (_, 0) => RuleOutcome::NotProven(MissingCases::Benign),
+            _ => RuleOutcome::Passed,
+        }
     };
-    let recall = if tp + fn_count == 0 {
-        1.0
-    } else {
-        tp as f64 / (tp + fn_count) as f64
-    };
-    let passed = tp == expected_positives && fp == 0;
 
     Ok(DetectionTestReport {
         rule_name,
@@ -233,7 +260,7 @@ pub fn run_detection_test_suite(
         fn_count,
         precision,
         recall,
-        passed,
+        outcome,
         case_results,
     })
 }
@@ -3155,6 +3182,88 @@ fn sanitize_slug(input: &str) -> String {
 mod tests {
     use super::*;
 
+    const YARA: &str = r#"rule Evil { strings: $a = "evil" condition: $a }"#;
+
+    fn suite(
+        kind: DetectionRuleKind,
+        source: &str,
+        cases: &[(bool, &str)],
+    ) -> Result<DetectionTestReport, DetectionError> {
+        let cases: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (expected_match, payload))| DetectionTestCase {
+                id: format!("c{i}"),
+                description: String::new(),
+                expected_match: *expected_match,
+                payload: (*payload).to_string(),
+                payload_hex: None,
+            })
+            .collect();
+        let rule = DetectionRuleInput {
+            kind,
+            source: source.to_string(),
+        };
+        run_detection_test_suite(&rule, &cases)
+    }
+
+    #[test]
+    fn a_rule_passes_only_when_tested_both_ways() -> Result<(), DetectionError> {
+        use MissingCases::{Benign, Both, Match};
+        use RuleOutcome::{Failed, NotProven, Passed};
+        type Row<'a> = (&'a [(bool, &'a str)], RuleOutcome, Option<f64>, Option<f64>);
+        let rows: [Row; 8] = [
+            (&[], NotProven(Both), None, None),
+            (&[(false, "good")], NotProven(Match), None, None),
+            (&[(true, "evil")], NotProven(Benign), Some(1.0), Some(1.0)),
+            (
+                &[(true, "evil"), (false, "good")],
+                Passed,
+                Some(1.0),
+                Some(1.0),
+            ),
+            // A missed match, alone and beside a benign case.
+            (&[(true, "good")], Failed, None, Some(0.0)),
+            (&[(true, "good"), (false, "good")], Failed, None, Some(0.0)),
+            // A false match, beside a real one and with no malicious case.
+            (
+                &[(true, "evil"), (false, "evil")],
+                Failed,
+                Some(0.5),
+                Some(1.0),
+            ),
+            (&[(false, "evil")], Failed, Some(0.0), None),
+        ];
+        for (cases, outcome, precision, recall) in rows {
+            let report = suite(DetectionRuleKind::Yara, YARA, cases)?;
+            assert_eq!(
+                (report.outcome, report.precision, report.recall),
+                (outcome, precision, recall),
+                "{cases:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_run_proves_nothing_for_every_kind_of_rule() -> Result<(), DetectionError> {
+        let sigma =
+            "title: T\nlogsource:\n  product: x\ndetection:\n  sel:\n    a: b\n  condition: sel\n";
+        let falco = "- rule: R\n  condition: evt.type = open\n  output: o\n  priority: WARNING\n";
+        for (kind, source) in [
+            (DetectionRuleKind::Yara, YARA),
+            (DetectionRuleKind::Sigma, sigma),
+            (DetectionRuleKind::Falco, falco),
+        ] {
+            assert_eq!(
+                suite(kind, source, &[])?.outcome,
+                RuleOutcome::NotProven(MissingCases::Both),
+                "{kind:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn yara_runner_evaluates_text_hex_and_boolean_conditions_accurately()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3208,14 +3317,14 @@ rule SuspiciousDropper {
         ];
 
         let report = run_detection_test_suite(&rule, &cases)?;
-        assert!(report.passed);
+        assert_eq!(report.outcome, RuleOutcome::Passed);
         assert_eq!(report.rule_name, "SuspiciousDropper");
         assert_eq!(report.tp, 1);
         assert_eq!(report.fp, 0);
         assert_eq!(report.tn, 2);
         assert_eq!(report.fn_count, 0);
-        assert!((report.precision - 1.0).abs() < 1e-9);
-        assert!((report.recall - 1.0).abs() < 1e-9);
+        assert_eq!(report.precision, Some(1.0));
+        assert_eq!(report.recall, Some(1.0));
         Ok(())
     }
 
@@ -3272,13 +3381,13 @@ detection:
         ];
 
         let report = run_detection_test_suite(&rule, &cases)?;
-        assert!(report.passed);
+        assert_eq!(report.outcome, RuleOutcome::Passed);
         assert_eq!(report.tp, 1);
         assert_eq!(report.fp, 0);
         assert_eq!(report.tn, 2);
         assert_eq!(report.fn_count, 0);
 
-        // Verify a false positive sets `passed = false`
+        // Verify a false positive fails the suite
         let fp_cases = vec![DetectionTestCase {
             id: "fp-case".to_string(),
             description: "Unexpected match on benign baseline".to_string(),
@@ -3287,7 +3396,7 @@ detection:
             payload_hex: None,
         }];
         let fp_report = run_detection_test_suite(&rule, &fp_cases)?;
-        assert!(!fp_report.passed);
+        assert_eq!(fp_report.outcome, RuleOutcome::Failed);
         assert_eq!(fp_report.fp, 1);
         Ok(())
     }
@@ -3332,7 +3441,7 @@ detection:
         ];
 
         let report = run_detection_test_suite(&rule, &cases)?;
-        assert!(report.passed);
+        assert_eq!(report.outcome, RuleOutcome::Passed);
         assert_eq!(report.tp, 1);
         assert_eq!(report.fp, 0);
         assert_eq!(report.tn, 2);
@@ -3446,8 +3555,7 @@ priority: ERROR
             payload_hex: None,
         }];
         let report = run_detection_test_suite(&rule, &cases)?;
-        assert!(report.passed);
-        assert_eq!(report.tp, 1);
+        assert_eq!((report.tp, report.fn_count), (1, 0));
         Ok(())
     }
 

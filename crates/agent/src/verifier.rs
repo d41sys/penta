@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -18,7 +19,7 @@ use policy::{
     validate_upstream_proxy_url,
 };
 use protect::{AgentVaultBroker, extract_vault_handles};
-use proxy::browser::{OfflineRenderer, RecordedPage, find_chromium};
+use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
 use proxy::{
     ReplayOptions, ReplayRequest, ToolSource, redact_response_with_vault, replay_with_options,
 };
@@ -29,7 +30,10 @@ use thiserror::Error;
 use url::Url;
 
 mod retest;
+mod scripts;
 pub use retest::{RecordedControl, RetestCheck, RetestReport, run_retest};
+use scripts::PageScriptSource;
+pub use scripts::{PageScripts, ScriptHistory, ServedScript};
 
 /// Maximum HTTP response body size read during PoC verification (2 MiB).
 pub const MAX_POC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -65,6 +69,8 @@ pub enum VerifyError {
     Replay(String),
     #[error("the browser for the script oracle failed: {0}")]
     Browser(String),
+    #[error("a script_executed oracle needs Chrome, Chromium, Edge or Brave installed")]
+    NoBrowser,
 }
 
 /// Lifecycle of a finding in the store (`findings.status`).
@@ -181,8 +187,8 @@ pub enum Oracle {
     /// Script injected by the attack ran. The attack holds [`XSS_MARKER`] where its payload
     /// runs JavaScript, always as a call with no arguments: `<img src=x onerror={{xss_marker}}()>`.
     /// Each request gets a fresh function name in its place, and the response is loaded in a
-    /// browser with no network; the oracle holds when script in the page's origin called that
-    /// function with no arguments. A page that only echoes the payload as text does not call it.
+    /// browser with no network, where scripts it loads come from History; the oracle holds when
+    /// script in the page's origin called that function with no arguments. A page that only echoes the payload as text does not call it.
     ScriptExecuted,
     /// Every term holds.
     All {
@@ -332,6 +338,8 @@ pub struct Observation {
     /// Whether the injected script ran when the response was loaded in the offline browser;
     /// `None` when the oracle does not ask.
     pub script_ran: Option<bool>,
+    /// The scripts the page asked for in that browser.
+    pub scripts: PageScripts,
 }
 
 impl Observation {
@@ -343,6 +351,7 @@ impl Observation {
             "headers": self.headers,
             "elapsed_ms": u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
             "script_ran": self.script_ran,
+            "scripts": self.scripts,
             "body_base64": base64::engine::general_purpose::STANDARD.encode(&self.body),
         })
         .to_string()
@@ -422,6 +431,28 @@ pub struct ProofReport {
     pub dismissal: Option<DismissalReason>,
     /// Redacted `curl` for the attack request.
     pub curl_command: String,
+}
+
+impl ProofReport {
+    /// For a proof whose oracle did not hold: that the attack's page went without scripts it
+    /// asked for, and how to have them there. Their addresses are the page's words, so they are
+    /// left to the manifest.
+    #[must_use]
+    pub fn scripts_note(&self) -> Option<String> {
+        let page = match self.dismissal {
+            Some(DismissalReason::OracleFailedOnAttack) => &self.attack,
+            Some(DismissalReason::ReplayDiverged) => self.replay.as_ref()?,
+            _ => return None,
+        };
+        let refused = page.scripts.refused.len();
+        (refused > 0).then(|| {
+            format!(
+                "{refused} of the page's scripts did not run: a script runs only when it is in \
+                 scope and History holds it. Open the page once through Penta's proxy, then \
+                 verify again."
+            )
+        })
+    }
 }
 
 /// Send one request through the scope policy (dial-time DNS pinning, or a validated upstream
@@ -605,6 +636,7 @@ async fn send_limited_now(
         body,
         elapsed: started.elapsed(),
         script_ran: None,
+        scripts: PageScripts::default(),
     })
 }
 
@@ -707,25 +739,38 @@ fn with_marker(req: &PocRequest, function: &str) -> PocRequest {
 
 /// The offline browser a `script_executed` oracle loads responses in, started on first use and
 /// shared by every request of one proof.
-#[derive(Debug, Default)]
-struct ScriptCheck {
+#[derive(Debug)]
+struct ScriptCheck<'a> {
     renderer: Option<OfflineRenderer>,
+    /// The browser to start, when one is installed.
+    browser: Option<PathBuf>,
+    history: Option<ScriptHistory<'a>>,
 }
 
-impl ScriptCheck {
+impl<'a> ScriptCheck<'a> {
+    const fn new(browser: Option<PathBuf>, history: Option<ScriptHistory<'a>>) -> Self {
+        Self {
+            renderer: None,
+            browser,
+            history,
+        }
+    }
+
     /// Close the browser, if one was started, and remove its profile.
     async fn close(self) {
         if let Some(renderer) = self.renderer {
             renderer.close().await;
         }
     }
-    /// Whether the page `obs` makes at `url` calls `function`.
+
+    /// Whether the page `obs` makes at `url` calls `function`, and the scripts it asked for.
     async fn ran(
         &mut self,
+        policy: &ScopePolicy,
         url: &str,
         obs: &Observation,
         function: &str,
-    ) -> Result<bool, VerifyError> {
+    ) -> Result<(bool, PageScripts), VerifyError> {
         let compressed = obs.headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("content-encoding") && !v.trim().eq_ignore_ascii_case("identity")
         });
@@ -741,13 +786,8 @@ impl ScriptCheck {
             renderer.close().await;
         }
         if self.renderer.is_none() {
-            let exe = find_chromium().ok_or_else(|| {
-                VerifyError::Browser(
-                    "a script_executed oracle needs Chrome, Chromium, Edge or Brave installed"
-                        .to_string(),
-                )
-            })?;
-            let launched = OfflineRenderer::launch(&exe)
+            let exe = self.browser.as_ref().ok_or(VerifyError::NoBrowser)?;
+            let launched = OfflineRenderer::launch(exe)
                 .await
                 .map_err(|e| VerifyError::Browser(e.to_string()))?;
             self.renderer = Some(launched);
@@ -757,7 +797,10 @@ impl ScriptCheck {
                 "the browser did not start".to_string(),
             ));
         };
-        renderer
+        let source = self
+            .history
+            .map(|history| PageScriptSource::new(history, policy));
+        let called = renderer
             .page_calls(
                 RecordedPage {
                     url,
@@ -765,11 +808,14 @@ impl ScriptCheck {
                     headers: &obs.headers,
                     body: &obs.body,
                 },
+                source.as_ref().map(|source| source as &dyn ScriptSource),
                 function,
                 RENDER_TIMEOUT,
             )
             .await
-            .map_err(|e| VerifyError::Browser(e.to_string()))
+            .map_err(|e| VerifyError::Browser(e.to_string()))?;
+        let asked = source.map(PageScriptSource::into_asked).unwrap_or_default();
+        Ok((called, asked))
     }
 }
 
@@ -930,6 +976,7 @@ async fn send_recorded(
         body: resp.body,
         elapsed: Duration::from_millis(resp.duration_ms),
         script_ran: None,
+        scripts: PageScripts::default(),
     })
 }
 
@@ -973,7 +1020,7 @@ async fn sample(
     via: Via<'_>,
     vault: Option<&AgentVaultBroker>,
     oracle: &CompiledOracle,
-    scripts: &mut ScriptCheck,
+    scripts: &mut ScriptCheck<'_>,
 ) -> Result<Observation, VerifyError> {
     let n = if oracle.is_timing() {
         TIMING_SAMPLES
@@ -998,7 +1045,9 @@ async fn sample(
     all.sort_by_key(|o| o.elapsed);
     let mut kept = all.swap_remove(n / 2);
     if let Some(function) = &marker {
-        kept.script_ran = Some(scripts.ran(&req.url, &kept, function).await?);
+        let (ran, asked) = scripts.ran(policy, &req.url, &kept, function).await?;
+        kept.script_ran = Some(ran);
+        kept.scripts = asked;
     }
     Ok(kept)
 }
@@ -1062,17 +1111,32 @@ fn dismissed(
 /// be answered 2xx or 3xx, and the control must go to the same host, answer 2xx or 3xx (or the
 /// attack's status class) and not satisfy the oracle. A timing oracle is judged on the median of
 /// three samples of both attack and control. Anything else is a dismissal, not an error; an error means the
-/// proof could not be run (bad spec, policy denial, transport failure).
+/// proof could not be run (bad spec, policy denial, transport failure). A script oracle's page
+/// loads its scripts from `history`; without it none loads.
 pub async fn run_proof(
     policy: &ScopePolicy,
     proof: &PocProof,
     proxy: Option<ProxyRoute<'_>>,
     vault: Option<&AgentVaultBroker>,
+    history: Option<ScriptHistory<'_>>,
+) -> Result<ProofReport, VerifyError> {
+    run_proof_in(find_chromium(), policy, proof, proxy, vault, history).await
+}
+
+/// [`run_proof`] with the script oracle's browser given: [`VerifyError::NoBrowser`] when the
+/// proof needs one and there is none.
+pub(crate) async fn run_proof_in(
+    browser: Option<PathBuf>,
+    policy: &ScopePolicy,
+    proof: &PocProof,
+    proxy: Option<ProxyRoute<'_>>,
+    vault: Option<&AgentVaultBroker>,
+    history: Option<ScriptHistory<'_>>,
 ) -> Result<ProofReport, VerifyError> {
     let oracle = check_proof(proof)?;
     // Both take the same route: neither is sent when one could not be.
     let via = route(proof, proxy)?;
-    let mut scripts = ScriptCheck::default();
+    let mut scripts = ScriptCheck::new(browser, history);
     let report = prove(policy, proof, via, vault, &oracle, &mut scripts).await;
     scripts.close().await;
     report
@@ -1084,7 +1148,7 @@ async fn prove(
     via: Via<'_>,
     vault: Option<&AgentVaultBroker>,
     oracle: &CompiledOracle,
-    scripts: &mut ScriptCheck,
+    scripts: &mut ScriptCheck<'_>,
 ) -> Result<ProofReport, VerifyError> {
     let attack = sample(policy, &proof.attack, via, vault, oracle, scripts).await?;
     if !oracle.holds(&attack) {
@@ -1294,7 +1358,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    run_proof(&policy, &proof(bad.clone()), None, None).await,
+                    run_proof(&policy, &proof(bad.clone()), None, None, None).await,
                     Err(VerifyError::InvalidSpec(_))
                 ),
                 "{bad:?} must be refused"
@@ -1309,7 +1373,7 @@ mod tests {
             oracle: body_has("ok"),
         };
         assert!(matches!(
-            run_proof(&policy, &same, None, None).await,
+            run_proof(&policy, &same, None, None, None).await,
             Err(VerifyError::InvalidSpec(_))
         ));
 
@@ -1318,7 +1382,7 @@ mod tests {
             let mut bad = proof(body_has("ok"));
             bad.attack.method = method.to_string();
             assert!(matches!(
-                run_proof(&policy, &bad, None, None).await,
+                run_proof(&policy, &bad, None, None, None).await,
                 Err(VerifyError::InvalidSpec(_))
             ));
         }
@@ -1328,6 +1392,7 @@ mod tests {
                 &policy,
                 &proof(body_has("ok")),
                 Some(ProxyRoute::External("http://127.0.0.1:8080/badpath")),
+                None,
                 None,
             )
             .await,
@@ -1342,7 +1407,7 @@ mod tests {
             oracle: body_has("ami-id"),
         };
         assert!(matches!(
-            run_proof(&policy, &metadata, None, None).await,
+            run_proof(&policy, &metadata, None, None, None).await,
             Err(VerifyError::PolicyDenied(_))
         ));
 
@@ -1352,7 +1417,7 @@ mod tests {
         post.attack.method = "post".to_string();
         post.attack.body = Some("x=1".to_string());
         assert!(matches!(
-            run_proof(&locked, &post, None, None).await,
+            run_proof(&locked, &post, None, None, None).await,
             Err(VerifyError::PolicyDenied(_))
         ));
     }
@@ -1404,7 +1469,7 @@ mod tests {
             control: get(format!("http://{addr}/p?q=benign")),
             oracle: body_has("PENTA-MARK"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::OracleHeldOnControl));
         assert_eq!(report.level, ProofLevel::L1Claim);
         assert!(report.control.is_some() && report.replay.is_none());
@@ -1430,7 +1495,7 @@ mod tests {
             control: get(format!("http://{addr}/search?q=harmless")),
             oracle: body_has(r"<svg/onload=alert\(1\)>"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.dismissal, None);
         assert_eq!(report.level, ProofLevel::L3Replayed);
         let control = report.control.as_ref().ok_or("control")?;
@@ -1456,7 +1521,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ReplayDiverged));
         Ok(())
     }
@@ -1477,7 +1542,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ControlInvalid(500)));
         Ok(())
     }
@@ -1492,7 +1557,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=control")),
             oracle: body_has("HIT"),
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(
             report.dismissal,
             Some(DismissalReason::OracleFailedOnAttack)
@@ -1518,7 +1583,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         Ok(())
     }
@@ -1540,7 +1605,7 @@ mod tests {
                 ],
             },
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::OracleHeldOnControl));
         Ok(())
     }
@@ -1554,6 +1619,7 @@ mod tests {
                 body: control.1.to_string(),
                 key_paths: None,
             },
+            scripts_then: None,
         }
     }
 
@@ -1593,7 +1659,7 @@ mod tests {
         })
         .await?;
         let check = saved(retest_proof(addr, oracle), control);
-        Ok(run_retest(&local_policy(addr), &check, None, None).await)
+        Ok(run_retest(&local_policy(addr), &check, None, None, None).await)
     }
 
     #[tokio::test]
@@ -1662,7 +1728,7 @@ mod tests {
                 attack: get(format!("http://{addr}{attack}")),
                 oracle: body_has("HIT"),
             };
-            let report = run_retest(&local_policy(addr), &saved(proof, OK), None, None).await;
+            let report = run_retest(&local_policy(addr), &saved(proof, OK), None, None, None).await;
             assert_eq!(report.verdict, expected, "{attack}: {report:?}");
         }
         // A status says nothing about whether the problem is gone.
@@ -1712,7 +1778,7 @@ mod tests {
         })
         .await?;
         let check = saved(retest_proof(addr, oracle), (200, "fine"));
-        Ok(run_retest(&local_policy(addr), &check, None, None).await)
+        Ok(run_retest(&local_policy(addr), &check, None, None, None).await)
     }
 
     fn gzip(body: &str) -> Vec<u8> {
@@ -1750,7 +1816,7 @@ mod tests {
         })
         .await?;
         let check = saved(retest_proof(addr, body_has("HIT")), (200, "fine"));
-        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        let report = run_retest(&local_policy(addr), &check, None, None, None).await;
         assert_eq!(report.control_check, ControlCheck::Ambiguous, "{report:?}");
         Ok(())
     }
@@ -1824,7 +1890,7 @@ mod tests {
                 retest_proof(addr, body_has("HIT")),
                 (200, r#"{"name":"alice","invoices":[101,102]}"#),
             );
-            let report = run_retest(&local_policy(addr), &check, None, None).await;
+            let report = run_retest(&local_policy(addr), &check, None, None, None).await;
             assert_eq!(report.verdict, expected, "{now}: {report:?}");
             assert_eq!(report.attack_check, None, "{now}");
         }
@@ -1848,7 +1914,7 @@ mod tests {
         proof.control.headers.clear();
         proof.expected_control_status = Some(401);
         let check = saved(proof, (401, "no"));
-        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        let report = run_retest(&local_policy(addr), &check, None, None, None).await;
         assert_eq!(report.control_check, ControlCheck::Passed, "{report:?}");
         assert_eq!(report.verdict, RetestVerdict::Inconclusive, "{report:?}");
         assert!(
@@ -1879,7 +1945,7 @@ mod tests {
         })
         .await?;
         let check = saved(retest_proof(addr, body_has("HIT")), (200, "fine"));
-        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        let report = run_retest(&local_policy(addr), &check, None, None, None).await;
         assert_eq!(report.verdict, RetestVerdict::StillVulnerable, "{report:?}");
         let evidence = String::from_utf8(report.evidence_json())?;
         assert!(!evidence.contains("s3cr3t"), "{evidence}");
@@ -1890,7 +1956,7 @@ mod tests {
     async fn a_cached_control_answer_does_not_pass() -> TestResult {
         let addr = retest_server(|_| ("200 OK\r\nAge: 30".to_string(), b"fine".to_vec())).await?;
         let check = saved(retest_proof(addr, body_has("HIT")), (200, "fine"));
-        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        let report = run_retest(&local_policy(addr), &check, None, None, None).await;
         assert_eq!(report.control_check, ControlCheck::Ambiguous, "{report:?}");
         Ok(())
     }
@@ -1908,7 +1974,7 @@ mod tests {
             format!("Bearer {header}.{claims}.sig"),
         );
         let check = saved(proof, (200, "fine"));
-        let report = run_retest(&local_policy(addr), &check, None, Some(&vault)).await;
+        let report = run_retest(&local_policy(addr), &check, None, Some(&vault), None).await;
         assert_eq!(report.verdict, RetestVerdict::AuthFailed, "{report:?}");
         assert!(report.control.is_none(), "{report:?}");
         Ok(())
@@ -1972,9 +2038,14 @@ mod tests {
                     body: then.clone().into_bytes(),
                     elapsed: Duration::ZERO,
                     script_ran: None,
+                    scripts: PageScripts::default(),
                 };
-                let check = RetestCheck::new(retest_proof(addr, body_has("HIT")), &proven);
-                let report = run_retest(&local_policy(addr), &check, None, None).await;
+                let check = RetestCheck::new(
+                    retest_proof(addr, body_has("HIT")),
+                    &proven,
+                    &PageScripts::default(),
+                );
+                let report = run_retest(&local_policy(addr), &check, None, None, None).await;
                 if report.verdict != expected {
                     undecided.push(format!("{app}, {status} {body}: {}", report.summary));
                 }
@@ -2113,7 +2184,7 @@ mod tests {
             })
             .await?;
             let check = saved(retest_proof(addr, body_has("HIT")), (200, then));
-            let report = run_retest(&local_policy(addr), &check, None, None).await;
+            let report = run_retest(&local_policy(addr), &check, None, None, None).await;
             assert_eq!(report.verdict, expected, "{then} now {now}: {report:?}");
         }
         Ok(())
@@ -2169,7 +2240,7 @@ mod tests {
             })
             .await?;
             let check = saved(retest_proof(addr, body_has("HIT")), (200, "fine"));
-            let report = run_retest(&local_policy(addr), &check, None, None).await;
+            let report = run_retest(&local_policy(addr), &check, None, None, None).await;
             assert_eq!(
                 report.verdict,
                 RetestVerdict::Inconclusive,
@@ -2197,7 +2268,7 @@ mod tests {
             oracle: body_has("HIT"),
         };
         let check = saved(proof, (200, "fine"));
-        let report = run_retest(&local_policy(addr), &check, None, None).await;
+        let report = run_retest(&local_policy(addr), &check, None, None, None).await;
         assert_eq!(report.verdict, RetestVerdict::Fixed, "{report:?}");
         Ok(())
     }
@@ -2225,6 +2296,7 @@ mod tests {
         let report = run_retest(
             &local_policy(addr),
             &saved(retest_proof(addr, body_has("HIT")), (200, "fine")),
+            None,
             None,
             None,
         )
@@ -2261,7 +2333,8 @@ mod tests {
     async fn a_refused_control_is_a_baseline_only_when_the_proof_declares_it() -> TestResult {
         for refused in [400, 401, 403, 404, 429] {
             let addr = marker_server(refused, 200).await?;
-            let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
+            let report =
+                run_proof(&local_policy(addr), &marker_proof(addr), None, None, None).await?;
             assert_eq!(
                 report.dismissal,
                 Some(DismissalReason::ControlInvalid(refused)),
@@ -2271,11 +2344,11 @@ mod tests {
         let addr = marker_server(401, 200).await?;
         let mut proof = marker_proof(addr);
         proof.expected_control_status = Some(401);
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         // A declared status must be the one that came back.
         proof.expected_control_status = Some(403);
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.dismissal, Some(DismissalReason::ControlInvalid(401)));
         Ok(())
     }
@@ -2286,7 +2359,7 @@ mod tests {
         let mut proof = marker_proof(addr);
         proof.control = get("http://127.0.0.1:1/?v=control".to_string());
         assert!(matches!(
-            run_proof(&local_policy(addr), &proof, None, None).await,
+            run_proof(&local_policy(addr), &proof, None, None, None).await,
             Err(VerifyError::InvalidSpec(m)) if m.contains("same host")
         ));
         Ok(())
@@ -2295,7 +2368,7 @@ mod tests {
     #[tokio::test]
     async fn an_error_page_that_echoes_the_marker_is_not_an_attack_success() -> TestResult {
         let addr = marker_server(200, 404).await?;
-        let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
+        let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None, None).await?;
         assert_eq!(
             report.dismissal,
             Some(DismissalReason::AttackNotSuccessful(404))
@@ -2305,7 +2378,7 @@ mod tests {
         proof.oracle = Oracle::All {
             oracles: vec![Oracle::Status { status: 404 }, body_has("PENTA-MARK")],
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.dismissal, None);
         Ok(())
     }
@@ -2334,7 +2407,7 @@ mod tests {
             control: get(format!("http://{addr}/?v=fast")),
             oracle: Oracle::TimeAtLeastMs { ms: 300 },
         };
-        let report = run_proof(&local_policy(addr), &proof, None, None).await?;
+        let report = run_proof(&local_policy(addr), &proof, None, None, None).await?;
         assert_eq!(report.level, ProofLevel::L3Replayed);
         assert_eq!(
             control_hits.load(Ordering::SeqCst),
@@ -2366,7 +2439,8 @@ mod tests {
                 (200, headers, body.to_string(), zero())
             })
             .await?;
-            let report = run_proof(&local_policy(addr), &marker_proof(addr), None, None).await?;
+            let report =
+                run_proof(&local_policy(addr), &marker_proof(addr), None, None, None).await?;
             assert_eq!(
                 report.dismissal,
                 Some(DismissalReason::ReplayCached),

@@ -199,6 +199,8 @@ tick 300
 settle
 focus findings-cov-surface:input
 type /api/cart
+focus findings-cov-reason:input
+type Changed the cart id in every request; each answered 404
 press findings-cov-record
 tick 300
 settle

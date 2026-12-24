@@ -10,7 +10,7 @@ use base64::alphabet;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use flate2::Compression;
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
 use md5::Md5;
 use serde::ser::SerializeStruct as _;
@@ -464,7 +464,7 @@ fn apply_step(input: &[u8], step: &DecoderStep) -> Result<Vec<u8>, String> {
                 .and_then(|()| enc.finish())
                 .map_err(|e| format!("Gzip compress failed: {e}"))?
         }
-        DecoderStep::GzipDecompress => read_bounded(GzDecoder::new(input), "Gzip decompress")?,
+        DecoderStep::GzipDecompress => read_bounded(MultiGzDecoder::new(input), "Gzip decompress")?,
         DecoderStep::DeflateCompress => {
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             enc.write_all(input)
@@ -649,6 +649,7 @@ fn base32_decode(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() * 5 / 8);
     let mut acc = 0_u64;
     let mut bits = 0_u32;
+    let mut symbols = 0_usize;
     for &c in input {
         if c.is_ascii_whitespace() || c == b'=' {
             continue;
@@ -664,6 +665,7 @@ fn base32_decode(input: &[u8]) -> Result<Vec<u8>, String> {
                 ));
             }
         };
+        symbols += 1;
         acc = (acc << 5) | u64::from(value);
         bits += 5;
         if bits >= 8 {
@@ -671,6 +673,12 @@ fn base32_decode(input: &[u8]) -> Result<Vec<u8>, String> {
             out.push((acc >> bits) as u8);
             acc &= (1 << bits) - 1;
         }
+    }
+    // RFC 4648: eight symbols are five bytes, and a last group of 1, 3 or 6 symbols is none.
+    if matches!(symbols % 8, 1 | 3 | 6) {
+        return Err(format!(
+            "Base32 decode failed: {symbols} characters is not a possible Base32 length"
+        ));
     }
     Ok(out)
 }
@@ -841,7 +849,25 @@ fn unicode_unescape(input: &[u8]) -> Vec<u8> {
                         continue;
                     }
                 }
-                _ => {}
+                // The rest of JSON's string escapes (RFC 8259 §7). Reading `\\` as one byte
+                // keeps `\\u0041` the text `\u0041`.
+                Some(&escape) => {
+                    let byte = match escape {
+                        b'"' | b'\\' | b'/' => Some(escape),
+                        b'b' => Some(0x08),
+                        b'f' => Some(0x0c),
+                        b'n' => Some(b'\n'),
+                        b'r' => Some(b'\r'),
+                        b't' => Some(b'\t'),
+                        _ => None,
+                    };
+                    if let Some(byte) = byte {
+                        out.push(byte);
+                        i += 2;
+                        continue;
+                    }
+                }
+                None => {}
             }
         }
         out.push(input[i]);
@@ -1174,6 +1200,33 @@ mod tests {
         assert_eq!(
             run(&raw, &[DecoderStep::DeflateDecompress]).final_output.0,
             binary
+        );
+    }
+
+    #[test]
+    fn reads_every_gzip_member_every_json_escape_and_no_impossible_base32() {
+        let member = |text: &[u8]| run(text, &[DecoderStep::GzipCompress]).final_output.0;
+        let two = [member(b"one "), member(b"two")].concat();
+        assert_eq!(
+            run(&two, &[DecoderStep::GzipDecompress]).final_output.0,
+            b"one two"
+        );
+        assert_eq!(
+            run(
+                br#"a\n\tb \\u0041 \/ \" \u0041"#,
+                &[DecoderStep::UnicodeUnescape]
+            )
+            .final_output
+            .0,
+            b"a\n\tb \\u0041 / \" A"
+        );
+        for input in ["A", "MZX", "MZXW6Y"] {
+            let decoded = run(input.as_bytes(), &[DecoderStep::Base32Decode]);
+            assert!(decoded.steps[0].error.is_some(), "{input}");
+        }
+        assert_eq!(
+            run(b"MZXQ", &[DecoderStep::Base32Decode]).final_output.0,
+            b"fo"
         );
     }
 

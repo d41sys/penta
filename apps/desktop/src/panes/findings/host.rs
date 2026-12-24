@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use agent::{ProxyRoute, RetestCheck, run_retest};
+use agent::{ProxyRoute, RetestCheck, ScriptHistory, run_retest};
 use domain::{
     CoverageEntryRecord, FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestInput,
     FindingRetestRecord, HeaderList, LinkedReport, PassiveAlertRecord, ReportFormat, RetestVerdict,
@@ -14,7 +14,7 @@ use domain::{
 };
 use protect::SecretScanner;
 use protect::screenshot::write_markdown_report;
-use proxy::{ReplayError, ReplayRequest, replay_request_with_vault};
+use proxy::{ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
 
 use super::model::{
     ExportFormat, IssueRow, RedactedExport, ReportContent, ScannerRedactor, TRIAGE_STATES,
@@ -260,7 +260,17 @@ impl Host {
                         store: &store,
                         blobs: Some(&blobs),
                     };
-                    let report = run_retest(&policy, &check, Some(route), Some(&vault)).await;
+                    let report = run_retest(
+                        &policy,
+                        &check,
+                        Some(route),
+                        Some(&vault),
+                        Some(ScriptHistory {
+                            store: &store,
+                            blobs: &blobs,
+                        }),
+                    )
+                    .await;
                     RetestRun {
                         verdict: report.verdict,
                         status_code: report.status_code(),
@@ -337,14 +347,19 @@ impl Host {
                     };
                     let mut run = match unsendable {
                         Some(why) => RetestRun::not_sent(&why),
-                        None => match replay_request_with_vault(
+                        // The recorded path is what was proved, so it goes out as recorded.
+                        None => match replay_with_options(
                             &req,
                             &policy,
                             &store,
-                            Some(&blobs),
-                            Some(&bus),
-                            Some(&vault),
-                            "operator",
+                            ReplayOptions {
+                                blobs: Some(&blobs),
+                                bus: Some(&bus),
+                                vault_broker: Some(&vault),
+                                actor_label: "operator",
+                                typed_target: true,
+                                ..ReplayOptions::default()
+                            },
                         )
                         .await
                         {

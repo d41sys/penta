@@ -9,14 +9,15 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use policy::ScopePolicy;
+use proxy::active::{InsertionKind, InsertionPoint};
+use proxy::scan_report::UntestedReason;
 use proxy::{
-    AuditConfigError, AuditExecutionConfig, AuditStrategy, AuthMacroRefreshEngine, AuthMacroStep,
-    FrequentInsertionPointTracker, IssueNoiseReducer, MAX_AUDIT_ALERTS_PER_RULE_PER_ORIGIN,
-    MAX_AUDIT_CONSECUTIVE_TIMEOUTS_PER_HOST, MAX_AUDIT_FREQUENT_PARAM_OCCURRENCES,
-    MAX_AUDIT_INSERTION_POINTS_PER_REQUEST, MAX_AUDIT_PAYLOADS_PER_POINT, MAX_AUTH_MACRO_STEPS,
-    MAX_NOISE_BUCKETS, MAX_REFRESH_RETRIES, MAX_TRACKED_KEYS, NoiseDecision, PayloadRelocationRule,
-    PayloadRelocationTarget, RelocatableRequest, SessionJarStore, TokenExtractor,
-    apply_payload_relocation,
+    AuditConfigError, AuditExecutionConfig, AuditRoute, AuditStrategy, AuthMacroRefreshEngine,
+    AuthMacroStep, FrequentInsertionPointTracker, MAX_AUDIT_CONSECUTIVE_TIMEOUTS_PER_HOST,
+    MAX_AUDIT_FREQUENT_PARAM_OCCURRENCES, MAX_AUDIT_INSERTION_POINTS_PER_REQUEST,
+    MAX_AUDIT_PAYLOADS_PER_POINT, MAX_AUTH_MACRO_STEPS, MAX_REFRESH_RETRIES, MAX_TRACKED_KEYS,
+    PayloadRelocationRule, PayloadRelocationTarget, RelocatableRequest, SessionJarStore,
+    TokenExtractor, apply_payload_relocation,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -86,11 +87,6 @@ fn audit_strategy_configs_have_bounded_monotonic_defaults() {
     );
     assert!(fast.max_frequent_param_occurrences < balanced.max_frequent_param_occurrences);
     assert!(balanced.max_frequent_param_occurrences < thorough.max_frequent_param_occurrences);
-    assert!(fast.max_alerts_per_rule_per_origin < balanced.max_alerts_per_rule_per_origin);
-    assert!(balanced.max_alerts_per_rule_per_origin < thorough.max_alerts_per_rule_per_origin);
-    assert!(fast.noise_reduction_enabled);
-    assert!(balanced.noise_reduction_enabled);
-    assert!(thorough.noise_reduction_enabled);
 
     let unbounded = AuditExecutionConfig {
         strategy: AuditStrategy::Thorough,
@@ -98,8 +94,6 @@ fn audit_strategy_configs_have_bounded_monotonic_defaults() {
         max_payloads_per_point: usize::MAX,
         max_consecutive_timeouts_per_host: usize::MAX,
         max_frequent_param_occurrences: usize::MAX,
-        max_alerts_per_rule_per_origin: usize::MAX,
-        noise_reduction_enabled: false,
     };
     let clamped = unbounded.clamped();
     assert_eq!(
@@ -115,11 +109,6 @@ fn audit_strategy_configs_have_bounded_monotonic_defaults() {
         clamped.max_frequent_param_occurrences,
         MAX_AUDIT_FREQUENT_PARAM_OCCURRENCES
     );
-    assert_eq!(
-        clamped.max_alerts_per_rule_per_origin,
-        MAX_AUDIT_ALERTS_PER_RULE_PER_ORIGIN
-    );
-    assert!(!clamped.noise_reduction_enabled);
 
     let zeroed = AuditExecutionConfig {
         strategy: AuditStrategy::Fast,
@@ -127,50 +116,109 @@ fn audit_strategy_configs_have_bounded_monotonic_defaults() {
         max_payloads_per_point: 0,
         max_consecutive_timeouts_per_host: 0,
         max_frequent_param_occurrences: 0,
-        max_alerts_per_rule_per_origin: 0,
-        noise_reduction_enabled: true,
     }
     .clamped();
     assert_eq!(zeroed.max_insertion_points_per_request, 1);
     assert_eq!(zeroed.max_payloads_per_point, 1);
     assert_eq!(zeroed.max_consecutive_timeouts_per_host, 1);
     assert_eq!(zeroed.max_frequent_param_occurrences, 1);
-    assert_eq!(zeroed.max_alerts_per_rule_per_origin, 1);
+}
+
+fn point(kind: InsertionKind, name: &str) -> InsertionPoint {
+    InsertionPoint {
+        kind,
+        name: name.to_string(),
+        base_value: String::new(),
+        position: 0,
+    }
 }
 
 #[test]
-fn frequent_insertion_point_tracker_caps_repeated_csrf_token_and_respects_bounds() {
+fn the_tracker_counts_an_input_per_route_and_a_header_or_cookie_per_origin() -> TestResult {
+    let route = |method: &str, url: &str| -> Result<AuditRoute, Box<dyn std::error::Error>> {
+        Ok(AuditRoute::new(method, &url::Url::parse(url)?))
+    };
     let mut tracker = FrequentInsertionPointTracker::new(2);
+    let id = point(InsertionKind::Query, "id");
+    let first = route("GET", "https://app.example.test/orders/1")?;
+    let second = route("get", "https://app.example.test/orders/2")?;
 
-    // Same origin + parameter normalized across case and trailing slash.
-    assert!(tracker.should_test("https://app.example.test/", "csrf_token"));
-    assert!(tracker.should_test("HTTPS://APP.EXAMPLE.TEST", "CSRF_TOKEN"));
-    assert!(!tracker.should_test("https://app.example.test", "Csrf_Token"));
-    assert!(!tracker.should_test("https://app.example.test", "csrf_token"));
-    assert_eq!(tracker.skipped_frequent_count(), 2);
-    assert_eq!(
-        tracker.seen_count("https://app.example.test", "csrf_token"),
-        4
-    );
+    // Numbered paths are one route.
+    assert_eq!(tracker.skip(&first, &id), None);
+    assert_eq!(tracker.skip(&second, &id), None);
+    assert_eq!(tracker.skip(&first, &id), Some(UntestedReason::Repeated));
 
-    // Distinct origin starts its own counter.
-    assert!(tracker.should_test("https://other.example.test", "csrf_token"));
-    assert_eq!(tracker.skipped_frequent_count(), 2);
-
-    // Common anti-CSRF/analytics defaults mode skips immediately when enabled.
-    let mut common_filter = FrequentInsertionPointTracker::new(5).with_skip_common_defaults(true);
-    assert!(!common_filter.should_test("https://app.example.test", "csrf_token"));
-    assert!(!common_filter.should_test("https://app.example.test", "UTM_SOURCE"));
-    assert!(!common_filter.should_test("https://app.example.test", "__RequestVerificationToken"));
-    assert!(common_filter.should_test("https://app.example.test", "invoice_id"));
-    assert_eq!(common_filter.skipped_frequent_count(), 3);
-
-    // Memory bound strictly enforced at MAX_TRACKED_KEYS.
-    let mut bounded = FrequentInsertionPointTracker::new(2);
-    for idx in 0..(MAX_TRACKED_KEYS + 64) {
-        assert!(bounded.should_test("https://large.example.test", &format!("p_{idx}")));
+    // Another method, path, kind, name or origin is another input.
+    for (method, url, kind, name) in [
+        (
+            "POST",
+            "https://app.example.test/orders/1",
+            InsertionKind::Query,
+            "id",
+        ),
+        (
+            "GET",
+            "https://app.example.test/users/1",
+            InsertionKind::Query,
+            "id",
+        ),
+        (
+            "GET",
+            "https://app.example.test/orders/1",
+            InsertionKind::Form,
+            "id",
+        ),
+        (
+            "GET",
+            "https://app.example.test/orders/1",
+            InsertionKind::Query,
+            "page",
+        ),
+        (
+            "GET",
+            "https://other.example.test/orders/1",
+            InsertionKind::Query,
+            "id",
+        ),
+    ] {
+        assert_eq!(tracker.skip(&route(method, url)?, &point(kind, name)), None);
     }
-    assert_eq!(bounded.tracked_key_count(), MAX_TRACKED_KEYS);
+
+    // A cookie or header is the same input on every route of an origin.
+    let sid = point(InsertionKind::Cookie, "sid");
+    for path in ["a", "b"] {
+        let on = route("GET", &format!("https://app.example.test/{path}"))?;
+        assert_eq!(tracker.skip(&on, &sid), None);
+    }
+    let third = route("POST", "https://app.example.test/c")?;
+    assert_eq!(tracker.skip(&third, &sid), Some(UntestedReason::Repeated));
+
+    // Anti-CSRF and analytics names are left out at once, whatever carries them.
+    for (kind, name) in [
+        (InsertionKind::Form, "csrf_token"),
+        (InsertionKind::Query, "UTM_SOURCE"),
+        (InsertionKind::Json, "/form/__RequestVerificationToken"),
+        (InsertionKind::Cookie, "_ga"),
+    ] {
+        assert_eq!(
+            tracker.skip(&third, &point(kind, name)),
+            Some(UntestedReason::RarelyUseful),
+            "{name}"
+        );
+    }
+
+    // Past the keys it can hold, an input is tested rather than lost.
+    let mut full = FrequentInsertionPointTracker::new(1);
+    for idx in 0..MAX_TRACKED_KEYS {
+        full.skip(&first, &point(InsertionKind::Query, &format!("p{idx}")));
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            full.skip(&first, &point(InsertionKind::Query, "late")),
+            None
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -280,72 +328,6 @@ fn payload_relocation_handles_query_form_json_header_and_blocks_crlf_and_hop_by_
     }
 
     Ok(())
-}
-
-#[test]
-fn issue_noise_reducer_suppresses_after_cap_and_summarizes_deterministically() {
-    let mut reducer = IssueNoiseReducer::new(2);
-
-    assert_eq!(
-        reducer.record_alert("https://app.example.test/", "SQLI-001"),
-        NoiseDecision::Emit
-    );
-    assert_eq!(
-        reducer.record_alert("HTTPS://app.example.test", "sqli-001"),
-        NoiseDecision::Emit
-    );
-    assert_eq!(
-        reducer.record_alert("https://app.example.test", "sqli-001"),
-        NoiseDecision::Suppress {
-            suppressed_total: 1
-        }
-    );
-    assert_eq!(
-        reducer.record_alert("https://app.example.test", "sqli-001"),
-        NoiseDecision::Suppress {
-            suppressed_total: 2
-        }
-    );
-
-    // Different rule or different origin emits independently.
-    assert_eq!(
-        reducer.record_alert("https://app.example.test", "xss-002"),
-        NoiseDecision::Emit
-    );
-    assert_eq!(
-        reducer.record_alert("https://api.example.test", "sqli-001"),
-        NoiseDecision::Emit
-    );
-
-    assert_eq!(reducer.total_suppressed(), 2);
-    let summary = reducer.suppressed_summary();
-    assert_eq!(summary.len(), 1);
-    assert_eq!(summary[0].origin, "https://app.example.test");
-    assert_eq!(summary[0].rule_id, "sqli-001");
-    assert_eq!(summary[0].emitted_count, 2);
-    assert_eq!(summary[0].suppressed_count, 2);
-
-    // Disabled noise reducer emits everything.
-    let mut disabled = IssueNoiseReducer::new(1).with_enabled(false);
-    assert_eq!(
-        disabled.record_alert("https://app.example.test", "r1"),
-        NoiseDecision::Emit
-    );
-    assert_eq!(
-        disabled.record_alert("https://app.example.test", "r1"),
-        NoiseDecision::Emit
-    );
-    assert_eq!(disabled.total_suppressed(), 0);
-
-    // Bounded bucket map enforces MAX_NOISE_BUCKETS.
-    let mut bounded = IssueNoiseReducer::new(1);
-    for idx in 0..(MAX_NOISE_BUCKETS + 32) {
-        assert_eq!(
-            bounded.record_alert("https://app.example.test", &format!("rule-{idx}")),
-            NoiseDecision::Emit
-        );
-    }
-    assert_eq!(bounded.bucket_count(), MAX_NOISE_BUCKETS);
 }
 
 #[tokio::test]

@@ -81,7 +81,8 @@ struct HeaderBinding {
     retired: bool,
 }
 
-const REDACTED_MARKER: &str = "[REDACTED_VAULT_SECRET]";
+/// Stands in stored text where a vault secret was.
+pub const REDACTED_MARKER: &str = "[REDACTED_VAULT_SECRET]";
 const REDACTED_HEADER_NAME_MARKER: &str = "REDACTED_VAULT_SECRET";
 
 #[derive(Debug, Error)]
@@ -200,6 +201,12 @@ impl std::fmt::Debug for ResponseRedactor {
 }
 
 impl ResponseRedactor {
+    /// Whether a secret holds a line break, so that searching line by line misses it.
+    #[must_use]
+    pub fn spans_lines(&self) -> bool {
+        self.secrets.iter().any(|s| s.contains(['\r', '\n']))
+    }
+
     /// Construct a `ResponseRedactor` from explicit secrets (primarily for tests & custom boundaries).
     #[must_use]
     pub fn from_secrets(secrets: Vec<Zeroizing<String>>) -> Self {
