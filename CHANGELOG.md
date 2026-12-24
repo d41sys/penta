@@ -11,6 +11,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - A finding of the active scan keeps every request its check compared, each labelled attack, control or repeat. A rescan adds none, and clearing History takes none.
 - The proof of an XSS runs the scripts the page loads, taken from History, so one whose bug is in a script file can be verified. Nothing is sent for them, and only what the target itself answered, in scope, is used; a sign-in page at a script's address is not a script. Browse the page through Penta first; when a script is missing the verdict says so.
 - The headless browser crawl reports a referrer, a storage value or a cookie that reaches a DOM sink, and a page script that sends the visitor to an address taken from the page's input. A page that reads storage or cookies is loaded a second time for it; what that visit makes the page send to the server holds the marker.
+- `just juice` starts a practice target in Docker: OWASP Juice Shop with extra pages, servers and sample files for Penta's tools to find. `/lab/` on it lists them.
 
 ### Changed
 

@@ -26,13 +26,13 @@ use proxy::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const ADMIN: (&str, &str) = ("admin@juice-sh.op", "admin123");
 const JIM: (&str, &str) = ("jim@juice-sh.op", "ncc-1701");
 
 /// Base URL of the Juice Shop under test, or `None` to skip.
-fn juice() -> Option<String> {
+pub(super) fn juice() -> Option<String> {
     std::env::var("PENTA_JUICE")
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())
@@ -40,7 +40,7 @@ fn juice() -> Option<String> {
 }
 
 /// `host:port` of the Juice Shop base URL.
-fn authority(base: &str) -> String {
+pub(super) fn authority(base: &str) -> String {
     base.split_once("://")
         .map_or(base, |(_, rest)| rest)
         .split('/')
@@ -58,18 +58,18 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 /// One workspace: store, blobs, the operator scope for Juice Shop and a fast pacer.
-struct Workspace {
+pub(super) struct Workspace {
     base: String,
-    store: WorkspaceStore,
-    blobs: BlobStore,
-    bus: EventBus,
-    policy: ScopePolicy,
-    pacer: EgressPacer,
+    pub(super) store: WorkspaceStore,
+    pub(super) blobs: BlobStore,
+    pub(super) bus: EventBus,
+    pub(super) policy: ScopePolicy,
+    pub(super) pacer: EgressPacer,
     dir: PathBuf,
 }
 
 impl Workspace {
-    fn new(base: &str, label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(super) fn new(base: &str, label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let dir = temp_dir(label);
         Ok(Self {
             base: base.to_string(),
@@ -85,11 +85,11 @@ impl Workspace {
         })
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(super) fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
-    fn ctx(&self) -> AttackContext<'_> {
+    pub(super) fn ctx(&self) -> AttackContext<'_> {
         AttackContext {
             policy: &self.policy,
             pacer: &self.pacer,
@@ -108,7 +108,7 @@ impl Workspace {
         }
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         req: &ReplayRequest,
     ) -> Result<ReplayResponse, Box<dyn std::error::Error>> {
@@ -136,7 +136,7 @@ impl Workspace {
             .to_string())
     }
 
-    async fn start_proxy(&self) -> Result<RunningProxy, Box<dyn std::error::Error>> {
+    pub(super) async fn start_proxy(&self) -> Result<RunningProxy, Box<dyn std::error::Error>> {
         Ok(start_proxy_with_options(
             ProxyConfig {
                 listen_addr: "127.0.0.1:0".to_string(),
@@ -163,7 +163,7 @@ impl Drop for Workspace {
     }
 }
 
-fn headers(pairs: &[(&str, &str)]) -> HeaderList {
+pub(super) fn headers(pairs: &[(&str, &str)]) -> HeaderList {
     let mut list = HeaderList::new();
     for (name, value) in pairs {
         list.push(*name, *value);
@@ -171,7 +171,7 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderList {
     list
 }
 
-fn get(url: String, pairs: &[(&str, &str)]) -> ReplayRequest {
+pub(super) fn get(url: String, pairs: &[(&str, &str)]) -> ReplayRequest {
     ReplayRequest {
         method: "GET".to_string(),
         url,
@@ -192,7 +192,10 @@ fn login_request(base: &str, email: &str, password: &str) -> ReplayRequest {
 }
 
 /// Send `raw` through the proxy at `proxy` and read the whole answer (the request must close).
-async fn via_proxy(proxy: SocketAddr, raw: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+pub(super) async fn via_proxy(
+    proxy: SocketAddr,
+    raw: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut client = TcpStream::connect(proxy).await?;
     client.write_all(raw.as_bytes()).await?;
     let mut buf = Vec::new();
@@ -200,7 +203,7 @@ async fn via_proxy(proxy: SocketAddr, raw: &str) -> Result<Vec<u8>, Box<dyn std:
     Ok(buf)
 }
 
-fn proxy_get(base: &str, path: &str, extra: &str) -> String {
+pub(super) fn proxy_get(base: &str, path: &str, extra: &str) -> String {
     let host = authority(base);
     format!("GET {base}{path} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n")
 }
@@ -243,7 +246,10 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     }
 }
 
-async fn wait_for<T>(mut probe: impl FnMut() -> Option<T>, what: &str) -> Result<T, String> {
+pub(super) async fn wait_for<T>(
+    mut probe: impl FnMut() -> Option<T>,
+    what: &str,
+) -> Result<T, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(v) = probe() {

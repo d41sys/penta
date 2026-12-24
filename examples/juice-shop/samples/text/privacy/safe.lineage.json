@@ -1,0 +1,36 @@
+{
+  "workspace_name": "citrus-cart",
+  "surfaces": [
+    {
+      "surface_kind": "data_store_schema",
+      "kind": "sql_ddl",
+      "store_name": "customers",
+      "tables": [
+        {
+          "name": "customers",
+          "columns": [
+            {
+              "name": "email",
+              "data_type": "text",
+              "masked": true
+            },
+            {
+              "name": "ssn",
+              "data_type": "text",
+              "masked": true
+            }
+          ]
+        }
+      ],
+      "encrypted_at_rest": true,
+      "retention_days": 90,
+      "consent_basis": "contract"
+    },
+    {
+      "surface_kind": "http_llm_payload",
+      "endpoint": "http://127.0.0.1:3000/lab/llm/v1/chat/completions",
+      "direction": "prompt",
+      "body": "Draft a refund notice for the customer."
+    }
+  ]
+}

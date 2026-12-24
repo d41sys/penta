@@ -1,0 +1,82 @@
+[
+  {
+    "file": "main.tf",
+    "tool": "terraform-sec",
+    "expect": "Public bucket, wildcard IAM and SSH open to the internet."
+  },
+  {
+    "file": "main.tf",
+    "tool": "trivy",
+    "expect": "Terraform misconfigurations."
+  },
+  {
+    "file": "main.tf",
+    "tool": "policy-audit",
+    "expect": "PAC-TF-001, PAC-TF-002 and PAC-TF-003."
+  },
+  {
+    "file": "safe.tf",
+    "tool": "policy-audit",
+    "expect": "No findings."
+  },
+  {
+    "file": "k8s/pod.yaml",
+    "tool": "trivy",
+    "expect": "Privileged pod with hostPath and no limits."
+  },
+  {
+    "file": "k8s/pod.yaml",
+    "tool": "policy-audit",
+    "expect": "PAC-K8S-001, PAC-K8S-002 and PAC-K8S-008."
+  },
+  {
+    "file": "k8s/safe.yaml",
+    "tool": "policy-audit",
+    "expect": "No findings."
+  },
+  {
+    "file": "kyverno/policy.yaml",
+    "tool": "kyverno",
+    "expect": "Fails bad-pod and passes good-pod."
+  },
+  {
+    "file": "kyverno/policy.yaml",
+    "tool": "policy-audit",
+    "expect": "No findings."
+  },
+  {
+    "file": "kyverno/resources.yaml",
+    "tool": "kyverno",
+    "expect": "One privileged and one unprivileged pod."
+  },
+  {
+    "file": "kyverno/kyverno-test.yaml",
+    "tool": "kyverno",
+    "expect": "Both expected results pass."
+  },
+  {
+    "file": "kyverno-weak/weak-policy.yaml",
+    "tool": "policy-audit",
+    "expect": "PAC-K8S-006 and PAC-K8S-007."
+  },
+  {
+    "file": "rego/policy.rego",
+    "tool": "opa",
+    "expect": "Deny lists the public bucket."
+  },
+  {
+    "file": "rego/input.json",
+    "tool": "opa",
+    "expect": "Snapshot with one public bucket."
+  },
+  {
+    "file": "rego/safe.json",
+    "tool": "opa",
+    "expect": "Snapshot with no deny."
+  },
+  {
+    "file": "rego-weak/weak.rego",
+    "tool": "policy-audit",
+    "expect": "PAC-OPA-001 and PAC-OPA-003."
+  }
+]

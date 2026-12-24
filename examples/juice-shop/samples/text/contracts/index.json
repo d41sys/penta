@@ -1,0 +1,37 @@
+[
+  {
+    "file": "foundry.toml",
+    "tool": "foundry",
+    "expect": "Project builds offline with no library."
+  },
+  {
+    "file": "src/Vault.sol",
+    "tool": "slither",
+    "expect": "Reentrancy and an unprotected owner setter."
+  },
+  {
+    "file": "src/Vault.sol",
+    "tool": "echidna",
+    "expect": "The assert in checkSolvency fails after transfer underflows."
+  },
+  {
+    "file": "src/safe.sol",
+    "tool": "echidna",
+    "expect": "The assert holds."
+  },
+  {
+    "file": "test/VaultInvariant.t.sol",
+    "tool": "foundry",
+    "expect": "invariant_balanceWithinDeposits fails."
+  },
+  {
+    "file": "test/safe.t.sol",
+    "tool": "foundry",
+    "expect": "The invariant holds."
+  },
+  {
+    "file": "echidna.yaml",
+    "tool": "echidna",
+    "expect": "Assertion mode configuration."
+  }
+]

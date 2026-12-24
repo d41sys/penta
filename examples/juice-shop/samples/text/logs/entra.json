@@ -1,0 +1,44 @@
+{
+  "value": [
+    {
+      "id": "entra-1",
+      "activityDateTime": "2026-03-02T08:50:00Z",
+      "activityDisplayName": "Consent to application",
+      "result": "success",
+      "initiatedBy": {
+        "user": {
+          "userPrincipalName": "mira@citruscart.example",
+          "ipAddress": "198.51.100.23"
+        }
+      },
+      "targetResources": [
+        {
+          "displayName": "Lab Mail Sync"
+        }
+      ],
+      "additionalDetails": [
+        {
+          "key": "scopes",
+          "value": "offline_access Mail.Read"
+        }
+      ]
+    },
+    {
+      "id": "entra-2",
+      "activityDateTime": "2026-03-02T08:53:00Z",
+      "activityDisplayName": "Add member to role",
+      "result": "success",
+      "initiatedBy": {
+        "user": {
+          "userPrincipalName": "mira@citruscart.example",
+          "ipAddress": "198.51.100.23"
+        }
+      },
+      "targetResources": [
+        {
+          "displayName": "Global Administrator"
+        }
+      ]
+    }
+  ]
+}

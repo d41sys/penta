@@ -1,0 +1,41 @@
+{
+  "meta": {
+    "sample": {
+      "sha256": "c17c17c17c17c17c17c17c17c17c17c17c17c17c17c17c17c17c17c17c17c17a",
+      "path": "lab-sample.bin"
+    },
+    "analysis": {
+      "format": "elf",
+      "arch": "amd64",
+      "os": "linux"
+    }
+  },
+  "rules": {
+    "connect to HTTP server": {
+      "meta": {
+        "name": "connect to HTTP server",
+        "namespace": "communication/http/client",
+        "attack": [
+          {
+            "tactic": "Command and Control",
+            "technique": "Application Layer Protocol",
+            "id": "T1071.001"
+          }
+        ]
+      }
+    },
+    "encode data using XOR": {
+      "meta": {
+        "name": "encode data using XOR",
+        "namespace": "data-manipulation/encoding/xor",
+        "attack": [
+          {
+            "tactic": "Defense Evasion",
+            "technique": "Obfuscated Files or Information",
+            "id": "T1027"
+          }
+        ]
+      }
+    }
+  }
+}

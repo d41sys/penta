@@ -1,0 +1,16 @@
+[
+  {
+    "id": "shell",
+    "description": "Shell inside a container",
+    "expected_match": true,
+    "payload": "{\"evt.type\": \"execve\", \"proc.name\": \"sh\", \"container.id\": \"a1b2c3d4\"}",
+    "payload_hex": null
+  },
+  {
+    "id": "node",
+    "description": "The API process",
+    "expected_match": false,
+    "payload": "{\"evt.type\": \"execve\", \"proc.name\": \"node\", \"container.id\": \"a1b2c3d4\"}",
+    "payload_hex": null
+  }
+]

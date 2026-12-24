@@ -1,0 +1,71 @@
+[
+  {
+    "uuid": "q-1",
+    "published": "2026-03-02T08:00:00Z",
+    "eventType": "user.session.start",
+    "displayMessage": "Routine activity",
+    "actor": {
+      "alternateId": "sam@citruscart.example"
+    },
+    "client": {
+      "ipAddress": "192.0.2.10",
+      "geographicalContext": {
+        "country": "NL"
+      }
+    },
+    "outcome": {
+      "result": "FAILURE"
+    },
+    "target": [
+      {
+        "alternateId": "sam@citruscart.example"
+      }
+    ]
+  },
+  {
+    "uuid": "q-2",
+    "published": "2026-03-02T08:01:00Z",
+    "eventType": "user.session.start",
+    "displayMessage": "Routine activity",
+    "actor": {
+      "alternateId": "sam@citruscart.example"
+    },
+    "client": {
+      "ipAddress": "192.0.2.10",
+      "geographicalContext": {
+        "country": "NL"
+      }
+    },
+    "outcome": {
+      "result": "SUCCESS"
+    },
+    "target": [
+      {
+        "alternateId": "sam@citruscart.example"
+      }
+    ]
+  },
+  {
+    "uuid": "q-3",
+    "published": "2026-03-02T17:00:00Z",
+    "eventType": "user.session.end",
+    "displayMessage": "Routine activity",
+    "actor": {
+      "alternateId": "sam@citruscart.example"
+    },
+    "client": {
+      "ipAddress": "192.0.2.10",
+      "geographicalContext": {
+        "country": "NL"
+      }
+    },
+    "outcome": {
+      "result": "SUCCESS"
+    },
+    "target": [
+      {
+        "alternateId": "sam@citruscart.example"
+      }
+    ]
+  }
+]
