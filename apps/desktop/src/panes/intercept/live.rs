@@ -493,6 +493,7 @@ fn seed_captures(folder: &Path) {
                 payload_blob_hash: None,
                 connection_id: None,
                 payload_len: Some(payload.len() as i64),
+                compressed_len: None,
                 edited: false,
             })
             .unwrap();

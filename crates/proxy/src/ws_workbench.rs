@@ -38,8 +38,9 @@ use crate::audit_config::validate_custom_header_name;
 use crate::egress::validate_request_target_path;
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::websocket::{
-    ParsedWsFrame, WsDecodeError, WsFrameDecoder, WsFrameOwner, record_ws_frame,
+    ParsedWsFrame, WsCompressedSize, WsDecodeError, WsFrameDecoder, WsFrameOwner, record_ws_frame,
 };
+use crate::ws_deflate::MessageInflater;
 
 /// Hard upper bound on frames retained in a [`WsWorkbenchLog`] ring buffer (`4_096`).
 pub const MAX_WS_LOG_FRAMES: usize = 4_096;
@@ -71,6 +72,10 @@ pub const MAX_WS_JSON_NODES: usize = 4_096;
 /// Uncompressed-to-compressed byte expansion ratio threshold flagging `permessage-deflate`
 /// compression bomb risk (`CWE-409`).
 pub const WS_COMPRESSION_BOMB_RATIO: usize = 20;
+
+/// Smallest unpacked message the ratio applies to: a repeated heartbeat shrinks to a few bytes
+/// and costs its reader nothing.
+const WS_COMPRESSION_BOMB_MIN_BYTES: usize = 64 * 1024;
 
 const WS_RFC6455_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -320,16 +325,17 @@ impl WsLoggedFrame {
         self
     }
 
-    /// Attach `permessage-deflate` compressed and uncompressed byte counts for
-    /// compression-bomb ratio auditing (`CWE-409`).
+    /// Attach the sizes of a message that crossed the wire as `permessage-deflate`, for
+    /// compression-bomb ratio auditing (`CWE-409`). The payload is the inflated one.
     #[must_use]
-    pub const fn with_compression(
-        mut self,
-        compressed_bytes: usize,
-        uncompressed_bytes: usize,
-    ) -> Self {
+    pub fn with_compression(mut self, compressed_bytes: usize, uncompressed_bytes: usize) -> Self {
         self.compressed_bytes = compressed_bytes;
         self.uncompressed_bytes = uncompressed_bytes;
+        if uncompressed_bytes > self.payload_bytes.len() {
+            self.original_len = uncompressed_bytes;
+            self.truncated = true;
+            self.payload_view = build_payload_view(self.opcode, &self.payload_bytes, true);
+        }
         self
     }
 
@@ -454,29 +460,6 @@ impl WsWorkbenchLog {
         let seq = self.allocate_seq();
         let frame =
             WsLoggedFrame::from_raw(seq, connection_id, timestamp_ms, direction, opcode, payload);
-        self.push_internal(frame)
-    }
-
-    /// Record a WebSocket frame alongside `permessage-deflate` compression size metrics.
-    pub fn record_frame_with_compression(
-        &mut self,
-        connection_id: impl Into<String>,
-        direction: WsDirection,
-        opcode: WsOpcode,
-        payload: &[u8],
-        compressed_bytes: usize,
-        uncompressed_bytes: usize,
-    ) -> &WsLoggedFrame {
-        let seq = self.allocate_seq();
-        let frame = WsLoggedFrame::from_raw(
-            seq,
-            connection_id,
-            now_epoch_ms(),
-            direction,
-            opcode,
-            payload,
-        )
-        .with_compression(compressed_bytes, uncompressed_bytes);
         self.push_internal(frame)
     }
 
@@ -835,6 +818,7 @@ fn check_compression_bomb(
     for frame in frames {
         if let Some(ratio) = frame.uncompressed_bytes.checked_div(frame.compressed_bytes)
             && ratio >= WS_COMPRESSION_BOMB_RATIO
+            && frame.uncompressed_bytes >= WS_COMPRESSION_BOMB_MIN_BYTES
         {
             anomalous_count = anomalous_count.saturating_add(1);
             max_ratio = max_ratio.max(ratio);
@@ -1388,22 +1372,22 @@ async fn run_ws_exchange(
 
     let mut decoder =
         WsFrameDecoder::with_limits(MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_FRAME_PAYLOAD_BYTES);
+    let mut inflater = MessageInflater::negotiated(&handshake_headers);
     let mut received_frames: Vec<WsLoggedFrame> = Vec::new();
-    let mut next_seq = 2_u64;
     let mut saw_close = false;
 
     if !leftover.is_empty() {
         let initial_frames = decoder
             .push_and_drain(&leftover)
             .map_err(map_decode_error)?;
-        for frame in initial_frames {
+        for mut frame in initial_frames {
+            let compressed = inflate_frame(inflater.as_mut(), &mut frame);
             if handle_server_frame(
                 &mut stream,
                 frame,
+                compressed,
                 &connection_id,
-                &mut next_seq,
                 &mut received_frames,
-                ctx.max_response_frames,
                 ctx.deadline,
             )
             .await?
@@ -1425,14 +1409,14 @@ async fn run_ws_exchange(
                 let decoded = decoder
                     .push_and_drain(&read_buf[..n])
                     .map_err(map_decode_error)?;
-                for frame in decoded {
+                for mut frame in decoded {
+                    let compressed = inflate_frame(inflater.as_mut(), &mut frame);
                     if handle_server_frame(
                         &mut stream,
                         frame,
+                        compressed,
                         &connection_id,
-                        &mut next_seq,
                         &mut received_frames,
-                        ctx.max_response_frames,
                         ctx.deadline,
                     )
                     .await?
@@ -1721,7 +1705,7 @@ async fn run_repeater(
         connection_id: Some(connection_id),
         traffic_id: None,
     };
-    let record = |direction, opcode: u8, payload: &[u8]| {
+    let record = |direction, opcode: u8, payload: &[u8], compressed| {
         record_ws_frame(
             &recorder.store,
             &recorder.blobs,
@@ -1730,9 +1714,11 @@ async fn run_repeater(
             direction,
             opcode,
             payload,
+            compressed,
             false,
         )
     };
+    let mut inflater = MessageInflater::negotiated(&upgraded.handshake_headers);
     let (mut reader, mut writer) = tokio::io::split(upgraded.stream);
     let mut decoder =
         WsFrameDecoder::with_limits(MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_FRAME_PAYLOAD_BYTES);
@@ -1744,8 +1730,14 @@ async fn run_repeater(
                 break;
             };
             pending.clear();
-            for frame in frames {
-                record(WsDirection::ServerToClient, frame.opcode, &frame.payload);
+            for mut frame in frames {
+                let compressed = inflate_frame(inflater.as_mut(), &mut frame);
+                record(
+                    WsDirection::ServerToClient,
+                    frame.opcode,
+                    &frame.payload,
+                    compressed,
+                );
                 let reply = match WsOpcode::from_raw(frame.opcode) {
                     Some(WsOpcode::Ping) => Some(WsOpcode::Pong),
                     Some(WsOpcode::Close) => Some(WsOpcode::Close),
@@ -1759,7 +1751,7 @@ async fn run_repeater(
                     };
                     let _ = write_client_frame(&mut writer, reply, body).await;
                     if reply == WsOpcode::Close {
-                        record(WsDirection::ClientToServer, reply.as_raw(), body);
+                        record(WsDirection::ClientToServer, reply.as_raw(), body, None);
                         break 'session;
                     }
                 }
@@ -1770,9 +1762,10 @@ async fn run_repeater(
                 Some(RepeaterCommand::Send { opcode, payload, reply }) => {
                     let sent = write_client_frame(&mut writer, opcode, &payload).await;
                     let result = sent.and_then(|()| {
-                        record(WsDirection::ClientToServer, opcode.as_raw(), &payload).ok_or_else(
-                            || WsWorkbenchError::ProtocolError("could not record the frame".into()),
-                        )
+                        record(WsDirection::ClientToServer, opcode.as_raw(), &payload, None)
+                            .ok_or_else(|| {
+                                WsWorkbenchError::ProtocolError("could not record the frame".into())
+                            })
                     });
                     let failed = result.is_err();
                     let _ = reply.send(result);
@@ -1783,7 +1776,12 @@ async fn run_repeater(
                 Some(RepeaterCommand::Close) | None => {
                     let normal = 1000_u16.to_be_bytes();
                     if write_client_frame(&mut writer, WsOpcode::Close, &normal).await.is_ok() {
-                        record(WsDirection::ClientToServer, WsOpcode::Close.as_raw(), &normal);
+                        record(
+                            WsDirection::ClientToServer,
+                            WsOpcode::Close.as_raw(),
+                            &normal,
+                            None,
+                        );
                     }
                     break;
                 }
@@ -1824,13 +1822,37 @@ where
     .map_err(|err| io_error(err.to_string()))
 }
 
+/// Replace the payload of a compressed message with its inflated bytes and return its sizes.
+/// A message that cannot be inflated keeps its wire bytes.
+fn inflate_frame(
+    inflater: Option<&mut MessageInflater>,
+    frame: &mut ParsedWsFrame,
+) -> Option<WsCompressedSize> {
+    if !frame.compressed {
+        return None;
+    }
+    let mut inflated = inflater?.read(&frame.payload, MAX_WS_FRAME_PAYLOAD_BYTES)?;
+    // Text cut inside a character would read as binary, which is saved without redaction.
+    if inflated.total > inflated.payload.len()
+        && let Err(e) = std::str::from_utf8(&inflated.payload)
+        && e.error_len().is_none()
+    {
+        inflated.payload.truncate(e.valid_up_to());
+    }
+    let wire = std::mem::replace(&mut frame.payload, inflated.payload).len();
+    Some(WsCompressedSize {
+        wire,
+        inflated: inflated.total,
+    })
+}
+
+/// Log one server frame and answer it; true when it closed the connection.
 async fn handle_server_frame<S>(
     stream: &mut S,
     frame: ParsedWsFrame,
+    compressed: Option<WsCompressedSize>,
     connection_id: &str,
-    next_seq: &mut u64,
     received_frames: &mut Vec<WsLoggedFrame>,
-    max_response_frames: usize,
     deadline: tokio::time::Instant,
 ) -> Result<bool, WsWorkbenchError>
 where
@@ -1848,21 +1870,20 @@ where
         ))
     })?;
 
-    if received_frames.len() < max_response_frames {
-        let seq = *next_seq;
-        *next_seq = next_seq.saturating_add(1);
-        received_frames.push(
-            WsLoggedFrame::from_raw(
-                seq,
-                connection_id.to_string(),
-                now_epoch_ms(),
-                WsDirection::ServerToClient,
-                opcode,
-                &frame.payload,
-            )
-            .with_flags(frame.fin, frame.masked),
-        );
+    let mut logged = WsLoggedFrame::from_raw(
+        // The sent frame is 1.
+        received_frames.len() as u64 + 2,
+        connection_id.to_string(),
+        now_epoch_ms(),
+        WsDirection::ServerToClient,
+        opcode,
+        &frame.payload,
+    )
+    .with_flags(frame.fin, frame.masked);
+    if let Some(size) = compressed {
+        logged = logged.with_compression(size.wire, size.inflated);
     }
+    received_frames.push(logged);
 
     match opcode {
         WsOpcode::Close => {
@@ -2462,6 +2483,37 @@ fn now_epoch_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_compressed_text_is_cut_between_characters() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let text = format!("x{}", "é".repeat(200_000));
+        let mut wire = Vec::with_capacity(text.len());
+        flate2::Compress::new(flate2::Compression::default(), false).compress_vec(
+            text.as_bytes(),
+            &mut wire,
+            flate2::FlushCompress::Sync,
+        )?;
+        let answer = [(
+            "Sec-WebSocket-Extensions".to_string(),
+            "permessage-deflate".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let mut inflater = MessageInflater::negotiated(&answer);
+        let mut frame = ParsedWsFrame {
+            fin: true,
+            opcode: 0x1,
+            masked: false,
+            compressed: true,
+            payload: wire[..wire.len() - 4].to_vec(),
+        };
+        let size = inflate_frame(inflater.as_mut(), &mut frame).ok_or("not inflated")?;
+        assert_eq!(size.inflated, text.len());
+        assert_eq!(frame.payload.len(), MAX_WS_FRAME_PAYLOAD_BYTES - 1);
+        assert!(text.starts_with(std::str::from_utf8(&frame.payload)?));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn handshake_accepts_upgrade_tokens_on_any_header_line() -> Result<(), WsWorkbenchError> {
