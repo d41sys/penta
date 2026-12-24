@@ -1360,6 +1360,36 @@ async fn a_finding_is_where_its_first_exchange_went() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_path_typed_with_dot_segments_is_the_page_it_resolves_to() -> TestResult {
+    let h = Harness::new("dots")?;
+    let (port, _) = target().await?;
+    let ctx = h.ctx(lab_scope(), None)?;
+    let plain_id = exchanges(&ctx, port, &["/search?q=1"]).await?[0];
+    // Sent as Repeater sends it.
+    let request = proxy::ReplayRequest {
+        method: "GET".into(),
+        url: format!("http://127.0.0.1:{port}/app/../search?q=1"),
+        headers: domain::HeaderList::new(),
+        body: Vec::new(),
+    };
+    let options = proxy::ReplayOptions {
+        typed_target: true,
+        ..proxy::ReplayOptions::default()
+    };
+    let typed_id = proxy::replay_with_options(&request, &lab_scope(), &h.store, options)
+        .await?
+        .traffic_id;
+    let typed = h.store.get_traffic_by_id(typed_id)?.ok_or("typed")?;
+    assert_eq!(typed.path, "/app/../search?q=1");
+    for parameter in [None, Some("q")] {
+        let plain = report_xss(&ctx, json!({ "traffic_id": plain_id }), parameter).await?;
+        let dotted = report_xss(&ctx, json!({ "traffic_id": typed_id }), parameter).await?;
+        assert_eq!(dotted["finding_id"], plain["finding_id"], "{parameter:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn two_lines_of_a_file_are_two_findings() -> TestResult {
     let h = Harness::new("lines")?;
     let ctx = h.ctx(lab_scope(), None)?;

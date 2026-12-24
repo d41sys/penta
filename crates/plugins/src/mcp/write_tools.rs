@@ -1315,6 +1315,15 @@ fn exchange_place(record: &TrafficRecord) -> String {
     scrub_sensitive_text(&format!("{}{path}", record.host))
 }
 
+/// The path a finding is filed under. History keeps a path as it was typed; `/a/../b` is the
+/// page `/b`, where a scan files its own finding.
+fn resolved_path(typed: &str) -> String {
+    url::Url::parse(&format!("http://host{typed}")).map_or_else(
+        |_| typed.to_string(),
+        |url| url[url::Position::BeforePath..url::Position::AfterQuery].to_string(),
+    )
+}
+
 /// Where a finding is: its asset, its fingerprint and the words for it.
 struct FindingPlace {
     asset: String,
@@ -1375,11 +1384,12 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                     .ok_or_else(|| format!("evidence: no History item with id {id}"))?;
                 place.get_or_insert_with(|| {
                     let host = host_without_port(&record.host);
+                    let path = resolved_path(&record.path);
                     FindingPlace {
                         asset: format!("host:{}", record.host),
                         fingerprint: match parameter {
-                            Some(name) => parameter_fingerprint(&cwe, &host, &record.path, name),
-                            None => compute_finding_fingerprint(&cwe, &host, &record.path),
+                            Some(name) => parameter_fingerprint(&cwe, &host, &path, name),
+                            None => compute_finding_fingerprint(&cwe, &host, &path),
                         },
                         text: exchange_place(&record),
                     }
