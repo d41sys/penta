@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
-use crate::active::{AuditRequest, Probe, Scan};
+use crate::active::{AuditRequest, BASELINE_FAILED, Probe, Scan};
 use crate::api_audit::ApiAuditSeverity;
 use crate::api_scan::{EndpointFinding, persist_endpoint_finding};
 use crate::intruder::{AttackContext, AttackControl};
@@ -502,10 +502,7 @@ pub async fn run_jwt_attack(
         scan.send(&replace_token(request, token, &tampered(token)))
             .await,
     ) else {
-        report.error = Some(
-            scan.halted
-                .unwrap_or_else(|| "The baseline request failed or is out of scope".into()),
-        );
+        report.error = Some(scan.failure().unwrap_or_else(|| BASELINE_FAILED.into()));
         return report;
     };
     report.inconclusive = alike(&base, &ctrl);
@@ -563,7 +560,7 @@ pub async fn run_jwt_attack(
             accepted,
         });
     }
-    report.error = scan.halted;
+    report.error = scan.failure();
     report
 }
 

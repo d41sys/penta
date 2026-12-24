@@ -21,8 +21,8 @@ use proxy::active::AuditRequest;
 
 use model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
-    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, filter_tasks, issue_total,
-    progress_fraction, upsert_task,
+    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, ending_toast, filter_tasks,
+    issue_total, progress_fraction, upsert_task,
 };
 use wizard::WizardState;
 
@@ -94,7 +94,17 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
             if app.scans.selected_id == Some(task_id) {
                 app.scans.detail = host.get_scan_task(task_id);
             }
+            let ended = !task.state.is_running()
+                && app
+                    .scans
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == task_id && t.state.is_running());
+            let toast = ended.then(|| ending_toast(&task)).flatten();
             upsert_task(&mut app.scans.tasks, task);
+            if let Some((tone, words)) = toast {
+                app.toast(tone, words);
+            }
         }
         ScanUiEvent::Removed { task_id } => {
             app.scans.tasks.retain(|t| t.id != task_id);
@@ -489,6 +499,7 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
             let id = task.id;
             let state_color = match task.state {
                 ScanState::Failed => t.colors.danger,
+                ScanState::Incomplete => t.colors.warning,
                 ScanState::Finished | ScanState::Stopped => ink.muted,
                 _ => ink.body,
             };
@@ -626,11 +637,92 @@ mod tests {
             )
             .await;
             assert_eq!(hits.load(Ordering::SeqCst) - before, 1, "{kind:?}");
-            assert_eq!(reg.get(id).unwrap().summary.state, ScanState::Failed);
+            let detail = reg.get(id).unwrap();
+            assert_eq!(detail.summary.state, ScanState::Failed);
+            // The audit the API scan did not get to lists its request.
+            assert_eq!(
+                detail.untested.total(),
+                usize::from(kind == ScanKind::Api),
+                "{kind:?}"
+            );
         }
 
         server.abort();
         std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_left_inputs_untested_ends_incomplete() {
+        use proxy::scan_report::UntestedReason;
+        use weft::kit::Tone;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let reg = Arc::new(ScanRegistry::new());
+        let request = |target: &str| proxy::active::AuditRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}{target}"),
+            headers: Default::default(),
+            body: String::new(),
+        };
+        let spec = |requests, budget| {
+            let mut spec = ScanTaskSpec::default_for(ScanKind::Audit);
+            spec.requests = requests;
+            spec.audit.checks = vec![proxy::active::CheckId::XssReflected];
+            spec.audit.test_headers = Vec::new();
+            spec.audit.max_requests = budget;
+            spec
+        };
+        let run = async |spec: ScanTaskSpec, stopped: bool| {
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            if stopped {
+                control.stop();
+            }
+            let deps = deps.clone();
+            run_task_in_registry(Arc::clone(&reg), None, deps, id, spec, Vec::new(), control).await;
+            reg.get(id).unwrap()
+        };
+
+        // The budget covers the first request only.
+        let requests = vec![request("/?a=1"), request("/?b=1"), request("/?c=1")];
+        let detail = run(spec(requests.clone(), 4), false).await;
+        assert_eq!(detail.summary.state, ScanState::Incomplete);
+        assert_eq!((detail.summary.items_done, detail.summary.untested), (1, 2));
+        assert_eq!(detail.untested.count(UntestedReason::BudgetSpent), 2);
+        assert_eq!(
+            super::ending_toast(&detail.summary),
+            Some((Tone::Warning, "Incomplete: 2 inputs not tested".to_string()))
+        );
+
+        // What the strategy leaves out does not make the scan incomplete.
+        let left_out = vec![request("/?a=1&csrf_token=2")];
+        let detail = run(spec(left_out, 100), false).await;
+        assert_eq!(detail.summary.state, ScanState::Finished);
+        assert_eq!(
+            super::ending_toast(&detail.summary),
+            Some((Tone::Success, "Finished: 1 input skipped".to_string()))
+        );
+
+        // A stopped scan keeps its state, sends nothing and lists what was left.
+        let detail = run(spec(requests, 100), true).await;
+        assert_eq!(detail.summary.state, ScanState::Stopped);
+        assert_eq!(detail.summary.requests_sent, 0);
+        assert_eq!(detail.untested.count(UntestedReason::Stopped), 3);
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -653,11 +745,13 @@ mod tests {
             requests_sent: 0,
             current_url: None,
             issue_counts: Default::default(),
+            untested: 0,
             error: None,
         };
         assert_eq!(progress_fraction(&task(ScanState::Crawling)), 0.25);
         assert_eq!(progress_fraction(&task(ScanState::Stopped)), 0.25);
         assert_eq!(progress_fraction(&task(ScanState::Failed)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Incomplete)), 0.25);
         assert_eq!(progress_fraction(&task(ScanState::Finished)), 1.0);
     }
 

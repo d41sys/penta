@@ -2,6 +2,18 @@
 
 All notable changes to Penta are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Penta is at `0.1.0` and has no tagged release yet.
 
+## Unreleased
+
+### Added
+
+- A scan lists the inputs it did not test, by reason, under its issues, and tells how many when it ends. A scan that spent its request budget, or that the server did not answer, ends as Incomplete instead of Finished.
+
+### Fixed
+
+- An active scan no longer skips an input because another endpoint has one of the same name. `id` on `/orders/1` and `/orders/2` is one input, `id` on `/users` is another; the strategy's limit counts each. Headers and cookies are still counted per site.
+- An active scan no longer drops issues it confirmed after the fifth of a kind on a site.
+- Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
+
 ## 0.1.0 - Unreleased
 
 ### Added

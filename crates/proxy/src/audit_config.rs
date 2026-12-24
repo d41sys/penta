@@ -1,6 +1,6 @@
-//! Open-Suite-inspired Audit Strategy, Frequent Insertion Point Limiter, Safe Payload Relocation,
-//! Issue Noise Reducer (`OT-SCAN-AUDIT-*` / `OT-SCAN-POINTS-*`), and Live Session Auth-Macro
-//! 401/403 Auto-Refresh State Machine (`#56`).
+//! Open-Suite-inspired Audit Strategy, Frequent Insertion Point Limiter, Safe Payload Relocation
+//! (`OT-SCAN-AUDIT-*` / `OT-SCAN-POINTS-*`), and Live Session Auth-Macro 401/403
+//! Auto-Refresh State Machine (`#56`).
 //!
 //! All state trackers enforce hard memory bounds (`CWE-400`), all payload and header mutations
 //! enforce strict RFC 9110 header-name validation plus CR/LF/NUL and hop-by-hop/framing header
@@ -21,13 +21,13 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
+use crate::active::{InsertionKind, InsertionPoint};
 use crate::egress::SessionJarStore;
+use crate::scan_report::UntestedReason;
+use crate::traffic_schema::fold_path_template;
 
-/// Maximum unique `(origin, param_name)` keys retained by [`FrequentInsertionPointTracker`].
+/// Maximum inputs [`FrequentInsertionPointTracker`] counts; an input past it is always tested.
 pub const MAX_TRACKED_KEYS: usize = 8_192;
-
-/// Maximum unique `(origin, rule_id)` alert buckets retained by [`IssueNoiseReducer`].
-pub const MAX_NOISE_BUCKETS: usize = 4_096;
 
 /// Maximum sequential steps allowed in a single [`AuthMacroRefreshEngine::run_macro`] invocation.
 pub const MAX_AUTH_MACRO_STEPS: usize = 8;
@@ -55,9 +55,6 @@ pub const MAX_AUDIT_CONSECUTIVE_TIMEOUTS_PER_HOST: usize = 10;
 
 /// Hard upper bound for `max_frequent_param_occurrences` in [`AuditExecutionConfig`].
 pub const MAX_AUDIT_FREQUENT_PARAM_OCCURRENCES: usize = 128;
-
-/// Hard upper bound for `max_alerts_per_rule_per_origin` in [`AuditExecutionConfig`].
-pub const MAX_AUDIT_ALERTS_PER_RULE_PER_ORIGIN: usize = 100;
 
 const MAX_HEADER_NAME_LEN: usize = 256;
 const MAX_EXTRACTED_TOKEN_LEN: usize = 8_192;
@@ -156,8 +153,8 @@ pub enum AuditStrategy {
     Thorough,
 }
 
-/// Bounded execution parameters governing active audit insertion points, payloads, timeouts,
-/// frequent-point capping, and per-rule alert noise reduction.
+/// Bounded execution parameters governing active audit insertion points, payloads,
+/// timeouts and frequent-point capping.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditExecutionConfig {
     pub strategy: AuditStrategy,
@@ -165,8 +162,6 @@ pub struct AuditExecutionConfig {
     pub max_payloads_per_point: usize,
     pub max_consecutive_timeouts_per_host: usize,
     pub max_frequent_param_occurrences: usize,
-    pub max_alerts_per_rule_per_origin: usize,
-    pub noise_reduction_enabled: bool,
 }
 
 impl Default for AuditExecutionConfig {
@@ -186,8 +181,6 @@ impl AuditExecutionConfig {
                 max_payloads_per_point: 8,
                 max_consecutive_timeouts_per_host: 2,
                 max_frequent_param_occurrences: 3,
-                max_alerts_per_rule_per_origin: 3,
-                noise_reduction_enabled: true,
             },
             AuditStrategy::Balanced => Self {
                 strategy,
@@ -195,8 +188,6 @@ impl AuditExecutionConfig {
                 max_payloads_per_point: 24,
                 max_consecutive_timeouts_per_host: 3,
                 max_frequent_param_occurrences: 5,
-                max_alerts_per_rule_per_origin: 5,
-                noise_reduction_enabled: true,
             },
             AuditStrategy::Thorough => Self {
                 strategy,
@@ -204,8 +195,6 @@ impl AuditExecutionConfig {
                 max_payloads_per_point: 64,
                 max_consecutive_timeouts_per_host: 5,
                 max_frequent_param_occurrences: 12,
-                max_alerts_per_rule_per_origin: 10,
-                noise_reduction_enabled: true,
             },
         }
     }
@@ -235,12 +224,6 @@ impl AuditExecutionConfig {
                 1,
                 MAX_AUDIT_FREQUENT_PARAM_OCCURRENCES,
             ),
-            max_alerts_per_rule_per_origin: clamp_usize(
-                self.max_alerts_per_rule_per_origin,
-                1,
-                MAX_AUDIT_ALERTS_PER_RULE_PER_ORIGIN,
-            ),
-            noise_reduction_enabled: self.noise_reduction_enabled,
         }
     }
 }
@@ -259,104 +242,101 @@ const fn clamp_usize(value: usize, min: usize, max: usize) -> usize {
 // 2. Frequent Insertion Point Limiter
 // ============================================================================
 
-/// Bounded tracker capping repeated fuzzing of ubiquitous parameters (such as anti-CSRF tokens
-/// or analytics parameters) across pages of the same origin.
+/// Where a request goes, as the tracker counts it: `/orders/1` and `/orders/2` are one route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRoute {
+    origin: String,
+    method: String,
+    path: String,
+}
+
+impl AuditRoute {
+    #[must_use]
+    pub fn new(method: &str, url: &Url) -> Self {
+        Self {
+            origin: url.origin().ascii_serialization(),
+            method: method.to_ascii_uppercase(),
+            path: fold_path_template(url.path()).template,
+        }
+    }
+}
+
+/// Decides which inputs a scan leaves out because it tested them often enough already, or
+/// because they are rarely worth testing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrequentInsertionPointTracker {
     max_occurrences: usize,
-    skip_common_defaults: bool,
-    counts: BTreeMap<(String, String), usize>,
-    skipped_frequent_count: u64,
+    counts: BTreeMap<String, usize>,
 }
 
 impl FrequentInsertionPointTracker {
-    /// Create a tracker allowing each normalized `(origin, param_name)` pair to be tested at most
-    /// `max_occurrences` times before returning `false`.
+    /// Each input is tested at most `max_occurrences` times.
     #[must_use]
-    pub fn new(max_occurrences: usize) -> Self {
+    pub const fn new(max_occurrences: usize) -> Self {
         Self {
             max_occurrences,
-            skip_common_defaults: false,
             counts: BTreeMap::new(),
-            skipped_frequent_count: 0,
         }
     }
 
-    /// Create a tracker initialized from [`AuditExecutionConfig::max_frequent_param_occurrences`].
-    #[must_use]
-    pub fn from_config(config: &AuditExecutionConfig) -> Self {
-        Self::new(config.clamped().max_frequent_param_occurrences)
-    }
-
-    /// Enable or disable immediate skipping of well-known anti-CSRF and analytics parameters
-    /// (e.g. `csrf_token`, `_csrf`, `__RequestVerificationToken`, `utm_source`, `gclid`).
-    #[must_use]
-    pub const fn with_skip_common_defaults(mut self, enabled: bool) -> Self {
-        self.skip_common_defaults = enabled;
-        self
-    }
-
-    /// Return `true` if `param_name` is a recognized anti-CSRF, framework state, or analytics
-    /// boilerplate parameter name (case-insensitive).
-    #[must_use]
-    pub fn is_common_frequent_param(param_name: &str) -> bool {
-        let norm = param_name.trim().to_ascii_lowercase();
-        COMMON_FREQUENT_PARAMS.contains(&norm.as_str())
-    }
-
-    /// Record an observation of `(origin, param_name)` and return `true` if the insertion point
-    /// should still be tested, or `false` once `seen > max_occurrences` (or when common-default
-    /// skipping is enabled and matches).
-    pub fn should_test(&mut self, origin: &str, param_name: &str) -> bool {
-        let norm_origin = normalize_origin_key(origin);
-        let norm_param = param_name.trim().to_ascii_lowercase();
-
-        if self.skip_common_defaults && COMMON_FREQUENT_PARAMS.contains(&norm_param.as_str()) {
-            self.skipped_frequent_count = self.skipped_frequent_count.saturating_add(1);
-            return false;
+    /// Why `point` is left out this time; `None` when it is to be tested, which counts it. A
+    /// header or cookie is on every request, so it is one input per origin; any other point is
+    /// one per route.
+    pub fn skip(&mut self, route: &AuditRoute, point: &InsertionPoint) -> Option<UntestedReason> {
+        // A JSON point is named by its pointer.
+        let name = match point.kind {
+            InsertionKind::Json => point.name.rsplit('/').next().unwrap_or(&point.name),
+            _ => &point.name,
+        };
+        if COMMON_FREQUENT_PARAMS
+            .iter()
+            .any(|common| common.eq_ignore_ascii_case(name.trim()))
+        {
+            return Some(UntestedReason::RarelyUseful);
         }
-
-        let key = (norm_origin, norm_param);
+        let key = Self::key(route, point);
         if let Some(seen) = self.counts.get_mut(&key) {
-            *seen = seen.saturating_add(1);
-            if *seen > self.max_occurrences {
-                self.skipped_frequent_count = self.skipped_frequent_count.saturating_add(1);
-                return false;
+            if *seen >= self.max_occurrences {
+                return Some(UntestedReason::Repeated);
             }
-            return true;
-        }
-
-        if self.counts.len() < MAX_TRACKED_KEYS {
+            *seen += 1;
+        } else if self.counts.len() < MAX_TRACKED_KEYS {
             self.counts.insert(key, 1);
         }
+        None
+    }
 
-        if 1 > self.max_occurrences {
-            self.skipped_frequent_count = self.skipped_frequent_count.saturating_add(1);
-            return false;
+    /// Take back the count of a point that was not tested in the end, so that a target that did
+    /// not answer costs the next request nothing.
+    pub fn not_tested(&mut self, route: &AuditRoute, point: &InsertionPoint) {
+        if let Some(seen) = self.counts.get_mut(&Self::key(route, point)) {
+            *seen = seen.saturating_sub(1);
         }
-        true
     }
 
-    /// Return how many times `(origin, param_name)` has been observed so far.
-    #[must_use]
-    pub fn seen_count(&self, origin: &str, param_name: &str) -> usize {
-        let key = (
-            normalize_origin_key(origin),
-            param_name.trim().to_ascii_lowercase(),
-        );
-        self.counts.get(&key).copied().unwrap_or(0)
-    }
-
-    /// Cumulative number of insertion points skipped due to frequency limits or common defaults.
-    #[must_use]
-    pub const fn skipped_frequent_count(&self) -> u64 {
-        self.skipped_frequent_count
-    }
-
-    /// Number of unique `(origin, param_name)` keys currently tracked (always `<= MAX_TRACKED_KEYS`).
-    #[must_use]
-    pub fn tracked_key_count(&self) -> usize {
-        self.counts.len()
+    fn key(route: &AuditRoute, point: &InsertionPoint) -> String {
+        let AuditRoute {
+            origin,
+            method,
+            path,
+        } = route;
+        match point.kind {
+            InsertionKind::Header | InsertionKind::Cookie => format!(
+                "{origin}\n{:?}\n{}",
+                point.kind,
+                point.name.to_ascii_lowercase()
+            ),
+            InsertionKind::Query
+            | InsertionKind::Form
+            | InsertionKind::Json
+            | InsertionKind::Xml
+            | InsertionKind::PathSegment => {
+                format!(
+                    "{origin}\n{method}\n{path}\n{:?}\n{}",
+                    point.kind, point.name
+                )
+            }
+        }
     }
 }
 
@@ -842,162 +822,7 @@ fn decode_json_pointer_segments(rest: &str) -> Result<Vec<String>, AuditConfigEr
 }
 
 // ============================================================================
-// 4. Issue Noise Reducer
-// ============================================================================
-
-/// Decision emitted by [`IssueNoiseReducer::record_alert`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
-pub enum NoiseDecision {
-    Emit,
-    Suppress { suppressed_total: u64 },
-}
-
-/// Deterministic per-`(origin, rule_id)` suppression summary emitted by
-/// [`IssueNoiseReducer::suppressed_summary`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SuppressedRuleSummary {
-    pub origin: String,
-    pub rule_id: String,
-    pub emitted_count: usize,
-    pub suppressed_count: u64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct NoiseBucket {
-    emitted: usize,
-    suppressed: u64,
-}
-
-/// Bounded alert deduplicator and noise capper keyed by normalized `(origin, rule_id)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssueNoiseReducer {
-    max_per_rule_per_origin: usize,
-    enabled: bool,
-    buckets: BTreeMap<(String, String), NoiseBucket>,
-    total_suppressed: u64,
-}
-
-impl IssueNoiseReducer {
-    /// Create an enabled noise reducer emitting at most `max_per_rule_per_origin` alerts per
-    /// `(origin, rule_id)` pair.
-    #[must_use]
-    pub fn new(max_per_rule_per_origin: usize) -> Self {
-        Self {
-            max_per_rule_per_origin,
-            enabled: true,
-            buckets: BTreeMap::new(),
-            total_suppressed: 0,
-        }
-    }
-
-    /// Create a noise reducer from [`AuditExecutionConfig`].
-    #[must_use]
-    pub fn from_config(config: &AuditExecutionConfig) -> Self {
-        let clamped = config.clamped();
-        Self {
-            max_per_rule_per_origin: clamped.max_alerts_per_rule_per_origin,
-            enabled: clamped.noise_reduction_enabled,
-            buckets: BTreeMap::new(),
-            total_suppressed: 0,
-        }
-    }
-
-    /// Toggle whether suppression is active. When disabled, every alert returns
-    /// [`NoiseDecision::Emit`].
-    #[must_use]
-    pub const fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Record an alert for `(origin, rule_id)` and decide whether to emit or suppress it.
-    pub fn record_alert(&mut self, origin: &str, rule_id: &str) -> NoiseDecision {
-        if !self.enabled {
-            return NoiseDecision::Emit;
-        }
-
-        let key = (
-            normalize_origin_key(origin),
-            rule_id.trim().to_ascii_lowercase(),
-        );
-
-        if let Some(bucket) = self.buckets.get_mut(&key) {
-            if bucket.emitted < self.max_per_rule_per_origin {
-                bucket.emitted = bucket.emitted.saturating_add(1);
-                return NoiseDecision::Emit;
-            }
-            bucket.suppressed = bucket.suppressed.saturating_add(1);
-            self.total_suppressed = self.total_suppressed.saturating_add(1);
-            return NoiseDecision::Suppress {
-                suppressed_total: bucket.suppressed,
-            };
-        }
-
-        if self.buckets.len() < MAX_NOISE_BUCKETS {
-            if self.max_per_rule_per_origin == 0 {
-                self.buckets.insert(
-                    key,
-                    NoiseBucket {
-                        emitted: 0,
-                        suppressed: 1,
-                    },
-                );
-                self.total_suppressed = self.total_suppressed.saturating_add(1);
-                return NoiseDecision::Suppress {
-                    suppressed_total: 1,
-                };
-            }
-            self.buckets.insert(
-                key,
-                NoiseBucket {
-                    emitted: 1,
-                    suppressed: 0,
-                },
-            );
-            return NoiseDecision::Emit;
-        }
-
-        if self.max_per_rule_per_origin == 0 {
-            self.total_suppressed = self.total_suppressed.saturating_add(1);
-            return NoiseDecision::Suppress {
-                suppressed_total: 1,
-            };
-        }
-        NoiseDecision::Emit
-    }
-
-    /// Return deterministic summaries for every `(origin, rule_id)` bucket that suppressed at least
-    /// one alert.
-    #[must_use]
-    pub fn suppressed_summary(&self) -> Vec<SuppressedRuleSummary> {
-        self.buckets
-            .iter()
-            .filter(|(_, bucket)| bucket.suppressed > 0)
-            .map(|((origin, rule_id), bucket)| SuppressedRuleSummary {
-                origin: origin.clone(),
-                rule_id: rule_id.clone(),
-                emitted_count: bucket.emitted,
-                suppressed_count: bucket.suppressed,
-            })
-            .collect()
-    }
-
-    /// Total suppressed alerts across all tracked `(origin, rule_id)` buckets.
-    #[must_use]
-    pub const fn total_suppressed(&self) -> u64 {
-        self.total_suppressed
-    }
-
-    /// Number of unique `(origin, rule_id)` buckets currently tracked (always `<= MAX_NOISE_BUCKETS`).
-    #[must_use]
-    pub fn bucket_count(&self) -> usize {
-        self.buckets.len()
-    }
-}
-
-// ============================================================================
-// 5. Live Session Auth-Macro 401/403 Auto-Refresh State Machine (#56)
+// 4. Live Session Auth-Macro 401/403 Auto-Refresh State Machine (#56)
 // ============================================================================
 
 /// Strategy for extracting refreshed authentication material from an auth-macro HTTP response.
@@ -1614,10 +1439,6 @@ fn is_rfc9110_tchar(b: u8) -> bool {
                 | b'|'
                 | b'~'
         )
-}
-
-fn normalize_origin_key(origin: &str) -> String {
-    origin.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
 fn set_header_ci(headers: &mut HeaderList, name: &str, value: &str) {

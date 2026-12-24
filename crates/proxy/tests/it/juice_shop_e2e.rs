@@ -877,10 +877,11 @@ async fn audit_search(ws: &Workspace) -> proxy::active::AuditReport {
 #[tokio::test]
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn active_scan_confirms_search_sql_injection() -> TestResult {
+    use proxy::scan_report::ScanEnding;
     let base = juice_or_skip!();
     let ws = Workspace::new(&base, "active")?;
     let report = audit_search(&ws).await;
-    assert_eq!(report.error, None);
+    assert_eq!(report.ending, ScanEnding::Completed);
     for issue in &report.issues {
         eprintln!(
             "active: {:?} {} [{}] {} payload={:?}",
@@ -1093,6 +1094,7 @@ async fn api_scan_flags_sequential_user_ids_only() -> TestResult {
 #[ignore = "needs a live Juice Shop (PENTA_JUICE)"]
 async fn param_discovery_finds_search_query_parameter() -> TestResult {
     use proxy::param_miner::{ParamMinerConfig, run_param_miner};
+    use proxy::scan_report::ScanEnding;
     let base = juice_or_skip!();
     let ws = Workspace::new(&base, "params")?;
     let req = AuditRequest {
@@ -1115,7 +1117,7 @@ async fn param_discovery_finds_search_query_parameter() -> TestResult {
             p.location, p.name, p.reason, p.detail
         );
     }
-    assert_eq!(report.error, None);
+    assert_eq!(report.ending, ScanEnding::Completed);
     assert!(report.requests_sent > 1);
     assert!(
         report.discovered.iter().any(|p| p.name == "q"),

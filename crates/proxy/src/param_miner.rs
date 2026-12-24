@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::active::{AuditRequest, Probe, Scan, canary};
 use crate::intruder::{AttackContext, AttackControl};
+use crate::scan_report::{ScanEnding, Untested};
 
 const MAX_MINER_REQUESTS: usize = 20_000;
 
@@ -78,14 +79,16 @@ pub struct DiscoveredParam {
     pub traffic_id: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParamMinerReport {
     pub discovered: Vec<DiscoveredParam>,
     pub requests_sent: usize,
+    /// Requests worked through to the end.
     pub items_done: usize,
-    pub stopped: bool,
-    pub error: Option<String>,
+    /// The requests that were not mined, or not to the end.
+    pub untested: Untested,
+    pub ending: ScanEnding,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -563,30 +566,40 @@ pub async fn run_param_miner(
     mut on_event: impl FnMut(ParamMinerEvent),
 ) -> ParamMinerReport {
     let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
-    let mut report = ParamMinerReport::default();
+    let mut report = ParamMinerReport {
+        discovered: Vec::new(),
+        requests_sent: 0,
+        items_done: 0,
+        untested: Untested::default(),
+        ending: ScanEnding::Completed,
+    };
+    let mut scan = Scan::new(ctx, control, cfg.max_requests.clamp(1, MAX_MINER_REQUESTS));
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
         .policy
         .evaluate_action_risk(ActionRisk::Active, "param_discovery")
     {
-        report.error = Some(reason);
-        return report;
+        scan.halted = Some(ScanEnding::Refused { reason });
     }
-    let mut scan = Scan::new(ctx, control, cfg.max_requests.clamp(1, MAX_MINER_REQUESTS));
     let extra: Vec<String> = cfg
         .extra_words
         .iter()
         .map(|w| w.trim().to_string())
         .filter(|w| !w.is_empty() && w.len() <= 64)
         .collect();
-    'items: for (index, req) in requests.iter().enumerate() {
+    for (index, req) in requests.iter().enumerate() {
+        if let Some(reason) = scan.over() {
+            report.untested.add_request(req, reason);
+            continue;
+        }
         on_event(ParamMinerEvent::Item {
             index,
             total: requests.len(),
             url: req.url.clone(),
         });
         for (location, existing) in locations(req, cfg) {
-            if control.is_stopped() || scan.halted() {
-                break 'items;
+            if let Some(reason) = scan.over() {
+                scan.missed = Some(reason);
+                break;
             }
             let builtin: &[&str] = if location == ParamLocation::Header {
                 HEADER_WORDS
@@ -617,11 +630,13 @@ pub async fn run_param_miner(
                 requests_sent: scan.sent,
             });
         }
-        report.items_done += 1;
+        match scan.missed.take() {
+            Some(reason) => report.untested.add_request(req, reason),
+            None => report.items_done += 1,
+        }
     }
     report.requests_sent = scan.sent;
-    report.error = scan.halted;
-    report.stopped = control.is_stopped();
+    report.ending = scan.ending();
     report
 }
 
@@ -676,9 +691,6 @@ async fn mine_location(
     let mut found = Vec::new();
     let mut stack: Vec<Vec<&str>> = words.chunks(batch).rev().map(<[&str]>::to_vec).collect();
     while let Some(group) = stack.pop() {
-        if scan.halted() {
-            break;
-        }
         let Some(probe_req) = with_params(req, location, &group, &value_of) else {
             continue;
         };

@@ -9,6 +9,7 @@ mod api_and_graphql_audit;
 mod api_scan;
 mod audit_cache_ssti;
 mod audit_strategy_and_macros;
+mod audit_untested;
 mod authz;
 mod blob_write_failures;
 mod body_and_oast_caps;
