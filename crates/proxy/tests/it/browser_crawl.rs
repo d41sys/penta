@@ -304,14 +304,20 @@ async fn a_crawl_that_drops_events_says_so() -> TestResult {
     };
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let (flooded, all_sent) = std::sync::mpsc::channel();
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
+            let flooded = flooded.clone();
             tokio::spawn(async move {
                 let mut buf = [0_u8; 4096];
-                let _ = sock.read(&mut buf).await;
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if buf[..n].starts_with(b"GET /flooded ") {
+                    let _ = flooded.send(());
+                }
                 // Port 1 is one a browser refuses at once: many events, no traffic.
                 let body = "<script>for (let i = 0; i < 20000; i++) \
-                    fetch('http://127.0.0.1:1/' + i).catch(() => {})</script>";
+                    fetch('http://127.0.0.1:1/' + i).catch(() => {}); \
+                    fetch('/flooded')</script>";
                 let _ = sock
                     .write_all(
                         format!(
@@ -350,10 +356,15 @@ async fn a_crawl_that_drops_events_says_so() -> TestResult {
         ctx,
         &AttackControl::default(),
         |event| match event {
-            // Fall behind once, so the events pile up whatever the machine's speed.
+            // Fall behind once, until the page has asked for everything, so the events pile up
+            // whatever the machine's speed.
             BrowserCrawlEvent::ScriptRequest { .. } if !stalled => {
                 stalled = true;
-                std::thread::sleep(Duration::from_secs(3));
+                tokio::task::block_in_place(|| {
+                    let _ = all_sent.recv_timeout(Duration::from_secs(60));
+                    // The connection may still be reading what the page caused.
+                    std::thread::sleep(Duration::from_secs(1));
+                });
             }
             BrowserCrawlEvent::Error { message, .. } => errors.push(message),
             _ => {}

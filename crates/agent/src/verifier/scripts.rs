@@ -96,7 +96,9 @@ impl<'a> PageScriptSource<'a> {
         let Some(row) = self
             .history
             .store
-            .newest_page_as_sent(url.scheme(), host, port, path)
+            .newest_page_as_sent(url.scheme(), host, port, path, |headers| {
+                proxy::asks_for_host(headers, host, port)
+            })
             .map_err(|e| unreadable(&e))?
         else {
             return Ok(None);
