@@ -31,7 +31,7 @@ use crate::panes::editor::pair::{Half, Pair, Which};
 use crate::panes::editor::view::Mode;
 use crate::panes::history::host::HistoryDetail;
 use ui::grid::{self as cells, Col, Ink, Table};
-use ui::{self, Item, Kind, Size, Tokens};
+use ui::{self, FadeScroll, Item, Kind, Size, Tokens};
 
 /// What the tab shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -591,7 +591,8 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
         .response(half(Which::Response))
         .build(cx)
         .grow(1.0)
-        .h(0.0);
+        .h(0.0)
+        .min_h(PAIR_MIN_H);
 
     let value = tr.revealed.clone().unwrap_or_else(|| g.sample.clone());
     let reveal_button = if tr.revealed.is_some() {
@@ -685,10 +686,20 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
     Some(
         ui::part("privacy-detail")
             .bar(strip)
-            .body(action_bar.into_iter().chain([facts, pair]))
+            .body([col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "privacy-detail-scroll", ui::Surface::Island)
+                .children(action_bar)
+                .child(facts)
+                .child(pair)])
             .build(t),
     )
 }
+
+/// The least the messages keep under the facts: in a low window the detail scrolls to them.
+const PAIR_MIN_H: f32 = 200.0;
 
 // ---- The tab ------------------------------------------------------------------------------
 
