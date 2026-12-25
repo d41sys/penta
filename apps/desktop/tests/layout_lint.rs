@@ -32,7 +32,8 @@
 //!    vertical hairline in it) starts on the 16 px inset line.
 //! 5. `clip`: nothing is cut off by the window, its island or a scroll view; a text that does
 //!    not fit truncates under a tooltip; no text in a control wraps; no grid or field scrolls
-//!    sideways at rest (a clipped placeholder, a half-cut column).
+//!    sideways at rest (a clipped placeholder, a half-cut column); no scroll view in a list's
+//!    detail (`<split>-detail`) is squeezed under two rows over empty room.
 //! 6. `stretch`: a segmented control's segments, a select and a button hug their labels.
 //! 7. `rules`: a boundary has one device. Two parallel rules within 24 px of each other with
 //!    nothing but padding between them are one too many, and a rule directly under a section or
@@ -2128,6 +2129,63 @@ fn opening_part(n: &Node) -> Option<&Node> {
     }
 }
 
+/// Two rows: a scroll view lower than this shows nothing useful.
+const TWO_ROWS: f32 = 64.0;
+
+/// Rule 5, a detail that does not fill its column: a scroll view in a `<split>-detail` that hides
+/// some of its content, is lower than two rows, and has two rows or more of nothing under it.
+fn squeezed(lint: &mut Lint, n: &Node, ctx: &Ctx) {
+    fn lowest(n: &Node, floor: f32) -> f32 {
+        if n.leaving || n.overlay {
+            return 0.0;
+        }
+        let floor = if n.scroll.is_some() {
+            floor.min(n.b.bottom())
+        } else {
+            floor
+        };
+        let own = if n.text.is_some() || n.value.is_some() || n.control() {
+            n.b.bottom().min(floor)
+        } else {
+            0.0
+        };
+        n.kids.iter().fold(own, |low, k| low.max(lowest(k, floor)))
+    }
+    fn walk(lint: &mut Lint, n: &Node, ctx: &Ctx, detail: &Node, low: f32) {
+        if n.leaving || n.overlay {
+            return;
+        }
+        if n.scroll.is_some_and(|(_, y)| y > EPS)
+            && n.b.h < TWO_ROWS
+            && detail.b.bottom() - low.max(n.b.bottom()) >= TWO_ROWS
+        {
+            lint.report(
+                ctx,
+                Rule::Clip,
+                n,
+                format!(
+                    "{:.0} px high with {:.0} px empty under it in {}",
+                    n.b.h,
+                    detail.b.bottom() - low.max(n.b.bottom()),
+                    detail.key
+                ),
+            );
+        }
+        for k in &n.kids {
+            walk(lint, k, ctx, detail, low);
+        }
+    }
+    if n.leaving || n.overlay {
+        return;
+    }
+    if n.key.ends_with("-detail") {
+        return walk(lint, n, ctx, n, lowest(n, f32::MAX));
+    }
+    for k in &n.kids {
+        squeezed(lint, k, ctx);
+    }
+}
+
 /// Rule 8, over an island or an overlay: every side of a split is a part; two parts are told
 /// apart by a divider (Lines) or a gap (Surfaces), never by touching; a look draws nothing of
 /// the other (no rule between surfaces, no gap between lines).
@@ -2151,6 +2209,7 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
         in_check: false,
         in_field: false,
     };
+    squeezed(lint, scope, &ctx);
     fn walk(lint: &mut Lint, n: &Node, ctx: &Ctx) {
         if n.leaving || n.b.empty() {
             return;
@@ -3761,6 +3820,32 @@ mod rules_self {
             out.len() == 1 && out[0].rule == Rule::ControlSize,
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_detail_squeezed_to_a_line_over_empty_room_is_a_finding() {
+        let found = |scroll_h: f32, foot: f32| {
+            let body = Node::from(&json!({
+                "role": "generic", "key": "shell-island-t-body", "bounds": b(0.0, 0.0, 800.0, 400.0),
+                "children": [{
+                    "role": "generic", "key": "t-split-detail", "bounds": b(240.0, 0.0, 560.0, 400.0),
+                    "children": [
+                        { "role": "generic", "key": "page", "scroll": { "max_x": 0.0, "max_y": 300.0 },
+                          "bounds": b(240.0, 0.0, 560.0, scroll_h), "children": [
+                            { "role": "text", "text": "long", "bounds": b(256.0, 0.0, 100.0, 330.0) }] },
+                        { "role": "text", "text": "foot", "bounds": b(256.0, foot, 100.0, 16.0) },
+                    ]
+                }]
+            }));
+            with_lint(|lint| part_rules(lint, &body, "t"))
+                .1
+                .into_iter()
+                .filter(|f| f.rule == Rule::Clip)
+                .count()
+        };
+        assert_eq!(found(30.0, 40.0), 1, "a line of a long page, then nothing");
+        assert_eq!(found(30.0, 380.0), 0, "the foot is at the bottom");
+        assert_eq!(found(360.0, 370.0), 0, "the page fills the column");
     }
 
     /// A body 800 wide with one sideways-scrolling strip holding a tab scrolled out on the

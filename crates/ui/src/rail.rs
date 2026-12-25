@@ -32,7 +32,8 @@ pub struct MasterDetail {
 /// A list column from the header to the foot, filled with [`color::rail`], beside a detail of
 /// the same height whose top left corner is rounded with the rail showing behind it. `size` is
 /// the box it fills; under the compact width the two are rows, the rail over the detail. The
-/// rail's edge drags (`<key>:divider`, named `label`).
+/// rail's edge drags (`<key>:divider`, named `label`). Both fill their column's height, whatever
+/// the pane set on them.
 pub fn master_detail(
     key: impl Into<String>,
     label: &str,
@@ -86,7 +87,7 @@ impl MasterDetail {
             .h_full()
             .min_h(0.0)
             .fill(color::rail(t))
-            .child(rail);
+            .child(rail.w_full().grow(1.0).min_h(0.0));
         let detail = col()
             .key(detail_key)
             .w_full()
@@ -101,7 +102,7 @@ impl MasterDetail {
                     .fill(Surface::Island.color(t))
                     .radius_corners([r, 0.0, 0.0, 0.0])
                     .clip()
-                    .child(detail),
+                    .child(detail.w_full().grow(1.0).min_h(0.0)),
             );
         split.build(cx, rail, detail, get)
     }
@@ -393,4 +394,32 @@ pub fn info<S: 'static>(cx: &Cx, key: &str, words: impl Into<String>) -> El<S> {
                 .color(t.colors.text_muted)
                 .el(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use weft::Runtime;
+
+    use super::*;
+
+    fn view(_: &SplitState, cx: &Cx) -> El<SplitState> {
+        let side = |key: &str| col().key(key).child(el().w_full().grow(1.0));
+        master_detail("s", "Resize", &SplitState::default(), (1000.0, 400.0)).build(
+            cx,
+            side("list"),
+            side("page"),
+            |s| s,
+        )
+    }
+
+    #[test]
+    fn both_sides_fill_the_height_without_asking_for_it() {
+        let mut rt = Runtime::new(SplitState::default(), view, (1000.0, 400.0), 1.0, false);
+        let at = |rt: &mut Runtime<SplitState>, k: &str| rt.rect_of(k).unwrap_or_default();
+        for (side, key) in [("s-rail", "list"), ("s-detail", "page")] {
+            let (outer, inner) = (at(&mut rt, side), at(&mut rt, key));
+            assert!(outer.h > 390.0, "{side} is {} high", outer.h);
+            assert_eq!((inner.w, inner.h), (outer.w, outer.h), "{key} in {side}");
+        }
+    }
 }

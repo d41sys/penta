@@ -579,6 +579,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             Builtin::PenLine.icon(),
             Run::NewNote,
         )
+        .english("New note")
         .keywords(["note", "write", "markdown"]),
     );
     out.push(
@@ -778,6 +779,7 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
             icons::info_circle(),
             Run::About,
         )
+        .english("About Penta")
         .keywords(["about", "version"]),
     );
     for s in Section::ALL {

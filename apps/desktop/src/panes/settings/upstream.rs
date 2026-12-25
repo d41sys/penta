@@ -667,8 +667,9 @@ fn cert_rows(cx: &Cx, size: Size, saved: &ListenerSettings) -> Vec<Row<App>> {
             )
         })
         .collect();
-    rows.push(Row::inline(
+    rows.push(Row::auto(
         cx,
+        size,
         "settings-row-upstream-cert-add",
         cx.text("settings.upstream.new_certificate"),
         cx.text("settings.upstream.certificate_help"),
