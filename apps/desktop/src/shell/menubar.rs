@@ -250,11 +250,7 @@ impl<'a> Builder<'a> {
                 "intercept-forward",
                 held,
             ))
-            .command(self.key(
-                self.text("shell.menubar.drop_held"),
-                "intercept-drop",
-                held,
-            ))
+            .command(self.key(self.text("shell.menubar.drop_held"), "intercept-drop", held))
             .separator()
             .command(self.row(
                 self.text("shell.footer.stop_all_tooltip"),
@@ -293,10 +289,9 @@ impl<'a> Builder<'a> {
             menu = menu.command(self.row(title, Run::Split(axis, Pane::Terminal), open));
         }
         for dir in Dir::ALL {
-            let title = self.app.format(
-                "shell.palette.move_pane",
-                &[("label", &side(dir.label()))],
-            );
+            let title = self
+                .app
+                .format("shell.palette.move_pane", &[("label", &side(dir.label()))]);
             let id = format!("shell-move-{}", dir.label());
             menu = menu.command(self.key(title, &id, open));
         }

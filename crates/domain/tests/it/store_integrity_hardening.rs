@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use domain::blobs::BlobStore;
 use domain::store::{
     FindingEvidenceRecord, FindingRecord, FindingTriageRecord, MAX_FTS_QUERY_BYTES,
-    MAX_FTS_QUERY_TOKENS, MAX_QUERY_LIMIT, PocReplayRecord, ProxyPoolRecord, SessionCookieRecord,
-    StoreError, TrafficAnnotationRecord, TrafficRecord, WebSocketFrameRecord, WorkspaceStore,
+    MAX_FTS_QUERY_TOKENS, MAX_QUERY_LIMIT, PocReplayRecord, SessionCookieRecord, StoreError,
+    TrafficAnnotationRecord, TrafficRecord, WebSocketFrameRecord, WorkspaceStore,
 };
 use rusqlite::{Connection, params};
 
@@ -194,6 +194,7 @@ fn referenced_blob_hashes_propagates_sqlite_errors_instead_of_returning_empty()
         payload_blob_hash: Some("hash_ws_1".to_string()),
         connection_id: None,
         payload_len: None,
+        compressed_len: None,
         edited: false,
     })?;
     store.record_finding_retest(
@@ -308,47 +309,6 @@ fn atomic_transactions_clean_and_rollback_multi_statement_mutations()
         raw.execute_batch("DROP TRIGGER trg_abort_traffic_delete;")?;
     }
 
-    // 3. Atomic upsert_proxy_pool_entry rollback proof
-    store.upsert_proxy_pool_entry(&ProxyPoolRecord {
-        id: "p1".to_string(),
-        label: "Primary".to_string(),
-        scheme: "http".to_string(),
-        address: "127.0.0.1:8080".to_string(),
-        enabled: true,
-        active: true,
-        last_check_ok: true,
-        egress_ip: "127.0.0.1".to_string(),
-        updated_at_ms: 1000,
-    })?;
-    {
-        let raw = Connection::open(&db_path)?;
-        raw.execute_batch(
-            "CREATE TRIGGER trg_abort_proxy_insert
-             BEFORE INSERT ON proxy_pool
-             BEGIN
-                 SELECT RAISE(ABORT, 'injected proxy insert failure');
-             END;",
-        )?;
-    }
-    let fail_proxy = store.upsert_proxy_pool_entry(&ProxyPoolRecord {
-        id: "p2".to_string(),
-        label: "Secondary".to_string(),
-        scheme: "socks5".to_string(),
-        address: "127.0.0.1:9050".to_string(),
-        enabled: true,
-        active: true,
-        last_check_ok: false,
-        egress_ip: String::new(),
-        updated_at_ms: 1001,
-    });
-    assert!(matches!(fail_proxy, Err(StoreError::Sqlite(_))));
-    let pool = store.list_proxy_pool()?;
-    assert_eq!(pool.len(), 1);
-    assert!(
-        pool[0].active,
-        "p1 must remain active when p2 upsert rolls back"
-    );
-
     // 4. Atomic record_traffic_with_fts rollback proof when traffic_fts fails
     {
         let raw = Connection::open(&db_path)?;
@@ -410,6 +370,7 @@ fn verify_workspace_integrity_checks_all_four_evidence_tables_and_pragmas()
         payload_blob_hash: Some(ws_hash.clone()),
         connection_id: None,
         payload_len: None,
+        compressed_len: None,
         edited: false,
     })?;
     store.record_finding_retest(
@@ -706,5 +667,105 @@ fn migration_checksum_tampering_is_detected_and_migrations_remain_atomic()
     ));
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn a_page_is_found_with_or_without_its_schemes_own_port() -> Result<(), StoreError> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let record = |host: &str, scheme: &str| {
+        store.record_traffic(&TrafficRecord {
+            timestamp_ms: 1,
+            method: "GET".to_string(),
+            host: host.to_string(),
+            path: "/app.js?v=1".to_string(),
+            status_code: 200,
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            scheme: domain::TrafficScheme::from_scheme(scheme),
+            tool: domain::TrafficTool::Proxy,
+            ..TrafficRecord::default()
+        })
+    };
+    let bare = record("a.example", "https")?;
+    let named = record("b.example:443", "https")?;
+    record("c.example", "http")?;
+    let find = |scheme, host, port| {
+        Ok::<_, StoreError>(
+            store
+                .newest_page_as_sent(scheme, host, port, "/app.js?v=1", |_| true)?
+                .map(|row| row.id),
+        )
+    };
+    assert_eq!(find("https", "a.example", 443)?, Some(bare));
+    assert_eq!(find("https", "b.example", 443)?, Some(named));
+    // A row without a port does not stand for any other port, nor for the other scheme.
+    assert_eq!(find("https", "a.example", 8443)?, None);
+    assert_eq!(find("http", "a.example", 80)?, None);
+    assert_eq!(find("http", "c.example", 8080)?, None);
+    Ok(())
+}
+
+#[test]
+fn run_history_search_is_bounded_and_takes_query_syntax_as_words() -> Result<(), StoreError> {
+    let store = WorkspaceStore::open_in_memory()?;
+    let turn = |reply: &str| {
+        store.record_llm_turn(&domain::LlmTurnRecord {
+            id: 0,
+            session_id: "old".to_string(),
+            turn_index: 0,
+            timestamp_ms: 1,
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            request_json: "[]".to_string(),
+            response_json: serde_json::json!({ "content": reply }).to_string(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        })
+    };
+    let search = |query: &str, limit: usize| {
+        let hidden = domain::HiddenTurns {
+            session_id: "now",
+            from_ms: 0,
+        };
+        store.search_run_history(query, hidden, limit, str::to_string)
+    };
+    turn("the oldest lead: 100% of ids_leak")?;
+    assert_eq!(search("oldest", 10)?.len(), 1);
+    // Neither FTS5 operators nor LIKE wildcards mean anything.
+    assert_eq!(search("\"oldest\" (lead:)", 10)?.len(), 1);
+    assert_eq!(search("oldest OR nothing", 10)?.len(), 0);
+    assert_eq!(search("o%t", 10)?.len(), 0);
+    assert_eq!(search("idsXleak", 10)?.len(), 0);
+    assert_eq!(search("100% ids_leak", 10)?.len(), 1);
+    for blank in ["", " \0 ", "\"* ()"] {
+        assert!(search(blank, 10)?.is_empty(), "{blank:?}");
+    }
+
+    for n in 0..domain::RUN_HISTORY_TURN_WINDOW {
+        turn(&format!("newer {n}"))?;
+    }
+    assert!(search("oldest", 10)?.is_empty(), "read past the window");
+    let newest = search("newer", 3)?;
+    let texts: Vec<&str> = newest.iter().map(|h| h.text.as_str()).collect();
+    assert_eq!(texts, ["newer 499", "newer 498", "newer 497"]);
+    assert!(search("newer", 0)?.is_empty());
+
+    // Many replies do not push out the one finding.
+    store.upsert_finding(&FindingRecord {
+        id: "F-1".to_string(),
+        title: "newer than none".to_string(),
+        severity: "low".to_string(),
+        vuln_class: "CWE-200".to_string(),
+        status: "candidate".to_string(),
+        asset_id: None,
+        traffic_id: None,
+        summary: String::new(),
+        poc_script: None,
+        created_at_ms: 0,
+    })?;
+    let mixed = search("newer", 2)?;
+    assert_eq!(mixed[0].kind, domain::RunHistoryKind::Finding);
+    assert_eq!(mixed[1].kind, domain::RunHistoryKind::Reply);
     Ok(())
 }

@@ -398,8 +398,7 @@ fn card(app: &App, cx: &Cx) -> El<App> {
             ),
         },
         Preview::Failed { path: p, error } if *p == path => {
-            form::error(t, "files-preview-err", error)
-                .pad_xy(Tokens::of(t).inset, space::SM)
+            form::error(t, "files-preview-err", error).pad_xy(Tokens::of(t).inset, space::SM)
         }
         _ => note_text(t, "Reading…".to_string()),
     };

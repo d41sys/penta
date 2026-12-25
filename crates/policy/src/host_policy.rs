@@ -188,6 +188,14 @@ pub fn is_denied_metadata_ip(ip: IpAddr) -> bool {
             if segs[0] == 0xfd00 && segs[1] == 0x0ec2 {
                 return true;
             }
+            // Google Cloud metadata fd20:ce::254
+            if segs == [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
+            // Oracle Cloud metadata fd00:c1::a9fe:a9fe
+            if segs == [0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe] {
+                return true;
+            }
             // NAT64 local-use 64:ff9b:1::/48 and Teredo 2001:0000::/32
             if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
                 || (segs[0] == 0x2001 && segs[1] == 0x0000)

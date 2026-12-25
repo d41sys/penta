@@ -1050,7 +1050,12 @@ pub(super) fn view_static_re_report(
                         .w_full()
                         .grow(1.0)
                         .h(0.0)
-                        .child(ui::code_view("protect-re-yara-view", text, version).build(cx).w_full().h_full()),
+                        .child(
+                            ui::code_view("protect-re-yara-view", text, version)
+                                .build(cx)
+                                .w_full()
+                                .h_full(),
+                        ),
                 ),
             )
         }

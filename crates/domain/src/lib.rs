@@ -113,7 +113,9 @@ pub use export::{
     export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
     redact_enriched_findings, redact_export_text,
 };
-pub use fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
+pub use fingerprint::{
+    compute_finding_fingerprint, compute_source_fingerprint, normalize_vuln_class,
+};
 pub use forensics::{
     AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,
     ForensicTimeline, ForensicsError, MAX_AUDIT_EVENTS, MAX_AUDIT_FIELD_CHARS, MAX_AUDIT_LOG_BYTES,
@@ -208,17 +210,18 @@ pub use static_re::{
 };
 pub use store::{
     AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
-    AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord, AuthMacroRecord, CatalogStatus,
-    CommandAuditRecord, ControlCheck, CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG,
-    FindingCvss4Record, FindingEvidenceRecord, FindingLane, FindingLifecycle, FindingRecord,
-    FindingRetestInput, FindingRetestRecord, FindingTriageRecord, HoneytokenRow, HypothesisRecord,
-    IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord,
-    MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
-    MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
-    OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
-    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord, ProofManifest,
-    ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, ProxyPoolRecord,
-    RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
+    AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord, AuthMacroRecord, BodyReader,
+    CUT_BODY_REASON, CatalogStatus, CommandAuditRecord, ControlCheck, CoverageEntryRecord,
+    CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
+    FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
+    HiddenTurns, HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow,
+    LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
+    MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
+    MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
+    PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
+    PkiCertificateRow, PocReplayRecord, ProofManifest, ProtectionAuditRow, ProvenFinding,
+    ProviderTelemetrySummary, RESOLVED_FINDING_STATUSES, RUN_HISTORY_TURN_WINDOW,
+    RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, RunHistoryHit, RunHistoryKind,
     SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
     TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,
     TrafficState, TrafficTool, VaultSecretRow, VerdictBy, WebSocketFrameRecord, WorkflowRunRow,
@@ -341,6 +344,7 @@ mod tests {
                 "0031_evidence_is_a_claim_until_proven",
                 "0032_finding_attachments",
                 "0033_retest_oracle",
+                "0034_ws_frame_compressed_len",
             ]
         );
 
@@ -498,6 +502,7 @@ mod tests {
             payload_blob_hash: None,
             connection_id: None,
             payload_len: None,
+            compressed_len: None,
             edited: false,
         })?;
         assert_eq!(store.list_ws_frames(Some(tid), 10)?.len(), 1);

@@ -104,25 +104,29 @@ pub(super) fn kb_header(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 Choice::new(label)
             }
         });
-        ui::popover_panel("notes-kb-framework-panel", "notes-kb-framework", "Framework")
-            .width(240.0)
-            .child(
-                ui::radio_group("notes-kb-framework-choice", "Framework", choices)
-                    .selected(
-                        KB_FRAMEWORKS
-                            .iter()
-                            .position(|(id, _)| *id == st.kb_framework),
-                    )
-                    .on_select(|s: &mut App, _, i| {
-                        if let Some((id, _)) = KB_FRAMEWORKS.get(i) {
-                            s.notes.kb_framework = (*id).to_string();
-                            recompute_kb(s);
-                        }
-                    })
-                    .build(cx),
-            )
-            .on_close(|s: &mut App, _| s.notes.open = None)
-            .build(cx)
+        ui::popover_panel(
+            "notes-kb-framework-panel",
+            "notes-kb-framework",
+            "Framework",
+        )
+        .width(240.0)
+        .child(
+            ui::radio_group("notes-kb-framework-choice", "Framework", choices)
+                .selected(
+                    KB_FRAMEWORKS
+                        .iter()
+                        .position(|(id, _)| *id == st.kb_framework),
+                )
+                .on_select(|s: &mut App, _, i| {
+                    if let Some((id, _)) = KB_FRAMEWORKS.get(i) {
+                        s.notes.kb_framework = (*id).to_string();
+                        recompute_kb(s);
+                    }
+                })
+                .build(cx),
+        )
+        .on_close(|s: &mut App, _| s.notes.open = None)
+        .build(cx)
     });
     let copy_text = selected_kb_entry(st).map(kb_entry_text);
     ui::header_tools("notes-toolbar")

@@ -16,7 +16,8 @@ use plugins::{
     build_tier2_run_argv, check_proxy_enforceable, collect_outputs, container_mounts_workspace,
     container_name_for, finding_candidates_to_sarif, parse_asset_records, plan_host_action,
     probe_requirements, quote_command, read_output_file, render_and_gate_action_args,
-    resolve_plugin_env, run_host_plan, run_tier2_job, sandbox_read_rules, workspace_readable,
+    render_tier1_argv, resolve_plugin_env, run_host_plan, run_tier2_job, sandbox_read_rules,
+    workspace_readable,
 };
 use policy::{
     EntryKind, OutputCallback, SandboxBackend, SandboxProfile, ScopePolicy, StreamedOutcome,
@@ -101,7 +102,7 @@ impl std::fmt::Debug for Secrets {
 /// How an approved action starts.
 enum Start {
     Host {
-        plan: HostPlan,
+        plan: Box<HostPlan>,
         proxy: Option<String>,
     },
     Container {
@@ -925,7 +926,7 @@ async fn install_files(
             manifest.id
         ));
     }
-    let incoming = match from {
+    let mut incoming = match from {
         InstallFrom::Fetched(incoming) => incoming,
         InstallFrom::Bundle(dir) => {
             if let Some(source) = &manifest.source {
@@ -949,14 +950,19 @@ async fn install_files(
             incoming
         }
     };
-    let dir = match installer::finalize_install(ws, &incoming, &manifest, replace, check) {
-        Ok(dir) => dir,
+    let strict = plugins::ArtifactDownloadPolicy::strict();
+    let published =
+        match installer::fetch_program(ws, &mut incoming, &manifest, check, strict).await {
+            Ok(()) => installer::finalize_install(ws, &incoming, &manifest, replace, check),
+            Err(e) => Err(e),
+        };
+    match published {
+        Ok(dir) => Ok((manifest, dir)),
         Err(e) => {
             installer::discard_incoming(ws, &incoming);
-            return Err(e.to_string());
+            Err(e.to_string())
         }
-    };
-    Ok((manifest, dir))
+    }
 }
 
 // ---- Remove -------------------------------------------------------------------------------
@@ -1200,8 +1206,13 @@ async fn plan_run(
 }
 
 /// Words for a sandbox backend: what the tool can read and write under it, as it really is.
-fn sandbox_words(backend: SandboxBackend, scope: &str, manifest: &PluginManifest) -> String {
-    let except = if workspace_readable(manifest) {
+fn sandbox_words(
+    backend: SandboxBackend,
+    scope: &str,
+    manifest: &PluginManifest,
+    action: &str,
+) -> String {
+    let except = if workspace_readable(manifest, action) {
         "credential stores (SSH, cloud, browser profiles, shell history) and Penta's settings"
     } else {
         "credential stores (SSH, cloud, browser profiles, shell history), Penta's settings and this workspace's data"
@@ -1211,7 +1222,7 @@ fn sandbox_words(backend: SandboxBackend, scope: &str, manifest: &PluginManifest
             "macOS sandbox: can read files on this machine except {except}; writes only to {scope}. A process it detaches with its input closed (a daemon) can outlive Cancel"
         ),
         SandboxBackend::LinuxBubblewrap => {
-            let sockets = if manifest.runtime.network == "none" {
+            let sockets = if manifest.network_for(action) == "none" {
                 ""
             } else {
                 "; with network on, Linux abstract sockets (X11, D-Bus) stay reachable"
@@ -1238,17 +1249,21 @@ async fn plan_in(
     mut notes: Vec<String>,
     signature: String,
 ) -> Result<Pending, String> {
-    // A tier 1 program is looked up on PATH (and the login shell's) off the UI thread.
+    // A tier 1 program is the one its install downloaded, else the one on PATH (or the login
+    // shell's), looked up off the UI thread.
     let tier1_exe = if manifest.runtime.tier == 1 {
+        let installed = plugins::installed_program(&dirs.plugin_dir, manifest);
         let entry = manifest
             .runtime
             .binary
             .as_ref()
             .map(|b| b.entrypoint.clone())
             .unwrap_or_default();
-        tokio::task::spawn_blocking(move || crate::panes::tools::find_on_path(&entry))
-            .await
-            .map_err(|e| e.to_string())?
+        tokio::task::spawn_blocking(move || {
+            installed.or_else(|| crate::panes::tools::find_on_path(&entry))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     } else {
         None
     };
@@ -1258,7 +1273,7 @@ async fn plan_in(
                 let plan = plan_host_action(manifest, action, values, dirs, scope, approved)?;
                 let command = plan.command_line();
                 let sandbox = if plan.os_sandbox {
-                    sandbox_words(plan.sandbox, "its working folder", manifest)
+                    sandbox_words(plan.sandbox, "its working folder", manifest, action)
                 } else if manifest
                     .requirements()
                     .unwrap_or_default()
@@ -1268,12 +1283,19 @@ async fn plan_in(
                     "OS sandbox off: the tool needs Docker, so it can write anywhere you can"
                         .to_string()
                 } else {
-                    sandbox_words(plan.sandbox, "", manifest)
+                    sandbox_words(plan.sandbox, "", manifest, action)
                 };
                 let proxy = (plan.network == "proxy_required")
                     .then(|| proxy.clone())
                     .flatten();
-                Ok((Start::Host { plan, proxy }, command, sandbox))
+                Ok((
+                    Start::Host {
+                        plan: Box::new(plan),
+                        proxy,
+                    },
+                    command,
+                    sandbox,
+                ))
             }
             2 => {
                 let params = text_values(values);
@@ -1295,8 +1317,6 @@ async fn plan_in(
                 ))
             }
             _ => {
-                let params = text_values(values);
-                let args = render_and_gate_action_args(manifest, action, &params, scope, approved)?;
                 let entry = manifest
                     .runtime
                     .binary
@@ -1308,11 +1328,13 @@ async fn plan_in(
                 })?;
                 let backend = detect_sandbox_backend(true);
                 let proxy = tier1_proxy(&manifest.runtime.network, proxy.clone(), backend)?;
+                let args =
+                    render_tier1_argv(manifest, action, values, proxy.as_deref(), scope, approved)?;
                 let command = quote_command(&exe.display().to_string(), &args);
                 Ok((
                     Start::Binary { exe, args, proxy },
                     command,
-                    sandbox_words(backend, "the run folder", manifest),
+                    sandbox_words(backend, "the run folder", manifest, action),
                 ))
             }
         }
@@ -1325,7 +1347,7 @@ async fn plan_in(
         }
         Err(e) => return Err(e.to_string()),
     };
-    if manifest.runtime.network == "proxy_required" {
+    if manifest.network_for(action) == "proxy_required" {
         let enforced = match &start {
             Start::Host { plan, .. } => Some(plan.proxy_enforced),
             Start::Binary { .. } => Some(proxy_only_enforced(detect_sandbox_backend(true))),
@@ -1422,7 +1444,7 @@ fn start_job(app: &mut App, p: Pending) {
         return;
     };
     let secrets = app.extensions.plugins.secrets.for_plugin(&p.manifest.id);
-    let env = match resolve_plugin_env(&p.manifest, &secrets) {
+    let env = match resolve_plugin_env(&p.manifest, &p.action, &secrets) {
         Ok(env) => env,
         Err(e) => {
             app.toast(Tone::Warning, e.to_string());
@@ -1554,7 +1576,7 @@ fn start_job(app: &mut App, p: Pending) {
                     (out, dirs.run_dir.clone())
                 }
                 Start::Binary { exe, args, proxy } => {
-                    let profile = tier1_profile(&manifest, &dirs, proxy, env, limits);
+                    let profile = tier1_profile(&manifest, &action, &dirs, proxy, env, limits);
                     let out = run_sandboxed_command_streaming(
                         &exe.display().to_string(),
                         &args,
@@ -1658,12 +1680,13 @@ fn container_words(manifest: &PluginManifest) -> String {
 /// the OS sandbox can do that.
 fn tier1_profile(
     manifest: &PluginManifest,
+    action: &str,
     dirs: &RunDirs,
     proxy: Option<String>,
     mut env: BTreeMap<String, String>,
     limits: RunLimits,
 ) -> SandboxProfile {
-    let (deny_read, allow_read) = sandbox_read_rules(manifest, dirs);
+    let (deny_read, allow_read) = sandbox_read_rules(manifest, action, dirs);
     env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     SandboxProfile {
         working_dir: dirs.run_dir.clone(),
@@ -1676,6 +1699,7 @@ fn tier1_profile(
         timeout_secs: limits.timeout_secs,
         max_output_bytes: limits.max_output_bytes,
         env_allowlist: env,
+        sysv_semaphores: true,
     }
 }
 
@@ -2264,7 +2288,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     size,
                     "Network",
                     "",
-                    value(network_words(&p.manifest.runtime.network).to_string()),
+                    value(network_words(p.manifest.network_for(&p.action)).to_string()),
                 ),
                 form::row(
                     cx,
@@ -2296,7 +2320,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     ),
                 ),
             ];
-            if !p.manifest.env.is_empty() {
+            if p.manifest.env_for(&p.action).next().is_some() {
                 rows.push(form::row(
                     cx,
                     "extensions-approve-env",
@@ -2305,8 +2329,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     "Vault values are never shown; fixed values are shown as set.",
                     value(
                         p.manifest
-                            .env
-                            .iter()
+                            .env_for(&p.action)
                             .map(|(name, var)| match (&var.from, &var.value) {
                                 (plugins::EnvSource::Literal, Some(v)) => {
                                     format!("{name}={}", quote_command(v, &[]))
@@ -2335,14 +2358,18 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             }
             let mut d = ui::dialog("extensions-approve", "Run this command?").width(DIALOG_W);
             for (i, n) in p.notes.iter().enumerate() {
-                d = d.field(
-                    ui::form::warning(cx.theme(), &format!("extensions-approve-note-{i}"), &n.clone()),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    &format!("extensions-approve-note-{i}"),
+                    &n.clone(),
+                ));
             }
             if let Some(n) = &p.policy_note {
-                d = d.field(
-                    ui::form::warning(cx.theme(), "extensions-approve-policy", &format!("Scope needs your approval: {n}")),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    "extensions-approve-policy",
+                    &format!("Scope needs your approval: {n}"),
+                ));
             }
             d.field(form::rows(cx, "extensions-approve-rows", rows))
                 .primary("Approve and run", |app: &mut App, _| approve_and_start(app))
@@ -2415,17 +2442,23 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 );
             }
             if let Some(w) = license_warning(class) {
-                d = d.field(
-                    (if class == LicenseClass::NonCommercial { ui::form::error } else { ui::form::warning })(cx.theme(), "extensions-install-warning", w),
-                );
+                d = d.field((if class == LicenseClass::NonCommercial {
+                    ui::form::error
+                } else {
+                    ui::form::warning
+                })(
+                    cx.theme(), "extensions-install-warning", w
+                ));
             }
             if p.removes_skill {
-                d = d.field(
-                    ui::form::warning(cx.theme(), "extensions-install-skill-removed", &format!(
-                            "Removes its skill folder skills/{}: this version has no skill.",
-                            m.id
-                        )),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    "extensions-install-skill-removed",
+                    &format!(
+                        "Removes its skill folder skills/{}: this version has no skill.",
+                        m.id
+                    ),
+                ));
             }
             if let Some(old) = &p.replaces {
                 d = d.field(
@@ -2433,25 +2466,23 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                             "This replaces the installed {old}. Its folder and earlier approvals no longer apply."
                         )),
                 );
-                d = d.field(
-                    if p.added.is_empty() {
-                        role::label(
-                            t,
-                            "This version asks for no permission the installed one did not.",
-                        )
-                        .key("extensions-install-more")
-                        .color(t.colors.text_muted)
-                    } else {
-                        ui::form::warning(
-                            t,
-                            "extensions-install-more",
-                            &format!(
-                                "This version asks for {} the installed one did not (marked New).",
-                                ui::count_label(p.added.len(), "permission", "permissions")
-                            ),
-                        )
-                    },
-                );
+                d = d.field(if p.added.is_empty() {
+                    role::label(
+                        t,
+                        "This version asks for no permission the installed one did not.",
+                    )
+                    .key("extensions-install-more")
+                    .color(t.colors.text_muted)
+                } else {
+                    ui::form::warning(
+                        t,
+                        "extensions-install-more",
+                        &format!(
+                            "This version asks for {} the installed one did not (marked New).",
+                            ui::count_label(p.added.len(), "permission", "permissions")
+                        ),
+                    )
+                });
             }
             d = d.field(permissions::section(
                 cx,
@@ -2518,9 +2549,11 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let running = is_running(st, id);
             let mut d = ui::dialog("extensions-remove", format!("Remove {name}?")).width(DIALOG_W);
             if running {
-                d = d.field(
-                    ui::form::warning(cx.theme(), "extensions-remove-running", "A run of this plugin is still going. Stop it on the Runs page first."),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    "extensions-remove-running",
+                    "A run of this plugin is still going. Stop it on the Runs page first.",
+                ));
             }
             d.field(
                 role::body(
@@ -3055,7 +3088,7 @@ printf '# Report\n' > out/report.md
         let plan = plan_host_action(&manifest, "scan", &values, &dirs, &scope, false).unwrap();
         let mut secrets = BTreeMap::new();
         secrets.insert("FAKE_TOKEN".to_string(), "abc".to_string());
-        let env = resolve_plugin_env(&manifest, &secrets).unwrap();
+        let env = resolve_plugin_env(&manifest, "scan", &secrets).unwrap();
 
         let log = Arc::new(StdMutex::new(JobLog::default()));
         let sink = Arc::clone(&log);
@@ -3215,7 +3248,7 @@ printf '# Report\n' > out/report.md
             timeout_secs: 5,
             max_output_bytes: 1024,
         };
-        let prof = tier1_profile(&m, &test_dirs(&dir), proxy, BTreeMap::new(), limits);
+        let prof = tier1_profile(&m, "scan", &test_dirs(&dir), proxy, BTreeMap::new(), limits);
         assert_eq!(prof.proxy_url.as_deref(), Some("http://127.0.0.1:8788"));
         assert!(prof.proxy_only && prof.use_os_sandbox);
     }
@@ -3234,7 +3267,7 @@ printf '# Report\n' > out/report.md
             timeout_secs: 60,
             max_output_bytes: 1024,
         };
-        let prof = tier1_profile(&m, &test_dirs(&dir), None, BTreeMap::new(), limits);
+        let prof = tier1_profile(&m, "scan", &test_dirs(&dir), None, BTreeMap::new(), limits);
         let (tx, rx) = tokio::sync::watch::channel(false);
         let started = std::time::Instant::now();
         let args = vec!["30".to_string()];

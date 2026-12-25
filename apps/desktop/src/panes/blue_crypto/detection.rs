@@ -19,8 +19,8 @@ use workflow::traffic_detection::{
     run_sigma,
 };
 use workflow::{
-    DetectionRuleInput, DetectionRuleKind, DetectionTestCase, DetectionTestReport,
-    export_detection_rule_pack, run_detection_test_suite,
+    DetectionRuleInput, DetectionRuleKind, DetectionTestCase, DetectionTestReport, MissingCases,
+    RuleOutcome, export_detection_rule_pack, run_detection_test_suite,
 };
 
 use super::inset;
@@ -947,6 +947,30 @@ fn subset_notes(lang: Lang) -> &'static str {
     }
 }
 
+/// What a run showed, and what to add when it showed nothing.
+pub(super) fn subset_summary(rep: &DetectionTestReport) -> (Tone, String) {
+    let share =
+        |s: Option<f64>| s.map_or_else(|| "—".to_string(), |s| format!("{:.0}%", s * 100.0));
+    let counts = format!(
+        "{}: {} of {} cases, precision {}, recall {}",
+        rep.rule_name,
+        rep.case_results.iter().filter(|c| c.correct).count(),
+        rep.case_results.len(),
+        share(rep.precision),
+        share(rep.recall)
+    );
+    let add = match rep.outcome {
+        RuleOutcome::Passed => return (Tone::Success, counts),
+        RuleOutcome::Failed => return (Tone::Danger, counts),
+        RuleOutcome::NotProven(MissingCases::Match) => "a case the rule should match",
+        RuleOutcome::NotProven(MissingCases::Benign) => "a case the rule should not match",
+        RuleOutcome::NotProven(MissingCases::Both) => {
+            "a case the rule should match and one it should not"
+        }
+    };
+    (Tone::Warning, format!("Not proven: add {add}. {counts}"))
+}
+
 fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let ink = Ink::of(t);
@@ -1007,32 +1031,21 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
                     )
                 })
                 .collect();
-            let tone = if rep.passed {
-                Tone::Success
-            } else {
-                Tone::Danger
-            };
-            inner = inner
-                .child(
-                    ui::text::body(
-                        t,
-                        format!(
-                            "{}: {} of {} cases, precision {:.0}%, recall {:.0}%",
-                            rep.rule_name,
-                            rep.case_results.iter().filter(|c| c.correct).count(),
-                            rep.case_results.len(),
-                            rep.precision * 100.0,
-                            rep.recall * 100.0
-                        ),
-                    )
+            let (tone, words) = subset_summary(rep);
+            inner = inner.child(inset(
+                cx,
+                ui::text::body(t, words)
+                    .key("blue-crypto-det-subset-summary")
                     .color(tone_ink(t, tone))
                     .w_full(),
-                )
-                .child(
+            ));
+            if !rep.case_results.is_empty() {
+                inner = inner.child(
                     Table::new(&ink, &SUBSET_CASE_COLS)
                         .fit(width)
                         .block("blue-crypto-det-subset-cases", lines),
                 );
+            }
         }
         None if st.error.is_none() => {
             inner = inner.child(ui::empty_state(

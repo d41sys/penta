@@ -452,3 +452,50 @@ fn a_saved_scope_only_narrows_what_the_cli_and_mcp_may_reach() -> TestResult {
     assert_eq!(refused(&work, &urls[..1])?, [(true, true)]);
     Ok(())
 }
+
+#[test]
+fn replay_and_race_send_the_host_typed_on_the_command_line() -> TestResult {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = std::io::Read::read(&mut socket, &mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            let _ = std::io::Write::write_all(
+                &mut socket,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let work = Work::new("host")?;
+    let host = "Host: internal.example";
+    let replayed = run(&[
+        "replay",
+        "--workspace",
+        &work.ws,
+        "--url",
+        &url,
+        "--header",
+        host,
+    ])?;
+    assert!(replayed.status.success(), "{}", text(&replayed));
+    let raced = run(&[
+        "workflow",
+        "race",
+        "--workspace",
+        &work.ws,
+        "--url",
+        &url,
+        "--header",
+        host,
+    ])?;
+    assert!(raced.status.success(), "{}", text(&raced));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert!(sent.len() > 1, "{sent:?}");
+    for request in &sent {
+        assert!(request.contains("host: internal.example"), "{request}");
+    }
+    Ok(())
+}

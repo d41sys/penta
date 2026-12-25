@@ -12,8 +12,7 @@ use domain::{EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool, W
 use policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, col, el, icon, list,
-    row,
+    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, col, el, icon, list, row,
 };
 
 use crate::App;
@@ -2061,11 +2060,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0);
 
-    let mut pane = col()
-        .key("sitemap-pane")
-        .w_full()
-        .h_full()
-        .child(regions);
+    let mut pane = col().key("sitemap-pane").w_full().h_full().child(regions);
     if let Some(Panel::Delete(key)) = &s.panel {
         pane = pane.children(delete_dialog(app, cx, key));
     }

@@ -19,3 +19,4 @@ mod provenance;
 mod registry_digests;
 mod runner_hardening;
 mod screening;
+mod upstream_rules;

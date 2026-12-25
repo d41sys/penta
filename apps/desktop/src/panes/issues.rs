@@ -689,21 +689,23 @@ fn found(app: &App, cx: &Cx) -> El<App> {
             .tooltip("Show every host")
     });
     if groups.is_empty() {
-        return master(app, cx, host, None, |_| ui::empty_scene(
-            cx,
-            "issues-found-none",
-            ui::Art::NoResults,
-            "No issues match",
-            Some("Nothing raised matches this host and search."),
-            Some(
-                ui::button(cx, "issues-found-clear", "Show every issue", Kind::Quiet)
-                    .on_press(|app: &mut App, _| {
-                        app.issues.found_query.clear();
-                        app.issues.host = None;
-                    })
-                    .build(cx),
-            ),
-        ));
+        return master(app, cx, host, None, |_| {
+            ui::empty_scene(
+                cx,
+                "issues-found-none",
+                ui::Art::NoResults,
+                "No issues match",
+                Some("Nothing raised matches this host and search."),
+                Some(
+                    ui::button(cx, "issues-found-clear", "Show every issue", Kind::Quiet)
+                        .on_press(|app: &mut App, _| {
+                            app.issues.found_query.clear();
+                            app.issues.host = None;
+                        })
+                        .build(cx),
+                ),
+            )
+        });
     }
     let chosen = s
         .chosen_group
@@ -849,7 +851,11 @@ fn group_detail(
             .child(ui::text::label(t, def.kind.label()))
             .children(cwe_link(cx, "issues-group-cwe", def));
     }
-    meta = meta.child(ui::text::data_muted(t, g.key.clone()).min_w(0.0).shrink(1.0));
+    meta = meta.child(
+        ui::text::data_muted(t, g.key.clone())
+            .min_w(0.0)
+            .shrink(1.0),
+    );
     let mut about = col().w_full().gap(tk.block).child(meta);
     let summary = chosen.map_or("", |r| r.evidence.as_str());
     match g.def {
@@ -908,11 +914,7 @@ fn group_detail(
         .w_full()
         .h_full()
         .child(head)
-        .child(
-            instances(cx, Rc::clone(groups), at, width)
-                .grow(1.0)
-                .h(0.0),
-        )
+        .child(instances(cx, Rc::clone(groups), at, width).grow(1.0).h(0.0))
         .children(seen);
 
     let below_h = height - tk.bar_h;
@@ -1099,17 +1101,17 @@ fn definitions_view(app: &App, cx: &Cx) -> El<App> {
     if defs.is_empty() {
         return master(app, cx, None, None, |_| {
             ui::empty_scene(
-            cx,
-            "issues-defs-none",
-            ui::Art::NoResults,
-            "No definitions match",
-            Some("Search by name, ID, type or description."),
-            Some(
-                ui::button(cx, "issues-defs-clear", "Clear search", Kind::Quiet)
-                    .on_press(|app: &mut App, _| app.issues.def_query.clear())
-                    .build(cx),
-            ),
-        )
+                cx,
+                "issues-defs-none",
+                ui::Art::NoResults,
+                "No definitions match",
+                Some("Search by name, ID, type or description."),
+                Some(
+                    ui::button(cx, "issues-defs-clear", "Clear search", Kind::Quiet)
+                        .on_press(|app: &mut App, _| app.issues.def_query.clear())
+                        .build(cx),
+                ),
+            )
         });
     }
     let chosen = s
@@ -1283,11 +1285,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             None => found(app, cx),
         },
     };
-    col()
-        .key("issues-pane")
-        .w_full()
-        .h_full()
-        .child(body)
+    col().key("issues-pane").w_full().h_full().child(body)
 }
 
 #[cfg(test)]
@@ -1506,7 +1504,10 @@ mod tests {
     #[test]
     fn a_long_instance_list_builds_only_the_rows_in_sight() {
         let (_temp, mut rt) = window(2000);
-        assert!(rt.rect_of("issues-group-0").is_some(), "Issues is on screen");
+        assert!(
+            rt.rect_of("issues-group-0").is_some(),
+            "Issues is on screen"
+        );
         let before = rt.stats();
         let frames = 20u32;
         for i in 0..frames {

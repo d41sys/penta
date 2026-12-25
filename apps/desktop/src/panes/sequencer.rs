@@ -319,25 +319,25 @@ pub fn fips_label(test: &str) -> &'static str {
 pub fn test_method(test: &str) -> &'static str {
     match test {
         "monobit" => {
-            "Counts the one bits in the token bit stream. FIPS 140-2 accepts 9,725 to 10,275 ones in 20,000 bits; shorter streams scale that band."
+            "Counts the one bits at each bit position across the tokens. FIPS 140-2 accepts 9,725 to 10,275 ones in 20,000 bits; smaller samples scale that band."
         }
         "poker" => {
-            "Splits the stream into 4-bit values and checks that all 16 values appear about equally often (statistic X, accepted 2.16 to 46.17)."
+            "Splits each bit position into 4-bit values and checks that all 16 values appear about equally often (statistic X, accepted 2.16 to 46.17)."
         }
         "runs" => {
-            "Counts runs of identical bits by length (1 to 6 and longer) and checks each count against its FIPS 140-2 interval."
+            "Counts runs of identical bits at each position by length (1 to 6 and longer) and checks each count against its FIPS 140-2 interval."
         }
         "long_run" => {
-            "Finds the longest run of identical bits; FIPS 140-2 fails a run of 26 or more."
+            "Finds the longest run of identical bits at each position; FIPS 140-2 fails a run of 26 or more."
         }
         "spectral" => {
-            "Discrete Fourier transform of the bit stream (NIST SP 800-22, test 2.6): too many strong peaks mean a repeating pattern. Passes at p of 0.001 or more."
+            "Discrete Fourier transform of each bit position (NIST SP 800-22, test 2.6): too many strong peaks mean a repeating pattern. Passes at p of 0.001 or more."
         }
         "correlation" => {
-            "Lag-1 serial correlation: how well each bit predicts the next. Passes when the correlation is within 3.29 standard deviations of zero."
+            "Lag-1 serial correlation: how well a position in one token predicts it in the next. Passes when the correlation is within 3.29 standard deviations of zero."
         }
         "compression" => {
-            "Compresses the bit stream with deflate; random bits do not shrink. Passes when compressed size is at least 95% of the original."
+            "Compresses each bit position with deflate; random bits do not shrink. Passes when compressed size is at least 95% of the original."
         }
         _ => "",
     }
@@ -346,9 +346,7 @@ pub fn test_method(test: &str) -> &'static str {
 /// What a test's result means for the tester.
 pub fn test_meaning(test: &str, status: FipsStatus) -> &'static str {
     match (test, status) {
-        (_, FipsStatus::InsufficientData) => {
-            "Not run: it needs about 1,000 bits of token data. Collect more or longer tokens."
-        }
+        (_, FipsStatus::InsufficientData) => "Not run: it needs at least 100 tokens. Collect more.",
         ("monobit", FipsStatus::Pass) => "Ones and zeros are about equally common.",
         ("monobit", FipsStatus::Fail) => "One bit value is far more common than the other.",
         ("poker", FipsStatus::Pass) => "All 4-bit patterns appear about equally often.",
@@ -499,7 +497,7 @@ pub fn summary_cards(report: &EntropyReport) -> Vec<Card> {
         (
             "Not run".to_string(),
             Tone::Neutral,
-            format!("Needs about 1,000 bits of token data; there are {n}."),
+            "Needs at least 100 tokens.".to_string(),
         )
     } else if failed.is_empty() {
         (
@@ -823,6 +821,8 @@ fn start_capture(app: &mut App) {
                     blobs: Some(&host.blobs),
                     bus: Some(&host.bus),
                     tool_source: ToolSource::Sequencer,
+                    // The headers box is the operator's, `Host` included.
+                    foreign_host: proxy::ForeignHost::Typed,
                     ..ReplayOptions::default()
                 },
             )
@@ -1153,22 +1153,18 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     );
     let layout = split.layout();
 
-    col()
-        .key("sequencer-pane")
-        .w_full()
-        .h_full()
-        .child(
-            split
-                .build(
-                    cx,
-                    source_part(app, Size::of(layout.first.0), cx),
-                    analysis_part(app, layout.second.0, cx),
-                    |s| &mut s.sequencer.split,
-                )
-                .w_full()
-                .grow(1.0)
-                .h(0.0),
-        )
+    col().key("sequencer-pane").w_full().h_full().child(
+        split
+            .build(
+                cx,
+                source_part(app, Size::of(layout.first.0), cx),
+                analysis_part(app, layout.second.0, cx),
+                |s| &mut s.sequencer.split,
+            )
+            .w_full()
+            .grow(1.0)
+            .h(0.0),
+    )
 }
 
 /// The samples text changed by hand (not while a capture fills it).

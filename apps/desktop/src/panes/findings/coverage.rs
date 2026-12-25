@@ -20,11 +20,7 @@ pub(super) fn add_coverage(app: &mut App) {
         app.findings.cov_risk.clone(),
         &app.findings.cov_outcome,
         String::new(),
-        if app.findings.cov_reason.trim().is_empty() {
-            "Verified manually".to_string()
-        } else {
-            app.findings.cov_reason.clone()
-        },
+        app.findings.cov_reason.clone(),
     ) {
         Ok(rec) => rec,
         Err(err) => {
@@ -112,7 +108,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .on_submit(|app: &mut App, _| add_coverage(app))
         .build(cx);
     let record = ui::button(cx, "findings-cov-record", "Record", Kind::Primary)
-        .disabled(f.cov_surface.trim().is_empty())
+        .disabled(f.cov_surface.trim().is_empty() || f.cov_reason.trim().is_empty())
         .on_press(|app: &mut App, _| add_coverage(app))
         .build(cx);
 
@@ -196,6 +192,12 @@ fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
             .coverage
             .iter()
             .map(|c| {
+                // An imported row without a reason tells what the tool reported.
+                let note = if c.reason.trim().is_empty() {
+                    &c.evidence
+                } else {
+                    &c.reason
+                };
                 table
                     .row(
                         false,
@@ -210,7 +212,7 @@ fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
                                     .tooltip(c.surface.clone()),
                             ),
                             Some(grid::words(&ink, c.risk_area.clone(), ink.body)),
-                            Some(grid::words(&ink, c.reason.clone(), ink.body)),
+                            Some(grid::words(&ink, note.clone(), ink.body)),
                             Some(grid::figure(&ink, ui::utc_stamp(c.updated_at_ms))),
                         ],
                     )

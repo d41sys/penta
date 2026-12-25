@@ -7,6 +7,7 @@ use plugins::{
     run_tier0_http_probe,
 };
 use policy::ScopePolicy;
+use proxy::Upstream;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -274,6 +275,115 @@ fn tier2_container_enforces_oci_grammar_mount_safety_network_policy_and_hardenin
     Ok(())
 }
 
+fn container_manifest(container_extra: &str) -> Result<PluginManifest, serde_yaml_ng::Error> {
+    serde_yaml_ng::from_str(&format!(
+        r#"
+apiVersion: penta/v1
+id: sample-container
+name: Sample Container
+version: 1.0.0
+summary: Tier 2 test manifest
+license: Apache-2.0
+risk: active
+runtime:
+  tier: 2
+  network: none
+  filesystem: workspace_ro
+  container:
+    image: "docker.io/library/tool@sha256:{VALID_DIGEST}"
+{container_extra}
+actions: []
+guide: GUIDE.md
+"#
+    ))
+}
+
+#[test]
+fn tier2_container_runs_the_manifest_entrypoint_user_and_workdir_before_the_image()
+-> Result<(), Box<dyn std::error::Error>> {
+    let run = |extra: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let ws = EphemeralPluginDir::create(&std::env::temp_dir(), "tier2-entry")?;
+        let manifest = container_manifest(extra)?;
+        Ok(build_tier2_run_argv(
+            &manifest,
+            &["--flag".to_string(), "value".to_string()],
+            ws.path(),
+            ws.path(),
+            &container_name_for("sample-container", "entry"),
+        )?)
+    };
+    let image = format!("docker.io/library/tool@sha256:{VALID_DIGEST}");
+
+    let argv =
+        run("    entrypoint: [\"tool\", \"--fixed\"]\n    user: \"994:994\"\n    workdir: /tmp")?;
+    let at = |flag: &str| argv.iter().position(|a| a == flag);
+    let image_at = argv
+        .iter()
+        .position(|a| *a == image)
+        .ok_or("the image is in the argv")?;
+    let value = |flag: &str| -> Result<&String, String> {
+        let i = at(flag).ok_or_else(|| format!("{flag} is in the argv"))?;
+        Ok(&argv[i + 1])
+    };
+    assert_eq!(value("--entrypoint")?, "tool");
+    assert_eq!(value("--user")?, "994:994");
+    assert_eq!(value("--workdir")?, "/tmp");
+    assert!(at("--entrypoint") < Some(image_at) && at("--user") < Some(image_at));
+    // The rest of the entrypoint, then the action's arguments, follow the image.
+    assert_eq!(argv[image_at + 1..], ["--fixed", "--flag", "value"]);
+
+    // No entrypoint: the image's own runs, and gets the arguments directly.
+    let bare = run("")?;
+    assert!(
+        !bare
+            .iter()
+            .any(|a| a == "--entrypoint" || a == "--user" || a == "--workdir")
+    );
+    let image_at = bare
+        .iter()
+        .position(|a| *a == image)
+        .ok_or("the image is in the argv")?;
+    assert_eq!(bare[image_at + 1..], ["--flag", "value"]);
+    Ok(())
+}
+
+#[test]
+fn tier2_container_rejects_empty_and_control_character_entrypoint_tokens()
+-> Result<(), Box<dyn std::error::Error>> {
+    for extra in [
+        "    entrypoint: [\"\"]",
+        "    entrypoint: [\"tool\", \"\"]",
+        "    entrypoint: [\"to\\0ol\"]",
+        "    entrypoint: [\"tool\", \"a\\nb\"]",
+        "    entrypoint: [\"/opt/../bin/tool\"]",
+    ] {
+        let manifest = container_manifest(extra)?;
+        assert!(manifest.validate().is_err(), "accepted: {extra}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tier2_container_rejects_a_non_numeric_user_and_a_relative_or_escaping_workdir()
+-> Result<(), Box<dyn std::error::Error>> {
+    for extra in [
+        "    user: root",
+        "    user: \"994:abc\"",
+        "    workdir: tmp",
+        "    workdir: /tmp/../etc",
+        "    workdir: \"/tmp; id\"",
+    ] {
+        let manifest = container_manifest(extra)?;
+        assert!(manifest.validate().is_err(), "accepted: {extra}");
+    }
+    assert!(
+        container_manifest("    user: \"0\"\n    workdir: /tmp")?
+            .validate()
+            .is_ok()
+    );
+    Ok(())
+}
+
 #[test]
 fn ephemeral_plugin_dir_blocks_traversal_avoids_collisions_and_uses_0700()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -326,12 +436,19 @@ async fn tier0_http_probe_pins_dns_blocks_ssrf_and_caps_response_body()
         false,
     );
     assert!(matches!(
-        run_tier0_http_probe(&no_lab_policy, "http://127.0.0.1:1/", None).await,
+        run_tier0_http_probe(
+            &no_lab_policy,
+            &Upstream::direct(),
+            "http://127.0.0.1:1/",
+            None
+        )
+        .await,
         Err(RunnerError::PolicyDenied(_))
     ));
     assert!(matches!(
         run_tier0_http_probe(
             &no_lab_policy,
+            &Upstream::direct(),
             "http://169.254.169.254/latest/meta-data/",
             None
         )
@@ -344,6 +461,7 @@ async fn tier0_http_probe_pins_dns_blocks_ssrf_and_caps_response_body()
     assert!(
         run_tier0_http_probe(
             &lab_policy,
+            &Upstream::direct(),
             "http://127.0.0.1:1/",
             Some("gopher://127.0.0.1:8080")
         )
@@ -353,6 +471,7 @@ async fn tier0_http_probe_pins_dns_blocks_ssrf_and_caps_response_body()
     assert!(
         run_tier0_http_probe(
             &lab_policy,
+            &Upstream::direct(),
             "http://127.0.0.1:1/",
             Some("http://127.0.0.1:8080\r\nX-Inject: 1")
         )
@@ -389,10 +508,22 @@ async fn tier0_http_probe_pins_dns_blocks_ssrf_and_caps_response_body()
         }
     });
 
-    let redir = run_tier0_http_probe(&lab_policy, &format!("http://{addr}/redirect"), None).await?;
+    let redir = run_tier0_http_probe(
+        &lab_policy,
+        &Upstream::direct(),
+        &format!("http://{addr}/redirect"),
+        None,
+    )
+    .await?;
     assert_eq!(redir.status_code, 302);
 
-    let big = run_tier0_http_probe(&lab_policy, &format!("http://{addr}/large"), None).await?;
+    let big = run_tier0_http_probe(
+        &lab_policy,
+        &Upstream::direct(),
+        &format!("http://{addr}/large"),
+        None,
+    )
+    .await?;
     assert_eq!(big.status_code, 200);
     assert_eq!(big.title.as_deref(), Some("Capped Title"));
     assert!(
@@ -584,6 +715,7 @@ async fn tier0_http_probe_refuses_a_private_proxy() {
     let policy = ScopePolicy::new(vec!["93.184.216.34".to_string()], vec![], false);
     let got = run_tier0_http_probe(
         &policy,
+        &Upstream::direct(),
         "http://93.184.216.34/",
         Some("http://10.255.255.1:3128"),
     )

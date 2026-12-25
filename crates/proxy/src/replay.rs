@@ -3,7 +3,8 @@
 //! Enforces `ScopePolicy` + `PinnedResolver` dial-time DNS pinning on every replay and persists
 //! replayed exchanges directly into SQLite + BLAKE3 blobs + FTS5.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -20,19 +21,18 @@ use protect::{AgentVaultBroker, AgentVaultError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
-use tokio::net::TcpStream;
 use url::Url;
 
-use crate::ca::UpstreamTlsConfig;
+use crate::dial::{self, RouteError};
 use crate::egress::{
     self, HookHttpRequest, HookHttpResponse, MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION,
     ProxyPipelineControls,
 };
 use crate::group_send::{NO_VAULT, holds_handle};
-use crate::raw_http::RawIo;
-use crate::routing::{ListenerRouting, UpstreamProxy};
+use crate::raw_http::{MAX_RAW_RESPONSE_BYTES, RawConn, RawIo};
+use crate::routing::UpstreamProxy;
 use crate::suite::{HttpExchange, ToolSource};
-use crate::{connect_upstream_tls_alpn, connect_upstream_tls_with_config_alpn};
+use crate::upstream::Upstream;
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
@@ -46,6 +46,9 @@ pub enum ReplayError {
     Transport(String),
     #[error("workspace store error: {0}")]
     Store(String),
+    /// The workspace's saved upstream settings cannot be applied; nothing is sent around them.
+    #[error("cannot apply the saved upstream settings, so nothing was sent: {0}")]
+    Upstream(String),
     /// The request reached the server, so it must not be sent again, but History does not hold
     /// the whole exchange. `traffic_id` is the row marked failed, when one could be written.
     #[error(
@@ -62,6 +65,15 @@ pub enum ReplayError {
          holds (to send the text itself, URL-encode a brace)"
     )]
     Vault(String),
+}
+
+impl From<RouteError> for ReplayError {
+    fn from(err: RouteError) -> Self {
+        match err {
+            RouteError::Target(err) => Self::Dns(err.to_string()),
+            RouteError::Refused(reason) => Self::PolicyDenied(reason),
+        }
+    }
 }
 
 /// How a send reports the vault's refusal.
@@ -153,6 +165,19 @@ pub struct RoleDiffResult {
     pub uncertain_reason: Option<String>,
 }
 
+/// Who may send a `Host` header that names another host than the one connected to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ForeignHost {
+    /// Nobody: the agent, MCP and everything not listed below.
+    #[default]
+    Refused,
+    /// Scans, authorization tests and session handling: only a host scope allows too, at the
+    /// same port and path.
+    IfInScope,
+    /// A person typed this `Host`.
+    Typed,
+}
+
 /// Optional execution context for [`replay_with_options`].
 #[derive(Debug, Clone)]
 pub struct ReplayOptions<'a> {
@@ -166,17 +191,22 @@ pub struct ReplayOptions<'a> {
     /// without HTTP/2 are answered over HTTP/1.1. Not offered when plain HTTP is forwarded in
     /// absolute form through an HTTP upstream proxy.
     pub http2: bool,
-    /// The listener's upstream proxy rules; a matching destination is dialed through its proxy
-    /// (HTTP CONNECT or SOCKS5) instead of directly.
-    pub routing: Option<&'a ListenerRouting>,
-    /// Optional upstream TLS client certificate (mTLS) and extra trusted root CAs.
-    pub upstream_tls: Option<&'a UpstreamTlsConfig>,
+    /// How the target is reached: upstream proxy, client certificate and certificate checking.
+    /// `None` is what the workspace saved, loaded for this send.
+    pub upstream: Option<&'a Upstream>,
     /// While following redirects, send the cookies a response sets on to the next hop on the
     /// same host ([`replay_following_redirects`]).
     pub redirect_cookies: bool,
     /// The Repeater tab's connection slot: an HTTP/1.1 send to the origin its kept connection
     /// goes to reuses it ([`ConnectionSlot`]). `None` opens a new connection for every send.
     pub connection: Option<&'a ConnectionSlot>,
+    /// A person typed this request (Repeater, Intruder): its path, query and `#` part go on
+    /// the wire as written instead of in `Url`'s normal form, and History records them so.
+    /// Scope judges that same target.
+    pub typed_target: bool,
+    /// What becomes of a `Host` header that names another host than the URL. A
+    /// `typed_target` send is a person's own, whatever this says.
+    pub foreign_host: ForeignHost,
 }
 
 impl Default for ReplayOptions<'_> {
@@ -189,10 +219,11 @@ impl Default for ReplayOptions<'_> {
             pipeline: None,
             tool_source: ToolSource::Repeater,
             http2: false,
-            routing: None,
-            upstream_tls: None,
+            upstream: None,
             redirect_cookies: true,
             connection: None,
+            typed_target: false,
+            foreign_host: ForeignHost::Refused,
         }
     }
 }
@@ -229,30 +260,6 @@ pub async fn replay_with_pipeline(
             vault_broker: None,
             actor_label: "operator",
             pipeline: Some(pipeline),
-            ..ReplayOptions::default()
-        },
-    )
-    .await
-}
-
-/// Execute an HTTP/HTTPS replay using a custom [`UpstreamTlsConfig`] (e.g., mTLS client
-/// certificate and/or private trusted root CA).
-pub async fn replay_with_tls(
-    req: &ReplayRequest,
-    policy: &ScopePolicy,
-    store: &WorkspaceStore,
-    blobs: Option<&BlobStore>,
-    bus: Option<&EventBus>,
-    upstream_tls: &UpstreamTlsConfig,
-) -> Result<ReplayResponse, ReplayError> {
-    replay_with_options(
-        req,
-        policy,
-        store,
-        ReplayOptions {
-            blobs,
-            bus,
-            upstream_tls: Some(upstream_tls),
             ..ReplayOptions::default()
         },
     )
@@ -343,17 +350,32 @@ pub(crate) async fn replay_once(
         .port_or_known_default()
         .ok_or_else(|| ReplayError::InvalidUrl(req.url.clone(), "missing port".to_string()))?;
     let orig_host_port = format!("{orig_host}:{orig_port}");
-    let orig_path_and_query = match orig_parsed.query() {
-        Some(q) => format!("{}?{q}", orig_parsed.path()),
-        None => orig_parsed.path().to_string(),
+    let typed = options.typed_target;
+    let target_of = |url: &str, parsed: &Url| {
+        if typed {
+            egress::typed_request_target(url)
+        } else {
+            match parsed.query() {
+                Some(q) => format!("{}?{q}", parsed.path()),
+                None => parsed.path().to_string(),
+            }
+        }
     };
+    let evaluate = |url: &str, risk: ActionRisk| {
+        if typed {
+            egress::evaluate_typed_url(policy, url, risk)
+        } else {
+            policy.evaluate_url(url, risk)
+        }
+    };
+    let orig_path_and_query = target_of(&req.url, &orig_parsed);
 
     if options.vault_broker.is_none() {
         let initial_risk = match req.method.to_ascii_uppercase().as_str() {
             "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
             _ => ActionRisk::Active,
         };
-        match policy.evaluate_url(&req.url, initial_risk) {
+        match evaluate(&req.url, initial_risk) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
                 return Err(ReplayError::PolicyDenied(reason));
@@ -438,22 +460,32 @@ pub(crate) async fn replay_once(
         .port_or_known_default()
         .ok_or_else(|| ReplayError::InvalidUrl(working_url.clone(), "missing port".to_string()))?;
     let host_port = format!("{host}:{port}");
-    let path_and_query = match parsed.query() {
-        Some(q) => format!("{}?{q}", parsed.path()),
-        None => parsed.path().to_string(),
+    let url_filled = injected.as_ref().is_some_and(|i| i.url != working_url);
+    // A secret filled into the URL is encoded by `Url`, never sent as written.
+    let path_and_query = if url_filled {
+        match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        }
+    } else {
+        target_of(wire_url, &parsed)
     };
+    // What goes on the request line, with each handle where its secret goes.
     let mut stored_path_and_query = Url::parse(&working_url).ok().map_or_else(
         || path_and_query.clone(),
-        |u| match u.query() {
-            Some(q) => format!("{}?{q}", u.path()),
-            None => u.path().to_string(),
+        |u| {
+            if url_filled {
+                match u.query() {
+                    Some(q) => format!("{}?{q}", u.path()),
+                    None => u.path().to_string(),
+                }
+            } else {
+                target_of(&working_url, &u)
+            }
         },
     );
     // `Url` encodes the braces of a handle in a path; a resend of this row has to see them.
-    if injected
-        .as_ref()
-        .is_some_and(|i| !i.injected_handles.is_empty())
-    {
+    if url_filled {
         stored_path_and_query = stored_path_and_query
             .replace("%7B%7Bvault:", "{{vault:")
             .replace("%7D%7D", "}}");
@@ -463,27 +495,26 @@ pub(crate) async fn replay_once(
         "GET" | "HEAD" | "OPTIONS" => ActionRisk::Passive,
         _ => ActionRisk::Active,
     };
-    match policy.evaluate_url(wire_url, risk) {
+    match evaluate(wire_url, risk) {
         PolicyDecision::Allow => {}
         PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
             return Err(ReplayError::PolicyDenied(reason));
         }
     }
 
+    let upstream =
+        Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
     let resolver = PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-    let pinned = resolver
-        .resolve_and_pin(policy, &host, port, risk)
-        .await
-        .map_err(|e| ReplayError::Dns(e.to_string()))?;
-    let target_addr = *pinned
-        .first()
-        .ok_or_else(|| ReplayError::Dns("no pinned IP address".to_string()))?;
-
-    if let Some(pipeline) = options.pipeline {
-        pipeline
-            .check_asset_intercept(&host_port, Some(target_addr.ip()))
-            .map_err(ReplayError::PolicyDenied)?;
-    }
+    let route = dial::route(
+        policy,
+        &resolver,
+        options.pipeline,
+        &upstream,
+        &host,
+        port,
+        risk,
+    )
+    .await?;
 
     let _lease_guard = if let Some(pipeline) = options.pipeline {
         pipeline
@@ -497,38 +528,18 @@ pub(crate) async fn replay_once(
         pipeline.pace_egress(&host_port).await;
     }
 
-    // The listener's rules come first, as in the proxy; the legacy pool applies otherwise.
-    let routed = options
-        .routing
-        .and_then(|routing| routing.upstream_for(&host, port))
-        .cloned();
-    let pooled = match options.pipeline {
-        Some(pipeline) if routed.is_none() => pipeline
-            .select_upstream_proxy()
-            .map_err(ReplayError::Transport)?
-            .map(|entry| (pipeline, entry)),
-        _ => None,
-    };
-
     egress::validate_request_target_path(&path_and_query)
         .map_err(|e| ReplayError::InvalidUrl(working_url.clone(), e))?;
 
     const REPLAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
     let https = scheme == "https";
-    let via = match (&routed, &pooled) {
-        (Some(proxy), _) => Some(proxy.clone()),
-        (None, Some((_, entry))) => Some(UpstreamProxy::from_url(entry.url()).map_err(|e| {
-            ReplayError::Transport(format!("upstream proxy '{}': {e}", entry.masked_display()))
-        })?),
-        (None, None) => None,
-    };
     // Plain HTTP through an HTTP proxy is an absolute-form request on the proxy connection;
     // everything else runs over a tunnel to the destination.
-    let absolute_form = via
-        .as_ref()
+    let absolute_form = route
+        .proxy()
         .is_some_and(|proxy| proxy.forwards_absolute_form(https));
-    let (wire_uri, proxy_auth_hdr) = match &via {
+    let (wire_uri, proxy_auth_hdr) = match route.proxy() {
         Some(proxy) if absolute_form => (
             format!("http://{host_port}{path_and_query}"),
             proxy.proxy_authorization(),
@@ -536,10 +547,54 @@ pub(crate) async fn replay_once(
         _ => (path_and_query.clone(), None),
     };
 
+    let foreign_host = if typed {
+        ForeignHost::Typed
+    } else {
+        options.foreign_host
+    };
+    let refused_host = wire_headers.iter().any(|(name, value)| {
+        if !name.eq_ignore_ascii_case("host") || names_host(value, &host, port) {
+            return false;
+        }
+        match foreign_host {
+            ForeignHost::Typed => false,
+            // The server may route by the name, the port, or both: scope must allow the name
+            // at the port connected to and at the one it gives.
+            ForeignHost::IfInScope => bare_authority(value.trim()).is_none_or(|named| {
+                [Some(port), named.port_u16()]
+                    .into_iter()
+                    .flatten()
+                    .any(|at| {
+                        let url = format!("{scheme}://{}:{at}{path_and_query}", named.host());
+                        !matches!(evaluate(&url, risk), PolicyDecision::Allow)
+                    })
+            }),
+            ForeignHost::Refused => true,
+        }
+    });
+    if refused_host {
+        return Err(ReplayError::PolicyDenied(match foreign_host {
+            ForeignHost::IfInScope => {
+                format!("the Host header names a host outside scope, sent to {host_port}")
+            }
+            _ => format!(
+                "the Host header does not name {host_port}: only your own sends may name another host"
+            ),
+        }));
+    }
+
     let build_request = |h2: bool| {
         let host_header = wire_headers.get("host");
         let uri = if h2 {
+            // `Host` becomes `:authority` only as a bare host[:port], so it cannot write the
+            // path that scope judged.
             let authority = host_header.unwrap_or(&host_port);
+            if bare_authority(authority).is_none() {
+                return Err(ReplayError::InvalidUrl(
+                    working_url.clone(),
+                    "the Host header is not a host[:port], which HTTP/2 needs".to_string(),
+                ));
+            }
             format!("{scheme}://{authority}{path_and_query}")
         } else {
             wire_uri.clone()
@@ -565,7 +620,17 @@ pub(crate) async fn replay_once(
             .body(Full::new(Bytes::from(wire_body.to_vec())))
             .map_err(|e| ReplayError::Transport(e.to_string()))
     };
-    let offer_h2 = options.http2 && !absolute_form;
+    // What hyper would not write as typed goes out on our own HTTP/1.1 writer: a target it
+    // cannot carry, and framing headers that disagree with the body (it would chunk the
+    // body again for a `Transfer-Encoding`).
+    let odd_target = !egress::uri_carries(&path_and_query);
+    let own_writer = odd_target
+        || typed
+            && (wire_headers.contains("transfer-encoding")
+                || wire_headers
+                    .get("content-length")
+                    .is_some_and(|v| v.trim().parse() != Ok(wire_body.len())));
+    let offer_h2 = options.http2 && !absolute_form && !odd_target;
     let guard_tls = |cert_error: Option<&str>| {
         crate::upstream_tls::guard_secrets_on_unverified_tls(
             cert_error,
@@ -578,39 +643,12 @@ pub(crate) async fn replay_once(
         .map_err(ReplayError::PolicyDenied)
     };
 
-    // A connection to the destination, or through the upstream proxy picked above, with TLS
-    // done for https.
+    // A connection along the route picked above, with TLS done for https.
     let dial = async || -> Result<Dialed, ReplayError> {
-        let tcp = if let Some(proxy) = &routed {
-            let pinned = options
-                .pipeline
-                .unwrap_or(&ProxyPipelineControls::default())
-                .pin_routed_proxy(&resolver, policy, proxy)
-                .await
-                .map_err(ReplayError::PolicyDenied)?;
-            pinned.dial(&host, port, https).await.map_err(|e| {
-                ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}"))
-            })?
-        } else if let (Some((pipeline, entry)), Some(proxy)) = (&pooled, &via) {
-            let pinned = pipeline
-                .pin_routed_proxy(&resolver, policy, proxy)
-                .await
-                .map_err(ReplayError::PolicyDenied)?;
-            pinned.dial(&host, port, https).await.map_err(|e| {
-                if let Some(sel) = &pipeline.upstream_proxies {
-                    sel.mark_healthy(entry.id(), false);
-                }
-                ReplayError::Transport(format!(
-                    "upstream proxy '{}' failed: {e}",
-                    entry.masked_display()
-                ))
-            })?
-        } else {
-            tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
-                .await
-                .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
-                .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?
-        };
+        let tcp = tokio::time::timeout(REPLAY_CONNECT_TIMEOUT, route.connect(https))
+            .await
+            .map_err(|_| ReplayError::Transport("connect timed out".to_string()))?
+            .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
         if !https {
             return Ok(Dialed {
                 io: Box::new(tcp),
@@ -619,13 +657,10 @@ pub(crate) async fn replay_once(
             });
         }
         let alpn: &[&[u8]] = if offer_h2 { &[b"h2", b"http/1.1"] } else { &[] };
-        let connected = match options.upstream_tls {
-            Some(tls_cfg) if !tls_cfg.is_empty() => {
-                connect_upstream_tls_with_config_alpn(tcp, &host, alpn, tls_cfg).await
-            }
-            _ => connect_upstream_tls_alpn(tcp, &host, alpn).await,
-        }
-        .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
+        let connected = route
+            .tls(tcp, alpn)
+            .await
+            .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
         let h2 = connected.stream.get_ref().1.alpn_protocol() == Some(b"h2");
         Ok(Dialed {
             io: Box::new(connected.stream),
@@ -635,28 +670,34 @@ pub(crate) async fn replay_once(
     };
 
     // Everything above ran for this send whether or not a connection is reused: only the
-    // socket below may be the one an earlier send of the slot left open. A send through the
-    // legacy pool picks and pins its proxy afresh, so it never takes part.
-    let slot = options.connection.filter(|_| pooled.is_none());
+    // socket below may be the one an earlier send of the slot left open.
+    let slot = options.connection.filter(|_| !own_writer);
     let key = ConnectionKey {
         https,
         host: host.clone(),
         port,
-        addr: target_addr,
-        via: via.clone(),
-        tls: options.upstream_tls.filter(|c| !c.is_empty()).cloned(),
+        addr: route.addr(),
+        via: route.proxy().cloned(),
+        client_cert: route.identity().map(|i| i.leaf_sha256().to_string()),
+        strict_tls: route.strict_tls(),
         offer_h2,
     };
     let started = Instant::now();
     let mut upstream_cert_error = None;
     let mut keep: Option<H1Conn> = None;
     let mut answered = None;
+    let (sse_max_bytes, sse_duration) = options
+        .pipeline
+        .map_or((MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION), |p| {
+            (p.sse_capture_max_bytes, p.sse_capture_duration)
+        });
+    let mut cut_note = None;
     if let Some(mut conn) = slot.and_then(|slot| slot.take(&key, Instant::now())) {
         guard_tls(conn.cert_error.as_deref())?;
         match conn.resend(build_request(false)?).await {
             Ok(resp) => {
                 upstream_cert_error.clone_from(&conn.cert_error);
-                answered = Some((resp, HttpVersion::Http11, true));
+                answered = Some(Answer::Hyper(resp, HttpVersion::Http11, true));
                 keep = Some(conn);
             }
             // Never written to the kept connection: sent on a new one instead.
@@ -664,68 +705,110 @@ pub(crate) async fn replay_once(
             Err(Some(err)) => return Err(err),
         }
     }
-    let (upstream_resp, http_version, connection_reused) = match answered {
+    let answered = match answered {
         Some(answered) => answered,
         None => {
             let dialed = dial().await?;
             guard_tls(dialed.cert_error.as_deref())?;
             upstream_cert_error.clone_from(&dialed.cert_error);
             if dialed.h2 {
-                (
-                    send_h2(dialed.io, build_request(true)?).await?,
-                    HttpVersion::Http2,
-                    false,
-                )
+                let resp = send_h2(dialed.io, build_request(true)?).await?;
+                Answer::Hyper(resp, HttpVersion::Http2, false)
+            } else if own_writer {
+                let uri = if absolute_form {
+                    wire_uri.as_str()
+                } else {
+                    path_and_query.as_str()
+                };
+                let mut headers = wire_headers.clone();
+                if let Some(auth) = &proxy_auth_hdr {
+                    headers.push("Proxy-Authorization", auth.as_str());
+                }
+                // Boxed: the reader's buffer would otherwise sit in every send's future.
+                let resp = Box::pin(send_own(
+                    RawConn::new(dialed.io, dialed.cert_error),
+                    &working_method,
+                    uri,
+                    &host_port,
+                    &headers,
+                    wire_body,
+                ))
+                .await?;
+                if resp.body.len() >= MAX_RAW_RESPONSE_BYTES {
+                    cut_note = Some(format!(
+                        "response body cut at {MAX_RAW_RESPONSE_BYTES} bytes"
+                    ));
+                }
+                Answer::Own(resp)
             } else {
                 let mut conn = H1Conn::handshake(dialed.io, dialed.cert_error).await?;
                 let resp = conn.send(build_request(false)?).await?;
                 keep = slot.and(Some(conn));
-                (resp, HttpVersion::Http11, false)
+                Answer::Hyper(resp, HttpVersion::Http11, false)
             }
         }
     };
-
-    let mut status_code = upstream_resp.status().as_u16();
-    let mut resp_headers = crate::capture_headers(upstream_resp.headers());
-    let (sse_max_bytes, sse_duration) = options
-        .pipeline
-        .map_or((MAX_SSE_CAPTURE_BYTES, MAX_SSE_CAPTURE_DURATION), |p| {
-            (p.sse_capture_max_bytes, p.sse_capture_duration)
-        });
-    let sse = egress::is_sse_response(&resp_headers);
-    let mut resp_bytes = if sse {
-        egress::read_sse_body_bounded(upstream_resp.into_body(), sse_max_bytes, sse_duration)
-            .await
-            .map_err(ReplayError::Transport)?
-            .bytes
-    } else {
-        let (resp_parts, resp_body) = upstream_resp.into_parts();
-        match tokio::time::timeout(
-            REPLAY_REQUEST_TIMEOUT,
-            crate::read_incoming_body_bounded(
-                &resp_parts.headers,
-                resp_body,
-                domain::blobs::MAX_BODY_BYTES,
+    let (mut status_code, mut resp_headers, mut resp_bytes, sse, http_version, connection_reused) =
+        match answered {
+            Answer::Own(resp) => (
+                resp.status,
+                resp.headers,
+                resp.body,
+                false,
+                HttpVersion::Http11,
+                false,
             ),
-        )
-        .await
-        {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(crate::BoundedBodyError::TooLarge { limit })) => {
-                return Err(ReplayError::Transport(format!(
-                    "upstream response body exceeded maximum allowed size of {limit} bytes"
-                )));
+            Answer::Hyper(upstream_resp, http_version, connection_reused) => {
+                let status_code = upstream_resp.status().as_u16();
+                let resp_headers = crate::capture_headers(upstream_resp.headers());
+                let sse = egress::is_sse_response(&resp_headers);
+                let resp_bytes = if sse {
+                    egress::read_sse_body_bounded(
+                        upstream_resp.into_body(),
+                        sse_max_bytes,
+                        sse_duration,
+                    )
+                    .await
+                    .map_err(ReplayError::Transport)?
+                    .bytes
+                } else {
+                    let (resp_parts, resp_body) = upstream_resp.into_parts();
+                    match tokio::time::timeout(
+                        REPLAY_REQUEST_TIMEOUT,
+                        crate::read_incoming_body_bounded(
+                            &resp_parts.headers,
+                            resp_body,
+                            domain::blobs::MAX_BODY_BYTES,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(crate::BoundedBodyError::TooLarge { limit })) => {
+                            return Err(ReplayError::Transport(format!(
+                                "upstream response body exceeded maximum allowed size of {limit} bytes"
+                            )));
+                        }
+                        Ok(Err(crate::BoundedBodyError::ReadFailed(err))) => {
+                            return Err(ReplayError::Transport(err));
+                        }
+                        Err(_) => {
+                            return Err(ReplayError::Transport(
+                                "upstream response body read timed out".to_string(),
+                            ));
+                        }
+                    }
+                };
+                (
+                    status_code,
+                    resp_headers,
+                    resp_bytes,
+                    sse,
+                    http_version,
+                    connection_reused,
+                )
             }
-            Ok(Err(crate::BoundedBodyError::ReadFailed(err))) => {
-                return Err(ReplayError::Transport(err));
-            }
-            Err(_) => {
-                return Err(ReplayError::Transport(
-                    "upstream response body read timed out".to_string(),
-                ));
-            }
-        }
-    };
+        };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     // Kept only now that the whole response is read, and not when either side asked to close.
     // A bounded SSE read may stop mid-stream, so it never keeps its connection.
@@ -742,9 +825,12 @@ pub(crate) async fn replay_once(
 
     // Zero-Leak boundary redaction: scrub echoed injected secrets from headers (names + values),
     // compressed/decompressed payloads, binary-prefixed raw bytes, and UTF-8 body before hooks/storage/return.
-    let withheld = injected.as_ref().and_then(|inj| {
-        crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
-    });
+    let withheld = injected
+        .as_ref()
+        .and_then(|inj| {
+            crate::redact_response_with_vault(&inj.redactor, &mut resp_headers, &mut resp_bytes)
+        })
+        .or(cut_note);
 
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -916,6 +1002,37 @@ pub(crate) fn asks_to_close(headers: &HeaderList) -> bool {
         .any(|token| token.trim().eq_ignore_ascii_case("close"))
 }
 
+/// One request on our own HTTP/1.1 writer, and its response.
+async fn send_own(
+    mut conn: RawConn,
+    method: &str,
+    uri: &str,
+    host: &str,
+    headers: &HeaderList,
+    body: &[u8],
+) -> Result<crate::raw_http::RawResponse, ReplayError> {
+    hyper::Method::from_bytes(method.as_bytes())
+        .map_err(|e| ReplayError::Transport(e.to_string()))?;
+    egress::validate_header_list(headers).map_err(ReplayError::Transport)?;
+    conn.write(&crate::raw_http::request_bytes(
+        method, uri, host, headers, body,
+    ))
+    .await?;
+    tokio::time::timeout(
+        REPLAY_REQUEST_TIMEOUT,
+        conn.read_final_response(REPLAY_REQUEST_TIMEOUT, method.eq_ignore_ascii_case("HEAD")),
+    )
+    .await
+    .map_err(|_| ReplayError::Transport("upstream request timed out".to_string()))?
+    .map_err(|e| ReplayError::Transport(e.to_string()))
+}
+
+/// A response as it was read: by hyper, or by our own writer's reader.
+enum Answer {
+    Hyper(hyper::Response<hyper::body::Incoming>, HttpVersion, bool),
+    Own(crate::raw_http::RawResponse),
+}
+
 /// A new connection, TLS done; `h2` when HTTP/2 goes over it.
 struct Dialed {
     io: Box<dyn RawIo>,
@@ -929,11 +1046,11 @@ struct Dialed {
 /// Reuse changes only the socket. Every send runs scope, DNS pinning, asset intercept, the
 /// egress lease, pacing, hooks and session rules exactly as on a new connection before it
 /// looks here, and the connection matches only the same scheme, host, port, pinned address,
-/// TLS settings, HTTP/2 offer and upstream proxy. The connection is kept only after a whole
+/// client certificate, certificate checking, HTTP/2 offer and upstream proxy. The connection is kept only after a whole
 /// HTTP/1.1 response was read with neither side asking to close; it is closed on any error or
 /// timeout, when it has idled for the slot's idle limit ([`KEPT_CONNECTION_IDLE_LIMIT`] by
 /// default; a timer closes it, no later send is needed), and when a send goes elsewhere.
-/// HTTP/2, verbatim and legacy-pool sends never use it.
+/// HTTP/2 and verbatim sends never use it.
 ///
 /// A request is sent again on a new connection only when it was provably never written to
 /// the kept one: the connection was found closed before the write, or hyper handed the
@@ -1047,42 +1164,18 @@ fn lock_slot(state: &Mutex<SlotState>) -> MutexGuard<'_, SlotState> {
 }
 
 /// What a kept connection must match to carry a send.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ConnectionKey {
     https: bool,
     host: String,
     port: u16,
     /// The address this send pinned; a re-pin elsewhere opens a new connection.
-    addr: std::net::SocketAddr,
+    addr: Option<std::net::SocketAddr>,
     via: Option<UpstreamProxy>,
-    /// `None` for the default TLS settings. The key holds its client identity, so a pointer
-    /// match below cannot be a new identity at a freed address.
-    tls: Option<UpstreamTlsConfig>,
+    /// SHA-256 of the client certificate presented.
+    client_cert: Option<String>,
+    strict_tls: bool,
     offer_h2: bool,
-}
-
-impl PartialEq for ConnectionKey {
-    fn eq(&self, other: &Self) -> bool {
-        let same_tls = match (&self.tls, &other.tls) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.extra_root_certs == b.extra_root_certs
-                    && match (&a.client_identity, &b.client_identity) {
-                        (None, None) => true,
-                        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-                        _ => false,
-                    }
-            }
-            _ => false,
-        };
-        same_tls
-            && self.https == other.https
-            && self.host == other.host
-            && self.port == other.port
-            && self.addr == other.addr
-            && self.via == other.via
-            && self.offer_h2 == other.offer_h2
-    }
 }
 
 /// An HTTP/1.1 client connection; it takes another request once its last response is read.
@@ -1507,6 +1600,55 @@ pub(crate) fn is_redirect_status(status: u16) -> bool {
 
 /// Build the request for the next hop and report whether it keeps the origin (scheme, host
 /// and port all the same).
+/// `value` as a `host[:port]` with nothing else in it.
+fn bare_authority(value: &str) -> Option<hyper::http::uri::Authority> {
+    value
+        .parse::<hyper::http::uri::Authority>()
+        .ok()
+        .filter(|_| !value.contains('@'))
+}
+
+/// Whether a `Host` value names `host` at `port`; a value without a port means that one.
+fn names_host(value: &str, host: &str, port: u16) -> bool {
+    bare_authority(value.trim()).is_some_and(|a| {
+        a.port_u16().is_none_or(|named| named == port)
+            && a.host()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(host.trim_end_matches('.'))
+    })
+}
+
+/// Whether a request with `headers`, sent to `host` at `port`, asked for that host and not for
+/// another one the same server answers for. One without a `Host` header did.
+#[must_use]
+pub fn asks_for_host(headers: &HeaderList, host: &str, port: u16) -> bool {
+    headers
+        .get_all("host")
+        .all(|value| names_host(value, host, port))
+}
+
+/// The sends of one run that were refused: how many, and why the first one was.
+#[derive(Debug, Default)]
+pub(crate) struct Refusals {
+    count: AtomicUsize,
+    first: OnceLock<String>,
+}
+
+impl Refusals {
+    pub(crate) fn note(&self, reason: String) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        // The first reason stands for the run.
+        let _ = self.first.set(reason);
+    }
+
+    pub(crate) fn warning(&self) -> Option<String> {
+        self.first.get().map(|reason| {
+            let count = self.count.load(Ordering::Relaxed);
+            format!("{count} request(s) were not sent: {reason}")
+        })
+    }
+}
+
 /// 303, and 301/302 after POST, become a bodiless GET (HEAD stays HEAD); 307/308 resend as-is.
 /// `Host` is dropped so it follows the new URL; on a hop to another origin (a scheme downgrade
 /// or a port change too) only [`is_portable_header`]'s headers go along, so credentials of any
@@ -1539,6 +1681,19 @@ fn next_redirect_request(
             && !(to_get && name == "content-type")
             && (same_origin || is_portable_header(&name))
     });
+    // A body typed in chunks goes on as the plain bytes, under the hop's own framing.
+    let chunked = current
+        .headers
+        .get_joined("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body = if to_get {
+        Vec::new()
+    } else if chunked {
+        crate::encoding::decode_chunked_body(&current.body, current.body.len())
+            .unwrap_or_else(|_| current.body.clone())
+    } else {
+        current.body.clone()
+    };
     let mut next_url = next;
     next_url.set_fragment(None);
     Some((
@@ -1550,11 +1705,7 @@ fn next_redirect_request(
             },
             url: next_url.to_string(),
             headers,
-            body: if to_get {
-                Vec::new()
-            } else {
-                current.body.clone()
-            },
+            body,
         },
         same_origin,
     ))
@@ -2473,5 +2624,17 @@ mod connection_tests {
         assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
         assert_eq!(server.sends("/admin"), 0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::names_host;
+
+    #[test]
+    fn a_spelled_out_default_port_is_the_same_host() {
+        assert!(names_host("a.test:443", "a.test", 443));
+        assert!(names_host("A.test.", "a.test", 443));
+        assert!(!names_host("a.test:9200", "a.test", 443));
     }
 }

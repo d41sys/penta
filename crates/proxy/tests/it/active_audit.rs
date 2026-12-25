@@ -15,6 +15,7 @@ use proxy::active::{
 };
 use proxy::audit_config::AuditStrategy;
 use proxy::intruder::{AttackContext, AttackControl};
+use proxy::scan_report::{ScanEnding, UntestedReason};
 use tokio::net::TcpListener;
 
 fn query_value(query: &str, key: &str) -> String {
@@ -188,7 +189,7 @@ async fn active_audit_finds_each_flaw_and_stays_quiet_on_the_safe_endpoint()
     })
     .await;
 
-    assert_eq!(report.error, None);
+    assert_eq!(report.ending, ScanEnding::Completed);
     assert_eq!(report.items_done, requests.len());
     let mut found: Vec<(String, CheckId, String)> = report
         .issues
@@ -259,6 +260,12 @@ async fn out_of_scope_requests_are_never_sent() -> Result<(), Box<dyn std::error
     .await;
     assert_eq!(report.requests_sent, 0);
     assert!(report.issues.is_empty());
+    assert_eq!(report.items_done, 0);
+    assert_eq!(
+        report.untested.count(UntestedReason::NotSent),
+        report.untested.total()
+    );
+    assert!(report.untested.is_incomplete());
     Ok(())
 }
 
@@ -294,6 +301,6 @@ async fn time_delay_is_confirmed_against_a_zero_delay_control()
         .collect();
     let slow_url = format!("http://{addr}/slow?id=7");
     assert_eq!(hits, [(slow_url.as_str(), "id")]);
-    assert_eq!(report.issues[0].traffic_ids.len(), 3);
+    assert_eq!(report.issues[0].exchanges.len(), 3);
     Ok(())
 }

@@ -375,6 +375,7 @@ async fn a_crawl_is_stopped_and_reported() -> Outcome {
             crawl_targets(
                 &seeds,
                 &scope(addr),
+                &proxy::Upstream::direct(),
                 &CrawlConfig::default(),
                 &CrawlOptions::default().with_control(Arc::new(AttackControl::default())),
             )
@@ -383,4 +384,49 @@ async fn a_crawl_is_stopped_and_reported() -> Outcome {
         1,
     )
     .await
+}
+
+/// Every address hangs after the deletion; a stop must not move the check on to the next one.
+#[tokio::test]
+async fn an_erasure_check_sends_nothing_after_a_stop() -> Outcome {
+    if !alone()? {
+        return Ok(());
+    }
+    let (erases, _) = server(true).await?;
+    let (hangs, hits) = server(false).await?;
+    let config = proxy::DsarVerifyConfig {
+        subject_id: "CASE-1".to_string(),
+        canary_marker: "made-up-marker".to_string(),
+        extra_canary_markers: Vec::new(),
+        erasure_method: "DELETE".to_string(),
+        erasure_url: format!("http://{erases}/"),
+        erasure_headers: Default::default(),
+        erasure_body: Vec::new(),
+        verify_headers: Default::default(),
+        verify_urls: (0..3).map(|i| format!("http://{hangs}/{i}")).collect(),
+        run_pre_check: false,
+        case_insensitive_match: true,
+    };
+    let policy = ScopePolicy::new(vec![erases.to_string(), hangs.to_string()], vec![], true);
+    let run = tokio::spawn(async move {
+        let store = WorkspaceStore::open_in_memory().ok()?;
+        proxy::verify_dsar_erasure(&config, &policy, &store, None, None)
+            .await
+            .err()
+            .map(|e| e.to_string())
+    });
+    for _ in 0..400 {
+        if hits.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let report = stop::stop_all(Duration::from_secs(3)).await;
+
+    assert!(report.stopped.contains_key(&WorkKind::Scan), "{report:?}");
+    let said = tokio::time::timeout(Duration::from_secs(3), run).await??;
+    assert!(said.is_some_and(|e| e.contains("Stop")));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    Ok(())
 }

@@ -413,33 +413,37 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
             .to_string(),
         ),
         [
-            Some(ui::button(
-                cx,
-                "settings-reset",
-                cx.text("settings.appearance.reset_appearance"),
-                Kind::Quiet,
-            )
-            .disabled(a == reset(a))
-            .on_press(|s: &mut App, act| change(s, act, |ap| *ap = reset(*ap)))
-            .build(cx)),
+            Some(
+                ui::button(
+                    cx,
+                    "settings-reset",
+                    cx.text("settings.appearance.reset_appearance"),
+                    Kind::Quiet,
+                )
+                .disabled(a == reset(a))
+                .on_press(|s: &mut App, act| change(s, act, |ap| *ap = reset(*ap)))
+                .build(cx),
+            ),
             layout::reset_button(app, cx),
             rendering::reset_button(app, cx),
-            Some(ui::button(
-                cx,
-                "settings-save",
-                cx.text("settings.appearance.save"),
-                Kind::Primary,
-            )
-            .disabled(!dirty)
-            .on_press(|s: &mut App, act| {
-                if layout::dirty(s) {
-                    layout::save(s);
-                }
-                if rendering::dirty(s) {
-                    rendering::save(s, act);
-                }
-            })
-            .build(cx)),
+            Some(
+                ui::button(
+                    cx,
+                    "settings-save",
+                    cx.text("settings.appearance.save"),
+                    Kind::Primary,
+                )
+                .disabled(!dirty)
+                .on_press(|s: &mut App, act| {
+                    if layout::dirty(s) {
+                        layout::save(s);
+                    }
+                    if rendering::dirty(s) {
+                        rendering::save(s, act);
+                    }
+                })
+                .build(cx),
+            ),
         ]
         .into_iter()
         .flatten()

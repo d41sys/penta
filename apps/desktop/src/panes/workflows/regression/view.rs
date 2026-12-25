@@ -647,9 +647,11 @@ fn budgets_dialog(cx: &Cx, draft: &BudgetDraft) -> Vec<El<App>> {
         .focus("workflows-bench-budget-latency:input")
         .on_dismiss(|s: &mut App, _| s.workflows.regression.dialog = None);
     if let Err(e) = &parsed {
-        dialog = dialog.field(
-            ui::form::error(cx.theme(), "workflows-bench-budgets-error", &e.clone()),
-        );
+        dialog = dialog.field(ui::form::error(
+            cx.theme(),
+            "workflows-bench-budgets-error",
+            &e.clone(),
+        ));
     }
     dialog
         .primary("Save", |s: &mut App, _| save_budgets(s))

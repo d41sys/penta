@@ -192,7 +192,6 @@ pub(super) fn format_penta_bench_compare_cmd(cfg: PairedBootstrapConfig) -> Stri
     )
 }
 
-/// Load status summaries for the 4 Tier-2 GenAI/Eval plugins (`promptfoo`, `garak`, `pyrit`, `inspect-ai`).
 fn parse_u64_seed(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     if let Some(hex) = trimmed

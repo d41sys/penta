@@ -32,10 +32,10 @@ use proxy::replay::{
     ConnectionSlot, RedirectChain, RedirectMode, ReplayInput, replay_following_redirects,
 };
 use proxy::{
-    AttackControl, InterceptController, InterceptRule, ListenerRouting, ProxyConfig,
+    AttackControl, InterceptController, InterceptRule, ListenerSettings, ProxyConfig,
     ProxyPipelineControls, ProxyStartOptions, ReplayOptions, ReplayRequest, RunningOastCatcher,
-    RunningProxy, RunningSocks5Proxy, SessionJarStore, WsInterceptController, WsRepeaterSession,
-    decode_body_for_text, default_intercept_rules, start_proxy_with_options,
+    RunningProxy, RunningSocks5Proxy, SecretChanges, SessionJarStore, WsInterceptController,
+    WsRepeaterSession, decode_body_for_text, default_intercept_rules, start_proxy_with_options,
 };
 use pty::PtySession;
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,6 @@ use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
-const LISTENER_KV: &str = "proxy_listener_json";
 const INTERCEPT_RULES_FILE: &str = "intercept-rules.json";
 const CA_NAME: &str = "penta-desktop";
 const MAX_REDIRECT_HOPS: usize = 10;
@@ -182,6 +181,7 @@ impl Host {
         // Bodies deleted traffic left behind (kept while just written, or a removal the last
         // session did not finish) go now; one that fails stays for the next deletion or clean-up.
         let _ = store.finish_blob_removals(&blobs);
+        let store = store.with_body_reader(proxy::encoding::stored_body_reader(blobs.clone()));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("penta-weft")
@@ -190,9 +190,6 @@ impl Host {
         let scope = load_desktop_scope(&data_dir, &store);
         let session_jar =
             SessionJarStore::with_cookies(store.list_session_cookies().unwrap_or_default());
-        if let Ok(listener) = load_listener(&store) {
-            proxy::set_verify_upstream_tls(listener.verify_upstream_tls);
-        }
         let llm_breakers = BreakerRegistry::default();
         llm_breakers.load_from_store(&store);
         let noise = load_noise_profile(&store);
@@ -259,12 +256,12 @@ impl Host {
             let unapplied = unapplied_settings(&store)?;
             if !unapplied.is_empty() {
                 return Err(format!(
-                    "this workspace has saved proxy settings the Weft app cannot apply yet ({}). \
-                     Start the proxy from the Penta app instead.",
+                    "the proxy does not apply these saved settings yet ({}); turn them off to \
+                     start it",
                     unapplied.join(", ")
                 ));
             }
-            let listen_addr = load_listener(&store)?.listen_addr()?;
+            let listen_addr = ListenerSettings::load(&store)?.listen_addr()?;
             let policy = proxy_scope(&store, &*scope.lock().await);
             let cfg = ProxyConfig {
                 listen_addr: listen_addr.to_string(),
@@ -285,7 +282,6 @@ impl Host {
                 ProxyStartOptions::default()
                     .with_ca_dir(proxy_ca_dir(&workspace_dir))
                     .with_passthrough_out_of_scope(true)
-                    .with_routing(ListenerRouting::default())
                     .with_pipeline(pipeline),
             )
             .await
@@ -443,7 +439,7 @@ impl Host {
                 .as_ref()
                 .map(|p| p.ca_spki_sha256.clone());
             tokio::task::spawn_blocking(move || {
-                let listener = load_listener(&store)?;
+                let listener = ListenerSettings::load(&store)?;
                 let ca = proxy::WorkspaceCa::load_or_generate(&ca_dir, CA_NAME)
                     .map_err(|e| e.to_string())?;
                 if let Some(why) = ca.recovery() {
@@ -464,46 +460,111 @@ impl Host {
         }
     }
 
-    /// Save the listener's bind address and port into `proxy_listener_json`, keeping every
-    /// other field of the saved JSON. Only loopback addresses pass, as the Tauri host's
-    /// `validate_loopback_listen_addr`. Applies on the next proxy start.
+    /// Start a SOCKS5 listener on loopback `port` with the saved upstream settings, in place
+    /// of the one running; resolves to the address it listens on.
+    pub fn start_socks5(
+        &self,
+        port: u16,
+    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
+        let store = self.store.clone();
+        let scope = Arc::clone(&self.scope);
+        let bus = self.bus.clone();
+        let socks5 = Arc::clone(&self.active_socks5);
+        async move {
+            let scope = Arc::new(scope.lock().await.for_operator());
+            // Held from the load until the listener is stored, so no change falls between.
+            let mut guard = socks5.lock().await;
+            let upstream = proxy::Upstream::load(&store)?;
+            let running =
+                proxy::start_socks5_proxy(&format!("127.0.0.1:{port}"), scope, upstream, bus)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let addr = running.listen_addr.to_string();
+            if let Some(mut prev) = guard.take() {
+                prev.shutdown();
+            }
+            *guard = Some(running);
+            Ok(addr)
+        }
+    }
+
+    /// Change the saved listener settings with `edit` and hand them to the running proxy and
+    /// SOCKS5 proxy at once; resolves to what is saved. A refused change saves and applies
+    /// nothing. `edit` runs off the async threads, so it may read files.
+    pub fn change_listener(
+        &self,
+        edit: impl FnOnce(&mut ListenerSettings) -> Result<SecretChanges, String> + Send + 'static,
+    ) -> impl Future<Output = Result<ListenerSettings, String>> + Send + 'static {
+        let store = self.store.clone();
+        let proxy = Arc::clone(&self.proxy);
+        let socks5 = Arc::clone(&self.active_socks5);
+        async move {
+            // Held across the read and the write: one change at a time, and no listener starts
+            // or stops between the check and the apply.
+            let proxy = proxy.lock().await;
+            let socks5 = socks5.lock().await;
+            let bound: Vec<SocketAddr> = proxy
+                .iter()
+                .map(|p| p.addr)
+                .chain(socks5.iter().map(|s| s.listen_addr))
+                .collect();
+            let (settings, upstream) = tokio::task::spawn_blocking(move || {
+                let mut settings = ListenerSettings::load(&store)?;
+                let secrets = edit(&mut settings)?;
+                for addr in bound {
+                    settings.check_listener(addr)?;
+                }
+                let upstream = settings.save(&store, secrets)?;
+                Ok::<_, String>((settings, upstream))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if let Some(running) = proxy.as_ref() {
+                running
+                    .update_upstream(upstream.clone())
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(running) = socks5.as_ref() {
+                running
+                    .update_upstream(upstream)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(settings)
+        }
+    }
+
+    /// Save the listener's bind address and port. Only loopback addresses pass. Applies on the
+    /// next proxy start.
     pub fn save_listener(
         &self,
         bind_address: String,
         port: u16,
     ) -> impl Future<Output = Result<SocketAddr, String>> + Send + 'static {
-        let store = self.store.clone();
-        async move {
-            let bind = bind_address.trim();
-            let joined = if bind.contains(':') {
-                format!("[{bind}]:{port}")
-            } else {
-                format!("{bind}:{port}")
-            };
-            let addr = validate_loopback_listen_addr(&joined)?;
+        let bind = bind_address.trim();
+        let joined = if bind.contains(':') {
+            format!("[{bind}]:{port}")
+        } else {
+            format!("{bind}:{port}")
+        };
+        let checked = validate_loopback_listen_addr(&joined).and_then(|addr| {
             if addr.port() == 0 {
-                return Err("proxy port must be between 1 and 65535".to_string());
-            }
-            tokio::task::spawn_blocking(move || {
-                let mut saved = match store.get_kv(LISTENER_KV).map_err(|e| e.to_string())? {
-                    Some(raw) => serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
-                        format!("saved proxy listener settings are unreadable: {e}")
-                    })?,
-                    None => serde_json::Value::Object(serde_json::Map::new()),
-                };
-                let fields = saved
-                    .as_object_mut()
-                    .ok_or("saved proxy listener settings are not a JSON object")?;
-                fields.insert("bind_address".to_string(), addr.ip().to_string().into());
-                fields.insert("port".to_string(), addr.port().into());
-                let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
-                store
-                    .set_kv(LISTENER_KV, &raw, now_ms())
-                    .map_err(|e| e.to_string())?;
+                Err("proxy port must be between 1 and 65535".to_string())
+            } else {
                 Ok(addr)
-            })
-            .await
-            .map_err(|e| e.to_string())?
+            }
+        });
+        let save = checked.map(|addr| {
+            let saved = self.change_listener(move |settings| {
+                settings.bind_address = addr.ip().to_string();
+                settings.port = addr.port();
+                Ok(SecretChanges::default())
+            });
+            (addr, saved)
+        });
+        async move {
+            let (addr, saved) = save?;
+            saved.await?;
+            Ok(addr)
         }
     }
 
@@ -548,14 +609,6 @@ impl Host {
         let vault = self.vault.for_operator();
         stoppable(policy::stop::WorkKind::Replay, async move {
             let mut request = request;
-            let unapplied = unapplied_routing(&store)?;
-            if !unapplied.is_empty() {
-                return Err(format!(
-                    "this workspace has saved settings the Weft app cannot apply to a send yet \
-                     ({}). Send from the Penta app instead.",
-                    unapplied.join(", ")
-                ));
-            }
             if raw.is_none() {
                 let hook_store = store.clone();
                 request = tokio::task::spawn_blocking(move || {
@@ -584,6 +637,7 @@ impl Host {
                     connection: settings.connection.as_deref(),
                     // A recorded row names credentials by handle.
                     vault_broker: Some(&vault),
+                    typed_target: true,
                     ..ReplayOptions::default()
                 },
                 settings.redirect,
@@ -817,46 +871,6 @@ fn proxy_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> ScopePolicy {
     }
 }
 
-/// The listener fields of the saved `proxy_listener_json` this front end applies.
-#[derive(Deserialize)]
-#[serde(default)]
-struct ListenerSettings {
-    bind_address: String,
-    port: u16,
-    verify_upstream_tls: bool,
-}
-
-impl Default for ListenerSettings {
-    fn default() -> Self {
-        Self {
-            bind_address: std::net::Ipv4Addr::LOCALHOST.to_string(),
-            port: 8788,
-            verify_upstream_tls: false,
-        }
-    }
-}
-
-impl ListenerSettings {
-    fn listen_addr(&self) -> Result<SocketAddr, String> {
-        let ip: std::net::IpAddr =
-            self.bind_address.trim().parse().map_err(|_| {
-                format!("bind address '{}' is not an IP address", self.bind_address)
-            })?;
-        if self.port == 0 {
-            return Err("proxy port must be between 1 and 65535".to_string());
-        }
-        Ok(SocketAddr::new(ip, self.port))
-    }
-}
-
-fn load_listener(store: &WorkspaceStore) -> Result<ListenerSettings, String> {
-    match store.get_kv(LISTENER_KV).map_err(|e| e.to_string())? {
-        Some(raw) => serde_json::from_str(&raw)
-            .map_err(|e| format!("saved proxy listener settings are unreadable: {e}")),
-        None => Ok(ListenerSettings::default()),
-    }
-}
-
 /// The Proxy section's settings, read by [`Host::proxy_settings`].
 #[derive(Debug, Clone)]
 pub struct ProxySettings {
@@ -1044,17 +1058,6 @@ pub fn reason_phrase(code: u16) -> &'static str {
     }
 }
 
-fn saved_listener(store: &WorkspaceStore) -> Result<Option<serde_json::Value>, String> {
-    store
-        .get_kv(LISTENER_KV)
-        .map_err(|e| e.to_string())?
-        .map(|raw| {
-            serde_json::from_str(&raw)
-                .map_err(|e| format!("saved proxy listener settings are unreadable: {e}"))
-        })
-        .transpose()
-}
-
 /// Apply enabled workspace `"request"` Luau hooks to a framed [`ReplayRequest`].
 /// Enforces origin lock (scheme/host/port cannot change), 1 MiB body cap before and after
 /// every hook, control-character validation, and Penta's sandboxed Luau VM (zero OS/FS/net).
@@ -1162,47 +1165,10 @@ pub(crate) fn apply_request_luau_hooks(
     Ok(())
 }
 
-/// Saved upstream routing, which the Tauri host applies to the proxy and to Repeater sends and
-/// this host does not. Going ahead without it would dial the target directly, so a non-empty
-/// answer refuses the proxy start and the send.
-pub(crate) fn unapplied_routing(store: &WorkspaceStore) -> Result<Vec<&'static str>, String> {
-    let mut found = Vec::new();
-    match saved_listener(store)? {
-        Some(saved) => {
-            let enabled =
-                |v: &serde_json::Value| v.get("enabled").and_then(|e| e.as_bool()) == Some(true);
-            let rules = saved.get("upstream_rules").and_then(|v| v.as_array());
-            if rules.is_some_and(|rules| rules.iter().any(enabled)) {
-                found.push("upstream proxy rules");
-            }
-        }
-        // Before the first save the Tauri host routes through the legacy pool's enabled entries.
-        None => {
-            let pool = store.list_proxy_pool().map_err(|e| e.to_string())?;
-            if pool.iter().any(|entry| entry.enabled) {
-                found.push("upstream proxy pool");
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// Everything saved that the Tauri host applies to the proxy and [`Host::start_proxy`] does not
-/// (a passthrough host would be decrypted, a hook skipped); a non-empty answer refuses the start.
+/// Saved settings [`Host::start_proxy`] does not apply to the proxy (a hook would be skipped, a
+/// rule ignored); a non-empty answer refuses the start.
 fn unapplied_settings(store: &WorkspaceStore) -> Result<Vec<&'static str>, String> {
-    let mut found = unapplied_routing(store)?;
-    if let Some(saved) = saved_listener(store)? {
-        let passthrough = saved.get("tls_passthrough").and_then(|v| v.as_array());
-        if passthrough.is_some_and(|hosts| !hosts.is_empty()) {
-            found.push("TLS passthrough hosts");
-        }
-        if saved
-            .get("invisible_tls_port")
-            .is_some_and(|port| port.as_u64() != Some(443))
-        {
-            found.push("invisible TLS port");
-        }
-    }
+    let mut found = Vec::new();
     let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
     if hooks.iter().any(|h| h.enabled) {
         found.push("Luau hooks");
@@ -1227,67 +1193,9 @@ fn unapplied_settings(store: &WorkspaceStore) -> Result<Vec<&'static str>, Strin
 }
 
 #[cfg(test)]
-mod unapplied_tests {
+mod writer_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    fn settings_with(listener: &str) -> Vec<&'static str> {
-        let store = WorkspaceStore::open_in_memory().unwrap();
-        store.set_kv(LISTENER_KV, listener, 1).unwrap();
-        unapplied_settings(&store).unwrap()
-    }
-
-    #[test]
-    fn plain_listener_settings_start() {
-        let plain = r#"{"bind_address":"127.0.0.1","port":8788,"invisible_tls_port":443}"#;
-        assert!(settings_with(plain).is_empty());
-        let off = r#"{"upstream_rules":[{"enabled":false,"destination":"*","kind":"socks5","proxy_host":"127.0.0.1","proxy_port":9050}],"tls_passthrough":[]}"#;
-        assert!(settings_with(off).is_empty());
-    }
-
-    #[test]
-    fn settings_this_host_cannot_apply_refuse_the_start() {
-        let saved = r#"{"upstream_rules":[{"enabled":true,"destination":"*","kind":"socks5","proxy_host":"127.0.0.1","proxy_port":9050}],"tls_passthrough":["bank.example"],"invisible_tls_port":8443}"#;
-        assert_eq!(
-            settings_with(saved),
-            [
-                "upstream proxy rules",
-                "TLS passthrough hosts",
-                "invisible TLS port"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_send_is_refused_while_upstream_rules_are_saved() {
-        let dir = std::env::temp_dir().join(format!("penta-weft-upstream-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let host = tokio::task::spawn_blocking({
-            let dir = dir.clone();
-            move || Host::open(&dir)
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        let saved = r#"{"upstream_rules":[{"enabled":true,"destination":"*","kind":"socks5","proxy_host":"127.0.0.1","proxy_port":9}]}"#;
-        host.store.set_kv(LISTENER_KV, saved, 1).unwrap();
-        let request = ReplayRequest {
-            method: "GET".to_string(),
-            url: "http://127.0.0.1:9/".to_string(),
-            headers: Default::default(),
-            body: Vec::new(),
-        };
-        let refused = host
-            .replay(request, None, SendSettings::default())
-            .await
-            .unwrap_err();
-        assert!(refused.contains("upstream proxy rules"), "{refused}");
-        tokio::task::spawn_blocking(move || drop(host))
-            .await
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn a_workspace_another_process_writes_does_not_open() {
@@ -1336,5 +1244,227 @@ mod saved_scope_tests {
         let scope = load_desktop_scope(temp.path(), &store);
         assert!(scope.url_in_scope("https://yaml.test/"));
         assert!(scope.url_in_scope("https://rule.test/"));
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    #![allow(clippy::unwrap_used)]
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex as StdMutex;
+
+    use proxy::{UpstreamKind, UpstreamRuleSetting};
+
+    use super::*;
+
+    /// A server that keeps each request head it reads and answers with `name`. It stands in
+    /// for a target and for an HTTP upstream proxy.
+    fn server(name: &'static str) -> (u16, Arc<StdMutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0u8];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                kept.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{name}",
+                    name.len()
+                );
+            }
+        });
+        (port, seen)
+    }
+
+    /// The host of a new workspace whose scope is this machine, listening on a free port.
+    fn lab() -> (tempfile::TempDir, Host) {
+        let folder = tempfile::tempdir().unwrap();
+        let host = Host::open(folder.path()).unwrap();
+        let free = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        host.runtime.block_on(async {
+            host.update_scope(vec!["127.0.0.1".to_string()], Vec::new(), true)
+                .await
+                .unwrap();
+            host.save_listener("127.0.0.1".to_string(), free)
+                .await
+                .unwrap();
+        });
+        (folder, host)
+    }
+
+    /// Save a `*` rule through the HTTP proxy on `port`, signed in as `alice`.
+    async fn save_rule(host: &Host, port: u16) -> Result<ListenerSettings, String> {
+        host.change_listener(move |settings| {
+            settings.upstream_rules = vec![UpstreamRuleSetting {
+                id: "rule-1".to_string(),
+                enabled: true,
+                destination: "*".to_string(),
+                kind: UpstreamKind::Http,
+                proxy_host: "127.0.0.1".to_string(),
+                proxy_port: port,
+                username: "alice".to_string(),
+            }];
+            let mut secrets = SecretChanges::default();
+            secrets
+                .passwords
+                .insert("rule-1".to_string(), "s3cret-pass".to_string());
+            Ok(secrets)
+        })
+        .await
+    }
+
+    /// The answer to a plain request for `port` sent through the proxy at `proxy`.
+    fn through(proxy: &str, port: u16) -> String {
+        let mut stream = TcpStream::connect(proxy).unwrap();
+        write!(
+            stream,
+            "GET http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        answer
+    }
+
+    fn request(port: u16) -> ReplayRequest {
+        ReplayRequest {
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{port}/r"),
+            headers: Default::default(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_saved_rule_reaches_the_running_proxy_and_the_next_one() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        let (upstream, proxied) = server("upstream");
+        let addr = host.runtime.block_on(host.start_proxy()).unwrap();
+        assert!(through(&addr, origin).ends_with("origin"));
+        assert_eq!(direct.lock().unwrap().len(), 1);
+
+        host.runtime.block_on(save_rule(&host, upstream)).unwrap();
+        assert!(through(&addr, origin).ends_with("upstream"));
+        assert_eq!(
+            direct.lock().unwrap().len(),
+            1,
+            "no second direct connection"
+        );
+        assert!(
+            proxied.lock().unwrap()[0]
+                .to_ascii_lowercase()
+                .contains("proxy-authorization: basic "),
+            "signed in to the upstream proxy"
+        );
+
+        // A rule naming the proxy itself is refused, and nothing changes.
+        let own: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
+        let before = host.store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap();
+        host.runtime.block_on(save_rule(&host, own)).unwrap_err();
+        assert_eq!(
+            host.store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap(),
+            before
+        );
+        assert!(through(&addr, origin).ends_with("upstream"));
+        let saved = before.unwrap();
+        assert!(!saved.contains("s3cret-pass"), "{saved}");
+
+        // A new start loads the saved rule and passthrough host.
+        host.runtime.block_on(async {
+            host.stop_proxy().await;
+            host.change_listener(|settings| {
+                settings.tls_passthrough = vec!["pinned.example".to_string()];
+                settings.invisible_tls_port = 8443;
+                Ok(SecretChanges::default())
+            })
+            .await
+            .unwrap();
+        });
+        let addr = host.runtime.block_on(host.start_proxy()).unwrap();
+        assert!(through(&addr, origin).ends_with("upstream"));
+        assert_eq!(direct.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_rule_saved_while_socks5_starts_reaches_it() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        let (upstream, proxied) = server("upstream");
+        let addr = host.runtime.block_on(async {
+            // What `change_listener` holds while it saves.
+            let held = host.active_socks5.lock().await;
+            let start = tokio::spawn(host.start_socks5(0));
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let mut settings = ListenerSettings::load(&host.store).unwrap();
+            settings.upstream_rules = vec![UpstreamRuleSetting {
+                id: "rule-1".to_string(),
+                enabled: true,
+                destination: "*".to_string(),
+                kind: UpstreamKind::Http,
+                proxy_host: "127.0.0.1".to_string(),
+                proxy_port: upstream,
+                username: String::new(),
+            }];
+            settings
+                .save(&host.store, SecretChanges::default())
+                .unwrap();
+            drop(held);
+            start.await.unwrap().unwrap()
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&[5, 1, 0]).unwrap();
+        client.read_exact(&mut [0; 2]).unwrap();
+        client.write_all(&[5, 1, 0, 1, 127, 0, 0, 1]).unwrap();
+        client.write_all(&origin.to_be_bytes()).unwrap();
+        client.read_exact(&mut [0; 10]).unwrap();
+        assert_eq!(proxied.lock().unwrap().len(), 1, "sent direct");
+        assert!(direct.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_repeater_send_goes_through_the_saved_rule() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        let (upstream, proxied) = server("upstream");
+        host.runtime.block_on(async {
+            save_rule(&host, upstream).await.unwrap();
+            host.replay(request(origin), None, SendSettings::default())
+                .await
+                .unwrap();
+        });
+        assert_eq!(proxied.lock().unwrap().len(), 1);
+        assert!(direct.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_settings_refuse_the_start_and_the_send() {
+        let (_folder, host) = lab();
+        let (origin, direct) = server("origin");
+        host.store
+            .set_kv(proxy::LISTENER_SETTINGS_KEY, "{", 1)
+            .unwrap();
+        host.runtime.block_on(async {
+            host.start_proxy().await.unwrap_err();
+            let refused = host
+                .replay(request(origin), None, SendSettings::default())
+                .await
+                .unwrap_err();
+            assert!(refused.contains("unreadable"), "{refused}");
+        });
+        assert!(direct.lock().unwrap().is_empty());
     }
 }

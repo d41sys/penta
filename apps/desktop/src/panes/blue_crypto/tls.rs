@@ -159,7 +159,8 @@ pub(super) fn assess(app: &mut App) {
         crate::host::stoppable(policy::stop::WorkKind::Analysis, async move {
             let policy = host.scope.lock().await.clone();
             let pacer = host.pacer.lock().await.clone();
-            let assessed = proxy::assess_tls(&host_name, port, &policy, &pacer)
+            let upstream = proxy::Upstream::load(&host.store)?;
+            let assessed = proxy::assess_tls(&host_name, port, &policy, &upstream, &pacer)
                 .await
                 .map_err(|e| e.to_string())?;
             let store = host.store.clone();
@@ -512,10 +513,6 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
             ),
         ),
     ];
-    rows.push((
-        "Route",
-        "Direct: the probe does not use an upstream proxy".to_string(),
-    ));
     if let Some(l) = leaf {
         rows.push(("Certificate", shown(&l.subject)));
         rows.push((

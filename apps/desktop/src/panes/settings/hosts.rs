@@ -12,7 +12,7 @@ use weft::{Align, Builtin, Cx, El, col, row};
 use crate::App;
 use crate::host::now_ms;
 use settings_ui::page::{self, Group, Named, Row, footer, status_text};
-use ui::{self, Kind, Size, Tokens, space, text, form};
+use ui::{self, Kind, Size, Tokens, form, space, text};
 
 #[derive(Debug, Default)]
 pub(super) struct HostsSettingsState {
@@ -327,14 +327,14 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     // A narrow panel gives the name a line of its own, so that its hint reads whole.
     let compact = size == Size::Compact;
     let name = labelled(
-                    cx,
-                    "settings-host-name",
-                    cx.text("settings.hosts.display_name"),
-                    &st.draft_name,
-                    cx.text("settings.hosts.staging_box"),
-                    1.0,
-                    |s, v| s.scope.hosts.draft_name = v,
-                );
+        cx,
+        "settings-host-name",
+        cx.text("settings.hosts.display_name"),
+        &st.draft_name,
+        cx.text("settings.hosts.staging_box"),
+        1.0,
+        |s, v| s.scope.hosts.draft_name = v,
+    );
     let (name_line, name_inline) = if compact {
         (Some(name), None)
     } else {

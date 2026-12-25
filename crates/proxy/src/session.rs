@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::replay::{ReplayRequest, replay_request};
+use crate::replay::{ForeignHost, ReplayOptions, ReplayRequest, replay_with_options};
 use crate::tls_profile::{BrowserTlsProfile, PinnedTlsConnector, TlsProfileError, TlsProfileSpec};
 
 /// Session-scoped browser TLS and HTTP identity configuration composing a selectable
@@ -426,7 +426,13 @@ pub async fn execute_auth_macro_with_headers(
         headers,
         body: m.login_body.as_bytes().to_vec(),
     };
-    let resp = replay_request(&req, policy, store, blobs, bus)
+    let options = ReplayOptions {
+        blobs,
+        bus,
+        foreign_host: ForeignHost::IfInScope,
+        ..ReplayOptions::default()
+    };
+    let resp = replay_with_options(&req, policy, store, options)
         .await
         .map_err(|e| e.to_string())?;
     let token = extract_macro_token(

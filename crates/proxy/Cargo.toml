@@ -27,7 +27,7 @@ policy = { path = "../policy" }
 protect = { path = "../protect" }
 rcgen = { workspace = true, features = ["x509-parser"] }
 regex.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["socks"] }
 ring = "0.17"
 rustls.workspace = true
 serde.workspace = true
@@ -48,6 +48,7 @@ zeroize.workspace = true
 [dev-dependencies]
 lab = { path = "../lab" }
 proptest = { workspace = true }
+rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

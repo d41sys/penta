@@ -62,6 +62,12 @@ BEGIN
 END;
 "#;
 
+/// The wire size of a compressed message, whose payload is stored inflated.
+pub(super) const MIGRATION_0034_NAME: &str = "0034_ws_frame_compressed_len";
+pub(super) const MIGRATION_0034_SQL: &str = "
+ALTER TABLE websocket_frames ADD COLUMN compressed_len INTEGER;
+";
+
 /// The note and highlight colour of one WebSocket message.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WsFrameAnnotation {
@@ -71,7 +77,7 @@ pub struct WsFrameAnnotation {
 }
 
 const FRAME_COLUMNS: &str = "id, traffic_id, timestamp_ms, direction, opcode, payload_preview, \
-     payload_blob_hash, connection_id, payload_len, edited";
+     payload_blob_hash, connection_id, payload_len, edited, compressed_len";
 
 const CONNECTION_SELECT: &str = "SELECT c.id, c.traffic_id, c.url, c.tool, c.source_connection_id,
         c.opened_ms, c.closed_ms, c.request_headers_json,
@@ -95,6 +101,9 @@ pub struct WebSocketFrameRecord {
     pub connection_id: Option<i64>,
     /// Full payload length in bytes; `None` for frames captured before lengths were stored.
     pub payload_len: Option<i64>,
+    /// Payload bytes on the wire when the message was compressed (`permessage-deflate`); its
+    /// payload and `payload_len` are the inflated ones.
+    pub compressed_len: Option<i64>,
     /// A rewrite rule or the operator changed the payload before it was forwarded.
     pub edited: bool,
 }
@@ -136,8 +145,9 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO websocket_frames (traffic_id, timestamp_ms, direction, opcode,
-                payload_preview, payload_blob_hash, connection_id, payload_len, edited)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                payload_preview, payload_blob_hash, connection_id, payload_len, edited,
+                compressed_len)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 frame.traffic_id,
                 frame.timestamp_ms,
@@ -148,6 +158,7 @@ impl WorkspaceStore {
                 frame.connection_id,
                 frame.payload_len,
                 frame.edited,
+                frame.compressed_len,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -471,6 +482,7 @@ fn map_ws_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebSocketFrameRecord>
         connection_id: row.get(7)?,
         payload_len: row.get(8)?,
         edited: row.get(9)?,
+        compressed_len: row.get(10)?,
     })
 }
 
@@ -504,6 +516,7 @@ mod tests {
             payload_blob_hash: None,
             connection_id: Some(connection_id),
             payload_len: Some(1),
+            compressed_len: None,
             edited: false,
         }
     }

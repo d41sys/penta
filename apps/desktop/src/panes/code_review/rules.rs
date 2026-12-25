@@ -698,9 +698,11 @@ fn opengrep_strip(app: &App, cx: &Cx) -> El<App> {
     if st.review.job == Some(state::Job::Opengrep) {
         strip = strip.child(ui::text::body(t, "Running Opengrep…"));
     } else if let Some(err) = &st.variant_error {
-        strip = strip.child(
-            ui::form::error(cx.theme(), "code-review-opengrep-error", &err.clone()),
-        );
+        strip = strip.child(ui::form::error(
+            cx.theme(),
+            "code-review-opengrep-error",
+            &err.clone(),
+        ));
     } else if st.review.opengrep_hint.is_none() && reported > 0 {
         strip = strip.child(ui::strip_head(
             cx,

@@ -171,13 +171,21 @@ impl CompiledReplace {
 
 #[derive(Debug, Clone)]
 enum CompiledAction {
-    SetHeader { name: String, value: String },
-    RemoveHeader { name: String },
-    ReplaceBody(CompiledReplace),
+    SetHeader {
+        name: String,
+        value: String,
+    },
+    RemoveHeader {
+        name: String,
+    },
+    /// The body need not be text, so its pattern runs on bytes.
+    ReplaceBody(CompiledReplace, regex::bytes::Regex),
     ReplacePath(CompiledReplace),
     ReplaceHeaderLines(CompiledReplace),
     ReplaceFirstLine(CompiledReplace),
-    SetStatus { code: u16 },
+    SetStatus {
+        code: u16,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -225,13 +233,17 @@ impl CompiledRule {
                     pattern,
                     replacement,
                     literal,
-                } => CompiledAction::ReplaceBody(CompiledReplace::new(
-                    &rule.id,
-                    pattern,
-                    replacement,
-                    *literal,
-                    false,
-                )?),
+                } => {
+                    let compiled =
+                        CompiledReplace::new(&rule.id, pattern, replacement, *literal, false)?;
+                    let bytes = regex::bytes::RegexBuilder::new(compiled.regex.as_str())
+                        .build()
+                        .map_err(|source| RewriteError::InvalidRegex {
+                            rule_id: rule.id.clone(),
+                            source,
+                        })?;
+                    CompiledAction::ReplaceBody(compiled, bytes)
+                }
                 RewriteAction::ReplacePathRegex {
                     pattern,
                     replacement,
@@ -568,6 +580,19 @@ impl RewriteEngine {
         trace
     }
 
+    /// Whether an enabled request rule that reads or writes the body matches this request, so
+    /// the proxy must unpack a compressed body before [`Self::apply_request`].
+    #[must_use]
+    pub fn request_body_rule_applies(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        in_scope: bool,
+    ) -> bool {
+        self.body_rule_applies(RewritePhase::Request, method, host, path, None, in_scope)
+    }
+
     /// Whether an enabled response rule that reads or writes the body matches this exchange,
     /// so the proxy must unpack a compressed body before [`Self::apply_response`].
     #[must_use]
@@ -579,6 +604,19 @@ impl RewriteEngine {
         status: u16,
         in_scope: bool,
     ) -> bool {
+        let status = Some(status);
+        self.body_rule_applies(RewritePhase::Response, method, host, path, status, in_scope)
+    }
+
+    fn body_rule_applies(
+        &self,
+        phase: RewritePhase,
+        method: &str,
+        host: &str,
+        path: &str,
+        status: Option<u16>,
+        in_scope: bool,
+    ) -> bool {
         self.rules
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -586,15 +624,8 @@ impl RewriteEngine {
             .any(|rule| {
                 rule.actions
                     .iter()
-                    .any(|a| matches!(a, CompiledAction::ReplaceBody(_)))
-                    && rule.matches(
-                        RewritePhase::Response,
-                        method,
-                        host,
-                        path,
-                        Some(status),
-                        in_scope,
-                    )
+                    .any(|a| matches!(a, CompiledAction::ReplaceBody(..)))
+                    && rule.matches(phase, method, host, path, status, in_scope)
             })
     }
 
@@ -687,13 +718,18 @@ fn apply_action(
             *msg.path = updated.into_owned();
             Some(format!("rewrote path -> {}", msg.path))
         }
-        CompiledAction::ReplaceBody(rep) => {
-            let text = std::str::from_utf8(msg.body).ok()?;
-            let updated = rep.apply(text, vars);
-            if updated.as_ref() == text {
+        CompiledAction::ReplaceBody(rep, bytes) => {
+            let updated = if rep.literal {
+                let replacement = expand(&rep.replacement, vars, false);
+                bytes.replace_all(msg.body, regex::bytes::NoExpand(replacement.as_bytes()))
+            } else {
+                let replacement = expand(&rep.replacement, vars, true);
+                bytes.replace_all(msg.body, replacement.as_bytes())
+            };
+            if updated.as_ref() == msg.body.as_slice() {
                 return None;
             }
-            *msg.body = updated.into_owned().into_bytes();
+            *msg.body = updated.into_owned();
             update_content_length(msg.headers, msg.body.len());
             Some("rewrote body".to_string())
         }

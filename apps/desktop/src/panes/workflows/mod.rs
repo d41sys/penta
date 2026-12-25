@@ -283,7 +283,11 @@ pub fn preview_workflow_dry_run(
             let scope_note = if scope_allow_count == 0 {
                 "scope allowlist empty (fail-closed for active targets)".to_string()
             } else {
-                ui::count_label(scope_allow_count, "in-scope host pattern", "in-scope host patterns")
+                ui::count_label(
+                    scope_allow_count,
+                    "in-scope host pattern",
+                    "in-scope host patterns",
+                )
             };
             let summary = format!(
                 "DAG valid ({} stages), {scope_note}, {gated_count} gated, {blocked_count} blocked, cleanup: {}",

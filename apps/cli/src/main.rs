@@ -40,9 +40,9 @@ use domain::{
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
-    JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginManifest, PluginRegistry,
-    ProvenanceCheck, ReSession, TrustRoots, Unsigned, handle_mcp_server_request_with_ctx,
-    installer,
+    ArtifactDownloadPolicy, JsonRpcRequest, JsonRpcResponse, McpWriteContext, PluginManifest,
+    PluginRegistry, ProvenanceCheck, ReSession, TrustRoots, Unsigned,
+    handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
     MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind, SigningKeyPair,
@@ -55,7 +55,10 @@ use protect::{
     ProtectionAuditEntry, SecretScanner, SecretVault, map_secret_blast_radius,
     verify_audit_entries,
 };
-use proxy::{ProxyConfig, ReplayRequest, replay_request, run_race_burst, start_proxy};
+use proxy::{
+    ForeignHost, ProxyConfig, RaceConfig, ReplayOptions, ReplayRequest, Upstream,
+    replay_with_options, run_race_burst_with_config, start_proxy,
+};
 use serde_json::Value;
 use workflow::{
     DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, DEFAULT_CONFIDENCE_LEVEL,
@@ -3107,6 +3110,15 @@ async fn install_plugin_bundle(
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        installer::fetch_program(
+            workspace,
+            &mut incoming,
+            &manifest,
+            check,
+            ArtifactDownloadPolicy::strict(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         installer::finalize_install(workspace, &incoming, &manifest, replace, check)
             .map_err(|e| e.to_string())
     }
@@ -3519,7 +3531,13 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 headers: hdr_map,
                 body: body.unwrap_or_default().into_bytes(),
             };
-            let resp = replay_request(&req, &policy, &store, Some(&blobs), Some(&bus))
+            let options = ReplayOptions {
+                blobs: Some(&blobs),
+                bus: Some(&bus),
+                foreign_host: ForeignHost::Typed,
+                ..ReplayOptions::default()
+            };
+            let resp = replay_with_options(&req, &policy, &store, options)
                 .await
                 .map_err(|e| e.to_string())?;
             println!(
@@ -3903,10 +3921,21 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     headers: hdr_map,
                     body: body.unwrap_or_default().into_bytes(),
                 };
-                let report =
-                    run_race_burst(&req, count, &policy, &store, blobs.as_ref(), Some(&bus))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                let config = RaceConfig {
+                    foreign_host: ForeignHost::Typed,
+                    ..RaceConfig::default()
+                };
+                let report = run_race_burst_with_config(
+                    &req,
+                    count,
+                    &config,
+                    &policy,
+                    &store,
+                    blobs.as_ref(),
+                    Some(&bus),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
                 println!("{text}");
                 // An error beside a status: the request was answered but not recorded.
@@ -3929,8 +3958,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             } => {
                 let layout = WorkspaceLayout::from_root(&workspace);
                 let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
-                let policy = scope_policy(&manifest, &open_reader(&layout)?)?;
-                let inspection = probe_tls_endpoint_cbom(&host, port, &policy)
+                let store = open_reader(&layout)?;
+                let policy = scope_policy(&manifest, &store)?;
+                let upstream = Upstream::load(&store)?;
+                let inspection = probe_tls_endpoint_cbom(&host, port, &policy, &upstream)
                     .await
                     .map_err(|e| e.to_string())?;
                 let text = serde_json::to_string_pretty(&inspection).map_err(|e| e.to_string())?;

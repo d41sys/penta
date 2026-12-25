@@ -12,10 +12,11 @@ use bytes::Bytes;
 use domain::{
     Actor, EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficState, TrafficTool,
 };
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Either};
 use hyper::Response;
 use serde_json::json;
 
+use crate::relay::ProxyBody;
 use crate::{ProxyState, encoding, maybe_store_blob, now_ms};
 
 /// Longest proxy error text kept as a failure reason.
@@ -127,15 +128,22 @@ impl InFlightSlot {
     /// its own (policy, upstream or hook error), so the row fails with that answer as reason.
     pub(crate) async fn fail_with_response(
         &mut self,
-        resp: Response<Full<Bytes>>,
-    ) -> Response<Full<Bytes>> {
+        resp: Response<ProxyBody>,
+    ) -> Response<ProxyBody> {
         let Some(pending) = self.0.take() else {
             return resp;
         };
+        // An event stream takes its row with it, so only a whole answer can be left here.
         let (parts, body) = resp.into_parts();
-        let body = match body.collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(never) => match never {},
+        let body = match body {
+            Either::Left(body) => match body.collect().await {
+                Ok(collected) => collected.to_bytes(),
+                Err(never) => match never {},
+            },
+            Either::Right(stream) => {
+                self.0 = Some(pending);
+                return Response::from_parts(parts, Either::Right(stream));
+            }
         };
         let text = String::from_utf8_lossy(&body);
         let reason: String = format!("{}: {}", parts.status, text.trim())
@@ -143,7 +151,7 @@ impl InFlightSlot {
             .take(MAX_REASON_CHARS)
             .collect();
         pending.fail(&reason);
-        Response::from_parts(parts, Full::new(body))
+        Response::from_parts(parts, crate::relay::full(body))
     }
 }
 

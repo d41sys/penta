@@ -448,6 +448,44 @@ pub fn build_payload_lists(
         .collect()
 }
 
+/// How many payloads set `k` of `sets` has with no request limit, counted without keeping
+/// them, and whether it has more than that: counting stops at [`MAX_PAYLOADS_PER_SET`].
+pub(crate) fn count_payloads(
+    sets: &[PayloadSet],
+    k: usize,
+    base: Option<&str>,
+) -> Result<(usize, bool), PayloadError> {
+    let Some(set) = sets.get(k) else {
+        return Ok((0, false));
+    };
+    let (source, copy_rules) = match &set.source {
+        PayloadSource::CopyOther { set: from } => match sets.get(*from) {
+            Some(other) => (other, Some(CompiledChain::compile(&set.processing)?)),
+            None => return Ok((0, false)),
+        },
+        _ => (set, None),
+    };
+    let chain = CompiledChain::compile(&source.processing)?;
+    let (mut kept, mut tried, mut more) = (0_usize, 0_usize, false);
+    generate(&source.source, base, &mut |raw| {
+        tried += 1;
+        let payload = chain.apply(raw, base).and_then(|p| match &copy_rules {
+            Some(rules) => rules.apply(p, base),
+            None => Some(p),
+        });
+        if payload.is_some() {
+            if kept == MAX_PAYLOADS_PER_SET {
+                more = true;
+                return false;
+            }
+            kept += 1;
+        }
+        more = tried == MAX_GENERATED_PER_SET;
+        !more
+    })?;
+    Ok((kept, more))
+}
+
 /// A set's processing, compiled once, for payloads that come one at a time (recursive grep).
 pub struct PayloadProcessor {
     chain: CompiledChain,

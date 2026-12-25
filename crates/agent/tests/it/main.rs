@@ -14,4 +14,5 @@ mod plugin_tools;
 mod remote_mcp_and_attack_chains;
 mod run_modes;
 mod script_oracle;
+mod upstream_rules;
 mod verifier_proxy;

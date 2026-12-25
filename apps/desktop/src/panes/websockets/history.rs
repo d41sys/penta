@@ -324,7 +324,14 @@ pub fn show_frame(app: &mut App, conn_id: i64, frame_id: i64) {
     select_frame(app, frame_id);
 }
 
-fn resend(app: &mut App, conn_id: i64, frame: Option<(String, Arc<WsPayload>)>) {
+fn resend(app: &mut App, conn_id: i64, d: &WsFrameDetail) {
+    if let Some(cut) = cut_words(&d.frame) {
+        app.toast(
+            Tone::Neutral,
+            format!("Resend holds the {cut} of this frame; the rest was not kept."),
+        );
+    }
+    let frame = d.payload.clone().map(|p| (d.frame.opcode.clone(), p));
     repeater::seed_from_connection(app, conn_id, frame);
 }
 
@@ -356,6 +363,18 @@ fn url_in_scope(app: &App, url: &str) -> bool {
     host.scope
         .try_lock()
         .map_or(true, |policy| policy.url_in_scope(url))
+}
+
+/// What a compressed frame's stored payload lacks: its message unpacked to more than is kept.
+fn cut_words(f: &WebSocketFrameRecord) -> Option<String> {
+    let kept = i64::try_from(proxy::MAX_WS_FRAME_PAYLOAD_BYTES).ok()?;
+    (f.compressed_len.is_some() && f.payload_len? > kept).then(|| {
+        format!(
+            "first {} of {}",
+            format_bytes(Some(kept)),
+            format_bytes(f.payload_len)
+        )
+    })
 }
 
 /// Read frame `id` in full, then act on it.
@@ -445,10 +464,16 @@ fn delete_frame(app: &mut App, id: i64) {
 
 fn save_frame(app: &mut App, id: i64) {
     let Some(host) = app.host.clone() else { return };
-    app.spawn(host.save_ws_frame(id), |app, _, res| match res {
+    let frames = &app.websockets.history.frames;
+    let what = frames
+        .iter()
+        .find(|f| f.id == id)
+        .and_then(cut_words)
+        .map_or_else(|| "Saved".to_string(), |cut| format!("Saved the {cut}"));
+    app.spawn(host.save_ws_frame(id), move |app, _, res| match res {
         Ok(path) => app.toast(
             Tone::Neutral,
-            format!("Saved to {path}, with secrets redacted."),
+            format!("{what} to {path}, with secrets redacted."),
         ),
         Err(e) => app.toast(Tone::Danger, format!("Could not save: {e}")),
     });
@@ -493,11 +518,11 @@ fn frame_menu(app: &App) -> Vec<MenuOption<App>> {
             .on_press(move |s: &mut App, _| {
                 let Some(conn_id) = conn_id else { return };
                 with_frame(s, id, move |s, _, d| {
-                    let Some(payload) = d.payload else {
+                    if d.payload.is_none() {
                         s.toast(Tone::Danger, unstored(id));
                         return;
-                    };
-                    resend(s, conn_id, Some((d.frame.opcode, payload)));
+                    }
+                    resend(s, conn_id, &d);
                 });
             }),
         MenuOption::new("Send to Comparer")
@@ -1185,11 +1210,8 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         && let Some(detail) = &s.detail
         && let Some(conn_id) = detail.frame.connection_id.or(s.selected_connection)
     {
-        let frame = detail
-            .payload
-            .clone()
-            .map(|p| (detail.frame.opcode.clone(), p));
-        let to_resend = move |app: &mut App, _: &mut Act| resend(app, conn_id, frame.clone());
+        let detail = detail.clone();
+        let to_resend = move |app: &mut App, _: &mut Act| resend(app, conn_id, &detail);
         actions.push(if size == Size::Compact {
             ui::icon_button(
                 cx,
@@ -1246,18 +1268,18 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .shrink(0.0),
     );
     let title = "Frame";
-    let meta = s
-        .detail
-        .as_ref()
-        .filter(|_| reading && size == Size::Wide)
-        .map(|d| {
-            format!(
-                "{}, {}, {}",
-                direction_label(&d.frame.direction),
-                d.frame.opcode,
-                format_bytes(d.frame.payload_len)
-            )
-        });
+    let meta = s.detail.as_ref().filter(|_| reading).and_then(|d| {
+        let cut = cut_words(&d.frame);
+        if size != Size::Wide {
+            return cut;
+        }
+        Some(format!(
+            "{}, {}, {}",
+            direction_label(&d.frame.direction),
+            d.frame.opcode,
+            cut.unwrap_or_else(|| format_bytes(d.frame.payload_len))
+        ))
+    });
     let bar = ui::part::title_strip(
         t,
         "websockets-detail-strip",

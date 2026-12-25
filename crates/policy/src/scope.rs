@@ -37,14 +37,7 @@ impl CanonicalPath {
     /// but NOT `"/api/v10/users"`, `"/api/v1_admin"`, or `"/API/v1/users"`.
     #[must_use]
     pub fn matches_prefix(&self, prefix: &Self) -> bool {
-        let mut path_segs = self.segments();
-        for prefix_seg in prefix.segments() {
-            match path_segs.next() {
-                Some(seg) if seg == prefix_seg => {}
-                _ => return false,
-            }
-        }
-        true
+        segments_start_with(self.segments(), prefix)
     }
 
     /// Case-insensitive segment-boundary prefix match with matrix-parameter stripping
@@ -54,17 +47,109 @@ impl CanonicalPath {
     /// and `"/api/v1/admin;v=1/users"`, but does NOT deny `"/api/v1/administrator"`.
     #[must_use]
     pub fn matches_prefix_ignore_ascii_case(&self, prefix: &Self) -> bool {
-        let mut path_segs = self.segments();
-        for prefix_seg in prefix.segments() {
-            match path_segs.next() {
-                Some(seg)
-                    if seg.eq_ignore_ascii_case(prefix_seg)
-                        || strip_segment_matrix_suffix(seg).eq_ignore_ascii_case(prefix_seg) => {}
-                _ => return false,
-            }
-        }
-        true
+        segments_start_with_ignore_ascii_case(self.segments(), prefix)
     }
+}
+
+fn segments_start_with<'a>(
+    mut segments: impl Iterator<Item = &'a str>,
+    prefix: &CanonicalPath,
+) -> bool {
+    prefix
+        .segments()
+        .all(|want| segments.next().is_some_and(|seg| seg == want))
+}
+
+fn segments_start_with_ignore_ascii_case<'a>(
+    mut segments: impl Iterator<Item = &'a str>,
+    prefix: &CanonicalPath,
+) -> bool {
+    prefix.segments().all(|want| {
+        segments.next().is_some_and(|seg| {
+            seg.eq_ignore_ascii_case(want)
+                || strip_segment_matrix_suffix(seg).eq_ignore_ascii_case(want)
+        })
+    })
+}
+
+/// The segments of a decoded path as written: `..` kept, so a rule also holds for a server
+/// that does not resolve it. Empty and `.` segments never lead elsewhere and are left out.
+fn literal_segments(decoded: &str) -> impl Iterator<Item = &str> {
+    decoded
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+}
+
+/// The readings of one URL path that an advanced rule's path regex judges: as written, as
+/// [`Url`] puts it, and as a server that decodes and resolves it would take it. An include
+/// must match every reading that differs; an exclude matches any of them.
+#[derive(Debug)]
+pub(crate) struct RulePath<'a> {
+    typed: &'a str,
+    url: &'a str,
+    /// Decoded, dot segments and repeated slashes resolved, a trailing slash kept; `None`
+    /// when the path cannot be normalised, which fails every path rule closed.
+    resolved: Option<String>,
+    /// Whether resolving changed more than percent-encoding.
+    differs: bool,
+}
+
+impl<'a> RulePath<'a> {
+    /// A path that reads one way.
+    pub(crate) fn plain(path: &'a str) -> Self {
+        Self {
+            typed: path,
+            url: path,
+            resolved: Some(path.to_string()),
+            differs: false,
+        }
+    }
+
+    /// `typed` is the path of the URL as written, `url` what [`Url`] made of it.
+    fn of(typed: Option<&'a str>, url: &'a str) -> Self {
+        let resolved = typed.and_then(|typed| {
+            let canonical = normalize_url_path(typed).ok()?;
+            let decoded = decode_path(typed, false).ok()?;
+            let mut resolved = canonical.0;
+            if resolved != "/"
+                && ["/", "\\", "/.", "/.."]
+                    .iter()
+                    .any(|e| decoded.ends_with(e))
+            {
+                resolved.push('/');
+            }
+            let differs = resolved != decoded;
+            Some((resolved, differs))
+        });
+        let (resolved, differs) = match resolved {
+            Some((resolved, differs)) => (Some(resolved), differs),
+            None => (None, true),
+        };
+        Self {
+            typed: typed.unwrap_or(url),
+            url,
+            resolved,
+            differs,
+        }
+    }
+
+    fn included_by(&self, re: &Regex) -> bool {
+        re.is_match(self.url)
+            && self.resolved.as_deref().is_some_and(|resolved| {
+                !self.differs || (re.is_match(self.typed) && re.is_match(resolved))
+            })
+    }
+
+    fn excluded_by(&self, re: &Regex) -> bool {
+        re.is_match(self.url)
+            || re.is_match(self.typed)
+            || self.resolved.as_deref().is_none_or(|r| re.is_match(r))
+    }
+}
+
+/// The path part of a written URL, as the rules read it.
+fn typed_path(raw_url: &str) -> Option<&str> {
+    extract_raw_url_path(raw_url.trim_matches(|c: char| c <= ' '))
 }
 
 /// Fail-closed errors returned when normalizing a URL path or scope path rule.
@@ -144,10 +229,8 @@ fn normalize_path_rule(raw_rule: &str) -> Result<CanonicalPath, PathNormalizatio
     canonicalize_path_slice(trimmed, true)
 }
 
-fn canonicalize_path_slice(
-    path_part: &str,
-    reject_dot_and_backslash: bool,
-) -> Result<CanonicalPath, PathNormalizationError> {
+/// Percent-decode `path_part`, failing closed on anything a server might read differently.
+fn decode_path(path_part: &str, reject_backslash: bool) -> Result<String, PathNormalizationError> {
     let bytes = path_part.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -177,7 +260,7 @@ fn canonicalize_path_slice(
             if val < 0x20 || val == 0x7f {
                 return Err(PathNormalizationError::ControlCharacter);
             }
-            if reject_dot_and_backslash && val == b'\\' {
+            if reject_backslash && val == b'\\' {
                 return Err(PathNormalizationError::RuleContainsBackslash);
             }
             decoded.push(val);
@@ -200,9 +283,14 @@ fn canonicalize_path_slice(
         }
     }
 
-    let decoded_str =
-        std::str::from_utf8(&decoded).map_err(|_| PathNormalizationError::InvalidUtf8)?;
+    String::from_utf8(decoded).map_err(|_| PathNormalizationError::InvalidUtf8)
+}
 
+fn canonicalize_path_slice(
+    path_part: &str,
+    reject_dot_and_backslash: bool,
+) -> Result<CanonicalPath, PathNormalizationError> {
+    let decoded_str = decode_path(path_part, reject_dot_and_backslash)?;
     let mut segments: Vec<&str> = Vec::new();
     for seg in decoded_str.split(['/', '\\']) {
         if seg.is_empty() {
@@ -459,9 +547,10 @@ impl ScopeRule {
                         }))
             }
         };
-        let path_ok = match (&self.path, target.path) {
+        let path_ok = match (&self.path, &target.path) {
             (None, _) => true,
-            (Some(re), Some(path)) => re.is_match(path),
+            (Some(re), Some(path)) if include => path.included_by(re),
+            (Some(re), Some(path)) => path.excluded_by(re),
             (Some(_), None) => include,
         };
         protocol_ok && port_ok && host_ok && path_ok
@@ -481,14 +570,14 @@ pub(crate) struct RuleTarget<'a> {
     pub(crate) scheme: Option<&'a str>,
     pub(crate) host: &'a str,
     pub(crate) port: Option<u16>,
-    pub(crate) path: Option<&'a str>,
+    pub(crate) path: Option<&'a RulePath<'a>>,
 }
 
 /// Scheme, effective port and path of a parsed URL under evaluation.
 struct UrlParts<'a> {
     scheme: &'a str,
     port: Option<u16>,
-    path: &'a str,
+    path: RulePath<'a>,
 }
 
 /// Where a target sits relative to the configured scope, before risk and operator rules.
@@ -704,7 +793,7 @@ impl ScopePolicy {
         let parts = UrlParts {
             scheme: parsed.scheme(),
             port,
-            path: parsed.path(),
+            path: self.rule_path(raw_url, parsed.path()),
         };
         let with_port = normalize_host_rule(&join_host_port(host, port));
         let mut membership = self.classify(&with_port, Some(&parts));
@@ -764,6 +853,16 @@ impl ScopePolicy {
         }
     }
 
+    /// The readings of a URL's path the advanced rules judge; worked out only when some rule
+    /// names a path.
+    fn rule_path<'a>(&self, raw_url: &'a str, url_path: &'a str) -> RulePath<'a> {
+        if self.rules.iter().any(|r| r.path.is_some()) {
+            RulePath::of(typed_path(raw_url), url_path)
+        } else {
+            RulePath::plain("")
+        }
+    }
+
     /// Classify a normalized `host[:port]`; `url` carries the rest of the URL when known.
     fn classify(&self, normalized: &str, url: Option<&UrlParts<'_>>) -> Membership {
         if self.denylisted(normalized) {
@@ -773,7 +872,7 @@ impl ScopePolicy {
             scheme: url.map(|u| u.scheme),
             host: strip_port(normalized),
             port: url.map_or_else(|| port_of(normalized), |u| u.port),
-            path: url.map(|u| u.path),
+            path: url.map(|u| &u.path),
         };
         let matching = |kind: ScopeRuleKind| {
             self.rules
@@ -871,8 +970,13 @@ impl ScopePolicy {
         if !self.has_path_rules() {
             return PolicyDecision::Allow;
         }
-        let canonical = match normalize_url_path(raw_path) {
-            Ok(p) => p,
+        // Both readings: resolved, and as written with its dot segments kept, since a server
+        // may do either.
+        let path_part = raw_path.split(['?', '#']).next().unwrap_or("");
+        let readings = normalize_url_path(raw_path)
+            .and_then(|canonical| Ok((canonical, decode_path(path_part, false)?)));
+        let (canonical, literal) = match readings {
+            Ok(readings) => readings,
             Err(err) => {
                 return PolicyDecision::Deny {
                     reason: format!("URL path rejected by scope normalizer (fail-closed): {err}"),
@@ -891,7 +995,9 @@ impl ScopePolicy {
                     };
                 }
             };
-            if canonical.matches_prefix_ignore_ascii_case(&deny_rule) {
+            if canonical.matches_prefix_ignore_ascii_case(&deny_rule)
+                || segments_start_with_ignore_ascii_case(literal_segments(&literal), &deny_rule)
+            {
                 return PolicyDecision::Deny {
                     reason: format!(
                         "path '{}' matches workspace path denylist '{}'",
@@ -915,7 +1021,9 @@ impl ScopePolicy {
                         };
                     }
                 };
-                if canonical.matches_prefix(&allow_rule) {
+                if canonical.matches_prefix(&allow_rule)
+                    && segments_start_with(literal_segments(&literal), &allow_rule)
+                {
                     matched = true;
                 }
             }
@@ -1052,7 +1160,7 @@ impl ScopePolicy {
         let parts = UrlParts {
             scheme: parsed.scheme(),
             port: effective_port,
-            path: parsed.path(),
+            path: self.rule_path(raw_url, parsed.path()),
         };
         let eval =
             self.evaluate_internal(&join_host_port(host, effective_port), Some(&parts), risk);

@@ -1002,7 +1002,7 @@ pub(super) fn pane_keywords(p: Pane) -> &'static [&'static str] {
         Pane::Note => &["notes", "markdown", "memo"],
         Pane::Terminal => &["pty", "shell", "cli"],
         Pane::CodeReview => &["w13", "w14", "variant", "opengrep", "stride", "atlas"],
-        Pane::Bench => &["w20", "eval", "asr", "inspect", "garak", "pyrit", "gate"],
+        Pane::Bench => &["w20", "eval", "asr", "inspect", "garak", "gate"],
         Pane::DynamicRe => &[
             "w15", "pcap", "ble", "can", "modbus", "crash", "fuzz", "frida", "firmware",
         ],

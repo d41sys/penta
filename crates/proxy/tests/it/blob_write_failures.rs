@@ -297,10 +297,7 @@ async fn active_audit_stops_and_says_history_failed() -> TestResult {
     )
     .await;
     assert!(
-        report
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains(UNSTORED)),
+        report.ending.error().is_some_and(|e| e.contains(UNSTORED)),
         "{report:?}"
     );
     assert_eq!(lab.hits(), 1);
@@ -320,10 +317,7 @@ async fn parameter_mining_and_jwt_attack_say_history_failed() -> TestResult {
     )
     .await;
     assert!(
-        report
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains(UNSTORED)),
+        report.ending.error().is_some_and(|e| e.contains(UNSTORED)),
         "{report:?}"
     );
     assert_eq!(lab.hits(), 1);

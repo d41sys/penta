@@ -611,8 +611,7 @@ fn package_row(app: &App, cx: &Cx, pkg: &SkillPackage) -> ui::RailRow<App> {
         None if !pkg.enabled => app.text("notes.package_off"),
         None => pkg.description.clone(),
     };
-    let mut row =
-        ui::rail_row(format!("notes-package-{}", pkg.name), title).detail(words);
+    let mut row = ui::rail_row(format!("notes-package-{}", pkg.name), title).detail(words);
     let mut trail = weft::row().gap(space::XS).align(Align::Center).shrink(0.0);
     if pkg.status.can_import() {
         let name = name.clone();
@@ -763,10 +762,15 @@ pub(super) fn view_playbook_skills(app: &App, cx: &Cx) -> El<App> {
             "No playbooks yet",
             Some("Create one or import a package."),
             Some(
-                ui::button(cx, "notes-skill-create-first", "New playbook", Kind::Primary)
-                    .icon(Builtin::Plus)
-                    .on_press(|s: &mut App, _| s.notes.new_open = true)
-                    .build(cx),
+                ui::button(
+                    cx,
+                    "notes-skill-create-first",
+                    "New playbook",
+                    Kind::Primary,
+                )
+                .icon(Builtin::Plus)
+                .on_press(|s: &mut App, _| s.notes.new_open = true)
+                .build(cx),
             ),
         );
     };

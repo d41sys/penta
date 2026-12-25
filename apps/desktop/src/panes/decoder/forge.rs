@@ -257,25 +257,23 @@ pub(super) fn section(app: &App, size: Size, cx: &Cx) -> El<App> {
         ),
     ];
     if let Some(err) = &f.error {
-        rows.push(
-            col().w_full().pad_xy(0.0, tk.block).child(
-                verdict(t, "decoder-jwt-forge-error", Tone::Danger, "Forge error", err.clone()),
-            ),
-        );
+        rows.push(col().w_full().pad_xy(0.0, tk.block).child(verdict(
+            t,
+            "decoder-jwt-forge-error",
+            Tone::Danger,
+            "Forge error",
+            err.clone(),
+        )));
     }
     if let Some(forged) = &f.forged {
         if let Some(secret) = &forged.cracked_secret {
-            rows.push(
-                col().w_full().pad_xy(0.0, tk.block).child(
-                    verdict(
-                        t,
-                        "decoder-jwt-cracked",
-                        Tone::Danger,
-                        "Signing secret cracked",
-                        format!("The token is signed with HMAC secret \"{secret}\"."),
-                    ),
-                ),
-            );
+            rows.push(col().w_full().pad_xy(0.0, tk.block).child(verdict(
+                t,
+                "decoder-jwt-cracked",
+                Tone::Danger,
+                "Signing secret cracked",
+                format!("The token is signed with HMAC secret \"{secret}\"."),
+            )));
         }
         rows.push(variants_list(app, forged, cx));
     }
@@ -473,11 +471,13 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
 
     if let Some(report) = &d.forge.report {
         if let Some(err) = &report.error {
-            rows.push(
-                col().w_full().pad_xy(0.0, tk.block).child(
-                    verdict(t, "decoder-jwt-attack-err", Tone::Danger, "Attack error", err.clone()),
-                ),
-            );
+            rows.push(col().w_full().pad_xy(0.0, tk.block).child(verdict(
+                t,
+                "decoder-jwt-attack-err",
+                Tone::Danger,
+                "Attack error",
+                err.clone(),
+            )));
         }
         if report.inconclusive {
             rows.push(

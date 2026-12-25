@@ -29,7 +29,8 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/terraform-sec@sha256:b558a699ce0650aa7d24327b5a6c909798e157afef8a4c237cbb99efef6f814c
+    # Official Aqua Security tfsec image (tag v1.28.1); digest is the multi-arch index of that tag.
+    image: docker.io/aquasec/tfsec@sha256:dfb84d16b1668701bf0932063e8ebb5a730cff38e08c7c1a689b02c3eee2e577
     entrypoint: ["tfsec"]
 
 actions:

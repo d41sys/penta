@@ -9,8 +9,8 @@ use weft::{Align, Builtin, Cx, El, col, row};
 
 use crate::App;
 use crate::shell::keymap::{
-    BindingSource, GROUP, KeySequence, KeyTopic, KeybindOverride, KeyboardPrefs, KeymapPreset,
-    KeyScope, OptionAsAlt, ResolvedKeymap, SecureKeyboardMode,
+    BindingSource, GROUP, KeyScope, KeySequence, KeyTopic, KeybindOverride, KeyboardPrefs,
+    KeymapPreset, OptionAsAlt, ResolvedKeymap, SecureKeyboardMode,
 };
 use settings_ui::page::{self, Group, Named, Row, footer, status_text};
 use ui::{self, Kind, Size, Tokens, space, text};
@@ -404,7 +404,9 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     // Only a scope that is not the window's own is worth saying.
                     match binding.scope {
                         KeyScope::Global => String::new(),
-                        scope => cx.format("settings.keyboard.scope", &[("label", &(scope.label()))]),
+                        scope => {
+                            cx.format("settings.keyboard.scope", &[("label", &(scope.label()))])
+                        }
                     },
                     trailing,
                 )

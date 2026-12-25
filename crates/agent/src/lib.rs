@@ -127,9 +127,9 @@ pub use tabletop::{
     builtin_tabletop_scenarios,
 };
 pub use verifier::{
-    DismissalReason, FindingStage, Observation, Oracle, PocProof, PocRequest, ProofLevel,
-    ProofReport, ProxyRoute, RecordedControl, RetestCheck, RetestReport, VerifyError, run_proof,
-    run_retest, send_once,
+    DismissalReason, FindingStage, Observation, Oracle, PageScripts, PocProof, PocRequest,
+    ProofLevel, ProofReport, ProxyRoute, RecordedControl, RetestCheck, RetestReport, ScriptHistory,
+    SendVia, ServedScript, VerifyError, run_proof, run_retest, send_once,
 };
 pub use workbench_settings::{
     AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,

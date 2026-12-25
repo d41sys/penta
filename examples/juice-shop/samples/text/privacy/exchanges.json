@@ -1,0 +1,62 @@
+[
+  {
+    "method": "GET",
+    "url": "https://www.google-analytics.com/g/collect?v=2&tid=G-LABFAKE000&cid=1.2",
+    "request_headers": [
+      [
+        "Referer",
+        "https://shop.citruscart.example/"
+      ]
+    ],
+    "response_headers": [],
+    "request_body": "",
+    "response_body": "ok",
+    "first_party_origin": "https://shop.citruscart.example",
+    "consent_granted": false
+  },
+  {
+    "method": "GET",
+    "url": "https://shop.citruscart.example/account?email=mira%40citruscart.example",
+    "request_headers": [],
+    "response_headers": [
+      [
+        "Set-Cookie",
+        "_ga=GA1.2.111.222; Path=/; Max-Age=63072000"
+      ]
+    ],
+    "request_body": "",
+    "response_body": "ok",
+    "first_party_origin": "https://shop.citruscart.example",
+    "consent_granted": false
+  },
+  {
+    "method": "GET",
+    "url": "https://www.facebook.com/tr?id=000000000000000&ev=PageView",
+    "request_headers": [
+      [
+        "Referer",
+        "https://shop.citruscart.example/reset?email=mira%40citruscart.example"
+      ]
+    ],
+    "response_headers": [],
+    "request_body": "",
+    "response_body": "ok",
+    "first_party_origin": "https://shop.citruscart.example",
+    "consent_granted": false
+  },
+  {
+    "method": "POST",
+    "url": "https://shop.citruscart.example/telemetry",
+    "request_headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ]
+    ],
+    "response_headers": [],
+    "request_body": "{\"canvasHash\": \"lab0001\", \"webglRenderer\": \"Lab GPU\", \"zip\": \"00000\", \"dob\": \"1990-01-01\", \"gender\": \"f\"}",
+    "response_body": "ok",
+    "first_party_origin": "https://shop.citruscart.example",
+    "consent_granted": false
+  }
+]

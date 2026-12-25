@@ -215,10 +215,21 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     // The proxy on a port of the case's own: the default one may be the owner's running app's.
-    let listener = format!(
-        r#"{{"bind_address":"127.0.0.1","port":{}}}"#,
-        net::free_port()
-    );
+    // Its upstream rules, certificate and passthrough host name no host another case sends to.
+    let listener = serde_json::json!({
+        "bind_address": "127.0.0.1",
+        "port": net::free_port(),
+        "upstream_rules": [
+            {"id": "rule-1", "enabled": true, "destination": "*.corp.example", "kind": "http",
+             "proxy_host": "proxy.corp.example", "proxy_port": 3128},
+            {"id": "rule-2", "enabled": false, "destination": "*.onion", "kind": "socks5",
+             "proxy_host": "127.0.0.1", "proxy_port": 9050, "username": "analyst"},
+        ],
+        "client_certs": [{"id": "cert-1", "enabled": false, "destination": "api.corp.example",
+                          "subject": "CN=analyst, O=Corp"}],
+        "tls_passthrough": ["pinned.bank.example"],
+    })
+    .to_string();
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
     if case.starts_with(WEB_API) {
         store.set_kv("weft_profile", "web_api", T0).unwrap();

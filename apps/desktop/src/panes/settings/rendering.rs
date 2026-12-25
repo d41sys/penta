@@ -514,13 +514,13 @@ pub(super) fn dirty(app: &App) -> bool {
 /// Puts the draft back at the defaults; Save keeps them.
 pub(super) fn reset_button(app: &App, cx: &Cx) -> Option<El<App>> {
     (app.scope.rendering.prefs != RenderingPrefs::default()).then(|| {
-    ui::button(
-        cx,
-        "settings-rendering-reset",
-        cx.text("settings.rendering.reset_rendering"),
-        Kind::Quiet,
-    )
-    .on_press(|s: &mut App, _| s.scope.rendering.prefs = RenderingPrefs::default())
-    .build(cx)
+        ui::button(
+            cx,
+            "settings-rendering-reset",
+            cx.text("settings.rendering.reset_rendering"),
+            Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| s.scope.rendering.prefs = RenderingPrefs::default())
+        .build(cx)
     })
 }

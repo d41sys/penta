@@ -1,15 +1,13 @@
 //! The Repeater's calls into the workspace, beside [`Host::replay`]: saved tabs, a send's
 //! response read back from History, last-byte races, the Tier-0 probe, the session cookie jar
 //! and auth macros. Each mirrors the Tauri command React calls (`repeater_cmds.rs`,
-//! `lib.rs`), and each one that sends refuses first, as [`Host::replay`] does, while the
-//! workspace has saved routing this app cannot apply.
+//! `lib.rs`). Every send goes the way the workspace's saved proxy settings say.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use domain::{
     Actor, AssetKind, AssetNode, AuthMacroRecord, EventKind, HeaderList, SessionCookieRecord,
-    WorkspaceStore,
 };
 use plugins::{Tier0ProbeResult, run_tier0_http_probe};
 use proxy::group_send::{GroupRequest, GroupSendMode, GroupSendOutcome, send_group};
@@ -18,7 +16,7 @@ use proxy::replay::ReplayOptions;
 use proxy::{AuthMacroOutcome, ReplayRequest, decode_body_for_text, execute_auth_macro};
 use serde_json::json;
 
-use crate::host::{Host, unapplied_routing};
+use crate::host::Host;
 
 /// Workspace KV key of the saved Repeater tabs, shared with React (`REPEATER_TABS_KV`).
 const REPEATER_TABS_KV: &str = "repeater_tabs_v2";
@@ -38,29 +36,6 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-/// The refusal [`Host::replay`] gives while saved settings would change where a send goes;
-/// `framed` sends also refuse while request hooks are on, as there.
-fn refuse_unapplied(store: &WorkspaceStore, framed: bool) -> Result<(), String> {
-    let mut unapplied = unapplied_routing(store)?;
-    if framed
-        && store
-            .list_luau_hooks()
-            .map_err(|e| e.to_string())?
-            .iter()
-            .any(|h| h.enabled && h.phase == "request")
-    {
-        unapplied.push("Luau request hooks (group/race send)");
-    }
-    if unapplied.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "this workspace has saved settings the Weft app cannot apply to a send yet ({}). \
-         Send from the Penta app instead.",
-        unapplied.join(", ")
-    ))
 }
 
 /// The framing headers a race recomputes from the body (`strip_framing_headers`).
@@ -183,7 +158,13 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         let vault = self.vault.for_operator();
         crate::host::stoppable(policy::stop::WorkKind::Replay, async move {
-            refuse_unapplied(&store, true)?;
+            let hooks = store.list_luau_hooks().map_err(|e| e.to_string())?;
+            if hooks.iter().any(|h| h.enabled && h.phase == "request") {
+                return Err(
+                    "a group send does not run Luau request hooks yet; turn them off first"
+                        .to_string(),
+                );
+            }
             let policy = scope.lock().await.for_operator();
             let requests: Vec<GroupRequest> = requests
                 .into_iter()
@@ -219,7 +200,6 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         crate::host::stoppable(policy::stop::WorkKind::Replay, async move {
-            refuse_unapplied(&store, false)?;
             let policy = scope.lock().await.for_operator();
             let requests: Vec<ReplayRequest> = requests
                 .into_iter()
@@ -254,14 +234,14 @@ impl Host {
         let scope = Arc::clone(&self.scope);
         let proxy = Arc::clone(&self.proxy);
         async move {
-            refuse_unapplied(&store, false)?;
+            let upstream = proxy::Upstream::load(&store)?;
             let policy = scope.lock().await.clone();
             let proxy_url = proxy
                 .lock()
                 .await
                 .as_ref()
                 .map(|p| format!("http://{}", p.addr));
-            let res = run_tier0_http_probe(&policy, &url, proxy_url.as_deref())
+            let res = run_tier0_http_probe(&policy, &upstream, &url, proxy_url.as_deref())
                 .await
                 .map_err(|e| e.to_string())?;
             let origin_id = format!("origin:{}", res.url);
@@ -354,7 +334,6 @@ impl Host {
         let bus = self.bus.clone();
         let scope = Arc::clone(&self.scope);
         async move {
-            refuse_unapplied(&store, false)?;
             let macros = {
                 let store = store.clone();
                 blocking(move || store.list_auth_macros().map_err(|e| e.to_string())).await?

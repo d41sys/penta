@@ -19,7 +19,7 @@ use crate::host::now_ms;
 use crate::panes::{Pane, tools};
 use ui::{self, Tokens, grid};
 
-const GENAI_PLUGIN_IDS: [&str; 4] = ["promptfoo", "garak", "pyrit", "inspect-ai"];
+const GENAI_PLUGIN_IDS: [&str; 3] = ["promptfoo", "garak", "inspect-ai"];
 const BODY: &str = "bench-inspect-body";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub(super) fn opened(app: &mut App) {
         export_inspect_task_json(&builtin_suite_template(st.suite)).unwrap_or_default();
 }
 
-/// The four Tier-2 GenAI plugins as the registry lists them; one it does not list is shown as
+/// The three GenAI plugins as the registry lists them; one it does not list is shown as
 /// not registered, with nothing made up for it.
 fn load_genai_plugins_summary() -> Vec<GenAiPluginSummary> {
     let (_, loaded) = tools::load_registry_plugins(tools::resolve_registry_path().as_deref());

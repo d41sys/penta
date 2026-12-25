@@ -599,13 +599,13 @@ pub(super) fn dirty(app: &App) -> bool {
 /// Puts the draft back at the defaults; Save keeps them.
 pub(super) fn reset_button(app: &App, cx: &Cx) -> Option<El<App>> {
     (app.scope.layout.prefs != LayoutPrefs::default()).then(|| {
-    ui::button(
-        cx,
-        "settings-layout-reset",
-        cx.text("settings.layout.reset_layout"),
-        Kind::Quiet,
-    )
-    .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
-    .build(cx)
+        ui::button(
+            cx,
+            "settings-layout-reset",
+            cx.text("settings.layout.reset_layout"),
+            Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
+        .build(cx)
     })
 }

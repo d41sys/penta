@@ -184,7 +184,11 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
     .over(if compact { 0.45 } else { 0.62 })
     .min(
         if compact { MIN_FINDING_H } else { MIN_CODE_H },
-        if compact { COMPACT_FINDING_H } else { MIN_FINDING_H },
+        if compact {
+            COMPACT_FINDING_H
+        } else {
+            MIN_FINDING_H
+        },
     )
     .build(cx, viewer::view(app, cx), detail::view(app, cx), |s| {
         s.code_review.review.splits.at(SPLIT_CODE)
@@ -243,8 +247,11 @@ fn dismiss_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         ))
         .focus("code-review-dismiss-note:area");
     if let Some(e) = &r.note_error {
-        d = d
-            .field(ui::form::error(cx.theme(), "code-review-dismiss-error", &e.clone()));
+        d = d.field(ui::form::error(
+            cx.theme(),
+            "code-review-dismiss-error",
+            &e.clone(),
+        ));
     }
     d.primary("Dismiss", |s: &mut App, _| scan::submit_dismiss(s))
         .on_dismiss(close)
@@ -277,7 +284,11 @@ fn link_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             control,
         ));
     if let Some(e) = &r.note_error {
-        d = d.field(ui::form::error(cx.theme(), "code-review-link-error", &e.clone()));
+        d = d.field(ui::form::error(
+            cx.theme(),
+            "code-review-link-error",
+            &e.clone(),
+        ));
     }
     d.primary("Link", |s: &mut App, _| scan::submit_link(s))
         .primary_enabled(r.link_pick.is_some())
@@ -331,7 +342,11 @@ fn sarif_dialog(app: &App, cx: &Cx, import: bool) -> Vec<El<App>> {
     .field(ui::text::caption(cx.theme(), help).max_lines(4))
     .focus("code-review-sarif-path:input");
     if let Some(e) = &r.sarif_error {
-        d = d.field(ui::form::error(cx.theme(), "code-review-sarif-error", &e.clone()));
+        d = d.field(ui::form::error(
+            cx.theme(),
+            "code-review-sarif-error",
+            &e.clone(),
+        ));
     }
     d.primary(
         if import { "Import" } else { "Export" },
@@ -356,7 +371,11 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .width(680.0)
         .on_dismiss(close);
     if let Some(e) = &a.error {
-        d = d.field(ui::form::error(cx.theme(), "code-review-agent-error", &e.clone()));
+        d = d.field(ui::form::error(
+            cx.theme(),
+            "code-review-agent-error",
+            &e.clone(),
+        ));
     }
     if a.preparing {
         d = d.field(ui::text::caption(t, "Preparing the request…"));

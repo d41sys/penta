@@ -2,6 +2,62 @@
 
 All notable changes to Penta are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Penta is at `0.1.0` and has no tagged release yet.
 
+## Unreleased
+
+### Added
+
+- The agent can search what earlier runs left in the workspace: findings with why they were dismissed or stay open, notes on their evidence, and its own earlier replies. The search reads the workspace only, so it is there in Ask and Plan too.
+- An active audit lists the inputs it left out, by reason, under its issues, and tells how many when it ends. An active audit that spent its request budget, or whose requests the server did not answer, ends as Incomplete instead of Finished.
+- A finding of the active scan keeps every request its check compared, each labelled attack, control or repeat. A rescan adds none, and clearing History takes none.
+- The proof of an XSS runs the scripts the page loads, taken from History, so one whose bug is in a script file can be verified. Nothing is sent for them, and only what the target itself answered, in scope, is used; a sign-in page at a script's address is not a script. Browse the page through Penta first; when a script is missing the verdict says so.
+- The headless browser crawl reports a referrer, a storage value or a cookie that reaches a DOM sink, and a page script that sends the visitor to an address taken from the page's input. A page that reads storage or cookies is loaded a second time for it; what that visit makes the page send to the server holds the marker.
+- Settings › Proxy and TLS edits how Penta reaches targets: upstream proxies (HTTP, SOCKS5 or direct, first match wins), client certificates from PEM or PKCS#12, hosts that are not decrypted and the port for invisible TLS. A change applies to the running proxy at once, and Repeater and the proxy no longer refuse a workspace that has these saved. A saved password is never shown again; changing a proxy's host or port asks for it again.
+- `just juice` starts a practice target in Docker: OWASP Juice Shop with extra pages, servers and sample files for Penta's tools to find. `/lab/` on it lists them.
+
+### Changed
+
+- Repeater, Intruder and the proxy send a path as typed: `..`, `%2e`, backslashes and unencoded characters are no longer rewritten before the send. A scope path rule is checked against the path as typed and as a server may normalise it: an include rule must match both, and an exclude rule applies to either.
+- Intruder keeps the template's `Host`, `Transfer-Encoding` and `Connection` headers, and a `Host` that named the old target follows the Target URL. When Max requests cuts an attack, the plan and the results say how many of how many requests are sent. Repeater's Content-Length update leaves `Transfer-Encoding` in place.
+- The proxy passes a `text/event-stream` response to the browser as it arrives. It is not held at Intercept, body rules do not apply to it, History records its start, and Stop all ends it. A response body the server cuts off is now a 502 with the reason, not an empty answer; a redirect, a challenge or a created-resource answer still reaches the browser with its headers, marked not to be cached, and a 502 keeps the response's cookies.
+- History search and filters read whole bodies, not only their first 64 KiB, and a bare word searches the request and response. An exchange whose body cannot be read whole is left out of results rather than counted as not matching, and History says how many. Image, font, audio and video bodies are not searched. Caido's `req.method.eq:"GET"` form is read.
+- A `Host` header that names another host than the target is sent when a person typed it (Repeater, Intruder, Sequencer, `penta replay`, `penta workflow race`). Scans, authorization tests and session handling send it only when scope allows that host too, at the port connected to and at the port it names, and say so when they refuse it; the agent and MCP never send it. A finding's retest sends the recorded path as it was recorded.
+- Match and replace body rules apply to bodies that are not UTF-8 and to compressed request bodies.
+- Sequencer runs its bit tests on each bit position across all tokens.
+- Decoder reads every member of a gzip stream and every JSON string escape, and refuses a Base32 text of an impossible length.
+
+### Fixed
+
+- A saved upstream proxy, client certificate and strict certificate checking apply to replays, scans, the crawler, TLS checks, WebSocket sends, the SOCKS5 listener and out-of-scope traffic of the proxy, not only to some of them. A send is refused, never made directly, when those settings cannot be read. A rule or client certificate whose password or key is missing or cannot be read refuses the destinations it matches, and only those, until the secret is entered or the entry is turned off or removed. A saved proxy may be on this machine or a private network, and a name in scope that only the proxy can resolve is sent to it. Every tool follows them: the agent's requests and proofs, HTTP custom tools, probes, MCP send tools and the CLI too. Command custom tools and plugins that open their own connections still go on their own.
+- An XSS finding (CWE-79, 80, 83 or 87) is verified only when its script ran. A proof that only found the payload's text in the page leaves the finding open at L2, with a note that says what would verify it. Without Chrome, Chromium, Edge or Brave installed, every XSS stays at L2 and the note says so. Findings already verified stay as they are.
+- The proof of an XSS no longer runs a script that History holds from another site on the same server, asked for with a different `Host` header, and History now records that header for an HTTP/2 client too; HTTP/2 traffic recorded before lacks it. The proof gate also takes an exchange as the negative control only when its `Host` and its path, as sent, are the control's: one sent to `/a/../b` is not the control for `/b`.
+- An active scan no longer skips an input because another endpoint has one of the same name. `id` on `/orders/1` and `/orders/2` is one input, `id` on `/users` is another; the strategy's limit counts each. Headers and cookies are still counted per site.
+- An active scan no longer drops issues it confirmed after the fifth of a kind on a site.
+- An active scan no longer reports SQL injection when a quote only causes a type error, as a bound parameter does, or an error in a bound `LIKE` or `REGEXP` pattern. The quote must break the query, the same quote closed must not, and both must repeat. A syntax error that both cause is a medium lead, unless the boolean or time check proves the injection.
+- A blind finding of the active scan names the request that carried the payload, and keeps it. Before, it kept no request.
+- An agent's reports over MCP are kept apart by endpoint, parameter and source line. Before, two of one CWE on one host, or in one file, became one finding. `record_finding` takes a `parameter`, and a report that joins an existing finding returns that finding's title and place. Findings already stored are not changed, so a bug reported before and after the upgrade appears once more.
+- A finding that only the proof gate dismissed is reopened as a candidate when an agent reports it again or a scan confirms it; a database error that is only a lead does not. The new report's text and severity replace the old, and the note keeps why the proof failed. Before, the report disappeared into the dismissed finding. One you closed yourself stays closed.
+- An active scan adds its evidence to a finding an agent reported or a proof verified, and leaves its text and severity alone. Before, it wrote over them, also where an agent had rewritten a finding the scan made.
+- An exported report no longer merges findings that have no fingerprint and name only a host. A finding whose proof failed no longer takes the place of an open or verified one with the same fingerprint; it is listed beside it.
+- A proof that fails, or that leaves the finding open, no longer rewrites a finding the gate had dismissed once you have judged it yourself.
+- An active scan tries the remaining shell payloads on a header after the one a header cannot carry. Before, it stopped there and did not say so.
+- The Coverage ledger keeps ffuf results apart by address, Host header and input, so those of one host no longer replace another's, and a SARIF row belongs to the tool and what it scanned, which the row names. The first import after the upgrade adds rows beside the old ones of the same target.
+- A SARIF run that failed, logged an error, or does not say it ran is Needs follow-up with the reason, not No issue found; one that failed after finding something is marked partial. An import that stopped at Penta's limit of 2,000 records says so in its rows.
+- Recording coverage by hand needs a note. An empty one was stored as "Verified manually".
+- The erasure check says "Erased" only when the marker was seen before the deletion and seen gone after it. An address that showed the marker and then answers 401, 403, 429, a redirect or a server error, does not answer, or whose page is not read whole makes the verdict "Not confirmed", with the reason beside the address. So does one that refused the first look, unless it answers 404 or 410 after the deletion. Without "Look before erasing" the check still finds kept data but does not claim erasure. Saved checks keep the verdict they were given.
+- A YARA or Falco rule passes its tests only when it caught a case it should catch and stayed quiet on one it should not. A run with no cases, or only one kind, is "Not proven" and says what to add; it was a pass with 100% precision and recall. A percentage with nothing behind it is a dash.
+- Anti-CSRF and analytics parameters are left out of an active scan, as intended. They were tested before.
+- A page can no longer call the browser crawl's own report to add a DOM finding.
+- **The bundled plugins can be installed.** Most of them could not be. Installing a plugin now also downloads its program when it has one, checks it against the SHA-256 in the manifest and runs that copy; a tool with no build for your platform still has to be on your PATH. Setup steps of Python plugins (`create_venv`, `install_requirements`) download their packages directly instead of being refused by the proxy; they get no vault secret and the approval dialog says so. Some still cannot do their whole job: `nmap`, `playwright` and `promptfoo` run in a container without a network, so they cannot reach a target; on macOS, Frida cannot attach from inside Penta's sandbox, and FLOSS has no Apple Silicon build.
+- With the home folder as the workspace, a sandboxed tool can no longer read Penta's own settings in `~/.penta`.
+- A JWT attack no longer reads inconclusive for about one HS256 token in sixteen.
+- TLS assessment covers servers with a 1024-bit RSA key and reports the weak key, instead of failing to connect.
+- The compressed WebSocket check now reports a server that accepts messages that expand far beyond their size on the wire.
+- Imports of PE, ELF and Mach-O files are listed instead of staying empty.
+
+### Removed
+
+- The PyRIT plugin. It needed over a gigabyte of packages and a second model, and was the only one that had to open a network port on your machine. `garak`, `promptfoo` and `inspect-ai` still test AI targets.
+
 ## 0.1.0 - Unreleased
 
 ### Added

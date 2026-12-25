@@ -20,7 +20,6 @@
 //! [`grade`] and [`GRADING_RULES`] hold the grading rules. The grade is modelled on the public
 //! SSL Labs rating guide and is not an SSL Labs grade.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,14 +32,15 @@ use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use x509_parser::public_key::PublicKey;
 
 use crate::crypto_audit::CryptoAuditSeverity;
+use crate::dial::{self, Route, RouteError};
 use crate::tls_profile::{TlsCipherSuite, TlsProtocolVersion};
+use crate::upstream::Upstream;
 
 /// Most certificates read from one chain; a longer chain is cut and the cut is reported.
 pub const MAX_CHAIN_CERTS: usize = 10;
@@ -350,11 +350,19 @@ struct Seen {
 }
 
 /// Accepts every chain and records it with what the WebPKI verification said. Handshake
-/// signatures are still verified, so the session is bound to the presented key.
+/// signatures are still verified, so the session is bound to the presented key, unless that is
+/// an RSA key too short for a signature to be verified with here: such a key is a finding, and
+/// the probe sends nothing that depends on the peer.
 #[derive(Debug)]
 struct ProbeVerifier {
     inner: Arc<WebPkiServerVerifier>,
     seen: Arc<Mutex<Seen>>,
+}
+
+/// Whether the key of `cert` is RSA too short for aws-lc-rs, which reports every signature of
+/// such a key as bad.
+fn unverifiable_rsa_key(cert: &CertificateDer<'_>) -> bool {
+    cert_facts(cert).is_some_and(|c| c.key_algorithm == "RSA" && (1..2048).contains(&c.key_bits))
 }
 
 impl std::fmt::Debug for Seen {
@@ -399,7 +407,13 @@ impl ServerCertVerifier for ProbeVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
+        self.inner
+            .verify_tls12_signature(message, cert, dss)
+            .or_else(|err| {
+                unverifiable_rsa_key(cert)
+                    .then(HandshakeSignatureValid::assertion)
+                    .ok_or(err)
+            })
     }
 
     fn verify_tls13_signature(
@@ -408,7 +422,13 @@ impl ServerCertVerifier for ProbeVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
+        self.inner
+            .verify_tls13_signature(message, cert, dss)
+            .or_else(|err| {
+                unverifiable_rsa_key(cert)
+                    .then(HandshakeSignatureValid::assertion)
+                    .ok_or(err)
+            })
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -431,7 +451,7 @@ enum Attempt {
 }
 
 struct Prober {
-    addr: SocketAddr,
+    route: Route,
     name: ServerName<'static>,
     verifier: Arc<ProbeVerifier>,
     pacer: EgressPacer,
@@ -452,11 +472,17 @@ impl Prober {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider.cipher_suites = suites;
         provider.kx_groups = groups;
-        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(versions)?
             .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+            .with_custom_certificate_verifier(verifier);
+        let mut config = match self.route.identity() {
+            Some(identity) => config.with_client_auth_cert(
+                identity.cert_chain().to_vec(),
+                identity.to_private_key_der(),
+            )?,
+            None => config.with_no_client_auth(),
+        };
         config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
         Ok(Arc::new(config))
     }
@@ -482,24 +508,22 @@ impl Prober {
             ));
         }
         let started = Instant::now();
-        let tcp = match tokio::time::timeout(
-            self.within(self.limits.connect),
-            TcpStream::connect(self.addr),
-        )
-        .await
-        {
-            Ok(Ok(tcp)) => tcp,
-            Ok(Err(e)) => {
-                self.pacer
-                    .record_outcome(&self.pace_host, 503, elapsed_ms(started));
-                return Ok(Attempt::Failed(format!("connect failed: {e}")));
-            }
-            Err(_) => {
-                self.pacer
-                    .record_outcome(&self.pace_host, 504, elapsed_ms(started));
-                return Ok(Attempt::Failed("connect timed out".to_string()));
-            }
-        };
+        let tcp =
+            match tokio::time::timeout(self.within(self.limits.connect), self.route.connect(true))
+                .await
+            {
+                Ok(Ok(tcp)) => tcp,
+                Ok(Err(e)) => {
+                    self.pacer
+                        .record_outcome(&self.pace_host, 503, elapsed_ms(started));
+                    return Ok(Attempt::Failed(format!("connect failed: {e}")));
+                }
+                Err(_) => {
+                    self.pacer
+                        .record_outcome(&self.pace_host, 504, elapsed_ms(started));
+                    return Ok(Attempt::Failed("connect timed out".to_string()));
+                }
+            };
         let shake = tokio::time::timeout(
             self.within(self.limits.handshake),
             TlsConnector::from(config).connect(self.name.clone(), tcp),
@@ -605,11 +629,13 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Assesses `host:port` through the workspace scope and pacer with the default time limits.
+/// Assesses `host:port` through the workspace scope and pacer with the default time limits,
+/// reaching it the way `upstream` says.
 pub async fn assess_tls(
     host: &str,
     port: u16,
     policy: &ScopePolicy,
+    upstream: &Upstream,
     pacer: &EgressPacer,
 ) -> Result<TlsAssessment, TlsAssessError> {
     let resolver =
@@ -618,6 +644,7 @@ pub async fn assess_tls(
         host,
         port,
         policy,
+        upstream,
         pacer,
         &resolver,
         TlsAssessLimits::default(),
@@ -630,6 +657,7 @@ pub async fn assess_tls_with(
     host: &str,
     port: u16,
     policy: &ScopePolicy,
+    upstream: &Upstream,
     pacer: &EgressPacer,
     resolver: &PinnedResolver,
     limits: TlsAssessLimits,
@@ -656,19 +684,33 @@ pub async fn assess_tls_with(
             reason,
         });
     }
-    let addrs = resolver
-        .resolve_and_pin(policy, bare, port, ActionRisk::Active)
-        .await?;
-    let addr = addrs
-        .first()
-        .copied()
-        .ok_or_else(|| TlsAssessError::InvalidTarget(format!("{bare} has no address")))?;
+    let route = dial::route(
+        policy,
+        resolver,
+        None,
+        upstream,
+        bare,
+        port,
+        ActionRisk::Active,
+    )
+    .await
+    .map_err(|err| match err {
+        RouteError::Target(err) => TlsAssessError::from(err),
+        RouteError::Refused(reason) => TlsAssessError::PolicyDenied {
+            host: display.clone(),
+            reason,
+        },
+    })?;
+    // Only an upstream proxy knows the address of a name that does not resolve here.
+    let address = route
+        .addr()
+        .map_or_else(|| display.clone(), |addr| addr.to_string());
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let inner = webpki(&provider).map_err(TlsAssessError::InvalidTarget)?;
     let seen = Arc::new(Mutex::new(Seen::default()));
     let prober = Prober {
-        addr,
+        route,
         name,
         verifier: Arc::new(ProbeVerifier {
             inner,
@@ -695,7 +737,7 @@ pub async fn assess_tls_with(
         Attempt::Done(d) => d,
         Attempt::Declined(reason) | Attempt::Failed(reason) => {
             return Err(TlsAssessError::NoHandshake {
-                address: addr.to_string(),
+                address: address.clone(),
                 reason,
             });
         }
@@ -814,7 +856,7 @@ pub async fn assess_tls_with(
     let mut assessment = TlsAssessment {
         host: bare.to_ascii_lowercase(),
         port,
-        address: addr.to_string(),
+        address,
         assessed_at_ms: now_ms(),
         negotiated,
         protocols,
@@ -1074,7 +1116,7 @@ pub fn findings(a: &TlsAssessment, now_secs: i64) -> Vec<TlsFinding> {
                 },
                 "CWE-326",
                 format!("The certificate has a {}-bit RSA key", leaf.key_bits),
-                "RSA keys under 2048 bits can be factored with modest resources.".to_string(),
+                "RSA keys under 2048 bits can be factored with modest resources. The handshake signature was not checked: no signature of a key this short can be verified here.".to_string(),
                 "Issue a certificate with an RSA key of 2048 bits or more, or an ECDSA P-256 key.",
             );
         }
@@ -1459,7 +1501,17 @@ mod tests {
     async fn assess(port: u16, policy: &ScopePolicy) -> Result<TlsAssessment, TlsAssessError> {
         let resolver = PinnedResolver::from_system()?;
         let pacer = EgressPacer::from_profile(NoiseProfile::Off);
-        assess_tls_with("127.0.0.1", port, policy, &pacer, &resolver, quick()).await
+        let upstream = Upstream::direct();
+        assess_tls_with(
+            "127.0.0.1",
+            port,
+            policy,
+            &upstream,
+            &pacer,
+            &resolver,
+            quick(),
+        )
+        .await
     }
 
     fn outcome<'a>(a: &'a TlsAssessment, version: &str) -> Option<&'a Probe> {
@@ -1467,6 +1519,31 @@ mod tests {
             .iter()
             .find(|p| p.version == version)
             .map(|p| &p.outcome)
+    }
+
+    /// Only a key no signature can be verified with is let past a failed signature.
+    #[test]
+    fn a_short_rsa_key_is_unverifiable_and_a_sound_key_is_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use base64::Engine as _;
+        // Self-signed with a 1024-bit RSA key that was thrown away.
+        let der = base64::engine::general_purpose::STANDARD.decode(concat!(
+            "MIIB2DCCAUGgAwIBAgITAwci0qZ4CAK3NZRLHC3pYEMVzzANBgkqhkiG9w0BAQsFADAPMQ0wCwYD",
+            "VQQDDAR3ZWFrMB4XDTI2MTIyNDE3NTM1M1oXDTI2MTIyNTE3NTM1M1owDzENMAsGA1UEAwwEd2Vh",
+            "azCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAvHVBa+pUbVq1r7A+cTUPI9zi7RvOKDfysMyr",
+            "SKQRNYVDs/i47qVV6DVxh5zzE4gCIMsiWl7g+erc271b132rUH1dgB2nPjV9W18QH03HzDiBh84b",
+            "3s9bexblD7kfGDba5T+KWCSAjrASmC9A4nwN8jm1Vtag21BlYQasiPJBXTkCAwEAAaMyMDAwHQYD",
+            "VR0OBBYEFHlL7sfNMGWa9UhQswfvsnOLgc9oMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEL",
+            "BQADgYEAiI4aUheYhqDuazjJDrYwlBKci6LKRscZrw1xa/RL9MheZt/tmRgN8bIeoMPCMHieMI0c",
+            "o6RYzRsumIqZQ4G4K/eiAKZXh+tBVX3tc1YAe9O3Dv7UMQLTOWr6ly3Sm8YLuPtJgFcRHvr47Qop",
+            "H/GlMz2pMXSWg5iipK54jI1PoPg=",
+        ))?;
+        assert!(unverifiable_rsa_key(&CertificateDer::from(der)));
+        assert!(!unverifiable_rsa_key(
+            &certificate(&["127.0.0.1"], (2020, 2040))?.0
+        ));
+        assert!(!unverifiable_rsa_key(&CertificateDer::from(vec![0; 8])));
+        Ok(())
     }
 
     /// Control, bidi and zero-width characters become U+FFFD, and the cut is marked.
@@ -1711,7 +1788,16 @@ mod tests {
         let resolver = PinnedResolver::from_system()?;
         let pacer = EgressPacer::from_profile(NoiseProfile::Off);
         let started = Instant::now();
-        let out = assess_tls_with("127.0.0.1", port, &scope(), &pacer, &resolver, limits).await;
+        let out = assess_tls_with(
+            "127.0.0.1",
+            port,
+            &scope(),
+            &Upstream::direct(),
+            &pacer,
+            &resolver,
+            limits,
+        )
+        .await;
         assert!(
             matches!(out, Err(TlsAssessError::NoHandshake { .. })),
             "{out:?}"

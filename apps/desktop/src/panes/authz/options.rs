@@ -187,28 +187,26 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             ),
         );
     }
-    rows.extend([
-        ui::form::row(
+    rows.extend([ui::form::row(
+        cx,
+        "authz-similarity-field",
+        size,
+        "Similarity",
+        "From 0 to 1: a replay at least this like the original counts as bypassed.",
+        ui::field(
             cx,
-            "authz-similarity-field",
-            size,
+            "authz-similarity",
             "Similarity",
-            "From 0 to 1: a replay at least this like the original counts as bypassed.",
-            ui::field(
-                cx,
-                "authz-similarity",
-                "Similarity",
-                &s.form.similarity_text,
-            )
-            .placeholder("0.90")
-            .invalid(similarity_problem.is_some())
-            .on_change(|app: &mut App, _, v: String| {
-                app.authz.form.similarity_text = v.trim().to_string();
-            })
-            .build(cx)
-            .w(96.0),
-        ),
-    ]);
+            &s.form.similarity_text,
+        )
+        .placeholder("0.90")
+        .invalid(similarity_problem.is_some())
+        .on_change(|app: &mut App, _, v: String| {
+            app.authz.form.similarity_text = v.trim().to_string();
+        })
+        .build(cx)
+        .w(96.0),
+    )]);
     if let Some(problem) = similarity_problem {
         rows.push(ui::form::error(
             cx.theme(),

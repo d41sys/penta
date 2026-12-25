@@ -95,11 +95,9 @@ pub fn prepare(
     }
     let length = body.len().to_string();
     let declared = parsed.headers.get_joined("content-length");
-    if parsed.headers.contains("transfer-encoding") {
-        parsed.headers.remove("transfer-encoding");
-        changed = true;
-    }
-    if declared.as_deref() != Some(length.as_str()) && (declared.is_some() || !body.is_empty()) {
+    // A body framed by Transfer-Encoding gets no Content-Length it did not have.
+    let unframed = !body.is_empty() && !parsed.headers.contains("transfer-encoding");
+    if declared.as_deref() != Some(length.as_str()) && (declared.is_some() || unframed) {
         parsed.headers.set("Content-Length", length);
         changed = true;
     }
@@ -399,7 +397,12 @@ mod tests {
         let p = prepare(text, "http://a", true, None).unwrap();
         assert_eq!(p.request.body, b"ab\r\n\r\ncd");
         assert_eq!(p.request.headers.get("content-length"), Some("8"));
-        assert!(!p.request.headers.contains("transfer-encoding"));
+        assert_eq!(p.request.headers.get("transfer-encoding"), Some("chunked"));
+        let chunked = "POST / HTTP/1.1\nHost: a\nTransfer-Encoding: chunked\n\n0\n\n";
+        let p = prepare(chunked, "http://a", true, None).unwrap();
+        assert!(!p.request.headers.contains("content-length"));
+        assert_eq!(p.request.headers.get("transfer-encoding"), Some("chunked"));
+        assert_eq!(p.text, None);
         let empty = prepare("GET / HTTP/1.1\nHost: a\n\n", "http://a", true, None).unwrap();
         assert!(!empty.request.headers.contains("content-length"));
     }

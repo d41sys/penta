@@ -84,7 +84,14 @@ pub const COLS: [Col; 21] = [
         false,
         1,
     ),
-    c("status", "Status", 108.0, TrafficSortColumn::Status, true, 9),
+    c(
+        "status",
+        "Status",
+        108.0,
+        TrafficSortColumn::Status,
+        true,
+        9,
+    ),
     c("length", "Length", 80.0, TrafficSortColumn::Length, true, 6),
     c("mime", "MIME", 80.0, TrafficSortColumn::Mime, true, 4),
     c(
@@ -267,7 +274,9 @@ fn status_text(row: &TrafficQueryRow) -> (String, bool) {
     let r = &row.record;
     match r.state {
         TrafficState::Pending => ("Pending".to_string(), true),
-        TrafficState::Failed | TrafficState::Interrupted => (ui::text::capitalize(r.state.as_db_str()), true),
+        TrafficState::Failed | TrafficState::Interrupted => {
+            (ui::text::capitalize(r.state.as_db_str()), true)
+        }
         TrafficState::Dropped if r.status_code > 0 => (format!("{} dropped", r.status_code), true),
         TrafficState::Dropped => ("Dropped".to_string(), true),
         TrafficState::Complete if r.status_code > 0 => (r.status_code.to_string(), false),

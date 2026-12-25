@@ -30,6 +30,7 @@ mod prefs;
 mod rendering;
 mod sessions;
 mod target;
+mod upstream;
 mod workbench;
 mod workspace_page;
 
@@ -361,6 +362,7 @@ pub struct State {
     proxy: Option<ProxyPage>,
     /// Why the proxy settings could not be read.
     proxy_error: Option<String>,
+    upstream: upstream::UpstreamState,
     bind_input: String,
     port_input: String,
     browsers: Option<BrowserView>,
@@ -408,6 +410,8 @@ pub fn open(app: &mut App, _act: &mut Act) {
 fn close(app: &mut App) {
     app.scope.open = false;
     app.scope.nav_open = false;
+    // A dialog left open, and what was typed in it, goes with the panel.
+    app.scope.upstream = upstream::UpstreamState::default();
 }
 
 /// The panel, while it is open: a dialog over a dim, the nav and the section inside it.
@@ -429,9 +433,15 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .size(panel_w)
         .initial_focus("settings-search:input")
         .on_dismiss(|s: &mut App, _| close(s))
-        .child(el().key("settings-body").w(w).h(h).child(frame(app, cx, (w, h))))
+        .child(
+            el().key("settings-body")
+                .w(w)
+                .h(h)
+                .child(frame(app, cx, (w, h))),
+        )
         .build(cx)
         .into_iter()
+        .chain(upstream::dialog(app, cx))
         .collect()
 }
 
@@ -704,12 +714,16 @@ fn frame(app: &App, cx: &Cx, area: (f32, f32)) -> El<App> {
             .w_full()
             .h_full()
             .child(content.w_full().h(0.0).grow(1.0)),
-        Some(split) => el().key("settings-frame").w_full().h_full().child(split.build(
-            cx,
-            nav(app, cx, &counts),
-            content.w_full().h(0.0).grow(1.0),
-            |s: &mut App| &mut s.scope.split,
-        )),
+        Some(split) => el()
+            .key("settings-frame")
+            .w_full()
+            .h_full()
+            .child(split.build(
+                cx,
+                nav(app, cx, &counts),
+                content.w_full().h(0.0).grow(1.0),
+                |s: &mut App| &mut s.scope.split,
+            )),
     };
     frame.on_key(move |s: &mut App, ev: &KeyEvent| {
         if !ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || listed.is_empty() {
@@ -744,10 +758,13 @@ fn nav_row(
 ) -> ui::RailRow<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let row = ui::rail_row(format!("settings-nav-{}", section.id()), cx.text(section.label()))
-        .lead(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
-        .selected(active)
-        .on_press(move |s: &mut App, _| select_section(s, section));
+    let row = ui::rail_row(
+        format!("settings-nav-{}", section.id()),
+        cx.text(section.label()),
+    )
+    .lead(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
+    .selected(active)
+    .on_press(move |s: &mut App, _| select_section(s, section));
     match trail {
         Some(words) => row.trail(text::caption(t, words).max_lines(1).shrink(0.0)),
         None => row,
@@ -785,7 +802,13 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
             .iter()
             .map(|(section, n)| {
                 let n = n.to_string();
-                nav_row(cx, section.icon(), *section, Some(&n), current == Some(*section))
+                nav_row(
+                    cx,
+                    section.icon(),
+                    *section,
+                    Some(&n),
+                    current == Some(*section),
+                )
             })
             .collect()
     } else {
@@ -945,6 +968,75 @@ mod tests {
     }
 
     const ISLAND: &str = "shell-island-history";
+
+    #[test]
+    fn a_proxy_password_is_saved_to_the_file_and_shown_nowhere() {
+        const PASSWORD: &str = "s3cret-pass";
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Proxy);
+        let settle = |rt: &mut Runtime<App>| {
+            rt.run_proxied();
+            for _ in 0..10 {
+                rt.advance(0.1);
+            }
+        };
+        assert!(rt.press_key("settings-upstream-add"));
+        settle(&mut rt);
+        for (field, words) in [
+            ("destination", "*.corp.example"),
+            ("host", "proxy.corp.example"),
+            ("port", "3128"),
+            ("username", "alice"),
+            ("password", PASSWORD),
+        ] {
+            assert!(
+                rt.focus(&format!("settings-upstream-{field}:input")),
+                "{field}"
+            );
+            assert!(rt.type_text(words), "{field}");
+            settle(&mut rt);
+        }
+        let shown = |rt: &mut Runtime<App>| format!("{}{:?}", rt.tree(), rt.state().scope);
+        assert!(!shown(&mut rt).contains(PASSWORD), "while it is typed");
+        assert!(rt.press_key("settings-upstream-rule-dialog-primary"));
+        settle(&mut rt);
+        assert!(
+            rt.rect_of("settings-upstream-rule-dialog-primary")
+                .is_none()
+        );
+        assert!(rt.rect_of("settings-row-upstream-rule-0").is_some());
+
+        let store = rt.state().host.as_ref().unwrap().store.clone();
+        let saved = store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap().unwrap();
+        assert!(
+            saved.contains("alice") && !saved.contains(PASSWORD),
+            "{saved}"
+        );
+        let kept = store.folder().unwrap().join(".penta-vault-proxy-auth.json");
+        assert!(std::fs::read_to_string(kept).unwrap().contains(PASSWORD));
+        let upstream = proxy::Upstream::load(&store).unwrap();
+        assert!(matches!(
+            upstream.proxy_for("a.corp.example", 443),
+            Ok(Some(_))
+        ));
+
+        assert!(rt.press_key("settings-upstream-rule-0-edit"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-upstream-password").is_some());
+        assert!(!shown(&mut rt).contains(PASSWORD), "once saved");
+
+        // The saved password was typed for that proxy: another port asks for it again.
+        assert!(rt.focus("settings-upstream-port:input"));
+        assert!(rt.type_text("9"));
+        settle(&mut rt);
+        assert!(rt.press_key("settings-upstream-rule-dialog-primary"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-upstream-error").is_some());
+        assert_eq!(
+            store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap().unwrap(),
+            saved
+        );
+    }
 
     // ---- The pane ---------------------------------------------------------------------------
 

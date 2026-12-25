@@ -13,8 +13,7 @@ use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
 use super::wire::content_length_mismatch;
 use super::{
-    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop,
-    strip,
+    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop, strip,
 };
 use crate::App;
 use crate::http_text::response_text;
@@ -320,9 +319,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             }),
             None => pair,
         };
-        pane = pane
-            .children(hops)
-            .child(body.w_full().grow(1.0).h(0.0));
+        pane = pane.children(hops).child(body.w_full().grow(1.0).h(0.0));
     }
     if let Some(command) = &r.curl {
         pane = pane.children(dialog::curl_dialog(command, cx));

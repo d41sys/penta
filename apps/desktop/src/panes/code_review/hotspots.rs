@@ -21,7 +21,8 @@ pub(super) fn scan_repo_hotspots_action(app: &mut App) {
             tokio::task::spawn_blocking(move || {
                 let repo = ConfinedRepo::open(&root).map_err(|e| e.to_string())?;
                 let canonical_root = repo.root_path().to_path_buf();
-                let scores = scan_repo_hotspots(&repo, MAX_REPO_FILES_UI).map_err(|e| e.to_string())?;
+                let scores =
+                    scan_repo_hotspots(&repo, MAX_REPO_FILES_UI).map_err(|e| e.to_string())?;
                 let ledger = if let Some(store) = store {
                     store
                         .ingest_code_review_hotspots(&scores, ts)
@@ -673,9 +674,11 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .w_full()
         .gap(tk.block)
         .child(rows)
-        .children(st.ann_error.as_ref().map(|err| {
-            ui::form::error(cx.theme(), "code-review-ann-error", &err.clone())
-        }))
+        .children(
+            st.ann_error
+                .as_ref()
+                .map(|err| ui::form::error(cx.theme(), "code-review-ann-error", &err.clone())),
+        )
         .child(
             ui::button_row("code-review-ann-actions")
                 .at_end()

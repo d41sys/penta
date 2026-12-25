@@ -200,6 +200,8 @@ pub struct State {
     pub rows: Rows,
     /// Rows matching the query on the server, across all pages.
     pub total: u64,
+    /// Rows the search or filter could not decide, because a body could not be read.
+    pub unread: u64,
     /// The chosen rows and the row the keys are on.
     pub grid: grid::Selection,
     /// The columns the grid shows.
@@ -278,6 +280,7 @@ impl State {
             log,
             rows: Vec::new(),
             total: 0,
+            unread: 0,
             grid: grid::Selection::default(),
             shown,
             sort: TrafficSort::default(),
@@ -419,6 +422,7 @@ impl State {
             filter::expression_error(draft)
         };
         self.total = res.total;
+        self.unread = res.unread;
         self.rows = self.wrap_all(res.rows);
         self.keep_loaded_choice();
     }
@@ -429,6 +433,7 @@ impl State {
     fn reread_window(&mut self, res: TrafficQueryResult) -> Vec<i64> {
         self.rows = self.wrap_all(res.rows);
         self.total = res.total;
+        self.unread = res.unread;
         let loaded: HashSet<i64> = self.rows.iter().map(|r| r.data.record.id).collect();
         let beyond: Vec<i64> = if self.total > self.rows.len() as u64 {
             self.grid.ids().filter(|id| !loaded.contains(id)).collect()
@@ -560,6 +565,7 @@ fn load_more(app: &mut App, log: Log) -> bool {
                     .collect();
                 // An empty page means rows vanished (purge) since the count; stop paging there.
                 let empty = fresh.is_empty();
+                h.unread = res.unread;
                 let fresh = h.wrap_all(fresh);
                 h.rows.extend(fresh);
                 h.total = if empty {
@@ -856,6 +862,8 @@ fn confirm_beyond_edge(app: &mut App, log: Log, ids: Vec<i64>) {
 /// Merge a tail batch (rows newer than the newest loaded, id ascending) into an id-sorted
 /// window. True when the server holds more new rows than the batch carried.
 fn merge_tail(h: &mut State, batch: TrafficQueryResult, descending: bool) -> bool {
+    // A tail reads only the newest rows, so it can add to what is known to be unread.
+    h.unread = h.unread.max(batch.unread);
     if !descending && (h.rows.len() as u64) < h.total {
         // An ascending window that is not fully loaded receives new rows through paging.
         h.total = h.rows.len() as u64 + batch.total;
@@ -1029,6 +1037,7 @@ mod tests {
         TrafficQueryResult {
             rows: Vec::new(),
             total,
+            unread: 0,
         }
     }
 

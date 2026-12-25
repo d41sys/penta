@@ -26,7 +26,7 @@ pub use report::{
     Exported, ReportError, Screenshots, export_workspace_attestation, export_workspace_pdf,
 };
 
-use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
+use crate::fingerprint::{compute_finding_fingerprint, names_a_place, normalize_vuln_class};
 use crate::screenshot::Screenshot;
 use crate::store::{
     CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingRecord,
@@ -1228,6 +1228,16 @@ fn build_sarif_rule(
     rule
 }
 
+/// Whether the finding is what a failed proof left, which says nothing of another finding with its
+/// fingerprint.
+fn failed_its_proof(item: &EnrichedFinding) -> bool {
+    item.finding.status == "dismissed"
+        && item
+            .triage
+            .as_ref()
+            .is_some_and(|t| t.triage_status == "pending")
+}
+
 fn compute_primary_location_line_hash(
     item: &EnrichedFinding,
     rule_id: &str,
@@ -1247,6 +1257,12 @@ fn compute_primary_location_line_hash(
             },
             |fp| format!("{rule_id}\0{artifact_uri}\0{fp}"),
         );
+    // A code host takes two results with one hash for one alert.
+    let seed = if failed_its_proof(item) {
+        format!("{seed}\0dismissed")
+    } else {
+        seed
+    };
     let digest = blake3::hash(seed.as_bytes()).to_hex().to_string();
     format!("{}:1", &digest[..32])
 }
@@ -1740,9 +1756,13 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
 }
 
 /// Cross-tool fingerprint deduplication: collapses duplicate findings sharing the same normalized
-/// triage fingerprint (or canonical `compute_finding_fingerprint` fallback), keeping the highest
+/// triage fingerprint, keeping the highest
 /// severity, CVSS v4.0 score, lifecycle status, PoE level (`L1` to `L5`), and triage status while
 /// merging all distinct bound evidence receipts, verification notes, and retest history.
+///
+/// A finding without a fingerprint merges by its asset when that names a place, by its title when
+/// it has no asset, and otherwise stands alone. A finding whose proof failed, and whose
+/// triage nobody has set, merges only with others like it: it must not stand for one that is open.
 #[must_use]
 pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedFinding> {
     let mut order: Vec<String> = Vec::new();
@@ -1755,14 +1775,20 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
             .map(|t| t.fingerprint.trim().to_ascii_lowercase())
             .filter(|fp| !fp.is_empty())
             .unwrap_or_else(|| {
-                let asset = item.finding.asset_id.as_deref().unwrap_or("");
-                let endpoint = item
-                    .finding
-                    .asset_id
-                    .as_deref()
-                    .unwrap_or(item.finding.title.as_str());
-                compute_finding_fingerprint(&item.finding.vuln_class, asset, endpoint)
+                let finding = &item.finding;
+                match finding.asset_id.as_deref() {
+                    Some(asset) if names_a_place(asset) => {
+                        compute_finding_fingerprint(&finding.vuln_class, asset, asset)
+                    }
+                    Some(_) => format!("finding:{}", finding.id),
+                    None => compute_finding_fingerprint(&finding.vuln_class, "", &finding.title),
+                }
             });
+        let key = if failed_its_proof(item) {
+            format!("dismissed:{key}")
+        } else {
+            key
+        };
 
         if let Some(existing) = merged.get_mut(&key) {
             if sev_weight(&item.finding.severity) > sev_weight(&existing.finding.severity) {
@@ -3515,6 +3541,101 @@ fn extract_controls_from_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_proof_does_not_take_the_place_of_an_open_or_verified_finding() {
+        let mk = |id: &str, status: &str, triage_status: &str| EnrichedFinding {
+            screenshots: Vec::new(),
+            finding: FindingRecord {
+                id: id.to_string(),
+                title: format!("title of {id}"),
+                severity: "high".to_string(),
+                vuln_class: "CWE-79".to_string(),
+                status: status.to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            triage: Some(FindingTriageRecord {
+                finding_id: id.to_string(),
+                fingerprint: "one".to_string(),
+                poe_level: "L1".to_string(),
+                triage_status: triage_status.to_string(),
+                verification_note: String::new(),
+                updated_at_ms: 1,
+            }),
+            evidence: Vec::new(),
+            cvss4: None,
+            retests: Vec::new(),
+        };
+        // Newest first, as the store lists them.
+        for (status, triage) in [("candidate", "pending"), ("verified", "confirmed")] {
+            let kept = deduplicate_enriched_findings(&[
+                mk("failed-2", "dismissed", "pending"),
+                mk("failed-1", "dismissed", "pending"),
+                mk("real", status, triage),
+            ]);
+            let kept: Vec<_> = kept
+                .iter()
+                .map(|k| (k.finding.id.as_str(), k.finding.status.as_str()))
+                .collect();
+            assert_eq!(kept, [("failed-2", "dismissed"), ("real", status)]);
+            let sarif = export_findings_sarif_value(&[
+                mk("failed", "dismissed", "pending"),
+                mk("real", status, triage),
+            ]);
+            let hash = |n: usize| {
+                sarif["runs"][0]["results"][n]["partialFingerprints"]["primaryLocationLineHash"]
+                    .as_str()
+            };
+            assert!(hash(0).is_some() && hash(1).is_some());
+            assert_ne!(hash(0), hash(1));
+        }
+    }
+
+    #[test]
+    fn findings_without_a_fingerprint_merge_only_where_they_name_one_place() {
+        let mk = |id: &str, title: &str, asset: Option<&str>| EnrichedFinding {
+            screenshots: Vec::new(),
+            finding: FindingRecord {
+                id: id.to_string(),
+                title: title.to_string(),
+                severity: "medium".to_string(),
+                vuln_class: "CWE-79".to_string(),
+                status: "candidate".to_string(),
+                asset_id: asset.map(ToString::to_string),
+                traffic_id: None,
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            triage: None,
+            evidence: Vec::new(),
+            cvss4: None,
+            retests: Vec::new(),
+        };
+        let kept = |asset: Option<&str>, titles: [&str; 2]| {
+            deduplicate_enriched_findings(&[mk("a", titles[0], asset), mk("b", titles[1], asset)])
+                .len()
+        };
+        // A host or a file does not say where in it.
+        for asset in [
+            "host:app.test",
+            "app.test:8443",
+            "origin:https://app.test",
+            "https://app.test/",
+            "file:src/app.js",
+        ] {
+            assert_eq!(kept(Some(asset), ["XSS", "XSS"]), 2, "{asset}");
+        }
+        for asset in ["https://app.test/search?q=1", "endpoint:/api/orders/1"] {
+            assert_eq!(kept(Some(asset), ["XSS in q", "Echoed q"]), 1, "{asset}");
+        }
+        assert_eq!(kept(None, ["XSS", "XSS"]), 1);
+        assert_eq!(kept(None, ["XSS in search", "XSS in profile"]), 2);
+    }
 
     #[test]
     fn deduplicates_cross_tool_findings_and_resolves_living_remediation() {

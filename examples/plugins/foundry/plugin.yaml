@@ -1,7 +1,7 @@
 apiVersion: penta/v1
 id: foundry
 name: foundry
-version: 0.3.0
+version: 1.0.0
 summary: Foundry Forge offline smart-contract invariant testing and formal property verification suite.
 suite: client-binary
 license: Apache-2.0
@@ -28,7 +28,8 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/foundry@sha256:a1275e9e454a1d72c065b1f1dad08569b4cf6b297c5af35c115db2ef46ec4340
+    # Official Foundry image (tag v1.0.0); digest is the multi-arch index of that tag.
+    image: ghcr.io/foundry-rs/foundry@sha256:d12a373ec950de170d5461014ef9320ba0fb6e0db6f87835999d0fcf3820370e
     entrypoint: ["forge"]
 
 actions:
@@ -38,6 +39,8 @@ actions:
     args_template:
       - "test"
       - "--offline"
+      - "--use"
+      - "{{solc_path}}"
       - "--root"
       - "{{project_dir}}"
       - "--match-contract"
@@ -50,6 +53,10 @@ actions:
       - "/tmp/forge-cache"
       - "--json"
     params:
+      solc_path:
+        type: string
+        required: true
+        scope_checked: false
       project_dir:
         type: string
         required: true

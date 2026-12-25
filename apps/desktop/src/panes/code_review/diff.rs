@@ -317,36 +317,37 @@ pub(super) fn diff_paste_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         return Vec::new();
     }
     let tk = Tokens::of(cx.theme());
-    let body = col()
-        .key("code-review-diff-paste-body")
-        .w_full()
-        .gap(tk.block)
-        .child(
-            ui::text_area(
-                "code-review-diff-input",
-                "Unified diff",
-                st.diff_input.clone(),
-            )
-            .placeholder("Paste a unified diff…")
-            .mono()
-            .height(280.0)
-            .on_change(|s: &mut App, _, v| s.code_review.diff_input = v)
-            .build(cx),
-        )
-        .children(st.diff_error.as_ref().map(|err| {
-            ui::form::error(cx.theme(), "code-review-diff-paste-error", &err.clone())
-        }))
-        .child(
-            ui::button_row("code-review-diff-actions")
-                .at_end()
-                .button("code-review-diff-cancel", "Cancel", Kind::Ghost, |b| {
-                    b.on_press(|s: &mut App, _| s.code_review.diff_paste_open = false)
-                })
-                .button("code-review-diff-parse", "Parse diff", Kind::Primary, |b| {
-                    b.on_press(|s: &mut App, _| parse_diff_action(s))
-                })
+    let body =
+        col()
+            .key("code-review-diff-paste-body")
+            .w_full()
+            .gap(tk.block)
+            .child(
+                ui::text_area(
+                    "code-review-diff-input",
+                    "Unified diff",
+                    st.diff_input.clone(),
+                )
+                .placeholder("Paste a unified diff…")
+                .mono()
+                .height(280.0)
+                .on_change(|s: &mut App, _, v| s.code_review.diff_input = v)
                 .build(cx),
-        );
+            )
+            .children(st.diff_error.as_ref().map(|err| {
+                ui::form::error(cx.theme(), "code-review-diff-paste-error", &err.clone())
+            }))
+            .child(
+                ui::button_row("code-review-diff-actions")
+                    .at_end()
+                    .button("code-review-diff-cancel", "Cancel", Kind::Ghost, |b| {
+                        b.on_press(|s: &mut App, _| s.code_review.diff_paste_open = false)
+                    })
+                    .button("code-review-diff-parse", "Parse diff", Kind::Primary, |b| {
+                        b.on_press(|s: &mut App, _| parse_diff_action(s))
+                    })
+                    .build(cx),
+            );
     Dialog::new("code-review-diff-paste", "Paste a diff")
         .size(DIALOG_W)
         .close_label("Close")

@@ -161,9 +161,14 @@ pub(super) fn header_tools(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App>
     let columns = (h.panel == Panel::Columns).then(|| columns_panel(app, cx, log));
     // An empty log keeps only what says how it will be read; with rows, or a filter that
     // hides them all, the search, the count and Send to Repeater join.
-    let some = !h.rows.is_empty() || filtering;
+    let some = !h.rows.is_empty() || filtering || h.unread > 0;
     if some {
         let total = usize::try_from(h.total).unwrap_or(usize::MAX);
+        let mut count = ui::count_label(total, "exchange", "exchanges");
+        if h.unread > 0 {
+            count.push_str(" · ");
+            count.push_str(&app.format("history.unread", &[("count", &h.unread)]));
+        }
         out = out
             .search(
                 &log.key("search"),
@@ -171,21 +176,21 @@ pub(super) fn header_tools(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App>
                 &h.filter.search,
                 move |s: &mut App, v| set_filter(s, log, |f| f.search = v),
             )
-            .count(ui::count_label(total, "exchange", "exchanges"));
+            .count(count);
     }
     out = out
-            .filter(
-                &log.key("chip-filter"),
-                (h.filter.describe().len() + usize::from(!h.filter.expression.is_empty()))
-                    .saturating_sub(usize::from(!h.filter.search.is_empty())),
-                move |s, on| set_panel(s, log, Panel::Filter, on),
-                filter,
-            )
-            .table_settings(
-                &log.key("chip-columns"),
-                move |s, on| set_panel(s, log, Panel::Columns, on),
-                columns,
-            );
+        .filter(
+            &log.key("chip-filter"),
+            (h.filter.describe().len() + usize::from(!h.filter.expression.is_empty()))
+                .saturating_sub(usize::from(!h.filter.search.is_empty())),
+            move |s, on| set_panel(s, log, Panel::Filter, on),
+            filter,
+        )
+        .table_settings(
+            &log.key("chip-columns"),
+            move |s, on| set_panel(s, log, Panel::Columns, on),
+            columns,
+        );
     if some {
         let none = h.selected().is_none();
         let send = move |s: &mut App, act: &mut Act| {
@@ -201,7 +206,13 @@ pub(super) fn header_tools(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App>
                     .on_press(send),
             );
         } else {
-            out = out.tool(&log.key("to-repeater"), "Send to Repeater", Builtin::Send, none, send);
+            out = out.tool(
+                &log.key("to-repeater"),
+                "Send to Repeater",
+                Builtin::Send,
+                none,
+                send,
+            );
         }
     }
     for e in more_entries(app, log) {

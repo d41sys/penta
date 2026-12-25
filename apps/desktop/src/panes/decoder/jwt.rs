@@ -210,12 +210,10 @@ impl Workbench {
 
     fn build_none(&mut self) {
         let (header, payload) = self.wire();
-        self.helpers.none = Some(
-            alg_none_token(&header, &payload).map(|token| Built {
-                token,
-                note: "The header says alg none and the signature is empty.".to_string(),
-            }),
-        );
+        self.helpers.none = Some(alg_none_token(&header, &payload).map(|token| Built {
+            token,
+            note: "The header says alg none and the signature is empty.".to_string(),
+        }));
     }
 
     fn build_confusion(&mut self) {
@@ -1365,7 +1363,10 @@ mod tests {
     fn indenting_the_claims_keeps_key_order_digits_and_strings() {
         let wire = r#"{"z":4102444800.50,"a":["{ , }\\\" :",{}],"b":[]}"#;
         let shown = layout_json(wire, true);
-        assert!(shown.contains("\n  \"z\": 4102444800.50,\n  \"a\": [\n"), "{shown}");
+        assert!(
+            shown.contains("\n  \"z\": 4102444800.50,\n  \"a\": [\n"),
+            "{shown}"
+        );
         assert_eq!(layout_json(&shown, false), wire);
     }
 

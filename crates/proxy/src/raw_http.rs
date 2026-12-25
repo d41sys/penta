@@ -2,7 +2,6 @@
 //! synchronised races and request-smuggling probes. Every target is scope-checked and DNS-pinned
 //! like a replay, and exchanges are recorded in history.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{
@@ -11,14 +10,17 @@ use domain::{
 use policy::{ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use url::Url;
 
-use crate::egress::ProxyPipelineControls;
+use crate::dial::{self, Route};
+use crate::egress::{
+    ProxyPipelineControls, evaluate_typed_url, typed_request_target, validate_header_list,
+    validate_request_target_path,
+};
 use crate::group_send::{NO_VAULT, holds_handle};
 use crate::replay::{HttpVersion, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse};
-use crate::routing::{ListenerRouting, PinnedProxy};
 use crate::suite::ToolSource;
+use crate::upstream::Upstream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Responses larger than this are cut off (the rest is not needed to judge a probe).
@@ -29,21 +31,21 @@ const MAX_CHUNK_META_BYTES: usize = 64 * 1024;
 pub(crate) trait RawIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RawIo for T {}
 
-/// A scope-approved, DNS-pinned origin.
+/// A scope-approved origin and the pinned way to it.
 #[derive(Debug, Clone)]
 pub(crate) struct RawTarget {
     pub https: bool,
     pub host: String,
     pub host_port: String,
-    pub addr: SocketAddr,
-    /// Upstream proxy the connection tunnels through (CONNECT or SOCKS5), if any.
-    pub via: Option<PinnedProxy>,
+    route: Route,
 }
 
 impl RawTarget {
     pub(crate) async fn resolve(
         url: &str,
         policy: &ScopePolicy,
+        upstream: &Upstream,
+        pipeline: Option<&ProxyPipelineControls>,
         risk: ActionRisk,
     ) -> Result<Self, ReplayError> {
         let parsed =
@@ -66,7 +68,7 @@ impl RawTarget {
             .port_or_known_default()
             .ok_or_else(|| ReplayError::InvalidUrl(url.into(), "missing port".into()))?;
         let host_port = format!("{host}:{port}");
-        match policy.evaluate_url(url, risk) {
+        match evaluate_typed_url(policy, url, risk) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
                 return Err(ReplayError::PolicyDenied(reason));
@@ -74,102 +76,83 @@ impl RawTarget {
         }
         let resolver =
             PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-        let addr = *resolver
-            .resolve_and_pin(policy, &host, port, risk)
-            .await
-            .map_err(|e| ReplayError::Dns(e.to_string()))?
-            .first()
-            .ok_or_else(|| ReplayError::Dns("no pinned IP address".into()))?;
+        let route = dial::route(policy, &resolver, pipeline, upstream, &host, port, risk).await?;
         Ok(Self {
             https,
             host,
             host_port,
-            addr,
-            via: None,
+            route,
         })
     }
 
-    /// Tunnel through the upstream proxy `routing` picks for this origin, as the listener does.
-    /// The proxy's own address is pinned here, under `policy` and the pipeline's asset rules.
-    pub(crate) async fn routed(
-        mut self,
-        policy: &ScopePolicy,
-        routing: Option<&ListenerRouting>,
-        pipeline: Option<&ProxyPipelineControls>,
-    ) -> Result<Self, ReplayError> {
-        if let Some(proxy) = routing.and_then(|r| r.upstream_for(&self.host, self.addr.port())) {
-            let resolver =
-                PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-            let pinned = pipeline
-                .unwrap_or(&ProxyPipelineControls::default())
-                .pin_routed_proxy(&resolver, policy, proxy)
-                .await
-                .map_err(ReplayError::PolicyDenied)?;
-            self.via = Some(pinned);
-        }
-        Ok(self)
-    }
-
     pub(crate) async fn connect(&self) -> Result<RawConn, ReplayError> {
-        let tcp = match &self.via {
-            Some(pinned) => pinned
-                .dial(&self.host, self.addr.port(), true)
-                .await
-                .map_err(|e| {
-                    let proxy = pinned.proxy();
-                    ReplayError::Transport(format!("upstream proxy {proxy} failed: {e}"))
-                })?,
-            None => tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
-                .await
-                .map_err(|_| ReplayError::Transport("connect timed out".into()))?
-                .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?,
-        };
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, self.route.connect(true))
+            .await
+            .map_err(|_| ReplayError::Transport("connect timed out".into()))?
+            .map_err(|e| ReplayError::Transport(format!("connect failed: {e}")))?;
         tcp.set_nodelay(true)
             .map_err(|e| ReplayError::Transport(e.to_string()))?;
         let (io, cert_error): (Box<dyn RawIo>, _) = if self.https {
-            let tls = crate::connect_upstream_tls_alpn(tcp, &self.host, &[b"http/1.1"])
+            let tls = self
+                .route
+                .tls(tcp, &[b"http/1.1"])
                 .await
                 .map_err(|e| ReplayError::Transport(format!("TLS handshake failed: {e}")))?;
             (Box::new(tls.stream), tls.cert_error)
         } else {
             (Box::new(tcp), None)
         };
-        Ok(RawConn {
-            io,
-            buf: Vec::new(),
-            cert_error,
-            #[cfg(test)]
-            peak_buf: 0,
-        })
+        Ok(RawConn::new(io, cert_error))
     }
 }
 
-/// The request as HTTP/1.1 bytes: origin-form target, `Host` and `Content-Length` added when
-/// missing (unless the headers already frame the body with `Transfer-Encoding`).
+/// The request as HTTP/1.1 bytes: the URL's request-target as written, `Host` and
+/// `Content-Length` added when missing.
 pub(crate) fn serialize_request(
     req: &ReplayRequest,
     target: &RawTarget,
 ) -> Result<Vec<u8>, ReplayError> {
-    let parsed = Url::parse(&req.url)
-        .map_err(|e| ReplayError::InvalidUrl(req.url.clone(), e.to_string()))?;
-    let path = match parsed.query() {
-        Some(q) => format!("{}?{q}", parsed.path()),
-        None => parsed.path().to_string(),
-    };
-    let has = |name: &str| req.headers.contains(name);
-    let mut out = format!("{} {path} HTTP/1.1\r\n", req.method).into_bytes();
-    if !has("host") {
-        out.extend_from_slice(format!("Host: {}\r\n", host_header(target)).as_bytes());
+    let path = typed_request_target(&req.url);
+    // `req` holds any secret the vault filled in, so no error here repeats what it says.
+    validate_request_target_path(&path)
+        .map_err(|e| ReplayError::InvalidUrl("(not shown)".to_string(), e))?;
+    if hyper::Method::from_bytes(req.method.as_bytes()).is_err() {
+        return Err(ReplayError::Transport("invalid HTTP method".to_string()));
     }
-    for (k, v) in &req.headers {
+    validate_header_list(&req.headers).map_err(ReplayError::Transport)?;
+    Ok(request_bytes(
+        &req.method,
+        &path,
+        &host_header(target),
+        &req.headers,
+        &req.body,
+    ))
+}
+
+/// HTTP/1.1 bytes of a request: `uri` on the request line, `host` as its `Host` when the
+/// headers have none, and a `Content-Length` when nothing frames a non-empty body. The
+/// caller has checked that `method`, `uri` and the headers cannot break out of their lines.
+pub(crate) fn request_bytes(
+    method: &str,
+    uri: &str,
+    host: &str,
+    headers: &HeaderList,
+    body: &[u8],
+) -> Vec<u8> {
+    let has = |name: &str| headers.contains(name);
+    let mut out = format!("{method} {uri} HTTP/1.1\r\n").into_bytes();
+    if !has("host") {
+        out.extend_from_slice(format!("Host: {host}\r\n").as_bytes());
+    }
+    for (k, v) in headers {
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
-    if !has("content-length") && !has("transfer-encoding") && !req.body.is_empty() {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", req.body.len()).as_bytes());
+    if !has("content-length") && !has("transfer-encoding") && !body.is_empty() {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(&req.body);
-    Ok(out)
+    out.extend_from_slice(body);
+    out
 }
 
 /// `Host` value: the port is left out when it is the scheme default.
@@ -204,6 +187,18 @@ pub(crate) enum RawReadError {
     Invalid(String),
 }
 
+impl std::fmt::Display for RawReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("upstream response timed out"),
+            Self::Closed => {
+                f.write_str("the server closed the connection before a complete response")
+            }
+            Self::Invalid(why) => write!(f, "invalid response: {why}"),
+        }
+    }
+}
+
 pub(crate) struct RawConn {
     io: Box<dyn RawIo>,
     /// Bytes read past the end of the previous response.
@@ -215,6 +210,16 @@ pub(crate) struct RawConn {
 }
 
 impl RawConn {
+    pub(crate) fn new(io: Box<dyn RawIo>, cert_error: Option<String>) -> Self {
+        Self {
+            io,
+            buf: Vec::new(),
+            cert_error,
+            #[cfg(test)]
+            peak_buf: 0,
+        }
+    }
+
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> Result<(), ReplayError> {
         self.io
             .write_all(bytes)
@@ -447,13 +452,8 @@ pub(crate) fn record_exchange(
     duration_ms: u64,
     state_reason: String,
 ) -> Result<i64, ReplayError> {
-    let path = Url::parse(&req.url).map_or_else(
-        |_| "/".to_string(),
-        |u| match u.query() {
-            Some(q) => format!("{}?{q}", u.path()),
-            None => u.path().to_string(),
-        },
-    );
+    // What [`serialize_request`] put on the request line, placeholders in place of secrets.
+    let path = typed_request_target(&req.url);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
@@ -631,15 +631,9 @@ pub(crate) async fn send_verbatim(
             )));
         }
     }
-    let target = RawTarget::resolve(url, policy, risk)
-        .await?
-        .routed(policy, options.routing, options.pipeline)
-        .await?;
-    if let Some(pipeline) = options.pipeline {
-        pipeline
-            .check_asset_intercept(&target.host_port, Some(target.addr.ip()))
-            .map_err(ReplayError::PolicyDenied)?;
-    }
+    let upstream =
+        Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
+    let target = RawTarget::resolve(url, policy, &upstream, options.pipeline, risk).await?;
     let started = Instant::now();
     let mut conn = target.connect().await?;
     conn.write(raw).await?;
@@ -647,15 +641,7 @@ pub(crate) async fn send_verbatim(
     let resp = conn
         .read_response(VERBATIM_RESPONSE_TIMEOUT, head_only)
         .await
-        .map_err(|e| {
-            ReplayError::Transport(match e {
-                RawReadError::Timeout => "upstream response timed out".to_string(),
-                RawReadError::Closed => {
-                    "the server closed the connection before a complete response".to_string()
-                }
-                RawReadError::Invalid(why) => format!("invalid response: {why}"),
-            })
-        })?;
+        .map_err(|e| ReplayError::Transport(e.to_string()))?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let traffic_id = record_exchange(
         store,
@@ -691,6 +677,7 @@ pub(crate) async fn send_verbatim(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpStream;
 
     fn conn(bytes: &[u8]) -> RawConn {
         let (client, mut server) = tokio::io::duplex(1 << 16);

@@ -92,7 +92,9 @@ fn typed<'a>(values: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str>
     values.get(key).map(|v| v.trim()).filter(|v| !v.is_empty())
 }
 
-/// The command line of `action` over the typed `values`, or what is still to fill in.
+/// The command line of `action` over the typed `values`, or what is still to fill in. It runs at
+/// the user's own prompt, so an argument that names the Penta proxy (`-proxy={{proxy_url}}`,
+/// filled for a sandboxed run) is left out.
 pub(super) fn render(
     action: &ToolAction,
     values: &BTreeMap<String, String>,
@@ -152,6 +154,10 @@ pub(super) fn render(
                 ));
             };
             let key = arg[start + 2..start + 2 + len].trim().to_string();
+            if key == plugins::manifest::PROXY_PLACEHOLDER {
+                dropped = true;
+                break;
+            }
             let Some(param) = spec(&key) else {
                 return Err(format!("The template names no parameter '{key}'."));
             };

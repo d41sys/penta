@@ -1,0 +1,6 @@
+alert http any any -> any any (msg:"LAB HTTP basic auth in cleartext"; flow:established,to_server; http.header; content:"Authorization|3a| Basic "; sid:1000001; rev:1;)
+alert http any any -> any any (msg:"LAB SQL injection UNION SELECT"; flow:established,to_server; http.uri; content:"UNION SELECT"; nocase; sid:1000002; rev:1;)
+alert dns any any -> any 53 (msg:"LAB DNS exfiltration-like query name"; dns.query; content:".exfil.lab.invalid"; bsize:>60; sid:1000003; rev:1;)
+alert tcp any any -> any 21 (msg:"LAB FTP password in cleartext"; flow:established,to_server; content:"PASS "; depth:5; sid:1000004; rev:1;)
+alert tcp any any -> any 502 (msg:"LAB Modbus write single coil"; flow:established,to_server; content:"|00 00|"; offset:2; depth:2; content:"|05|"; offset:7; depth:1; sid:1000005; rev:1;)
+alert tcp any any -> any 502 (msg:"LAB Modbus write single register"; flow:established,to_server; content:"|00 00|"; offset:2; depth:2; content:"|06|"; offset:7; depth:1; sid:1000006; rev:1;)

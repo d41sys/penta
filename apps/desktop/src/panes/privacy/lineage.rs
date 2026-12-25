@@ -252,14 +252,9 @@ fn lineage_result(app: &App, cx: &Cx, rw: f32) -> El<App> {
                         "Paste the data surfaces (SQL schemas, buckets, warehouses, source files, HTTP payloads) as JSON and press Analyze to map where personal data flows.",
                     ),
                     Some(
-                        ui::button(
-                            cx,
-                            "privacy-lineage-sample",
-                            "Load demo data",
-                            Kind::Ghost,
-                        )
-                        .on_press(|a: &mut App, _| insert_lineage(a, false))
-                        .build(cx),
+                        ui::button(cx, "privacy-lineage-sample", "Load demo data", Kind::Ghost)
+                            .on_press(|a: &mut App, _| insert_lineage(a, false))
+                            .build(cx),
                     ),
                 )],
             );
@@ -428,11 +423,7 @@ fn findings_table(t: &Theme, r: &PrivacyLineageReport, sel: usize, rw: f32) -> E
                         lineage_severity_label(f.severity),
                         tone_ink(t, lineage_severity_tone(f.severity)),
                     ),
-                    cells::words(
-                        &ink,
-                        surface_name(&f.surface),
-                        ink.body,
-                    ),
+                    cells::words(&ink, surface_name(&f.surface), ink.body),
                     cells::words(&ink, f.title.as_str(), ink.body),
                     cells::mono(&ink, f.location.as_str(), ink.body),
                 ],

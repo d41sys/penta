@@ -2186,7 +2186,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
     };
     panel
         .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
-    .build(cx)
+        .build(cx)
 }
 
 /// The settings popover's width.
@@ -2377,20 +2377,21 @@ fn confirm(
             // Allow opens the listener to the network: it is the group's main action but
             // stays the danger colour, never a primary, and comes last.
             weft::row().w_full().child(weft::el().grow(1.0)).child(
-            ui::button_row(&format!("collaborator-confirm-{which}-actions"))
-                .button(
-                    &format!("collaborator-confirm-{which}-cancel"),
-                    "Cancel",
-                    Kind::Ghost,
-                    move |b| b.on_press(move |app: &mut App, _| cancel(app)),
-                )
-                .button(
-                    &format!("collaborator-confirm-{which}-allow"),
-                    "Allow",
-                    Kind::Danger,
-                    move |b| b.on_press(move |app: &mut App, _| allow(app)),
-                )
-                .build(cx)),
+                ui::button_row(&format!("collaborator-confirm-{which}-actions"))
+                    .button(
+                        &format!("collaborator-confirm-{which}-cancel"),
+                        "Cancel",
+                        Kind::Ghost,
+                        move |b| b.on_press(move |app: &mut App, _| cancel(app)),
+                    )
+                    .button(
+                        &format!("collaborator-confirm-{which}-allow"),
+                        "Allow",
+                        Kind::Danger,
+                        move |b| b.on_press(move |app: &mut App, _| allow(app)),
+                    )
+                    .build(cx),
+            ),
         )
 }
 

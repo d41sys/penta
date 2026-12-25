@@ -1154,7 +1154,7 @@ mod tests {
         assert_eq!(
             command(&st),
             Ok(
-                "httpx -silent -json -title -tech-detect -status-code -u http://127.0.0.1:3000"
+                "httpx -silent -json -title -tech-detect -status-code -disable-update-check -no-fallback-scheme -u http://127.0.0.1:3000"
                     .to_string()
             )
         );
@@ -1163,7 +1163,7 @@ mod tests {
             .insert("target_url".into(), "http://127.0.0.1:3000/?a=1&b=2".into());
         assert_eq!(
             command(&st),
-            Ok("httpx -silent -json -title -tech-detect -status-code -u 'http://127.0.0.1:3000/?a=1&b=2'"
+            Ok("httpx -silent -json -title -tech-detect -status-code -disable-update-check -no-fallback-scheme -u 'http://127.0.0.1:3000/?a=1&b=2'"
                 .to_string())
         );
         // A command typed over the form is what Run pastes.

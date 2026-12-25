@@ -1485,7 +1485,10 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(legend_part(
             "-",
             t.colors.danger,
-            format!("{} removed", summary.removed.saturating_sub(summary.changed)),
+            format!(
+                "{} removed",
+                summary.removed.saturating_sub(summary.changed)
+            ),
         ))
         .child(legend_part(
             "+",
@@ -1852,16 +1855,16 @@ fn byte_rows(diff: &ByteDiffResult, left: &[u8], right: &[u8], width: f32, cx: &
                 .shrink(0.0)
                 .pad_xy(tk.inset, space::SM)
                 .child(
-                    ui::text::label(
-                        t,
-                        format!(
-                            "Items larger than {MAX_HEX_VIEW_BYTES} bytes show the changed ranges only."
-                        ),
-                    )
-                    .key("comparer-byte-large")
-                    .color(t.colors.warning)
-                    .max_lines(3),
-                ),
+                ui::text::label(
+                    t,
+                    format!(
+                        "Items larger than {MAX_HEX_VIEW_BYTES} bytes show the changed ranges only."
+                    ),
+                )
+                .key("comparer-byte-large")
+                .color(t.colors.warning)
+                .max_lines(3),
+            ),
         );
     } else {
         // As many bytes a row as fit in half the region beside the gutter, offset and line.

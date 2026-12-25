@@ -49,6 +49,22 @@ shots pane="":
         LAYOUT_LINT_SHOTS={{justfile_directory()}}/target/shots \
         cargo test -p penta --test layout_lint every_pane -- --nocapture
 
+# Juice Shop with flaws for Penta's tools to find, on http://127.0.0.1:3000 (see examples/juice-shop)
+juice:
+    docker compose -f examples/juice-shop/compose.yaml up --build --wait
+
+# Penta's own checks against the running lab (`just juice` first)
+juice-test:
+    mkdir -p target && rm -rf target/juice-samples
+    docker compose -f examples/juice-shop/compose.yaml cp shop:/lab/samples/binary target/juice-samples
+    PENTA_JUICE=http://127.0.0.1:3000 cargo test -p proxy --test it juice_ -- --ignored
+    PENTA_JUICE=http://127.0.0.1:3000 PENTA_JUICE_SAMPLES={{justfile_directory()}}/target/juice-samples \
+        cargo test -p cli --test it juice_shop_ -- --include-ignored
+
+# Stop the lab and forget what was done to it
+juice-stop:
+    docker compose -f examples/juice-shop/compose.yaml down
+
 # The optimized desktop app (dev builds are several times slower per frame)
 run:
     cargo run --profile fast -p penta --bin penta

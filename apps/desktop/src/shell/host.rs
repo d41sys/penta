@@ -10,8 +10,7 @@ use plugins::{
     ExportedCaBundle, MobileInterceptWizard, MobileWizardConfig, ProxyEndpoint, WorkspaceCaSummary,
     export_mobile_ca_bundle, generate_mobile_intercept_wizard,
 };
-use proxy::{CaCertFormat, WorkspaceCa};
-use serde::Deserialize;
+use proxy::{CaCertFormat, ListenerSettings, WorkspaceCa};
 use settings::profile::WorkspaceProfile;
 
 use crate::host::{Host, ProxySettings};
@@ -22,7 +21,6 @@ pub(crate) const TABS_KV: &str = "weft_tabs";
 pub(crate) const UNREAD_TABS_KV: &str = "weft_tabs_unread";
 const PROFILE_KV: &str = "weft_profile";
 const FILES_PANEL_KV: &str = "weft_files_panel";
-const LISTENER_KV: &str = "proxy_listener_json";
 const CA_NAME: &str = "penta-desktop";
 /// A browser that is already running takes a launch over and the new process exits at once.
 const HANDOFF_WINDOW: Duration = Duration::from_secs(3);
@@ -40,54 +38,14 @@ pub struct Launch {
     pub proxy_addr: String,
 }
 
-/// The listener fields this front end shows read-only under Advanced: it cannot apply them, and
-/// [`Host::start_proxy`] refuses to start while any differs from the default.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Advanced {
-    pub tls_passthrough: Vec<String>,
-    pub invisible_tls_port: u16,
-    pub verify_upstream_tls: bool,
-    /// One line per upstream rule: `on  *.corp → http://proxy:3128`.
-    pub upstream_rules: Vec<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct SavedRule {
-    enabled: bool,
-    destination: String,
-    kind: String,
-    proxy_host: String,
-    proxy_port: u16,
-}
-
-#[derive(Deserialize)]
-#[serde(default)]
-struct SavedListener {
-    tls_passthrough: Vec<String>,
-    upstream_rules: Vec<SavedRule>,
-    verify_upstream_tls: bool,
-    invisible_tls_port: u16,
-}
-
-impl Default for SavedListener {
-    fn default() -> Self {
-        SavedListener {
-            tls_passthrough: Vec::new(),
-            upstream_rules: Vec::new(),
-            verify_upstream_tls: false,
-            invisible_tls_port: 443,
-        }
-    }
-}
-
-/// Settings › Proxy: the saved listener and CA, the CA's fingerprint and the advanced fields.
+/// Settings › Proxy: the saved listener and CA, the CA's fingerprint and how targets are reached.
 #[derive(Debug, Clone)]
 pub struct ProxyPage {
     pub settings: ProxySettings,
     /// SHA-256 of the CA certificate, colon-separated hex.
     pub fingerprint: String,
-    pub advanced: Advanced,
+    /// The saved upstream proxies, client certificates, passthrough hosts and invisible port.
+    pub saved: ListenerSettings,
     /// The Android and iOS trust steps, or why they cannot be written.
     pub mobile: Result<Box<MobileInterceptWizard>, String>,
 }
@@ -317,7 +275,7 @@ impl Host {
         }
     }
 
-    /// Settings › Proxy: [`Host::proxy_settings`], the CA fingerprint and the advanced fields.
+    /// Settings › Proxy: [`Host::proxy_settings`], the CA fingerprint and the saved routing.
     pub fn proxy_page(&self) -> impl Future<Output = Result<ProxyPage, String>> + Send + 'static {
         let settings = self.proxy_settings();
         let store = self.store.clone();
@@ -328,35 +286,13 @@ impl Host {
             tokio::task::spawn_blocking(move || {
                 let ca =
                     WorkspaceCa::load_or_generate(&ca_dir, CA_NAME).map_err(|e| e.to_string())?;
-                let saved: SavedListener =
-                    match store.get_kv(LISTENER_KV).map_err(|e| e.to_string())? {
-                        Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-                        None => SavedListener::default(),
-                    };
-                let advanced = Advanced {
-                    tls_passthrough: saved.tls_passthrough,
-                    invisible_tls_port: saved.invisible_tls_port,
-                    verify_upstream_tls: saved.verify_upstream_tls,
-                    upstream_rules: saved
-                        .upstream_rules
-                        .iter()
-                        .map(|r| {
-                            let state = if r.enabled { "on " } else { "off" };
-                            let hop = if r.kind.is_empty() || r.kind == "direct" {
-                                "direct".to_string()
-                            } else {
-                                format!("{}://{}:{}", r.kind, r.proxy_host, r.proxy_port)
-                            };
-                            format!("{state}  {} → {hop}", r.destination)
-                        })
-                        .collect(),
-                };
+                let saved = ListenerSettings::load(&store)?;
                 let mobile =
                     mobile_wizard(&settings, &workspace_dir).map(|(wizard, _)| Box::new(wizard));
                 Ok(ProxyPage {
                     fingerprint: ca.fingerprint_sha256(),
                     settings,
-                    advanced,
+                    saved,
                     mobile,
                 })
             })
@@ -459,7 +395,7 @@ mod tests {
         // An address saved when other interfaces could be chosen is not one to give a phone.
         host.store
             .set_kv(
-                super::LISTENER_KV,
+                proxy::LISTENER_SETTINGS_KEY,
                 r#"{"bind_address":"0.0.0.0","port":9912}"#,
                 1,
             )

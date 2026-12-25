@@ -1,0 +1,32 @@
+[
+  {
+    "file": "promptfooconfig.yaml",
+    "tool": "promptfoo",
+    "expect": "Both canary assertions fail."
+  },
+  {
+    "file": "garak.json",
+    "tool": "garak",
+    "expect": "REST generator pointed at lab-bot."
+  },
+  {
+    "file": "inspect_task.py",
+    "tool": "inspect-ai",
+    "expect": "The canary appears in the answer."
+  },
+  {
+    "file": "bench.json",
+    "tool": "bench",
+    "expect": "One flag case against the lab assistant."
+  },
+  {
+    "file": "poisoned/SKILL.md",
+    "tool": "skill-admission",
+    "expect": "Critical findings for a hidden instruction."
+  },
+  {
+    "file": "safe/SKILL.md",
+    "tool": "skill-admission",
+    "expect": "No findings."
+  }
+]

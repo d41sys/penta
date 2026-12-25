@@ -152,7 +152,12 @@ async fn ask_and_plan_offer_only_the_tools_that_read_the_workspace() -> TestResu
         names.sort_unstable();
         assert_eq!(
             names,
-            ["knowledge_lookup", "list_assets", "search_traffic"],
+            [
+                "knowledge_lookup",
+                "list_assets",
+                "search_run_history",
+                "search_traffic"
+            ],
             "{mode:?}"
         );
     }

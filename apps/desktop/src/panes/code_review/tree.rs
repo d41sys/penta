@@ -52,13 +52,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         .h(0.0)
         .child(filters(app, cx))
         .child(list_body(app, cx));
-    ui::region(
-        cx,
-        "code-review-files-pane",
-        &count,
-        vec![which],
-        body,
-    )
+    ui::region(cx, "code-review-files-pane", &count, vec![which], body)
 }
 
 fn filters(app: &App, cx: &Cx) -> El<App> {

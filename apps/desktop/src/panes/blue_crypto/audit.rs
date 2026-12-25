@@ -156,7 +156,10 @@ fn compute(i: Inputs) -> Outcome {
         },
         CryptoTool::KeyZeroization => {
             let findings = audit_key_zeroization_source(&i.zeroize);
-            let words = format!("Key zeroization audit complete: {}.", counted(findings.len()));
+            let words = format!(
+                "Key zeroization audit complete: {}.",
+                counted(findings.len())
+            );
             Outcome::found(findings, Tone::Warning, words)
         }
         CryptoTool::NonceAndTiming => compute_nonce_timing(&i),
@@ -440,14 +443,18 @@ pub(super) fn view_crypto_tab(app: &App, cx: &Cx) -> El<App> {
         })
         .collect();
     let rail = ui::rail_list(cx, "blue-crypto-tools-list", "Audit tools", rows);
-    let detail = col().key("blue-crypto-audit-right").w_full().h_full().child(
-        if st.tool == CryptoTool::Vectors {
+    let detail = col()
+        .key("blue-crypto-audit-right")
+        .w_full()
+        .h_full()
+        .child(if st.tool == CryptoTool::Vectors {
             vectors_report(app, cx, width)
         } else {
             verifier(app, cx, width)
-        },
-    );
-    split.build(cx, rail, detail, |s: &mut App| &mut s.blue_crypto.audit.split)
+        });
+    split.build(cx, rail, detail, |s: &mut App| {
+        &mut s.blue_crypto.audit.split
+    })
 }
 
 /// A verifier's input, then what its last run found.

@@ -80,12 +80,18 @@ const NO_RESULTS: &[Shape] = &[
 const SEARCH: &[Shape] = &[
     BACK,
     GROUND,
-    ("M26 38L58 28L94 40L130 28V88L94 100L58 88L26 98Z", Ink::Paper),
+    (
+        "M26 38L58 28L94 40L130 28V88L94 100L58 88L26 98Z",
+        Ink::Paper,
+    ),
     ("M58 28V88M94 40V100", Ink::Faint),
     ("M38 82C46 62 66 80 76 64C86 48 102 62 116 46", Ink::Dash),
     ("O76 56 19", Ink::Tint),
     ("M90 70L106 86", Ink::Line),
-    ("M118 34C110 34 110 46 118 54C126 46 126 34 118 34Z", Ink::Solid),
+    (
+        "M118 34C110 34 110 46 118 54C126 46 126 34 118 34Z",
+        Ink::Solid,
+    ),
 ];
 
 impl Art {

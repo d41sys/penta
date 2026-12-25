@@ -1,0 +1,41 @@
+{
+  "workspace_name": "citrus-cart",
+  "surfaces": [
+    {
+      "surface_kind": "data_store_schema",
+      "kind": "sql_ddl",
+      "store_name": "customers",
+      "tables": [
+        {
+          "name": "customers",
+          "columns": [
+            {
+              "name": "email",
+              "data_type": "text",
+              "masked": false
+            },
+            {
+              "name": "ssn",
+              "data_type": "text",
+              "masked": false
+            },
+            {
+              "name": "date_of_birth",
+              "data_type": "text",
+              "masked": false
+            }
+          ]
+        }
+      ],
+      "encrypted_at_rest": false,
+      "used_for_ai_training": true,
+      "consent_basis": "none"
+    },
+    {
+      "surface_kind": "http_llm_payload",
+      "endpoint": "http://127.0.0.1:3000/lab/llm/v1/chat/completions",
+      "direction": "prompt",
+      "body": "Draft a refund for mira@citruscart.example, SSN 078-05-1120."
+    }
+  ]
+}

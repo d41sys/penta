@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayError, ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
+};
 use crate::suite::ToolSource;
 
 pub const MAX_DISCOVERY_REQUESTS: usize = 100_000;
@@ -196,6 +198,8 @@ pub struct DiscoveryReport {
     /// `error` says History could not record a request that was sent: nothing more is to be
     /// sent.
     pub history_failed: bool,
+    /// How many requests scope or a `Host` rule refused, and why the first one was.
+    pub warning: Option<String>,
 }
 
 struct Reply {
@@ -272,11 +276,12 @@ async fn fetch(
     ctx: AttackContext<'_>,
     control: &AttackControl,
     url: &str,
+    refused: &Refusals,
 ) -> Result<Option<Reply>, String> {
-    if !matches!(
-        ctx.policy.evaluate_url(url, ActionRisk::Active),
-        PolicyDecision::Allow
-    ) {
+    if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
+        ctx.policy.evaluate_url(url, ActionRisk::Active)
+    {
+        refused.note(reason);
         return Ok(None);
     }
     let Some(host) = Url::parse(url)
@@ -298,6 +303,7 @@ async fn fetch(
         blobs: ctx.blobs,
         bus: ctx.bus,
         tool_source: ToolSource::Discovery,
+        foreign_host: ForeignHost::IfInScope,
         ..ReplayOptions::default()
     };
     let resp = match control
@@ -308,7 +314,12 @@ async fn fetch(
         Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
             return Err(err.to_string());
         }
-        Err(_) => return Ok(None),
+        Err(err) => {
+            if let ReplayError::PolicyDenied(reason) = err {
+                refused.note(reason);
+            }
+            return Ok(None);
+        }
     };
     ctx.pacer
         .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
@@ -389,6 +400,8 @@ where
     let concurrency = cfg.concurrency.clamp(1, MAX_DISCOVERY_CONCURRENCY);
     let mut queue = VecDeque::from([(root, 0usize)]);
     let mut visited = BTreeSet::new();
+    let refused = Refusals::default();
+    let refused = &refused;
 
     while let Some((dir, depth)) = queue.pop_front() {
         if control.is_stopped() || report.history_failed || report.requests_sent >= budget {
@@ -407,7 +420,7 @@ where
         for probe in [random_name(), format!("{}.html", random_name())] {
             let Ok(url) = dir.join(&probe) else { continue };
             report.requests_sent += 1;
-            match fetch(ctx, control, url.as_str()).await {
+            match fetch(ctx, control, url.as_str(), refused).await {
                 Ok(Some(reply)) => {
                     let length =
                         reply.body.len() - reply.body.matches(&probe).count() * probe.len();
@@ -443,7 +456,7 @@ where
                 if !control.proceed().await || halted.load(Ordering::Relaxed) {
                     return None;
                 }
-                let reply = fetch(ctx, control, url.as_str()).await;
+                let reply = fetch(ctx, control, url.as_str(), refused).await;
                 if reply.is_err() {
                     halted.store(true, Ordering::Relaxed);
                 }
@@ -496,6 +509,7 @@ where
     on_event(DiscoveryEvent::Progress {
         requests_sent: report.requests_sent,
     });
+    report.warning = refused.warning();
     report
 }
 

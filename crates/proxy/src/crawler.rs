@@ -28,9 +28,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+use crate::dial::{self, RouteError};
 use crate::egress::{ProxyPipelineControls, apply_assessment_identity_ua};
 use crate::intruder::AttackControl;
 use crate::suite::{HttpExchange, SiteMapTree, SuiteLogger, ToolSource};
+use crate::upstream::Upstream;
 
 /// Default maximum link traversal depth from seed URLs.
 pub const DEFAULT_CRAWL_MAX_DEPTH: usize = 3;
@@ -281,8 +283,13 @@ impl Crawler {
         self
     }
 
-    /// Execute a bounded read-only crawl starting from `seeds`.
-    pub async fn crawl<I, S>(&self, seeds: I) -> Result<CrawlReport, CrawlError>
+    /// Execute a bounded read-only crawl starting from `seeds`, reaching them the way `upstream`
+    /// says.
+    pub async fn crawl<I, S>(
+        &self,
+        seeds: I,
+        upstream: &Upstream,
+    ) -> Result<CrawlReport, CrawlError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -292,7 +299,14 @@ impl Crawler {
             .map(|s| s.as_ref().trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        crawl_targets(&seed_list, &self.policy, &self.config, &self.options).await
+        crawl_targets(
+            &seed_list,
+            &self.policy,
+            upstream,
+            &self.config,
+            &self.options,
+        )
+        .await
     }
 }
 
@@ -300,6 +314,7 @@ impl Crawler {
 pub async fn crawl_targets(
     seeds: &[String],
     policy: &ScopePolicy,
+    upstream: &Upstream,
     config: &CrawlConfig,
     options: &CrawlOptions,
 ) -> Result<CrawlReport, CrawlError> {
@@ -308,7 +323,7 @@ pub async fn crawl_targets(
     let resolver =
         PinnedResolver::from_system().map_err(|e| CrawlError::ResolverInit(e.to_string()))?;
 
-    let mut state = CrawlState::new(policy, &cfg, options, &resolver);
+    let mut state = CrawlState::new(policy, upstream, &cfg, options, &resolver);
 
     for raw_seed in seeds {
         let trimmed = raw_seed.trim();
@@ -398,6 +413,7 @@ pub async fn crawl_targets(
 
 struct CrawlState<'a> {
     policy: &'a ScopePolicy,
+    upstream: &'a Upstream,
     cfg: &'a CrawlConfig,
     options: &'a CrawlOptions,
     resolver: &'a PinnedResolver,
@@ -422,12 +438,14 @@ struct CrawlState<'a> {
 impl<'a> CrawlState<'a> {
     fn new(
         policy: &'a ScopePolicy,
+        upstream: &'a Upstream,
         cfg: &'a CrawlConfig,
         options: &'a CrawlOptions,
         resolver: &'a PinnedResolver,
     ) -> Self {
         Self {
             policy,
+            upstream,
             cfg,
             options,
             resolver,
@@ -757,13 +775,21 @@ impl<'a> CrawlState<'a> {
             return FetchOutcome::TimedOut;
         }
 
-        let pinned_addrs = match self
-            .resolver
-            .resolve_and_pin(self.policy, &host, port, ActionRisk::Passive)
-            .await
-        {
-            Ok(addrs) => addrs,
-            Err(DnsPinError::ScopeDenied { .. } | DnsPinError::ForbiddenIp { .. }) => {
+        let routed = dial::route(
+            self.policy,
+            self.resolver,
+            None,
+            self.upstream,
+            &host,
+            port,
+            ActionRisk::Passive,
+        )
+        .await;
+        let route = match routed {
+            Ok(route) => route,
+            Err(RouteError::Target(
+                DnsPinError::ScopeDenied { .. } | DnsPinError::ForbiddenIp { .. },
+            )) => {
                 self.record_out_of_scope(current_url.as_str());
                 return FetchOutcome::RedirectBlocked;
             }
@@ -790,13 +816,9 @@ impl<'a> CrawlState<'a> {
             &self.options.identity_rules,
         );
 
-        let resolve_host = host.trim_matches(['[', ']']);
-        let Ok(client) = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .resolve_to_addrs(resolve_host, &pinned_addrs)
-            .build()
+        let Ok(Ok(client)) = route
+            .http_client()
+            .map(|client| client.timeout(timeout).build())
         else {
             return FetchOutcome::Failed;
         };
@@ -2696,11 +2718,14 @@ mod tests {
         );
         let crawler = Crawler::new(policy, CrawlConfig::default());
         let report = crawler
-            .crawl([
-                format!("http://{addr}/api/v1/users"),
-                format!("http://{addr}/api/v1/%2e%2e/admin"),
-                format!("http://{addr}/api/v1/%252e%252e/admin"),
-            ])
+            .crawl(
+                [
+                    format!("http://{addr}/api/v1/users"),
+                    format!("http://{addr}/api/v1/%2e%2e/admin"),
+                    format!("http://{addr}/api/v1/%252e%252e/admin"),
+                ],
+                &Upstream::direct(),
+            )
             .await?;
 
         server.abort();
