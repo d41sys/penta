@@ -94,9 +94,17 @@ struct WsClient {
 
 impl WsClient {
     async fn connect_via_proxy(proxy: SocketAddr, target: SocketAddr) -> std::io::Result<Self> {
+        Self::connect_asking_for(proxy, target, &target.to_string()).await
+    }
+
+    async fn connect_asking_for(
+        proxy: SocketAddr,
+        target: SocketAddr,
+        host: &str,
+    ) -> std::io::Result<Self> {
         let mut stream = TcpStream::connect(proxy).await?;
         let request = format!(
-            "GET http://{target}/chat?room=1 HTTP/1.1\r\nHost: {target}\r\nUpgrade: websocket\r\n\
+            "GET http://{target}/chat?room=1 HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\nCookie: session=abc\r\n\r\n"
         );
@@ -381,6 +389,41 @@ async fn excluded_websocket_path_is_relayed_but_not_recorded() -> TestResult {
     assert_eq!(next_seen(&mut seen).await?, b"hello");
     assert_eq!(client.recv().await?, b"hello");
 
+    assert!(store.list_ws_connections(10)?.is_empty());
+    assert!(store.list_traffic(10)?.is_empty());
+    proxy.shutdown();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+    Ok(())
+}
+
+/// A server in scope can be asked for a site that is not: its frames pass through too.
+#[tokio::test]
+async fn a_websocket_to_a_site_outside_scope_is_neither_held_nor_recorded() -> TestResult {
+    use proxy::{ProxyStartOptions, start_proxy_with_options};
+
+    let (echo_addr, mut seen) = spawn_echo_server().await?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let blob_dir = std::env::temp_dir().join(format!("penta-ws-asked-{nanos}"));
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = start_proxy_with_options(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![echo_addr.to_string()], vec![], true),
+        store.clone(),
+        BlobStore::open(&blob_dir)?,
+        EventBus::new(),
+        "ws-asked",
+        ProxyStartOptions::default().with_passthrough_out_of_scope(true),
+    )
+    .await?;
+    proxy.ws.set_intercept(WsDirection::ClientToServer, true);
+
+    let mut client = WsClient::connect_asking_for(proxy.addr, echo_addr, "other.example").await?;
+    client.send(0x1, b"hello").await?;
+    assert_eq!(next_seen(&mut seen).await?, b"hello");
+    assert_eq!(client.recv().await?, b"hello");
     assert!(store.list_ws_connections(10)?.is_empty());
     assert!(store.list_traffic(10)?.is_empty());
     proxy.shutdown();

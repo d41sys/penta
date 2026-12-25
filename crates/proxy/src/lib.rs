@@ -9,6 +9,7 @@ pub mod api_audit;
 pub mod api_import;
 pub mod api_map;
 pub mod api_scan;
+mod asked_host;
 pub mod audit_config;
 pub mod authz;
 pub mod browser;
@@ -96,6 +97,7 @@ use tokio_rustls::TlsAcceptor;
 
 use relay::{ProxyBody, full};
 
+use crate::asked_host::AskedHosts;
 use crate::in_flight::{ExchangeStart, InFlightSlot};
 
 pub use abuse_control::{
@@ -920,6 +922,39 @@ async fn forward_http_exchange(
     let host_port = format!("{host}:{port}");
     let initial_policy = state.scope_snapshot();
     let pipeline = state.pipeline_snapshot();
+    let mut req_headers = capture_headers(req.headers());
+    let from_crawler = req_headers
+        .get_all(CRAWLER_TOOL_HEADER)
+        .any(|v| v == CRAWLER_TOKEN.as_str());
+    req_headers.remove(CRAWLER_TOOL_HEADER);
+    asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
+    let asked_hosts = |headers: &HeaderList| {
+        AskedHosts::of(headers, &host, port)
+            .map_err(|reason| error_response(StatusCode::BAD_REQUEST, &reason))
+    };
+    let asked = match asked_hosts(&req_headers) {
+        Ok(asked) => asked,
+        Err(refusal) => return refusal,
+    };
+    if let Err(reason) = asked.check(
+        &initial_policy,
+        &pipeline,
+        state.passthrough_out_of_scope,
+        &method_str,
+        &path_and_query,
+    ) {
+        return denied_response(&reason);
+    }
+    // What scope leaves out goes through as it is: no rules, no hooks and never held.
+    let passes_through = |asked: &AskedHosts, policy: &ScopePolicy| {
+        state.passthrough_out_of_scope && asked.any_outside(policy)
+    };
+    let untouched = passes_through(&asked, &initial_policy);
+    let rewrite = if untouched {
+        RewriteEngine::new()
+    } else {
+        state.rewrite.clone()
+    };
     // A CONNECT already chose MITM for this host; only plain HTTP is routed here.
     if state.passthrough_out_of_scope && mitm_host.is_none() && !initial_policy.in_scope(&host_port)
     {
@@ -965,11 +1000,14 @@ async fn forward_http_exchange(
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
     if is_ws_upgrade {
+        if !asked.is_empty() {
+            route = route.without_identity();
+        }
         return handle_websocket_upgrade(
             &mut req,
             state,
             route,
-            &host_port,
+            (&host_port, &asked),
             &path_and_query,
             upstream_tls,
         )
@@ -982,21 +1020,6 @@ async fn forward_http_exchange(
     };
     pipeline.pace_egress(&host_port).await;
 
-    let mut req_headers = capture_headers(req.headers());
-    let from_crawler = req_headers
-        .get_all(CRAWLER_TOOL_HEADER)
-        .any(|v| v == CRAWLER_TOKEN.as_str());
-    req_headers.remove(CRAWLER_TOOL_HEADER);
-    // An HTTP/2 client names the site in `:authority`. One that asks this server for another
-    // host is written as the `Host` line it stands for, or History would show this host's page.
-    if !req_headers.contains("host")
-        && let Some(authority) = req.uri().authority()
-    {
-        let named = HeaderList::from_iter([("host", authority.as_str())]);
-        if !asks_for_host(&named, &host, port) {
-            req_headers.push("host", authority.as_str());
-        }
-    }
     let (parts, body) = req.into_parts();
     let mut req_bytes =
         match read_incoming_body_bounded(&parts.headers, body, MAX_ACCEPTED_BODY_BYTES).await {
@@ -1018,13 +1041,15 @@ async fn forward_http_exchange(
     // 1. Request-phase compiled rewrite rules. "Only in-scope items" is decided once per
     // exchange, on the URL the client asked for, and only a declared scope counts: an empty
     // one would otherwise let such a rule (an injected token, say) reach every host.
-    let rewrite_in_scope = initial_policy.url_in_declared_scope(&format!(
-        "{}://{host_port}{path_and_query}",
-        if upstream_tls { "https" } else { "http" }
-    ));
+    let scheme_str = if upstream_tls { "https" } else { "http" };
+    let rewrite_in_scope = initial_policy
+        .url_in_declared_scope(&format!("{scheme_str}://{host_port}{path_and_query}"))
+        && asked.all_urls(scheme_str, &path_and_query, |url| {
+            initial_policy.url_in_declared_scope(url)
+        });
     // A body rule reads the plain bytes, so a compressed request is unpacked for it.
     if req_headers.contains("content-encoding")
-        && state.rewrite.request_body_rule_applies(
+        && rewrite.request_body_rule_applies(
             &method_str,
             &host_port,
             &path_and_query,
@@ -1038,7 +1063,7 @@ async fn forward_http_exchange(
             format!("{host_port}{path_and_query}: request body rules skipped, the body could not be decoded"),
         );
     }
-    let req_trace = state.rewrite.apply_request(
+    let req_trace = rewrite.apply_request(
         &mut method_str,
         &host_port,
         &mut path_and_query,
@@ -1054,9 +1079,20 @@ async fn forward_http_exchange(
         return error_response(StatusCode::BAD_REQUEST, &err);
     }
 
+    // Rules may have changed the `Host` line. What is saved for this host, its session cookies
+    // and identity, is not for another one.
+    let asked = match asked_hosts(&req_headers) {
+        Ok(asked) => asked,
+        Err(refusal) => return refusal,
+    };
+    let pipeline = if asked.is_empty() {
+        pipeline
+    } else {
+        Arc::new(pipeline.for_another_host(!passes_through(&asked, &initial_policy)))
+    };
+
     // 2. Pipeline request controls: AssessmentIdentity UA, SessionJar cookies, and request hooks.
     // They run before the breakpoint, so the operator sees and forwards exactly what goes upstream.
-    let scheme_str = if upstream_tls { "https" } else { "http" };
     let mut hook_req = HookHttpRequest {
         method: method_str.clone(),
         host: host_port.clone(),
@@ -1078,11 +1114,26 @@ async fn forward_http_exchange(
     req_headers = hook_req.headers;
     req_bytes = hook_req.body;
 
+    // Hooks may have changed it again.
+    let asked = match asked_hosts(&req_headers) {
+        Ok(asked) => asked,
+        Err(refusal) => return refusal,
+    };
+    let never_held = from_crawler || passes_through(&asked, &initial_policy);
+    let rewrite_in_scope = rewrite_in_scope
+        && asked.all_urls(scheme_str, &path_and_query, |url| {
+            initial_policy.url_in_declared_scope(url)
+        });
+    let url_in_scope = initial_policy
+        .url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"))
+        && asked.all_urls(scheme_str, &path_and_query, |url| {
+            initial_policy.url_in_scope(url)
+        });
+
     // The exchange is in History from here on: pending while held at Intercept and in flight.
     // Host-level scope already let this request through; path/protocol rules decide whether
     // it is recorded when out-of-scope traffic is passed through unrecorded.
-    let record_this = !state.passthrough_out_of_scope
-        || initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
+    let record_this = !state.passthrough_out_of_scope || url_in_scope;
     let traffic_tool = if from_crawler {
         TrafficTool::Crawler
     } else {
@@ -1111,11 +1162,11 @@ async fn forward_http_exchange(
         );
     }
 
-    // 2a. Request-phase interactive intercept breakpoint (never for Penta's own crawler)
+    // 2a. Request-phase interactive intercept breakpoint (never for Penta's own crawler, nor
+    // for what passes through)
     // URL-level scope, so path/protocol rules also decide "only in-scope" intercept rules.
-    let intercept_in_scope =
-        initial_policy.url_in_scope(&format!("{scheme_str}://{host_port}{path_and_query}"));
-    let request_resolution = if from_crawler {
+    let intercept_in_scope = url_in_scope;
+    let request_resolution = if never_held {
         None
     } else {
         state
@@ -1198,6 +1249,19 @@ async fn forward_http_exchange(
             return denied_response(&reason);
         }
     }
+    let asked = match asked_hosts(&req_headers) {
+        Ok(asked) => asked,
+        Err(refusal) => return refusal,
+    };
+    if let Err(reason) = asked.check(
+        &policy,
+        &pipeline,
+        state.passthrough_out_of_scope,
+        &method_str,
+        &path_and_query,
+    ) {
+        return denied_response(&reason);
+    }
     // A scope or upstream setting changed while the request was held applies to this send.
     let current = state.upstream_snapshot();
     if !Arc::ptr_eq(&initial_policy, &policy) || !Arc::ptr_eq(&upstream, &current) {
@@ -1216,9 +1280,21 @@ async fn forward_http_exchange(
             Err(err) => return denied_response(&err.to_string()),
         };
     }
+    if !asked.is_empty() {
+        route = route.without_identity();
+    }
     drop(initial_policy);
 
     // 2b. Zero-Leak Agent Vault Proxy boundary credential injection (live MITM traffic)
+    // A secret is for the host connected to, so a request for another one gets none.
+    if state.vault_broker.is_some()
+        && !asked.is_empty()
+        && group_send::holds_handle(&full_target_url, &req_headers, &req_bytes)
+    {
+        return denied_response(&format!(
+            "the Host header asks for another host than {host_port}, and vault secrets go only to the host they are sent to"
+        ));
+    }
     let vault_injected = if let Some(ref broker) = state.vault_broker {
         match broker.inject_http_request(
             "mitm-proxy",
@@ -1292,10 +1368,12 @@ async fn forward_http_exchange(
     };
 
     let wire_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(parts.method);
-    // An HTTP/2 client names the target in `:authority`; HTTP/1 falls back to `host:port`.
+    // An HTTP/2 client names the target in `:authority`; HTTP/1 falls back to `host:port`. One
+    // that names another host was judged as a `Host` line, and is not used if that is gone.
     let authority = parts
         .uri
         .authority()
+        .filter(|a| replay::names_host(a.as_str(), &host, port))
         .map_or_else(|| host_port.clone(), |a| a.as_str().to_string());
 
     // HTTPS upstreams are offered h2 and http/1.1 and spoken to in what they pick; plain HTTP
@@ -1427,7 +1505,7 @@ async fn forward_http_exchange(
         }
         status_code = head.status_code;
         let mut resp_headers = head.headers;
-        let resp_trace = state.rewrite.apply_response(
+        let resp_trace = rewrite.apply_response(
             &method_str,
             &host_port,
             &path_and_query,
@@ -1445,7 +1523,7 @@ async fn forward_http_exchange(
             strip_connection_specific(&mut client_headers);
         }
         let mut notes = Vec::new();
-        if state.rewrite.response_body_rule_applies(
+        if rewrite.response_body_rule_applies(
             &method_str,
             &host_port,
             &path_and_query,
@@ -1469,7 +1547,7 @@ async fn forward_http_exchange(
                 body: &req_bytes,
             }),
         };
-        if !from_crawler
+        if !never_held
             && state.intercept.will_hold(
                 InterceptPhase::Response,
                 &held,
@@ -1601,14 +1679,14 @@ async fn forward_http_exchange(
         }),
     };
     if resp_headers.contains("content-encoding")
-        && ((!from_crawler
+        && ((!never_held
             && state.intercept.will_hold(
                 InterceptPhase::Response,
                 &response_exchange,
                 Some(status_code),
                 &resp_headers,
             ))
-            || state.rewrite.response_body_rule_applies(
+            || rewrite.response_body_rule_applies(
                 &method_str,
                 &host_port,
                 &path_and_query,
@@ -1651,7 +1729,7 @@ async fn forward_http_exchange(
     resp_bytes = hook_resp.body;
 
     // 3. Response-phase compiled rewrite rules
-    let resp_trace = state.rewrite.apply_response(
+    let resp_trace = rewrite.apply_response(
         &method_str,
         &host_port,
         &path_and_query,
@@ -1664,7 +1742,7 @@ async fn forward_http_exchange(
     edited |= !resp_trace.is_empty();
 
     // 4. Response-phase interactive intercept breakpoint
-    let response_resolution = if from_crawler {
+    let response_resolution = if never_held {
         None
     } else {
         state
@@ -1779,7 +1857,7 @@ async fn handle_websocket_upgrade(
     req: &mut Request<Incoming>,
     state: Arc<ProxyState>,
     route: dial::Route,
-    host_port: &str,
+    (host_port, asked): (&str, &AskedHosts),
     path_and_query: &str,
     upstream_tls: bool,
 ) -> Response<ProxyBody> {
@@ -1823,7 +1901,7 @@ async fn handle_websocket_upgrade(
             tls.stream,
             raw_handshake,
             state,
-            (host_port, TrafficScheme::Https, tls.cert_error),
+            (host_port, asked, TrafficScheme::Https, tls.cert_error),
             path_and_query,
             req_headers,
         )
@@ -1834,7 +1912,7 @@ async fn handle_websocket_upgrade(
             tcp,
             raw_handshake,
             state,
-            (host_port, TrafficScheme::Http, None),
+            (host_port, asked, TrafficScheme::Http, None),
             path_and_query,
             req_headers,
         )
@@ -1847,7 +1925,7 @@ async fn complete_ws_tunnel<S>(
     mut upstream: S,
     raw_handshake: String,
     state: Arc<ProxyState>,
-    (host_port, scheme, cert_error): (&str, TrafficScheme, Option<String>),
+    (host_port, asked, scheme, cert_error): (&str, &AskedHosts, TrafficScheme, Option<String>),
     path_and_query: &str,
     req_headers: HeaderList,
 ) -> Response<ProxyBody>
@@ -1911,8 +1989,12 @@ where
     let ws_url = format!("{ws_scheme}://{host_port}{path_and_query}");
     // Same rule as plain HTTP: when out-of-scope traffic passes through unrecorded, path and
     // protocol scope rules decide whether this connection and its frames are recorded.
-    let record_this =
-        !state.passthrough_out_of_scope || state.scope_snapshot().url_in_scope(&ws_url);
+    let in_scope = |judge: fn(&ScopePolicy, &str) -> bool| {
+        let policy = state.scope_snapshot();
+        judge(&policy, &ws_url)
+            && asked.all_urls(ws_scheme, path_and_query, |url| judge(&policy, url))
+    };
+    let record_this = !state.passthrough_out_of_scope || in_scope(ScopePolicy::url_in_scope);
     let traffic_id = if record_this {
         state
             .store
@@ -1950,12 +2032,19 @@ where
     if status_num == 101 {
         let on_upgrade = hyper::upgrade::on(req);
         // For WebSocket rules marked "only in-scope items": a declared scope only.
-        let in_scope = state.scope_snapshot().url_in_declared_scope(&ws_url);
+        let in_scope = in_scope(ScopePolicy::url_in_declared_scope);
+        // Frames that pass through are not held or changed either.
+        let control =
+            if state.passthrough_out_of_scope && asked.any_outside(&state.scope_snapshot()) {
+                WsInterceptController::new(state.bus.clone())
+            } else {
+                state.ws.clone()
+            };
         let relay = WsRelayContext {
             store: state.store.clone(),
             blobs: state.blobs.clone(),
             bus: state.bus.clone(),
-            control: state.ws.clone(),
+            control,
             traffic_id,
             url: ws_url,
             request_headers_json: req_headers.to_json(),
