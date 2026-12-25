@@ -195,6 +195,44 @@ async fn a_host_outside_scope_is_treated_as_if_it_were_connected_to() -> TestRes
     Ok(())
 }
 
+/// A response too large to be read whole takes its own way through; scope decides there too.
+#[tokio::test]
+async fn an_out_of_scope_host_is_passed_through_untouched_whatever_the_size() -> TestResult {
+    const HUGE: usize = 33 * 1024 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = format!("HTTP/1.1 201 Created\r\nContent-Length: {HUGE}\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&vec![b'a'; HUGE]).await;
+        }
+    });
+    let lab = Lab::start(
+        "huge",
+        &[&addr.to_string()],
+        true,
+        ProxyStartOptions::default(),
+    )
+    .await?;
+    lab.proxy
+        .rewrite
+        .upsert_rule(mark(RewritePhase::Response, false, "rewritten"))?;
+    for (host, touched) in [("other.example", false), (&*addr.to_string(), true)] {
+        let mut client = TcpStream::connect(lab.proxy.addr).await?;
+        let head = format!("GET http://{addr}/{host} HTTP/1.1\r\nHost: {host}\r\n{CLOSE}\r\n");
+        client.write_all(head.as_bytes()).await?;
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await?;
+        assert!(answer.len() > HUGE, "{}", answer.len());
+        let head = String::from_utf8_lossy(&answer[..512]);
+        assert_eq!(head.contains("rewritten"), touched, "{head}");
+        assert_eq!(lab.row(&format!("/{host}"))?.is_some(), touched);
+    }
+    Ok(())
+}
+
 /// Sets a header to `value` in every message of `phase`.
 fn mark(phase: RewritePhase, in_scope_only: bool, value: &str) -> RewriteRule {
     RewriteRule {

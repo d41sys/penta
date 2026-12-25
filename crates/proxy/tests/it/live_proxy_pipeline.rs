@@ -771,7 +771,7 @@ async fn an_endless_event_stream_passes_through_is_recorded_in_bounds_and_stops(
     assert_eq!(row.state, TrafficState::Complete);
     assert_eq!(
         row.state_reason,
-        "event stream: what arrived later is not recorded"
+        "response body cut in History: event stream: what arrived later is not recorded"
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(100), client.read(&mut [0; 16]))

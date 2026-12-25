@@ -3405,6 +3405,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
+            let mut events = bus.subscribe();
             let policy = scope_policy(&manifest, &store)?;
             let recording = recording_notes::watch(store.clone());
             let watched = store.clone();
@@ -3424,7 +3425,43 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             .map_err(|e| e.to_string())?;
             println!("Penta MITM Proxy listening on http://{}", running.addr);
             println!("Press Ctrl+C to stop.");
+            // Why there is no traffic, said once for each host.
+            let reporting = tokio::spawn(async move {
+                let mut told = std::collections::HashSet::new();
+                loop {
+                    match events.recv().await {
+                        Ok(event) if event.payload.get("tls_refused").is_some() => {
+                            let host = format!(
+                                "{}:{}",
+                                event.payload["host"].as_str().unwrap_or_default(),
+                                event.payload["port"]
+                            );
+                            if told.insert(host.clone()) {
+                                println!(
+                                    "{}. Nothing from it is recorded: trust the CA (http://{} \
+                                     through the proxy), or add {host} to the TLS pass-through \
+                                     hosts.",
+                                    event.summary,
+                                    proxy::ca::CA_DOWNLOAD_HOST
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Ok(_) | Err(_) => {}
+                    }
+                }
+            });
             let serving = until_stopped().await;
+            reporting.abort();
+            for refusal in running.tls_refusals() {
+                println!(
+                    "{} refused Penta's certificate for {} {} time(s) ({})",
+                    refusal.client,
+                    refusal.passthrough_pattern(),
+                    refusal.count,
+                    refusal.reason
+                );
+            }
             running.shutdown();
             drop(serving);
             recording.abort();

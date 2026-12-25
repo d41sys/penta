@@ -33,6 +33,7 @@ mod sessions;
 mod target;
 pub(crate) mod trust;
 mod upstream;
+pub(crate) use upstream::keep_encrypted;
 mod workbench;
 mod workspace_page;
 

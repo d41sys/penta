@@ -1,4 +1,9 @@
 {
+  "history.refused.leave": "Leave encrypted",
+  "history.refused.once": "{host} refused Penta's certificate once",
+  "history.refused.times": "{host} refused Penta's certificate, {n} times",
+  "history.refused.trust": "Trust the CA",
+  "history.refused.why": "{client} sent {reason}, so nothing from it can be recorded.",
   "history.unread": "{count} could not be read",
   "agent.unreadable_body": "Penta cannot tell what this body does.",
   "settings.default_session": "Default session",

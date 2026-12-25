@@ -787,12 +787,23 @@ impl ProxyPipelineControls {
             hook.on_response(resp)?;
         }
         validate_hook_response(resp)?;
+        self.learn_cookies(origin_host, &resp.headers, now_ms);
+        Ok(())
+    }
+
+    /// Whether a hook reads or changes response bodies, so they must be read whole first.
+    #[must_use]
+    pub(crate) fn reads_responses(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.handles_responses())
+    }
+
+    /// Put the response's `Set-Cookie` lines in the session jar, when it learns them.
+    pub(crate) fn learn_cookies(&self, origin_host: &str, headers: &HeaderList, now_ms: i64) {
         if self.learn_session_cookies
             && let Some(jar) = &self.session_jar
         {
-            jar.ingest_set_cookie_headers(origin_host, &resp.headers, now_ms);
+            jar.ingest_set_cookie_headers(origin_host, headers, now_ms);
         }
-        Ok(())
     }
 
     /// Resolve and pin a proxy of the upstream rules, enforcing the saved-proxy address rule and

@@ -781,12 +781,12 @@ pub(crate) async fn replay_once(
                     .map_err(ReplayError::Transport)?
                     .bytes
                 } else {
-                    let (resp_parts, resp_body) = upstream_resp.into_parts();
+                    let (resp_parts, mut resp_body) = upstream_resp.into_parts();
                     match tokio::time::timeout(
                         REPLAY_REQUEST_TIMEOUT,
                         crate::read_incoming_body_bounded(
                             &resp_parts.headers,
-                            resp_body,
+                            &mut resp_body,
                             domain::blobs::MAX_BODY_BYTES,
                         ),
                     )

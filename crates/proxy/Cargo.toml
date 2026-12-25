@@ -15,6 +15,7 @@ brotli = { version = "8", default-features = false, features = ["std"] }
 brotli-decompressor.workspace = true
 bytes.workspace = true
 flate2.workspace = true
+h2 = "0.4"
 hex.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

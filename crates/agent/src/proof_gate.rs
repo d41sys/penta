@@ -659,7 +659,7 @@ fn control_mismatch(
     let Some(row) = ctx.store.get_traffic_by_id(id)? else {
         return Ok(Some("History has no exchange with that id".into()));
     };
-    if row.state != TrafficState::Complete || row.status_code == 0 {
+    if row.state != TrafficState::Complete || row.status_code == 0 || row.response_body_cut() {
         return Ok(Some("it got no complete answer".into()));
     }
     let headers = HeaderList::from_json(&row.request_headers_json)?;
@@ -1176,6 +1176,43 @@ mod tests {
             request_headers_json: headers.to_json(),
             ..traffic()
         }
+    }
+
+    /// A control shows that something does not happen, which part of an answer cannot.
+    #[tokio::test]
+    async fn a_cut_answer_is_not_a_control() -> TestResult {
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let dir = scratch_dir()?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let evidence = Some(store.record_traffic(&traffic())?);
+        let url = |q: &str| format!("http://{addr}/search?q={q}");
+        let attack = json!({ "method": "GET", "url": url("x") });
+        let control = json!({ "method": "GET", "url": url("harmless") });
+        let mut row = sent("GET", &[]);
+        row.path = "/search?q=harmless".to_string();
+        for (reason, taken) in [
+            (String::new(), true),
+            (
+                format!("{}: the first 5 bytes are kept", domain::CAPTURE_CUT_REASON),
+                false,
+            ),
+        ] {
+            row.state_reason = reason;
+            let refusal = control_refusal(
+                &store,
+                &blobs,
+                addr,
+                &attack,
+                &control,
+                &(row.clone(), ""),
+                evidence,
+            )
+            .await?;
+            assert_eq!(refusal.is_none(), taken, "{refusal:?}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

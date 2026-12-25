@@ -103,8 +103,8 @@ impl<'a> PageScriptSource<'a> {
         else {
             return Ok(None);
         };
-        // A reason on a complete row says its body is not what was received.
-        if row.state != TrafficState::Complete || !row.state_reason.is_empty() {
+        // Part of a script is not the script; what else a row says does not matter.
+        if row.state != TrafficState::Complete || row.response_body_cut() {
             return Ok(None);
         }
         let Some(hash) = &row.response_blob_hash else {
@@ -189,6 +189,46 @@ mod tests {
                 .collect(),
             refused: refused.iter().map(|url| (*url).to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn a_script_whose_row_has_a_note_runs_and_part_of_one_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("penta-script-note-{}", std::process::id()));
+        let blobs = BlobStore::open(&dir)?;
+        let store = WorkspaceStore::open_in_memory()?;
+        let policy = ScopePolicy::new(vec!["a.test".to_string()], vec![], true);
+        for (path, reason, runs) in [
+            (
+                "/twice.js",
+                "sent twice: the first attempt failed: gone",
+                true,
+            ),
+            ("/cut.js", domain::CAPTURE_CUT_REASON, false),
+        ] {
+            store.record_traffic(&domain::TrafficRecord {
+                method: "GET".to_string(),
+                host: "a.test".to_string(),
+                path: path.to_string(),
+                scheme: domain::store::TrafficScheme::Https,
+                tool: domain::TrafficTool::Proxy,
+                status_code: 200,
+                request_headers_json: "[]".to_string(),
+                response_headers_json: r#"[["content-type","text/javascript"]]"#.to_string(),
+                response_blob_hash: Some(blobs.put(b"run()", &domain::blobs::pin())?),
+                state_reason: reason.to_string(),
+                ..domain::TrafficRecord::default()
+            })?;
+            let history = ScriptHistory {
+                store: &store,
+                blobs: &blobs,
+            };
+            let source = PageScriptSource::new(history, &policy);
+            let script = source.script(&format!("https://a.test{path}"))?;
+            assert_eq!(script.is_some(), runs, "{path}");
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]

@@ -196,6 +196,9 @@ fn raw_item(store: &WorkspaceStore, blobs: &BlobStore, id: i64) -> Result<Vec<u8
             &r.response_headers_json,
             &body(r.response_blob_hash.as_deref())?,
         ));
+        if r.response_body_cut() {
+            out.extend(format!("\n\n[{}]", r.state_reason).bytes());
+        }
     }
     Ok(out)
 }

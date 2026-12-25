@@ -344,7 +344,10 @@ async fn a_body_cut_by_the_server_is_an_error_not_an_empty_answer() -> TestResul
         b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
     )
     .await?;
-    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    // Passed on as it came: short of the length it named, so the browser sees it broke.
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("content-length: 100\r\n"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\npartial"), "{answer}");
     Ok(())
 }
 
@@ -376,12 +379,9 @@ async fn a_cut_script_is_an_error_that_search_counts_as_unread() -> TestResult {
     )
     .await?;
     let head = answer.to_ascii_lowercase();
-    assert!(head.starts_with("http/1.1 502"), "{answer}");
+    assert!(head.starts_with("http/1.1 200"), "{answer}");
     assert!(head.contains("set-cookie: awsalb=1"), "{answer}");
-    assert!(
-        !head.contains("max-age") && !head.contains("etag"),
-        "{answer}"
-    );
+    assert!(head.contains("content-length: 50000"), "{answer}");
     for negate in [false, true] {
         let filter = TrafficQueryFilter {
             search: Some(TrafficSearch {

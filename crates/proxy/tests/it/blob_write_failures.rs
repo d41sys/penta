@@ -620,7 +620,7 @@ async fn content_discovery_goes_on_past_a_file_too_large_to_store() -> TestResul
 }
 
 #[tokio::test]
-async fn capture_says_a_body_over_its_limit_was_not_stored() -> TestResult {
+async fn capture_keeps_the_start_of_a_body_over_its_limit_and_says_it_is_cut() -> TestResult {
     let lab = file_lab("overcapture", 64).await?;
     let proxy = start_proxy(
         ProxyConfig {
@@ -650,8 +650,13 @@ async fn capture_says_a_body_over_its_limit_was_not_stored() -> TestResult {
     assert!(response.ends_with(&[b'a'; 64]));
     let row = lab.store.list_traffic(10)?.pop().ok_or("no history row")?;
     assert_eq!(row.state, TrafficState::Complete);
-    assert!(row.response_blob_hash.is_none());
-    assert!(row.state_reason.contains(UNSTORED), "{}", row.state_reason);
+    let kept = row.response_blob_hash.ok_or("no part kept")?;
+    assert_eq!(lab.blobs.get(&kept)?, [b'a'; 16]);
+    assert!(
+        row.state_reason.contains(domain::CAPTURE_CUT_REASON),
+        "{}",
+        row.state_reason
+    );
     proxy.shutdown();
     Ok(())
 }
