@@ -212,12 +212,11 @@ pub fn grid_on<S: 'static, R: Clone + Eq + Hash + 'static>(
         grid = grid.active_descendant(format!("{row_key}{id}"));
     }
     // The fades lie over the grid, the top one under its sticky head.
-    col().w_full().h_full().child(grid).children(ui::fades_over(
-        cx,
-        key,
-        surface,
-        row_h,
-    ))
+    col()
+        .w_full()
+        .h_full()
+        .child(grid)
+        .children(ui::fades_over(cx, key, surface, row_h))
 }
 
 /// The keys of a grid: the arrows, Page Up and Down, Home and End move the choice, Space acts

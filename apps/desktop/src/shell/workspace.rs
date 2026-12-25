@@ -322,10 +322,7 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .on_press(move |s: &mut App, _| s.shell.chrome.gate_kind = k)
                     .build(cx)
                     // Room for the chosen one's heavier words, so choosing moves none.
-                    .min_w(
-                        (ui::text_w(Tokens::of(t).text.label.size, words) * 1.08).ceil()
-                            + 2.0 * space::MD,
-                    )
+                    .pad_xy(space::MD + space::XXS, 0.0)
                     .selected(k == kind)
                     .tooltip(words),
             );

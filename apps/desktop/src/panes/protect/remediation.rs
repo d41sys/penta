@@ -103,7 +103,12 @@ pub(super) fn view_remediation(app: &App, cx: &Cx) -> El<App> {
         .key("protect-rem-master")
         .w_full()
         .h_full()
-        .child(ui::rail_list(cx, "protect-rem-list", "Weakness classes", rows));
+        .child(ui::rail_list(
+            cx,
+            "protect-rem-list",
+            "Weakness classes",
+            rows,
+        ));
 
     let refs = if rem.standard_refs.is_empty() {
         "No standard reference".to_string()

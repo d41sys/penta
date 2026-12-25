@@ -81,6 +81,9 @@ settle
 press privacy-window:list:2
 tick 100
 settle
+key Escape
+tick 100
+settle
 == scan-again
 press privacy-scan
 tick 300

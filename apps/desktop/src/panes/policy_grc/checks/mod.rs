@@ -508,7 +508,7 @@ pub fn header_tools(app: &App, cx: &Cx, tools: ui::HeaderTools<App>) -> ui::Head
 }
 
 /// Under this pane width the four checks are a menu in the header.
-const VIEWS_FOLD_UNDER: f32 = 1200.0;
+const VIEWS_FOLD_UNDER: f32 = 1500.0;
 
 /// The Checks tab: the chosen check.
 pub fn view(app: &App, cx: &Cx) -> El<App> {

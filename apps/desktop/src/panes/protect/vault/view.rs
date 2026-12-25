@@ -234,9 +234,12 @@ fn unlocked(app: &App, cx: &Cx) -> El<App> {
         .h_full()
         .child(ui::rail_list(cx, "protect-vault-table", "Secrets", rows));
     split
-        .build(cx, rail, secret_part(app, cx, detail_w).grow(1.0).h(0.0), |s: &mut App| {
-            s.protect.splits.at("protect-vault-body-split")
-        })
+        .build(
+            cx,
+            rail,
+            secret_part(app, cx, detail_w).grow(1.0).h(0.0),
+            |s: &mut App| s.protect.splits.at("protect-vault-body-split"),
+        )
         .w_full()
         .grow(1.0)
         .h(0.0)
@@ -466,8 +469,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(cx),
         );
     let note = st.shown.is_some().then(|| {
-        ui::text::label(t, "A shown value hides again by itself")
-            .color(t.colors.text_muted)
+        ui::text::label(t, "A shown value hides again by itself").color(t.colors.text_muted)
     });
     let body = col()
         .key("protect-vault-policy-scroll-body")

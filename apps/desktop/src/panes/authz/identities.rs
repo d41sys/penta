@@ -115,9 +115,12 @@ pub(super) fn tab(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
         (width, height),
     );
     let detail_w = split.layout().second.0;
-    let body = split.build(cx, list(app, cx), editor(app, cx, detail_w), |s| {
-        &mut s.authz.split_identities
-    });
+    let body = split.build(
+        cx,
+        list(app, cx),
+        editor(app, cx, detail_w).w_full().h_full(),
+        |s| &mut s.authz.split_identities,
+    );
     root.child(body.w_full().grow(1.0).h(0.0))
         .child(save_bar(app, cx))
 }

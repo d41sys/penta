@@ -202,11 +202,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// Open a capture, paste one, and the stored WebSocket connections.
-pub fn header_tools(
-    app: &App,
-    _cx: &Cx,
-    mut tools: ui::HeaderTools<App>,
-) -> ui::HeaderTools<App> {
+pub fn header_tools(app: &App, _cx: &Cx, mut tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
     let st = &app.dynamic_re.protocols;
     if let Some(a) = &st.analysis
         && !a.messages.is_empty()

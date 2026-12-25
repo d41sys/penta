@@ -457,12 +457,20 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     match st.tab {
         ToolsTab::Plugins => refresh(plugins::header_tools(app, cx, tools)),
         ToolsTab::CustomTools => tools
-            .tool("tools-ct-new", "New tool", Builtin::Plus, false, |app, _| {
-                app.tools.reset_custom_tool_editor()
-            })
-            .tool("tools-ct-dryrun", "Dry run", Builtin::Eye, false, |app, _| {
-                custom::run_custom_tool_dry_run(app)
-            })
+            .tool(
+                "tools-ct-new",
+                "New tool",
+                Builtin::Plus,
+                false,
+                |app, _| app.tools.reset_custom_tool_editor(),
+            )
+            .tool(
+                "tools-ct-dryrun",
+                "Dry run",
+                Builtin::Eye,
+                false,
+                |app, _| custom::run_custom_tool_dry_run(app),
+            )
             .tool(
                 "tools-ct-exec",
                 if st.ct_exec_busy {

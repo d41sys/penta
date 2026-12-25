@@ -212,7 +212,9 @@ pub(super) fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "blue-crypto-tt-idle",
             "No exercise running",
-            Some("Choose a scenario, then start. Each inject asks for a decision and a rationale, and the score follows the NIST SP 800-61r3 phases."),
+            Some(
+                "Choose a scenario, then start. Each inject asks for a decision and a rationale, and the score follows the NIST SP 800-61r3 phases.",
+            ),
             None,
         );
     }
@@ -231,141 +233,141 @@ pub(super) fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
         ));
     }
     if let Some(session) = &st.session {
-            let scenario = session.scenario();
-            let total = scenario.injects.len();
-            let done = session.evaluations().len().min(total);
-            body = body
-                .child(detail(
-                    cx,
-                    "blue-crypto-tt-scenario-detail",
-                    &scenario.title,
-                    &[("", &scenario.summary)],
-                ))
-                .child(summary(
-                    cx,
-                    "blue-crypto-tt-scenario-facts",
-                    [
-                        (
-                            "Difficulty",
-                            ui::text::capitalize(scenario.difficulty.as_str()),
-                            Tone::Neutral,
-                        ),
-                        ("Inject", format!("{done} of {total}"), Tone::Neutral),
-                        (
-                            "Techniques",
-                            scenario.attack_techniques.join(", "),
-                            Tone::Neutral,
-                        ),
-                    ],
-                ));
-            match session.current_inject() {
-                Some(inject) => {
-                    body = body
-                        .child(
-                            col()
-                                .key("blue-crypto-tt-inject")
-                                .w_full()
-                                .shrink(0.0)
-                                .child(detail(
-                                    cx,
-                                    "blue-crypto-tt-inject-detail",
-                                    &format!("{}. {}", inject.sequence, inject.title),
-                                    &[("", &inject.narrative)],
-                                ))
-                                .child(summary(
-                                    cx,
-                                    "blue-crypto-tt-inject-facts",
-                                    [
-                                        ("Phase", inject.phase.as_str().to_string(), Tone::Neutral),
-                                        (
-                                            "At",
-                                            format!("T+{} min", inject.timestamp_offset_mins),
-                                            Tone::Neutral,
-                                        ),
-                                        (
-                                            "Worth",
-                                            format!("{} points", inject.max_points()),
-                                            Tone::Neutral,
-                                        ),
-                                    ],
-                                ))
-                                .children((!inject.artifacts.is_empty()).then(|| {
-                                    preview(
-                                        cx,
-                                        "blue-crypto-tt-artifacts",
-                                        &inject.artifacts.join("\n"),
-                                    )
-                                })),
-                        )
-                        .child(ui::section_header(
-                            cx,
-                            "blue-crypto-tt-choices-head",
-                            "Response",
-                            std::iter::empty::<El<App>>(),
-                        ));
-                    let mut choices = col().key("blue-crypto-tt-choices").w_full().shrink(0.0);
-                    for (idx, choice) in inject.choices.iter().enumerate() {
-                        let selected = st.selected_choice.as_deref() == Some(choice.id.as_str());
-                        let id = choice.id.clone();
-                        let mut line = col()
-                            .key(format!("blue-crypto-tt-choice-{idx}"))
-                            .role(Role::Radio)
-                            .label(choice.label.clone())
-                            .checked(selected)
+        let scenario = session.scenario();
+        let total = scenario.injects.len();
+        let done = session.evaluations().len().min(total);
+        body = body
+            .child(detail(
+                cx,
+                "blue-crypto-tt-scenario-detail",
+                &scenario.title,
+                &[("", &scenario.summary)],
+            ))
+            .child(summary(
+                cx,
+                "blue-crypto-tt-scenario-facts",
+                [
+                    (
+                        "Difficulty",
+                        ui::text::capitalize(scenario.difficulty.as_str()),
+                        Tone::Neutral,
+                    ),
+                    ("Inject", format!("{done} of {total}"), Tone::Neutral),
+                    (
+                        "Techniques",
+                        scenario.attack_techniques.join(", "),
+                        Tone::Neutral,
+                    ),
+                ],
+            ));
+        match session.current_inject() {
+            Some(inject) => {
+                body = body
+                    .child(
+                        col()
+                            .key("blue-crypto-tt-inject")
                             .w_full()
-                            .pad_xy(tk.inset, tk.gap)
-                            .gap(space::XXS)
-                            .align(Align::Start)
-                            .cursor(Cursor::Pointer)
-                            .hover_fill(if selected {
-                                ui::color::selection(t)
-                            } else {
-                                ui::color::hover(t)
-                            })
-                            .on_press(move |s: &mut App| {
-                                s.blue_crypto.tabletop.selected_choice = Some(id.clone());
-                            })
-                            .child(
-                                ui::text::body_strong(t, choice.label.as_str())
-                                    .min_w(0.0)
-                                    .tooltip(choice.label.clone()),
-                            )
-                            .child(
-                                ui::text::body(t, choice.description.as_str())
-                                    .color(t.colors.text_muted),
-                            );
-                        if selected {
-                            line = line.fill(ui::color::selection(t));
-                        }
-                        choices = choices.child(line);
-                    }
-                    body = body.child(choices).child(
-                        col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(
-                            ui::text_area(
-                                "blue-crypto-tt-rationale",
-                                "Rationale",
-                                st.rationale_input.clone(),
-                            )
-                            .placeholder(
-                                "Rationale: controls, containment, evidence and communications…",
-                            )
-                            .min_height(96.0)
-                            .on_change(|s: &mut App, _, v| {
-                                s.blue_crypto.tabletop.rationale_input = v;
-                            })
-                            .build(cx),
-                        ),
-                    );
-                }
-                None => {
-                    body = body.child(note(
+                            .shrink(0.0)
+                            .child(detail(
+                                cx,
+                                "blue-crypto-tt-inject-detail",
+                                &format!("{}. {}", inject.sequence, inject.title),
+                                &[("", &inject.narrative)],
+                            ))
+                            .child(summary(
+                                cx,
+                                "blue-crypto-tt-inject-facts",
+                                [
+                                    ("Phase", inject.phase.as_str().to_string(), Tone::Neutral),
+                                    (
+                                        "At",
+                                        format!("T+{} min", inject.timestamp_offset_mins),
+                                        Tone::Neutral,
+                                    ),
+                                    (
+                                        "Worth",
+                                        format!("{} points", inject.max_points()),
+                                        Tone::Neutral,
+                                    ),
+                                ],
+                            ))
+                            .children((!inject.artifacts.is_empty()).then(|| {
+                                preview(
+                                    cx,
+                                    "blue-crypto-tt-artifacts",
+                                    &inject.artifacts.join("\n"),
+                                )
+                            })),
+                    )
+                    .child(ui::section_header(
                         cx,
-                        "blue-crypto-tt-complete-banner",
-                        "Every inject is answered. Finalize to write the after-action report.",
-                        None,
+                        "blue-crypto-tt-choices-head",
+                        "Response",
+                        std::iter::empty::<El<App>>(),
                     ));
+                let mut choices = col().key("blue-crypto-tt-choices").w_full().shrink(0.0);
+                for (idx, choice) in inject.choices.iter().enumerate() {
+                    let selected = st.selected_choice.as_deref() == Some(choice.id.as_str());
+                    let id = choice.id.clone();
+                    let mut line = col()
+                        .key(format!("blue-crypto-tt-choice-{idx}"))
+                        .role(Role::Radio)
+                        .label(choice.label.clone())
+                        .checked(selected)
+                        .w_full()
+                        .pad_xy(tk.inset, tk.gap)
+                        .gap(space::XXS)
+                        .align(Align::Start)
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(if selected {
+                            ui::color::selection(t)
+                        } else {
+                            ui::color::hover(t)
+                        })
+                        .on_press(move |s: &mut App| {
+                            s.blue_crypto.tabletop.selected_choice = Some(id.clone());
+                        })
+                        .child(
+                            ui::text::body_strong(t, choice.label.as_str())
+                                .min_w(0.0)
+                                .tooltip(choice.label.clone()),
+                        )
+                        .child(
+                            ui::text::body(t, choice.description.as_str())
+                                .color(t.colors.text_muted),
+                        );
+                    if selected {
+                        line = line.fill(ui::color::selection(t));
+                    }
+                    choices = choices.child(line);
                 }
+                body = body.child(choices).child(
+                    col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(
+                        ui::text_area(
+                            "blue-crypto-tt-rationale",
+                            "Rationale",
+                            st.rationale_input.clone(),
+                        )
+                        .placeholder(
+                            "Rationale: controls, containment, evidence and communications…",
+                        )
+                        .min_height(96.0)
+                        .on_change(|s: &mut App, _, v| {
+                            s.blue_crypto.tabletop.rationale_input = v;
+                        })
+                        .build(cx),
+                    ),
+                );
             }
+            None => {
+                body = body.child(note(
+                    cx,
+                    "blue-crypto-tt-complete-banner",
+                    "Every inject is answered. Finalize to write the after-action report.",
+                    None,
+                ));
+            }
+        }
     }
     let input = input_part(cx, "blue-crypto-tt-left", [body]);
 

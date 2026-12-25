@@ -643,8 +643,7 @@ fn run_bar(app: &App, cx: &Cx) -> El<App> {
             .min_w(0.0)
     });
     let copy = cmd.clone();
-    bar.children(preview)
-    .child(
+    bar.children(preview).child(
         row()
             .w_full()
             .gap(tk.gap)

@@ -242,7 +242,7 @@ fn master(
     split.build(
         cx,
         list_body(app, cx, listing),
-        detail(app, cx),
+        detail(app, cx).w_full().h_full(),
         |s: &mut App| &mut s.policy_grc.controls_split,
     )
 }

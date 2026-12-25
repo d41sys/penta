@@ -1257,17 +1257,13 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         Lang::Sigma => sigma_results(app, cx, lay.second.0),
         _ => subset_results(app, cx, lay.second.0),
     };
-    col()
-        .key("blue-crypto-det-root")
-        .w_full()
-        .h_full()
-        .child(
-            split
-                .build(cx, editor_part(app, cx), results, |s| {
-                    &mut s.blue_crypto.detection.split
-                })
-                .w_full()
-                .grow(1.0)
-                .h(0.0),
-        )
+    col().key("blue-crypto-det-root").w_full().h_full().child(
+        split
+            .build(cx, editor_part(app, cx), results, |s| {
+                &mut s.blue_crypto.detection.split
+            })
+            .w_full()
+            .grow(1.0)
+            .h(0.0),
+    )
 }

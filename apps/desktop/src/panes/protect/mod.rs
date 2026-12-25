@@ -429,20 +429,23 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let st = &app.protect;
     let tools = ui::header_tools("protect-tools");
     // A running vault step says so where the header's words are.
-    let tools = if st.tab == ProtectTab::Vault
-        && st.vault.busy
-        && st.vault.phase != vault::Phase::Checking
-    {
-        tools.count("Working")
-    } else {
-        tools
-    };
+    let tools =
+        if st.tab == ProtectTab::Vault && st.vault.busy && st.vault.phase != vault::Phase::Checking
+        {
+            tools.count("Working")
+        } else {
+            tools
+        };
     match st.tab {
         ProtectTab::Vault => match st.vault.phase {
             vault::Phase::Unlocked => tools
-                .tool("protect-vault-lock", "Lock", Builtin::Lock, false, |s, _| {
-                    vault::lock(s)
-                })
+                .tool(
+                    "protect-vault-lock",
+                    "Lock",
+                    Builtin::Lock,
+                    false,
+                    |s, _| vault::lock(s),
+                )
                 .primary(
                     "protect-vault-add",
                     "Add secret",

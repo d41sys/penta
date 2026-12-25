@@ -194,9 +194,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(ui::rail_list(cx, "tools-labs-table", "Practice labs", rows));
     let detail = detail(app, cx, chosen, layout.second.0).grow(1.0).h(0.0);
     split
-        .build(cx, rail, detail, |s| {
-            s.tools.splits.at("tools-labs-split")
-        })
+        .build(cx, rail, detail, |s| s.tools.splits.at("tools-labs-split"))
         .w_full()
         .grow(1.0)
         .h(0.0)
@@ -384,7 +382,9 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
             "Lab",
             None,
             [
-                role::body(t, lab.goal).color(t.colors.text_muted).min_w(0.0),
+                role::body(t, lab.goal)
+                    .color(t.colors.text_muted)
+                    .min_w(0.0),
                 form::grid(cx, inner, facts),
             ],
         ))
@@ -405,4 +405,3 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
         .body([page])
         .build(t)
 }
-

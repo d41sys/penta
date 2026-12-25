@@ -412,11 +412,7 @@ pub(super) fn view_blue_incidents(app: &App, cx: &Cx) -> El<App> {
     } else {
         ui::rail_list(cx, "protect-blue-table", "Incidents", rows)
     };
-    let master = col()
-        .key("protect-blue-left")
-        .w_full()
-        .h_full()
-        .child(list);
+    let master = col().key("protect-blue-left").w_full().h_full().child(list);
 
     let detail = if st.inc_creating {
         ui::part("protect-blue-detail-part")
@@ -543,121 +539,123 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
     let inner = width.min(form::COLUMN_W) - 4.0 * tk.inset;
     let fields = vec![
         (
-        form::Width::Full,
-        form::field(
-            cx,
-            "protect-blue-new-title-field",
-            "Title",
-            ui::field(
+            form::Width::Full,
+            form::field(
                 cx,
-                "protect-blue-new-title",
-                "Incident title",
-                st.new_inc_title.clone(),
-            )
-            .placeholder("Credential use from an unknown host")
-            .on_change(|s: &mut App, _, v| s.protect.new_inc_title = v)
-            .build(cx)
-            .w_full(),
-        ),
-        ),
-        (
-        form::Width::Short,
-        form::field(
-            cx,
-            "protect-blue-new-sev-field",
-            "Severity",
-            ui::select("protect-blue-new-sev", "Severity")
-                .options(SEVERITY_LABELS)
-                .selected(Some(st.new_inc_sev_idx))
-                .open(st.open == Some(OpenMenu::NewIncidentSeverity))
-                .on_open(|s: &mut App, o| {
-                    s.protect.open = o.then_some(OpenMenu::NewIncidentSeverity)
-                })
-                .on_choose(|s, idx| {
-                    s.protect.new_inc_sev_idx = idx;
-                    s.protect.open = None;
-                })
+                "protect-blue-new-title-field",
+                "Title",
+                ui::field(
+                    cx,
+                    "protect-blue-new-title",
+                    "Incident title",
+                    st.new_inc_title.clone(),
+                )
+                .placeholder("Credential use from an unknown host")
+                .on_change(|s: &mut App, _, v| s.protect.new_inc_title = v)
                 .build(cx)
-            .w_full(),
-        ),
-        ),
-        (
-        form::Width::Short,
-        form::field(
-            cx,
-            "protect-blue-new-status-field",
-            "Status",
-            ui::select("protect-blue-new-status", "Status")
-                .options(INCIDENT_STATUS_LABELS)
-                .selected(Some(st.new_inc_status_idx))
-                .open(st.open == Some(OpenMenu::NewIncidentStatus))
-                .on_open(|s: &mut App, o| s.protect.open = o.then_some(OpenMenu::NewIncidentStatus))
-                .on_choose(|s, idx| {
-                    s.protect.new_inc_status_idx = idx;
-                    s.protect.open = None;
-                })
-                .build(cx)
-            .w_full(),
-        ),
+                .w_full(),
+            ),
         ),
         (
-        form::Width::Medium,
-        form::field(
-            cx,
-            "protect-blue-new-iocs-field",
-            "Indicators",
-            ui::field(
+            form::Width::Short,
+            form::field(
                 cx,
-                "protect-blue-new-iocs",
+                "protect-blue-new-sev-field",
+                "Severity",
+                ui::select("protect-blue-new-sev", "Severity")
+                    .options(SEVERITY_LABELS)
+                    .selected(Some(st.new_inc_sev_idx))
+                    .open(st.open == Some(OpenMenu::NewIncidentSeverity))
+                    .on_open(|s: &mut App, o| {
+                        s.protect.open = o.then_some(OpenMenu::NewIncidentSeverity)
+                    })
+                    .on_choose(|s, idx| {
+                        s.protect.new_inc_sev_idx = idx;
+                        s.protect.open = None;
+                    })
+                    .build(cx)
+                    .w_full(),
+            ),
+        ),
+        (
+            form::Width::Short,
+            form::field(
+                cx,
+                "protect-blue-new-status-field",
+                "Status",
+                ui::select("protect-blue-new-status", "Status")
+                    .options(INCIDENT_STATUS_LABELS)
+                    .selected(Some(st.new_inc_status_idx))
+                    .open(st.open == Some(OpenMenu::NewIncidentStatus))
+                    .on_open(|s: &mut App, o| {
+                        s.protect.open = o.then_some(OpenMenu::NewIncidentStatus)
+                    })
+                    .on_choose(|s, idx| {
+                        s.protect.new_inc_status_idx = idx;
+                        s.protect.open = None;
+                    })
+                    .build(cx)
+                    .w_full(),
+            ),
+        ),
+        (
+            form::Width::Medium,
+            form::field(
+                cx,
+                "protect-blue-new-iocs-field",
                 "Indicators",
-                st.new_inc_iocs.clone(),
-            )
-            .placeholder("203.0.113.7")
-            .on_change(|s: &mut App, _, v| s.protect.new_inc_iocs = v)
-            .build(cx)
-            .w_full(),
-        ),
+                ui::field(
+                    cx,
+                    "protect-blue-new-iocs",
+                    "Indicators",
+                    st.new_inc_iocs.clone(),
+                )
+                .placeholder("203.0.113.7")
+                .on_change(|s: &mut App, _, v| s.protect.new_inc_iocs = v)
+                .build(cx)
+                .w_full(),
+            ),
         ),
         (
-        form::Width::Full,
-        form::field(
-            cx,
-            "protect-blue-new-notes-field",
-            "Containment notes",
-            ui::text_area(
-                "protect-blue-new-notes",
+            form::Width::Full,
+            form::field(
+                cx,
+                "protect-blue-new-notes-field",
                 "Containment notes",
-                st.new_inc_notes.clone(),
-            )
-            .placeholder("What was done to contain it…")
-            .on_change(|s: &mut App, _, v| s.protect.new_inc_notes = v)
-            .build(cx)
-            .w_full(),
-        ),
+                ui::text_area(
+                    "protect-blue-new-notes",
+                    "Containment notes",
+                    st.new_inc_notes.clone(),
+                )
+                .placeholder("What was done to contain it…")
+                .on_change(|s: &mut App, _, v| s.protect.new_inc_notes = v)
+                .build(cx)
+                .w_full(),
+            ),
         ),
     ];
     let buttons = row()
-            .key("protect-blue-new-actions")
-            .w_full()
-            .gap(tk.gap)
-            .child(el().grow(1.0))
-            .child({
-                let off = st.new_inc_title.trim().is_empty();
-                ui::button_row("protect-blue-new-group")
-                    .button("protect-blue-new-cancel", "Cancel", Kind::Quiet, |b| {
-                        b.on_press(|s: &mut App, _| s.protect.inc_creating = false)
-                    })
-                    .button(
-                        "protect-blue-create",
-                        "Create incident",
-                        Kind::Primary,
-                        move |b| {
-                            b.disabled(off)
-                                .on_press(|s: &mut App, _| create_incident(s))
-                        },
-                    )
-                    .build(cx)
-            });
+        .key("protect-blue-new-actions")
+        .w_full()
+        .gap(tk.gap)
+        .child(el().grow(1.0))
+        .child({
+            let off = st.new_inc_title.trim().is_empty();
+            ui::button_row("protect-blue-new-group")
+                .button("protect-blue-new-cancel", "Cancel", Kind::Quiet, |b| {
+                    b.on_press(|s: &mut App, _| s.protect.inc_creating = false)
+                })
+                .button(
+                    "protect-blue-create",
+                    "Create incident",
+                    Kind::Primary,
+                    move |b| {
+                        b.disabled(off)
+                            .on_press(|s: &mut App, _| create_incident(s))
+                    },
+                )
+                .build(cx)
+        });
     col()
         .key("protect-blue-new-form")
         .w_full()

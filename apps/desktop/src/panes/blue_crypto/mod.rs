@@ -57,9 +57,7 @@ use workflow::{DetectionRuleKind, DetectionTestCase};
 use crate::App;
 use crate::panes::Pane;
 use ui::FadeScroll;
-use ui::tool::{
-    detail, note, option_row, preview, result_scroll, select_w, summary, tone_ink,
-};
+use ui::tool::{detail, note, option_row, preview, result_scroll, select_w, summary, tone_ink};
 use ui::{self, Kind, Tokens, grid, space};
 
 use samples::*;
@@ -246,11 +244,7 @@ fn tool(app: &App, cx: &Cx, key: &str, width: f32, input: El<App>, result: El<Ap
 
 /// A tool's input beside its result, without a bar of its own: the header holds the choices.
 fn input_part(cx: &Cx, key: &str, body: impl IntoIterator<Item = El<App>>) -> El<App> {
-    ui::part(key)
-        .body(body)
-        .build(cx.theme())
-        .w_full()
-        .h_full()
+    ui::part(key).body(body).build(cx.theme()).w_full().h_full()
 }
 
 /// An editor region under its header: the header names it, the well fills the rest.

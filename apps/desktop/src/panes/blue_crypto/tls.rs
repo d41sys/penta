@@ -371,26 +371,22 @@ fn probe_tone(p: &Probe) -> Tone {
 fn targets_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tls = &app.blue_crypto.tls;
-    let rows = tls
-        .latest_assessments()
-        .iter()
-        .enumerate()
-        .map(|(at, a)| {
-            let letter = a.grade.letter.as_str();
-            ui::rail_row(format!("blue-crypto-tls-target-{at}"), a.target())
-                .detail(format!(
-                    "{}, {}",
-                    a.negotiated.version,
-                    ui::utc_stamp(a.assessed_at_ms)
-                ))
-                .trail(
-                    ui::text::body_strong(t, letter)
-                        .color(tone_ink(t, grade_tone(letter)))
-                        .shrink(0.0),
-                )
-                .selected(tls.chosen.as_deref() == Some(&a.target()))
-                .on_press(move |app: &mut App, _| choose_target(app, at))
-        });
+    let rows = tls.latest_assessments().iter().enumerate().map(|(at, a)| {
+        let letter = a.grade.letter.as_str();
+        ui::rail_row(format!("blue-crypto-tls-target-{at}"), a.target())
+            .detail(format!(
+                "{}, {}",
+                a.negotiated.version,
+                ui::utc_stamp(a.assessed_at_ms)
+            ))
+            .trail(
+                ui::text::body_strong(t, letter)
+                    .color(tone_ink(t, grade_tone(letter)))
+                    .shrink(0.0),
+            )
+            .selected(tls.chosen.as_deref() == Some(&a.target()))
+            .on_press(move |app: &mut App, _| choose_target(app, at))
+    });
     col()
         .key("blue-crypto-tls-targets")
         .w_full()
@@ -1006,7 +1002,9 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let result = assessment_part(app, cx, lay.second.0 - TABLE_MARGIN);
     out.child(
         split
-            .build(cx, list, result.grow(1.0).h(0.0), |s| &mut s.blue_crypto.tls.split)
+            .build(cx, list, result.grow(1.0).h(0.0), |s| {
+                &mut s.blue_crypto.tls.split
+            })
             .w_full()
             .grow(1.0)
             .h(0.0),

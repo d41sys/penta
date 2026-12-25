@@ -1021,7 +1021,6 @@ pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
             s.forward.is_empty(),
             |app, _| go_forward(app),
         )
-
 }
 
 #[cfg(test)]

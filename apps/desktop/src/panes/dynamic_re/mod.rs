@@ -156,10 +156,5 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         Tab::Firmware => firmware::view(app, cx, span),
         Tab::Toolchain => toolchain::view(app, cx, span),
     };
-    col()
-        .key("dynamic-re-root")
-        .w_full()
-        .h_full()
-        .child(body)
+    col().key("dynamic-re-root").w_full().h_full().child(body)
 }
-
