@@ -2,14 +2,12 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const BIN: &str = env!("CARGO_BIN_EXE_cli");
-
 fn cli(args: &[&str], workspace: &Path) -> std::io::Result<Output> {
-    Command::new(BIN)
+    crate::cli()
         .args(args)
         .arg("--workspace")
         .arg(workspace)
@@ -21,7 +19,7 @@ struct Holder(Child);
 
 impl Holder {
     fn start(workspace: &Path) -> Result<Holder, Box<dyn std::error::Error>> {
-        let child = Command::new(BIN)
+        let child = crate::cli()
             .args(["proxy", "--listen", "127.0.0.1:0", "--workspace"])
             .arg(workspace)
             .stdout(Stdio::piped())
@@ -46,7 +44,7 @@ impl Drop for Holder {
 fn workspace(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("penta-lock-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let out = Command::new(BIN).arg("init").arg(&dir).output()?;
+    let out = crate::cli().arg("init").arg(&dir).output()?;
     assert!(out.status.success());
     std::fs::write(
         dir.join("in.har"),
@@ -109,7 +107,7 @@ fn the_mcp_server_writes_under_its_parents_lock_and_nobody_elses() -> TestResult
     let dir = workspace("mcp-owner")?;
     let writer = policy::lock_workspace_writer(&dir, "the desktop app", None)?;
     let serve = |token: &str| -> std::io::Result<Output> {
-        Command::new(BIN)
+        crate::cli()
             .args(["mcp", "serve", "--workspace"])
             .arg(&dir)
             .env(policy::WRITER_OWNER_ENV, token)

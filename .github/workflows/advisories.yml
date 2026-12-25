@@ -1,0 +1,26 @@
+name: Advisories
+
+# Known flaws in dependencies. Apart from CI because a new advisory turns this red with no
+# change to the code.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: [Cargo.lock, deny.toml]
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: just advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-deny
+      - run: just advisories

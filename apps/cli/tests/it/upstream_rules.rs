@@ -104,7 +104,7 @@ impl Chain {
 }
 
 fn penta(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cli"));
+    let mut command = Command::from(crate::cli());
     command.args(args).kill_on_drop(true);
     command
 }

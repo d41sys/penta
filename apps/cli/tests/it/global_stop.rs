@@ -7,10 +7,8 @@ use std::time::{Duration, Instant};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const BIN: &str = env!("CARGO_BIN_EXE_cli");
-
 fn penta(home: &Path) -> Command {
-    let mut command = Command::new(BIN);
+    let mut command = crate::cli();
     command.env("PENTA_HOME", home);
     command
 }

@@ -1160,26 +1160,27 @@ pub fn extract_zip_safe(
         let mut file = archive
             .by_index(i)
             .map_err(|e| InstallError::Archive(e.to_string()))?;
+        let name = file
+            .name()
+            .map_err(|e| InstallError::Archive(e.to_string()))?
+            .into_owned();
         if file.is_symlink() {
             return Err(InstallError::ArchiveEscape(format!(
-                "disallowed symlink in zip: {}",
-                file.name()
+                "disallowed symlink in zip: {name}"
             )));
         }
-        if file.name().contains('\\') {
+        if name.contains('\\') {
             return Err(InstallError::ArchiveEscape(format!(
-                "disallowed backslash path in zip: {}",
-                file.name()
+                "disallowed backslash path in zip: {name}"
             )));
         }
         if file.size() > MAX_SINGLE_FILE_BYTES {
             return Err(InstallError::ArchiveLimitExceeded(format!(
-                "zip entry '{}' declared size {} exceeds limit of {MAX_SINGLE_FILE_BYTES} bytes",
-                file.name(),
+                "zip entry '{name}' declared size {} exceeds limit of {MAX_SINGLE_FILE_BYTES} bytes",
                 file.size()
             )));
         }
-        let rel = sanitize_relative_path(Path::new(file.name()))?;
+        let rel = sanitize_relative_path(Path::new(&name))?;
         ensure_no_symlink_components(dest_dir, &rel)?;
         let out_path = dest_dir.join(&rel);
         if file.is_dir() {

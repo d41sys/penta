@@ -1,5 +1,9 @@
 //! Native cross-OS `penta` CLI entry point.
 
+// First: its printing macros are in scope for what follows.
+#[macro_use]
+mod out;
+
 pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
@@ -1011,23 +1015,31 @@ fn is_rfc9110_tchar(byte: u8) -> bool {
 
 fn parse_cli_headers(raw_headers: &[String]) -> Result<HeaderList, String> {
     let mut map = HeaderList::new();
-    for raw in raw_headers {
+    // A header often carries a credential, and errors reach the log: a message names the
+    // header by its position, and its name when that is a name, never what was typed.
+    for (at, raw) in raw_headers.iter().enumerate() {
+        let nth = at + 1;
+        let name = raw
+            .split_once(':')
+            .map(|(name, _)| name)
+            .filter(|name| !name.is_empty() && name.bytes().all(is_rfc9110_tchar));
+        let which = name.map_or_else(|| format!("#{nth}"), |name| format!("#{nth} ({name})"));
         if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
             return Err(format!(
-                "invalid --header {raw:?}: CR, LF, and NUL bytes are forbidden in HTTP headers (RFC 9110 §5.5)"
+                "invalid --header {which}: CR, LF, and NUL bytes are forbidden in HTTP headers (RFC 9110 §5.5)"
             ));
         }
         let Some((name, value)) = raw.split_once(':') else {
             return Err(format!(
-                "invalid --header {raw:?}: expected 'Name: Value' format"
+                "invalid --header {which}: expected 'Name: Value' format"
             ));
         };
         if name.trim().is_empty() {
-            return Err(format!("invalid --header {raw:?}: header name is empty"));
+            return Err(format!("invalid --header {which}: header name is empty"));
         }
         if !name.bytes().all(is_rfc9110_tchar) {
             return Err(format!(
-                "invalid --header {raw:?}: header name '{name}' contains invalid RFC 9110 §5.6.2 token character(s)"
+                "invalid --header {which}: the header name contains invalid RFC 9110 §5.6.2 token character(s)"
             ));
         }
         map.push(name, value.trim_matches([' ', '\t']));
@@ -4718,6 +4730,7 @@ fn main() -> ExitCode {
     // Windows defaults the main thread to a 1 MiB stack, which overflows in debug builds
     // when parsing the full CLI tree and polling the top-level async dispatch future.
     const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+    host::diag::init("cli");
     let handle = std::thread::Builder::new()
         .name("penta-main".to_string())
         .stack_size(CLI_STACK_BYTES)
@@ -4739,6 +4752,7 @@ fn main() -> ExitCode {
                     Ok(code) => code,
                     Err(msg) => {
                         eprintln!("error: {msg}");
+                        host::diag::log(host::diag::AppLogLevel::Error, "cli", &msg);
                         ExitCode::FAILURE
                     }
                 }
@@ -4746,6 +4760,10 @@ fn main() -> ExitCode {
         });
     match handle {
         Ok(join) => match join.join() {
+            Ok(_) if out::lost() => {
+                eprintln!("error: not all of the output could be written");
+                ExitCode::FAILURE
+            }
             Ok(code) => code,
             Err(_) => {
                 eprintln!("error: penta runtime thread panicked");
@@ -5087,6 +5105,17 @@ mod tests {
                 parse_cli_headers(&[raw.to_string()]).is_err(),
                 "expected parse_cli_headers to reject {raw:?}"
             );
+        }
+        // What was typed after a header's name is not said back: errors reach the log.
+        for raw in [
+            "X-Auth-Token 9f2c81aa",
+            "X-Session: 9f2c81aa\r\n",
+            "X 9f2c81aa:v",
+        ] {
+            let said = parse_cli_headers(&[raw.to_string()])
+                .err()
+                .ok_or("accepted")?;
+            assert!(!said.contains("9f2c81aa"), "{said}");
         }
         Ok(())
     }

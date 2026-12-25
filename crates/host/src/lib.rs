@@ -1,6 +1,7 @@
 //! Shared Layer-3 workbench host controller, dynamic [`BlockRegistry`], and authenticated
 //! daemon IPC protocol used across `apps/desktop`, `apps/cli`, and `apps/daemon`.
 
+pub mod diag;
 pub mod ipc;
 pub mod registry;
 pub mod stop;

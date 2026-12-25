@@ -242,7 +242,7 @@ async fn loopback_host_origin_guard(req: Request, next: Next) -> Response {
 }
 
 fn open_sqli_db() -> Result<(Connection, Arc<AtomicUsize>), LabError> {
-    let db = Connection::open_in_memory()?;
+    let mut db = Connection::open_in_memory()?;
     db.execute_batch(
         "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, description TEXT);
          INSERT INTO products (id, name, description) VALUES
@@ -269,7 +269,7 @@ fn open_sqli_db() -> Result<(Connection, Arc<AtomicUsize>), LabError> {
                 .saturating_add(SQLITE_PROGRESS_STEP);
             ops > SQLITE_MAX_VM_OPS
         }),
-    );
+    )?;
 
     Ok((db, vm_ops))
 }

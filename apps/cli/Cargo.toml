@@ -30,6 +30,7 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 # Reads exported PDF reports back.
 pdf-extract.workspace = true
 flate2.workspace = true
