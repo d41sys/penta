@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::in_folder::ProxyInFolder;
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
 use proxy::desync::{DesyncOptions, run_desync_scan};
@@ -14,8 +15,7 @@ use proxy::replay::{
 };
 use proxy::{
     HostPattern, ListenerRouting, ProxyConfig, ProxyPipelineControls, ProxyStartOptions,
-    RunningProxy, UpstreamHop, UpstreamProxy, UpstreamProxyKind, UpstreamRule,
-    start_proxy_with_options,
+    UpstreamHop, UpstreamProxy, UpstreamProxyKind, UpstreamRule, start_proxy_with_options,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -55,20 +55,22 @@ fn via(host: &str, port: u16) -> Result<ListenerRouting, String> {
 async fn listener(
     policy: ScopePolicy,
     routing: ListenerRouting,
-) -> Result<RunningProxy, Box<dyn Error>> {
-    Ok(start_proxy_with_options(
+) -> Result<ProxyInFolder, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy_with_options(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
         policy,
         WorkspaceStore::open_in_memory()?,
-        BlobStore::open(std::env::temp_dir().join(format!("penta-pin-{}", std::process::id())))?,
+        BlobStore::open(dir.path())?,
         EventBus::new(),
         "pinning",
         ProxyStartOptions::default().with_upstream(proxy::Upstream::new(routing)),
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 /// The first response head the listener answers `request` with.

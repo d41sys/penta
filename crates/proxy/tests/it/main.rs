@@ -25,6 +25,7 @@ mod erasure_proof;
 mod global_stop;
 mod http2_invisible;
 mod http2_replay;
+mod in_folder;
 mod intercept_flow;
 mod intercept_rules;
 mod intruder_modes;

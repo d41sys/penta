@@ -49,6 +49,7 @@ zeroize.workspace = true
 lab = { path = "../lab" }
 proptest = { workspace = true }
 rusqlite = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

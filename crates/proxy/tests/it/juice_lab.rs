@@ -747,12 +747,8 @@ async fn the_shop_page_tracks_before_consent() -> TestResult {
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     };
-    let browser = Browser::launch(
-        &chrome,
-        &std::env::temp_dir().join("penta-lab-consent"),
-        &[],
-    )
-    .await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let config = BrowserCrawlConfig {
         max_depth: 0,
         dom_hooks: false,
@@ -761,6 +757,7 @@ async fn the_shop_page_tracks_before_consent() -> TestResult {
     let seeds = [ws.url("/lab/privacy/shop")];
     let control = AttackControl::default();
     let report = browser_crawl(&browser, &seeds, &config, ws.ctx(), &control, |_| {}).await?;
+    browser.close().await;
     let exchanges: Vec<PreConsentExchange> = report
         .script_requests
         .iter()
@@ -797,8 +794,8 @@ async fn browser_crawl_finds_dom_xss_and_script_only_pages() -> TestResult {
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     };
-    let browser =
-        Browser::launch(&chrome, &std::env::temp_dir().join("penta-lab-dom"), &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let config = BrowserCrawlConfig {
         max_depth: 1,
         ..BrowserCrawlConfig::default()
@@ -806,6 +803,7 @@ async fn browser_crawl_finds_dom_xss_and_script_only_pages() -> TestResult {
     let seeds = [ws.url("/lab/dom?name=guest"), ws.url("/lab/app")];
     let control = AttackControl::default();
     let report = browser_crawl(&browser, &seeds, &config, ws.ctx(), &control, |_| {}).await?;
+    browser.close().await;
     let sources: BTreeSet<&str> = report.dom_hits.iter().map(|h| h.source.as_str()).collect();
     for wanted in ["URL query", "URL fragment", "postMessage"] {
         assert!(sources.contains(wanted), "{wanted} not in {sources:?}");

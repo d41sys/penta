@@ -1,7 +1,7 @@
 //! WebSocket history, rewrite rules, frame interception and Repeater against a local echo server.
 
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use domain::{BlobStore, EventBus, HeaderList, TrafficTool, WorkspaceStore};
 use policy::{PinnedResolver, ScopePolicy};
@@ -159,10 +159,9 @@ async fn eventually<T>(mut probe: impl FnMut() -> Option<T>) -> Result<T, String
 #[tokio::test]
 async fn proxied_websocket_is_recorded_rewritten_held_and_repeated() -> TestResult {
     let (echo_addr, mut seen) = spawn_echo_server().await?;
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let blob_dir = std::env::temp_dir().join(format!("penta-ws-history-{nanos}"));
+    let blob_dir = tempfile::tempdir()?;
     let store = WorkspaceStore::open_in_memory()?;
-    let blobs = BlobStore::open(&blob_dir)?;
+    let blobs = BlobStore::open(blob_dir.path())?;
     let bus = EventBus::new();
     let scope = ScopePolicy::new(vec![echo_addr.to_string()], vec![], true);
     let proxy = start_proxy(
@@ -312,7 +311,6 @@ async fn proxied_websocket_is_recorded_rewritten_held_and_repeated() -> TestResu
     .await?;
 
     proxy.shutdown();
-    let _ = std::fs::remove_dir_all(blob_dir);
     Ok(())
 }
 
@@ -357,8 +355,7 @@ async fn excluded_websocket_path_is_relayed_but_not_recorded() -> TestResult {
     use proxy::{ProxyStartOptions, start_proxy_with_options};
 
     let (echo_addr, mut seen) = spawn_echo_server().await?;
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let blob_dir = std::env::temp_dir().join(format!("penta-ws-excluded-{nanos}"));
+    let blob_dir = tempfile::tempdir()?;
     let store = WorkspaceStore::open_in_memory()?;
     let exclude_all_paths = ScopeRule::try_from(ScopeRuleSpec {
         kind: ScopeRuleKind::Exclude,
@@ -377,7 +374,7 @@ async fn excluded_websocket_path_is_relayed_but_not_recorded() -> TestResult {
         ScopePolicy::new(vec![echo_addr.to_string()], vec![], true)
             .with_rules(vec![exclude_all_paths]),
         store.clone(),
-        BlobStore::open(&blob_dir)?,
+        BlobStore::open(blob_dir.path())?,
         EventBus::new(),
         "ws-excluded",
         ProxyStartOptions::default().with_passthrough_out_of_scope(true),
@@ -392,7 +389,6 @@ async fn excluded_websocket_path_is_relayed_but_not_recorded() -> TestResult {
     assert!(store.list_ws_connections(10)?.is_empty());
     assert!(store.list_traffic(10)?.is_empty());
     proxy.shutdown();
-    let _ = std::fs::remove_dir_all(&blob_dir);
     Ok(())
 }
 
@@ -402,8 +398,7 @@ async fn a_websocket_to_a_site_outside_scope_is_neither_held_nor_recorded() -> T
     use proxy::{ProxyStartOptions, start_proxy_with_options};
 
     let (echo_addr, mut seen) = spawn_echo_server().await?;
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let blob_dir = std::env::temp_dir().join(format!("penta-ws-asked-{nanos}"));
+    let blob_dir = tempfile::tempdir()?;
     let store = WorkspaceStore::open_in_memory()?;
     let proxy = start_proxy_with_options(
         ProxyConfig {
@@ -412,7 +407,7 @@ async fn a_websocket_to_a_site_outside_scope_is_neither_held_nor_recorded() -> T
         },
         ScopePolicy::new(vec![echo_addr.to_string()], vec![], true),
         store.clone(),
-        BlobStore::open(&blob_dir)?,
+        BlobStore::open(blob_dir.path())?,
         EventBus::new(),
         "ws-asked",
         ProxyStartOptions::default().with_passthrough_out_of_scope(true),
@@ -427,6 +422,5 @@ async fn a_websocket_to_a_site_outside_scope_is_neither_held_nor_recorded() -> T
     assert!(store.list_ws_connections(10)?.is_empty());
     assert!(store.list_traffic(10)?.is_empty());
     proxy.shutdown();
-    let _ = std::fs::remove_dir_all(&blob_dir);
     Ok(())
 }

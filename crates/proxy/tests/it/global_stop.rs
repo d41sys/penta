@@ -164,8 +164,8 @@ async fn a_last_byte_race_is_stopped() -> Outcome {
 
 #[tokio::test]
 async fn a_websocket_connect_is_stopped() -> Outcome {
-    let dir = std::env::temp_dir().join(format!("penta-ws-stop-{}", std::process::id()));
-    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::open(dir.path().join("blobs"))?;
     stops(
         |addr| async move {
             let store = WorkspaceStore::open_in_memory().ok()?;
@@ -189,7 +189,6 @@ async fn a_websocket_connect_is_stopped() -> Outcome {
         1,
     )
     .await?;
-    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 

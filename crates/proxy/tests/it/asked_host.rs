@@ -38,7 +38,7 @@ async fn server() -> Result<(SocketAddr, UnboundedReceiver<String>), std::io::Er
 struct Lab {
     proxy: RunningProxy,
     store: WorkspaceStore,
-    dir: std::path::PathBuf,
+    _dir: tempfile::TempDir,
     addr: SocketAddr,
     heads: UnboundedReceiver<String>,
 }
@@ -58,8 +58,7 @@ impl Lab {
             .iter()
             .map(|host| host.replace("{addr}", &addr.to_string()))
             .collect();
-        let name = format!("penta-asked-{tag}-{passthrough}-{}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
+        let dir = tempfile::Builder::new().prefix(tag).tempdir()?;
         let store = WorkspaceStore::open_in_memory()?;
         let block = AssetInterceptRule {
             id: "block".to_string(),
@@ -85,7 +84,7 @@ impl Lab {
             )
             .for_operator(),
             store.clone(),
-            BlobStore::open(dir.join("blobs"))?,
+            BlobStore::open(dir.path().join("blobs"))?,
             EventBus::new(),
             tag,
             options
@@ -96,7 +95,7 @@ impl Lab {
         Ok(Self {
             proxy,
             store,
-            dir,
+            _dir: dir,
             addr,
             heads,
         })
@@ -118,12 +117,6 @@ impl Lab {
             .list_traffic(50)?
             .into_iter()
             .find(|row| row.path == path))
-    }
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

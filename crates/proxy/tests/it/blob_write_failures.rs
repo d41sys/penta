@@ -5,7 +5,6 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -66,22 +65,25 @@ async fn counting_server() -> std::io::Result<(SocketAddr, Arc<AtomicUsize>)> {
     Ok((addr, hits))
 }
 
+/// A folder whose blob directory refuses writes until it is removed.
+struct ReadOnlyBlobs(tempfile::TempDir);
+
+impl Drop for ReadOnlyBlobs {
+    fn drop(&mut self) {
+        let blobs = self.0.path().join("blobs");
+        let _ = fs::set_permissions(blobs, fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// A store whose blob directory refuses writes.
 fn read_only_workspace(
     tag: &str,
-) -> Result<(PathBuf, WorkspaceStore, BlobStore), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("penta-proxyfail-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
-    let blobs = BlobStore::open(dir.join("blobs"))?;
-    fs::set_permissions(dir.join("blobs"), fs::Permissions::from_mode(0o500))?;
-    Ok((dir, store, blobs))
-}
-
-fn remove(dir: PathBuf) -> std::io::Result<()> {
-    fs::set_permissions(dir.join("blobs"), fs::Permissions::from_mode(0o700))?;
-    fs::remove_dir_all(dir)
+) -> Result<(ReadOnlyBlobs, WorkspaceStore, BlobStore), Box<dyn std::error::Error>> {
+    let dir = tempfile::Builder::new().prefix(tag).tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.sqlite"))?;
+    let blobs = BlobStore::open(dir.path().join("blobs"))?;
+    fs::set_permissions(dir.path().join("blobs"), fs::Permissions::from_mode(0o500))?;
+    Ok((ReadOnlyBlobs(dir), store, blobs))
 }
 
 fn get(addr: SocketAddr, path: &str) -> ReplayRequest {
@@ -106,7 +108,7 @@ fn audit_get(addr: SocketAddr, path: &str) -> AuditRequest {
 struct Lab {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
-    dir: PathBuf,
+    dir: ReadOnlyBlobs,
     store: WorkspaceStore,
     blobs: BlobStore,
     policy: ScopePolicy,
@@ -159,11 +161,6 @@ impl Lab {
         }
         Ok(())
     }
-
-    fn end(self) -> TestResult {
-        remove(self.dir)?;
-        Ok(())
-    }
 }
 
 const UNSTORED: &str = "response body not stored";
@@ -180,18 +177,18 @@ async fn replay_keeps_a_failed_row_for_a_body_it_cannot_store() -> TestResult {
     assert!(err.contains("was sent") && err.contains(UNSTORED), "{err}");
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
 async fn replay_says_a_request_was_sent_when_history_refuses_the_row() -> TestResult {
     let lab = Lab::start("norow").await?;
-    let reader = WorkspaceStore::open_read_only(lab.dir.join("workspace.sqlite"))?;
+    let reader = WorkspaceStore::open_read_only(lab.dir.0.path().join("workspace.sqlite"))?;
     let result = replay_request(&get(lab.addr, "/"), &lab.policy, &reader, None, None).await;
     let err = result.err().ok_or("the replay succeeded")?.to_string();
     assert!(err.contains("was sent"), "{err}");
     assert_eq!(lab.hits(), 1);
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -219,7 +216,7 @@ async fn last_byte_race_reports_bodies_it_cannot_store() -> TestResult {
         );
     }
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -241,7 +238,6 @@ async fn group_sends_report_bodies_they_cannot_store() -> TestResult {
         assert!(first.contains(UNSTORED), "{mode:?}: {first}");
         assert!(outcomes.iter().all(|o| o.error.is_some()), "{outcomes:?}");
         lab.assert_rows_marked()?;
-        lab.end()?;
     }
     Ok(())
 }
@@ -264,7 +260,7 @@ async fn race_burst_reports_bodies_it_cannot_store() -> TestResult {
         assert!(attempt.traffic_id > 0, "{attempt:?}");
     }
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -282,7 +278,7 @@ async fn api_scan_stops_and_says_history_failed() -> TestResult {
     assert!(format!("{report:?}").contains(UNSTORED), "{report:?}");
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -302,7 +298,7 @@ async fn active_audit_stops_and_says_history_failed() -> TestResult {
     );
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -336,7 +332,7 @@ async fn parameter_mining_and_jwt_attack_say_history_failed() -> TestResult {
         "{report:?}"
     );
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -365,7 +361,7 @@ async fn content_discovery_stops_and_says_history_failed() -> TestResult {
     );
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -386,7 +382,7 @@ async fn desync_scan_stops_and_says_history_failed() -> TestResult {
     assert_eq!(report.skipped, 0, "{report:?}");
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -414,7 +410,7 @@ async fn authorization_check_says_history_failed() -> TestResult {
     assert!(format!("{result:?}").contains(UNSTORED), "{result:?}");
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -449,13 +445,13 @@ async fn intruder_does_not_resend_what_it_could_not_record() -> TestResult {
         );
     }
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
 async fn capture_marks_an_exchange_whose_bodies_it_cannot_store() -> TestResult {
     let addr = server().await?;
-    let (dir, store, blobs) = read_only_workspace("capture")?;
+    let (_dir, store, blobs) = read_only_workspace("capture")?;
     let proxy = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -490,7 +486,6 @@ async fn capture_marks_an_exchange_whose_bodies_it_cannot_store() -> TestResult 
         row.state_reason
     );
     proxy.shutdown();
-    remove(dir)?;
     Ok(())
 }
 
@@ -533,7 +528,10 @@ async fn file_server(size: usize) -> std::io::Result<SocketAddr> {
 /// A writable workspace beside a [`file_server`] serving `size` bytes.
 async fn file_lab(tag: &str, size: usize) -> Result<Lab, Box<dyn std::error::Error>> {
     let (dir, store, blobs) = read_only_workspace(tag)?;
-    fs::set_permissions(dir.join("blobs"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(
+        dir.0.path().join("blobs"),
+        fs::Permissions::from_mode(0o700),
+    )?;
     let addr = file_server(size).await?;
     Ok(Lab {
         addr,
@@ -559,7 +557,7 @@ async fn replay_stores_a_response_over_16_mib() -> TestResult {
     let row = lab.store.list_traffic(1)?.pop().ok_or("no history row")?;
     let hash = row.response_blob_hash.ok_or("body not stored")?;
     assert_eq!(lab.blobs.get(&hash)?.len(), BIG);
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -574,7 +572,7 @@ async fn replay_keeps_a_response_too_large_to_store() -> TestResult {
     assert_eq!(row.state, TrafficState::Complete);
     assert!(row.response_blob_hash.is_none());
     assert!(row.state_reason.contains(UNSTORED), "{}", row.state_reason);
-    lab.end()
+    Ok(())
 }
 
 /// Discovers `big.bin`, then `later`, with `lab`'s blob store.
@@ -608,7 +606,7 @@ async fn content_discovery_goes_on_past_a_file_over_16_mib() -> TestResult {
         .ok_or("no history row")?;
     let hash = row.response_blob_hash.ok_or("body not stored")?;
     assert_eq!(lab.blobs.get(&hash)?.len(), BIG);
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -619,7 +617,7 @@ async fn content_discovery_goes_on_past_a_file_too_large_to_store() -> TestResul
     assert_eq!(report.error, None);
     assert_eq!(report.requests_sent, 4, "{report:?}");
     assert_eq!(report.found.len(), 1);
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -656,5 +654,5 @@ async fn capture_says_a_body_over_its_limit_was_not_stored() -> TestResult {
     assert!(row.response_blob_hash.is_none());
     assert!(row.state_reason.contains(UNSTORED), "{}", row.state_reason);
     proxy.shutdown();
-    lab.end()
+    Ok(())
 }

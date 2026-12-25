@@ -303,7 +303,7 @@ async fn cut_response(
         let _ = socket.write_all(response).await;
     });
     let store = WorkspaceStore::open_in_memory()?;
-    let dir = std::env::temp_dir().join(format!("penta-{name}-{}", std::process::id()));
+    let dir = tempfile::tempdir()?;
     let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -312,7 +312,7 @@ async fn cut_response(
         },
         loopback(addr),
         store.clone(),
-        BlobStore::open(&dir)?,
+        BlobStore::open(dir.path())?,
         EventBus::new(),
         name,
     )
@@ -328,7 +328,6 @@ async fn cut_response(
     client.read_to_string(&mut answer).await?;
     let row = store.list_traffic(1)?.remove(0);
     running.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(row.state, TrafficState::Failed);
     assert!(
         row.state_reason.contains("upstream response body failed"),
@@ -401,7 +400,7 @@ async fn a_cut_script_is_an_error_that_search_counts_as_unread() -> TestResult {
 #[tokio::test]
 async fn a_body_rule_reaches_compressed_and_non_utf8_request_bodies() -> TestResult {
     let (addr, mut wire) = request_bytes("tail").await?;
-    let dir = std::env::temp_dir().join(format!("penta-body-rule-{}", std::process::id()));
+    let dir = tempfile::tempdir()?;
     let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -410,7 +409,7 @@ async fn a_body_rule_reaches_compressed_and_non_utf8_request_bodies() -> TestRes
         },
         loopback(addr),
         WorkspaceStore::open_in_memory()?,
-        BlobStore::open(&dir)?,
+        BlobStore::open(dir.path())?,
         EventBus::new(),
         "body-rule",
     )
@@ -447,7 +446,6 @@ async fn a_body_rule_reaches_compressed_and_non_utf8_request_bodies() -> TestRes
     );
     assert!(sent.ends_with("name=Jos\u{fffd}&role=admin&tail"), "{sent}");
     running.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 

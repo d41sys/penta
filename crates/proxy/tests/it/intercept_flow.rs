@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, TrafficState, WorkspaceStore};
 use policy::{ScopePolicy, ScopeRule, ScopeRuleSpec};
@@ -107,13 +108,9 @@ async fn proxy_with(
     upstream: SocketAddr,
     store: &WorkspaceStore,
     pipeline: ProxyPipelineControls,
-) -> Result<RunningProxy, Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!(
-        "penta-intercept-flow-{}-{}",
-        upstream.port(),
-        std::process::id()
-    ));
-    Ok(start_proxy_with_pipeline(
+) -> Result<ProxyInFolder, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy_with_pipeline(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             record_bodies: true,
@@ -121,12 +118,13 @@ async fn proxy_with(
         },
         ScopePolicy::new(vec![upstream.to_string()], vec![], true),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "intercept-flow",
         pipeline,
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 fn get(upstream: SocketAddr, path: &str) -> String {

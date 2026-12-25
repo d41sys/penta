@@ -2183,8 +2183,8 @@ mod redirect_tests {
             state: Default::default(),
             state_reason: String::new(),
         })?;
-        let dir = std::env::temp_dir().join(format!("penta-replay-blob-{}", std::process::id()));
-        let blobs = BlobStore::open(&dir)?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path())?;
         for given in [None, Some(&blobs)] {
             let err = replay_traffic_by_id(id, &HeaderList::new(), &policy, &store, given, None)
                 .await
@@ -2196,7 +2196,6 @@ mod redirect_tests {
             store.get_traffic_by_id(id + 1)?.is_none(),
             "nothing was sent or recorded"
         );
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

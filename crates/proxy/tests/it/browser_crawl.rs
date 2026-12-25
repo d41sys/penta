@@ -90,8 +90,8 @@ async fn crawl_runs_scripts_captures_fetch_and_reports_dom_sinks() -> TestResult
         return Ok(());
     };
     let addr = start_app().await?;
-    let profile = std::env::temp_dir().join(format!("penta-crawl-test-{}", addr.port()));
-    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let pacer = EgressPacer::new(PaceConfig {
         requests_per_second: 10_000.0,
@@ -119,8 +119,7 @@ async fn crawl_runs_scripts_captures_fetch_and_reports_dom_sinks() -> TestResult
         },
     )
     .await?;
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
 
     let pages: Vec<&str> = report.pages.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(
@@ -179,8 +178,8 @@ async fn clicking_reaches_interaction_calls_but_skips_destructive_buttons() -> T
         return Ok(());
     };
     let addr = start_app().await?;
-    let profile = std::env::temp_dir().join(format!("penta-click-test-{}", addr.port()));
-    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
@@ -206,8 +205,7 @@ async fn clicking_reaches_interaction_calls_but_skips_destructive_buttons() -> T
         |_| {},
     )
     .await?;
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
 
     let urls: Vec<&str> = report
         .script_requests
@@ -231,7 +229,7 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
     };
     let (addr, tag_seen) = start_app_watching_tag().await?;
     let store = WorkspaceStore::open_in_memory()?;
-    let blobs_dir = std::env::temp_dir().join(format!("penta-crawl-proxy-blobs-{}", addr.port()));
+    let blobs_dir = tempfile::tempdir()?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let proxy = start_proxy(
         ProxyConfig {
@@ -240,19 +238,19 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
         },
         policy.clone().for_operator(),
         store.clone(),
-        BlobStore::open(&blobs_dir)?,
+        BlobStore::open(blobs_dir.path())?,
         EventBus::new(),
         "crawl-proxy",
     )
     .await?;
     proxy.intercept.set_enabled(true);
 
-    let profile = std::env::temp_dir().join(format!("penta-crawl-proxy-{}", addr.port()));
+    let profile = tempfile::tempdir()?;
     let flags = [
         format!("--proxy-server=http://{}", proxy.addr),
         "--proxy-bypass-list=<-loopback>".to_string(),
     ];
-    let browser = Browser::launch(&chrome, &profile, &flags)
+    let browser = Browser::launch(&chrome, profile.path(), &flags)
         .await?
         .via_penta_proxy();
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
@@ -273,11 +271,9 @@ async fn crawl_through_the_proxy_is_recorded_as_crawler_and_never_intercepted() 
         |_| {},
     )
     .await?;
-    drop(browser);
+    browser.close().await;
     let held = proxy.intercept.list_pending().len();
     proxy.shutdown();
-    let _ = std::fs::remove_dir_all(&profile);
-    let _ = std::fs::remove_dir_all(&blobs_dir);
 
     assert_eq!(report.pages.len(), 2, "{report:?}");
     assert_eq!(held, 0);
@@ -330,8 +326,8 @@ async fn a_crawl_that_drops_events_says_so() -> TestResult {
             });
         }
     });
-    let profile = std::env::temp_dir().join(format!("penta-flood-test-{}", addr.port()));
-    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
     let store = WorkspaceStore::open_in_memory()?;
@@ -373,15 +369,7 @@ async fn a_crawl_that_drops_events_says_so() -> TestResult {
         },
     )
     .await?;
-    drop(browser);
-    // The killed browser's helpers may still write into the profile for a moment.
-    for _ in 0..10 {
-        let _ = std::fs::remove_dir_all(&profile);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        if !profile.exists() {
-            break;
-        }
-    }
+    browser.close().await;
     assert_eq!(report.pages.len(), 1, "{errors:?}");
     assert!(
         matches!(&errors[..], [e] if e.contains("more events")),
@@ -622,8 +610,8 @@ async fn every_page_source_is_tainted_and_storage_and_cookies_are_left_as_they_w
         return Ok(());
     };
     let (addr, asked) = source_app().await?;
-    let profile = std::env::temp_dir().join(format!("penta-sources-test-{}", addr.port()));
-    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let paths = [
         "/seed",
         "/ref",
@@ -647,8 +635,7 @@ async fn every_page_source_is_tainted_and_storage_and_cookies_are_left_as_they_w
         },
     )
     .await?;
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
 
     let mut hits: Vec<(&str, &str, String)> = report
         .dom_hits
@@ -737,8 +724,8 @@ async fn navigations_to_a_tainted_address_are_reported_and_the_crawl_goes_on() -
         return Ok(());
     };
     let (addr, asked) = source_app().await?;
-    let profile = std::env::temp_dir().join(format!("penta-navigate-test-{}", addr.port()));
-    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let report = crawl_seeds(
         &browser,
         addr,
@@ -754,8 +741,7 @@ async fn navigations_to_a_tainted_address_are_reported_and_the_crawl_goes_on() -
         BrowserCrawlConfig::default(),
     )
     .await?;
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
 
     let mut hits: Vec<(&str, &str, &str)> = report
         .dom_hits
@@ -795,11 +781,10 @@ async fn a_page_cannot_forge_a_hit() -> TestResult {
         return Ok(());
     };
     let (addr, _) = source_app().await?;
-    let profile = std::env::temp_dir().join(format!("penta-forge-test-{}", addr.port()));
-    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let report = crawl_seeds(&browser, addr, &["/forge"], BrowserCrawlConfig::default()).await?;
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
     let hits: Vec<(&str, &str)> = report
         .dom_hits
         .iter()
@@ -816,8 +801,8 @@ async fn a_page_that_hangs_on_a_tainted_value_does_not_stop_the_crawl() -> TestR
         return Ok(());
     };
     let (addr, _) = source_app().await?;
-    let profile = std::env::temp_dir().join(format!("penta-spin-test-{}", addr.port()));
-    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let config = BrowserCrawlConfig {
         page_timeout_ms: 5_000,
         ..BrowserCrawlConfig::default()
@@ -829,8 +814,7 @@ async fn a_page_that_hangs_on_a_tainted_value_does_not_stop_the_crawl() -> TestR
         config,
     )
     .await?;
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
     assert_eq!(report.pages.len(), 4, "{:?}", report.pages);
     let sources: Vec<&str> = report.dom_hits.iter().map(|h| h.source.as_str()).collect();
     assert_eq!(sources, ["referrer"]);
@@ -844,8 +828,8 @@ async fn a_page_that_starts_over_on_a_tainted_value_is_not_loaded_without_end() 
         return Ok(());
     };
     let (addr, asked) = source_app().await?;
-    let profile = std::env::temp_dir().join(format!("penta-reload-test-{}", addr.port()));
-    let browser = Browser::launch(&chrome, &profile, &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let config = BrowserCrawlConfig {
         page_timeout_ms: 5_000,
         ..BrowserCrawlConfig::default()
@@ -858,8 +842,7 @@ async fn a_page_that_starts_over_on_a_tainted_value_is_not_loaded_without_end() 
         }
     })
     .await?;
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
     let asked = asked.lock().map_err(|_| "poisoned")?;
     let loads = |path: &str| {
         asked

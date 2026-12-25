@@ -4,8 +4,9 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::ScopePolicy;
 use protect::{AccessBundle, AgentVaultBroker, SecretVault};
@@ -29,24 +30,22 @@ async fn proxy(
     tag: &str,
     scope: Vec<String>,
     store: &WorkspaceStore,
-) -> std::io::Result<RunningProxy> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!("penta-{tag}-{}-{nanos}", std::process::id()));
-    start_proxy(
+) -> std::io::Result<ProxyInFolder> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
         ScopePolicy::new(scope, vec![], true).for_operator(),
         store.clone(),
-        BlobStore::open(dir.join("blobs")).map_err(std::io::Error::other)?,
+        BlobStore::open(dir.path().join("blobs")).map_err(std::io::Error::other)?,
         EventBus::new(),
         tag,
     )
     .await
-    .map_err(std::io::Error::other)
+    .map_err(std::io::Error::other)?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<String> {
@@ -200,8 +199,8 @@ async fn vault_secrets_are_never_sent_over_unverified_tls() -> TestResult {
     let (origin, mut seen) = spawn_self_signed_origin().await?;
     let broker = vault_for(origin)?;
     let store = WorkspaceStore::open_in_memory()?;
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let blobs = BlobStore::open(std::env::temp_dir().join(format!("penta-vault-tls-{nanos}")))?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::open(dir.path())?;
     let scope = ScopePolicy::new(vec!["localhost".to_string()], vec![], true).for_operator();
     let running = start_proxy_with_vault(
         ProxyConfig {

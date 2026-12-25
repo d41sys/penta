@@ -1445,9 +1445,12 @@ mod tests {
     #[test]
     fn a_notice_whose_payload_cannot_be_stored_says_so() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("penta-wsnotice-{}", std::process::id()));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
-        std::fs::set_permissions(dir.join("blobs"), std::fs::Permissions::from_mode(0o500))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
+        std::fs::set_permissions(
+            dir.path().join("blobs"),
+            std::fs::Permissions::from_mode(0o500),
+        )?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let owner = WsFrameOwner {
@@ -1455,8 +1458,10 @@ mod tests {
             traffic_id: None,
         };
         record_ws_notice(&store, &blobs, &bus, owner, "client_to_server", "stopped");
-        std::fs::set_permissions(dir.join("blobs"), std::fs::Permissions::from_mode(0o700))?;
-        std::fs::remove_dir_all(&dir)?;
+        std::fs::set_permissions(
+            dir.path().join("blobs"),
+            std::fs::Permissions::from_mode(0o700),
+        )?;
         let said = bus.snapshot();
         assert!(
             said.iter()

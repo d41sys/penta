@@ -2745,7 +2745,6 @@ mod traffic_provenance;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn proxy_blocks_out_of_scope_hosts() {
@@ -2785,8 +2784,8 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("penta-proxy-test-{}", now_ms()));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
@@ -2832,7 +2831,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&blocked_buf).contains("403 Forbidden"));
 
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -2852,7 +2850,7 @@ mod tests {
                 }
             }
         });
-        let dir = std::env::temp_dir().join(format!("penta-proxy-prov-{}", now_ms()));
+        let dir = tempfile::tempdir()?;
         let store = WorkspaceStore::open_in_memory()?;
         let running = start_proxy(
             ProxyConfig {
@@ -2862,7 +2860,7 @@ mod tests {
             },
             ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true),
             store.clone(),
-            BlobStore::open(dir.join("blobs"))?,
+            BlobStore::open(dir.path().join("blobs"))?,
             EventBus::new(),
             "prov-test",
         )
@@ -2912,7 +2910,6 @@ mod tests {
             assert_eq!(r.listener_port, Some(running.addr.port()));
         }
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -2932,7 +2929,7 @@ mod tests {
                     .await;
             }
         });
-        let dir = std::env::temp_dir().join(format!("penta-proxy-unscoped-{}", now_ms()));
+        let dir = tempfile::tempdir()?;
         let store = WorkspaceStore::open_in_memory()?;
         // The operator's policy with nothing in scope: every host may be reached.
         let running = start_proxy(
@@ -2943,7 +2940,7 @@ mod tests {
             },
             ScopePolicy::new(vec![], vec![], true).for_operator(),
             store.clone(),
-            BlobStore::open(dir.join("blobs"))?,
+            BlobStore::open(dir.path().join("blobs"))?,
             EventBus::new(),
             "unscoped-test",
         )
@@ -2989,7 +2986,6 @@ mod tests {
         );
         assert!(!String::from_utf8_lossy(&out).contains("X-Mark"));
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -3035,8 +3031,8 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("penta-rewrite-int-{}", now_ms()));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
@@ -3138,7 +3134,6 @@ mod tests {
         assert!(intercepted_resp.contains("edited=1"));
 
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -3249,8 +3244,8 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("penta-passive-ctx-{}", now_ms()));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
@@ -3287,7 +3282,6 @@ mod tests {
         assert!(rule_ids.contains(&"PASSIVE-CORS-REFLECTED-ORIGIN"));
 
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

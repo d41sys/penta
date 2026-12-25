@@ -6,11 +6,12 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use domain::{
     BlobStore, EventBus, EventKind, TrafficRecord, TrafficState, WorkspaceEvent, WorkspaceStore,
 };
 use policy::ScopePolicy;
-use proxy::{ProxyConfig, ProxyPipelineControls, RunningProxy, start_proxy_with_pipeline};
+use proxy::{ProxyConfig, ProxyPipelineControls, start_proxy_with_pipeline};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -73,13 +74,9 @@ async fn proxy_for(
     store: &WorkspaceStore,
     bus: &EventBus,
     tag: &str,
-) -> Result<RunningProxy, Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!(
-        "penta-traffic-lifecycle-{tag}-{}-{}",
-        upstream.port(),
-        std::process::id()
-    ));
-    Ok(start_proxy_with_pipeline(
+) -> Result<ProxyInFolder, Box<dyn std::error::Error>> {
+    let dir = tempfile::Builder::new().prefix(tag).tempdir()?;
+    let running = start_proxy_with_pipeline(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             record_bodies: true,
@@ -87,12 +84,13 @@ async fn proxy_for(
         },
         ScopePolicy::new(vec![upstream.to_string()], vec![], true),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         bus.clone(),
         "traffic-lifecycle",
         ProxyPipelineControls::default(),
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 fn get(upstream: SocketAddr, path: &str) -> String {
@@ -241,11 +239,8 @@ async fn a_pending_exchange_deleted_before_its_response_queues_the_response_body
 
     let client = tokio::spawn(send(proxy.addr, get(up, "/deleted")));
     let pending = row_when(&store, "/deleted", |_| true).await?;
-    let elsewhere = std::env::temp_dir().join(format!(
-        "penta-traffic-lifecycle-deleted-elsewhere-{}",
-        std::process::id()
-    ));
-    let gone = store.delete_traffic(&[pending.id], &BlobStore::open(&elsewhere)?)?;
+    let elsewhere = tempfile::tempdir()?;
+    let gone = store.delete_traffic(&[pending.id], &BlobStore::open(elsewhere.path())?)?;
     assert_eq!(gone.deleted, 1);
 
     release.notify_one();
@@ -266,7 +261,6 @@ async fn a_pending_exchange_deleted_before_its_response_queues_the_response_body
     .map_err(|_| "the response body was never queued for removal")?;
     assert!(store.list_traffic(50)?.is_empty(), "no row comes back");
     proxy.shutdown();
-    let _ = std::fs::remove_dir_all(&elsewhere);
     Ok(())
 }
 

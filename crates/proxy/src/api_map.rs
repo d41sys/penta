@@ -581,20 +581,18 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     struct Workspace {
-        dir: std::path::PathBuf,
         store: WorkspaceStore,
         blobs: BlobStore,
+        _dir: tempfile::TempDir,
     }
 
     impl Workspace {
         fn new(name: &str) -> Result<Self, Box<dyn std::error::Error>> {
-            let dir =
-                std::env::temp_dir().join(format!("penta-api-map-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = tempfile::Builder::new().prefix(name).tempdir()?;
             Ok(Self {
                 store: WorkspaceStore::open_in_memory()?,
-                blobs: BlobStore::open(&dir)?,
-                dir,
+                blobs: BlobStore::open(dir.path())?,
+                _dir: dir,
             })
         }
 
@@ -635,12 +633,6 @@ mod tests {
             assert!(text.len() <= MAX_ANSWER_BYTES + 1024, "{}", text.len());
             assert!(!text.contains("ordinary9Qm2Lx7"), "{text}");
             Ok(serde_json::from_str(&text)?)
-        }
-    }
-
-    impl Drop for Workspace {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
