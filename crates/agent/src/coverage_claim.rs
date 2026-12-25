@@ -3,7 +3,12 @@
 //! surface, and "reported" on a finding. This shows that the surface was reached, not that the
 //! test was a good one.
 
-use domain::{FindingLane, StoreError, TrafficRecord, TrafficState, WorkspaceStore};
+use domain::{
+    CoverageEntryRecord, FindingLane, FindingRecord, StoreError, TrafficRecord, TrafficState,
+    WorkspaceStore,
+};
+
+use proxy::fold_path_template;
 
 use crate::autonomous::CoverageOutcome;
 use crate::evidence::{EvidenceClaim, bare_host, check_evidence};
@@ -15,6 +20,91 @@ pub(crate) struct CoverageClaim<'a> {
     pub traffic_ids: Vec<i64>,
     pub finding_id: &'a str,
     pub reason: &'a str,
+}
+
+/// What the id of an entry that `record_coverage` wrote starts with.
+pub(crate) const AGENT_ENTRY: &str = "cov-agent:";
+
+const TRAFFIC_ID: &str = "traffic_id=";
+const FINDING_ID: &str = "finding_id=";
+
+impl CoverageClaim<'_> {
+    /// The entry's text for evidence. The ledger has one field for it, so the ids that were
+    /// checked go before the model's own `words`; [`cited_in`] reads them back.
+    pub(crate) fn evidence(&self, words: &str) -> String {
+        let mut parts: Vec<String> = self
+            .traffic_ids
+            .iter()
+            .map(|id| format!("{TRAFFIC_ID}{id}"))
+            .collect();
+        if !self.finding_id.is_empty() {
+            parts.push(format!("{FINDING_ID}{}", self.finding_id));
+        }
+        if !words.is_empty() {
+            parts.push(words.to_string());
+        }
+        parts.join("; ")
+    }
+}
+
+/// The exchanges and the finding that [`CoverageClaim::evidence`] put before the words.
+fn cited_in(evidence: &str) -> (Vec<i64>, Option<&str>) {
+    let mut ids = Vec::new();
+    for part in evidence.split("; ") {
+        match part.strip_prefix(TRAFFIC_ID).map(str::parse) {
+            Some(Ok(id)) => ids.push(id),
+            _ => return (ids, part.strip_prefix(FINDING_ID)),
+        }
+    }
+    (ids, None)
+}
+
+/// What an entry of the Coverage Ledger shows was tested.
+pub(crate) enum Tested<'a> {
+    Nothing,
+    Exchanges(Vec<TrafficRecord>),
+    /// Only its text says so: a person wrote it, or its exchanges are no longer in History.
+    Named(Vec<Target<'a>>),
+}
+
+/// An import's entry, which has evidence of its own, shows nothing here: that a tool found an
+/// address is not a test of it. Nor does one the agent wrote before it had to cite something.
+pub(crate) fn tested_by<'a>(
+    store: &WorkspaceStore,
+    entry: &'a CoverageEntryRecord,
+) -> Result<Tested<'a>, StoreError> {
+    match CoverageOutcome::parse(&entry.outcome) {
+        Some(
+            CoverageOutcome::Reported | CoverageOutcome::NoIssueFound | CoverageOutcome::RuledOut,
+        ) => {}
+        Some(CoverageOutcome::NotApplicable | CoverageOutcome::NeedsFollowup) | None => {
+            return Ok(Tested::Nothing);
+        }
+    }
+    let (mut ids, finding_id) = cited_in(&entry.evidence);
+    let by_a_person = entry.evidence.is_empty() && !entry.id.starts_with(AGENT_ENTRY);
+    if ids.is_empty() && finding_id.is_none() && !by_a_person {
+        return Ok(Tested::Nothing);
+    }
+    // A finding that was dismissed since was tested all the same.
+    if let Some(id) = finding_id
+        && let Some(finding) = store.get_finding(id)?
+    {
+        ids.extend(exchanges_of(store, &finding)?);
+    }
+    let surfaces = targets(&entry.surface);
+    let mut exchanges = Vec::with_capacity(ids.len());
+    for id in ids {
+        exchanges.extend(store.get_traffic_by_id(id)?.filter(|exchange| {
+            exchange.state == TrafficState::Complete
+                && (surfaces.is_empty() || surfaces.iter().any(|s| s.was_reached_by(exchange)))
+        }));
+    }
+    Ok(if exchanges.is_empty() {
+        Tested::Named(surfaces)
+    } else {
+        Tested::Exchanges(exchanges)
+    })
 }
 
 /// `Err` says what is missing, for the model to act on.
@@ -100,7 +190,11 @@ fn reported_in(store: &WorkspaceStore, id: &str) -> Result<Vec<i64>, String> {
             "finding '{id}' was dismissed, so nothing was reported on this surface"
         ));
     }
-    let evidence = store.list_finding_evidence(Some(id)).map_err(read)?;
+    exchanges_of(store, &finding).map_err(read)
+}
+
+fn exchanges_of(store: &WorkspaceStore, finding: &FindingRecord) -> Result<Vec<i64>, StoreError> {
+    let evidence = store.list_finding_evidence(Some(&finding.id))?;
     Ok(finding
         .traffic_id
         .into_iter()
@@ -110,7 +204,7 @@ fn reported_in(store: &WorkspaceStore, id: &str) -> Result<Vec<i64>, String> {
 
 /// An endpoint, or everything below a path, that the text of a surface names.
 #[derive(Debug, PartialEq, Eq)]
-struct Target<'a> {
+pub(crate) struct Target<'a> {
     text: &'a str,
     method: Option<&'a str>,
     host: Option<String>,
@@ -118,6 +212,29 @@ struct Target<'a> {
 }
 
 impl Target<'_> {
+    /// Whether this text alone names the endpoint of `exchange`: that one and not what is below
+    /// it, unless it ends in `*`. Without a method it is about `GET`, and `/users/{id}` is not
+    /// about `/users/settings`.
+    pub(crate) fn names(&self, exchange: &TrafficRecord) -> bool {
+        let below = self
+            .segments
+            .last()
+            .is_some_and(|last| last.starts_with('*'));
+        let path = exchange.path.split(['?', '#']).next().unwrap_or_default();
+        let folded = fold_path_template(path).template;
+        let ids_only = self
+            .segments
+            .iter()
+            .zip(segments(path).into_iter().zip(segments(&folded)))
+            .all(|(named, (seen, folded))| {
+                *named == seen || named.starts_with('*') || folded != seen
+            });
+        self.was_reached_by(exchange)
+            && ids_only
+            && (below || self.segments.len() == segments(&exchange.path).len())
+            && (self.method.is_some() || exchange.method.eq_ignore_ascii_case("GET"))
+    }
+
     fn was_reached_by(&self, exchange: &TrafficRecord) -> bool {
         let path = segments(&exchange.path);
         self.method

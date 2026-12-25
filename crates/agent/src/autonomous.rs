@@ -28,9 +28,7 @@ use policy::{
     StreamedOutcome, frame_untrusted_output, generate_run_nonce,
 };
 use protect::{AgentVaultBroker, AuthRole, ModelVisibleScrubber};
-use proxy::api_map::{
-    API_MAP_DESCRIPTION, API_MAP_TOOL, ApiMapQuery, api_map, api_map_input_schema,
-};
+use proxy::api_map::{API_MAP_DESCRIPTION, API_MAP_TOOL};
 use proxy::{
     ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, diff_role_replay,
     replay_with_options,
@@ -42,7 +40,7 @@ use url::Url;
 
 use crate::budget::{self, BudgetLedger, Usage};
 use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
-use crate::coverage_claim::{CoverageClaim, check_coverage};
+use crate::coverage_claim::{AGENT_ENTRY, CoverageClaim, check_coverage};
 use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector, Verdict,
 };
@@ -57,6 +55,7 @@ use crate::pool::{
 use crate::proof_gate::{GateContext, GateError, GateOutcome, parse_submission, submit_finding};
 use crate::skills::{list_playbook_skills, screen_playbook_skills};
 use crate::tool_args;
+use crate::untested;
 use crate::verifier::{ProofLevel, ProofReport, ProxyRoute};
 
 const MAX_SKILLS_PROMPT_BYTES: usize = 8 * 1024;
@@ -1107,7 +1106,7 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
         ToolSchema {
             name: API_MAP_TOOL.to_string(),
             description: API_MAP_DESCRIPTION.to_string(),
-            parameters: api_map_input_schema(),
+            parameters: untested::api_map_schema(),
         },
         ToolSchema {
             name: "list_assets".to_string(),
@@ -2325,17 +2324,13 @@ async fn execute_agent_tool(
                 ),
             }
         }
-        API_MAP_TOOL => {
-            let map = ApiMapQuery::from_arguments(Some(&call.arguments))
-                .and_then(|query| api_map(store, blobs, &query).map_err(|e| e.to_string()));
-            (
-                match map {
-                    Ok(map) => ToolOutput::framed(API_MAP_TOOL, map),
-                    Err(e) => ToolOutput::framed("tool_error", format!("api_map error: {e}")),
-                },
-                None,
-            )
-        }
+        API_MAP_TOOL => (
+            match untested::api_map_call(store, blobs, policy, &call.arguments) {
+                Ok(map) => ToolOutput::framed(API_MAP_TOOL, map),
+                Err(e) => ToolOutput::framed("tool_error", format!("api_map error: {e}")),
+            },
+            None,
+        ),
         "list_assets" => match store.load_asset_graph() {
             Ok(g) => {
                 let raw = serde_json::to_string(&g.export_snapshot())
@@ -2605,23 +2600,12 @@ async fn execute_agent_tool(
                     None,
                 );
             }
-            // The ledger has one text for evidence, so what was checked goes first in it.
-            let cited: Vec<String> = claim
-                .traffic_ids
-                .iter()
-                .map(|id| format!("traffic_id={id}"))
-                .chain(
-                    (!claim.finding_id.is_empty())
-                        .then(|| format!("finding_id={}", claim.finding_id)),
-                )
-                .chain((!text("evidence").is_empty()).then(|| text("evidence").to_string()))
-                .collect();
-            let evidence = cited.join("; ");
+            let evidence = claim.evidence(text("evidence"));
             let reason = claim.reason.to_string();
             // One current row per (surface, risk area), as in the ARTEX coverage ledger: a later
             // verdict on the same pair replaces the earlier one instead of leaving it counted.
             let id = format!(
-                "cov-agent:{}:{}",
+                "{AGENT_ENTRY}{}:{}",
                 surface.to_ascii_lowercase(),
                 risk_area.to_ascii_lowercase()
             );

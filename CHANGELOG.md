@@ -16,6 +16,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 - `just juice` starts a practice target in Docker: OWASP Juice Shop with extra pages, servers and sample files for Penta's tools to find. `/lab/` on it lists them.
 - `penta export-openapi` and the `api_map` tool read the data in Next.js pages. The schema of an HTML page that carries a `__NEXT_DATA__` element has the schema of its `props` under `x-next-data`, also when the page is over 256 KiB, and a name in the page's path that its route calls a parameter (`/users/[name]`) is one. Pages of the App Router carry no such element.
 - **The agent must show what it tested.** `record_coverage` takes `no_issue_found` and `ruled_out` only with the History ids of completed exchanges with the paths the entry names, `reported` only with a finding there that was not dismissed, and `not_applicable` only with a reason. The entry's evidence starts with the ids. Entries you add in Findings → Coverage are taken as before.
+- The agent can ask which captured endpoints it has not tested. `api_map` with `untested` lists the ones in scope that no coverage entry shows a test of. An entry counts for the endpoints of the exchanges it cites, and one you wrote for the method and path it names; `needs_followup`, `not_applicable` and what an import found do not count.
 
 ### Changed
 

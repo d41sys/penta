@@ -28,6 +28,7 @@ pub mod tabletop;
 #[cfg(test)]
 mod test_support;
 mod tool_args;
+mod untested;
 pub mod verifier;
 pub mod workbench_settings;
 
