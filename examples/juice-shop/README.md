@@ -9,6 +9,7 @@ OWASP Juice Shop, unmodified, behind a small gateway that adds a flaw or an inpu
 ```
 just juice        # build and start, then open http://127.0.0.1:3000/lab/
 just juice-test   # run Penta's tools against it
+just juice-score  # count what each scanner finds, wrongly reports and misses (six minutes)
 just juice-stop   # stop it; the next start is clean
 ```
 
@@ -17,6 +18,23 @@ The first build needs the network and about 2 GB of Docker space.
 In Penta, add `127.0.0.1:3000` to the scope. Add `127.0.0.1:3443` to `127.0.0.1:3446` for the TLS checks.
 
 `/lab/` lists every page and sample file with the tool it is for and what that tool should report. `/lab/index.json` is the same list as JSON. On a page or file marked `None` or `safe`, the tool named beside it should report nothing.
+
+## Score
+
+`just juice-score` runs the passive scan, active scan, API scan, content discovery, JWT attack, desync scan and authorization check on every route, and compares their reports with `/lab/index.json`. It prints a table and the list of misses and false alarms, and writes both to `target/juice-score.json`.
+
+|Column|Counts|
+|---|---|
+|Flaws, Found, Missed, Recall|Flaws on routes that name the tool. A route can have more than one.|
+|Safe routes|Routes marked `None` that the tool gave a verdict on. The passive scan, API scan and content discovery describe an answer, so they count only routes that name them.|
+|False alarms|Safe routes the tool reported something on.|
+|Other reports|Reports that the index neither asks for nor rules out, such as a missing header on an XSS page. They are not compared, and a lab that was attacked before can give one more or less.|
+
+`score.json` in this folder is the score to compare with. The command fails when a flaw is missed or a false alarm raised that is not in it. When the new score is the one to keep, copy `target/juice-score.json` over it.
+
+A new route needs its request and the rule that names its flaw in `crates/proxy/tests/it/lab_score.rs`.
+
+The score leaves out the TLS ports, WebSockets, plugins, sample files and the tools the table does not name. The active scan runs with the HTTP and SMTP Collaborator, not the DNS one, so it cannot find the flaw of `/lab/lookup`.
 
 ## Logins
 
