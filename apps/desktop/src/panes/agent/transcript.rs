@@ -321,6 +321,7 @@ fn offer_line(cx: &Cx, key: &str, offer: &str) -> El<App> {
         cx.theme(),
         format!("Always allow in this chat covers {offer}"),
     )
+    .max_lines(6)
     .key(key)
 }
 
