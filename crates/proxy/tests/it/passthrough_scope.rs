@@ -8,7 +8,7 @@ use proxy::{ProxyConfig, ProxyStartOptions, start_proxy_with_options};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Upstream that answers each connection with its first request line.
+/// Upstream that answers each connection with the request head it got.
 async fn spawn_echo_upstream() -> Result<std::net::SocketAddr, std::io::Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -18,8 +18,7 @@ async fn spawn_echo_upstream() -> Result<std::net::SocketAddr, std::io::Error> {
                 let mut buf = [0_u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]);
-                let line = head.lines().next().unwrap_or_default().to_string();
-                let body = format!("SAW {line}");
+                let body = format!("SAW {head}");
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -56,13 +55,15 @@ async fn out_of_scope_http_and_connect_pass_through_unrecorded() -> Result<(), B
     let mut client = TcpStream::connect(running.addr).await?;
     client
         .write_all(
-            format!("GET http://{upstream}/plain?q=1 HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n")
+            format!("GET http://{upstream}/plain?q=1 HTTP/1.1\r\nHost: {upstream}\r\nX-Penta-Tool: t\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await?;
     let mut out = String::new();
     client.read_to_string(&mut out).await?;
     assert!(out.contains("SAW GET /plain?q=1 HTTP/1.1"), "{out}");
+    // The crawler's mark is for the proxy only.
+    assert!(!out.to_lowercase().contains("x-penta-tool"), "{out}");
 
     // CONNECT: blind tunnel, the upstream sees the client's bytes verbatim.
     let mut client = TcpStream::connect(running.addr).await?;

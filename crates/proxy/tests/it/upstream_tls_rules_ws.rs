@@ -552,7 +552,7 @@ async fn websocket_offer_is_stripped_frames_are_text_and_oversize_frames_leave_a
     let request = format!(
         "GET http://{server}/live HTTP/1.1\r\nHost: {server}\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Version: 13\r\nX-Penta-Tool: t\r\n\
          Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
     );
     client.write_all(request.as_bytes()).await?;
@@ -561,12 +561,13 @@ async fn websocket_offer_is_stripped_frames_are_text_and_oversize_frames_leave_a
     let upstream_head = tokio::time::timeout(WAIT, handshakes.recv())
         .await?
         .ok_or("server saw no handshake")?;
-    assert!(
-        !upstream_head
-            .to_ascii_lowercase()
-            .contains("sec-websocket-extensions"),
-        "{upstream_head}"
-    );
+    // Nor does the crawler's mark, which is for the proxy only, reach the server.
+    for absent in ["sec-websocket-extensions", "x-penta-tool"] {
+        assert!(
+            !upstream_head.to_ascii_lowercase().contains(absent),
+            "{upstream_head}"
+        );
+    }
 
     client
         .write_all(&encode_ws_frame(true, 0, 0x1, Some([1, 2, 3, 4]), b"hello"))
