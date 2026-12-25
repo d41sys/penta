@@ -125,6 +125,7 @@ pub struct PopoverPanel<S> {
     width: f32,
     body: Vec<El<S>>,
     foot: Vec<El<S>>,
+    primary: Option<(String, String, Press<S>)>,
     reset: Option<(bool, Press<S>)>,
     close: Option<Press<S>>,
 }
@@ -139,6 +140,7 @@ pub fn popover_panel<S: 'static>(key: &str, anchor: &str, title: &str) -> Popove
         width: PANEL_W,
         body: Vec::new(),
         foot: Vec::new(),
+        primary: None,
         reset: None,
         close: None,
     }
@@ -167,6 +169,18 @@ impl<S: 'static> PopoverPanel<S> {
         self
     }
 
+    /// What the panel is for, when it is a form ("Stash", "Apply"): the last button of the
+    /// footer, keyed `key`, in view however long the body is. Done is then Cancel.
+    pub fn primary(
+        mut self,
+        key: impl Into<String>,
+        label: impl Into<String>,
+        f: impl Fn(&mut S, &mut Act) + 'static,
+    ) -> Self {
+        self.primary = Some((key.into(), label.into(), Rc::new(f)));
+        self
+    }
+
     /// Done, Escape and a press outside: the panel closes.
     pub fn on_close(mut self, f: impl Fn(&mut S, &mut Act) + 'static) -> Self {
         self.close = Some(Rc::new(f));
@@ -182,6 +196,7 @@ impl<S: 'static> PopoverPanel<S> {
             .key(format!("{key}-head"))
             .w_full()
             .h(tk.control_h + 2.0 * space::XS)
+            .shrink(0.0)
             .pad_xy(tk.inset, 0.0)
             .align(Align::Center)
             .child(
@@ -231,12 +246,23 @@ impl<S: 'static> PopoverPanel<S> {
         panel = floating(t, panel);
         if let Some(close) = self.close {
             let done = Rc::clone(&close);
+            let (label, kind) = match self.primary {
+                Some(_) => ("Cancel", Kind::Quiet),
+                None => ("Done", Kind::Primary),
+            };
             foot = foot.child(
-                button(cx, &format!("{key}-done"), "Done", Kind::Primary)
+                button(cx, &format!("{key}-done"), label, kind)
                     .on_press(move |s: &mut S, a| done(s, a))
                     .build(cx),
             );
             panel = panel.on_dismiss_with(move |s: &mut S, a| close(s, a));
+        }
+        if let Some((key, label, press)) = self.primary {
+            foot = foot.child(
+                button(cx, &key, &label, Kind::Primary)
+                    .on_press(move |s: &mut S, a| press(s, a))
+                    .build(cx),
+            );
         }
         // While the body runs under the foot its fade parts them; a rule there would double
         // the row rules of the body that scroll up to it.

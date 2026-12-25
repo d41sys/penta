@@ -9,8 +9,7 @@ use weft::kit::Dialog;
 use weft::{Act, Cx, El, col};
 
 use super::controls::{Kind, button_row};
-use super::scroll::{FadeScroll, Surface};
-
+use super::scroll::{FadeScroll, Surface, probe, probed};
 use super::tokens::Tokens;
 
 type Press<S> = Rc<dyn Fn(&mut S, &mut Act)>;
@@ -18,7 +17,7 @@ type Press<S> = Rc<dyn Fn(&mut S, &mut Act)>;
 /// The width of a small dialog unless told otherwise.
 const WIDTH: f32 = 420.0;
 
-/// The height of the window a scrolling dialog leaves to its title, buttons and edges.
+/// The height of the window a dialog's fields leave to its title, buttons and edges.
 const CHROME: f32 = 200.0;
 
 /// A small dialog being built: see [`dialog`].
@@ -67,8 +66,9 @@ impl<S: 'static> SmallDialog<S> {
         self
     }
 
-    /// The fields scroll (key `<key>-list`) when they are taller than the window allows, and
-    /// the buttons stay in view: for a dialog whose length is the data's.
+    /// The fields are a scroll view (key `<key>-list`) from the first frame: for a dialog whose
+    /// length is the data's. Any other dialog's fields become one as soon as they are taller
+    /// than the window allows, so the buttons are always in view.
     pub fn scroll_fields(mut self) -> Self {
         self.scroll = true;
         self
@@ -149,11 +149,23 @@ impl<S: 'static> SmallDialog<S> {
                 },
             );
         }
-        let mut fields = col().w_full().gap(tk.block).children(self.fields);
-        if self.scroll {
-            fields = fields
-                .max_h((cx.size().1 - CHROME).max(tk.control_h))
-                .fade_scroll_y(cx, &format!("{}-list", self.key), Surface::Raised);
+        let room = (cx.size().1 - CHROME).max(tk.control_h);
+        let probe_key = format!("{}-probe", self.key);
+        let too_tall = probed(cx, &probe_key).is_some_and(|(_, h)| h > room);
+        // The probe is in the content, not in the view that scrolls it: it says how tall the
+        // fields are, whether they scroll or not.
+        let mut fields = col()
+            .w_full()
+            .shrink(0.0)
+            .gap(tk.block)
+            .child(probe(&probe_key))
+            .children(self.fields);
+        if self.scroll || too_tall {
+            fields = col().w_full().max_h(room).child(fields).fade_scroll_y(
+                cx,
+                &format!("{}-list", self.key),
+                Surface::Raised,
+            );
         }
         let body = col()
             .key(format!("{}-fields", self.key))
@@ -190,6 +202,35 @@ mod tests {
             root = root.child(e);
         }
         root
+    }
+
+    fn tall(_: &Demo, cx: &Cx) -> El<Demo> {
+        let mut root = col().size(900.0, 600.0);
+        let mut dialog = super::dialog("tall", "A long form").primary("Save", |_, _| {});
+        for i in 0..30 {
+            dialog = dialog.field(crate::text::body(cx.theme(), format!("Field {i}")));
+        }
+        for e in dialog.build(cx) {
+            root = root.child(e);
+        }
+        root
+    }
+
+    #[test]
+    fn a_dialog_taller_than_the_window_keeps_its_buttons_in_view() {
+        let mut rt = window(tall, (900.0, 600.0), true, Parts::Lines);
+        for _ in 0..4 {
+            rt.advance(0.3);
+        }
+        let dialog = rt.rect_of("tall").expect("the dialog");
+        assert!(
+            dialog.y >= 0.0 && dialog.y + dialog.h <= 600.0,
+            "{dialog:?}"
+        );
+        for key in ["tall-dismiss", "tall-primary"] {
+            let b = rt.rect_of(key).expect(key);
+            assert!(b.y + b.h <= dialog.y + dialog.h, "{key}: {b:?}");
+        }
     }
 
     #[test]
