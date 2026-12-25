@@ -150,6 +150,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     summary: String::new(),
                     tone: Tone::Neutral,
                     details: vec![("Thought", words.clone())],
+                    asking: false,
                 },
             )),
             AgentEntry::Tool {
@@ -183,6 +184,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                         summary: result.as_deref().map(result_summary).unwrap_or_default(),
                         tone: status.tone(),
                         details,
+                        asking: *status == ToolStatus::PendingApproval,
                     },
                 ));
                 if *status == ToolStatus::PendingApproval {
@@ -407,7 +409,40 @@ fn approval_row(
 fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
+    // The order of `approval_row`: no first, yes for good, and yes last as the primary.
+    let is_no = |kind: &str| matches!(kind, "reject_once" | "reject_always");
     let mut group = ui::button_row("agent-acp-perm-actions");
+    // The agent's own "reject once" is Penta's Deny; a second one beside it would say it twice.
+    if !perm.options.iter().any(|o| o.kind == "reject_once") {
+        let key = perm.key.clone();
+        group = group.button("agent-acp-perm-cancel", "Deny", Kind::Danger, move |b| {
+            b.on_press(move |app: &mut App, _| respond_permission(app, key.clone(), None))
+        });
+    }
+    let option = |idx: usize, primary: bool| {
+        let opt = &perm.options[idx];
+        let key = perm.key.clone();
+        let opt_id = Some(opt.option_id.clone());
+        let kind = match opt.kind.as_str() {
+            "allow_once" if primary => Kind::Primary,
+            kind if is_no(kind) => Kind::Danger,
+            _ => Kind::Quiet,
+        };
+        (
+            format!("agent-acp-perm-opt-{idx}"),
+            opt.name.clone(),
+            kind,
+            move |app: &mut App, _: &mut weft::Act| {
+                respond_permission(app, key.clone(), opt_id.clone());
+            },
+        )
+    };
+    let (no, yes): (Vec<usize>, Vec<usize>) =
+        (0..perm.options.len()).partition(|&i| is_no(&perm.options[i].kind));
+    for idx in no {
+        let (key, name, kind, press) = option(idx, false);
+        group = group.button(&key, &name, kind, move |b| b.on_press(press));
+    }
     if perm.offer.is_some() {
         let key = perm.key.clone();
         group = group.button(
@@ -417,40 +452,22 @@ fn permission_view(cx: &Cx, perm: &PendingPermissionView) -> El<App> {
             move |b| b.on_press(move |app: &mut App, _| always_allow_permission(app, key.clone())),
         );
     }
-    let mut primary_taken = false;
-    for (idx, opt) in perm.options.iter().enumerate() {
-        let key = perm.key.clone();
-        let opt_id = Some(opt.option_id.clone());
-        let kind = match opt.kind.as_str() {
-            // The agent may offer several "allow once" options: only the first is the primary.
-            "allow_once" if !primary_taken => {
-                primary_taken = true;
-                Kind::Primary
-            }
-            "reject_once" | "reject_always" => Kind::Danger,
-            _ => Kind::Quiet,
-        };
-        group = group.button(
-            &format!("agent-acp-perm-opt-{idx}"),
-            &opt.name,
-            kind,
-            move |b| {
-                b.on_press(move |app: &mut App, _| {
-                    respond_permission(app, key.clone(), opt_id.clone());
-                })
-            },
-        );
+    // The agent may offer several "allow once" options: only the first is the primary, and it
+    // goes last.
+    let first = yes
+        .iter()
+        .copied()
+        .find(|&i| perm.options[i].kind == "allow_once");
+    let rest = yes.into_iter().filter(|&i| Some(i) != first);
+    for (idx, primary) in rest.map(|i| (i, false)).chain(first.map(|i| (i, true))) {
+        let (key, name, kind, press) = option(idx, primary);
+        group = group.button(&key, &name, kind, move |b| b.on_press(press));
     }
-    let cancel_key = perm.key.clone();
-    let actions = wrap_row().w_full().gap(tk.gap).align(Align::Center).child(
-        group
-            .button("agent-acp-perm-cancel", "Deny", Kind::Ghost, move |b| {
-                b.on_press(move |app: &mut App, _| {
-                    respond_permission(app, cancel_key.clone(), None)
-                })
-            })
-            .build(cx),
-    );
+    let actions = wrap_row()
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(group.build(cx));
     let mut block = col()
         .key("agent-acp-permission-gate")
         .w_full()

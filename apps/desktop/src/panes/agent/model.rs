@@ -347,7 +347,8 @@ pub enum AgentEntry {
     },
 }
 
-/// The tool's target, for its folded row: the argument that names what it touches.
+/// The tool's target, for its folded row: the argument that names what it touches, after the
+/// HTTP method when the call says one, so a DELETE never reads as the GET of the same URL.
 pub fn tool_target(target: &str, arguments: &Value) -> String {
     const NAMED: [&str; 8] = [
         "url", "target", "host", "path", "query", "endpoint", "id", "name",
@@ -358,9 +359,13 @@ pub fn tool_target(target: &str, arguments: &Value) -> String {
     if let Some(obj) = arguments.as_object() {
         for key in NAMED {
             if let Some(v) = obj.get(key) {
-                return match v {
+                let named = match v {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
+                };
+                return match obj.get("method").and_then(Value::as_str) {
+                    Some(method) => format!("{method} {named}"),
+                    None => named,
                 };
             }
         }
@@ -503,9 +508,10 @@ mod tests {
     #[test]
     fn a_tool_names_its_target_by_the_argument_that_says_it() {
         assert_eq!(
-            tool_target("", &json!({"method": "GET", "url": "http://a/b"})),
-            "http://a/b"
+            tool_target("", &json!({"method": "DELETE", "url": "http://a/b"})),
+            "DELETE http://a/b"
         );
+        assert_eq!(tool_target("", &json!({"url": "http://a/b"})), "http://a/b");
         assert_eq!(tool_target("Run curl", &json!({"url": "x"})), "Run curl");
         assert_eq!(tool_target("", &json!({})), "");
     }

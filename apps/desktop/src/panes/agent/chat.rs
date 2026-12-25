@@ -292,6 +292,9 @@ pub struct ToolRow<'a> {
     pub summary: String,
     pub tone: Tone,
     pub details: Vec<(&'static str, String)>,
+    /// The call waits for the operator's answer: its input shows until it is folded, since an
+    /// answer is to what the call does, not to its name.
+    pub asking: bool,
 }
 
 /// Whether the folded row `key` is open.
@@ -302,8 +305,13 @@ pub fn is_open(app: &App, key: &str) -> bool {
 pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let open = is_open(app, &r.key);
     let can_open = !r.details.is_empty();
+    let toggle_key = if r.asking {
+        format!("{}-asked", r.key)
+    } else {
+        r.key.clone()
+    };
+    let open = is_open(app, &toggle_key) != r.asking;
     let ink = match r.tone {
         Tone::Neutral => t.colors.text_muted,
         Tone::Accent => t.colors.accent,
@@ -311,7 +319,6 @@ pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
         Tone::Warning => t.colors.warning,
         Tone::Danger => t.colors.danger,
     };
-    let toggle_key = r.key.clone();
     let glyph = if !can_open {
         Builtin::Wrench
     } else if open {
@@ -356,7 +363,7 @@ pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
     if can_open {
         line = line
             .role(Role::Button)
-            .label(format!("{} {}", r.name, r.status))
+            .label(format!("{} {} {}", r.name, r.target, r.status))
             .selected(open)
             .focusable()
             .focus_ring(t.colors.focus_ring)
