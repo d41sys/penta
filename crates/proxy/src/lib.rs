@@ -955,11 +955,14 @@ async fn forward_http_exchange(
     let initial_policy = state.scope_snapshot();
     let pipeline = state.pipeline_snapshot();
     let pipeline_judged = Arc::clone(&pipeline);
-    let mut req_headers = capture_headers(req.headers());
-    let from_crawler = req_headers
+    // Taken off the request itself: pass-through and WebSocket send its headers on.
+    let from_crawler = req
+        .headers()
         .get_all(CRAWLER_TOOL_HEADER)
+        .iter()
         .any(|v| v == CRAWLER_TOKEN.as_str());
-    req_headers.remove(CRAWLER_TOOL_HEADER);
+    req.headers_mut().remove(CRAWLER_TOOL_HEADER);
+    let mut req_headers = capture_headers(req.headers());
     asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
     let asked_hosts = |headers: &HeaderList| {
         AskedHosts::of(headers, &host, port)
@@ -2635,6 +2638,8 @@ pub fn redact_response_with_vault(
 
 /// Header Penta's browser crawler adds to its requests; the proxy strips it, records the
 /// exchange as crawler traffic and never holds it for interception.
+/// It cannot strip it in a tunnel it does not decrypt, so servers behind one (out-of-scope HTTPS,
+/// hosts set to pass through) do see it.
 pub const CRAWLER_TOOL_HEADER: &str = "x-penta-tool";
 
 /// Per-process secret value of [`CRAWLER_TOOL_HEADER`], so pages cannot claim to be the crawler.
