@@ -20,7 +20,7 @@ pub(crate) fn api_map_schema() -> Value {
     let mut schema = api_map_input_schema();
     schema["properties"][UNTESTED] = json!({
         "type": "boolean",
-        "description": "Without `path`: only in-scope endpoints that no coverage entry shows a test of."
+        "description": "Without `path`: only in-scope endpoints with no recorded test for any risk area."
     });
     schema
 }
@@ -340,6 +340,30 @@ mod tests {
             CoverageOutcome::NoIssueFound,
             &cite(&[probe], ""),
         )?;
+        assert!(left(&store)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_test_for_one_risk_area_takes_the_endpoint_off_the_list() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let id = capture(&store, "GET", "a.example/users/7", 200)?;
+        // Tested for IDOR; the XSS that is still open does not bring it back.
+        cover(
+            &store,
+            "/users/{id}",
+            CoverageOutcome::NoIssueFound,
+            &cite(&[id], ""),
+        )?;
+        store.upsert_coverage_entry(&CoverageEntryRecord {
+            id: "cov-agent:/users/{id}:xss".into(),
+            surface: "/users/{id}".into(),
+            risk_area: "XSS".into(),
+            outcome: "needs_followup".into(),
+            evidence: String::new(),
+            reason: String::new(),
+            updated_at_ms: 1,
+        })?;
         assert!(left(&store)?.is_empty());
         Ok(())
     }
