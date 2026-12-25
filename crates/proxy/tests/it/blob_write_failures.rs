@@ -467,7 +467,7 @@ async fn capture_marks_an_exchange_whose_bodies_it_cannot_store() -> TestResult 
     let mut client = TcpStream::connect(proxy.addr).await?;
     client
         .write_all(
-            format!("POST http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
+            format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await?;
@@ -480,8 +480,7 @@ async fn capture_marks_an_exchange_whose_bodies_it_cannot_store() -> TestResult 
     assert_eq!(row.status_code, 200);
     assert!(row.request_blob_hash.is_none() && row.response_blob_hash.is_none());
     assert!(
-        row.state_reason.contains("request body not stored")
-            && row.state_reason.contains("response body not stored"),
+        row.state_reason.contains("response body not stored"),
         "{}",
         row.state_reason
     );
@@ -654,5 +653,165 @@ async fn capture_says_a_body_over_its_limit_was_not_stored() -> TestResult {
     assert!(row.response_blob_hash.is_none());
     assert!(row.state_reason.contains(UNSTORED), "{}", row.state_reason);
     proxy.shutdown();
+    Ok(())
+}
+
+/// Make every `change` to the History table fail as a full disk does, from a second connection.
+fn fill_the_disk(dir: &std::path::Path, change: &str) -> Result<(), rusqlite::Error> {
+    rusqlite::Connection::open(dir.join("workspace.sqlite"))?.execute_batch(&format!(
+        "CREATE TRIGGER disk_full BEFORE {change} ON traffic_exchanges
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;"
+    ))
+}
+
+fn free_the_disk(dir: &std::path::Path) -> Result<(), rusqlite::Error> {
+    rusqlite::Connection::open(dir.join("workspace.sqlite"))?
+        .execute_batch("DROP TRIGGER disk_full")
+}
+
+async fn fetch(proxy: SocketAddr, addr: SocketAddr) -> Result<String, Box<dyn std::error::Error>> {
+    let mut client = TcpStream::connect(proxy).await?;
+    client
+        .write_all(
+            format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response)).await??;
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+#[tokio::test]
+async fn the_proxy_sends_nothing_it_cannot_record_and_resumes_by_itself() -> TestResult {
+    let (addr, served) = counting_server().await?;
+    let dir = std::env::temp_dir().join(format!("penta-proxyfail-full-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        store.clone(),
+        BlobStore::open(dir.join("blobs"))?,
+        EventBus::new(),
+        "full",
+    )
+    .await?;
+
+    fill_the_disk(&dir, "INSERT")?;
+    let refused = fetch(proxy.addr, addr).await?;
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    assert!(refused.contains("cannot record"), "{refused}");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+    let status = store.recording_status();
+    assert_eq!((status.refused, status.lost), (1, 0));
+    assert!(status.fault.is_some_and(|why| why.contains("disk is full")));
+
+    free_the_disk(&dir)?;
+    assert!(fetch(proxy.addr, addr).await?.starts_with("HTTP/1.1 200"));
+    assert_eq!(store.recording_status().fault, None);
+
+    // Full only once the request is out: the answer is delivered and counted as lost.
+    fill_the_disk(&dir, "UPDATE")?;
+    assert!(fetch(proxy.addr, addr).await?.starts_with("HTTP/1.1 200"));
+    assert_eq!(store.recording_status().lost, 1);
+
+    proxy.shutdown();
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_whose_body_cannot_be_stored_is_not_sent() -> TestResult {
+    let (addr, served) = counting_server().await?;
+    let (_dir, store, blobs) = read_only_workspace("refuse-body")?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        store.clone(),
+        blobs,
+        EventBus::new(),
+        "refusebody",
+    )
+    .await?;
+    let mut client = TcpStream::connect(proxy.addr).await?;
+    client
+        .write_all(
+            format!("POST http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response)).await??;
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+    let status = store.recording_status();
+    assert_eq!((status.refused, status.lost_bodies), (1, 0));
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_websocket_upgrade_that_cannot_be_recorded_is_not_sent() -> TestResult {
+    let (addr, served) = counting_server().await?;
+    let dir = std::env::temp_dir().join(format!("penta-proxyfail-ws-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        store.clone(),
+        BlobStore::open(dir.join("blobs"))?,
+        EventBus::new(),
+        "wsfull",
+    )
+    .await?;
+    fill_the_disk(&dir, "INSERT")?;
+    let mut client = TcpStream::connect(proxy.addr).await?;
+    client
+        .write_all(
+            format!("GET http://{addr}/ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = [0_u8; 32];
+    tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut response)).await??;
+    assert!(response.starts_with(b"HTTP/1.1 503"));
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+    proxy.shutdown();
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_websocket_payload_that_cannot_be_stored_is_counted() -> TestResult {
+    let (_dir, store, blobs) = read_only_workspace("ws-payload")?;
+    proxy::record_ws_frame(
+        &store,
+        &blobs,
+        &EventBus::new(),
+        proxy::WsFrameOwner {
+            connection_id: None,
+            traffic_id: None,
+        },
+        proxy::WsDirection::ClientToServer,
+        1,
+        b"hello",
+        None,
+        false,
+    );
+    assert_eq!(store.recording_status().lost_bodies, 1);
     Ok(())
 }

@@ -30,13 +30,14 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+rusqlite = { workspace = true }
 # Reads exported PDF reports back.
 pdf-extract.workspace = true
 flate2.workspace = true
 tar.workspace = true
 url.workspace = true
 proptest.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -19,6 +19,7 @@ mod agent_page;
 mod agents;
 mod appearance;
 mod assistant;
+mod backups;
 mod general;
 mod hosts;
 mod keyboard;

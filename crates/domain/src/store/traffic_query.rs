@@ -361,7 +361,49 @@ pub struct TrafficQueryResult {
     pub unread: u64,
 }
 
+/// What the site map shows of one exchange: no headers or bodies, so that all of History fits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteExchange {
+    pub id: i64,
+    pub timestamp_ms: i64,
+    pub method: String,
+    pub scheme: TrafficScheme,
+    pub host: String,
+    pub path: String,
+    pub status_code: u16,
+    pub tool: TrafficTool,
+    pub mime_type: Option<MimeClass>,
+}
+
 impl WorkspaceStore {
+    /// Every exchange as the site map needs it, newest first.
+    pub fn list_site_exchanges(&self) -> Result<Vec<SiteExchange>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp_ms, method, scheme, host, path, status_code, tool, mime_type
+             FROM traffic_exchanges ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SiteExchange {
+                id: row.get(0)?,
+                timestamp_ms: row.get(1)?,
+                method: row.get(2)?,
+                scheme: row.get(3)?,
+                host: row.get(4)?,
+                path: row.get(5)?,
+                status_code: row.get(6)?,
+                tool: row.get(7)?,
+                mime_type: row
+                    .get::<_, Option<String>>(8)?
+                    .and_then(|m| MimeClass::from_db_str(&m)),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Distinct `host[:port]` values present in traffic, for scope evaluation by callers.
     pub fn list_traffic_hosts(&self) -> Result<Vec<String>, StoreError> {
         let conn = self
@@ -398,6 +440,43 @@ impl WorkspaceStore {
         page: TrafficPage,
         keep_url: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<TrafficQueryResult, StoreError> {
+        let page = (page.offset, clamp_query_limit(page.limit));
+        match self.traffic_where(filter, sort, Some(page), keep_url)? {
+            Matched::Page(found) => Ok(found),
+            Matched::All { unread, .. } => Ok(TrafficQueryResult {
+                rows: Vec::new(),
+                total: 0,
+                unread,
+            }),
+        }
+    }
+
+    /// The ids of every exchange [`Self::query_traffic_where`] matches, in its order, read in
+    /// one query so that capture going on meanwhile neither repeats nor skips one. The second
+    /// value counts those it could not judge.
+    pub fn matching_traffic_ids(
+        &self,
+        filter: &TrafficQueryFilter,
+        sort: TrafficSort,
+        keep_url: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<(Vec<i64>, u64), StoreError> {
+        match self.traffic_where(filter, sort, None, keep_url)? {
+            Matched::All { ids, unread } => Ok((ids, unread)),
+            // Asked for no page, so none is returned.
+            Matched::Page(found) => Ok((
+                found.rows.iter().map(|r| r.record.id).collect(),
+                found.unread,
+            )),
+        }
+    }
+
+    fn traffic_where(
+        &self,
+        filter: &TrafficQueryFilter,
+        sort: TrafficSort,
+        page: Option<(u64, i64)>,
+        keep_url: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Matched, StoreError> {
         let search = match &filter.search {
             Some(search) if !search.term.is_empty() => {
                 Some((compile_search(search)?, search.negate))
@@ -414,13 +493,21 @@ impl WorkspaceStore {
         let (where_sql, args) = filter_sql(filter);
         let direction = if sort.descending { "DESC" } else { "ASC" };
         let order_sql = format!("{} {direction}, t.id {direction}", sort.column.sql());
-        let limit = clamp_query_limit(page.limit);
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if search.is_none() && expression.is_none() && keep_url.is_none() {
+            let Some((offset, limit)) = page else {
+                let ids = conn
+                    .prepare(&format!(
+                        "SELECT t.id {QUERY_FROM} {where_sql} ORDER BY {order_sql}"
+                    ))?
+                    .query_map(rusqlite::params_from_iter(args.iter()), |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                return Ok(Matched::All { ids, unread: 0 });
+            };
             let total: i64 = conn.query_row(
                 &format!("SELECT COUNT(*) {QUERY_FROM} {where_sql}"),
                 rusqlite::params_from_iter(args.iter()),
@@ -428,7 +515,7 @@ impl WorkspaceStore {
             )?;
             let paging = [
                 Value::Integer(limit),
-                Value::Integer(i64::try_from(page.offset).unwrap_or(i64::MAX)),
+                Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)),
             ];
             let mut stmt = conn.prepare(&format!(
                 "SELECT {QUERY_COLUMNS} {QUERY_FROM} {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
@@ -439,11 +526,11 @@ impl WorkspaceStore {
                     map_query_row,
                 )?
                 .collect::<Result<Vec<_>, _>>()?;
-            return Ok(TrafficQueryResult {
+            return Ok(Matched::Page(TrafficQueryResult {
                 rows,
                 total: u64::try_from(total).unwrap_or(0),
                 unread: 0,
-            });
+            }));
         }
 
         let ordered = {
@@ -574,6 +661,10 @@ impl WorkspaceStore {
             .filter(|r| verdicts.get(&r.id) == Some(&true))
             .map(|r| r.id)
             .collect();
+        let unread = u64::try_from(unread).unwrap_or(u64::MAX);
+        let Some((offset, limit)) = page else {
+            return Ok(Matched::All { ids: kept, unread });
+        };
         let conn = self
             .conn
             .lock()
@@ -581,7 +672,7 @@ impl WorkspaceStore {
         let page_ids: Vec<i64> = kept
             .iter()
             .copied()
-            .skip(usize::try_from(page.offset).unwrap_or(usize::MAX))
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
             .take(usize::try_from(limit).unwrap_or(MAX_QUERY_LIMIT))
             .collect();
         let mut by_id = HashMap::with_capacity(page_ids.len());
@@ -595,12 +686,18 @@ impl WorkspaceStore {
                 by_id.insert(row.record.id, row);
             }
         }
-        Ok(TrafficQueryResult {
+        Ok(Matched::Page(TrafficQueryResult {
             rows: page_ids.iter().filter_map(|id| by_id.remove(id)).collect(),
             total: u64::try_from(kept.len()).unwrap_or(u64::MAX),
-            unread: u64::try_from(unread).unwrap_or(u64::MAX),
-        })
+            unread,
+        }))
     }
+}
+
+/// What a query found: one page of rows, or the ids of everything it matches.
+enum Matched {
+    Page(TrafficQueryResult),
+    All { ids: Vec<i64>, unread: u64 },
 }
 
 /// How a row's reason starts when the server cut the response body off: what History holds
@@ -1818,7 +1915,7 @@ mod tests {
             params![id],
         )?;
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let result = query(&store, TrafficQueryFilter::default())?;
         let [row] = result.rows.as_slice() else {
             panic!("legacy row must survive migration 0012");
@@ -2349,7 +2446,7 @@ mod tests {
              VALUES (1, 'GET', 'old.test', '/', 200, 'old-body')",
             [],
         )?;
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let conn = store
             .conn
             .lock()
@@ -2512,7 +2609,7 @@ mod tests {
                 params![path, headers],
             )?;
         }
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let rows = query(&store, TrafficQueryFilter::default())?.rows;
         let mime = |path: &str| {
             rows.iter()

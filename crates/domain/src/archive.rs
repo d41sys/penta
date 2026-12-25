@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
 use flate2::{Compression, GzBuilder};
@@ -21,25 +21,19 @@ pub const EXPECTED_ARCHIVE_SCHEMA: &str = "penta.archive.v1";
 /// Domain separation prefix for [`canonical_archive_receipt_bytes`].
 pub const ARCHIVE_RECEIPT_DOMAIN: &str = "penta-archive-receipt-v1";
 
-/// Maximum number of entries allowed in a workspace archive.
-pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
-
-/// Maximum decompressed byte size of a single archived file (64 MiB).
-pub const MAX_SINGLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
-// Every blob the store takes can be restored from an archive.
-const _: () = assert!(MAX_SINGLE_FILE_BYTES >= crate::blobs::MAX_BODY_BYTES as u64);
-
-/// Maximum cumulative decompressed bytes across an entire archive (256 MiB).
-pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Alias for [`MAX_TOTAL_EXTRACTED_BYTES`], bounding total uncompressed bytes during verification.
-pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = MAX_TOTAL_EXTRACTED_BYTES;
-
-/// Maximum compressed `.tar.gz` archive file size accepted for verification (256 MiB).
-pub const MAX_ARCHIVE_COMPRESSED_BYTES: u64 = MAX_TOTAL_EXTRACTED_BYTES;
-
-const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// An archive may always unpack to this much, however small it is.
+pub const ARCHIVE_ALWAYS_UNPACKS_BYTES: u64 = 256 * 1024 * 1024;
+/// Past that, an archive may unpack to no more than this many times its own size: what
+/// captured traffic packs to is far below it, and a decompression bomb far above. Export
+/// stores a workspace that packs better than this without compression.
+pub const MAX_ARCHIVE_RATIO: u64 = 200;
+/// The manifest is the one part held in memory; this is over half a million files.
+const MAX_MANIFEST_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PENTA_YAML_BYTES: u64 = 1024 * 1024;
+/// What a restore leaves free on the destination's disk.
+const RESTORE_DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+/// What one tar header, its long name and the padding before it may take.
+const HEADER_HEADROOM_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -67,6 +61,10 @@ pub enum ArchiveError {
     UnlistedEntry(String),
     #[error("manifest.json references missing archive entry: '{0}'")]
     MissingEntry(String),
+    #[error("not enough disk space to restore: it needs at least {needed} bytes, {free} are free")]
+    DiskSpace { needed: u64, free: u64 },
+    #[error("no archive was written, because it could not be restored: {0}")]
+    NotRestorable(Box<ArchiveError>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +93,9 @@ pub struct ArchiveVerificationReport {
     pub workspace_name: Option<String>,
     pub created_at_ms: Option<i64>,
     pub archive_format_version: Option<String>,
+    /// The size and BLAKE3 digest of the archive file itself.
+    pub archive_bytes: u64,
+    pub archive_blake3: String,
 }
 
 /// Deterministic integrity receipt over a verified workspace `.tar.gz` archive, suitable for
@@ -110,22 +111,26 @@ pub struct ArchiveIntegrityReceipt {
     pub key_id: String,
 }
 
+/// How much an archive may unpack to.
 #[derive(Debug, Clone, Copy)]
-struct ExtractionLimits {
-    max_entries: usize,
-    max_single_file_bytes: u64,
-    max_total_bytes: u64,
-    max_compressed_bytes: u64,
+struct ArchiveLimits {
+    always_unpacks: u64,
+    max_ratio: u64,
+    max_manifest: u64,
 }
 
-impl Default for ExtractionLimits {
-    fn default() -> Self {
-        Self {
-            max_entries: MAX_ARCHIVE_ENTRIES,
-            max_single_file_bytes: MAX_SINGLE_FILE_BYTES,
-            max_total_bytes: MAX_TOTAL_EXTRACTED_BYTES,
-            max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
-        }
+impl ArchiveLimits {
+    const DEFAULT: Self = Self {
+        always_unpacks: ARCHIVE_ALWAYS_UNPACKS_BYTES,
+        max_ratio: MAX_ARCHIVE_RATIO,
+        max_manifest: MAX_MANIFEST_BYTES,
+    };
+
+    /// What an archive of `compressed` bytes may unpack to, its manifest aside.
+    fn allowance(self, compressed: u64) -> u64 {
+        compressed
+            .saturating_mul(self.max_ratio)
+            .max(self.always_unpacks)
     }
 }
 
@@ -141,6 +146,20 @@ pub fn export_workspace_archive(
     workspace_dir: &Path,
     output_tar_gz: &Path,
     created_at_ms: i64,
+) -> Result<ArchiveSummary, ArchiveError> {
+    export_with_limits(
+        workspace_dir,
+        output_tar_gz,
+        created_at_ms,
+        ArchiveLimits::DEFAULT,
+    )
+}
+
+fn export_with_limits(
+    workspace_dir: &Path,
+    output_tar_gz: &Path,
+    created_at_ms: i64,
+    limits: ArchiveLimits,
 ) -> Result<ArchiveSummary, ArchiveError> {
     // Pass 1: walk canonical entries in deterministic path order and compute streaming BLAKE3
     // digests + byte sizes without buffering file contents in memory.
@@ -221,37 +240,35 @@ pub fn export_workspace_archive(
 
     // Pass 2: write manifest.json, then stream each file into a private (0600) sibling temp file
     // while re-checking symlink status, byte length, and BLAKE3 digest so concurrent mutations fail
-    // closed. Only a complete archive is renamed over `output_tar_gz`; a failed export removes the
-    // temp file and leaves any previous archive at that path untouched (ARTEX `archivestore`
-    // `Download`: exclusive 0600 create, removed on error).
+    // closed. The temp file is then read back as a restore would read it, and only one that
+    // passes is renamed over `output_tar_gz`; a failed export removes the temp file and leaves
+    // any previous archive at that path untouched.
     let mut tmp_os = output_tar_gz.as_os_str().to_os_string();
     tmp_os.push(format!(".partial-{}", std::process::id()));
     let tmp_path = PathBuf::from(tmp_os);
-    let _ = fs::remove_file(&tmp_path);
-    let written = create_private_file(&tmp_path).and_then(|out_file| {
-        let encoder = GzBuilder::new()
-            .mtime(0)
-            .operating_system(255)
-            .write(out_file, Compression::default());
-        let mut builder = tar::Builder::new(encoder);
-        append_bytes(&mut builder, "manifest.json", &manifest_bytes)?;
-        for (rel, (disk_path, expected_size)) in &entries {
-            let expected_digest = manifest
-                .file_digests
-                .get(rel)
-                .ok_or_else(|| ArchiveError::MissingEntry(rel.clone()))?;
-            append_file_streaming(
-                &mut builder,
-                rel,
-                disk_path,
-                *expected_size,
-                expected_digest,
+    let unpacked: u64 = entries.values().map(|(_, size)| size).sum();
+    let written = (|| {
+        write_archive(
+            &tmp_path,
+            &manifest,
+            &manifest_bytes,
+            &entries,
+            Compression::default(),
+        )?;
+        if unpacked > limits.allowance(fs::metadata(&tmp_path)?.len()) {
+            write_archive(
+                &tmp_path,
+                &manifest,
+                &manifest_bytes,
+                &entries,
+                Compression::none(),
             )?;
         }
-        builder.into_inner()?.finish()?.sync_all()?;
+        unpack(&tmp_path, limits, None, &mut |_| Ok(None))
+            .map_err(|err| ArchiveError::NotRestorable(Box::new(err)))?;
         fs::rename(&tmp_path, output_tar_gz)?;
-        Ok(())
-    });
+        Ok::<_, ArchiveError>(())
+    })();
     if let Err(err) = written {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -267,6 +284,37 @@ pub fn export_workspace_archive(
     })
 }
 
+fn write_archive(
+    path: &Path,
+    manifest: &ArchiveManifest,
+    manifest_bytes: &[u8],
+    entries: &BTreeMap<String, (PathBuf, u64)>,
+    compression: Compression,
+) -> Result<(), ArchiveError> {
+    let _ = fs::remove_file(path);
+    let encoder = GzBuilder::new()
+        .mtime(0)
+        .operating_system(255)
+        .write(create_private_file(path)?, compression);
+    let mut builder = tar::Builder::new(encoder);
+    append_bytes(&mut builder, "manifest.json", manifest_bytes)?;
+    for (rel, (disk_path, expected_size)) in entries {
+        let expected_digest = manifest
+            .file_digests
+            .get(rel)
+            .ok_or_else(|| ArchiveError::MissingEntry(rel.clone()))?;
+        append_file_streaming(
+            &mut builder,
+            rel,
+            disk_path,
+            *expected_size,
+            expected_digest,
+        )?;
+    }
+    builder.into_inner()?.finish()?.sync_all()?;
+    Ok(())
+}
+
 /// Verify a workspace `.tar.gz` archive via [`verify_workspace_archive`], hash the archive file
 /// with BLAKE3, and return an [`ArchiveIntegrityReceipt`] ready for Ed25519 signing.
 pub fn compute_archive_integrity_receipt(
@@ -274,13 +322,15 @@ pub fn compute_archive_integrity_receipt(
     key_id: &str,
     signed_at_ms: i64,
 ) -> Result<ArchiveIntegrityReceipt, ArchiveError> {
-    let verified = verify_workspace_archive_internal(archive_path, ExtractionLimits::default())?;
+    let unpacked = unpack(archive_path, ArchiveLimits::DEFAULT, None, &mut |_| {
+        Ok(None)
+    })?;
     let (_archive_bytes, archive_blake3) = hash_file_streaming(archive_path)?;
     Ok(ArchiveIntegrityReceipt {
         archive_blake3,
-        manifest_blake3: verified.manifest_blake3,
-        file_count: verified.report.file_count,
-        total_bytes: verified.report.total_bytes,
+        manifest_blake3: unpacked.manifest_blake3,
+        file_count: unpacked.manifest.file_digests.len(),
+        total_bytes: unpacked.total_bytes,
         signed_at_ms,
         key_id: key_id.to_string(),
     })
@@ -351,6 +401,117 @@ fn snapshot_sqlite(db: &Path, snapshots: &mut Snapshots) -> Result<PathBuf, Arch
     Ok(snapshot)
 }
 
+/// The start of the name of a restore's working folder.
+pub(crate) const RESTORE_PREFIX: &str = ".restore-";
+
+/// Written into a restore's working folder once everything is unpacked and verified, just
+/// before the first file of the destination is touched.
+const MOVING: &str = "moving";
+
+fn restore_folders(root: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(RESTORE_PREFIX))
+        .map(|e| e.path())
+}
+
+/// The working folders of restores of `root`, the newest first: each may hold what the one
+/// before it left half done, so they are undone in that order.
+fn newest_first(root: &Path) -> Vec<PathBuf> {
+    let started = |work: &PathBuf| {
+        work.to_string_lossy()
+            .rsplit('-')
+            .next()
+            .and_then(|nanos| nanos.parse::<u128>().ok())
+    };
+    let mut folders: Vec<PathBuf> = restore_folders(root).collect();
+    folders.sort_by_key(|work| std::cmp::Reverse(started(work)));
+    folders
+}
+
+/// The folders that still hold what restores of `root` moved aside.
+pub(crate) fn set_aside_folders(root: &Path) -> Vec<PathBuf> {
+    newest_first(root)
+        .into_iter()
+        .map(|work| work.join("old"))
+        .filter(|old| holds_files(old))
+        .collect()
+}
+
+/// Makes folders only the owner can enter: what is copied back out of one keeps its mode.
+fn private_folder() -> fs::DirBuilder {
+    let mut folder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        folder.mode(0o700);
+    }
+    folder
+}
+
+fn holds_files(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// `path` as one word for a POSIX shell.
+fn shell_word(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// Refuse to open `db` while a restore that stopped half way still holds the database it
+/// meant to put there.
+pub(crate) fn refuse_interrupted_restore(db: &Path) -> Result<(), crate::store::StoreError> {
+    let Some(root) = db.parent() else {
+        return Ok(());
+    };
+    for work in newest_first(root) {
+        let staged = work.join("new");
+        let marker = work.join(MOVING);
+        let pending = ["workspace.sqlite", "workspace.db"]
+            .iter()
+            .any(|name| staged.join(name).is_file());
+        if !marker.is_file() || !pending {
+            continue;
+        }
+        let old = work.join("old");
+        let back = if holds_files(&old) {
+            format!(
+                "The files it had moved aside are in {}: do not remove that folder. To go back \
+                 to what was there, run: cp -Rp {}/. {}/ && rm {}",
+                old.display(),
+                shell_word(&old),
+                shell_word(root),
+                shell_word(&marker)
+            )
+        } else {
+            format!(
+                "Nothing had been replaced. To open what is there, run: rm {}",
+                shell_word(&marker)
+            )
+        };
+        return Err(crate::store::StoreError::Backup(format!(
+            "a restore into {} stopped half way. To finish it, run the same `penta archive \
+             restore` again. {back}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// A later restore is whole: earlier, interrupted ones block nothing any more. What one of
+/// them moved aside stays.
+fn settle_interrupted_restores(root: &Path) {
+    for work in restore_folders(root) {
+        let _ = if holds_files(&work.join("old")) {
+            fs::remove_file(work.join(MOVING))
+        } else {
+            fs::remove_dir_all(&work)
+        };
+    }
+}
+
 /// The blob hashes the database at `db` needs, read without changing it.
 fn referenced_blobs(db: &Path, blobs: &BlobStore) -> Result<HashSet<String>, ArchiveError> {
     let conn = rusqlite::Connection::open_with_flags(
@@ -358,6 +519,8 @@ fn referenced_blobs(db: &Path, blobs: &BlobStore) -> Result<HashSet<String>, Arc
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| io::Error::other(format!("cannot read {}: {e}", db.display())))?;
+    // A newer schema may name bodies this build would not look for.
+    crate::store::refuse_newer_schema(&conn).map_err(|e| io::Error::other(e.to_string()))?;
     crate::store::referenced_blob_hashes_in(&conn, blobs)
         .map_err(|e| io::Error::other(format!("cannot read {}: {e}", db.display())).into())
 }
@@ -372,235 +535,215 @@ fn is_sqlite_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Non-destructively verify a `.tar.gz` workspace archive strictly in memory without creating
-/// or modifying any files or directories on disk.
+/// Non-destructively verify a `.tar.gz` workspace archive without creating or modifying any
+/// files or directories on disk.
 ///
-/// Enforces the exact same security guards as [`restore_workspace_archive`]: compressed and
-/// decompressed bomb limits, entry count and per-file byte limits, path traversal/backslash/
-/// absolute-path rejection, symlink/hardlink/device/FIFO rejection, duplicate entry rejection,
-/// `manifest.json` schema validation, per-file BLAKE3 digest verification, and strict rejection
-/// of both missing declared files and unexpected unlisted files.
+/// Enforces what [`restore_workspace_archive`] does: path traversal/backslash/absolute-path
+/// rejection, symlink/hardlink/device/FIFO rejection, duplicate entry rejection,
+/// `manifest.json` schema validation, only the files it lists, per-file BLAKE3 digests, and a
+/// bound on what the archive unpacks to (see [`MAX_ARCHIVE_RATIO`]).
 pub fn verify_workspace_archive(
     archive_path: &Path,
 ) -> Result<ArchiveVerificationReport, ArchiveError> {
-    verify_workspace_archive_with_limits(archive_path, ExtractionLimits::default())
+    verify_with_limits(archive_path, ArchiveLimits::DEFAULT)
 }
 
-struct VerifiedArchiveInternal {
-    report: ArchiveVerificationReport,
-    manifest_blake3: String,
-}
-
-fn verify_workspace_archive_with_limits(
+fn verify_with_limits(
     archive_path: &Path,
-    limits: ExtractionLimits,
+    limits: ArchiveLimits,
 ) -> Result<ArchiveVerificationReport, ArchiveError> {
-    verify_workspace_archive_internal(archive_path, limits).map(|verified| verified.report)
+    let unpacked = unpack(archive_path, limits, None, &mut |_| Ok(None))?;
+    let (archive_bytes, archive_blake3) = hash_file_streaming(archive_path)?;
+    let verified_files: Vec<String> = unpacked.manifest.file_digests.keys().cloned().collect();
+    Ok(ArchiveVerificationReport {
+        valid: true,
+        file_count: verified_files.len(),
+        total_bytes: unpacked.total_bytes,
+        verified_files,
+        workspace_name: unpacked
+            .penta_yaml
+            .as_deref()
+            .and_then(extract_workspace_name_from_yaml),
+        created_at_ms: Some(unpacked.manifest.created_at_ms),
+        archive_format_version: Some(unpacked.manifest.schema),
+        archive_bytes,
+        archive_blake3,
+    })
 }
 
-fn verify_workspace_archive_internal(
+/// What reading a whole archive found.
+struct Unpacked {
+    manifest: ArchiveManifest,
+    manifest_blake3: String,
+    /// The bytes of the files the manifest lists.
+    total_bytes: u64,
+    penta_yaml: Option<Vec<u8>>,
+}
+
+/// Read `archive_path` entry by entry, holding one buffer of it at a time: `manifest.json`
+/// comes first, and after it only the files it lists, each matching its digest. `sink` gives
+/// the file an entry is written to, or none to only check it. `disk_free` is what the
+/// destination's disk has left.
+fn unpack(
     archive_path: &Path,
-    limits: ExtractionLimits,
-) -> Result<VerifiedArchiveInternal, ArchiveError> {
+    limits: ArchiveLimits,
+    disk_free: Option<u64>,
+    sink: &mut dyn FnMut(&str) -> Result<Option<File>, ArchiveError>,
+) -> Result<Unpacked, ArchiveError> {
     let file = File::open(archive_path)?;
-    let compressed_len = file.metadata()?.len();
-    if compressed_len > limits.max_compressed_bytes {
-        return Err(ArchiveError::SizeLimitExceeded {
-            detail: format!(
-                "compressed archive size {compressed_len} exceeds limit {}",
-                limits.max_compressed_bytes
-            ),
-        });
-    }
+    let allowance = limits.allowance(file.metadata()?.len());
+    // How far into the decompressed stream the next read may go; what a header, a long name
+    // or a trailer claims beyond that is refused before it is held.
+    let horizon = Arc::new(AtomicU64::new(HEADER_HEADROOM_BYTES));
+    let position = Arc::new(AtomicU64::new(0));
+    let mut archive = tar::Archive::new(BoundedStreamReader {
+        inner: GzDecoder::new(file),
+        position: Arc::clone(&position),
+        horizon: Arc::clone(&horizon),
+    });
+    let allow = |more: u64| {
+        let from = position.load(Ordering::Relaxed);
+        horizon.store(
+            from.saturating_add(more)
+                .saturating_add(HEADER_HEADROOM_BYTES),
+            Ordering::Relaxed,
+        );
+    };
 
-    let stream_limit = limits
-        .max_total_bytes
-        .saturating_add(
-            u64::try_from(limits.max_entries)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(2048),
-        )
-        .saturating_add(64 * 1024);
-    let stream_exceeded = Arc::new(AtomicBool::new(false));
-    let dec = BoundedStreamReader::new(
-        GzDecoder::new(file),
-        stream_limit,
-        Arc::clone(&stream_exceeded),
-    );
-    let mut archive = tar::Archive::new(dec);
+    let mut manifest: Option<(ArchiveManifest, String)> = None;
+    let mut penta_yaml = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut files = 0_usize;
+    let mut directories = 0_usize;
+    let mut total_bytes = 0_u64;
+    let mut chunk = vec![0_u8; 64 * 1024];
 
-    let mut manifest_raw: Option<Vec<u8>> = None;
-    let mut manifest_digest: Option<String> = None;
-    let mut penta_yaml_raw: Option<Vec<u8>> = None;
-    let mut actual_files: BTreeMap<String, (String, u64)> = BTreeMap::new();
-    let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut entry_count: usize = 0;
-    let mut total_uncompressed_bytes: u64 = 0;
-
-    let entries = archive
-        .entries()
-        .map_err(|err| map_stream_io_error(err, &stream_exceeded, limits.max_total_bytes))?;
-
-    for entry_res in entries {
-        entry_count = entry_count.saturating_add(1);
-        if entry_count > limits.max_entries {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!(
-                    "archive exceeds maximum entry count ({})",
-                    limits.max_entries
-                ),
-            });
-        }
-
-        let mut entry = entry_res
-            .map_err(|err| map_stream_io_error(err, &stream_exceeded, limits.max_total_bytes))?;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
         let entry_type = entry.header().entry_type();
-        let raw_path = entry
-            .path()
-            .map_err(|err| map_stream_io_error(err, &stream_exceeded, limits.max_total_bytes))?
-            .into_owned();
-
+        let raw_path = entry.path()?.into_owned();
         if entry_type.is_dir() {
             let norm = validate_archive_rel_path(&raw_path, true)?;
-            if !seen_paths.insert(norm.clone()) {
+            directories += 1;
+            let listed = manifest.as_ref().map_or(0, |(m, _)| m.file_digests.len());
+            if directories > listed.saturating_add(1024) || !seen.insert(norm.clone()) {
                 return Err(ArchiveError::DuplicateEntry(norm));
             }
+            allow(0);
             continue;
         }
-
         if !entry_type.is_file() {
             return Err(ArchiveError::UnsupportedEntryType {
                 path: raw_path.display().to_string(),
                 entry_type: format!("{entry_type:?}"),
             });
         }
-
-        let rel_str = validate_archive_rel_path(&raw_path, false)?;
-        if !seen_paths.insert(rel_str.clone()) {
-            return Err(ArchiveError::DuplicateEntry(rel_str));
+        let rel = validate_archive_rel_path(&raw_path, false)?;
+        if !seen.insert(rel.clone()) {
+            return Err(ArchiveError::DuplicateEntry(rel));
         }
+        let size = entry.size();
 
-        let declared_size = entry.size();
-        if declared_size > limits.max_single_file_bytes {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!(
-                    "entry '{rel_str}' declared size {declared_size} exceeds limit {}",
-                    limits.max_single_file_bytes
-                ),
-            });
-        }
-
-        let remaining_total = limits
-            .max_total_bytes
-            .saturating_sub(total_uncompressed_bytes);
-        if declared_size > remaining_total {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!(
-                    "entry '{rel_str}' declared size {declared_size} exceeds remaining archive limit {remaining_total}"
-                ),
-            });
-        }
-
-        let capture_cap = if rel_str == "manifest.json" {
-            Some(MAX_MANIFEST_BYTES.min(limits.max_single_file_bytes))
-        } else if rel_str == "penta.yaml" {
-            Some(MAX_PENTA_YAML_BYTES.min(limits.max_single_file_bytes))
-        } else {
-            None
-        };
-
-        let (digest, byte_len, captured) = stream_hash_entry_bounded(
-            &mut entry,
-            limits.max_single_file_bytes,
-            remaining_total,
-            capture_cap,
-            &rel_str,
-            &stream_exceeded,
-            limits.max_total_bytes,
-        )?;
-
-        total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(byte_len);
-        if total_uncompressed_bytes > limits.max_total_bytes {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!(
-                    "cumulative decompressed bytes exceed limit {}",
-                    limits.max_total_bytes
-                ),
-            });
-        }
-
-        if rel_str == "manifest.json" {
-            manifest_raw = captured;
-            manifest_digest = Some(digest);
-        } else {
-            if rel_str == "penta.yaml" {
-                penta_yaml_raw = captured;
+        let Some((listed, _)) = &manifest else {
+            if rel != "manifest.json" {
+                return Err(ArchiveError::MissingManifest);
             }
-            actual_files.insert(rel_str, (digest, byte_len));
-        }
-    }
-
-    // Drain any remaining gzip stream bytes (bounded) so GzDecoder validates the CRC32/ISIZE
-    // trailer and catches trailing multi-member gzip bombs after tar EOF.
-    let mut trailing = archive.into_inner();
-    let mut drain_buf = [0_u8; 8 * 1024];
-    loop {
-        let n = trailing
-            .read(&mut drain_buf)
-            .map_err(|err| map_stream_io_error(err, &stream_exceeded, limits.max_total_bytes))?;
-        if n == 0 {
-            break;
-        }
-    }
-
-    let manifest_bytes = manifest_raw.ok_or(ArchiveError::MissingManifest)?;
-    let manifest_blake3 = manifest_digest.ok_or(ArchiveError::MissingManifest)?;
-    let manifest: ArchiveManifest = serde_json::from_slice(&manifest_bytes)?;
-    if manifest.schema != EXPECTED_ARCHIVE_SCHEMA {
-        return Err(ArchiveError::UnsupportedSchema(manifest.schema));
-    }
-
-    // Reject any archived file not declared in manifest.json.
-    for rel in actual_files.keys() {
-        if !manifest.file_digests.contains_key(rel) {
-            return Err(ArchiveError::UnlistedEntry(rel.clone()));
-        }
-    }
-
-    let mut verified_files = Vec::with_capacity(manifest.file_digests.len());
-    let mut verified_bytes: u64 = 0;
-
-    for (rel, expected_hash) in &manifest.file_digests {
-        validate_archive_rel_path(Path::new(rel), false)?;
-        let Some((actual_hash, byte_len)) = actual_files.get(rel) else {
-            return Err(ArchiveError::MissingEntry(rel.clone()));
+            if size > limits.max_manifest {
+                return Err(ArchiveError::SizeLimitExceeded {
+                    detail: format!("manifest.json is {size} bytes"),
+                });
+            }
+            allow(size);
+            let mut raw = Vec::new();
+            entry.read_to_end(&mut raw)?;
+            let parsed: ArchiveManifest = serde_json::from_slice(&raw)?;
+            if parsed.schema != EXPECTED_ARCHIVE_SCHEMA {
+                return Err(ArchiveError::UnsupportedSchema(parsed.schema));
+            }
+            for listed in parsed.file_digests.keys() {
+                validate_archive_rel_path(Path::new(listed), false)?;
+            }
+            manifest = Some((parsed, blake3::hash(&raw).to_hex().to_string()));
+            allow(0);
+            continue;
         };
-        if actual_hash != expected_hash {
-            return Err(ArchiveError::ChecksumMismatch { path: rel.clone() });
+        let Some(expected) = listed.file_digests.get(&rel) else {
+            return Err(ArchiveError::UnlistedEntry(rel));
+        };
+        let after = total_bytes.saturating_add(size);
+        if after > allowance {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!(
+                    "'{rel}' takes the archive past the {allowance} bytes its size allows"
+                ),
+            });
         }
-        verified_bytes = verified_bytes.saturating_add(*byte_len);
-        verified_files.push(rel.clone());
+        if let Some(free) = disk_free
+            && after.saturating_add(RESTORE_DISK_RESERVE_BYTES.min(free / 10)) > free
+        {
+            return Err(ArchiveError::DiskSpace {
+                needed: after,
+                free,
+            });
+        }
+        if rel == "penta.yaml" && size > MAX_PENTA_YAML_BYTES {
+            return Err(ArchiveError::SizeLimitExceeded {
+                detail: format!("penta.yaml is {size} bytes"),
+            });
+        }
+        let mut out = sink(&rel)?;
+        let mut captured = (rel == "penta.yaml").then(Vec::new);
+        let mut hasher = blake3::Hasher::new();
+        allow(size);
+        loop {
+            let n = entry.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+            if let Some(out) = &mut out {
+                out.write_all(&chunk[..n])?;
+            }
+            if let Some(captured) = &mut captured {
+                captured.extend_from_slice(&chunk[..n]);
+            }
+        }
+        if hasher.finalize().to_hex().as_str() != expected {
+            return Err(ArchiveError::ChecksumMismatch { path: rel });
+        }
+        // Forced to disk before it replaces anything: the database. Forcing every body would
+        // take longer than the restore.
+        if let Some(out) = out
+            && matches!(rel.as_str(), "workspace.sqlite" | "workspace.db")
+        {
+            out.sync_all()?;
+        }
+        penta_yaml = captured.or(penta_yaml);
+        total_bytes = after;
+        files += 1;
+        allow(0);
     }
 
-    let workspace_name = if manifest.file_digests.contains_key("penta.yaml") {
-        penta_yaml_raw
-            .as_deref()
-            .and_then(extract_workspace_name_from_yaml)
-    } else {
-        None
-    };
+    // Read to the end so the gzip trailer is checked.
+    let mut trailing = archive.into_inner();
+    allow(0);
+    while trailing.read(&mut chunk)? != 0 {}
 
-    Ok(VerifiedArchiveInternal {
-        report: ArchiveVerificationReport {
-            valid: true,
-            file_count: verified_files.len(),
-            total_bytes: verified_bytes,
-            verified_files,
-            workspace_name,
-            created_at_ms: Some(manifest.created_at_ms),
-            archive_format_version: Some(manifest.schema),
-        },
+    let (manifest, manifest_blake3) = manifest.ok_or(ArchiveError::MissingManifest)?;
+    if files != manifest.file_digests.len() {
+        let missing = manifest
+            .file_digests
+            .keys()
+            .find(|rel| !seen.contains(*rel))
+            .cloned()
+            .unwrap_or_default();
+        return Err(ArchiveError::MissingEntry(missing));
+    }
+    Ok(Unpacked {
+        manifest,
         manifest_blake3,
+        total_bytes,
+        penta_yaml,
     })
 }
 
@@ -621,219 +764,151 @@ fn extract_workspace_name_from_yaml(bytes: &[u8]) -> Option<String> {
 
 struct BoundedStreamReader<R> {
     inner: R,
-    read_bytes: u64,
-    max_bytes: u64,
-    exceeded: Arc<AtomicBool>,
-}
-
-impl<R> BoundedStreamReader<R> {
-    fn new(inner: R, max_bytes: u64, exceeded: Arc<AtomicBool>) -> Self {
-        Self {
-            inner,
-            read_bytes: 0,
-            max_bytes,
-            exceeded,
-        }
-    }
+    position: Arc<AtomicU64>,
+    horizon: Arc<AtomicU64>,
 }
 
 impl<R: Read> Read for BoundedStreamReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.read_bytes = self
-            .read_bytes
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if self.read_bytes > self.max_bytes {
-            self.exceeded.store(true, Ordering::Relaxed);
-            return Err(io::Error::other("decompressed stream limit exceeded"));
+        let n_bytes = u64::try_from(n).unwrap_or(u64::MAX);
+        let position = self
+            .position
+            .fetch_add(n_bytes, Ordering::Relaxed)
+            .saturating_add(n_bytes);
+        if position > self.horizon.load(Ordering::Relaxed) {
+            return Err(io::Error::other(
+                "the archive unpacks to more than its entries declare",
+            ));
         }
         Ok(n)
     }
 }
 
-fn map_stream_io_error(err: io::Error, exceeded: &AtomicBool, max_total: u64) -> ArchiveError {
-    if exceeded.load(Ordering::Relaxed) {
-        ArchiveError::SizeLimitExceeded {
-            detail: format!("decompressed archive stream exceeds limit ({max_total} bytes)"),
-        }
-    } else {
-        ArchiveError::Io(err)
-    }
-}
-
-fn stream_hash_entry_bounded(
-    entry: &mut impl Read,
-    max_single_file_bytes: u64,
-    remaining_total_bytes: u64,
-    capture_cap: Option<u64>,
-    path: &str,
-    stream_exceeded: &AtomicBool,
-    max_total_bytes: u64,
-) -> Result<(String, u64, Option<Vec<u8>>), ArchiveError> {
-    let cap = max_single_file_bytes.min(remaining_total_bytes);
-    let mut limited = entry.take(cap.saturating_add(1));
-    let mut hasher = blake3::Hasher::new();
-    let mut captured = capture_cap.map(|_| Vec::new());
-    let mut total = 0_u64;
-    let mut chunk = [0_u8; 16 * 1024];
-
-    loop {
-        let n = limited
-            .read(&mut chunk)
-            .map_err(|err| map_stream_io_error(err, stream_exceeded, max_total_bytes))?;
-        if n == 0 {
-            break;
-        }
-        let slice = &chunk[..n];
-        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if total > cap {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!("entry '{path}' exceeds verification size limit ({cap} bytes)"),
-            });
-        }
-        hasher.update(slice);
-        if let (Some(buf), Some(max_cap)) = (captured.as_mut(), capture_cap) {
-            if total > max_cap {
-                return Err(ArchiveError::SizeLimitExceeded {
-                    detail: format!(
-                        "metadata entry '{path}' exceeds maximum size ({max_cap} bytes)"
-                    ),
-                });
-            }
-            buf.extend_from_slice(slice);
-        }
-    }
-
-    Ok((hasher.finalize().to_hex().to_string(), total, captured))
-}
-
 /// Safely verify and restore a `.tar.gz` workspace archive into `target_dir`,
 /// blocking path traversal, absolute paths, symlinks, hardlinks, duplicate entries,
 /// archive bombs, unknown schemas, and tampered file digests.
+///
+/// The files are unpacked beside what `target_dir` holds and moved in only once the whole
+/// archive has checked out: a restore that fails leaves `target_dir` as it was.
 pub fn restore_workspace_archive(
     archive_path: &Path,
     target_dir: &Path,
 ) -> Result<ArchiveSummary, ArchiveError> {
-    restore_workspace_archive_with_limits(archive_path, target_dir, ExtractionLimits::default())
+    restore_with_limits(archive_path, target_dir, ArchiveLimits::DEFAULT)
 }
 
-fn restore_workspace_archive_with_limits(
+fn restore_with_limits(
     archive_path: &Path,
     target_dir: &Path,
-    limits: ExtractionLimits,
+    limits: ArchiveLimits,
 ) -> Result<ArchiveSummary, ArchiveError> {
-    let file = File::open(archive_path)?;
-    let dec = GzDecoder::new(file);
-    let mut archive = tar::Archive::new(dec);
-
-    let mut extracted: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut entry_count: usize = 0;
-    let mut total_extracted_bytes: u64 = 0;
-
-    for entry_res in archive.entries()? {
-        entry_count = entry_count.saturating_add(1);
-        if entry_count > limits.max_entries {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!(
-                    "archive exceeds maximum entry count ({})",
-                    limits.max_entries
-                ),
-            });
-        }
-
-        let mut entry = entry_res?;
-        let entry_type = entry.header().entry_type();
-        let raw_path = entry.path()?.into_owned();
-
-        if entry_type.is_dir() {
-            let norm = validate_archive_rel_path(&raw_path, true)?;
-            if !seen_paths.insert(norm.clone()) {
-                return Err(ArchiveError::DuplicateEntry(norm));
-            }
-            continue;
-        }
-
-        if !entry_type.is_file() {
-            return Err(ArchiveError::UnsupportedEntryType {
-                path: raw_path.display().to_string(),
-                entry_type: format!("{entry_type:?}"),
-            });
-        }
-
-        let rel_str = validate_archive_rel_path(&raw_path, false)?;
-        if !seen_paths.insert(rel_str.clone()) {
-            return Err(ArchiveError::DuplicateEntry(rel_str));
-        }
-
-        let declared_size = entry.size();
-        if declared_size > limits.max_single_file_bytes {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!(
-                    "entry '{rel_str}' declared size {declared_size} exceeds limit {}",
-                    limits.max_single_file_bytes
-                ),
-            });
-        }
-
-        let remaining_total = limits.max_total_bytes.saturating_sub(total_extracted_bytes);
-        let buf = read_entry_bounded(
-            &mut entry,
-            limits.max_single_file_bytes,
-            remaining_total,
-            &rel_str,
-        )?;
-        let buf_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        total_extracted_bytes = total_extracted_bytes.saturating_add(buf_len);
-        if total_extracted_bytes > limits.max_total_bytes {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!(
-                    "cumulative extracted bytes exceed limit {}",
-                    limits.max_total_bytes
-                ),
-            });
-        }
-
-        extracted.insert(rel_str, buf);
-    }
-
-    let manifest_raw = extracted
-        .remove("manifest.json")
-        .ok_or(ArchiveError::MissingManifest)?;
-    let manifest: ArchiveManifest = serde_json::from_slice(&manifest_raw)?;
-
-    if manifest.schema != EXPECTED_ARCHIVE_SCHEMA {
-        return Err(ArchiveError::UnsupportedSchema(manifest.schema));
-    }
-
-    for (rel, expected_hash) in &manifest.file_digests {
-        validate_archive_rel_path(Path::new(rel), false)?;
-        let Some(data) = extracted.get(rel) else {
-            return Err(ArchiveError::ChecksumMismatch { path: rel.clone() });
-        };
-        let actual = blake3::hash(data).to_hex().to_string();
-        if &actual != expected_hash {
-            return Err(ArchiveError::ChecksumMismatch { path: rel.clone() });
-        }
-    }
-
+    File::open(archive_path)?;
+    let created = fs::symlink_metadata(target_dir).is_err();
     ensure_safe_target_root(target_dir)?;
-
-    for rel in manifest.file_digests.keys() {
-        let Some(data) = extracted.get(rel) else {
-            return Err(ArchiveError::ChecksumMismatch { path: rel.clone() });
-        };
-        let dest = prepare_safe_destination(target_dir, rel)?;
-        fs::write(&dest, data)?;
-    }
-
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let work = target_dir.join(format!("{RESTORE_PREFIX}{}-{nanos}", std::process::id()));
+    let restored = (|| {
+        fs::create_dir(&work)?;
+        let staged = work.join("new");
+        fs::create_dir(&staged)?;
+        let unpacked = unpack(
+            archive_path,
+            limits,
+            crate::disk::free_bytes(target_dir),
+            &mut |rel| {
+                let dest = prepare_safe_destination(&staged, rel)?;
+                create_private_file(&dest).map(Some)
+            },
+        )?;
+        File::create(work.join(MOVING))?.sync_all()?;
+        move_into_place(&unpacked.manifest, &staged, &work.join("old"), target_dir)?;
+        Ok::<_, ArchiveError>(unpacked)
+    })();
+    let _ = fs::remove_dir_all(&work);
+    let unpacked = match restored {
+        Ok(unpacked) => unpacked,
+        Err(err) => {
+            if created {
+                let _ = fs::remove_dir(target_dir);
+            }
+            return Err(err);
+        }
+    };
+    settle_interrupted_restores(target_dir);
     let (total_bytes, archive_blake3) = hash_file_streaming(archive_path)?;
     Ok(ArchiveSummary {
         archive_path: archive_path.display().to_string(),
-        file_count: manifest.file_digests.len(),
+        file_count: unpacked.manifest.file_digests.len(),
         total_bytes,
         archive_blake3,
     })
+}
+
+/// Move the files under `staged` over those of `target_dir`, keeping what they replace under
+/// `replaced` until all have moved; a failure puts everything back.
+fn move_into_place(
+    manifest: &ArchiveManifest,
+    staged: &Path,
+    replaced: &Path,
+    target_dir: &Path,
+) -> Result<(), ArchiveError> {
+    let mut moved: Vec<PathBuf> = Vec::new();
+    let mut set_aside: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut made_dirs: Vec<PathBuf> = Vec::new();
+    let outcome = (|| {
+        private_folder().create(replaced)?;
+        for rel in manifest.file_digests.keys() {
+            let mut parent = target_dir.to_path_buf();
+            for segment in rel
+                .split('/')
+                .rev()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .iter()
+                .rev()
+            {
+                parent.push(segment);
+                if fs::symlink_metadata(&parent).is_err() {
+                    made_dirs.push(parent.clone());
+                }
+            }
+            let dest = prepare_safe_destination(target_dir, rel)?;
+            let mut displaced = vec![dest.clone()];
+            // A log left beside a replaced database would be replayed into the new one.
+            if matches!(rel.as_str(), "workspace.sqlite" | "workspace.db") {
+                displaced.push(target_dir.join(format!("{rel}-wal")));
+                displaced.push(target_dir.join(format!("{rel}-shm")));
+            }
+            for old in displaced {
+                if fs::symlink_metadata(&old).is_ok() {
+                    let keep = replaced.join(old.strip_prefix(target_dir).unwrap_or(&old));
+                    if let Some(parent) = keep.parent() {
+                        private_folder().recursive(true).create(parent)?;
+                    }
+                    fs::rename(&old, &keep)?;
+                    set_aside.push((old, keep));
+                }
+            }
+            fs::rename(staged.join(rel), &dest)?;
+            moved.push(dest);
+        }
+        Ok::<_, ArchiveError>(())
+    })();
+    if outcome.is_err() {
+        for dest in moved.iter().rev() {
+            let _ = fs::remove_file(dest);
+        }
+        for (old, keep) in set_aside.iter().rev() {
+            let _ = fs::rename(keep, old);
+        }
+        for dir in made_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    outcome
 }
 
 /// Create `path` exclusively, readable only by the owner on unix: an archive carries the whole
@@ -913,31 +988,6 @@ fn prepare_safe_destination(target_dir: &Path, rel: &str) -> Result<PathBuf, Arc
     Ok(current)
 }
 
-fn read_entry_bounded(
-    entry: &mut impl Read,
-    max_single_file_bytes: u64,
-    remaining_total_bytes: u64,
-    path: &str,
-) -> Result<Vec<u8>, ArchiveError> {
-    let cap = max_single_file_bytes.min(remaining_total_bytes);
-    let mut limited = entry.take(cap.saturating_add(1));
-    let mut buf = Vec::new();
-    let mut chunk = [0_u8; 16 * 1024];
-    loop {
-        let n = limited.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > cap {
-            return Err(ArchiveError::SizeLimitExceeded {
-                detail: format!("entry '{path}' exceeds extraction size limit ({cap} bytes)"),
-            });
-        }
-    }
-    Ok(buf)
-}
-
 fn hash_file_streaming(path: &Path) -> Result<(u64, String), ArchiveError> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -987,7 +1037,7 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-fn append_bytes<W: std::io::Write>(
+fn append_bytes<W: Write>(
     builder: &mut tar::Builder<W>,
     rel_path: &str,
     data: &[u8],
@@ -1004,7 +1054,7 @@ fn append_bytes<W: std::io::Write>(
     Ok(())
 }
 
-fn append_file_streaming<W: std::io::Write>(
+fn append_file_streaming<W: Write>(
     builder: &mut tar::Builder<W>,
     rel_path: &str,
     disk_path: &Path,
@@ -1140,6 +1190,40 @@ mod tests {
         name_field[..raw_name.len()].copy_from_slice(raw_name);
         header.set_cksum();
         builder.append(&header, data)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_restore_moves_aside_can_be_copied_back_without_opening_the_workspace_to_others()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let (staged, target) = (dir.path().join("new"), dir.path().join("workspace"));
+        let old = dir.path().join("old");
+        for root in [&staged, &target] {
+            fs::create_dir_all(root.join("blobs/ab"))?;
+            fs::write(root.join("blobs/ab/cd"), b"body")?;
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+        let manifest = ArchiveManifest {
+            schema: String::new(),
+            created_at_ms: 0,
+            file_digests: [("blobs/ab/cd".to_owned(), String::new())].into(),
+        };
+        move_into_place(&manifest, &staged, &old, &target)?;
+        // As the message about a stopped restore says to.
+        let copied = std::process::Command::new("cp")
+            .arg("-Rp")
+            .arg(old.join("."))
+            .arg(&target)
+            .status()?;
+        assert!(copied.success());
+        for folder in ["", "blobs", "blobs/ab"] {
+            let mode = fs::metadata(target.join(folder))?.permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{folder:?} is {mode:o}");
+        }
         Ok(())
     }
 
@@ -1339,6 +1423,11 @@ mod tests {
         // 3. Duplicate entry path rejected
         let dup_tar = unique_tmp("dup.tar.gz");
         write_raw_tar_gz(&dup_tar, |b| {
+            let digest = blake3::hash(b"first").to_hex();
+            let manifest = format!(
+                r#"{{"schema":"{EXPECTED_ARCHIVE_SCHEMA}","created_at_ms":1,"file_digests":{{"notes.md":"{digest}"}}}}"#
+            );
+            append_bytes(b, "manifest.json", manifest.as_bytes())?;
             append_bytes(b, "notes.md", b"first")?;
             append_bytes(b, "notes.md", b"second")?;
             Ok(())
@@ -1371,79 +1460,6 @@ mod tests {
         ));
         assert!(!dst.exists());
         let _ = fs::remove_file(&bad_schema_tar);
-        let _ = fs::remove_dir_all(&dst);
-        Ok(())
-    }
-
-    #[test]
-    fn enforces_bounded_extraction_limits_entries_single_file_and_total()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tar_path = unique_tmp("limits.tar.gz");
-        let dst = unique_tmp("limits-dst");
-        let d1 = vec![b'A'; 64];
-        let d2 = vec![b'B'; 64];
-        let manifest = ArchiveManifest {
-            schema: EXPECTED_ARCHIVE_SCHEMA.to_string(),
-            created_at_ms: 1,
-            file_digests: BTreeMap::from([
-                ("a.txt".to_string(), blake3::hash(&d1).to_hex().to_string()),
-                ("b.txt".to_string(), blake3::hash(&d2).to_hex().to_string()),
-            ]),
-        };
-        let manifest_bytes = serde_json::to_vec(&manifest)?;
-        write_raw_tar_gz(&tar_path, |b| {
-            append_bytes(b, "manifest.json", &manifest_bytes)?;
-            append_bytes(b, "a.txt", &d1)?;
-            append_bytes(b, "b.txt", &d2)?;
-            Ok(())
-        })?;
-
-        // Entry count exceeded
-        assert!(matches!(
-            restore_workspace_archive_with_limits(
-                &tar_path,
-                &dst,
-                ExtractionLimits {
-                    max_entries: 2,
-                    max_single_file_bytes: 1024,
-                    max_total_bytes: 4096,
-                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
-                }
-            ),
-            Err(ArchiveError::SizeLimitExceeded { .. })
-        ));
-
-        // Single-file byte limit exceeded
-        assert!(matches!(
-            restore_workspace_archive_with_limits(
-                &tar_path,
-                &dst,
-                ExtractionLimits {
-                    max_entries: 10,
-                    max_single_file_bytes: 32,
-                    max_total_bytes: 4096,
-                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
-                }
-            ),
-            Err(ArchiveError::SizeLimitExceeded { .. })
-        ));
-
-        // Total cumulative byte limit exceeded
-        assert!(matches!(
-            restore_workspace_archive_with_limits(
-                &tar_path,
-                &dst,
-                ExtractionLimits {
-                    max_entries: 10,
-                    max_single_file_bytes: 1024,
-                    max_total_bytes: 100,
-                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
-                }
-            ),
-            Err(ArchiveError::SizeLimitExceeded { .. })
-        ));
-
-        let _ = fs::remove_file(&tar_path);
         let _ = fs::remove_dir_all(&dst);
         Ok(())
     }
@@ -1499,84 +1515,139 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn verify_enforces_compressed_entry_single_file_and_total_limits()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let tar_path = unique_tmp("verify-limits.tar.gz");
-        let d1 = vec![b'A'; 64];
-        let d2 = vec![b'B'; 64];
-        let manifest = ArchiveManifest {
+    fn archive_of(
+        tar_path: &Path,
+        files: &[(&str, &[u8])],
+        listed: &[(&str, &[u8])],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = serde_json::to_vec(&ArchiveManifest {
             schema: EXPECTED_ARCHIVE_SCHEMA.to_string(),
-            created_at_ms: 42,
-            file_digests: BTreeMap::from([
-                ("a.txt".to_string(), blake3::hash(&d1).to_hex().to_string()),
-                ("b.txt".to_string(), blake3::hash(&d2).to_hex().to_string()),
-            ]),
-        };
-        let manifest_bytes = serde_json::to_vec(&manifest)?;
-        write_raw_tar_gz(&tar_path, |b| {
-            append_bytes(b, "manifest.json", &manifest_bytes)?;
-            append_bytes(b, "a.txt", &d1)?;
-            append_bytes(b, "b.txt", &d2)?;
-            Ok(())
+            created_at_ms: 1,
+            file_digests: listed
+                .iter()
+                .map(|(name, data)| (name.to_string(), blake3::hash(data).to_hex().to_string()))
+                .collect(),
         })?;
+        write_raw_tar_gz(tar_path, |b| {
+            append_bytes(b, "manifest.json", &manifest)?;
+            for (name, data) in files {
+                append_bytes(b, name, data)?;
+            }
+            Ok(())
+        })
+    }
 
-        // Compressed file size limit exceeded
+    #[test]
+    fn a_bomb_is_refused_by_verify_and_restore() -> Result<(), Box<dyn std::error::Error>> {
+        let limits = ArchiveLimits {
+            always_unpacks: 64 * 1024,
+            max_ratio: 20,
+            max_manifest: MAX_MANIFEST_BYTES,
+        };
+        let tar_path = unique_tmp("bomb.tar.gz");
+        let dst = unique_tmp("bomb-dst");
+        let zeros = vec![0_u8; 4 * 1024 * 1024];
+        archive_of(&tar_path, &[("a", &zeros)], &[("a", &zeros)])?;
         assert!(matches!(
-            verify_workspace_archive_with_limits(
-                &tar_path,
-                ExtractionLimits {
-                    max_entries: 10,
-                    max_single_file_bytes: 1024,
-                    max_total_bytes: 4096,
-                    max_compressed_bytes: 16,
-                }
-            ),
+            verify_with_limits(&tar_path, limits),
             Err(ArchiveError::SizeLimitExceeded { .. })
         ));
-
-        // Entry count limit exceeded
         assert!(matches!(
-            verify_workspace_archive_with_limits(
-                &tar_path,
-                ExtractionLimits {
-                    max_entries: 2,
-                    max_single_file_bytes: 1024,
-                    max_total_bytes: 4096,
-                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
-                }
-            ),
+            restore_with_limits(&tar_path, &dst, limits),
             Err(ArchiveError::SizeLimitExceeded { .. })
         ));
+        assert!(!dst.exists());
 
-        // Single-file limit exceeded
+        // Export stores what would look like a bomb without compression, so it restores.
+        let src = unique_tmp("bomb-src");
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("notes.md"), &zeros)?;
+        export_with_limits(&src, &tar_path, 1, limits)?;
+        restore_with_limits(&tar_path, &dst, limits)?;
+        assert_eq!(fs::read(dst.join("notes.md"))?, zeros);
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_file(&tar_path);
+        Ok(())
+    }
+
+    #[test]
+    fn an_export_that_would_not_restore_leaves_the_earlier_archive()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = unique_tmp("refused-src");
+        fs::create_dir_all(&src)?;
+        fs::write(src.join("notes.md"), b"note")?;
+        let tar_path = unique_tmp("refused.tar.gz");
+        fs::write(&tar_path, b"earlier")?;
+        let err = export_with_limits(
+            &src,
+            &tar_path,
+            1,
+            ArchiveLimits {
+                max_manifest: 8,
+                ..ArchiveLimits::DEFAULT
+            },
+        );
+        assert!(
+            matches!(err, Err(ArchiveError::NotRestorable(_))),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(&tar_path)?, b"earlier");
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_file(&tar_path);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_restore_leaves_the_destination_as_it_was() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tar_path = unique_tmp("atomic.tar.gz");
+        let dst = unique_tmp("atomic-dst");
+        fs::create_dir_all(dst.join("blobs"))?;
+        fs::write(dst.join("notes.md"), b"mine")?;
+        // A folder where the second file goes: the move fails after the first one moved.
+        fs::create_dir_all(dst.join("penta.yaml"))?;
+        fs::write(dst.join("workspace.sqlite-wal"), b"log")?;
+        let files: &[(&str, &[u8])] = &[
+            ("notes.md", b"theirs"),
+            ("penta.yaml", b"name: x"),
+            ("workspace.sqlite", b"db"),
+        ];
+        archive_of(&tar_path, files, files)?;
+        assert!(restore_workspace_archive(&tar_path, &dst).is_err());
+        assert_eq!(fs::read(dst.join("notes.md"))?, b"mine");
+        assert_eq!(fs::read(dst.join("workspace.sqlite-wal"))?, b"log");
+        assert!(!dst.join("workspace.sqlite").exists());
+
+        // A bad digest in the last file moves nothing at all.
+        archive_of(
+            &tar_path,
+            &[files[0], ("penta.yaml", b"changed")],
+            &files[..2],
+        )?;
         assert!(matches!(
-            verify_workspace_archive_with_limits(
-                &tar_path,
-                ExtractionLimits {
-                    max_entries: 10,
-                    max_single_file_bytes: 32,
-                    max_total_bytes: 4096,
-                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
-                }
-            ),
-            Err(ArchiveError::SizeLimitExceeded { .. })
+            restore_workspace_archive(&tar_path, &dst),
+            Err(ArchiveError::ChecksumMismatch { .. })
         ));
+        assert_eq!(fs::read(dst.join("notes.md"))?, b"mine");
 
-        // Cumulative total limit exceeded
-        assert!(matches!(
-            verify_workspace_archive_with_limits(
-                &tar_path,
-                ExtractionLimits {
-                    max_entries: 10,
-                    max_single_file_bytes: 1024,
-                    max_total_bytes: 100,
-                    max_compressed_bytes: MAX_ARCHIVE_COMPRESSED_BYTES,
-                }
-            ),
-            Err(ArchiveError::SizeLimitExceeded { .. })
-        ));
+        fs::remove_dir(dst.join("penta.yaml"))?;
+        archive_of(&tar_path, files, files)?;
+        restore_workspace_archive(&tar_path, &dst)?;
+        assert_eq!(fs::read(dst.join("notes.md"))?, b"theirs");
+        assert!(!dst.join("workspace.sqlite-wal").exists());
+        let mut names: Vec<_> = fs::read_dir(&dst)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        names.sort();
+        assert_eq!(
+            names,
+            ["blobs", "notes.md", "penta.yaml", "workspace.sqlite"]
+        );
 
+        let _ = fs::remove_dir_all(&dst);
         let _ = fs::remove_file(&tar_path);
         Ok(())
     }

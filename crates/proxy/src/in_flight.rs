@@ -52,14 +52,32 @@ pub(crate) struct ExchangeStart<'a> {
 pub(crate) struct InFlightSlot(Option<InFlight>);
 
 impl InFlightSlot {
-    /// Write the pending row and announce it. A store failure leaves the exchange unrecorded,
-    /// as a failed insert after the response did before.
-    pub(crate) fn begin(&mut self, state: &Arc<ProxyState>, start: &ExchangeStart<'_>) {
+    /// Write the pending row and announce it.
+    ///
+    /// # Errors
+    /// Why the exchange cannot be recorded; the caller refuses the request, so that nothing
+    /// reaches a target without a record of it.
+    pub(crate) fn begin(
+        &mut self,
+        state: &Arc<ProxyState>,
+        start: &ExchangeStart<'_>,
+    ) -> Result<(), String> {
+        let cannot_record = |why: &dyn std::fmt::Display| {
+            format!(
+                "Penta did not send this request: it cannot record it ({why}). Free disk \
+                 space or make the workspace writable; sending resumes by itself."
+            )
+        };
         let body = Bytes::copy_from_slice(start.body);
         // Pinned from writing the body until the pending row names it.
         let blob_pin = domain::blobs::pin();
         let (request_blob_hash, unstored) = match maybe_store_blob(state, &body, &blob_pin) {
             Ok(hash) => (hash, String::new()),
+            // The disk failed: a request whose body cannot be kept is not sent.
+            Err(err @ domain::BlobError::Io(_)) => {
+                state.store.refused_for_body();
+                return Err(cannot_record(&err));
+            }
             Err(err) => (None, format!("request body not stored: {err}")),
         };
         let record = TrafficRecord {
@@ -84,13 +102,18 @@ impl InFlightSlot {
             start.headers.get_joined("content-encoding").as_deref(),
             &body,
         );
-        let recorded = state
-            .store
-            .record_traffic_timed(&record, &req_text, "", None);
+        let recorded = state.store.begin_traffic(&record, &req_text);
         drop(blob_pin);
-        let Ok(traffic_id) = recorded else {
-            return;
-        };
+        let traffic_id = recorded.map_err(|err| {
+            if err.is_busy() {
+                format!(
+                    "Penta did not send this request: another process holds the workspace \
+                     database, so it cannot be recorded ({err}). Send it again."
+                )
+            } else {
+                cannot_record(&err)
+            }
+        })?;
         state.bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficExchangeStarted,
@@ -117,6 +140,41 @@ impl InFlightSlot {
             finished: false,
             unstored,
         });
+        Ok(())
+    }
+
+    /// Store the body Intercept changed before it is sent.
+    ///
+    /// # Errors
+    /// Why it cannot be recorded; the caller refuses the request.
+    pub(crate) fn edited_body(&mut self, body: &Bytes) -> Result<(), String> {
+        let Some(row) = &mut self.0 else {
+            return Ok(());
+        };
+        let cannot = |why: &dyn std::fmt::Display| {
+            format!(
+                "Penta did not send this request: it cannot record the edited body ({why}). \
+                 Free disk space or make the workspace writable."
+            )
+        };
+        // Pinned until the row names it.
+        let pin = domain::blobs::pin();
+        match maybe_store_blob(&row.state, body, &pin) {
+            Ok(Some(hash)) => {
+                row.state
+                    .store
+                    .set_pending_request_body(row.traffic_id, &hash)
+                    .map_err(|e| cannot(&e))?;
+                row.unstored.clear();
+                Ok(())
+            }
+            Err(err @ domain::BlobError::Io(_)) => {
+                row.state.store.refused_for_body();
+                Err(cannot(&err))
+            }
+            // Over a configured limit: sent, and the finished row says so.
+            Ok(None) | Err(_) => Ok(()),
+        }
     }
 
     /// The pending row, for the code path that finishes it.

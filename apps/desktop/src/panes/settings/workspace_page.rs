@@ -47,6 +47,9 @@ pub(super) struct WorkspacePageState {
     pub archive_summary: Option<(Tone, String)>,
     pub storage_busy: bool,
 
+    // Database backups
+    pub backup: Option<domain::BackupSettings>,
+
     // Noise Governor
     pub noise_profile: NoiseProfile,
     pub noise_busy: bool,

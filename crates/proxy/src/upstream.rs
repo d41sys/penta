@@ -164,6 +164,29 @@ impl ListenerSettings {
         }
     }
 
+    /// What the enabled rules and certificates need that the workspace folder `root` does not
+    /// hold, as after restoring an archive, which never carries secrets.
+    #[must_use]
+    pub fn missing_secrets(&self, root: &std::path::Path) -> Vec<String> {
+        let no_passwords = !root.join(PASSWORDS_FILE).is_file();
+        let passwords = self
+            .upstream_rules
+            .iter()
+            .filter(|rule| no_passwords && rule.enabled && !rule.username.is_empty())
+            .map(|rule| {
+                format!(
+                    "the proxy password of '{}' for {}",
+                    rule.username, rule.destination
+                )
+            });
+        let certificates = self
+            .client_certs
+            .iter()
+            .filter(|cert| cert.enabled && !root.join(cert_file(&cert.id)).is_file())
+            .map(|cert| format!("the client certificate for {}", cert.destination));
+        passwords.chain(certificates).collect()
+    }
+
     /// Where the listener binds.
     ///
     /// # Errors

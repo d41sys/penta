@@ -362,6 +362,12 @@ fn archive_export_verify_restore_tamper_and_symlink_guards()
     let blob_body = b"{\"archived\":true}";
     let blob_hash = blobs.put(blob_body, &domain::blobs::pin())?;
     // Only bodies a row names are packed.
+    // A proxy rule with a sign-in: its password stays out of the archive.
+    domain::WorkspaceStore::open(&layout.db_file)?.set_kv(
+        "proxy_listener_json",
+        r#"{"upstream_rules":[{"id":"a","enabled":true,"destination":"*","kind":"http","proxy_host":"proxy.test","proxy_port":8080,"username":"ada"}]}"#,
+        1,
+    )?;
     domain::WorkspaceStore::open(&layout.db_file)?.record_traffic(&domain::TrafficRecord {
         method: "GET".to_string(),
         host: "archive.test".to_string(),
@@ -484,6 +490,8 @@ fn archive_export_verify_restore_tamper_and_symlink_guards()
         stderr_str(&restore_out)
     );
     let restore_json: Value = serde_json::from_str(&stdout_str(&restore_out))?;
+    let said = stderr_str(&restore_out);
+    assert!(said.contains("the proxy password of 'ada'"), "{said}");
     assert_eq!(restore_json["restored"], true);
     assert_eq!(restore_json["file_count"], export_json["file_count"]);
     assert_eq!(
@@ -757,5 +765,28 @@ fn ingest_nuclei_httpx_ffuf_nmap_and_bounded_input_guards() -> Result<(), Box<dy
     assert!(stderr_str(&oversized_out).contains("exceeds maximum allowed size"));
 
     let _ = fs::remove_dir_all(&base_dir);
+    Ok(())
+}
+
+#[test]
+fn storage_backs_up_lists_restores_and_salvages() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let workspace = dir.path().join("ws");
+    let ws = workspace.to_str().ok_or("path")?;
+    let penta = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let out = crate::cli().args(args).output()?;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    penta(&["init", ws])?;
+    penta(&["storage", "backup", "--workspace", ws])?;
+    let listed = penta(&["storage", "backups", "--workspace", ws])?;
+    let name = listed.split('\t').next().ok_or("no backup listed")?;
+    let restored = penta(&["storage", "restore", "--workspace", ws, "--from", name])?;
+    assert!(restored.contains("replaced-"), "{restored}");
+    let into = dir.path().join("salvaged");
+    let into = into.to_str().ok_or("path")?;
+    let salvaged = penta(&["storage", "salvage", "--workspace", ws, "--into", into])?;
+    assert!(salvaged.contains("Every row was read."), "{salvaged}");
     Ok(())
 }
