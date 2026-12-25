@@ -112,7 +112,10 @@ fn build_har(
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(-1);
                 content["size"] = json!(resp_size);
-                content["comment"] = json!(rec.state_reason);
+                // Why the kept part is not here either is said first.
+                if resp_comment.is_none() {
+                    content["comment"] = json!(rec.state_reason);
+                }
             }
 
             let http_version = if rec.http_version.is_empty() {
@@ -497,6 +500,10 @@ mod tests {
             assert!(comment.contains("first 5 bytes"), "{comment}");
             assert_eq!(response["comment"], comment);
         }
+        // The part that was kept is gone from the workspace too.
+        let har = export_traffic_har(&[row("[]")], None);
+        let content = &har["log"]["entries"][0]["response"]["content"];
+        assert_eq!(content["comment"], BODY_UNREADABLE);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
