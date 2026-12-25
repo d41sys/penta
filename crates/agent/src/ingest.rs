@@ -139,7 +139,21 @@ pub struct ScanIngestionReport {
     pub assets_added: usize,
     pub findings_added: usize,
     pub findings_deduplicated: usize,
+    /// Findings only the proof gate had dismissed, open again as the scanner reports them.
+    pub findings_reopened: usize,
     pub coverage_added: usize,
+}
+
+impl ScanIngestionReport {
+    /// What became of the results that match a finding already in the workspace, such as
+    /// `2 deduplicated, 1 reopened`.
+    pub fn matched_findings(&self) -> String {
+        let mut text = format!("{} deduplicated", self.findings_deduplicated);
+        if self.findings_reopened > 0 {
+            let _ = write!(text, ", {} reopened", self.findings_reopened);
+        }
+        text
+    }
 }
 
 /// Deterministically parse scanner output into Penta's Asset Graph, Findings, and Coverage Ledger.
@@ -486,6 +500,7 @@ fn ingest_nmap_xml(
         assets_added,
         findings_added: 0,
         findings_deduplicated: 0,
+        findings_reopened: 0,
         coverage_added: store_rows(store, rows, limited),
     })
 }
@@ -498,6 +513,7 @@ fn ingest_nuclei_jsonl(
     let mut assets_added = 0;
     let mut findings_added = 0;
     let mut findings_deduplicated = 0;
+    let mut findings_reopened = 0;
     let mut processed = 0usize;
 
     for (idx, line) in raw.lines().enumerate() {
@@ -547,15 +563,19 @@ fn ingest_nuclei_jsonl(
 
         let canonical_class = extract_nuclei_vuln_class(&val, &template_id);
         let fp = compute_finding_fingerprint(&canonical_class, &host, &matched_at);
-        if store
+        // A proof that did not hold is not a judgement: what only the proof gate dismissed opens
+        // again. The other formats build fingerprints that no finding of the gate has.
+        let reopens = match store
             .find_finding_by_fingerprint(&fp)
-            .ok()
-            .flatten()
-            .is_some()
+            .map_err(|e| e.to_string())?
         {
-            findings_deduplicated += 1;
-            continue;
-        }
+            Some(known) if store.dismissed_by_gate(&known).map_err(|e| e.to_string())? => true,
+            Some(_) => {
+                findings_deduplicated += 1;
+                continue;
+            }
+            None => false,
+        };
 
         let fid = format!("nuclei-{template_id}-{idx}");
         let rec = FindingRecord {
@@ -570,6 +590,13 @@ fn ingest_nuclei_jsonl(
             poc_script: None,
             created_at_ms: ts,
         };
+        if reopens {
+            store
+                .upsert_finding_dedup_with_fingerprint(&rec, &fp)
+                .map_err(|e| e.to_string())?;
+            findings_reopened += 1;
+            continue;
+        }
         if store.upsert_finding(&rec).is_ok() {
             let _ = store.upsert_finding_triage(&FindingTriageRecord {
                 finding_id: fid,
@@ -589,6 +616,7 @@ fn ingest_nuclei_jsonl(
         assets_added,
         findings_added,
         findings_deduplicated,
+        findings_reopened,
         coverage_added: 0,
     })
 }
@@ -664,6 +692,7 @@ fn ingest_httpx_json(
         assets_added,
         findings_added: 0,
         findings_deduplicated: 0,
+        findings_reopened: 0,
         coverage_added: store_rows(store, rows, limited),
     })
 }
@@ -750,6 +779,7 @@ fn ingest_ffuf_json(
         assets_added,
         findings_added: 0,
         findings_deduplicated: 0,
+        findings_reopened: 0,
         coverage_added: store_rows(store, rows, limited),
     })
 }
@@ -948,6 +978,7 @@ fn ingest_capa_json(
         assets_added,
         findings_added,
         findings_deduplicated,
+        findings_reopened: 0,
         coverage_added: store_rows(store, vec![row], limited),
     })
 }
@@ -1291,6 +1322,7 @@ fn ingest_floss_json(
         assets_added,
         findings_added,
         findings_deduplicated,
+        findings_reopened: 0,
         coverage_added: store_rows(store, vec![row], limited),
     })
 }
@@ -1578,6 +1610,7 @@ fn ingest_trivy_json(
         assets_added,
         findings_added,
         findings_deduplicated,
+        findings_reopened: 0,
         coverage_added: store_rows(store, rows, false),
     })
 }
@@ -1959,6 +1992,7 @@ fn ingest_sarif_json(
         assets_added,
         findings_added,
         findings_deduplicated,
+        findings_reopened: 0,
         coverage_added: store_rows(store, rows, false),
     })
 }
@@ -2421,6 +2455,7 @@ fn decode_xml_entities(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::{FindingLane, ProvenFinding, StoreError};
 
     #[test]
     fn ingests_nuclei_httpx_ffuf_and_nmap_with_dedup() -> Result<(), Box<dyn std::error::Error>> {
@@ -2493,6 +2528,117 @@ mod tests {
         assert_eq!(rep.findings_added, 0);
         assert_eq!(rep.findings_deduplicated, 1);
         assert_eq!(store.list_findings()?.len(), 1);
+        Ok(())
+    }
+
+    /// Stores the finding `id` as the proof gate leaves one whose proof did not hold.
+    fn gate_dismissed(store: &WorkspaceStore, id: &str, url: &str) -> Result<(), StoreError> {
+        store.record_proven_finding(&ProvenFinding {
+            finding: &FindingRecord {
+                id: id.to_string(),
+                title: "First try".to_string(),
+                severity: "critical".to_string(),
+                vuln_class: "CWE-79".to_string(),
+                status: "dismissed".to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: "a proof that did not hold".to_string(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            cvss4_vector: "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+            lane: FindingLane::Refuted,
+            triage: &FindingTriageRecord {
+                finding_id: id.to_string(),
+                fingerprint: compute_finding_fingerprint("CWE-79", "shop.lab.local", url),
+                poe_level: "L1".to_string(),
+                triage_status: "pending".to_string(),
+                verification_note: "Dismissed: the control matched too".to_string(),
+                updated_at_ms: 1,
+            },
+            evidence: &[],
+            replay: None,
+            retest_check: None,
+        })
+    }
+
+    #[test]
+    fn an_import_reopens_only_what_nobody_but_the_proof_gate_dismissed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        gate_dismissed(&store, "F-gate", "https://shop.lab.local/search?q=1")?;
+        gate_dismissed(&store, "F-person", "https://shop.lab.local/help?q=1")?;
+        store.set_findings_triage_state(&["F-person".to_string()], "false_positive")?;
+        // A proof of an open finding that did not hold leaves a second row beside it.
+        gate_dismissed(
+            &store,
+            "F-open-dismissed-1",
+            "https://shop.lab.local/cart?q=1",
+        )?;
+        let mut open = store.get_finding("F-open-dismissed-1")?.ok_or("finding")?;
+        open.id = "F-open".to_string();
+        open.status = "candidate".to_string();
+        store.upsert_finding(&open)?;
+        store.upsert_finding_triage(&FindingTriageRecord {
+            finding_id: "F-open".to_string(),
+            fingerprint: compute_finding_fingerprint(
+                "CWE-79",
+                "shop.lab.local",
+                "https://shop.lab.local/cart?q=1",
+            ),
+            poe_level: "L1".to_string(),
+            triage_status: "pending".to_string(),
+            verification_note: String::new(),
+            updated_at_ms: 2,
+        })?;
+        let others = |store: &WorkspaceStore| -> Result<Vec<FindingRecord>, StoreError> {
+            let mut all = store.list_findings()?;
+            all.retain(|f| f.id != "F-gate");
+            all.sort_by(|a, b| a.id.cmp(&b.id));
+            Ok(all)
+        };
+        let before = others(&store)?;
+
+        let scan = ["search", "help", "cart"]
+            .map(|page| {
+                format!(
+                    r#"{{"template-id":"xss-q","info":{{"name":"Reflected XSS","severity":"high","classification":{{"cwe-id":["cwe-79"]}}}},"host":"https://shop.lab.local","matched-at":"https://shop.lab.local/{page}?q=1"}}"#
+                )
+            })
+            .join("\n");
+        let report = ingest_scan_output(ScanFormat::NucleiJsonl, &scan, &store)?;
+        assert_eq!(
+            (report.findings_added, report.matched_findings().as_str()),
+            (0, "2 deduplicated, 1 reopened")
+        );
+        assert_eq!(others(&store)?, before);
+
+        let finding = store.get_finding("F-gate")?.ok_or("finding")?;
+        assert_eq!(
+            (finding.title.as_str(), finding.severity.as_str()),
+            ("Reflected XSS", "high")
+        );
+        assert_eq!(finding.status, "candidate");
+        assert!(finding.summary.contains("xss-q"), "{}", finding.summary);
+        let lane = store
+            .list_finding_lifecycles()?
+            .into_iter()
+            .find(|l| l.finding_id == "F-gate")
+            .map(|l| l.lane);
+        assert_eq!(lane, Some(FindingLane::Candidate));
+        let note = store
+            .list_finding_triages()?
+            .into_iter()
+            .find(|t| t.finding_id == "F-gate")
+            .map(|t| t.verification_note)
+            .ok_or("triage")?;
+        assert!(note.contains("the control matched too"), "{note}");
+
+        // The same file again finds it open.
+        let again = ingest_scan_output(ScanFormat::NucleiJsonl, &scan, &store)?;
+        assert_eq!(again.matched_findings(), "3 deduplicated");
+        assert_eq!(store.get_finding("F-gate")?.ok_or("finding")?, finding);
+        assert_eq!(others(&store)?, before);
         Ok(())
     }
 

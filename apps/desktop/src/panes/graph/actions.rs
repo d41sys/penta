@@ -261,11 +261,11 @@ pub fn run_ingest(app: &mut App) {
                             app.toast(
                                 Tone::Success,
                                 format!(
-                                    "Ingested {}: +{} assets, +{} findings ({} deduplicated), +{} coverage.",
+                                    "Ingested {}: +{} assets, +{} findings ({}), +{} coverage.",
                                     report.format,
                                     report.assets_added,
                                     report.findings_added,
-                                    report.findings_deduplicated,
+                                    report.matched_findings(),
                                     report.coverage_added
                                 ),
                             );

@@ -173,10 +173,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                 .child(ui::form::fact(
                     t,
                     "Findings",
-                    format!(
-                        "+{} ({} deduplicated)",
-                        rep.findings_added, rep.findings_deduplicated
-                    ),
+                    format!("+{} ({})", rep.findings_added, rep.matched_findings()),
                 ))
                 .child(ui::form::fact(
                     t,
