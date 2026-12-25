@@ -393,12 +393,11 @@ fn refresh_all(app: &mut App) {
                 {
                     app.tools.mcp_selected_id = Some(first_mcp.id.clone());
                 }
-                if whole {
-                    app.refreshed(Pane::Tools);
-                }
+                app.refresh_ended(Pane::Tools, whole);
             }
             Err(err) => {
                 app.toast(Tone::Danger, format!("Failed to load Tools data: {err}"));
+                app.refresh_ended(Pane::Tools, false);
             }
         },
     );

@@ -549,9 +549,12 @@ pub fn reload(app: &mut App) {
                         format!("Finding {id} is gone, so its form was closed."),
                     );
                 }
-                app.refreshed(Pane::Findings);
+                app.refresh_ended(Pane::Findings, true);
             }
-            Err(e) => app.findings.load_error = Some(e),
+            Err(e) => {
+                app.findings.load_error = Some(e);
+                app.refresh_ended(Pane::Findings, false);
+            }
         }
         if app.findings.load_error.is_none()
             && let Some(reveal) = app.findings.reveal.take()

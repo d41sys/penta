@@ -335,18 +335,21 @@ impl App {
         }
     }
 
-    /// Refresh was pressed in `pane`: [`App::refreshed`] says when what it shows is read again.
+    /// Refresh was pressed in `pane`: [`App::refresh_ended`] says when what it shows is read again.
     pub fn ask_refresh(&mut self, pane: Pane) {
         self.refresh_asked = Some(pane);
     }
 
-    /// `pane` read its data again. Only a pressed Refresh is answered: the data is often the
-    /// same as before, and a button after which nothing changes looks broken. The pane also
-    /// reads on its own, which says nothing.
-    pub fn refreshed(&mut self, pane: Pane) {
+    /// `pane` read its data again, `whole` when nothing in it failed. Only a pressed Refresh is
+    /// answered: the data is often the same as before, and a button after which nothing changes
+    /// looks broken. The pane also reads on its own, which says nothing, and what failed is
+    /// told by the pane.
+    pub fn refresh_ended(&mut self, pane: Pane, whole: bool) {
         if self.refresh_asked == Some(pane) {
             self.refresh_asked = None;
-            self.toast(Tone::Neutral, "Refreshed.");
+            if whole {
+                self.toast(Tone::Neutral, "Refreshed.");
+            }
         }
     }
 
@@ -1243,9 +1246,76 @@ fn main() -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{TOAST_STAY, ToastQueue};
+    use std::time::{Duration, Instant};
+
+    use super::{App, TOAST_STAY, ToastQueue};
+    use crate::panes::Pane;
+    use weft::Runtime;
     use weft::kit::Tone;
+
+    fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(rt.state()) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            rt.run_proxied();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A pressed Refresh that fails is over: the next read, which nobody pressed for, says
+    /// nothing.
+    #[test]
+    fn a_refresh_that_failed_is_not_answered_by_a_later_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = Runtime::new(
+            App::new(&folder, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let dir = rt.state().host.as_ref().unwrap().workspace_dir.clone();
+        let db = rusqlite::Connection::open(dir.join("workspace.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let panes = [
+            (Pane::Organizer, "organizer-refresh", "organizer_items"),
+            (Pane::Sessions, "sessions-reload", "session_rules"),
+            (Pane::SiteMap, "sitemap-refresh", "traffic_exchanges"),
+        ];
+        for (pane, refresh, table) in panes {
+            let said = |a: &App| a.toasts.shown().iter().any(|t| t.text == "Refreshed.");
+            rt.update(|app, act| app.open_pane(act, pane));
+            rt.run_proxied();
+            let rename = |from: &str, to: &str| {
+                db.execute_batch(&format!(
+                    "PRAGMA legacy_alter_table=ON; ALTER TABLE {from} RENAME TO {to};"
+                ))
+                .unwrap();
+            };
+            rename(table, "gone");
+            assert!(rt.press_key(refresh), "{refresh}");
+            until(&mut rt, "the failure", |a| a.refresh_asked.is_none());
+            rename("gone", table);
+            assert!(!said(rt.state()), "{table}");
+            if pane == Pane::Organizer {
+                // Opening the pane reads it again with nobody pressing.
+                rt.update(crate::panes::organizer::opened);
+                let quiet = Instant::now() + Duration::from_millis(300);
+                until(&mut rt, "the next read", |_| Instant::now() > quiet);
+                assert!(!said(rt.state()), "nobody pressed Refresh");
+            }
+            // A press that works is answered.
+            assert!(rt.press_key(refresh), "{refresh}");
+            until(&mut rt, "the answer", said);
+            rt.update(|app, _| app.toasts = ToastQueue::default());
+        }
+    }
 
     #[test]
     fn a_toast_closed_under_the_pointer_lets_later_toasts_expire() {

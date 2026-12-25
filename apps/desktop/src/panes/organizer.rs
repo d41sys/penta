@@ -798,7 +798,8 @@ fn reload_collections(app: &mut App) {
                 app.organizer.collections = cols;
             }
             Err(e) => {
-                app.organizer.list_error = Some(format!("The collections could not be read: {e}"))
+                app.organizer.list_error = Some(format!("The collections could not be read: {e}"));
+                app.refresh_ended(Pane::Organizer, false);
             }
         }
     });
@@ -828,9 +829,12 @@ fn reload_items(app: &mut App) {
                         app.organizer.notes.draft.clear();
                     }
                 }
-                app.refreshed(Pane::Organizer);
+                app.refresh_ended(Pane::Organizer, true);
             }
-            Err(e) => app.organizer.list_error = Some(format!("The items could not be read: {e}")),
+            Err(e) => {
+                app.organizer.list_error = Some(format!("The items could not be read: {e}"));
+                app.refresh_ended(Pane::Organizer, false);
+            }
         }
     });
 }
@@ -2164,11 +2168,19 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     );
     ui::part("organizer-detail")
         .bar(heading)
-        .body(if o.notes.open {
-            vec![messages, notes::area(app, cx, item)]
+        .body([if o.notes.open {
+            // In a low window the detail scrolls: the messages keep a readable height over the
+            // note area instead of giving it theirs.
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "organizer-detail-scroll", ui::Surface::Island)
+                .child(messages.min_h(editor::pair::MIN_H))
+                .child(notes::area(app, cx, item))
         } else {
-            vec![messages]
-        })
+            messages
+        }])
         .build(t)
 }
 

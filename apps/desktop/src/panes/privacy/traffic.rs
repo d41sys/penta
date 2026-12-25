@@ -27,7 +27,7 @@ use super::{lineage, saved_changed};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use crate::panes::editor::pair::{Half, Pair, Which};
+use crate::panes::editor::pair::{self, Half, Pair, Which};
 use crate::panes::editor::view::Mode;
 use crate::panes::history::host::HistoryDetail;
 use ui::grid::{self as cells, Col, Ink, Table};
@@ -592,7 +592,7 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
         .build(cx)
         .grow(1.0)
         .h(0.0)
-        .min_h(PAIR_MIN_H);
+        .min_h(pair::MIN_H);
 
     let value = tr.revealed.clone().unwrap_or_else(|| g.sample.clone());
     let reveal_button = if tr.revealed.is_some() {
@@ -697,9 +697,6 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
             .build(t),
     )
 }
-
-/// The least the messages keep under the facts: in a low window the detail scrolls to them.
-const PAIR_MIN_H: f32 = 200.0;
 
 // ---- The tab ------------------------------------------------------------------------------
 

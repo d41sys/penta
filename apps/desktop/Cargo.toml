@@ -59,6 +59,8 @@ png.workspace = true
 pdf-extract.workspace = true
 # Small ELF, Mach-O and PE executables assembled in code for the Reverse pane's tests.
 domain = { path = "../../crates/domain", features = ["samples"] }
+# Breaks a table under the app, for what a pane does when a read fails.
+rusqlite.workspace = true
 # Local TLS servers with certificates made at test time, for the Crypto & Blue Ops pane's tests.
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }

@@ -425,9 +425,12 @@ pub fn refresh(app: &mut App) {
                     g.selected_exploration_id = None;
                 }
                 g.touched();
-                app.refreshed(Pane::Graph);
+                app.refresh_ended(Pane::Graph, true);
             }
-            Err(e) => app.graph.load_error = Some(e),
+            Err(e) => {
+                app.graph.load_error = Some(e);
+                app.refresh_ended(Pane::Graph, false);
+            }
         }
         rebuild(app);
     });

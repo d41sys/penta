@@ -398,10 +398,11 @@ fn reload_registry(app: &mut App) {
                 })
                 .await
             },
-            |app, _, res| {
-                if let Ok((reg, source, availability)) = res {
+            |app, _, res| match res {
+                Ok((reg, source, availability)) => {
                     apply_loaded_registry(app, reg, source, availability);
                 }
+                Err(_) => app.refresh_ended(Pane::Workflows, false),
             },
         );
     } else {
@@ -429,7 +430,7 @@ fn apply_loaded_registry(
     app.workflows.registry = reg;
     app.workflows.registry_source = source;
     app.workflows.tool_availability = availability;
-    app.refreshed(Pane::Workflows);
+    app.refresh_ended(Pane::Workflows, true);
 }
 
 fn trigger_dry_run(app: &mut App, workflow_id: String) {

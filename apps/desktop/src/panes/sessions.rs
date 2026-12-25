@@ -405,9 +405,12 @@ fn reload_rules(app: &mut App) {
                 app.sessions.last_error = None;
                 app.sessions.clear_drafts();
                 app.sessions.close_step();
-                app.refreshed(Pane::Sessions);
+                app.refresh_ended(Pane::Sessions, true);
             }
-            Err(err) => app.sessions.last_error = Some(err),
+            Err(err) => {
+                app.sessions.last_error = Some(err);
+                app.refresh_ended(Pane::Sessions, false);
+            }
         }
     });
 }

@@ -315,7 +315,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
                 app.ask_refresh(Pane::Scans);
                 refresh_tasks(app);
                 wizard::refresh_oast_status(app);
-                app.refreshed(Pane::Scans);
+                app.refresh_ended(Pane::Scans, true);
             })
             .build(cx)
             .tooltip("Refresh"),

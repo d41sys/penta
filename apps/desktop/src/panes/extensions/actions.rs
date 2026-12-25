@@ -98,12 +98,11 @@ pub(super) fn refresh_workspace_data(app: &mut App) {
                 if app.extensions.script_history_idx > app.extensions.history_choices.len() {
                     app.extensions.script_history_idx = 0;
                 }
-                if whole {
-                    app.refreshed(crate::panes::Pane::Extensions);
-                }
+                app.refresh_ended(crate::panes::Pane::Extensions, whole);
             }
             Err(err) => {
                 app.toast(Tone::Danger, format!("Failed to load Extensions: {err}"));
+                app.refresh_ended(crate::panes::Pane::Extensions, false);
             }
         },
     );

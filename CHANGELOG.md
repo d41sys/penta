@@ -43,12 +43,12 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 ### Fixed
 
 - The agent's request for a yes shows what it will do: the method and address are on its line, and the full input is open under it until you answer.
-- In a low window the request and the response stand side by side, so choosing a row in History, Intruder or Organizer shows both instead of a bar with nothing under it. In Privacy, the detail under the table scrolls down to them.
+- In a low window the request and the response stand side by side, so choosing a row in History, Intruder or Organizer shows both instead of a bar with nothing under it. In Privacy, and in Organizer with a note open, the detail under the table scrolls down to them.
 - A question taller than the window, such as the one before a plugin is installed, scrolls inside and keeps its buttons in view. Manual stash and the protocol framing panel have their button at the foot, with Cancel beside it.
 - Starting a Collaborator listener that other machines can reach scrolls to the question it asks.
 - Intruder's results keep the Error or stop column in a narrow window and drop the time first.
 - A redirect (3xx) no longer has the colour of a client error (4xx) in the traffic lists.
-- Refresh says "Refreshed." when it is done, and the same message shown again replaces the one on screen instead of stacking.
+- Refresh says "Refreshed." when it is done, never after a read that failed, and the same message shown again replaces the one on screen instead of stacking.
 - A name that does not resolve is reported as "no address found for this name", without the resolver's internal text.
 - The weak Content-Security-Policy alert reads a policy as the browser does. It takes every CSP header, the directive that really applies to inline scripts, `on…` attributes, `eval` and script URLs, and reports only what every policy lets through, naming the directive. `'unsafe-inline'` beside a nonce, or `default-src *` under `script-src 'self'`, is no longer reported; `https:`, `http:` and `data:` as script sources, and a page whose policy has no script directive, now are. `frame-ancestors` in any of the headers counts against clickjacking. Alerts already stored stay as they are, with their old evidence, also when the page is visited again.
 - No hidden browser, agent, MCP server or command is left running on macOS and Linux when Penta is killed or crashes, and the headless browser's profile folder is removed. The browser that Open browser starts with a profile of its own now closes with Penta, also on a normal quit, unless it has restarted itself on macOS (Chrome's own Relaunch); one opened with your own profile stays.

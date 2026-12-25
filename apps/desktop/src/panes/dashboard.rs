@@ -232,9 +232,12 @@ pub fn refresh(app: &mut App) {
                 d.lessons = snap.lessons;
                 d.staged_lessons = snap.staged_lessons;
                 d.remediation = snap.remediation;
-                app.refreshed(Pane::Dashboard);
+                app.refresh_ended(Pane::Dashboard, true);
             }
-            Err(e) => app.dashboard.load_error = Some(e),
+            Err(e) => {
+                app.dashboard.load_error = Some(e);
+                app.refresh_ended(Pane::Dashboard, false);
+            }
         }
         if app.dashboard.pending_reload {
             app.dashboard.pending_reload = false;

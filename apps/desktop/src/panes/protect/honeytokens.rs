@@ -20,9 +20,12 @@ pub(super) fn load_honeytokens(app: &mut App) {
         |app, _, res| match res {
             Ok(rows) => {
                 app.protect.ht_rows = rows;
-                app.refreshed(crate::panes::Pane::Protect);
+                app.refresh_ended(crate::panes::Pane::Protect, true);
             }
-            Err(e) => app.toast(Tone::Danger, format!("Failed to load honeytokens: {e}")),
+            Err(e) => {
+                app.toast(Tone::Danger, format!("Failed to load honeytokens: {e}"));
+                app.refresh_ended(crate::panes::Pane::Protect, false);
+            }
         },
     );
 }

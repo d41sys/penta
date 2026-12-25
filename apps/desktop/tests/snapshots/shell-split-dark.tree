@@ -193,6 +193,7 @@ generic #shell @0,0,1512,949 hov
             button #repeater-toolbar-more @1464,131,32,32 lb="More" tab tip="More"
              image @1473,140,14,14 deco
           generic #repeater-pair @756.5,171,755.5,756
+           generic #repeater-pair-probe @756.5,171,755.5,756 sc=0,0,0,0 end
            generic #repeater-pair-body @756.5,171,755.5,756
             generic #repeater-pair-scroll @756.5,171,755.5,756 sc=0,0,0,0 end
              generic #repeater-split @756.5,171,755.5,756

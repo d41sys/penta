@@ -1061,9 +1061,12 @@ fn reload(app: &mut App) {
                 s.host_issues = host_issues;
                 s.apply_rows(rows);
                 load_chosen(app);
-                app.refreshed(Pane::SiteMap);
+                app.refresh_ended(Pane::SiteMap, true);
             }
-            Err(e) => app.sitemap.load_error = Some(e),
+            Err(e) => {
+                app.sitemap.load_error = Some(e);
+                app.refresh_ended(Pane::SiteMap, false);
+            }
         }
         if app.sitemap.pending_reload {
             app.sitemap.pending_reload = false;

@@ -58,6 +58,9 @@ const SIDE_MIN_OWN: f32 = 520.0;
 /// width each: the strips fold their views, and both messages are read whole.
 const SIDE_MIN_LOW: f32 = 320.0;
 
+/// The least a pair keeps where something shares its region: in a low window the region scrolls.
+pub const MIN_H: f32 = 200.0;
+
 /// The request or the response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {

@@ -23,7 +23,7 @@ expect tools-plugin-row-yara-x w > 100
 expect tools-guide w > 100
 expect tools-run w > 100
 expect-a11y tools-plugin-row-httpx states contains selected
-expect tools-run-problem text = Fill in target url.
+expect tools-run-problem text = Fill in Target URL.
 expect-missing tools-install
 expect-a11y tools-run-terminal states contains disabled
 expect tools-cmd-preview:input value = ""
@@ -72,14 +72,14 @@ expect tools-guide w > 100
 expect tools-install w > 50
 expect tools-opt-target_url-row w > 100
 expect tools-opt-wordlist-row w > 100
-expect tools-run-problem text = Fill in target url.
+expect tools-run-problem text = Fill in Target URL.
 
 # An option changes the command; each fills what is still missing.
 focus tools-opt-target_url:input
 type http://127.0.0.1:3000
 tick 100
 settle
-expect tools-run-problem text = Fill in wordlist.
+expect tools-run-problem text = Fill in Wordlist.
 focus tools-opt-wordlist:input
 type words.txt
 tick 100
