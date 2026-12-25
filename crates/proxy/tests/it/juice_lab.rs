@@ -58,13 +58,19 @@ fn post(ws: &Workspace, path: &str, content: &[(&str, &str)], body: &str) -> Rep
     }
 }
 
-/// The session cookie of a lab user (`alice`, `bob` or `admin`).
+/// The login form of a lab user (`alice`, `bob` or `admin`), filled in.
+pub(super) fn login_body(user: &str) -> String {
+    format!("user={user}&password=lab-{user}")
+}
+
+/// The session cookie of a lab user.
 pub(super) async fn lab_login(
     ws: &Workspace,
     user: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let body = format!("user={user}&password=lab-{user}");
-    let resp = ws.send(&post(ws, "/lab/login", &[FORM], &body)).await?;
+    let resp = ws
+        .send(&post(ws, "/lab/login", &[FORM], &login_body(user)))
+        .await?;
     let cookie = resp
         .headers
         .get("set-cookie")

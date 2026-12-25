@@ -16,7 +16,7 @@ use proxy::scan_report::ScanEnding;
 use proxy::{ReplayRequest, issue_defs};
 use serde::{Deserialize, Serialize};
 
-use super::juice_lab::{FORM, HOST_FROM_LAB, JSON, lab_catcher, lab_login};
+use super::juice_lab::{FORM, HOST_FROM_LAB, JSON, lab_catcher, lab_login, login_body};
 use super::juice_shop_e2e::{TestResult, Workspace, authority, get, headers, juice, via_proxy};
 
 type Error = Box<dyn std::error::Error>;
@@ -310,7 +310,6 @@ fn body_of(id: &str) -> Option<((&'static str, &'static str), &'static str)> {
         ),
         "POST /lab/mail" => (FORM, "to=alice@shop.invalid"),
         "POST /lab/hidden" => (FORM, "name=lamp"),
-        "POST /lab/login" | "POST /lab/login-guarded" => (FORM, "user=alice&password=lab-alice"),
         "POST /lab/account/email" => (FORM, "email=alice@shop.invalid"),
         "POST /lab/oauth/token" => (FORM, "code=lab-code-1&client_id=shop"),
         // <saml:NameID>alice
@@ -393,6 +392,10 @@ async fn requests_for(
         | "POST /lab/account/email" => request.headers.push("Cookie", sessions.alice.as_str()),
         "GET /lab/admin" | "GET /lab/admin/export" => {
             request.headers.push("Cookie", sessions.admin.as_str());
+        }
+        "POST /lab/login" | "POST /lab/login-guarded" => {
+            request.headers = headers(&[FORM]);
+            request.body = login_body("alice");
         }
         "GET /lab/api/v1/reports" => {
             request
