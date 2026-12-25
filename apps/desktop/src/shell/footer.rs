@@ -171,6 +171,9 @@ fn gib(bytes: u64) -> String {
 }
 
 /// The bar's height, 0 while it is hidden: the stage leaves this much room.
+/// The widest the last command is drawn in the bar.
+const COMMAND_W: f32 = 360.0;
+
 pub fn height(app: &App, _cx: &Cx) -> f32 {
     if app.shell.appearance.status_bar {
         BAR_H
@@ -288,10 +291,13 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                             Builtin::Folder,
                             text::caption(t, fit_middle(path, tk.text.caption.size, max))
                                 .max_lines(1)
+                                .shrink(1.0)
+                                .min_w(0.0)
                                 .tooltip(path.as_str()),
                         )
                         .shrink(1.0)
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .clip(),
                     );
                 }
             }
@@ -433,7 +439,8 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                         .tooltip(dir.as_str()),
                 )
                 .shrink(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .clip(),
             );
         }
         if let Some(branch) = info.branch.filter(|_| {
@@ -464,13 +471,19 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                     t.colors.danger,
                     cx.format("shell.footer.exit", &[("n", &n)]),
                 ),
-                (false, None) => (Builtin::Play, t.colors.text_muted, "ended".to_string()),
+                (false, None) => (
+                    Builtin::Play,
+                    t.colors.text_muted,
+                    cx.text("shell.footer.exited").to_string(),
+                ),
             };
             bar = bar.child(
                 row()
                     .key("shell-footer-terminal-command")
                     .shrink(1.0)
                     .min_w(0.0)
+                    // A long line is cut: the whole of it is in the tooltip.
+                    .max_w(COMMAND_W)
                     .gap(space::XS)
                     .align(Align::Center)
                     .child(icon(glyph).size(tk.text.caption.line).color(ink).el())

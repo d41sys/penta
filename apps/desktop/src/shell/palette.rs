@@ -86,7 +86,7 @@ impl Scope {
 
 /// What a row does.
 #[derive(Clone, Debug, PartialEq)]
-enum Run {
+pub(super) enum Run {
     Pane(Pane),
     /// Analytics & Logs with its Logger sub-tab chosen.
     Logger,
@@ -125,6 +125,8 @@ enum Run {
     NewWorkspace,
     Settings,
     Section(Section),
+    /// The About dialog.
+    About,
 }
 
 /// What a workspace row knows besides its words.
@@ -768,6 +770,16 @@ fn entries(app: &App, cx: &Cx, query: bool) -> Vec<Entry> {
         .keys(keys_of_app(app, "shell-settings"))
         .keywords(["preferences"]),
     );
+    out.push(
+        Entry::new(
+            Scope::Commands,
+            "about",
+            cx.text("shell.menus.about_penta"),
+            icons::info_circle(),
+            Run::About,
+        )
+        .keywords(["about", "version"]),
+    );
     for s in Section::ALL {
         out.push(
             Entry::new(
@@ -847,7 +859,7 @@ impl App {
         self.palette.set_query(q);
     }
 
-    fn run_entry(&mut self, act: &mut Act, run: Run, dark: bool) {
+    pub(super) fn run_entry(&mut self, act: &mut Act, run: Run, dark: bool) {
         self.palette.close();
         match run {
             Run::Pane(p) => self.open_pane(act, p),
@@ -919,6 +931,7 @@ impl App {
             Run::NewWorkspace => self.open_workspace_gate(),
             Run::Settings => settings::open(self, act),
             Run::Section(s) => settings::open_section(self, act, s),
+            Run::About => self.shell.chrome.about = true,
         }
     }
 }
@@ -1027,7 +1040,7 @@ fn scope_chip(cx: &Cx, scope: Scope, on: bool) -> El<App> {
         .selected(on)
         .h(tk.tag_h + space::XS)
         .pad_xy(space::MD, 0.0)
-        .radius((tk.tag_h + space::XS) / 2.0)
+        .radius(tk.radius.control)
         .align(Align::Center)
         .hover_fill(ui::color::hover(t))
         .on_press(move |s: &mut App| s.palette_scope(scope))
@@ -1712,7 +1725,7 @@ fn event_to_chord(ev: &KeyEvent, swap_ctrl_cmd: bool) -> Option<super::keymap::K
 }
 
 /// Dispatch a command ID from [`bindings`] (or extended keymap commands).
-fn run_command_by_id(app: &mut App, act: &mut Act, id: &str) -> bool {
+pub(super) fn run_command_by_id(app: &mut App, act: &mut Act, id: &str) -> bool {
     let live = OVER_DIALOGS.contains(&id);
     if !live && covered(app) {
         return false;
@@ -1832,19 +1845,7 @@ pub fn shortcuts_for(prefs: &super::keymap::KeyboardPrefs) -> Shortcuts<App> {
             ) {
                 return table;
             }
-            let effective_chord = resolved
-                .bindings
-                .iter()
-                .find(|e| e.id == id)
-                .and_then(|e| e.sequence.as_ref())
-                .and_then(|seq| seq.to_weft_chord(prefs.swap_ctrl_cmd))
-                .unwrap_or_else(|| {
-                    if prefs.swap_ctrl_cmd {
-                        swap_weft_mod_ctrl(default_chord)
-                    } else {
-                        default_chord.to_string()
-                    }
-                });
+            let effective_chord = effective_chord(prefs, &resolved, &id, default_chord);
             let live = OVER_DIALOGS.contains(&id.as_str());
             let id_check = id.clone();
             let chord_check = effective_chord.clone();
@@ -1857,6 +1858,52 @@ pub fn shortcuts_for(prefs: &super::keymap::KeyboardPrefs) -> Shortcuts<App> {
                 }
             })
         })
+}
+
+/// The chord the window's table binds `id` to under `prefs`.
+fn effective_chord(
+    prefs: &super::keymap::KeyboardPrefs,
+    resolved: &super::keymap::ResolvedKeymap,
+    id: &str,
+    default_chord: &str,
+) -> String {
+    resolved
+        .bindings
+        .iter()
+        .find(|e| e.id == id)
+        .and_then(|e| e.sequence.as_ref())
+        .and_then(|seq| seq.to_weft_chord(prefs.swap_ctrl_cmd))
+        .unwrap_or_else(|| {
+            if prefs.swap_ctrl_cmd {
+                swap_weft_mod_ctrl(default_chord)
+            } else {
+                default_chord.to_string()
+            }
+        })
+}
+
+/// Whether the chord the window's table has for `id` still runs it: not after it was unbound
+/// or rebound in Settings, which the table (made at start) does not follow.
+pub(super) fn chord_still_bound(app: &App, id: &str) -> bool {
+    let started = app
+        .shell
+        .chrome
+        .bound_keys
+        .get()
+        .unwrap_or(&app.shell.keyboard_prefs);
+    let resolved =
+        super::keymap::ResolvedKeymap::resolve(started, &std::collections::BTreeMap::new());
+    let default_chord = DEFAULTS.with(|d| d.get(id).copied());
+    default_chord.is_some_and(|d| {
+        let chord = effective_chord(started, &resolved, id, d);
+        static_chord_still_active(&app.shell.keyboard_prefs, id, &chord)
+    })
+}
+
+thread_local! {
+    /// Each shortcut's default chord, by its id.
+    static DEFAULTS: std::collections::HashMap<String, &'static str> =
+        bindings().into_iter().map(|(chord, id, ..)| (id, chord)).collect();
 }
 
 fn swap_weft_mod_ctrl(chord: &str) -> String {
@@ -1878,7 +1925,7 @@ pub fn shortcuts() -> Shortcuts<App> {
 
 /// The shortcuts that still work while a dialog covers the panes: the ones that open a popup
 /// or leave the app. The rest act on panes the person cannot see.
-const OVER_DIALOGS: [&str; 5] = [
+pub(super) const OVER_DIALOGS: [&str; 5] = [
     "shell-settings",
     "shell-workspaces",
     "shell-palette",
@@ -1887,7 +1934,7 @@ const OVER_DIALOGS: [&str; 5] = [
 ];
 
 /// Whether a dialog (the workspace dialog, About, the palette) covers the panes.
-fn covered(app: &App) -> bool {
+pub(super) fn covered(app: &App) -> bool {
     app.shell.workspace_gate_open || app.shell.chrome.about || app.palette.is_open()
 }
 

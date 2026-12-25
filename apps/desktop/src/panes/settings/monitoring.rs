@@ -261,13 +261,13 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             "settings-row-mon-subsystems",
             cx.text("settings.monitoring.process_and_subsystem_counters"),
             cx.format(
-                "settings.monitoring.cpu_rss_mib_active_pty_2",
+                "settings.monitoring.counters",
                 &[
-                    ("cpu_pct", &(format!("{:.1}", metrics.cpu_pct))),
-                    ("rss_mib", &(format!("{:.1}", rss_mib))),
-                    ("active_ptys", &metrics.active_ptys),
-                    ("active_proxy_conns", &metrics.active_proxy_conns),
-                    ("active_agent_runs", &metrics.active_agent_runs),
+                    ("cpu", &(format!("{:.1}", metrics.cpu_pct))),
+                    ("rss", &(format!("{:.1}", rss_mib))),
+                    ("ptys", &metrics.active_ptys),
+                    ("conns", &metrics.active_proxy_conns),
+                    ("runs", &metrics.active_agent_runs),
                 ],
             ),
             ui::button(

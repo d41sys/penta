@@ -346,7 +346,7 @@ fn template_saved(
     {
         app.extensions.chosen_templates.insert(saved.id.clone());
     }
-    app.toast(Tone::Success, format!("Saved template \"{}\".", saved.name));
+    app.toast(Tone::Success, format!("Saved check \"{}\".", saved.name));
 }
 
 /// Turns a saved check on or off and stores it; Check runs offers only the ones that are on.

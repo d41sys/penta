@@ -130,7 +130,8 @@ fn load_catalogue(store: &domain::WorkspaceStore, id: &str) -> Result<Catalogue,
         .get_kv(&key_catalogue(id))
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("The catalogue {id} is not in this workspace."))?;
-    let file: CompactFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let file: CompactFile = serde_json::from_str(&text)
+        .map_err(|e| format!("Penta could not read the saved {id} data: {e}"))?;
     Ok(Catalogue::from_compact(file, CatalogueKind::Imported))
 }
 

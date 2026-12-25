@@ -156,7 +156,10 @@ pub(super) fn run_triage_queue_action(app: &mut App) {
             app.code_review.triage_error = None;
             app.toast(
                 Tone::Success,
-                format!("Built triage queue: {count} item(s), {kev_count} CISA KEV."),
+                format!(
+                    "Built triage queue: {}, {kev_count} CISA KEV.",
+                    ui::count_label(count, "item", "items")
+                ),
             );
         }
         Err(err) => {

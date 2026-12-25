@@ -285,6 +285,15 @@ pub fn error<S: 'static>(t: &Theme, key: &str, words: &str) -> El<S> {
         .max_lines(3)
 }
 
+/// What the person should weigh before going on (an unsigned plugin, a method that changes
+/// data), in the warning colour at its place. Keyed `key`.
+pub fn warning<S: 'static>(t: &Theme, key: &str, words: &str) -> El<S> {
+    text::label(t, words)
+        .key(key)
+        .color(t.colors.warning)
+        .max_lines(6)
+}
+
 /// A titled group of rows: `title`, a one-line `description` when there is one, then the rows in
 /// a [`group`]. Its rows are keyed `<key>-rows`.
 pub fn section<S: 'static>(

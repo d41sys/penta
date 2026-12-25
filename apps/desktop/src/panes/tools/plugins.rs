@@ -867,10 +867,17 @@ fn install_section(cx: &Cx, size: Size, tool: &Tool) -> El<App> {
             "tools-install-row",
             size,
             "Not installed",
-            format!(
-                "{} is not on PATH. Paste its install command, run it, then Refresh.",
-                sel.id
-            ),
+            if tool.install.starts_with("docker ") {
+                format!(
+                    "{} is not on PATH. Paste its install command, run it, then Refresh.",
+                    sel.id
+                )
+            } else {
+                format!(
+                    "{} is not on PATH. Penta cannot install it: install it yourself, then Refresh.",
+                    sel.id
+                )
+            },
             ui::button(cx, "tools-install", "Paste install command", Kind::Quiet)
                 .icon(Builtin::SquareTerminal)
                 .on_press(move |app: &mut App, act| terminal::paste_command(app, act, &cmd))
@@ -951,6 +958,9 @@ fn run_bar(cx: &Cx, st: &State, tool: &Tool) -> El<App> {
     // A command with a character nobody can see is shown written out and not offered.
     let refused = command::refusal(&cmd);
     let problem = problem.or_else(|| refused.clone());
+    // A tool that is neither on PATH nor a container image has nothing to run; the
+    // install row above says so.
+    let missing = !tool.plugin.installed_on_path && !tool.install.starts_with("docker ");
     let ready = !cmd.trim().is_empty() && refused.is_none();
     let shown = command::visible(&cmd);
     let gate = st.run.gate.as_ref().filter(|_| ready).map(|d| {
@@ -1013,7 +1023,7 @@ fn run_bar(cx: &Cx, st: &State, tool: &Tool) -> El<App> {
             .child(
                 ui::button(cx, "tools-run-terminal", "Run in terminal", Kind::Primary)
                     .icon(Builtin::SquareTerminal)
-                    .disabled(!ready)
+                    .disabled(!ready || missing)
                     .on_press(move |app: &mut App, act| run_in_terminal(app, act, &run_cmd))
                     .build(cx),
             ),

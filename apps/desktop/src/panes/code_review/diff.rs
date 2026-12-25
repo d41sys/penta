@@ -46,7 +46,11 @@ pub(super) fn parse_diff_action(app: &mut App) {
             app.code_review.diff_paste_open = false;
             app.toast(
                 Tone::Success,
-                format!("Parsed diff: {file_count} file(s), {hotspot_count} security hotspot(s)."),
+                format!(
+                    "Parsed diff: {}, {}.",
+                    ui::count_label(file_count, "file", "files"),
+                    ui::count_label(hotspot_count, "security hotspot", "security hotspots")
+                ),
             );
         }
         Err(err) => {
@@ -92,7 +96,9 @@ pub(super) fn run_git_diff_action(app: &mut App) {
                     app.toast(
                         Tone::Success,
                         format!(
-                            "Git diff loaded: {file_count} file(s), {hotspot_count} hotspot(s)."
+                            "Git diff loaded: {}, {}.",
+                            ui::count_label(file_count, "file", "files"),
+                            ui::count_label(hotspot_count, "hotspot", "hotspots")
                         ),
                     );
                 }
@@ -328,7 +334,7 @@ pub(super) fn diff_paste_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .build(cx),
         )
         .children(st.diff_error.as_ref().map(|err| {
-            Banner::callout("code-review-diff-paste-error", Tone::Danger, err.clone()).build(cx)
+            ui::form::error(cx.theme(), "code-review-diff-paste-error", &err.clone())
         }))
         .child(
             ui::button_row("code-review-diff-actions")

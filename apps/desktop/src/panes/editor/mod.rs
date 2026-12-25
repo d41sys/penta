@@ -38,7 +38,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use weft::kit::{Banner, MenuOption, Tone};
+use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, ImageFit, Picture, col};
 
 use crate::App;
@@ -553,7 +553,7 @@ fn table(
     let table = form::section(cx, &key, &format!("{title} ({count})"), None, [table]);
     Some(match refused {
         Some((_, why)) => {
-            table.child(Banner::callout(format!("{key}-refused"), Tone::Danger, why).build(cx))
+            table.child(form::error(cx.theme(), &format!("{key}-refused"), why).w_full())
         }
         None => table,
     })

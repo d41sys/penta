@@ -788,9 +788,7 @@ fn servers_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         // can only be discarded, and that erases it, so it takes a second press.
         let (words, actions) = if st.mcp_discard_armed {
             (
-                format!(
-                    "{err} Discard erases the saved list; its servers cannot be recovered here."
-                ),
+                "Discard the saved list? Its servers cannot be recovered here.".to_string(),
                 vec![
                     ui::button(cx, "tools-mcp-discard-keep", "Keep", Kind::Quiet)
                         .on_press(|app: &mut App, _| app.tools.mcp_discard_armed = false)

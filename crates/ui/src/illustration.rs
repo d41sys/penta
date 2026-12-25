@@ -12,6 +12,8 @@ pub enum Art {
     NothingHere,
     /// A search or a filter with no match: a glass over a page.
     NoResults,
+    /// Something to go looking for: a glass over a map.
+    Search,
 }
 
 /// How a shape is painted: the theme's accent in a few strengths over its surfaces.
@@ -75,17 +77,28 @@ const NO_RESULTS: &[Shape] = &[
     ("O126 36 3", Ink::Soft),
 ];
 
+const SEARCH: &[Shape] = &[
+    BACK,
+    GROUND,
+    ("M26 38L58 28L94 40L130 28V88L94 100L58 88L26 98Z", Ink::Paper),
+    ("M58 28V88M94 40V100", Ink::Faint),
+    ("M38 82C46 62 66 80 76 64C86 48 102 62 116 46", Ink::Dash),
+    ("O76 56 19", Ink::Tint),
+    ("M90 70L106 86", Ink::Line),
+    ("M118 34C110 34 110 46 118 54C126 46 126 34 118 34Z", Ink::Solid),
+];
+
 impl Art {
     fn shapes(self) -> &'static [Read] {
-        static BOTH: LazyLock<[Vec<Read>; 2]> = LazyLock::new(|| {
-            [NOTHING_HERE, NO_RESULTS].map(|scene| {
+        static ALL: LazyLock<[Vec<Read>; 3]> = LazyLock::new(|| {
+            [NOTHING_HERE, NO_RESULTS, SEARCH].map(|scene| {
                 scene
                     .iter()
                     .map(|&(d, ink)| (Arc::new(read(d).0), ink))
                     .collect()
             })
         });
-        &BOTH[self as usize]
+        &ALL[self as usize]
     }
 }
 
@@ -286,7 +299,7 @@ mod tests {
 
     #[test]
     fn every_shape_is_read_to_its_end_and_stays_on_the_grid() {
-        for &(d, _) in NOTHING_HERE.iter().chain(NO_RESULTS) {
+        for &(d, _) in NOTHING_HERE.iter().chain(NO_RESULTS).chain(SEARCH) {
             let (path, whole) = read(d);
             assert!(whole && !path.is_empty(), "{d}");
             let b = path.bounds();

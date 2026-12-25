@@ -20,6 +20,7 @@ mod idle;
 pub mod keymap;
 mod launcher;
 pub mod layout_state;
+mod menubar;
 mod menus;
 mod palette;
 pub(crate) mod profile;
@@ -39,6 +40,7 @@ use crate::backend::workspace_catalog::RecentWorkspace;
 use crate::panes::{Block, Pane};
 use appearance::Appearance;
 
+pub use menubar::menu_bar;
 pub use palette::{dispatch_key_window, palette, shortcuts_for};
 pub use stage::{pane_body_size, stage};
 pub use topbar::{top_bar, traffic_lights};
@@ -343,6 +345,12 @@ impl State {
             self.active = self.active.saturating_sub(1);
         }
         self.prune_groups();
+    }
+
+    /// Remember what the window's shortcut table was made from.
+    pub(crate) fn keys_bound(&self, prefs: &keymap::KeyboardPrefs) {
+        // Set once, when the window is set up.
+        let _ = self.chrome.bound_keys.set(prefs.clone());
     }
 
     /// Reopen the most recently closed tab (with its split layout). Returns `true` if one was restored.

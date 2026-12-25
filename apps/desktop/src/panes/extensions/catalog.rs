@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ::plugins::{LicenseClass, PluginManifest};
-use weft::kit::{Banner, SwitchSize, Tone};
+use weft::kit::{SwitchSize, Tone};
 use weft::md::Markdown;
 use weft::{Align, Builtin, Cursor, Cx, El, col, row};
 
@@ -712,12 +712,7 @@ fn broken_detail(app: &App, cx: &Cx, id: &str, error: Option<&str>) -> El<App> {
     body = match error {
         Some(error) => body
             .child(
-                Banner::callout(
-                    "extensions-detail-invalid",
-                    Tone::Danger,
-                    format!("The manifest in plugins/{id} cannot be read: {error}"),
-                )
-                .build(cx),
+                ui::form::error(cx.theme(), "extensions-detail-invalid", &format!("The manifest in plugins/{id} cannot be read: {error}")),
             )
             .child(
                 role::body(
@@ -802,7 +797,7 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
                 cx,
                 "extensions-installed-type",
                 size,
-                "Type",
+                "Kind",
                 "",
                 ui::form::value(t, r.kind),
             )];
@@ -812,7 +807,7 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
                     cx,
                     "extensions-installed-enabled",
                     "Enabled",
-                    "On: the check runs in check runs and scans.",
+                    "When on, scans and Check runs use this check.",
                     ui::switch("extensions-installed-enabled-switch", "Enabled")
                         .on(on)
                         .size(SwitchSize::Small)

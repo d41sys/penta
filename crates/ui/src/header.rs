@@ -57,6 +57,7 @@ struct Primary<S> {
 /// and its entries `<key>-more:menu:<i>`, the entries given to [`HeaderTools::more`] first.
 pub struct HeaderTools<S> {
     key: String,
+    controls: Vec<(El<S>, f32)>,
     search: Option<Search<S>>,
     count: Option<String>,
     filter: Option<Panel<S>>,
@@ -71,6 +72,7 @@ pub struct HeaderTools<S> {
 pub fn header_tools<S: 'static>(key: &str) -> HeaderTools<S> {
     HeaderTools {
         key: key.to_string(),
+        controls: Vec::new(),
         search: None,
         count: None,
         filter: None,
@@ -105,6 +107,13 @@ impl<S: UiState> HeaderTools<S> {
             value: value.to_string(),
             change: Rc::new(change),
         });
+        self
+    }
+
+    /// A control of the pane's own `width` px wide (a switch, a two-way choice), before the
+    /// search. It never folds: keep it to what the pane cannot be used without.
+    pub fn control(mut self, control: El<S>, width: f32) -> Self {
+        self.controls.push((control, width));
         self
     }
 
@@ -194,6 +203,7 @@ impl<S: UiState> HeaderTools<S> {
     /// Whether there is nothing to show.
     pub fn is_empty(&self) -> bool {
         self.search.is_none()
+            && self.controls.is_empty()
             && self.count.is_none()
             && self.filter.is_none()
             && self.table.is_none()
@@ -212,7 +222,10 @@ impl<S: UiState> HeaderTools<S> {
             + usize::from(self.table.is_some())
             + usize::from(!self.tools.is_empty() || !self.more.is_empty())
             + self.plain.len();
-        buttons as f32 * one + self.primary.as_ref().map_or(0.0, |p| primary_width(&tk, p))
+        let controls: f32 = self.controls.iter().map(|c| c.1 + tk.gap).sum();
+        controls
+            + buttons as f32 * one
+            + self.primary.as_ref().map_or(0.0, |p| primary_width(&tk, p))
     }
 
     /// The header's elements for `room` px.
@@ -223,6 +236,7 @@ impl<S: UiState> HeaderTools<S> {
         let primary_w = self.primary.as_ref().map_or(0.0, |p| primary_width(&tk, p));
         let panels = usize::from(self.filter.is_some()) + usize::from(self.table.is_some());
         let fixed = primary_w
+            + self.controls.iter().map(|c| c.1 + gap).sum::<f32>()
             + (panels + self.plain.len()) as f32 * (h + gap)
             + if self.more.is_empty() { 0.0 } else { h + gap };
         let count_pad = (h - tk.icon) / 2.0;
@@ -242,7 +256,7 @@ impl<S: UiState> HeaderTools<S> {
         // Folding the tools into More costs one button, so it only pays for two or more.
         let fold = self.tools.len() > 1 && !wide_search && fixed + tools_w + search_icon_w > room;
 
-        let mut out = Vec::new();
+        let mut out: Vec<El<S>> = self.controls.into_iter().map(|c| c.0.shrink(0.0)).collect();
         let mut extra = Vec::new();
         if let Some(s) = self.search {
             if wide_search {
@@ -288,7 +302,9 @@ impl<S: UiState> HeaderTools<S> {
             // An icon button's box pads its glyph; the words keep that much more room, so
             // search, count, More and the primary read as evenly spaced.
             out.push(
-                text::label(t, c)
+                text::label(t, c.clone())
+                    .key(format!("{}-count", self.key))
+                    .label(c)
                     .color(t.colors.text_muted)
                     .tabular_nums()
                     .pad_edges(Edges {
@@ -388,12 +404,24 @@ fn primary_width<S>(tk: &Tokens, p: &Primary<S>) -> f32 {
     text_w(tk.text.body.size, &p.label) + 2.0 * tk.block + glyph + tk.gap
 }
 
+/// Escape empties a search that holds words.
 fn search_field<S: 'static>(cx: &Cx, s: Search<S>) -> El<S> {
     let change = s.change;
-    field(cx, &s.key, &s.label, s.value)
+    let clear = Rc::clone(&change);
+    let held = !s.value.is_empty();
+    let input = field(cx, &s.key, &s.label, s.value)
         .placeholder(s.label.as_str())
         .leading_icon(Builtin::Search)
         .on_change(move |app: &mut S, _, v| change(app, v))
         .build(cx)
-        .h(Tokens::of(cx.theme()).chrome_h)
+        .h(Tokens::of(cx.theme()).chrome_h);
+    row()
+        .on_key(move |app: &mut S, ev| {
+            if ev.key == "Escape" && held {
+                clear(app, String::new());
+                return true;
+            }
+            false
+        })
+        .child(input.w_full())
 }

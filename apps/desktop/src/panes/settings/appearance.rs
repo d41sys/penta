@@ -376,25 +376,13 @@ pub(super) fn reset(a: Appearance) -> Appearance {
     }
 }
 
-/// What the section has: the look, then the layout, then the rendering, each under its heading.
+/// What the section has: the look, then the layout, then the rendering.
 pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
-    let part = |part: &str, groups: Vec<Group<App>>| {
-        let part = part.to_string();
-        groups.into_iter().map(move |g| g.part(part.clone()))
-    };
-    part(
-        cx.text("settings.appearance.theme_and_typography"),
-        look_groups(app, cx, size),
-    )
-    .chain(part(
-        cx.text("settings.appearance.layout"),
-        layout::groups(app, cx, size),
-    ))
-    .chain(part(
-        cx.text("settings.appearance.rendering"),
-        rendering::groups(app, cx, size),
-    ))
-    .collect()
+    look_groups(app, cx, size)
+        .into_iter()
+        .chain(layout::groups(app, cx, size))
+        .chain(rendering::groups(app, cx, size))
+        .collect()
 }
 
 /// Reads the drafts of the layout and rendering rows, once.
@@ -424,8 +412,8 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
             }
             .to_string(),
         ),
-        vec![
-            ui::button(
+        [
+            Some(ui::button(
                 cx,
                 "settings-reset",
                 cx.text("settings.appearance.reset_appearance"),
@@ -433,10 +421,10 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
             )
             .disabled(a == reset(a))
             .on_press(|s: &mut App, act| change(s, act, |ap| *ap = reset(*ap)))
-            .build(cx),
+            .build(cx)),
             layout::reset_button(app, cx),
             rendering::reset_button(app, cx),
-            ui::button(
+            Some(ui::button(
                 cx,
                 "settings-save",
                 cx.text("settings.appearance.save"),
@@ -451,7 +439,10 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
                     rendering::save(s, act);
                 }
             })
-            .build(cx),
-        ],
+            .build(cx)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
     ))
 }

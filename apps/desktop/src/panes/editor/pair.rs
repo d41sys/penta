@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption};
-use weft::{Act, Align, Builtin, Color, Cx, El, Theme, col, el, row};
+use weft::{Act, Align, Builtin, Cx, El, Theme, col, el, row};
 
 use ui::FadeScroll;
 
@@ -155,15 +155,6 @@ pub struct Status {
     pub note: Option<String>,
 }
 
-fn status_color(t: &Theme, code: u16) -> Color {
-    match code {
-        500.. => t.colors.danger,
-        400..=499 => t.colors.warning,
-        300..=399 => t.colors.accent,
-        _ => t.colors.success,
-    }
-}
-
 /// The status line: the code whole, then the facts that fit whole (`shown`), the full list in a
 /// tooltip.
 fn status_line(
@@ -186,7 +177,7 @@ fn status_line(
             ui::text::data(t, words.clone())
                 .key(format!("{key}-status"))
                 .label(words)
-                .color(status_color(t, code))
+                .color(ui::theme::status_color(t, Some(code)))
                 .shrink(0.0),
         );
     }

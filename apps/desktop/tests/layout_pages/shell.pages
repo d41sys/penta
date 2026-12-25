@@ -3,7 +3,11 @@ press shell-avatar
 tick 100
 settle
 == shell-about
-press shell-avatar-about
+press shell-avatar
+press shell-search
+tick 100
+type About Penta
+press shell-palette-row-about
 tick 300
 settle
 == shell-workspace-switcher

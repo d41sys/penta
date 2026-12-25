@@ -38,7 +38,7 @@ use domain::{
     build_triage_queue, export_triage_queue_csv, export_triage_queue_markdown, parse_intake_json,
     parse_unified_diff, rank_diff_hotspots, scan_text_hotspots,
 };
-use weft::kit::{Banner, CodeEditor, Dialog, MenuOption, Tone};
+use weft::kit::{CodeEditor, Dialog, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 use workflow::{
     OpengrepVariantRule, RouteJumpIndex, SourceRoute, StrideError, SystemArchitectureInput,

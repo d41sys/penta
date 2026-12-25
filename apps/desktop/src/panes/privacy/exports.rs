@@ -467,7 +467,7 @@ fn result(cx: &Cx, width: f32, b: &Built, pack: bool) -> El<App> {
         };
         let action = if pack {
             Some(
-                ui::button(cx, "privacy-pack-sample", "Insert sample pack", Kind::Ghost)
+                ui::button(cx, "privacy-pack-sample", "Load demo data", Kind::Ghost)
                     .on_press(|app: &mut App, _| {
                         app.privacy.exports.pack = sample_evidence_pack_json(false);
                     })
@@ -597,12 +597,12 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     if pack {
         bar = bar
             .more(
-                MenuOption::new("Insert sample pack").on_press(|app: &mut App, _| {
+                MenuOption::new("Load demo data").on_press(|app: &mut App, _| {
                     app.privacy.exports.pack = sample_evidence_pack_json(false);
                 }),
             )
             .more(
-                MenuOption::new("Insert sample pack with secrets to redact").on_press(
+                MenuOption::new("Load demo data with secrets to redact").on_press(
                     |app: &mut App, _| app.privacy.exports.pack = sample_evidence_pack_json(true),
                 ),
             );

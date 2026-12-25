@@ -8,10 +8,10 @@ use proxy::decoder_crypto::{
 };
 use proxy::{DecoderStep, JwtInspectionResult, inspect_jwt, run_decoder_pipeline};
 use serde_json::{Map, Value};
-use weft::kit::{Banner, Tone};
+use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, Family, col, rich, row, span};
 
-use super::{Open, forge, muted_label, opener};
+use super::{Open, forge, muted_label, opener, verdict};
 use crate::App;
 use crate::panes::Pane;
 use ui::{self, FadeScroll, Kind, Size, Tokens, color, form, space};
@@ -136,8 +136,8 @@ impl Workbench {
         self.result = inspect_jwt(&self.input);
         match token_parts(&self.input).filter(|_| self.result.is_ok()) {
             Some([h, p, _]) => {
-                self.header = decoded_text(h);
-                self.payload = decoded_text(p);
+                self.header = shown_json(h);
+                self.payload = shown_json(p);
             }
             None => {
                 self.header.clear();
@@ -189,9 +189,15 @@ impl Workbench {
         self.reverify();
     }
 
-    /// Sign the header and claims as typed with the key; the token becomes the result.
+    /// The header and the claims as the token carries them: the editors' layout taken out.
+    fn wire(&self) -> (String, String) {
+        (compact(&self.header), compact(&self.payload))
+    }
+
+    /// Sign the header and claims with the key; the token becomes the result.
     fn sign(&mut self) {
-        match jwt_sign(&self.header, &self.payload, self.chosen_key()) {
+        let (header, payload) = self.wire();
+        match jwt_sign(&header, &payload, self.chosen_key()) {
             Ok(token) => {
                 self.input = token;
                 self.sign_error = None;
@@ -203,8 +209,9 @@ impl Workbench {
     }
 
     fn build_none(&mut self) {
+        let (header, payload) = self.wire();
         self.helpers.none = Some(
-            alg_none_token(&self.header, &self.payload).map(|token| Built {
+            alg_none_token(&header, &payload).map(|token| Built {
                 token,
                 note: "The header says alg none and the signature is empty.".to_string(),
             }),
@@ -217,7 +224,8 @@ impl Workbench {
             self.helpers.confusion = None;
             return;
         }
-        let built = key_confusion_token(&self.header, &self.payload, key).map(|token| {
+        let (header, payload) = self.wire();
+        let built = key_confusion_token(&header, &payload, key).map(|token| {
             let note = verified_note(&token, key, "the key above");
             Built { token, note }
         });
@@ -226,7 +234,8 @@ impl Workbench {
 
     fn build_resign(&mut self) {
         let secret = &self.resign_secret;
-        let built = resign_token(&self.header, &self.payload, secret).map(|token| {
+        let (header, payload) = self.wire();
+        let built = resign_token(&header, &payload, secret).map(|token| {
             let note = verified_note(&token, secret, "this secret");
             Built { token, note }
         });
@@ -281,7 +290,95 @@ fn decoded_text(segment: &str) -> String {
     String::from_utf8_lossy(&out.final_output.0).into_owned()
 }
 
-/// The compact token for a header and claims as JSON text (encoded as typed) and a signature
+/// `json` with its white space laid out again: indented when `pretty`, else none. Only white
+/// space changes, so keys keep their order and numbers their digits.
+fn layout_json(json: &str, pretty: bool) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut depth = 0usize;
+    let mut chars = json.chars().filter({
+        let (mut quoted, mut escaped) = (false, false);
+        move |&c| {
+            let keep = quoted || !c.is_ascii_whitespace();
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = quoted;
+            } else if c == '"' {
+                quoted = !quoted;
+            }
+            keep
+        }
+    });
+    let line = |out: &mut String, depth: usize| {
+        if pretty {
+            out.push('\n');
+            out.extend(std::iter::repeat_n("  ", depth));
+        }
+    };
+    let (mut quoted, mut escaped) = (false, false);
+    let mut next = chars.next();
+    while let Some(c) = next {
+        next = chars.next();
+        if quoted {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match c {
+            '{' | '[' => {
+                out.push(c);
+                depth += 1;
+                if !matches!(next, Some('}' | ']')) {
+                    line(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if !out.ends_with(['{', '[']) {
+                    line(&mut out, depth);
+                }
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                line(&mut out, depth);
+            }
+            ':' if pretty => out.push_str(": "),
+            _ => {
+                quoted = c == '"';
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// A segment as its editor shows it: indented where it is JSON, else as it decodes.
+fn shown_json(segment: &str) -> String {
+    let text = decoded_text(segment);
+    if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() {
+        layout_json(&text, true)
+    } else {
+        text
+    }
+}
+
+/// The editor's JSON as a token carries it; text that is not JSON is left as typed.
+fn compact(text: &str) -> String {
+    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok() {
+        layout_json(text, false)
+    } else {
+        text.to_string()
+    }
+}
+
+/// The compact token for a header and claims as JSON text (encoded as given) and a signature
 /// already in Base64URL.
 fn assemble(header: &str, payload: &str, signature: &str) -> String {
     format!(
@@ -292,15 +389,15 @@ fn assemble(header: &str, payload: &str, signature: &str) -> String {
 }
 
 /// The token for the editors' header and claims, keeping what is already in `token`: the
-/// signature, and each segment whose editor text is still what the segment decodes to, byte for
+/// signature, and each segment whose editor text is still what is shown for it, byte for
 /// byte (a segment is not re-encoded from its lossy text unless it was edited).
 fn reassemble(token: &str, header: &str, payload: &str) -> String {
     let [h, p, s] = token_parts(token).unwrap_or(["", "", ""]);
     let segment = |kept: &str, text: &str| {
-        if !kept.is_empty() && decoded_text(kept) == text {
+        if !kept.is_empty() && shown_json(kept) == text {
             kept.to_string()
         } else {
-            b64url_encode(text.as_bytes())
+            b64url_encode(compact(text).as_bytes())
         }
     };
     format!("{}.{}.{s}", segment(h, header), segment(p, payload))
@@ -485,7 +582,7 @@ pub(super) fn view(app: &App, size: Size, cx: &Cx) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let w = &app.decoder.jwt;
     let inner = (app.pane_width(cx, Pane::Decoder) - 2.0 * tk.inset).min(form::COLUMN_W);
-    let mut sections = vec![token_part(w, cx), decoded_parts(w, size, inner, cx)];
+    let mut sections = vec![token_part(w, inner, cx), decoded_parts(w, size, inner, cx)];
     if let Ok(res) = &w.result {
         sections.push(checks_section(res, size, cx));
     }
@@ -509,7 +606,7 @@ pub(super) fn view(app: &App, size: Size, cx: &Cx) -> El<App> {
 
 /// The token typed or pasted, and below it the same token with its three parts in their own
 /// colours.
-fn token_part(w: &Workbench, cx: &Cx) -> El<App> {
+fn token_part(w: &Workbench, width: f32, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let mut well = col()
@@ -517,14 +614,13 @@ fn token_part(w: &Workbench, cx: &Cx) -> El<App> {
         .w_full()
         .gap(space::SM)
         .child(
-            col().w_full().h(TOKEN_H).child(
-                ui::text_area("decoder-jwt-input", "JWT token input", &w.input)
-                    .placeholder("Paste a token, with or without a Bearer prefix: eyJhbGciOi…")
-                    .mono()
-                    .fill()
-                    .on_change(|s: &mut App, _, v: String| set_jwt_input(s, &v))
-                    .build(cx),
-            ),
+            // As tall as the token, so no empty room parts it from its coloured copy.
+            ui::text_area("decoder-jwt-input", "JWT token input", &w.input)
+                .placeholder("Paste a token, with or without a Bearer prefix: eyJhbGciOi…")
+                .mono()
+                .height(token_h(&w.input, width, &tk))
+                .on_change(|s: &mut App, _, v: String| set_jwt_input(s, &v))
+                .build(cx),
         );
     if let Some([h, p, s]) = token_parts(&w.input).filter(|_| !w.is_empty()) {
         let [header, payload, signature] = parts_ink(t);
@@ -591,6 +687,14 @@ fn token_part(w: &Workbench, cx: &Cx) -> El<App> {
             .build(t),
         t,
     )
+}
+
+/// The token editor's height in a box `width` px wide: its wrapped lines, two to
+/// [`TOKEN_H`].
+fn token_h(token: &str, width: f32, tk: &Tokens) -> f32 {
+    let lines = (ui::data_w(tk.text.label.size, token) / (width - 2.0 * tk.inset).max(1.0)).ceil();
+    let line = tk.text.label.line;
+    (lines.max(2.0) * line + 2.0 * tk.block).min(TOKEN_H)
 }
 
 /// The inks of the header, the payload and the signature.
@@ -750,7 +854,7 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
                 Tone::Neutral
             },
         ),
-        Err(_) => ("No token".to_string(), Tone::Neutral),
+        Err(_) => ("Not decoded".to_string(), Tone::Neutral),
     };
     let keys = w.keys.list();
     let mut choices: Vec<String> = keys.iter().map(|k| k.name.clone()).collect();
@@ -759,7 +863,7 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         .key_choice
         .filter(|&i| i < keys.len())
         .unwrap_or(keys.len());
-    let key_select = ui::select("decoder-jwt-key", "Key or secret")
+    let key_select = ui::select("decoder-jwt-key", "Key source")
         .options(choices.iter().map(String::as_str))
         .selected(Some(chosen))
         .open(d.open == Some(Open::JwtKey))
@@ -786,7 +890,7 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
             cx,
             "decoder-jwt-key-row",
             size,
-            "Key or secret",
+            "Key source",
             "An HMAC secret, or an RSA or P-256 key as PEM or JWK. Verifying takes a public key.",
             key_select,
         ),
@@ -795,7 +899,7 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
         rows.push(form::stacked(
             cx,
             "decoder-jwt-pasted-key-row",
-            "Secret or key",
+            "Secret or public key",
             "Used for this session only; add it to the list below to keep it.",
             ui::text_area("decoder-jwt-pasted-key", "Pasted JWT key", &w.pasted_key)
                 .placeholder("Secret, or -----BEGIN PUBLIC KEY-----")
@@ -836,7 +940,7 @@ fn signature_section(app: &App, size: Size, cx: &Cx) -> El<App> {
     form::section(
         cx,
         "decoder-jwt-signature",
-        "Signature",
+        "Verify signature",
         Some("Whether the token's signature verifies with a key you give."),
         rows,
     )
@@ -851,32 +955,36 @@ fn verify_result(w: &Workbench, cx: &Cx) -> El<App> {
         .as_ref()
         .is_ok_and(|r| is_insecure_alg(&r.algorithm));
     if unsigned {
-        return Banner::callout(
+        return verdict(
+            t,
             "decoder-jwt-unsigned",
             Tone::Warning,
-            "The alg is none, so the token carries no signature to check. A server that accepts it trusts the header.",
-        )
-        .title("Nothing to verify")
-        .build(cx);
+            "Nothing to verify",
+            "The alg is none, so the token carries no signature to check. A server that accepts it trusts the header.".to_string(),
+        );
     }
     match &w.verified {
-        Some(Ok(v)) if v.valid => Banner::callout(
+        Some(Ok(v)) if v.valid => verdict(
+            t,
             "decoder-jwt-valid",
             Tone::Success,
+            "Signature valid",
             format!("The {} signature matches this key.", v.algorithm),
-        )
-        .title("Signature valid")
-        .build(cx),
-        Some(Ok(v)) => Banner::callout(
+        ),
+        Some(Ok(v)) => verdict(
+            t,
             "decoder-jwt-invalid",
             Tone::Danger,
+            "Signature invalid",
             format!("The {} signature does not match this key.", v.algorithm),
-        )
-        .title("Signature invalid")
-        .build(cx),
-        Some(Err(e)) => Banner::callout("decoder-jwt-unverifiable", Tone::Danger, e.clone())
-            .title("Could not verify")
-            .build(cx),
+        ),
+        Some(Err(e)) => verdict(
+            t,
+            "decoder-jwt-unverifiable",
+            Tone::Danger,
+            "Could not verify",
+            e.clone(),
+        ),
         None => {
             let words = if w.is_empty() || w.result.is_err() {
                 "Paste a token to check its signature."
@@ -1254,6 +1362,14 @@ mod tests {
     }
 
     #[test]
+    fn indenting_the_claims_keeps_key_order_digits_and_strings() {
+        let wire = r#"{"z":4102444800.50,"a":["{ , }\\\" :",{}],"b":[]}"#;
+        let shown = layout_json(wire, true);
+        assert!(shown.contains("\n  \"z\": 4102444800.50,\n  \"a\": [\n"), "{shown}");
+        assert_eq!(layout_json(&shown, false), wire);
+    }
+
+    #[test]
     fn key_confusion_with_no_key_builds_nothing() {
         let token = jwt_sign(HEADER, CLAIMS, "k").unwrap();
         let mut w = bench(&token, "  ");
@@ -1265,7 +1381,8 @@ mod tests {
     fn editing_the_claims_builds_the_token_again_and_keeps_its_signature() {
         let token = jwt_sign(HEADER, CLAIMS, "k").unwrap();
         let mut w = bench(&token, "k");
-        assert_eq!(w.payload, CLAIMS);
+        assert_eq!(compact(&w.payload), CLAIMS);
+        assert!(w.payload.contains("\n  "), "shown indented: {}", w.payload);
         w.edit(
             Side::Payload,
             r#"{"sub":"user-101","role":"admin"}"#.to_string(),

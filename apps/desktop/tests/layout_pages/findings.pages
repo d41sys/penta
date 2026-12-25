@@ -102,8 +102,9 @@ tick 100
 settle
 == sla-open
 key Escape
+press findings-issues-bar-more
 tick 100
-press findings-sla
+press findings-issues-bar-more:menu:9
 tick 100
 settle
 == filtered-empty
@@ -139,6 +140,8 @@ press findings-queue-move-not-exploitable
 tick 400
 settle
 == queue-filter-open
+press findings-queue-filter
+tick 100
 press findings-queue-lane
 tick 100
 settle
@@ -179,11 +182,6 @@ settle
 == passive
 press findings-tabs:2
 tick 200
-settle
-== passive-filter-empty
-focus findings-passive-search:input
-type zz-no-such-alert-zz
-tick 100
 settle
 == coverage-empty
 press findings-tabs:3

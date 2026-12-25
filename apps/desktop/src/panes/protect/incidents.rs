@@ -866,7 +866,10 @@ pub(super) fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueInc
             cx,
             "protect-blue-timeline",
             "Timeline",
-            Some(&format!("{} entries, newest first.", inc.timeline.len())),
+            Some(&format!(
+                "{}, newest first.",
+                ui::count_label(inc.timeline.len(), "entry", "entries")
+            )),
             timeline,
         ))
 }

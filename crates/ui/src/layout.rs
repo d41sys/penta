@@ -504,6 +504,8 @@ fn centred<S: 'static>(
     };
     col()
         .key(key)
+        .role(weft::Role::Status)
+        .label(title.to_string())
         .grow(1.0)
         .pad(tk.inset)
         .align(Align::Center)
@@ -690,6 +692,17 @@ pub fn code_editor<S: 'static>(cx: &Cx, key: &str, editor: CodeEditor<S>) -> El<
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, &scroll, Surface::Well)
+        .on_scroll_with({
+            let scroll = scroll.clone();
+            move |_: &mut S, act: &mut weft::Act, st: weft::ScrollState| {
+                // The editor is as tall as the region, so a new height is a new view even
+                // where no fade changes: it would else keep the height it had before.
+                let was = super::scroll::viewport(&scroll).map(|v| v.1);
+                if !super::scroll::track(&scroll, &st) && was == Some(st.viewport.h.round()) {
+                    act.view_unchanged();
+                }
+            }
+        })
         .fill(well)
         .child(
             editor

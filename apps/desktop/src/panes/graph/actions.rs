@@ -258,14 +258,17 @@ pub fn run_ingest(app: &mut App) {
                     app.graph.ingest_busy = false;
                     match result {
                         Ok(report) => {
+                            let known = match report.findings_deduplicated {
+                                0 => String::new(),
+                                n => format!(" ({n} already known)"),
+                            };
                             app.toast(
                                 Tone::Success,
                                 format!(
-                                    "Ingested {}: +{} assets, +{} findings ({} deduplicated), +{} coverage.",
+                                    "Ingested {}: +{} assets, +{} findings{known}, +{} coverage.",
                                     report.format,
                                     report.assets_added,
                                     report.findings_added,
-                                    report.findings_deduplicated,
                                     report.coverage_added
                                 ),
                             );

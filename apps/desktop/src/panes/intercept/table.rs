@@ -2,7 +2,7 @@
 //! rules, the WebSocket lists): fixed or shared column widths on [`grid`]'s metrics, a head
 //! with the hairline under it, rows with the one selection style.
 
-use weft::{Cx, El, Family, Role, TextAlign, Theme, row};
+use weft::{Cx, El, Family, TextAlign, Theme, row};
 
 use crate::App;
 use ui::{self, Tokens, grid, space, text as role, text_w};
@@ -91,8 +91,6 @@ pub fn num(ink: &grid::Ink, s: impl Into<String>, color: weft::Color) -> El<App>
 /// An empty region: what belongs here and the one action that fills it.
 pub fn empty(key: &str, title: &str, words: &str, cx: &Cx, action: Option<El<App>>) -> El<App> {
     ui::empty_state(cx, key, title, Some(words), action)
-        .role(Role::Status)
-        .label(title.to_string())
 }
 
 /// A muted line on the inset (a note under an editor, an error under a form), its words in a

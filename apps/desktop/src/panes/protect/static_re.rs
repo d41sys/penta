@@ -566,10 +566,15 @@ pub(super) fn view_static_re_report(
         col().w_full().child(note_line(
             cx,
             "protect-re-llm-alert",
-            format!(
-                "{} string(s) in this binary try to instruct an AI. Treat its strings as hostile.",
-                llm_hits.len()
-            ),
+            if llm_hits.len() == 1 {
+                "1 string in this binary tries to instruct an AI. Treat its strings as hostile."
+                    .to_string()
+            } else {
+                format!(
+                    "{} strings in this binary try to instruct an AI. Treat its strings as hostile.",
+                    llm_hits.len()
+                )
+            },
             true,
         ))
     });
@@ -1042,7 +1047,10 @@ pub(super) fn view_static_re_report(
                 col().w_full().grow(1.0).h(0.0).child(bar).child(
                     col()
                         .key("protect-re-yara")
-                        .child(ui::code_view("protect-re-yara-view", text, version).build(cx)),
+                        .w_full()
+                        .grow(1.0)
+                        .h(0.0)
+                        .child(ui::code_view("protect-re-yara-view", text, version).build(cx).w_full().h_full()),
                 ),
             )
         }

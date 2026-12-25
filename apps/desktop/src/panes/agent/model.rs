@@ -122,11 +122,11 @@ pub enum ApprovalMode {
 impl ApprovalMode {
     pub const ALL: [ApprovalMode; 3] = [Self::AskTargets, Self::AskAll, Self::Auto];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn key(self) -> &'static str {
         match self {
-            Self::AskTargets => "Ask targets",
-            Self::AskAll => "Ask all",
-            Self::Auto => "Auto",
+            Self::AskTargets => "agent.approval.targets",
+            Self::AskAll => "agent.approval.all",
+            Self::Auto => "agent.approval.never",
         }
     }
 
@@ -349,8 +349,8 @@ pub enum AgentEntry {
 
 /// The tool's target, for its folded row: the argument that names what it touches.
 pub fn tool_target(target: &str, arguments: &Value) -> String {
-    const NAMED: [&str; 8] = [
-        "url", "target", "host", "path", "query", "endpoint", "id", "name",
+    const NAMED: [&str; 9] = [
+        "command", "url", "target", "host", "path", "query", "endpoint", "id", "name",
     ];
     if !target.is_empty() {
         return target.to_string();

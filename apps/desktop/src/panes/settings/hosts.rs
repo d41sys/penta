@@ -12,7 +12,7 @@ use weft::{Align, Builtin, Cx, El, col, row};
 use crate::App;
 use crate::host::now_ms;
 use settings_ui::page::{self, Group, Named, Row, footer, status_text};
-use ui::{self, Kind, Size, Tokens, space, text};
+use ui::{self, Kind, Size, Tokens, space, text, form};
 
 #[derive(Debug, Default)]
 pub(super) struct HostsSettingsState {
@@ -246,55 +246,67 @@ fn scan_ssh_config(app: &mut App) {
     );
 }
 
+/// A labelled field of the Add host form, growing `grow` times its share of the line.
+fn labelled(
+    cx: &Cx,
+    key: &str,
+    label: &str,
+    value: &str,
+    hint: &str,
+    grow: f32,
+    set: impl Fn(&mut App, String) + 'static,
+) -> El<App> {
+    let input = ui::field(cx, key, label, value.to_string())
+        .placeholder(hint)
+        .on_change(move |s: &mut App, _, v| set(s, v))
+        .build(cx)
+        .w_full();
+    form::field(cx, &format!("{key}-field"), label, input)
+        .grow(grow)
+        .w(0.0)
+}
+
 /// The login fields and the Add button: one line when there is room, two when compact so
 /// that each placeholder reads whole.
 fn host_login_line(cx: &Cx, st: &HostsSettingsState, size: Size) -> El<App> {
     let tk = Tokens::of(cx.theme());
-    let field = |cx: &Cx, key: &str, label: &str, value: &str, hint: &str| {
-        ui::field(cx, key, label, value.to_string()).placeholder(hint)
-    };
-    let user = field(
+    let user = labelled(
         cx,
         "settings-host-user",
         cx.text("settings.hosts.username"),
         &st.draft_user,
         "analyst",
-    )
-    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_user = v)
-    .build(cx)
-    .grow(1.0)
-    .min_w(0.0);
-    let jump = field(
+        1.0,
+        |s, v| s.scope.hosts.draft_user = v,
+    );
+    let jump = labelled(
         cx,
         "settings-host-jump",
         cx.text("settings.hosts.jump_host_optional"),
         &st.draft_jump,
         "bastion.lab.local",
-    )
-    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_jump = v)
-    .build(cx)
-    .grow(1.0)
-    .min_w(0.0);
-    let keychain = field(
+        1.0,
+        |s, v| s.scope.hosts.draft_jump = v,
+    );
+    let keychain = labelled(
         cx,
         "settings-host-keychain",
         cx.text("settings.hosts.keychain_ref_optional"),
         &st.draft_keychain_ref,
         "keychain:lab-key",
-    )
-    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_keychain_ref = v)
-    .build(cx)
-    .grow(1.0)
-    .min_w(0.0);
+        1.0,
+        |s, v| s.scope.hosts.draft_keychain_ref = v,
+    );
     let add = ui::button(
         cx,
         "settings-host-add",
         cx.text("settings.hosts.add_host"),
-        Kind::Primary,
+        Kind::Quiet,
     )
+    .disabled(st.draft_hostname.trim().is_empty())
     .on_press(|s: &mut App, _| add_draft_host(s))
     .build(cx);
-    let line = || row().w_full().gap(tk.gap);
+    let line = || row().w_full().gap(tk.gap).align(Align::End);
     if size == Size::Compact {
         col()
             .w_full()
@@ -312,49 +324,58 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
 
+    // A narrow panel gives the name a line of its own, so that its hint reads whole.
+    let compact = size == Size::Compact;
+    let name = labelled(
+                    cx,
+                    "settings-host-name",
+                    cx.text("settings.hosts.display_name"),
+                    &st.draft_name,
+                    cx.text("settings.hosts.staging_box"),
+                    1.0,
+                    |s, v| s.scope.hosts.draft_name = v,
+                );
+    let (name_line, name_inline) = if compact {
+        (Some(name), None)
+    } else {
+        (None, Some(name))
+    };
+
     let mut form_col = col()
         .w_full()
         .gap(space::SM)
+        .children(name_line.map(|n| row().w_full().child(n)))
         .child(
             row()
                 .w_full()
                 .gap(tk.gap)
+                .align(Align::End)
+                .children(name_inline)
+                .child(labelled(
+                    cx,
+                    "settings-host-hostname",
+                    cx.text("settings.hosts.hostname_or_ip"),
+                    &st.draft_hostname,
+                    "10.0.0.12",
+                    1.5,
+                    |s, v| s.scope.hosts.draft_hostname = v,
+                ))
                 .child(
-                    ui::field(
+                    form::field(
                         cx,
-                        "settings-host-name",
-                        cx.text("settings.hosts.display_name"),
-                        st.draft_name.clone(),
-                    )
-                    .placeholder(cx.text("settings.hosts.staging_box"))
-                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_name = v)
-                    .build(cx)
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "settings-host-hostname",
-                        cx.text("settings.hosts.hostname_or_ip"),
-                        st.draft_hostname.clone(),
-                    )
-                    .placeholder("10.0.0.12")
-                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_hostname = v)
-                    .build(cx)
-                    .grow(1.5)
-                    .min_w(0.0),
-                )
-                .child(
-                    ui::field(
-                        cx,
-                        "settings-host-port",
+                        "settings-host-port-cell",
                         cx.text("settings.hosts.port"),
-                        st.draft_port.clone(),
+                        ui::field(
+                            cx,
+                            "settings-host-port",
+                            cx.text("settings.hosts.port"),
+                            st.draft_port.clone(),
+                        )
+                        .placeholder("22")
+                        .on_change(|s: &mut App, _, v| s.scope.hosts.draft_port = v)
+                        .build(cx)
+                        .w_full(),
                     )
-                    .placeholder("22")
-                    .on_change(|s: &mut App, _, v| s.scope.hosts.draft_port = v)
-                    .build(cx)
                     .w(84.0),
                 ),
         )

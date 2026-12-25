@@ -231,8 +231,10 @@ fn tab_pill_el(app: &App, at: usize, tab: &Tab, many: bool, cx: &Cx) -> El<App> 
     }
     let rename_id = tab.id.clone();
     let menu_id = tab.id.clone();
+    if r.renaming.as_ref().is_none_or(|(id, _)| *id != tab.id) {
+        pill = pill.tooltip("Double-click to rename; right-click for tab actions");
+    }
     pill = pill
-        .tooltip("Double-click to rename; right-click for tab actions")
         .on_press(move |s: &mut App| select_tab(s, at))
         .on_double_click_with(move |s: &mut App, act| start_rename(s, act, &rename_id))
         .on_context_menu(move |s: &mut App, ev: ContextEvent| {

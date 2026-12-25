@@ -15,7 +15,7 @@ settle
 press notes-skill-item-recon
 tick 300
 settle
-expect notes-skill-item-blocked-recon text = Blocked, Custom
+expect notes-skill-item-blocked-recon text = Blocked
 expect notes-skill-blocked w > 0
 expect notes-skill-allow disabled = false
 

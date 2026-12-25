@@ -15,8 +15,8 @@ expect settings-panel x > 100
 expect settings-panel y > 30
 expect settings-frame w > 950
 expect settings-frame h > 560
-expect settings-nav w = 220
-expect settings-file w = 28
+expect settings-nav w = 280
+expect settings-file w > 40
 expect shell-island-history w > 1200
 expect-missing shell-island-settings
 expect settings-title text = General
@@ -254,19 +254,19 @@ press settings-nav-appearance
 tick 100
 settle
 expect settings-save disabled = true
-expect settings-layout-reset disabled = true
-expect settings-rendering-reset disabled = true
+expect-missing settings-layout-reset
+expect-missing settings-rendering-reset
 press settings-layout-hide-side-tabs
 tick 100
 settle
 expect settings-layout-hide-side-tabs checked = true
 expect settings-save disabled = false
-expect settings-layout-reset disabled = false
+expect settings-layout-reset w > 40
 expect settings-status text = Unsaved changes
 press settings-render-scroll-speed-up
 tick 100
 settle
-expect settings-rendering-reset disabled = false
+expect settings-rendering-reset w > 40
 press settings-save
 tick 200
 settle
@@ -291,7 +291,7 @@ expect settings-panel h > 535
 expect settings-panel h < 538
 expect settings-frame w > 750
 expect settings-frame h > 400
-expect settings-nav w = 220
+expect settings-nav w = 280
 
 # A narrow window folds the nav into a select above the section; nothing is wider than the
 # panel.

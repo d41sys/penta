@@ -443,8 +443,8 @@ const COLS: [Col<'static>; 9] = [
     Col::text("Where", 132.0).drops(3),
     Col::num("Count", 60.0),
     Col::text("Confidence", 92.0).drops(2),
-    Col::text("First seen", 128.0).drops(4),
-    Col::text("Last seen", 128.0).drops(1),
+    Col::text("First seen", 148.0).drops(4),
+    Col::text("Last seen", 148.0).drops(1),
     Col::text("Value", 132.0),
 ];
 
@@ -995,7 +995,9 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         types = types.option(
             format!("privacy-type-{}", super::model::code(c)),
             label(c),
-            if super::model::checksummed(c) {
+            if matches!(c, protect::PiiCategory::Ssn) {
+                "Checked against valid number ranges: high confidence"
+            } else if super::model::checksummed(c) {
                 "Checked by its checksum: high confidence"
             } else {
                 "Matched by its shape: medium confidence"

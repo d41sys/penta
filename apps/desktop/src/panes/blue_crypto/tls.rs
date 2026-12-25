@@ -556,10 +556,10 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         .child(not_tested)
 }
 
-const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::text("What", 120.0), Col::fill("Why", 160.0)];
+const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::text("What", 144.0), Col::fill("Why", 160.0)];
 
 const SUITE_COLS: [Col<'static>; 4] = [
-    Col::text("Version", 64.0),
+    Col::text("Version", 80.0),
     Col::fill("Suite", 140.0),
     Col::text("Forward secrecy", 112.0).drops(1),
     Col::fill("Result", 96.0),
@@ -568,7 +568,7 @@ const SUITE_COLS: [Col<'static>; 4] = [
 const PROTOCOL_COLS: [Col<'static>; 2] = [Col::text("Version", 80.0), Col::fill("Result", 140.0)];
 
 const GROUP_COLS: [Col<'static>; 3] = [
-    Col::text("Version", 64.0),
+    Col::text("Version", 80.0),
     Col::fill("Group", 120.0),
     Col::fill("Result", 112.0),
 ];

@@ -708,7 +708,7 @@ pub(super) fn view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let split = super::place(app, cx, "dynamic-re-sessions-split", span);
     // Side by side while both fit, else the table over the builder, a third of the height.
     let split = if span.0 < SIDE_BY_SIDE_W {
-        split.over(0.36)
+        split.over(0.55)
     } else {
         split.list_detail(520.0, super::FORM_MIN_W)
     };

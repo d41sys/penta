@@ -47,7 +47,7 @@
 //! # Two columns: a rail and a detail
 //!
 //! [`master_detail`] is the only list-and-detail layout: the [`color::rail`] column runs from
-//! the header to the foot, the detail keeps its colour and gets one rounded corner, and under
+//! the header to the foot, the detail keeps its own colour, and under
 //! the compact width they stack, rail first. Lay each side out from `layout()`:
 //!
 //! ```ignore

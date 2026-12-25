@@ -255,7 +255,7 @@ fn lineage_result(app: &App, cx: &Cx, rw: f32) -> El<App> {
                         ui::button(
                             cx,
                             "privacy-lineage-sample",
-                            "Insert sample data",
+                            "Load demo data",
                             Kind::Ghost,
                         )
                         .on_press(|a: &mut App, _| insert_lineage(a, false))
@@ -430,7 +430,7 @@ fn findings_table(t: &Theme, r: &PrivacyLineageReport, sel: usize, rw: f32) -> E
                     ),
                     cells::words(
                         &ink,
-                        ui::text::capitalize(&f.surface.replace('_', " ")),
+                        surface_name(&f.surface),
                         ink.body,
                     ),
                     cells::words(&ink, f.title.as_str(), ink.body),
@@ -679,7 +679,7 @@ fn preconsent_result(app: &App, cx: &Cx, width: f32) -> El<App> {
                         ui::button(
                             cx,
                             "privacy-preconsent-sample",
-                            "Insert sample data",
+                            "Load demo data",
                             Kind::Ghost,
                         )
                         .on_press(|a: &mut App, _| insert_capture(a, false))
@@ -786,4 +786,11 @@ fn preconsent_result(app: &App, cx: &Cx, width: f32) -> El<App> {
         }
     }
     region("privacy-preconsent-result", t, strip(), [scroll])
+}
+
+/// A lineage surface as a person reads it ("http_llm_payload" is "HTTP LLM payload").
+fn surface_name(raw: &str) -> String {
+    ui::text::capitalize(&raw.replace('_', " "))
+        .replace("Http", "HTTP")
+        .replace("llm", "LLM")
 }

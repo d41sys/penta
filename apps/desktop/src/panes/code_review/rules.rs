@@ -55,7 +55,8 @@ pub(super) fn extract_and_correlate_routes_action(app: &mut App) {
                     app.toast(
                         Tone::Success,
                         format!(
-                            "Extracted {route_count} route(s); {matched_count} correlated with workspace traffic/assets."
+                            "Extracted {}; {matched_count} correlated with workspace traffic/assets.",
+                            ui::count_label(route_count, "route", "routes")
                         ),
                     );
                 }
@@ -352,12 +353,7 @@ pub(super) fn rule_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .gap(tk.block)
         .child(rows)
         .children(st.variant_error.as_ref().map(|err| {
-            Banner::callout(
-                "code-review-variant-dialog-error",
-                Tone::Danger,
-                err.clone(),
-            )
-            .build(cx)
+            ui::form::error(cx.theme(), "code-review-variant-dialog-error", &err.clone())
         }))
         .child(
             ui::button_row("code-review-variant-actions")
@@ -671,7 +667,9 @@ fn variant_view(app: &App, cx: &Cx) -> El<App> {
         rule_title,
         trailing,
         rule_body,
-    );
+    )
+    .grow(1.0)
+    .h(0.0);
     let run = opengrep_strip(app, cx);
     let mut out = col()
         .key("code-review-variant-body")
@@ -701,7 +699,7 @@ fn opengrep_strip(app: &App, cx: &Cx) -> El<App> {
         strip = strip.child(ui::text::body(t, "Running Opengrep…"));
     } else if let Some(err) = &st.variant_error {
         strip = strip.child(
-            Banner::callout("code-review-opengrep-error", Tone::Danger, err.clone()).build(cx),
+            ui::form::error(cx.theme(), "code-review-opengrep-error", &err.clone()),
         );
     } else if st.review.opengrep_hint.is_none() && reported > 0 {
         strip = strip.child(ui::strip_head(

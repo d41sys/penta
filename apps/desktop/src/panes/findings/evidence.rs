@@ -319,7 +319,7 @@ pub(super) fn bind_evidence(app: &mut App) {
                 app.toast(
                     Tone::Success,
                     format!(
-                        "Bound traffic #{} ({}) as evidence.",
+                        "Bound exchange #{} ({}) as evidence.",
                         rec.traffic_id, rec.poe_level
                     ),
                 );

@@ -49,7 +49,7 @@ const COLS: [Col<'static>; 9] = [
     Col::text("Data", 148.0),
     Col::text("Seen in", 176.0).drops(3),
     Col::num("Matches", 72.0),
-    Col::text("Last seen", 128.0).drops(1),
+    Col::text("Last seen", 148.0).drops(1),
     Col::text("Purpose", 150.0).drops(4),
     Col::text("Lawful basis", 140.0).drops(2),
     Col::text("Retention", 100.0).drops(5),
@@ -196,8 +196,7 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
             ui::field(cx, id, label, value)
                 .on_change(move |app: &mut App, _, v| edit(app, &key, |n| set(n, v)))
                 .build(cx)
-                .w_full()
-                .max_w(360.0)
+                .w(360.0)
         };
     let bases: Vec<&str> = Basis::ALL.iter().map(|b| b.label()).collect();
     let basis_key = key.clone();

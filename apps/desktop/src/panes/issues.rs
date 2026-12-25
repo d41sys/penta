@@ -16,18 +16,19 @@ use weft::{Act, Align, Builtin, Cx, El, Role, ScrollState, col, el, list, row};
 
 use crate::App;
 use crate::host::Host;
-use crate::panes::intercept::table::control_w;
+use crate::panes::editor::pair::{self, Half, Pair, Which};
+use crate::panes::history::HistoryDetail;
 use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, findings};
-use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space, text_w};
+use ui::{self, FadeScroll, Kind, RailRow, Tokens, grid, space};
 
 /// Newest passive alerts read; the findings are read whole.
 const ALERT_LIMIT: usize = 10_000;
 const TOOLBAR: &str = "issues-toolbar";
 const MODES: [&str; 2] = ["Found", "Definitions"];
 const SORT_PANEL_W: f32 = 280.0;
-const FOUND_SPLIT: &str = "issues-found-split";
-const DEFS_SPLIT: &str = "issues-defs-split";
+const DETAIL_SPLIT: &str = "issues-detail-split";
+const EVIDENCE_SPLIT: &str = "issues-evidence-split";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
@@ -54,7 +55,7 @@ impl SortKey {
             SortKey::Name => "Name",
             SortKey::Severity => "Typical severity",
             SortKey::Kind => "Type",
-            SortKey::Id => "Id",
+            SortKey::Id => "ID",
         }
     }
 
@@ -85,6 +86,10 @@ pub struct Raised {
     /// `host:port` as recorded; empty when unknown.
     pub host: String,
     pub path: String,
+    /// What the rule saw (an alert) or the finding's summary.
+    pub evidence: String,
+    /// The exchange it was seen in.
+    pub traffic_id: Option<i64>,
     pub created_at_ms: i64,
 }
 
@@ -111,6 +116,8 @@ pub(crate) fn raised_of(
                     .map(|a| a.strip_prefix("origin:").unwrap_or(a).to_string())
                     .unwrap_or_default(),
                 path: String::new(),
+                evidence: f.summary,
+                traffic_id: f.traffic_id,
                 title: f.title,
                 source: Source::Finding(f.id),
                 created_at_ms: f.created_at_ms,
@@ -128,6 +135,8 @@ pub(crate) fn raised_of(
                 title: a.title,
                 host: a.host,
                 path: a.path,
+                evidence: a.evidence,
+                traffic_id: a.traffic_id,
                 created_at_ms: a.created_at_ms,
             }),
     );
@@ -338,6 +347,18 @@ pub struct State {
     reversed: bool,
     sort_open: bool,
     chosen_def: Option<&'static str>,
+    /// The severity groups shut in the rail, by their words.
+    shut: HashSet<&'static str>,
+    /// The instance whose evidence shows: its place in `raised`.
+    chosen_instance: Option<usize>,
+    /// The chosen instance's exchange, read from History.
+    detail: Option<HistoryDetail>,
+    detail_rev: u64,
+    detail_error: Option<String>,
+    /// The exchange asked for.
+    asked: Option<i64>,
+    pair: pair::State,
+    rail: ui::SplitState,
     splits: ui::Splits,
 }
 
@@ -357,6 +378,7 @@ impl State {
 }
 
 pub fn opened(app: &mut App, _act: &mut Act) {
+    pair::load_wrap(app, |s| &mut s.issues.pair);
     if !app.issues.loaded && !app.issues.loading {
         reload(app);
     } else if app.issues.refresh.opened() {
@@ -376,10 +398,14 @@ fn reload(app: &mut App) {
             Ok(raised) => {
                 s.raised = raised;
                 s.rev += 1;
+                s.chosen_instance = None;
+                s.asked = None;
+                s.detail = None;
                 s.error = None;
             }
             Err(e) => s.error = Some(e),
         }
+        read_exchange(app);
         if std::mem::take(&mut app.issues.pending_reload) {
             on_lag(app);
         }
@@ -427,6 +453,7 @@ pub fn show_host(app: &mut App, act: &mut Act, hostname: &str) {
     s.host = Some(hostname.to_ascii_lowercase());
     s.found_query.clear();
     s.chosen_group = None;
+    s.chosen_instance = None;
     app.open_pane(act, Pane::Issues);
 }
 
@@ -447,92 +474,50 @@ fn show_definition(app: &mut App, id: &'static str) {
 
 // ---- The pane ----------------------------------------------------------------------------
 
-/// The island header's actions (`panes::header_actions`): read the issues again.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    vec![
-        ui::chrome_button("issues-reload", "Read issues again", Builtin::Refresh)
-            .disabled(app.issues.loading || app.host.is_none())
-            .on_press(|app: &mut App, _| reload(app))
-            .build(cx)
-            .tooltip("Read issues again"),
-    ]
-}
-
-fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The island header's tools: search, how many, the definitions' sort and reading again.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.issues;
-    let modes_w = MODES
-        .iter()
-        .map(|l| text_w(tk.text.body.size, l) + 2.0 * space::MD + space::XXS)
-        .sum::<f32>()
-        + 2.0 * space::XXS;
-    let defs = s.mode == Mode::Definitions;
-    let settings_w = if defs { tk.control_h + tk.gap } else { 0.0 };
-    // The host Found is narrowed to, as a chip that removes it.
-    let host = s.host.as_deref().filter(|_| !defs).map(|h| {
-        let label = format!("Host: {h}");
-        let w = control_w(t, &label, true);
-        let chip = ui::button(cx, "issues-host-chip", &label, Kind::Ghost)
-            .icon(Builtin::Close)
-            .on_press(|app: &mut App, _| {
-                app.issues.host = None;
-                app.issues.chosen_group = None;
-            })
-            .build(cx)
-            .tooltip("Show every host");
-        (chip, w)
-    });
-    let chip_w = host.as_ref().map_or(0.0, |(_, w)| w + tk.gap);
-    let search_w = (width - 2.0 * tk.inset - modes_w - settings_w - chip_w - 2.0 * tk.gap)
-        .min(control_w(t, "Search name, id or description", true).max(240.0))
-        .max(120.0);
-    let search = if defs {
-        ui::field(
-            cx,
-            "issues-search",
-            "Search definitions",
-            s.def_query.clone(),
-        )
-        .placeholder("Search name, id or description")
-        .on_change(|app: &mut App, _, v| app.issues.def_query = v)
-    } else {
-        ui::field(cx, "issues-search", "Search issues", s.found_query.clone())
-            .placeholder("Search host, path or issue")
-            .on_change(|app: &mut App, _, v| {
-                app.issues.found_query = v;
-                app.issues.chosen_group = None;
-            })
+    let mut out = ui::header_tools(TOOLBAR);
+    match s.mode {
+        Mode::Found if !s.raised.is_empty() => {
+            let groups = s.groups();
+            let n: usize = groups.iter().map(|g| g.instances.len()).sum();
+            out = out
+                .search(
+                    "issues-search",
+                    "Search host, path or issue",
+                    &s.found_query,
+                    |app: &mut App, v| {
+                        app.issues.found_query = v;
+                        app.issues.chosen_group = None;
+                        app.issues.chosen_instance = None;
+                    },
+                )
+                .count(ui::count_label(n, "instance", "instances"));
+        }
+        Mode::Found => {}
+        Mode::Definitions => {
+            out = out
+                .search(
+                    "issues-search",
+                    "Search name, ID or description",
+                    &s.def_query,
+                    |app: &mut App, v| app.issues.def_query = v,
+                )
+                .table_settings(
+                    "issues-sort",
+                    |app: &mut App, on| app.issues.sort_open = on,
+                    s.sort_open.then(|| sort_panel(app, cx)),
+                );
+        }
     }
-    .leading_icon(Builtin::Search)
-    .clearable(true)
-    .build(cx)
-    .w(search_w);
-    let mode = ui::segmented("issues-mode", "Show", MODES)
-        .selected(Some(s.mode as usize))
-        .on_select(|app: &mut App, _, i| {
-            app.issues.mode = if i == 1 {
-                Mode::Definitions
-            } else {
-                Mode::Found
-            };
-            app.issues.sort_open = false;
-        })
-        .build(cx);
-    let mut bar = ui::toolbar(TOOLBAR, width).start(Item::new(search, search_w));
-    if let Some((chip, w)) = host {
-        bar = bar.start(Item::new(chip, w));
-    }
-    if defs {
-        let panel = s.sort_open.then(|| sort_panel(app, cx));
-        bar = bar.table_settings(
-            cx,
-            "issues-sort",
-            |app: &mut App, on| app.issues.sort_open = on,
-            panel,
-        );
-    }
-    bar.end(Item::new(mode, modes_w)).build(app, cx)
+    out.tool(
+        "issues-reload",
+        "Refresh",
+        Builtin::Refresh,
+        s.loading || app.host.is_none(),
+        |app: &mut App, _| reload(app),
+    )
 }
 
 fn sort_panel(app: &App, cx: &Cx) -> El<App> {
@@ -575,26 +560,6 @@ fn sort_panel(app: &App, cx: &Cx) -> El<App> {
         .build(cx)
 }
 
-/// The split of `key` filling the body under the toolbar.
-fn place(app: &App, cx: &Cx, key: &'static str) -> ui::Split {
-    ui::split(
-        key,
-        "Resize the list and its detail",
-        &app.issues.splits.get(key),
-        (
-            app.pane_width(cx, Pane::Issues),
-            app.below_toolbar(cx, Pane::Issues),
-        ),
-    )
-}
-
-const GROUP_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::fill("Issue", 96.0),
-    grid::Col::text("Severity", 88.0),
-    grid::Col::num("Hosts", 56.0).drops(1),
-    grid::Col::num("Count", 64.0),
-];
-
 const INSTANCE_COLS: [grid::Col<'static>; 4] = [
     grid::Col::text("Severity", 88.0),
     grid::Col::text("Host", 128.0),
@@ -602,19 +567,105 @@ const INSTANCE_COLS: [grid::Col<'static>; 4] = [
     grid::Col::text("Kind", 104.0).drops(1),
 ];
 
-const DEF_COLS: [grid::Col<'static>; 4] = [
-    grid::Col::fill("Name", 200.0),
-    grid::Col::text("Typical severity", 128.0),
-    grid::Col::text("Type", 72.0).drops(2),
-    grid::Col::text("Id", 200.0).drops(1),
+/// The severity groups of the rail, highest first; `None` is a finding with no rating.
+const SEVERITIES: [Option<Severity>; 6] = [
+    Some(Severity::Critical),
+    Some(Severity::High),
+    Some(Severity::Medium),
+    Some(Severity::Low),
+    Some(Severity::Info),
+    None,
 ];
 
+fn severity_tag(cx: &Cx, sev: Option<Severity>) -> El<App> {
+    let words = severity_words(sev);
+    ui::tag(cx, words, ui::tool::severity_tone(words))
+}
+
+/// The rows of one severity: its heading, which shuts it, then `rows` while it is open.
+fn severity_group(
+    app: &App,
+    cx: &Cx,
+    sev: Option<Severity>,
+    count: usize,
+    out: &mut Vec<RailRow<App>>,
+    rows: impl Iterator<Item = RailRow<App>>,
+) {
+    let words = severity_words(sev);
+    let open = !app.issues.shut.contains(words);
+    out.push(
+        ui::rail_row(format!("issues-severity-{words}"), words)
+            .expanded(open)
+            .trail(ui::text::label(cx.theme(), count.to_string()))
+            .on_press(move |app: &mut App, _| {
+                if !app.issues.shut.remove(words) {
+                    app.issues.shut.insert(words);
+                }
+            }),
+    );
+    if open {
+        out.extend(rows.map(|r| r.level(1)));
+    }
+}
+
+/// The two columns: the rail, under its switch between what was found and the catalogue, and
+/// the chosen one. `head` sits at the end of the switch's row.
+fn master(
+    app: &App,
+    cx: &Cx,
+    head: Option<El<App>>,
+    list: Option<El<App>>,
+    detail: impl FnOnce((f32, f32)) -> El<App>,
+) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let mode = ui::segmented("issues-mode", "Show", MODES)
+        .selected(Some(app.issues.mode as usize))
+        .on_select(|app: &mut App, _, i| {
+            app.issues.mode = if i == 1 {
+                Mode::Definitions
+            } else {
+                Mode::Found
+            };
+            app.issues.sort_open = false;
+        })
+        .build(cx);
+    let rail = col()
+        .w_full()
+        .h_full()
+        .child(
+            row()
+                .key("issues-rail-head")
+                .w_full()
+                .shrink(0.0)
+                .h(tk.bar_h)
+                .pad_edges(weft::Edges {
+                    top: 0.0,
+                    right: space::SM,
+                    bottom: 0.0,
+                    left: tk.inset,
+                })
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(mode)
+                .child(el().grow(1.0))
+                .children(head),
+        )
+        .children(list);
+    let split = ui::master_detail(
+        "issues-master",
+        "Resize the issues and the chosen one",
+        &app.issues.rail,
+        app.body_box(cx, Pane::Issues),
+    );
+    let size = split.layout().second;
+    split.build(cx, rail, detail(size), |app: &mut App| &mut app.issues.rail)
+}
+
 fn found(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let s = &app.issues;
     let groups = s.groups();
-    if groups.is_empty() {
-        return if s.raised.is_empty() {
+    if s.raised.is_empty() {
+        return master(app, cx, None, None, |_| {
             ui::empty_state(
                 cx,
                 "issues-found-empty",
@@ -624,126 +675,328 @@ fn found(app: &App, cx: &Cx) -> El<App> {
                 ),
                 None,
             )
-        } else {
-            ui::empty_state(
-                cx,
-                "issues-found-none",
-                "No issues match",
-                Some("Nothing raised matches this host and search."),
-                Some(
-                    ui::button(cx, "issues-found-clear", "Show every issue", Kind::Quiet)
-                        .on_press(|app: &mut App, _| {
-                            app.issues.found_query.clear();
-                            app.issues.host = None;
-                        })
-                        .build(cx),
-                ),
-            )
-        };
+        });
     }
-    let ink = grid::Ink::of(t);
-    let split = place(app, cx, FOUND_SPLIT).list_detail(280.0, 320.0);
-    let layout = split.layout();
-    let table = grid::Table::new(&ink, &GROUP_COLS).fit(layout.first.0);
+    let host = s.host.as_ref().map(|h| {
+        let words = format!("Host: {h}");
+        ui::button(cx, "issues-host-chip", &words, Kind::Ghost)
+            .icon(Builtin::Close)
+            .on_press(|app: &mut App, _| {
+                app.issues.host = None;
+                app.issues.chosen_group = None;
+            })
+            .build(cx)
+            .tooltip("Show every host")
+    });
+    if groups.is_empty() {
+        return master(app, cx, host, None, |_| ui::empty_scene(
+            cx,
+            "issues-found-none",
+            ui::Art::NoResults,
+            "No issues match",
+            Some("Nothing raised matches this host and search."),
+            Some(
+                ui::button(cx, "issues-found-clear", "Show every issue", Kind::Quiet)
+                    .on_press(|app: &mut App, _| {
+                        app.issues.found_query.clear();
+                        app.issues.host = None;
+                    })
+                    .build(cx),
+            ),
+        ));
+    }
     let chosen = s
         .chosen_group
         .as_deref()
         .and_then(|k| groups.iter().position(|g| g.key == k))
         .unwrap_or(0);
-    let rows = groups
-        .iter()
-        .enumerate()
-        .map(|(i, g)| {
-            let key = g.key.clone();
-            table
-                .row(
-                    i == chosen,
-                    vec![
-                        Some(grid::words(&ink, g.name.clone(), ink.body)),
-                        Some(ui::tag(
-                            cx,
-                            severity_words(g.severity),
-                            ui::tool::severity_tone(severity_words(g.severity)),
-                        )),
-                        Some(grid::figure(&ink, g.hosts.to_string())),
-                        Some(grid::figure(&ink, g.instances.len().to_string())),
-                    ],
-                )
-                .key(format!("issues-group-{i}"))
-                .on_press(move |app: &mut App| app.issues.chosen_group = Some(key.clone()))
-        })
-        .collect();
-    let note = format!(
-        "{} in {}",
-        ui::count_label(
-            groups.iter().map(|g| g.instances.len()).sum(),
-            "instance",
-            "instances"
-        ),
-        ui::count_label(groups.len(), "issue", "issues")
-    );
-    let list = ui::part("issues-found-list")
-        .bar(table.strip(t, "issues-found-list-strip"))
-        .body([table.body(
+    let mut rows = Vec::new();
+    for sev in SEVERITIES {
+        let of: Vec<usize> = (0..groups.len())
+            .filter(|&i| groups[i].severity == sev)
+            .collect();
+        if of.is_empty() {
+            continue;
+        }
+        severity_group(
+            app,
             cx,
-            "issues-groups",
-            "issues-groups-scroll",
-            rows,
-            Some(note),
-        )])
-        .build(t);
-    let detail = group_detail(cx, &groups, chosen, layout.second.0);
-    split
-        .build(cx, list, detail, |app| app.issues.splits.at(FOUND_SPLIT))
-        .grow(1.0)
-        .h(0.0)
+            sev,
+            of.len(),
+            &mut rows,
+            of.iter().map(|&i| {
+                let g = &groups[i];
+                let key = g.key.clone();
+                ui::rail_row(format!("issues-group-{i}"), g.name.clone())
+                    .detail(ui::count_label(g.hosts, "host", "hosts"))
+                    .trail(ui::text::label(cx.theme(), g.instances.len().to_string()))
+                    .selected(i == chosen)
+                    .on_press(move |app: &mut App, _| {
+                        app.issues.chosen_group = Some(key.clone());
+                        app.issues.chosen_instance = None;
+                        read_exchange(app);
+                    })
+            }),
+        );
+    }
+    let list = ui::rail_list(cx, "issues-groups", "Issues by severity", rows);
+    master(app, cx, host, Some(list), |size| {
+        group_detail(app, cx, &groups, chosen, size)
+    })
 }
 
-fn group_detail(cx: &Cx, groups: &Rc<Vec<IssueGroup>>, chosen: usize, width: f32) -> El<App> {
-    let t = cx.theme();
-    let g = &groups[chosen];
-    let mut lead = vec![
-        ui::tag(
-            cx,
-            severity_words(g.severity),
-            ui::tool::severity_tone(severity_words(g.severity)),
-        ),
-        ui::text::data_muted(t, g.key.clone())
-            .min_w(0.0)
-            .shrink(1.0),
-    ];
-    if let Some(def) = g.def {
-        lead.insert(1, ui::text::label(t, def.kind.label()));
+/// The instance of group `g` whose evidence shows: the chosen one, else the newest.
+fn chosen_instance(s: &State, g: &IssueGroup) -> Option<usize> {
+    s.chosen_instance
+        .filter(|p| g.instances.contains(p))
+        .or_else(|| g.instances.first().copied())
+}
+
+fn choose_instance(app: &mut App, place: usize) {
+    app.issues.chosen_instance = Some(place);
+    read_exchange(app);
+}
+
+/// Read the exchange of the instance on show, once.
+fn read_exchange(app: &mut App) {
+    let groups = app.issues.groups();
+    let Some(g) = app
+        .issues
+        .chosen_group
+        .as_deref()
+        .and_then(|k| groups.iter().find(|g| g.key == k))
+        .or_else(|| groups.first())
+    else {
+        return;
+    };
+    let wanted = chosen_instance(&app.issues, g)
+        .and_then(|p| app.issues.raised.get(p))
+        .and_then(|r| r.traffic_id);
+    if wanted == app.issues.asked {
+        return;
     }
-    let actions: Vec<El<App>> = g
-        .def
-        .map(|def| {
-            let id = def.id;
-            ui::chrome_button(
-                "issues-group-definition",
-                "Open definition",
-                Builtin::ExternalLink,
-            )
+    app.issues.asked = wanted;
+    app.issues.detail = None;
+    app.issues.detail_error = None;
+    let (Some(host), Some(id)) = (app.host.clone(), wanted) else {
+        return;
+    };
+    app.spawn(host.history_detail(id), move |app, _, result| {
+        if app.issues.asked != Some(id) {
+            return;
+        }
+        match result {
+            Ok(detail) => {
+                app.issues.detail_rev += 1;
+                app.issues.detail = Some(detail);
+            }
+            Err(e) => app.issues.detail_error = Some(e),
+        }
+    });
+}
+
+/// A titled paragraph.
+fn paragraph(cx: &Cx, key: &str, title: &str, words: &str) -> El<App> {
+    let t = cx.theme();
+    col()
+        .key(key)
+        .w_full()
+        .gap(space::XS)
+        .child(ui::text::body_strong(t, title))
+        .child(ui::text::body(t, words).w_full().max_lines(40))
+}
+
+/// A CWE number that opens its page.
+fn cwe_link(cx: &Cx, key: &str, def: &IssueDef) -> Option<El<App>> {
+    let (cwe, url) = (def.cwe?, def.cwe_url()?);
+    Some(link(cx, key, format!("CWE-{cwe}"), url))
+}
+
+fn link(cx: &Cx, key: &str, words: String, url: String) -> El<App> {
+    let t = cx.theme();
+    ui::text::data(t, words)
+        .key(key)
+        .color(t.colors.accent)
+        .role(weft::Role::Link)
+        .cursor(weft::Cursor::Pointer)
+        .tooltip(url.clone())
+        .max_lines(2)
+        .on_press_with(move |_: &mut App, act| act.open_url(url.clone()))
+}
+
+/// What the issue is and how to fix it, over where it was seen and what was seen there.
+fn group_detail(
+    app: &App,
+    cx: &Cx,
+    groups: &Rc<Vec<IssueGroup>>,
+    at: usize,
+    (width, height): (f32, f32),
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.issues;
+    let g = &groups[at];
+    let place = chosen_instance(s, g);
+    let chosen = place.and_then(|p| s.raised.get(p));
+    let mut meta = row()
+        .key("issues-group-head")
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(severity_tag(cx, g.severity));
+    if let Some(def) = g.def {
+        meta = meta
+            .child(ui::text::label(t, def.kind.label()))
+            .children(cwe_link(cx, "issues-group-cwe", def));
+    }
+    meta = meta.child(ui::text::data_muted(t, g.key.clone()).min_w(0.0).shrink(1.0));
+    let mut about = col().w_full().gap(tk.block).child(meta);
+    let summary = chosen.map_or("", |r| r.evidence.as_str());
+    match g.def {
+        Some(def) => {
+            about = about
+                .child(paragraph(cx, "issues-group-what", "What", def.description))
+                .child(paragraph(cx, "issues-group-fix", "Fix", def.remediation));
+        }
+        None if !summary.is_empty() => {
+            about = about.child(paragraph(cx, "issues-group-what", "What", summary));
+        }
+        None => {}
+    }
+    let about = col()
+        .w_full()
+        .h_full()
+        .fade_scroll_y(cx, "issues-about-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, space::SM)
+        .child(about);
+
+    let open_definition = g.def.map(|def| {
+        let id = def.id;
+        ui::button(cx, "issues-group-definition", "Definition", Kind::Ghost)
             .on_press(move |app: &mut App, _| show_definition(app, id))
             .build(cx)
-        })
-        .into_iter()
-        .collect();
-    let head = ui::strip(cx, "issues-group-head").child(ui::strip_head(cx, lead, Vec::new()));
-    ui::part("issues-found-detail")
-        .title(g.name.clone())
-        .actions(actions)
-        .body([
-            head,
-            instances(cx, Rc::clone(groups), chosen, width)
+    });
+    let open_finding = chosen.map(|r| {
+        let source = r.source.clone();
+        ui::button(cx, "issues-open-finding", "Open in Findings", Kind::Ghost)
+            .on_press(move |app: &mut App, act| open_instance(app, act, &source))
+            .build(cx)
+    });
+    let head = ui::part::title_strip(
+        t,
+        "issues-where-strip",
+        Some("Where"),
+        Some(&g.instances.len().to_string()),
+        None,
+        open_definition.into_iter().chain(open_finding),
+    );
+    // What a rule saw, under the list: a finding's summary already reads as What.
+    let seen = (g.def.is_some() && !summary.is_empty()).then(|| {
+        col()
+            .key("issues-evidence-words")
+            .w_full()
+            .shrink(0.0)
+            .pad_xy(tk.inset, space::SM)
+            .child(
+                ui::text::data(t, summary)
+                    .w_full()
+                    .max_lines(3)
+                    .tooltip(summary),
+            )
+    });
+    let where_part = col()
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(
+            instances(cx, Rc::clone(groups), at, width)
                 .grow(1.0)
                 .h(0.0),
-        ])
-        .build(t)
+        )
+        .children(seen);
+
+    let below_h = height - tk.bar_h;
+    let exchange = chosen.and_then(|r| r.traffic_id);
+    let top = s.splits.get(DETAIL_SPLIT);
+    let top = ui::split(
+        DETAIL_SPLIT,
+        "Resize the description and where it was seen",
+        &top,
+        (width, below_h),
+    )
+    .axis(ui::Axis::Vertical)
+    .initial(if exchange.is_some() { 0.3 } else { 0.45 })
+    .bounds(0.15, 0.7);
+    let lower_h = top.layout().second.1;
+    let lower = match exchange {
+        Some(id) => {
+            let state = s.splits.get(EVIDENCE_SPLIT);
+            ui::split(
+                EVIDENCE_SPLIT,
+                "Resize where it was seen and the evidence",
+                &state,
+                (width, lower_h),
+            )
+            .axis(ui::Axis::Vertical)
+            .initial(0.4)
+            .bounds(0.2, 0.8)
+            .build(cx, where_part, evidence(app, cx, id, width), |app| {
+                app.issues.splits.at(EVIDENCE_SPLIT)
+            })
+            .w_full()
+            .h_full()
+        }
+        None => where_part,
+    };
+    let body = top
+        .build(cx, about, lower, |app: &mut App| {
+            app.issues.splits.at(DETAIL_SPLIT)
+        })
+        .w_full()
+        .grow(1.0)
+        .h(0.0);
+    col()
+        .key("issues-found-detail")
+        .w_full()
+        .h_full()
+        .child(ui::part::heading_bar(
+            t,
+            "issues-found-detail-head",
+            &g.name,
+            Vec::<El<App>>::new(),
+        ))
+        .child(body)
+}
+
+/// The exchange an instance was seen in, as every viewer shows one.
+fn evidence(app: &App, cx: &Cx, id: i64, width: f32) -> El<App> {
+    let s = &app.issues;
+    let shown = s.detail.as_ref().filter(|d| d.detail.record.id == id);
+    let failed = s
+        .detail_error
+        .as_ref()
+        .map(|e| format!("The exchange could not be read: {e}"));
+    let half = |which: Which| {
+        let words = match (&failed, which) {
+            (Some(f), _) => f.as_str(),
+            (None, Which::Request) => "Reading the request…",
+            (None, Which::Response) if shown.is_some() => "This request got no response.",
+            (None, Which::Response) => "Reading the response…",
+        };
+        match shown {
+            Some(d) => Half::read(&d.view, which, s.detail_rev, words),
+            None => Half::empty(words),
+        }
+    };
+    Pair::new("issues", &s.pair, |app| &mut app.issues.pair)
+        .width(width)
+        .request(half(Which::Request))
+        .response(half(Which::Response))
+        .build(cx)
 }
 
 /// The instances of group `at`: a virtual grid, so a group of thousands builds the rows in
-/// sight only. Each opens in Findings.
+/// sight only. A row chosen shows its evidence.
 fn instances(cx: &Cx, groups: Rc<Vec<IssueGroup>>, at: usize, width: f32) -> El<App> {
     const KEY: &str = "issues-instances";
     let ink = grid::Ink::of(cx.theme());
@@ -757,10 +1010,10 @@ fn instances(cx: &Cx, groups: Rc<Vec<IssueGroup>>, at: usize, width: f32) -> El<
             Some(place) => format!("issues-instance-{place}"),
             None => format!("{KEY}:head"),
         },
-        move |app: &App, cx: &Cx, i| {
+        move |app: &App, cx: &Cx, row| {
             let ink = grid::Ink::of(cx.theme());
             let table = grid::Table::new(&ink, &INSTANCE_COLS).fit(width);
-            let Some(r) = i.checked_sub(1) else {
+            let Some(r) = row.checked_sub(1) else {
                 return table.head();
             };
             match groups[at]
@@ -768,7 +1021,11 @@ fn instances(cx: &Cx, groups: Rc<Vec<IssueGroup>>, at: usize, width: f32) -> El<
                 .get(r)
                 .and_then(|&place| app.issues.raised.get(place))
             {
-                Some(r) => instance_row(cx, &table, &ink, r),
+                Some(r) => {
+                    let place = groups[at].instances[row - 1];
+                    let chosen = chosen_instance(&app.issues, &groups[at]) == Some(place);
+                    instance_row(&table, &ink, r, place, chosen, cx)
+                }
                 None => el(),
             }
         },
@@ -796,9 +1053,15 @@ fn instances(cx: &Cx, groups: Rc<Vec<IssueGroup>>, at: usize, width: f32) -> El<
     ))
 }
 
-fn instance_row(cx: &Cx, table: &grid::Table<'_>, ink: &grid::Ink, r: &Raised) -> El<App> {
-    let source = r.source.clone();
-    let place = if r.path.is_empty() {
+fn instance_row(
+    table: &grid::Table<'_>,
+    ink: &grid::Ink,
+    r: &Raised,
+    place: usize,
+    chosen: bool,
+    cx: &Cx,
+) -> El<App> {
+    let at = if r.path.is_empty() {
         r.title.clone()
     } else {
         r.path.clone()
@@ -810,15 +1073,11 @@ fn instance_row(cx: &Cx, table: &grid::Table<'_>, ink: &grid::Ink, r: &Raised) -
     };
     table
         .row(
-            false,
+            chosen,
             vec![
-                Some(ui::tag(
-                    cx,
-                    severity_words(r.severity),
-                    ui::tool::severity_tone(severity_words(r.severity)),
-                )),
+                Some(severity_tag(cx, r.severity)),
                 Some(grid::mono(ink, host, ink.body)),
-                Some(grid::mono(ink, place, ink.body)),
+                Some(grid::mono(ink, at, ink.body)),
                 Some(grid::words(
                     ink,
                     match r.source {
@@ -830,83 +1089,87 @@ fn instance_row(cx: &Cx, table: &grid::Table<'_>, ink: &grid::Ink, r: &Raised) -
             ],
         )
         .cursor(weft::Cursor::Pointer)
-        .tooltip("Open in Findings")
-        .on_press_with(move |app: &mut App, act| open_instance(app, act, &source))
+        .on_press(move |app: &mut App| choose_instance(app, place))
 }
 
 fn definitions_view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let s = &app.issues;
     let highest = highest_raised(&s.raised);
     let defs = definitions(&s.def_query, s.sort, s.reversed, &highest);
     if defs.is_empty() {
-        return ui::empty_state(
+        return master(app, cx, None, None, |_| {
+            ui::empty_scene(
             cx,
             "issues-defs-none",
+            ui::Art::NoResults,
             "No definitions match",
-            Some("Search by name, id, type or description."),
+            Some("Search by name, ID, type or description."),
             Some(
                 ui::button(cx, "issues-defs-clear", "Clear search", Kind::Quiet)
                     .on_press(|app: &mut App, _| app.issues.def_query.clear())
                     .build(cx),
             ),
-        );
+        )
+        });
     }
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let split = place(app, cx, DEFS_SPLIT).list_detail(320.0, 320.0);
-    let layout = split.layout();
-    let table = grid::Table::new(&ink, &DEF_COLS).fit(layout.first.0);
     let chosen = s
         .chosen_def
         .and_then(|id| defs.iter().copied().find(|d| d.id == id))
         .unwrap_or(defs[0]);
-    let rows = defs
-        .iter()
-        .map(|d| {
-            let (sev, _) = typical(d, &highest);
-            let id = d.id;
-            table
-                .row(
-                    d.id == chosen.id,
-                    vec![
-                        Some(grid::words(&ink, d.name, ink.body)),
-                        Some(ui::tag(
-                            cx,
-                            sev.label(),
-                            ui::tool::severity_tone(sev.label()),
-                        )),
-                        Some(grid::words(&ink, d.kind.label(), ink.muted)),
-                        Some(grid::mono(&ink, d.id, ink.muted)),
-                    ],
-                )
-                .key(format!("issues-def-{}", d.id))
-                .on_press(move |app: &mut App| app.issues.chosen_def = Some(id))
-        })
-        .collect();
-    let note = ui::count_label(defs.len(), "definition", "definitions");
-    let list = ui::part("issues-defs-list")
-        .bar(table.strip(t, "issues-defs-list-strip"))
-        .body([table.body(cx, "issues-defs", "issues-defs-scroll", rows, Some(note))])
-        .build(t);
-    let detail = definition_detail(cx, chosen, typical(chosen, &highest));
-    split
-        .build(cx, list, detail, |app| app.issues.splits.at(DEFS_SPLIT))
-        .grow(1.0)
-        .h(0.0)
+    let row_of = |d: &'static IssueDef, tag: bool| {
+        let id = d.id;
+        let row = ui::rail_row(format!("issues-def-{id}"), d.name)
+            .detail(format!("{}, {id}", d.kind.label()))
+            .selected(d.id == chosen.id)
+            .on_press(move |app: &mut App, _| app.issues.chosen_def = Some(id));
+        if tag {
+            row.trail(severity_tag(cx, Some(typical(d, &highest).0)))
+        } else {
+            row
+        }
+    };
+    let mut rows = Vec::new();
+    // Sorted by severity the rail is grouped by it; any other order is one flat list.
+    if s.sort == SortKey::Severity {
+        let mut groups = SEVERITIES;
+        if s.reversed {
+            groups.reverse();
+        }
+        for sev in groups {
+            let of: Vec<&'static IssueDef> = defs
+                .iter()
+                .copied()
+                .filter(|d| Some(typical(d, &highest).0) == sev)
+                .collect();
+            if !of.is_empty() {
+                severity_group(
+                    app,
+                    cx,
+                    sev,
+                    of.len(),
+                    &mut rows,
+                    of.iter().map(|d| row_of(d, false)),
+                );
+            }
+        }
+    } else {
+        rows.extend(defs.iter().map(|d| row_of(d, true)));
+    }
+    let count = ui::text::label(
+        cx.theme(),
+        ui::count_label(defs.len(), "definition", "definitions"),
+    )
+    .key("issues-defs-count");
+    let list = ui::rail_list(cx, "issues-defs", "Issue definitions", rows);
+    master(app, cx, Some(count), Some(list), |_| {
+        definition_detail(cx, chosen, typical(chosen, &highest))
+    })
 }
 
 fn definition_detail(cx: &Cx, def: &'static IssueDef, typical: (Severity, bool)) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let (sev, raised) = typical;
-    let paragraph = |key: &str, title: &str, words: &str| {
-        col()
-            .key(key)
-            .w_full()
-            .gap(space::XS)
-            .child(ui::text::body_strong(t, title))
-            .child(ui::text::body(t, words).w_full())
-    };
     let fact = |key: &str, label: &str, value: El<App>| {
         row()
             .key(key)
@@ -944,23 +1207,21 @@ fn definition_detail(cx: &Cx, def: &'static IssueDef, typical: (Severity, bool))
             "Type",
             ui::text::body(t, def.kind.label()),
         ))
-        .child(fact("issues-def-id", "Id", ui::text::data(t, def.id)));
-    if let (Some(cwe), Some(url)) = (def.cwe, def.cwe_url()) {
-        body = body.child(fact(
-            "issues-def-cwe",
-            "Weakness",
-            ui::text::data(t, format!("CWE-{cwe}  {url}")).tooltip(url),
-        ));
+        .child(fact("issues-def-id", "ID", ui::text::data(t, def.id)));
+    if let Some(cwe) = cwe_link(cx, "issues-def-cwe-link", def) {
+        body = body.child(fact("issues-def-cwe", "Weakness", cwe));
     }
     body = body
         .child(paragraph(
+            cx,
             "issues-def-description",
-            "Description",
+            "What",
             def.description,
         ))
         .child(paragraph(
+            cx,
             "issues-def-remediation",
-            "Remediation",
+            "Fix",
             def.remediation,
         ));
     if !def.references.is_empty() {
@@ -969,35 +1230,38 @@ fn definition_detail(cx: &Cx, def: &'static IssueDef, typical: (Severity, bool))
             .w_full()
             .gap(space::XS)
             .child(ui::text::body_strong(t, "References"));
-        for (i, link) in def.references.iter().enumerate() {
-            let url = (*link).to_string();
-            refs = refs.child(
-                ui::text::data(t, *link)
-                    .key(format!("issues-def-ref-{i}"))
-                    .color(t.colors.accent)
-                    .role(weft::Role::Link)
-                    .cursor(weft::Cursor::Pointer)
-                    .tooltip("Open in browser")
-                    .max_lines(2)
-                    .on_press_with(move |_: &mut App, act| act.open_url(url.clone())),
-            );
+        for (i, url) in def.references.iter().enumerate() {
+            refs = refs.child(link(
+                cx,
+                &format!("issues-def-ref-{i}"),
+                (*url).to_string(),
+                (*url).to_string(),
+            ));
         }
         body = body.child(refs);
     }
-    ui::part("issues-def-detail")
-        .title(def.name)
-        .body([col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "issues-def-scroll", ui::Surface::Island)
-            .pad_xy(tk.inset, space::LG)
-            .child(body)])
-        .build(t)
+    col()
+        .key("issues-def-detail")
+        .w_full()
+        .h_full()
+        .child(ui::part::heading_bar(
+            t,
+            "issues-def-head",
+            def.name,
+            Vec::<El<App>>::new(),
+        ))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "issues-def-scroll", ui::Surface::Island)
+                .pad_xy(tk.inset, space::LG)
+                .child(body),
+        )
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Issues);
     let s = &app.issues;
     let body = match s.mode {
         Mode::Definitions => definitions_view(app, cx),
@@ -1023,7 +1287,6 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .key("issues-pane")
         .w_full()
         .h_full()
-        .child(toolbar(app, cx, width))
         .child(body)
 }
 
@@ -1243,7 +1506,7 @@ mod tests {
     #[test]
     fn a_long_instance_list_builds_only_the_rows_in_sight() {
         let (_temp, mut rt) = window(2000);
-        assert!(rt.rect_of("issues-groups").is_some(), "Issues is on screen");
+        assert!(rt.rect_of("issues-group-0").is_some(), "Issues is on screen");
         let before = rt.stats();
         let frames = 20u32;
         for i in 0..frames {

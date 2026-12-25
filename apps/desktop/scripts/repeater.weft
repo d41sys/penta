@@ -156,7 +156,7 @@ select-all
 type curl 'https://a.test/api?q=1' -H 'Accept: application/json' --data-raw '{"a":1}'
 tick 500
 settle
-expect repeater-curl-summary text = POST https://a.test/api?q=1, 2 headers, 7 byte body
+expect repeater-curl-summary text = POST https://a.test/api?q=1, 2 headers, 7-byte body
 expect repeater-curl-primary disabled = false
 press repeater-curl-primary
 tick 500
@@ -222,7 +222,7 @@ settle
 expect repeater-tab-rep-30 x < 1512
 expect repeater-tab-rep-30 w > 40
 
-# Narrow split (900x600): From cURL stays in the island header and the toolbar folds cleanly.
+# Narrow split (900x600): Send stays in the island header; From cURL folds into More.
 press shell-add
 tick 100
 settle
@@ -231,9 +231,13 @@ tick 100
 settle
 size 900 600
 settle
-expect repeater-toolbar-more w = 32
-expect repeater-from-curl w = 28
-press repeater-from-curl
+expect repeater-toolbar-more w = 28
+expect repeater-send w > 40
+press repeater-toolbar-more
+tick 100
+settle
+expect repeater-toolbar-more:menu:8 label = New tab from a curl command (bash, cmd or Firefox)
+press repeater-toolbar-more:menu:8
 tick 100
 settle
 expect repeater-curl-command:area w > 100

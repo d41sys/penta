@@ -189,6 +189,7 @@ impl<S: 'static> PopoverPanel<S> {
             .key(format!("{key}-head"))
             .w_full()
             .h(tk.control_h + 2.0 * space::XS)
+            .shrink(0.0)
             .pad_xy(tk.inset, 0.0)
             .align(Align::Center)
             .child(

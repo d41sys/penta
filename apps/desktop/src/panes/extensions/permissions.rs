@@ -226,7 +226,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         add(
             Area::Shell,
             format!(
-                "Starts `{}` on your computer, outside a container. You approve each run.",
+                "Starts “{}” on your computer, outside a container. You approve each run.",
                 host.command.join(" ")
             ),
             true,
@@ -250,7 +250,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         add(
             Area::Shell,
             format!(
-                "Starts the MCP server `{}` on your computer. You approve each run.",
+                "Starts the MCP server “{}” on your computer. You approve each run.",
                 mcp.command.join(" ")
             ),
             true,
@@ -261,7 +261,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
             add(
                 Area::Shell,
                 format!(
-                    "Its action {} starts `{}` instead of the plugin's command. You approve each run.",
+                    "Its action {} starts “{}” instead of the plugin's command. You approve each run.",
                     action.name,
                     command.join(" ")
                 ),
@@ -331,7 +331,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         add(
             Area::Shell,
             format!(
-                "Its action {} passes `{}` to the program.",
+                "Its action {} passes “{}” to the program.",
                 action.name,
                 action.args_template.join(" ")
             ),
@@ -365,7 +365,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         add(
             Area::Shell,
             format!(
-                "Runs the downloaded program `{}` in the operating system's sandbox. You approve each run.",
+                "Runs the downloaded program “{}” in the operating system's sandbox. You approve each run.",
                 binary.entrypoint
             ),
             false,
@@ -604,8 +604,8 @@ mod tests {
         for needle in [
             "Needs docker",
             "plugins/probe/src",
-            "starts `sh -c`",
-            "passes `--go --also`",
+            "starts “sh -c”",
+            "passes “--go --also”",
             "MODE=fast",
         ] {
             assert!(all.contains(needle), "missing {needle}: {all}");

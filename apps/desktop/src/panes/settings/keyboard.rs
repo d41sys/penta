@@ -10,7 +10,7 @@ use weft::{Align, Builtin, Cx, El, col, row};
 use crate::App;
 use crate::shell::keymap::{
     BindingSource, GROUP, KeySequence, KeyTopic, KeybindOverride, KeyboardPrefs, KeymapPreset,
-    OptionAsAlt, ResolvedKeymap, SecureKeyboardMode,
+    KeyScope, OptionAsAlt, ResolvedKeymap, SecureKeyboardMode,
 };
 use settings_ui::page::{self, Group, Named, Row, footer, status_text};
 use ui::{self, Kind, Size, Tokens, space, text};
@@ -401,10 +401,11 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     size,
                     &format!("settings-shortcut-{}", cmd_id),
                     &binding.label,
-                    cx.format(
-                        "settings.keyboard.scope",
-                        &[("label", &(binding.scope.label()))],
-                    ),
+                    // Only a scope that is not the window's own is worth saying.
+                    match binding.scope {
+                        KeyScope::Global => String::new(),
+                        scope => cx.format("settings.keyboard.scope", &[("label", &(scope.label()))]),
+                    },
                     trailing,
                 )
                 .also(&chord_text)
@@ -416,9 +417,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         if !rows.is_empty() {
             let mut group = Group::new(topic.label(), rows);
             if topic == KeyTopic::WindowAndPalette && !resolved.conflicts.is_empty() {
-                group = group.notes([cx.format(
-                    "settings.keyboard.shortcut_conflict_s_detected_across_2",
-                    &[("len", &(resolved.conflicts.len()))],
+                group = group.notes([cx.plural(
+                    "settings.keyboard.conflicts",
+                    resolved.conflicts.len() as f64,
+                    &[("count", &(resolved.conflicts.len()))],
                 )]);
             }
             out.push(group);

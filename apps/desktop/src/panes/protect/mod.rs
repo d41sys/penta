@@ -391,7 +391,10 @@ pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &FileChoice) {
                     persist_blue_incidents(app);
                     app.toast(
                         Tone::Success,
-                        format!("Imported {count} Blue incident(s) (metadata only)."),
+                        format!(
+                            "Imported {} (metadata only).",
+                            ui::count_label(count, "Blue incident", "Blue incidents")
+                        ),
                     );
                 }
                 Err(err) => app.toast(Tone::Danger, format!("Incident import failed: {err}")),

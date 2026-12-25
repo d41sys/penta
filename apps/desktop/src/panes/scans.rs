@@ -15,14 +15,14 @@ use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
-use ui::{self, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+use ui::{self, Size, grid};
 
 use proxy::active::AuditRequest;
 
 use model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
     ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, filter_tasks, issue_total,
-    progress_fraction, upsert_task,
+    progress_fraction, state_tone, upsert_task,
 };
 use wizard::WizardState;
 
@@ -292,93 +292,19 @@ pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
 /// The header's sub-tab at `index` was chosen: Scans has none.
 pub fn select_section(_app: &mut App, _index: usize) {}
 
-/// The island header's actions: New scan and Refresh.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    vec![
-        ui::chrome_button("scans-new", "New scan", Builtin::Plus)
-            .selected(app.scans.wizard_open)
-            .on_press(|app: &mut App, _| open_wizard(app))
-            .build(cx)
-            .tooltip("New scan"),
-        ui::chrome_button("scans-refresh", "Refresh", Builtin::Refresh)
-            .on_press(|app: &mut App, _| {
-                refresh_tasks(app);
-                wizard::refresh_oast_status(app);
-            })
-            .build(cx)
-            .tooltip("Refresh"),
-    ]
-}
-
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Scans);
-    let size = Size::of(width);
-    let s = &app.scans;
-
-    let body = if s.wizard_open {
-        wizard::view(app, cx, width)
-    } else if s.tasks.is_empty() {
-        ui::empty_state(
-            cx,
-            "scans-list-empty",
-            "No scans yet",
-            Some(
-                "A scan crawls, audits or probes the targets you give it. Its progress and findings appear here.",
-            ),
-            Some(
-                ui::button(cx, "scans-empty-new", "New scan", Kind::Primary)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| open_wizard(app))
-                    .build(cx),
-            ),
-        )
-    } else {
-        let results = results_part(app, cx, width, false);
-        let body = if s.selected_id.is_some() {
-            let split = ui::split(
-                "scans-split",
-                "Resize the scans list and the scan",
-                &s.split_list,
-                app.body_span(cx, Pane::Scans),
-            )
-            .over(0.36);
-            let detail = detail::view(app, cx, size, split.layout().second);
-            split.build(cx, results, detail, |app| &mut app.scans.split_list)
-        } else {
-            results
-        };
-        col()
-            .w_full()
-            .h_full()
-            .child(toolbar(app, cx, width))
-            .child(body.w_full().grow(1.0).h(0.0))
-    };
-
-    col().key("scans-pane").w_full().h_full().child(body)
-}
-
-/// The list's one row: search, then the count, the status Filter and More.
-fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The island header's tools: search, the count and the status Filter over the scans, Refresh,
+/// Pause, Resume and Stop all, New scan.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.scans;
     let any_running = s.tasks.iter().any(|task| task.state.is_running());
-    let shown = filter_tasks(&s.tasks, &s.filter_query, s.filter).len();
-    let count = if shown == s.tasks.len() {
-        format!("{shown} {}", if shown == 1 { "scan" } else { "scans" })
-    } else {
-        format!("{shown} of {}", s.tasks.len())
-    };
-    let count_w = text_w(tk.text.label.size, &count) + space::XS;
-    let search_w =
-        (width - 2.0 * tk.inset - count_w - 3.0 * tk.control_h - 4.0 * tk.gap).clamp(160.0, 320.0);
-
-    let search = ui::field(cx, "scans-filter-query", "Search scans", &s.filter_query)
-        .placeholder("Search name, target, profile…")
-        .on_change(|app: &mut App, _, v| app.scans.filter_query = v)
-        .build(cx)
-        .w(search_w);
-
+    let mut bar = ui::header_tools("scans-toolbar");
+    if !s.tasks.is_empty() {
+        let shown = filter_tasks(&s.tasks, &s.filter_query, s.filter).len();
+        let count = if shown == s.tasks.len() {
+            ui::count_label(shown, "scan", "scans")
+        } else {
+            format!("{shown} of {}", s.tasks.len())
+        };
     let panel = s.filter_open.then(|| {
         let at = TaskFilter::ALL
             .iter()
@@ -410,19 +336,38 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
             .build(cx)
     });
 
-    ui::toolbar("scans-toolbar", width)
-        .start(Item::new(search, search_w))
-        .end(Item::new(
-            role::label(t, count).color(t.colors.text_muted),
-            count_w,
-        ))
-        .filter(
-            cx,
-            "scans-filter",
-            usize::from(s.filter != TaskFilter::All),
-            |app: &mut App, open| app.scans.filter_open = open,
-            panel,
-        )
+        bar = bar
+            .search(
+                "scans-filter-query",
+                "Search scans",
+                &s.filter_query,
+                |app: &mut App, v| app.scans.filter_query = v,
+            )
+            .count(count)
+            .filter(
+                "scans-filter",
+                usize::from(s.filter != TaskFilter::All),
+                |app: &mut App, open| app.scans.filter_open = open,
+                panel,
+            );
+    }
+    bar.tool(
+        "scans-refresh",
+        "Refresh",
+        Builtin::Refresh,
+        false,
+        |app: &mut App, _| {
+            refresh_tasks(app);
+            wizard::refresh_oast_status(app);
+        },
+    )
+    .primary(
+        "scans-new",
+        "New scan",
+        Some(Builtin::Plus),
+        s.wizard_open,
+        |app: &mut App, _| open_wizard(app),
+    )
         .more(
             MenuOption::new("Pause all")
                 .icon(Builtin::Pause)
@@ -442,7 +387,44 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .disabled(!any_running)
                 .on_press(|app, _| control_task(app, None, ScanControlAction::Stop)),
         )
-        .build(app, cx)
+}
+
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let width = app.pane_width(cx, Pane::Scans);
+    let size = Size::of(width);
+    let s = &app.scans;
+
+    let body = if s.wizard_open {
+        wizard::view(app, cx, width)
+    } else if s.tasks.is_empty() {
+        ui::empty_state(
+            cx,
+            "scans-list-empty",
+            "No scans yet",
+            Some(
+                "A scan crawls, audits or probes the targets you give it. Its progress and findings appear here.",
+            ),
+            None,
+        )
+    } else {
+        let results = results_part(app, cx, width, false);
+        let body = if s.selected_id.is_some() {
+            let split = ui::split(
+                "scans-split",
+                "Resize the scans list and the scan",
+                &s.split_list,
+                app.body_box(cx, Pane::Scans),
+            )
+            .over(0.36);
+            let detail = detail::view(app, cx, size, split.layout().second);
+            split.build(cx, results, detail, |app| &mut app.scans.split_list)
+        } else {
+            results
+        };
+        body.w_full().h_full()
+    };
+
+    col().key("scans-pane").w_full().h_full().child(body)
 }
 
 /// What a scan's Status cell says: the state, and how far it got while it runs.
@@ -468,8 +450,15 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
                 cx,
                 "scans-list-none",
                 "No matching scans",
-                Some("Clear the search or set the status filter to All."),
                 None,
+                Some(
+                    ui::button(cx, "scans-list-clear", "Clear", ui::Kind::Quiet)
+                        .on_press(|app: &mut App, _| {
+                            app.scans.filter_query.clear();
+                            app.scans.filter = TaskFilter::All;
+                        })
+                        .build(cx),
+                ),
             )])
             .build(t);
     }
@@ -477,9 +466,9 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
     let cols = [
         grid::Col::fill("Scan", 160.0),
         grid::Col::fill("Target", 180.0).drops(3),
-        grid::Col::text("Profile", 160.0).drops(1),
+        grid::Col::text("Type", 160.0).drops(1),
         grid::Col::text("Status", 150.0),
-        grid::Col::num("Findings", 88.0),
+        grid::Col::num("Issues", 88.0),
         grid::Col::num("Started", 88.0).drops(2),
     ];
     let table = grid::Table::new(&ink, &cols).fit(width);
@@ -487,10 +476,12 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
         .iter()
         .map(|task| {
             let id = task.id;
-            let state_color = match task.state {
-                ScanState::Failed => t.colors.danger,
-                ScanState::Finished | ScanState::Stopped => ink.muted,
-                _ => ink.body,
+            let state_color = match state_tone(task.state) {
+                Tone::Danger => t.colors.danger,
+                Tone::Warning => t.colors.warning,
+                Tone::Success => t.colors.success,
+                _ if task.state.is_running() => ink.body,
+                _ => ink.muted,
             };
             let cells = [
                 grid::words(&ink, task.name.clone(), ink.body),

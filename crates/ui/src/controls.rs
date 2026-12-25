@@ -231,6 +231,7 @@ pub struct Select<S> {
     on_open: Option<Open<S>>,
     on_choose: Option<Choose<S>>,
     max_w: f32,
+    chrome: bool,
 }
 
 /// A select: `label` names it (and shows while nothing is chosen).
@@ -244,6 +245,7 @@ pub fn select<S: 'static>(key: &str, label: &str) -> Select<S> {
         on_open: None,
         on_choose: None,
         max_w: 280.0,
+        chrome: false,
     }
 }
 
@@ -286,6 +288,12 @@ impl<S: 'static> Select<S> {
     /// The choice, for a handler that needs the window (to change its theme or language).
     pub fn on_choose_with(mut self, f: impl Fn(&mut S, &mut Act, usize) + 'static) -> Self {
         self.on_choose = Some(Rc::new(f));
+        self
+    }
+
+    /// At the height of the island header's controls (28 px).
+    pub fn chrome(mut self) -> Self {
+        self.chrome = true;
         self
     }
 
@@ -344,7 +352,12 @@ impl<S: 'static> Select<S> {
             // `max_w` is given at the 13 px scale; a larger UI font size widens it with the words.
             .max_w(self.max_w * (t.text.sm.size / super::tokens::BODY_SIZE).max(1.0))
             .align(Align::Stretch)
-            .child(kit.build(cx).expanded(open).h(tk.control_h).min_w(0.0))
+            .child(
+                kit.build(cx)
+                    .expanded(open)
+                    .h(if self.chrome { tk.chrome_h } else { tk.control_h })
+                    .min_w(0.0),
+            )
             .children(list)
             .child(sizer)
     }
@@ -451,6 +464,7 @@ pub struct Segmented<S> {
     on_select: Option<Pick<S>>,
     fold: Option<(bool, Open<S>)>,
     size: Size,
+    chrome: bool,
 }
 
 /// Segments named `label`, one per choice; keyed `<key>:<i>`.
@@ -467,10 +481,17 @@ pub fn segmented<T: Into<String>, S: 'static>(
         on_select: None,
         fold: None,
         size: Size::Wide,
+        chrome: false,
     }
 }
 
 impl<S: 'static> Segmented<S> {
+    /// At the height of the island header's controls (28 px).
+    pub fn chrome(mut self) -> Self {
+        self.chrome = true;
+        self
+    }
+
     pub fn selected(mut self, at: Option<usize>) -> Self {
         self.selected = at;
         self
@@ -502,9 +523,12 @@ impl<S: 'static> Segmented<S> {
                 .selected
                 .and_then(|i| self.choices.get(i))
                 .map_or(self.label.as_str(), String::as_str);
-            let trigger = button(cx, &self.key, shown, Kind::Quiet)
+            let mut trigger = button(cx, &self.key, shown, Kind::Quiet)
                 .trailing_icon(weft::Builtin::ChevronDown)
                 .build(cx);
+            if self.chrome {
+                trigger = trigger.h(Tokens::of(cx.theme()).chrome_h);
+            }
             let items = self
                 .choices
                 .iter()
@@ -530,7 +554,11 @@ impl<S: 'static> Segmented<S> {
         let selected = self.selected;
         let mut track = SegmentTrack::new(key.as_str(), self.label.as_str())
             .role(Role::RadioGroup)
-            .size(size_of(cx.theme()))
+            .size(if self.chrome {
+                ButtonSize::Compact
+            } else {
+                size_of(cx.theme())
+            })
             .equal(false)
             .selected(selected);
         for c in &self.choices {

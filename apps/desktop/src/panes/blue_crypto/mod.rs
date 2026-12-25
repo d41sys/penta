@@ -134,10 +134,12 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-/// The island header's actions: every section has its run on its own bar, so the header has
-/// none.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools. The sections not listed keep their run on their own bar.
+pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
+    match app.blue_crypto.tab {
+        Tab::Audit => audit::header_tools(app),
+        _ => ui::header_tools("blue-crypto-tools"),
+    }
 }
 
 /// The pane was shown: read what it keeps, once.
@@ -159,7 +161,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         Tab::Tls => tls::view(app, cx),
         Tab::Inventory => inventory::view(app, cx),
         Tab::Detection => detection::view(app, cx),
-        Tab::Audit => audit::view_crypto_tab(app, cx, width),
+        Tab::Audit => audit::view_crypto_tab(app, cx),
         Tab::Cti => cti::view_cti_forensics_tab(app, cx, width),
         Tab::Tabletop => tabletop::view_tabletop_tab(app, cx, width),
     };
@@ -286,7 +288,7 @@ fn demo_empty(cx: &Cx, key: &str, title: &str, words: &str, load: fn(&mut App)) 
         title,
         Some(words),
         Some(
-            ui::button(cx, &format!("{key}-demo"), "Load demo data", Kind::Primary)
+            ui::button(cx, &format!("{key}-demo"), "Load demo data", Kind::Quiet)
                 .on_press(move |s: &mut App, _| load(s))
                 .build(cx),
         ),

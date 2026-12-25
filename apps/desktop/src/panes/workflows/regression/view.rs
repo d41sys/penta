@@ -1,7 +1,7 @@
 //! The Regression bench's parts: suites, run history, the chosen run's cases and the chosen
 //! case's expected and actual, under a run bar.
 
-use weft::kit::{Banner, MenuOption, Tone};
+use weft::kit::{MenuOption, Tone};
 use weft::{Align, Builtin, Cursor, Cx, El, col, row, wrap_row};
 
 use super::{
@@ -648,9 +648,7 @@ fn budgets_dialog(cx: &Cx, draft: &BudgetDraft) -> Vec<El<App>> {
         .on_dismiss(|s: &mut App, _| s.workflows.regression.dialog = None);
     if let Err(e) = &parsed {
         dialog = dialog.field(
-            Banner::callout("workflows-bench-budgets-error", Tone::Danger, e.clone())
-                .title("Cannot save")
-                .build(cx),
+            ui::form::error(cx.theme(), "workflows-bench-budgets-error", &e.clone()),
         );
     }
     dialog

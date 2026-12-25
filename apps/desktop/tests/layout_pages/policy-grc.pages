@@ -113,7 +113,7 @@ tick 200
 settle
 press files-options
 tick 100
-press files-new
+press files-options:menu:0
 tick 100
 focus files-new-name:input
 type evidence-note.md

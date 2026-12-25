@@ -52,7 +52,11 @@ pub(super) fn scan_repo_hotspots_action(app: &mut App) {
                     }
                     app.toast(
                         Tone::Success,
-                        format!("Hotspot scan complete: {total_hits} hotspot(s) across {file_count} file(s)."),
+                        format!(
+                            "Hotspot scan complete: {} across {}.",
+                            ui::count_label(total_hits, "hotspot", "hotspots"),
+                            ui::count_label(file_count, "file", "files")
+                        ),
                     );
                 }
                 Err(err) => {
@@ -670,7 +674,7 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .gap(tk.block)
         .child(rows)
         .children(st.ann_error.as_ref().map(|err| {
-            Banner::callout("code-review-ann-error", Tone::Danger, err.clone()).build(cx)
+            ui::form::error(cx.theme(), "code-review-ann-error", &err.clone())
         }))
         .child(
             ui::button_row("code-review-ann-actions")

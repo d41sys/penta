@@ -99,13 +99,12 @@ pub struct Look {
 }
 
 impl Default for Look {
-    /// The look of the reference screenshots: amber accent, default density, round corners,
-    /// 13 px.
+    /// Penta's look: amber accent, default density, square corners, 13 px.
     fn default() -> Look {
         Look {
             accent: Accent::Amber,
             density: Density::Default,
-            corners: CornerStyle::Round,
+            corners: CornerStyle::Sharp,
             font_size: BASE_FONT_SIZE,
             parts: Parts::Lines,
         }

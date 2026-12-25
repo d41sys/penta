@@ -12,7 +12,7 @@ use domain::{EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool, W
 use policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, Theme, col, el, icon, list,
+    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, col, el, icon, list,
     row,
 };
 
@@ -24,15 +24,13 @@ use crate::panes::message::{self, MenuKind, Message};
 use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, history, issues, repeater, scope};
 use ui::theme;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::{self, FadeScroll, Kind, Tokens, grid, space};
 
 /// Newest exchanges the site map reads; matches `target_cmds.rs`.
 const SITE_MAP_ROW_LIMIT: usize = 10_000;
 /// Newest passive alerts counted against the rows.
 const ALERT_LIMIT: usize = 10_000;
 
-const SEARCH_LONG: &str = "Filter by URL, method or status";
-const SEARCH_SHORT: &str = "Filter site map";
 const TOOLBAR: &str = "sitemap-toolbar";
 const SOURCE: &str = "Site map";
 const FILTER_PANEL_W: f32 = 300.0;
@@ -1294,95 +1292,14 @@ fn toggle_in<T: PartialEq>(list: &mut Vec<T>, v: T) {
 
 // ---- Sizing helpers ----------------------------------------------------------------------
 
-fn words_w(t: &Theme, words: &str) -> f32 {
-    ui::text_w(Tokens::of(t).text.body.size, words)
-}
+// ---- Delete and filter panels ------------------------------------------------------------
 
-fn control_w(t: &Theme, words: &str, has_icon: bool) -> f32 {
-    let tk = Tokens::of(t);
-    words_w(t, words) + 2.0 * tk.block + if has_icon { tk.icon + tk.gap } else { 0.0 }
-}
-
-// ---- Toolbar & scope rules editor --------------------------------------------------------
-
-fn toolbar_view(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// Delete host (or folder): what goes (see [`DeletePlan`]), asked before it does.
+fn delete_dialog(app: &App, cx: &Cx, key: &str) -> Vec<El<App>> {
     let s = &app.sitemap;
-    let compact = Size::of(width) == Size::Compact;
-
-    let placeholder = if compact { SEARCH_SHORT } else { SEARCH_LONG };
-    let search_w = if compact {
-        (width - 2.0 * tk.inset - 2.0 * tk.control_h - 2.0 * tk.gap).max(120.0)
-    } else {
-        control_w(t, SEARCH_LONG, true).clamp(200.0, 320.0)
+    let Some(node) = find_node(&s.tree, key) else {
+        return Vec::new();
     };
-    let search = ui::field(
-        cx,
-        "sitemap-search",
-        "Filter site map",
-        s.filter.text.clone(),
-    )
-    .placeholder(placeholder)
-    .leading_icon(Builtin::Search)
-    .clearable(true)
-    .on_change(|app: &mut App, _, v| edit_filter(app, |f| f.text = v))
-    .build(cx)
-    .w(search_w);
-
-    let filter = (s.panel == Some(Panel::Filter)).then(|| filter_panel(app, cx));
-    let rules = scope::saved_rule_count(app);
-    let rules_label = if rules == 0 {
-        "Edit scope".to_string()
-    } else {
-        format!("Edit scope ({})", ui::count_label(rules, "rule", "rules"))
-    };
-    let record = scope::records(app);
-    let mut bar = ui::toolbar(TOOLBAR, width)
-        .start(Item::new(search, search_w))
-        .filter(
-            cx,
-            "sitemap-filter",
-            s.filter.active() + usize::from(s.hide_empty),
-            |s, on| set_panel(s, Panel::Filter, on),
-            filter,
-        )
-        .more(
-            MenuOption::new(rules_label)
-                .icon(Builtin::Sliders)
-                .on_press(|s: &mut App, act| s.open_pane(act, Pane::Scope)),
-        )
-        .more(
-            MenuOption::new("Record out-of-scope traffic")
-                .checked(record == Some(true))
-                .disabled(record.is_none())
-                .on_press(move |app: &mut App, _| {
-                    if let Some(on) = record {
-                        scope::set_record(app, !on);
-                    }
-                }),
-        );
-    if let Some(node) = s.selected_node() {
-        let (hp, path) = (node.host_port.clone(), node.path.clone());
-        bar = bar.more(
-            MenuOption::new("Filter in History").on_press(move |app: &mut App, act| {
-                filter_in_history(app, act, hp.clone(), path.clone());
-            }),
-        );
-    }
-    let mut out = bar.build(app, cx);
-    if let Some(Panel::Delete(key)) = &s.panel {
-        out = out.children(delete_panel(app, cx, key));
-    }
-    out
-}
-
-/// Delete host (or folder): what goes (see [`DeletePlan`]), and the button that deletes it,
-/// hung under the tree's head.
-fn delete_panel(app: &App, cx: &Cx, key: &str) -> Option<El<App>> {
-    let t = cx.theme();
-    let s = &app.sitemap;
-    let node = find_node(&s.tree, key)?;
     let key = key.to_string();
     let title = if node.path == "/" {
         "Delete host"
@@ -1401,26 +1318,13 @@ fn delete_panel(app: &App, cx: &Cx, key: &str) -> Option<El<App>> {
             node.label
         )
     };
-    Some(
-        ui::popover_panel("sitemap-delete-panel", TREE_STRIP, title)
-            .child(
-                col()
-                    .w_full()
-                    .gap(space::SM)
-                    .child(ui::text::body(t, words).max_lines(6))
-                    .child(ui::dialog_footer(
-                        cx,
-                        vec![
-                            ui::button(cx, "sitemap-delete-confirm", title, Kind::Danger)
-                                .loading(s.deleting)
-                                .on_press(move |app: &mut App, _| delete_host(app, &key))
-                                .build(cx),
-                        ],
-                    )),
-            )
-            .on_close(|app: &mut App, _| app.sitemap.panel = None)
-            .build(cx),
-    )
+    ui::dialog("sitemap-delete", title)
+        .field(ui::text::body(cx.theme(), words).max_lines(6))
+        .primary(title, move |app: &mut App, _| delete_host(app, &key))
+        .primary_enabled(!s.deleting)
+        .danger(true)
+        .on_dismiss(|app: &mut App, _| app.sitemap.panel = None)
+        .build(cx)
 }
 
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
@@ -1442,7 +1346,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         .option(
             "sitemap-filter-hide-empty",
             "Hide empty folders",
-            "Fold a folder with no requests of its own into its only child.",
+            "Fold an empty folder into its only child.",
             s.hide_empty,
         )
         .on_toggle(|app: &mut App, _, i, on| match i {
@@ -1534,8 +1438,8 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
     let strip = ui::part::title_strip(
         t,
         TREE_STRIP,
-        Some("Site map"),
-        Some(&s.rows.len().to_string()),
+        Some("Hosts"),
+        Some(&s.tree.len().to_string()),
         None,
         [],
     );
@@ -1561,21 +1465,30 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
             ),
         ))
     } else if count == 0 {
-        let (title, msg) = if s.rows.is_empty() {
-            (
+        Some(if s.rows.is_empty() {
+            ui::empty_state(
+                cx,
+                "sitemap-tree-empty",
                 "No recorded traffic yet",
-                "Browse through the proxy and the hosts you visit show here.",
+                Some("Browse through the proxy and the hosts you visit show here."),
+                None,
             )
         } else {
-            ("No matching targets", "Clear the search, or the filter.")
-        };
-        Some(ui::empty_state(
-            cx,
-            "sitemap-tree-empty",
-            title,
-            Some(msg),
-            None,
-        ))
+            let clear = ui::button(cx, "sitemap-tree-clear", "Clear", Kind::Quiet)
+                .on_press(|app: &mut App, _| {
+                    app.sitemap.hide_empty = false;
+                    edit_filter(app, |f| *f = MapFilter::default());
+                })
+                .build(cx);
+            ui::empty_scene(
+                cx,
+                "sitemap-tree-empty",
+                ui::Art::NoResults,
+                "No matching hosts",
+                None,
+                Some(clear),
+            )
+        })
     } else {
         None
     };
@@ -1751,6 +1664,10 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let s = &app.sitemap;
 
+    // Nothing to pick in an empty tree: no prompt to pick one.
+    if s.visible.is_empty() {
+        return ui::part("sitemap-requests").title("Requests").build(t);
+    }
     if s.selected_node().is_none() {
         return ui::part("sitemap-requests")
             .title("Requests")
@@ -2018,26 +1935,78 @@ fn request_menu(app: &App, cx: &Cx, id: i64) -> Vec<MenuOption<App>> {
 
 // ---- Root view ---------------------------------------------------------------------------
 
-/// The island header's actions (`panes::header_actions`): open the chosen request in
-/// Repeater, read the map again.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let chosen = app.sitemap.chosen_exchange();
-    vec![
-        ui::chrome_button("sitemap-insp-repeater", "Open in Repeater", Builtin::Send)
-            .disabled(chosen.is_none())
-            .on_press(move |app: &mut App, _| {
-                if let Some(id) = chosen {
-                    open_in_repeater(app, id);
-                }
-            })
-            .build(cx)
-            .tooltip("Open in Repeater"),
-        ui::chrome_button("sitemap-refresh", "Reload site map", Builtin::Refresh)
-            .disabled(app.sitemap.loading)
-            .on_press(|app: &mut App, _| reload(app))
-            .build(cx)
-            .tooltip("Reload site map"),
-    ]
+/// The island header's tools: search and Filter over the map, open the chosen request in
+/// Repeater, read the map again, and More (scope, recording, History).
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let s = &app.sitemap;
+    let chosen = s.chosen_exchange();
+    let mut bar = ui::header_tools(TOOLBAR);
+    if !s.rows.is_empty() || !s.filter.text.is_empty() || s.filter.active() > 0 {
+        let filter = (s.panel == Some(Panel::Filter)).then(|| filter_panel(app, cx));
+        bar = bar
+            .search(
+                "sitemap-search",
+                "Filter site map",
+                &s.filter.text,
+                |app: &mut App, v| edit_filter(app, |f| f.text = v),
+            )
+            .filter(
+                "sitemap-filter",
+                s.filter.active() + usize::from(s.hide_empty),
+                |s: &mut App, on| set_panel(s, Panel::Filter, on),
+                filter,
+            )
+            .tool(
+                "sitemap-insp-repeater",
+                "Open in Repeater",
+                Builtin::Send,
+                chosen.is_none(),
+                move |app: &mut App, _| {
+                    if let Some(id) = app.sitemap.chosen_exchange() {
+                        open_in_repeater(app, id);
+                    }
+                },
+            );
+    }
+    let rules = scope::saved_rule_count(app);
+    let rules_label = if rules == 0 {
+        "Edit scope".to_string()
+    } else {
+        format!("Edit scope ({})", ui::count_label(rules, "rule", "rules"))
+    };
+    let record = scope::records(app);
+    bar = bar
+        .tool(
+            "sitemap-refresh",
+            "Reload site map",
+            Builtin::Refresh,
+            s.loading,
+            |app: &mut App, _| reload(app),
+        )
+        .more(
+            MenuOption::new(rules_label)
+                .icon(Builtin::Sliders)
+                .on_press(|s: &mut App, act| s.open_pane(act, Pane::Scope)),
+        )
+        .more(
+            MenuOption::new("Record out-of-scope traffic")
+                .checked(record == Some(true))
+                .disabled(record.is_none())
+                .on_press(move |app: &mut App, _| {
+                    if let Some(on) = record {
+                        scope::set_record(app, !on);
+                    }
+                }),
+        );
+    if let Some(node) = s.selected_node() {
+        let (hp, path) = (node.host_port.clone(), node.path.clone());
+        bar = bar.more(
+            MenuOption::new("Filter in History").on_press(move |app: &mut App, act| {
+                filter_in_history(app, act, hp.clone(), path.clone());
+            }),
+        );
+    }
+    bar
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -2050,7 +2019,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         "sitemap-split",
         "Resize the tree",
         &s.tree_split,
-        (width, app.below_toolbar(cx, Pane::SiteMap)),
+        app.body_box(cx, Pane::SiteMap),
     );
     let split = if compact {
         split
@@ -2092,12 +2061,15 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0);
 
-    col()
+    let mut pane = col()
         .key("sitemap-pane")
         .w_full()
         .h_full()
-        .child(toolbar_view(app, cx, width))
-        .child(regions)
+        .child(regions);
+    if let Some(Panel::Delete(key)) = &s.panel {
+        pane = pane.children(delete_dialog(app, cx, key));
+    }
+    pane
 }
 
 #[cfg(test)]

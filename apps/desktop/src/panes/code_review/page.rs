@@ -2,7 +2,7 @@
 //! the left, the code over the chosen finding on the right, and the dialogs.
 
 use domain::review::DismissReason;
-use weft::kit::{Banner, CodeEditor};
+use weft::kit::CodeEditor;
 use weft::{Align, col, row};
 
 use super::state::{Job, Modal, Source};
@@ -14,6 +14,7 @@ const SPLIT_CODE: &str = "code-review-code-split";
 /// short window still shows a screenful of lines.
 const MIN_CODE_H: f32 = 300.0;
 const MIN_FINDING_H: f32 = 140.0;
+const COMPACT_FINDING_H: f32 = 220.0;
 
 /// The header's actions for this section: scan, import and export.
 pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
@@ -179,8 +180,12 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
         &r.splits.get(SPLIT_CODE),
         room.second,
     )
-    .over(0.62)
-    .min(MIN_CODE_H, MIN_FINDING_H)
+    // In a short span the finding keeps room for its decision buttons.
+    .over(if compact { 0.45 } else { 0.62 })
+    .min(
+        if compact { MIN_FINDING_H } else { MIN_CODE_H },
+        if compact { COMPACT_FINDING_H } else { MIN_FINDING_H },
+    )
     .build(cx, viewer::view(app, cx), detail::view(app, cx), |s| {
         s.code_review.review.splits.at(SPLIT_CODE)
     });
@@ -239,7 +244,7 @@ fn dismiss_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .focus("code-review-dismiss-note:area");
     if let Some(e) = &r.note_error {
         d = d
-            .field(Banner::callout("code-review-dismiss-error", Tone::Danger, e.clone()).build(cx));
+            .field(ui::form::error(cx.theme(), "code-review-dismiss-error", &e.clone()));
     }
     d.primary("Dismiss", |s: &mut App, _| scan::submit_dismiss(s))
         .on_dismiss(close)
@@ -272,7 +277,7 @@ fn link_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             control,
         ));
     if let Some(e) = &r.note_error {
-        d = d.field(Banner::callout("code-review-link-error", Tone::Danger, e.clone()).build(cx));
+        d = d.field(ui::form::error(cx.theme(), "code-review-link-error", &e.clone()));
     }
     d.primary("Link", |s: &mut App, _| scan::submit_link(s))
         .primary_enabled(r.link_pick.is_some())
@@ -326,7 +331,7 @@ fn sarif_dialog(app: &App, cx: &Cx, import: bool) -> Vec<El<App>> {
     .field(ui::text::caption(cx.theme(), help).max_lines(4))
     .focus("code-review-sarif-path:input");
     if let Some(e) = &r.sarif_error {
-        d = d.field(Banner::callout("code-review-sarif-error", Tone::Danger, e.clone()).build(cx));
+        d = d.field(ui::form::error(cx.theme(), "code-review-sarif-error", &e.clone()));
     }
     d.primary(
         if import { "Import" } else { "Export" },
@@ -351,7 +356,7 @@ fn agent_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .width(680.0)
         .on_dismiss(close);
     if let Some(e) = &a.error {
-        d = d.field(Banner::callout("code-review-agent-error", Tone::Danger, e.clone()).build(cx));
+        d = d.field(ui::form::error(cx.theme(), "code-review-agent-error", &e.clone()));
     }
     if a.preparing {
         d = d.field(ui::text::caption(t, "Preparing the request…"));

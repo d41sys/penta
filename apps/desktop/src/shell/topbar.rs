@@ -384,8 +384,7 @@ fn group_box(
     let line = el()
         .key(format!("{key}:line"))
         .absolute()
-        .fill(group.color.ink(t))
-        .radius(1.0);
+        .fill(group.color.ink(t));
     let (b, line) = if side {
         (
             col().w_full().gap(space::XXS),
@@ -560,7 +559,7 @@ fn group_chip(
                 .min_w(GROUP_BADGE_H)
                 .shrink(0.0)
                 .pad_xy(space::XS, 0.0)
-                .radius(GROUP_BADGE_H / 2.0)
+                .radius(tk.radius.tag)
                 .fill(ui::color::well(t))
                 .align(Align::Center)
                 .justify(Justify::Center)
@@ -1003,6 +1002,7 @@ pub fn top_bar(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let inset = cx.titlebar_inset().leading.max(80.0);
     let (lights_x, lights_y) = (LIGHTS_X, lights_top());
+    app.shell.chrome.dark.set(cx.is_dark());
     let mut left = row()
         .key("shell-left")
         .h_full()

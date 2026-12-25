@@ -332,6 +332,7 @@ mod tests {
         rt.set_fonts(crate::fonts());
         let (light, dark) = penta_pair(Look {
             parts,
+            corners: weft::CornerStyle::Round,
             ..Look::default()
         });
         rt.set_themes(light, dark);

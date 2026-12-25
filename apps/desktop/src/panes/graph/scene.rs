@@ -30,8 +30,6 @@ pub struct Scene {
     pub layout: VisualGraphLayout,
     /// How many nodes the filters let through: more than the layout holds when it stops short.
     pub shown: usize,
-    /// The groups of node on the canvas, in legend order.
-    pub groups: Vec<usize>,
     /// The kinds of edge on the canvas, in legend order.
     pub kinds: Vec<EdgeKind>,
     /// Per edge of the layout: its index in `kinds`.
@@ -153,7 +151,6 @@ impl Scene {
         Scene {
             id,
             shown,
-            groups,
             kinds,
             edge_kind,
             edge_bounds: layout.edges.iter().map(bounds_of).collect(),

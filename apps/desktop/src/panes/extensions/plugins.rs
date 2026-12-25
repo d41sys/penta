@@ -22,7 +22,7 @@ use policy::{
     EntryKind, OutputCallback, SandboxBackend, SandboxProfile, ScopePolicy, StreamedOutcome,
     WorkspaceRoot, detect_sandbox_backend, proxy_only_enforced, run_sandboxed_command_streaming,
 };
-use weft::kit::{Banner, SwitchSize, Tone};
+use weft::kit::{SwitchSize, Tone};
 use weft::{Align, Builtin, Cursor, Cx, El, col, el, row, wrap_row};
 
 use super::permissions::{self, Permission};
@@ -2336,22 +2336,12 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let mut d = ui::dialog("extensions-approve", "Run this command?").width(DIALOG_W);
             for (i, n) in p.notes.iter().enumerate() {
                 d = d.field(
-                    Banner::callout(
-                        format!("extensions-approve-note-{i}"),
-                        Tone::Warning,
-                        n.clone(),
-                    )
-                    .build(cx),
+                    ui::form::warning(cx.theme(), &format!("extensions-approve-note-{i}"), &n.clone()),
                 );
             }
             if let Some(n) = &p.policy_note {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-approve-policy",
-                        Tone::Warning,
-                        format!("Scope needs your approval: {n}"),
-                    )
-                    .build(cx),
+                    ui::form::warning(cx.theme(), "extensions-approve-policy", &format!("Scope needs your approval: {n}")),
                 );
             }
             d.field(form::rows(cx, "extensions-approve-rows", rows))
@@ -2421,71 +2411,46 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let mut d = ui::dialog("extensions-install", title).width(DIALOG_W);
             if unsigned {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-unsigned",
-                        Tone::Danger,
-                        "Not signed: Penta cannot tell who made this plugin or whether it was changed. Install it only if you trust where it came from.",
-                    )
-                    .build(cx),
+                    ui::form::error(cx.theme(), "extensions-install-unsigned", "Not signed: Penta cannot tell who made this plugin or whether it was changed. Install it only if you trust where it came from."),
                 );
             }
             if let Some(w) = license_warning(class) {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-warning",
-                        if class == LicenseClass::NonCommercial {
-                            Tone::Danger
-                        } else {
-                            Tone::Warning
-                        },
-                        w,
-                    )
-                    .build(cx),
+                    (if class == LicenseClass::NonCommercial { ui::form::error } else { ui::form::warning })(cx.theme(), "extensions-install-warning", w),
                 );
             }
             if p.removes_skill {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-skill-removed",
-                        Tone::Warning,
-                        format!(
+                    ui::form::warning(cx.theme(), "extensions-install-skill-removed", &format!(
                             "Removes its skill folder skills/{}: this version has no skill.",
                             m.id
-                        ),
-                    )
-                    .build(cx),
+                        )),
                 );
             }
             if let Some(old) = &p.replaces {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-replaces",
-                        Tone::Warning,
-                        format!(
+                    ui::form::warning(cx.theme(), "extensions-install-replaces", &format!(
                             "This replaces the installed {old}. Its folder and earlier approvals no longer apply."
-                        ),
-                    )
-                    .build(cx),
+                        )),
                 );
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-more",
-                        if p.added.is_empty() {
-                            Tone::Neutral
-                        } else {
-                            Tone::Warning
-                        },
-                        if p.added.is_empty() {
-                            "This version asks for no permission the installed one did not."
-                                .to_string()
-                        } else {
-                            format!(
+                    if p.added.is_empty() {
+                        role::label(
+                            t,
+                            "This version asks for no permission the installed one did not.",
+                        )
+                        .key("extensions-install-more")
+                        .color(t.colors.text_muted)
+                    } else {
+                        ui::form::warning(
+                            t,
+                            "extensions-install-more",
+                            &format!(
                                 "This version asks for {} the installed one did not (marked New).",
                                 ui::count_label(p.added.len(), "permission", "permissions")
-                            )
-                        },
-                    )
-                    .build(cx),
+                            ),
+                        )
+                    },
                 );
             }
             d = d.field(permissions::section(
@@ -2512,35 +2477,22 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     "extensions-install-git",
                     "Fetches the pinned source with",
                     "Run in the plugin's folder, without a shell, hooks or symlinks.",
-                    ui::code_view(
-                        "extensions-install-git-text",
-                        steps.clone(),
-                        ui::text_version(&steps),
-                    )
-                    .max_height(120.0)
-                    .build(cx),
+                    // Wrapped, so no command is cut off.
+                    ui::text::data_muted(t, steps)
+                        .key("extensions-install-git-text")
+                        .max_lines(12),
                 ));
             }
             let unreadable = permissions::unreadable(&p.permissions);
             let running = update && is_running(st, &m.id);
             if unreadable {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-unreadable",
-                        Tone::Danger,
-                        "A web address in this plugin could not be read, so what it reaches cannot be shown. It cannot be installed.",
-                    )
-                    .build(cx),
+                    ui::form::error(cx.theme(), "extensions-install-unreadable", "A web address in this plugin could not be read, so what it reaches cannot be shown. It cannot be installed."),
                 );
             }
             if running {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-running",
-                        Tone::Warning,
-                        "A run of this plugin is still going. Stop it on the Runs page before updating.",
-                    )
-                    .build(cx),
+                    ui::form::warning(cx.theme(), "extensions-install-running", "A run of this plugin is still going. Stop it on the Runs page before updating."),
                 );
             }
             d.primary(
@@ -2567,12 +2519,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let mut d = ui::dialog("extensions-remove", format!("Remove {name}?")).width(DIALOG_W);
             if running {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-remove-running",
-                        Tone::Warning,
-                        "A run of this plugin is still going. Stop it on the Runs page first.",
-                    )
-                    .build(cx),
+                    ui::form::warning(cx.theme(), "extensions-remove-running", "A run of this plugin is still going. Stop it on the Runs page first."),
                 );
             }
             d.field(
@@ -2671,7 +2618,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-git-url-row",
                     "Repository",
-                    "An https URL.",
+                    "An HTTPS URL.",
                     ui::field(
                         cx,
                         "extensions-git-url",
@@ -2722,7 +2669,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .focus("extensions-git-url:input")
                 .field(form::rows(cx, "extensions-git-rows", rows));
             if let Some(e) = error {
-                d = d.field(Banner::callout("extensions-git-error", Tone::Danger, e).build(cx));
+                d = d.field(ui::form::error(cx.theme(), "extensions-git-error", &e));
             }
             if let Some(b) = &st.busy {
                 d = d.field(role::label(t, b.clone()).color(t.colors.text_muted));

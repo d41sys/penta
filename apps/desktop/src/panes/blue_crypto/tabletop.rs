@@ -196,13 +196,15 @@ pub(super) fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .build(cx),
             ui::control_w(t, "Finalize", true),
         ))
-    } else {
+    } else if st.session.is_some() {
         bar.end(run_item(
             cx,
             "blue-crypto-tt-submit",
             "Submit",
             advance_tabletop_action,
         ))
+    } else {
+        bar
     };
 
     let mut body = col().w_full().grow(1.0).h(0.0).fade_scroll_y(

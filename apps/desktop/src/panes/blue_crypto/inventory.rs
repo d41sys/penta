@@ -232,7 +232,20 @@ fn table(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
     );
     ui::part("blue-crypto-inv")
         .bar(strip)
-        .body([body, ui::grid::note(cx, words)])
+        .body([
+            if count == 0 {
+                ui::empty_state(
+                    cx,
+                    "blue-crypto-inv-none",
+                    "No weak assets",
+                    Some("Show all to see what was found."),
+                    None,
+                )
+            } else {
+                body
+            },
+            ui::grid::note(cx, words),
+        ])
         .build(t)
 }
 

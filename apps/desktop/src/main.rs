@@ -1033,6 +1033,8 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let kb = rt.state().shell.keyboard_prefs.clone();
     rt.set_shortcuts(shell::shortcuts_for(&kb));
     rt.on_key_window(|app: &mut App, act, ev| shell::dispatch_key_window(app, act, ev));
+    rt.state().shell.keys_bound(&kb);
+    rt.set_menu_bar(shell::menu_bar);
     if !headless {
         if !kb.global_toggle_hotkey.trim().is_empty()
             && let Ok(chord) = ::settings::keymap::KeyChord::parse(&kb.global_toggle_hotkey, false)

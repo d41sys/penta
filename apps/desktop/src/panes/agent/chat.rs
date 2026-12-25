@@ -5,12 +5,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use weft::kit::Tone;
+use weft::kit::{Disclosure, Spinner, Tone};
 use weft::md::Markdown;
-use weft::{Align, Builtin, Cx, El, Justify, Role, col, el, icon, row, wrap_row};
+use weft::{Align, Builtin, Cx, El, Justify, TextAlign, col, el, icon, row};
 
+use super::model::ToolStatus;
 use crate::App;
-use ui::{self, FadeScroll, Kind, Parts, Tokens, color, space, text};
+use ui::{self, FadeScroll, Kind, Tokens, color, space, text};
 
 thread_local! {
     /// The widest the message column gets, set for each view pass by [`set_column`].
@@ -27,6 +28,8 @@ pub fn set_column(px: f32) {
 pub fn column_max() -> f32 {
     COLUMN_MAX.with(Cell::get)
 }
+/// The width of each of the three starters of an empty chat.
+const STARTER_W: f32 = 248.0;
 /// The tallest a tool call's input or output gets before it scrolls.
 const TOOL_DETAIL_MAX_H: f32 = 240.0;
 
@@ -93,59 +96,50 @@ pub fn transcript(cx: &Cx, key: &str, width: f32, turns: Vec<El<App>>) -> El<App
         .children(turns)
 }
 
-/// What the column shows before the first message: one line, and example prompts that fill
-/// the composer when pressed.
+/// What the column shows before the first message: a picture, a title and one sentence, and
+/// under them, across the message column or down it where it is narrow, three starters of one
+/// width (a short label, the prompt it puts in the composer).
 pub fn empty_chat(
     cx: &Cx,
     key: &str,
     width: f32,
-    line: &str,
-    prompts: &[impl AsRef<str>],
+    title: &str,
+    sentence: &str,
+    starters: &[(impl AsRef<str>, impl AsRef<str>)],
     fill: fn(&mut App, String),
 ) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let mut list = col().key(format!("{key}-prompts")).w_full().gap(space::SM);
-    for (i, prompt) in prompts.iter().enumerate() {
-        let words: String = prompt.as_ref().to_string();
+    let column = (width - 2.0 * side_pad(cx, width)).max(0.0);
+    let across = column >= 3.0 * STARTER_W + 2.0 * space::SM;
+    let list = if across { row() } else { col() };
+    let mut list = list
+        .key(format!("{key}-prompts"))
+        .w(column)
+        .shrink(0.0)
+        .gap(space::SM)
+        .align(Align::Center)
+        .justify(Justify::Center);
+    for (i, (label, prompt)) in starters.iter().enumerate() {
+        let words = prompt.as_ref().to_string();
         list = list.child(
-            row()
-                .key(format!("{key}-prompt-{i}"))
-                .role(Role::ListItem)
-                .label(words.clone())
-                .focusable()
-                .focus_ring(t.colors.focus_ring)
-                .w_full()
-                .min_h(tk.control_h)
-                .pad_xy(space::MD, space::SM)
-                .gap(space::SM)
-                .align(Align::Center)
-                .radius(tk.radius.control)
-                .hover_fill(color::hover(t))
-                .on_press({
-                    let words = words.clone();
-                    move |app: &mut App| fill(app, words.clone())
-                })
-                .child(
-                    icon(Builtin::ArrowUpRight)
-                        .size(tk.icon)
-                        .color(t.colors.text_muted)
-                        .el()
-                        .shrink(0.0),
-                )
-                .child(text::body(t, words).grow(1.0).min_w(0.0)),
+            ui::button(
+                cx,
+                &format!("{key}-prompt-{i}"),
+                label.as_ref(),
+                Kind::Quiet,
+            )
+            .icon(Builtin::ArrowUpRight)
+            .on_press(move |app: &mut App, _| fill(app, words.clone()))
+            .build(cx)
+            .tooltip(prompt.as_ref().to_string())
+            .w(STARTER_W.min(column)),
         );
     }
     col()
-        .key(key)
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .fade_scroll_y(cx, &format!("{key}-scroll"), ui::Surface::Island)
-        .pad_xy(side_pad(cx, width), tk.block)
-        .justify(Justify::Center)
-        .gap(tk.block)
-        .child(text::title(t, line))
+        .align(Align::Center)
+        .child(ui::empty_scene(cx, key, ui::Art::Search, title, Some(sentence), None).w_full())
         .child(list)
 }
 
@@ -164,24 +158,21 @@ pub fn user_turn(cx: &Cx, key: &str, width: f32, words: &str, meta: Vec<String>)
             col()
                 .max_w((column * 0.85).min(600.0))
                 .pad_xy(space::MD, space::SM)
-                .radius(tk.radius.control + space::XS)
+                .radius(tk.radius.control)
                 .fill(color::well(t))
                 .selectable()
                 .child(text::body(t, words.to_string())),
         );
     if !meta.is_empty() {
-        let mut chips = wrap_row().gap(space::XS).justify(Justify::End);
-        for m in meta {
-            chips = chips.child(text::caption(t, m));
-        }
-        bubble_col = bubble_col.child(chips);
+        bubble_col = bubble_col.child(
+            text::caption(t, meta.join(", "))
+                .w_full()
+                .text_align(TextAlign::End),
+        );
     }
-    bubble_col.child(copy_message(
-        cx,
-        &format!("{key}-copy"),
-        words,
-        "Copy message",
-    ))
+    let out_by = -(tk.control_h - tk.icon) / 2.0;
+    bubble_col
+        .child(copy_message(cx, &format!("{key}-copy"), words, "Copy message").margin_end(out_by))
 }
 
 /// An agent turn: its Markdown across the column (code in wells with Copy), and a Copy for
@@ -196,9 +187,11 @@ pub fn assistant_turn(cx: &Cx, md: &MdCache, key: &str, source: &str) -> El<App>
 
 /// A Copy under a finished reply.
 pub fn copy_reply(cx: &Cx, key: &str, words: &str) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let out_by = -(tk.control_h - tk.icon) / 2.0;
     row()
         .w_full()
-        .child(copy_message(cx, key, words, "Copy reply"))
+        .child(copy_message(cx, key, words, "Copy reply").margin_start(out_by))
 }
 
 fn copy_message(cx: &Cx, key: &str, words: &str, tip: &'static str) -> El<App> {
@@ -212,21 +205,28 @@ fn copy_message(cx: &Cx, key: &str, words: &str, tip: &'static str) -> El<App> {
         .tooltip(tip)
 }
 
-/// A quiet line of progress: "Working…", "Waiting for your approval".
-pub fn status_line(cx: &Cx, key: &str, words: &str) -> El<App> {
+/// A quiet line of progress: a spinner while a turn works ("Working…"), a clock while it
+/// waits for the operator.
+pub fn status_line(cx: &Cx, key: &str, words: &str, working: bool) -> El<App> {
     let t = cx.theme();
+    let tk = Tokens::of(t);
+    let mark = if working {
+        Spinner::new(format!("{key}-spin"), words)
+            .size(tk.icon)
+            .tone(Tone::Accent)
+            .build(cx)
+    } else {
+        icon(Builtin::Clock)
+            .size(tk.icon)
+            .color(t.colors.warning)
+            .el()
+    };
     row()
         .key(key)
         .w_full()
         .gap(space::SM)
         .align(Align::Center)
-        .child(
-            icon(Builtin::Clock)
-                .size(Tokens::of(t).icon)
-                .color(t.colors.text_muted)
-                .el()
-                .shrink(0.0),
-        )
+        .child(mark.shrink(0.0))
         .child(text::caption(t, words.to_string()))
 }
 
@@ -238,19 +238,29 @@ pub fn notice(cx: &Cx, key: &str, words: &str) -> El<App> {
         .child(text::body(t, words.to_string()).color(t.colors.text_muted))
 }
 
-/// What went wrong with a turn, and Retry when it can be run again.
+/// What went wrong with a turn, in red where the reply would stand, and Try again when it can
+/// be run again. A provider's own words ("… Cause: …") are behind the info icon.
 pub fn error_turn(cx: &Cx, key: &str, words: &str, retry: Option<El<App>>) -> El<App> {
-    let tk = Tokens::of(cx.theme());
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let (plain, cause) = match words.split_once(" Cause: ") {
+        Some((plain, cause)) => (plain, Some(cause)),
+        None => (words, None),
+    };
+    let actions = (retry.is_some() || cause.is_some()).then(|| {
+        row()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .children(retry)
+            .children(cause.map(|c| ui::info(cx, &format!("{key}-cause"), c.to_string())))
+    });
     col()
         .key(key)
         .w_full()
         .min_w(0.0)
         .gap(space::SM)
-        .child(if tk.parts == Parts::Lines {
-            // Lines: an icon and words in a row, not a box.
-            let t = cx.theme();
+        .child(
             row()
-                .key(format!("{key}-banner"))
                 .w_full()
                 .min_w(0.0)
                 .gap(space::SM)
@@ -262,36 +272,53 @@ pub fn error_turn(cx: &Cx, key: &str, words: &str, retry: Option<El<App>>) -> El
                         .shrink(0.0),
                 )
                 .child(
-                    text::body(t, words.to_string())
-                        .color(t.colors.text_muted)
+                    text::body(t, plain.to_string())
+                        .color(t.colors.danger)
+                        .selectable()
                         .w(0.0)
                         .grow(1.0),
-                )
-        } else {
-            weft::kit::Banner::callout(format!("{key}-banner"), Tone::Danger, words).build(cx)
-        })
-        .children(retry.map(|r| row().gap(tk.gap).child(r)))
+                ),
+        )
+        .children(actions)
 }
 
-/// A Retry button.
-pub fn retry_button(cx: &Cx, key: &str, run: impl Fn(&mut App) + 'static) -> El<App> {
-    ui::button(cx, key, "Retry", Kind::Quiet)
+/// A Try again button.
+pub fn retry_button(cx: &Cx, key: &str, label: &str, run: impl Fn(&mut App) + 'static) -> El<App> {
+    ui::button(cx, key, label, Kind::Quiet)
         .icon(Builtin::RotateCcw)
         .on_press(move |app: &mut App, _| run(app))
         .build(cx)
 }
 
+/// One titled block under an open tool call.
+pub struct Detail {
+    pub label: String,
+    /// The language to colour it as (`sh`, `diff`); empty for plain text.
+    pub lang: &'static str,
+    pub body: String,
+}
+
 /// One tool call, folded to a line: what ran, on what, and how it went. Pressing it shows
-/// `details` (its input, its output) when there are any.
+/// `details` (its command, its change, its input, its output) when there are any.
 pub struct ToolRow<'a> {
     pub key: String,
     pub name: &'a str,
     pub target: String,
-    pub status: &'a str,
+    pub status: ToolStatus,
     /// What it came to, in a few words; empty while it has no result.
     pub summary: String,
-    pub tone: Tone,
-    pub details: Vec<(&'static str, String)>,
+    pub details: Vec<Detail>,
+}
+
+/// `body` as a fenced block of `lang`: the fence is longer than any run of backticks in it.
+fn fenced(lang: &str, body: &str) -> String {
+    let longest = body
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}{lang}\n{}\n{fence}", body.trim_end_matches('\n'))
 }
 
 /// Whether the folded row `key` is open.
@@ -299,83 +326,99 @@ pub fn is_open(app: &App, key: &str) -> bool {
     app.agent.expanded.contains(key)
 }
 
+/// Opens the folded row `key`, or folds it.
+pub fn toggle(app: &mut App, key: &str) {
+    if !app.agent.expanded.remove(key) {
+        app.agent.expanded.insert(key.to_string());
+    }
+}
+
+/// The mark a call's state has: a picture for each, so it reads without colour.
+fn status_mark(cx: &Cx, key: &str, status: ToolStatus) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let (glyph, ink) = match status {
+        ToolStatus::Running => {
+            return Spinner::new(format!("{key}-spin"), status.label())
+                .size(tk.icon)
+                .tone(Tone::Accent)
+                .build(cx)
+                .shrink(0.0);
+        }
+        ToolStatus::PendingApproval => (Builtin::Shield, t.colors.warning),
+        ToolStatus::Done => (Builtin::CircleCheck, t.colors.success),
+        ToolStatus::Failed => (Builtin::CircleAlert, t.colors.danger),
+        ToolStatus::Rejected => (Builtin::CircleMinus, t.colors.danger),
+        ToolStatus::Cancelled => (Builtin::CircleMinus, t.colors.text_muted),
+    };
+    icon(glyph).size(tk.icon).color(ink).el().shrink(0.0)
+}
+
 pub fn tool_row(app: &App, cx: &Cx, r: ToolRow<'_>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let open = is_open(app, &r.key);
     let can_open = !r.details.is_empty();
-    let ink = match r.tone {
-        Tone::Neutral => t.colors.text_muted,
-        Tone::Accent => t.colors.accent,
-        Tone::Success => t.colors.success,
-        Tone::Warning => t.colors.warning,
-        Tone::Danger => t.colors.danger,
-    };
     let toggle_key = r.key.clone();
-    let glyph = if !can_open {
-        Builtin::Wrench
-    } else if open {
-        Builtin::ChevronDown
-    } else {
-        Builtin::ChevronRight
-    };
-    let mut line = row()
-        .key(format!("{}-row", r.key))
-        .w_full()
-        .h(tk.control_h)
-        .gap(space::SM)
-        .align(Align::Center)
-        .child(
-            icon(glyph)
-                .size(tk.icon)
-                .color(t.colors.text_muted)
-                .el()
-                .shrink(0.0),
-        )
-        .child(text::data(t, r.name.to_string()).shrink(0.0))
-        .child(
-            text::caption(t, r.target.clone())
-                .max_lines(1)
-                .tooltip(r.target.clone())
-                .min_w(0.0)
-                .shrink(1.0),
-        )
-        .child(el().grow(1.0))
-        .children((!r.summary.is_empty()).then(|| {
+    let mut head = Disclosure::new(format!("{}-row", r.key), r.name, open)
+        .icon(Builtin::Wrench)
+        .detail(r.target.clone())
+        .live(r.status == ToolStatus::Running)
+        .disabled(!can_open);
+    if !r.summary.is_empty() {
+        head = head.trailing(
             text::caption(t, r.summary.clone())
                 .max_lines(1)
                 .tooltip(r.summary.clone())
                 .min_w(0.0)
-                .shrink(2.0)
-        }))
-        .child(
-            text::caption(t, r.status.to_string())
-                .color(ink)
+                .max_w(200.0)
+                .shrink(1.0),
+        );
+    }
+    // A finished call says it with its mark alone; any other state is also in words.
+    if r.status != ToolStatus::Done {
+        head = head.trailing(
+            text::caption(t, r.status.label())
+                .color(match r.status {
+                    ToolStatus::Failed | ToolStatus::Rejected => t.colors.danger,
+                    ToolStatus::PendingApproval => t.colors.warning,
+                    _ => t.colors.text_muted,
+                })
                 .shrink(0.0),
         );
-    if can_open {
-        line = line
-            .role(Role::Button)
-            .label(format!("{} {}", r.name, r.status))
-            .selected(open)
-            .focusable()
-            .focus_ring(t.colors.focus_ring)
-            .hover_fill(color::hover(t))
-            .on_press(move |app: &mut App| {
-                if !app.agent.expanded.remove(&toggle_key) {
-                    app.agent.expanded.insert(toggle_key.clone());
-                }
-            });
     }
-    let mut block = col().key(r.key.clone()).w_full().gap(space::SM).child(line);
+    let head = head
+        .trailing(status_mark(cx, &r.key, r.status))
+        .on_press(move |app: &mut App, _| toggle(app, &toggle_key))
+        .build(cx)
+        .label(format!("{} {} {}", r.name, r.target, r.status.label()))
+        .h(tk.control_h)
+        .min_h(tk.control_h)
+        .radius(tk.radius.control);
+    let mut block = col().key(r.key.clone()).w_full().gap(space::SM).child(head);
     if open {
-        for (i, (label, body)) in r.details.into_iter().enumerate() {
-            let version = ui::text_version(&body);
-            block = block.child(text::caption(t, label)).child(
-                ui::code_view(format!("{}-detail-{i}", r.key), body, version)
+        for (i, d) in r.details.into_iter().enumerate() {
+            let key = format!("{}-detail-{i}", r.key);
+            let body = if d.lang.is_empty() {
+                let version = ui::text_version(&d.body);
+                ui::code_view(key, d.body, version)
                     .max_height(TOOL_DETAIL_MAX_H)
-                    .build(cx),
-            );
+                    .build(cx)
+            } else {
+                // The replies' own code block, so a call's command reads as theirs do.
+                col()
+                    .key(key.clone())
+                    .w_full()
+                    .max_h(TOOL_DETAIL_MAX_H)
+                    .scroll_y()
+                    .child(
+                        app.agent
+                            .autonomous
+                            .md
+                            .view(cx, &key, &fenced(d.lang, &d.body)),
+                    )
+            };
+            block = block.child(text::caption(t, d.label)).child(body);
         }
     }
     block

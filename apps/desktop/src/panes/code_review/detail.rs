@@ -147,7 +147,7 @@ fn finding(app: &App, cx: &Cx, item: &Item) -> El<App> {
     let decide = decision_row(app, cx, &fp, status);
     let mut out = ui::strip(cx, "code-review-finding-detail")
         .child(head)
-        .child(ui::text::body(t, f.message.clone()))
+        .child(ui::text::body(t, f.message.replace('`', "")))
         .child(decide);
     if let Some(note) = decision_words(app, &fp) {
         out = out.child(ui::text::caption(t, note).max_lines(4));

@@ -155,7 +155,7 @@ impl ExportFormat {
             ExportFormat::Html => "html",
             ExportFormat::Markdown | ExportFormat::Attestation => "markdown",
             ExportFormat::Json | ExportFormat::Sarif => "json",
-            ExportFormat::Csv | ExportFormat::Pdf => "text",
+            ExportFormat::Csv | ExportFormat::Pdf => "Text",
         }
     }
 

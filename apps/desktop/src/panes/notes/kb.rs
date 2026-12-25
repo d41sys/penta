@@ -1,5 +1,7 @@
 //! Offline security knowledge base.
 
+use weft::kit::Choice;
+
 use super::*;
 
 /// Search `agent::search_knowledge` with support for both native frameworks
@@ -89,191 +91,154 @@ pub(super) fn kb_entry_text(entry: &KnowledgeEntry) -> String {
     )
 }
 
-pub(super) fn kb_toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+pub(super) fn kb_header(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let st = &app.notes;
-    const SEARCH_W: f32 = 240.0;
-    let search = ui::field(
-        cx,
-        "notes-kb-search",
-        "Search the knowledge base",
-        st.kb_query.clone(),
-    )
-    .placeholder("Search CWE, OWASP, ATT&CK…")
-    .on_change(|s: &mut App, _, v| {
-        s.notes.kb_query = v;
-        recompute_kb(s);
-    })
-    .build(cx)
-    .w(SEARCH_W);
-    let at = KB_FRAMEWORKS
-        .iter()
-        .position(|(id, _)| *id == st.kb_framework);
-    let framework = ui::select("notes-kb-framework", "Framework")
-        .options(KB_FRAMEWORKS.map(|(_, label)| label))
-        .selected(at)
-        .open(st.open == Some(OpenMenu::KbFramework))
-        .on_open(|s: &mut App, o| s.notes.open = o.then_some(OpenMenu::KbFramework))
-        .on_choose(|s, i| {
-            if let Some((id, _)) = KB_FRAMEWORKS.get(i) {
-                s.notes.kb_framework = (*id).to_string();
-                recompute_kb(s);
+    let narrowed = st.kb_framework != "all";
+    let all = app.text("notes.all_frameworks");
+    let open = st.open == Some(OpenMenu::KbFramework);
+    let panel = open.then(|| {
+        let choices = KB_FRAMEWORKS.map(|(id, label)| {
+            if id == "all" {
+                Choice::new(all.clone())
+            } else {
+                Choice::new(label)
             }
-        })
-        .build(cx);
-    let widest = KB_FRAMEWORKS
-        .iter()
-        .map(|(_, l)| ui::text_w(tk.text.body.size, l))
-        .fold(0.0, f32::max);
-    ui::toolbar("notes-kb-toolbar", width)
-        .start(Item::new(search, SEARCH_W))
-        .start(Item::new(framework, widest + tk.icon + 3.0 * space::MD))
-        .end(bar_caption(t, format!("{} entries", st.kb_entries.len())))
-        .build(app, cx)
+        });
+        ui::popover_panel("notes-kb-framework-panel", "notes-kb-framework", "Framework")
+            .width(240.0)
+            .child(
+                ui::radio_group("notes-kb-framework-choice", "Framework", choices)
+                    .selected(
+                        KB_FRAMEWORKS
+                            .iter()
+                            .position(|(id, _)| *id == st.kb_framework),
+                    )
+                    .on_select(|s: &mut App, _, i| {
+                        if let Some((id, _)) = KB_FRAMEWORKS.get(i) {
+                            s.notes.kb_framework = (*id).to_string();
+                            recompute_kb(s);
+                        }
+                    })
+                    .build(cx),
+            )
+            .on_close(|s: &mut App, _| s.notes.open = None)
+            .build(cx)
+    });
+    let copy_text = selected_kb_entry(st).map(kb_entry_text);
+    ui::header_tools("notes-toolbar")
+        .search(
+            "notes-kb-search",
+            "Search entries",
+            &st.kb_query,
+            |s: &mut App, v| {
+                s.notes.kb_query = v;
+                recompute_kb(s);
+            },
+        )
+        .count(ui::count_label(st.kb_entries.len(), "entry", "entries"))
+        .filter(
+            "notes-kb-framework",
+            usize::from(narrowed),
+            |s: &mut App, on| s.notes.open = on.then_some(OpenMenu::KbFramework),
+            panel,
+        )
+        .tool(
+            "notes-kb-copy",
+            "Copy entry",
+            Builtin::Copy,
+            copy_text.is_none(),
+            move |s: &mut App, act| {
+                if let Some(text) = &copy_text {
+                    act.copy(text.clone());
+                    s.toast(Tone::Success, "Copied knowledge entry.");
+                }
+            },
+        )
 }
 
-pub(super) fn view_knowledge_base(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub(super) fn view_knowledge_base(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.notes;
-    let selected = selected_kb_entry(st);
-
-    let list_body = if st.kb_entries.is_empty() {
-        ui::empty_state(
+    let Some(entry) = selected_kb_entry(st) else {
+        return ui::empty_scene(
             cx,
             "notes-kb-empty",
+            ui::Art::NoResults,
             "No entries match",
-            Some("Try another word, or set the framework to All."),
+            Some("Try another word, or show all frameworks."),
             None,
-        )
-    } else {
-        let mut list = col().key("notes-kb-list-rows").w_full();
-        for entry in &st.kb_entries {
-            let chosen = selected.is_some_and(|s| s.id == entry.id);
-            let eid = entry.id.clone();
-            list = list.child(
-                list_row(
-                    t,
-                    format!("notes-kb-item-{}", entry.id),
-                    entry.title.clone(),
-                    chosen,
-                )
-                .pad_xy(tk.inset, space::SM)
-                .on_press(move |s: &mut App| s.notes.selected_kb_id = Some(eid.clone()))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(space::XXS)
-                        .child(
-                            ui::text::body_strong(t, entry.title.as_str())
-                                .max_lines(1)
-                                .tooltip(entry.title.clone())
-                                .min_w(0.0),
-                        )
-                        .child(
-                            ui::text::caption(t, format!("{}, {}", entry.id, entry.framework))
-                                .tooltip(entry.summary.clone())
-                                .min_w(0.0),
-                        ),
-                ),
-            );
-        }
+        );
+    };
+    let rows = st
+        .kb_entries
+        .iter()
+        .map(|e| {
+            let eid = e.id.clone();
+            ui::rail_row(format!("notes-kb-item-{}", e.id), e.title.clone())
+                .detail(e.id.clone())
+                .selected(e.id == entry.id)
+                .on_press(move |s: &mut App, _| s.notes.selected_kb_id = Some(eid.clone()))
+        })
+        .collect();
+    let block = |key: &str, title: &str, body: &str| {
         col()
+            .key(key.to_string())
             .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "notes-kb-list", ui::Surface::Island)
-            .pad_xy(0.0, space::XS)
-            .child(list)
+            .gap(space::XS)
+            .child(ui::text::body_strong(t, title))
+            .child(ui::text::body(t, body.to_string()).align_self(Align::Start))
     };
-    let count = ui::count_label(st.kb_entries.len(), "entry", "entries");
-    let left = ui::part("notes-kb-list")
-        .bar(ui::part::title_strip(
-            t,
-            "notes-kb-list-strip",
-            Some("Entries"),
-            Some(&count),
-            None,
-            [],
-        ))
-        .body([list_body])
-        .build(t);
-
-    let right = match selected {
-        Some(entry) => {
-            let block = |key: &str, title: &str, body: &str| {
-                col()
-                    .key(key.to_string())
-                    .w_full()
-                    .gap(space::XS)
-                    .child(ui::text::body_strong(t, title))
-                    .child(ui::text::body(t, body.to_string()).align_self(Align::Start))
-            };
-            let mut tags = wrap_row().gap(space::XS).align(Align::Center);
-            for tag_val in &entry.tags {
-                tags = tags.child(ui::tag(cx, tag_val.clone(), Tone::Neutral));
-            }
-            let reader = col()
-                .key("notes-kb-detail")
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "notes-kb-detail-scroll", ui::Surface::Island)
-                .pad_xy(tk.inset, tk.block)
-                .gap(tk.block)
-                .child(
-                    col()
-                        .w_full()
-                        .gap(space::XXS)
-                        .child(ui::text::title(t, entry.title.as_str()).align_self(Align::Start))
-                        .child(ui::text::caption(
-                            t,
-                            format!("{}, {}", entry.id, entry.framework),
-                        )),
-                )
-                .children((!entry.tags.is_empty()).then_some(tags))
-                .child(block("notes-kb-summary", "Summary", &entry.summary))
-                .child(block(
-                    "notes-kb-verify",
-                    "Verification focus",
-                    &entry.verification_focus,
-                ))
-                .child(block(
-                    "notes-kb-remediation",
-                    "Remediation",
-                    &entry.remediation,
-                ));
-            ui::part("notes-kb-reader")
-                .title("Entry")
-                .body([reader])
-                .build(t)
-        }
-        None => ui::part("notes-kb-reader")
-            .title("Entry")
-            .body([ui::empty_state(
-                cx,
-                "notes-kb-detail-empty",
-                "No entry chosen",
-                Some("Choose an entry to read its checks and remediation."),
-                None,
-            )])
-            .build(t),
-    };
-
-    let split = body_split(
-        app,
-        "notes-kb-split",
-        0.3,
-        size == Size::Compact,
-        body_span(app, cx),
-    )
-    .build(cx, left, right, |s| s.notes.splits.at("notes-kb-split"));
-    col()
-        .key("notes-kb-body")
+    let mut tags = wrap_row().gap(space::XS).align(Align::Center);
+    for tag_val in &entry.tags {
+        tags = tags.child(ui::tag(cx, tag_val.clone(), Tone::Neutral));
+    }
+    let reader = col()
+        .key("notes-kb-detail")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(split)
+        .fade_scroll_y(cx, "notes-kb-detail-scroll", ui::Surface::Island)
+        .pad_xy(tk.inset, tk.block)
+        .gap(tk.block)
+        .child(
+            col()
+                .w_full()
+                .gap(space::XXS)
+                .child(
+                    ui::text::title(t, entry.title.as_str())
+                        .align_self(Align::Start)
+                        .wrap(true)
+                        .max_lines(3),
+                )
+                .child(ui::text::caption(
+                    t,
+                    // "CWE-22" already says its framework.
+                    if entry.id.starts_with(entry.framework.as_str()) {
+                        entry.id.clone()
+                    } else {
+                        format!("{}, {}", entry.id, entry.framework)
+                    },
+                )),
+        )
+        .children((!entry.tags.is_empty()).then_some(tags))
+        .child(block("notes-kb-summary", "Summary", &entry.summary))
+        .child(block(
+            "notes-kb-verify",
+            "Verification focus",
+            &entry.verification_focus,
+        ))
+        .child(block(
+            "notes-kb-remediation",
+            "Remediation",
+            &entry.remediation,
+        ));
+    columns(
+        app,
+        cx,
+        "notes-kb-split",
+        rail(cx, "notes-kb-list", "Entries", rows),
+        |_| reader,
+        |s| s.notes.splits.at("notes-kb-split"),
+    )
 }

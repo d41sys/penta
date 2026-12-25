@@ -318,8 +318,8 @@ const COLS: [Col<'static>; 9] = [
     Col::text("Type", 108.0).drops(1),
     Col::text("Regime", 68.0).drops(5),
     Col::fill("Reference", 120.0).drops(2),
-    Col::text("Received", 100.0).drops(4),
-    Col::text("Due", 156.0),
+    Col::text("Received", 112.0).drops(4),
+    Col::text("Due", 184.0),
     Col::text("Time left", 120.0),
     Col::text("Step", 148.0).drops(3),
     Col::text("Identity", 96.0).drops(6),
@@ -535,14 +535,7 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
         );
     }
     if let Some(e) = &st.error {
-        status = status.child(ui::error_line(
-            cx,
-            "privacy-req-error",
-            e.clone(),
-            move |app: &mut App, _| {
-                app.privacy.requests.error = None;
-            },
-        ));
+        status = status.child(ui::form::error(cx.theme(), "privacy-req-error", e));
     }
 
     let identity = ui::form::inline(
@@ -713,8 +706,7 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
                 .placeholder(hint)
                 .on_change(move |app: &mut App, _, v| set(&mut app.privacy.requests.check, v))
                 .build(cx)
-                .w_full()
-                .max_w(360.0),
+                .w(360.0),
         )
     };
     let method = ui::select("privacy-check-method", "Erasure HTTP method")
@@ -1080,16 +1072,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .primary("Create", |app: &mut App, _| create(app))
         .on_dismiss(|app: &mut App, _| app.privacy.requests.draft = None);
     if let Some(e) = &d.error {
-        dialog = dialog.field(ui::error_line(
-            cx,
-            "privacy-new-error",
-            e.clone(),
-            |app: &mut App, _| {
-                if let Some(d) = app.privacy.requests.draft.as_mut() {
-                    d.error = None;
-                }
-            },
-        ));
+        dialog = dialog.field(ui::form::error(cx.theme(), "privacy-new-error", e));
     }
     dialog.build(cx)
 }

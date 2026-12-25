@@ -1,24 +1,70 @@
-//! The Note pane: a toolbar, then the note's text beside its rendering (Formatted) or alone
-//! (Source).
+//! The Note pane: every note in a rail, and the chosen one's text beside its rendering (Split)
+//! or alone (Source).
 
 use weft::kit::{MenuOption, Tone};
 use weft::{Builtin, Cx, El, col};
 
-use super::store::Attach;
+use super::store::{Attach, Meta, WORKSPACE_PATH};
 use super::{Mode, Panel, State, writer};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::notes::preview_region;
-use ui::{self, Item, Size, Tokens, form, space};
+use ui::{self, Size, form};
 
-const MODES: [&str; 2] = ["Formatted", "Source"];
+const MODES: [&str; 2] = ["Split", "Source"];
 
-pub(super) fn header_actions(_app: &App, cx: &Cx) -> Vec<El<App>> {
-    vec![
-        ui::chrome_button("note-new", "New note", Builtin::Plus)
-            .on_press(|s: &mut App, a| super::new_note(s, a))
-            .build(cx),
-    ]
+/// More (rename, attach, the file, where it opens, delete) and New note.
+pub(super) fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
+    let st = &app.note;
+    let tools = ui::header_tools("note-toolbar");
+    if !st.loaded || st.load_error.is_some() {
+        return tools;
+    }
+    let listed = st.meta().is_some();
+    tools
+        .more(
+            MenuOption::new("Rename…")
+                .icon(Builtin::Pencil)
+                .disabled(!listed)
+                .on_press(|s: &mut App, _| ask_rename(s)),
+        )
+        .more(attach_entry(app).disabled(!listed))
+        .more(MenuOption::separator())
+        .more(
+            MenuOption::new(os::current_os_capabilities().file_manager_label)
+                .icon(Builtin::Folder)
+                .on_press(super::reveal),
+        )
+        .more(
+            MenuOption::new(app.text("note.copy_path"))
+                .icon(Builtin::Copy)
+                .on_press(super::copy_path),
+        )
+        .more(
+            MenuOption::new(app.text("note.open_right"))
+                .checked(app.shell.layout_prefs.note_at_right)
+                .on_press(super::toggle_right),
+        )
+        .more(MenuOption::separator())
+        .more(
+            MenuOption::new("Delete note…")
+                .icon(Builtin::Trash)
+                .danger(true)
+                .disabled(!listed)
+                .on_press(|s: &mut App, _| s.note.panel = Some(Panel::Delete)),
+        )
+        .primary(
+            "note-new",
+            "New note",
+            Some(Builtin::Plus),
+            false,
+            super::new_note,
+        )
+}
+
+fn ask_rename(app: &mut App) {
+    app.note.rename = app.note.meta().map(|m| m.title.clone()).unwrap_or_default();
+    app.note.panel = Some(Panel::Rename);
 }
 
 /// What the writer says about the shown note.
@@ -45,98 +91,110 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     if !st.loaded {
         return ui::loading_state(cx, "note-loading", "Reading notes…");
     }
-    let size = app.pane_size(cx, Pane::Note);
-    let width = app.pane_width(cx, Pane::Note);
+    let split = ui::master_detail(
+        "note-columns",
+        "Resize the note list and the note",
+        &st.splits.get("note-columns"),
+        app.body_box(cx, Pane::Note),
+    );
+    let detail_box = split.layout().second;
+    let columns = split.build(cx, rail(app, cx), editor(app, cx, detail_box), |s| {
+        s.note.splits.at("note-columns")
+    });
+    col()
+        .key("note-pane")
+        .w_full()
+        .h_full()
+        .child(columns)
+        .children(dialogs(app, cx))
+}
+
+/// Every note by title and date, the workspace note first.
+fn rail(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.note;
+    let listed = st.meta().is_some();
+    let head = ui::rail_head(
+        cx,
+        "note-rail-head",
+        &app.text("note.rail_title"),
+        [
+            ui::icon_button(cx, "note-rename-open", "Rename note", Builtin::Pencil)
+                .disabled(!listed)
+                .on_press(|s: &mut App, _| ask_rename(s))
+                .build(cx),
+            ui::icon_button(cx, "note-delete-open", "Delete note", Builtin::Trash)
+                .disabled(!listed)
+                .on_press(|s: &mut App, _| s.note.panel = Some(Panel::Delete))
+                .build(cx),
+        ],
+    );
+    let rows = st.titles().into_iter().enumerate().map(|(i, title)| {
+        let meta = i.checked_sub(1).and_then(|i| st.index.get(i));
+        let path = meta.map_or_else(|| WORKSPACE_PATH.to_string(), Meta::path);
+        let date = st
+            .dates
+            .get(&path)
+            .copied()
+            .or_else(|| meta.and_then(Meta::made_ms))
+            .map(ui::utc_stamp)
+            .unwrap_or_default();
+        let detail = match meta.and_then(|m| m.attach.as_ref()) {
+            Some(a) => format!("{date}, {}", a.words()),
+            None => date,
+        };
+        ui::rail_row(format!("note-row-{i}"), title)
+            .detail(detail)
+            .selected(i == st.active)
+            .on_press(move |s: &mut App, _| s.note.select(i))
+    });
+    col()
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(ui::rail_list(cx, "note-list", "Notes", rows))
+}
+
+/// The shown note: its text beside its rendering, or the text alone.
+fn editor(app: &App, cx: &Cx, size: (f32, f32)) -> El<App> {
+    let st = &app.note;
     let t = cx.theme();
     let (words, tone) = status(st);
     let mode = ui::segmented("note-mode", "Note view", MODES)
         .selected(Some(match st.mode {
-            Mode::Formatted => 0,
+            Mode::Split => 0,
             Mode::Source => 1,
         }))
         .on_select(|s: &mut App, _, i| {
-            s.note.mode = if i == 0 {
-                Mode::Formatted
-            } else {
-                Mode::Source
-            }
+            s.note.mode = if i == 0 { Mode::Split } else { Mode::Source }
         })
-        .fold(size, st.mode_open, |s: &mut App, o| s.note.mode_open = o)
         .build(cx);
-    let mode_w: f32 = if size == Size::Compact {
-        let tk = Tokens::of(t);
-        MODES
-            .iter()
-            .map(|l| ui::text_w(tk.text.label.size, l))
-            .fold(0.0, f32::max)
-            + 2.0 * space::MD
-            + tk.icon
-            + 2.0 * space::XS
-    } else {
-        MODES
-            .iter()
-            .map(|l| ui::text_w(Tokens::of(t).text.label.size, l) + 2.0 * space::MD)
-            .sum::<f32>()
-            + 2.0 * space::XS
-    };
-    let caption = |words: String| {
-        let w = ui::text_w(Tokens::of(t).text.caption.size, &words);
-        Item::new(
-            ui::text::caption(t, words.clone())
-                .tooltip(words)
-                .min_w(0.0),
-            w,
-        )
-    };
-    let mut bar = ui::toolbar("note-toolbar", width).start(Item::new(mode, mode_w));
-    if let Some(meta) = st.meta()
-        && let Some(a) = &meta.attach
-    {
-        bar = bar.end(caption(format!("On {}", a.words())));
-    }
-    bar = bar.end(
-        Item::new(
-            ui::text::caption(t, words)
-                .key("note-status")
-                .color(ui::tool::tone_ink(t, tone))
-                .tabular_nums(),
-            ui::text_w(Tokens::of(t).text.caption.size, "Not saved"),
-        )
-        .fold_info(0, words),
+    let attached = st
+        .meta()
+        .and_then(|m| m.attach.as_ref())
+        .map(|a| format!("On {}", a.words()));
+    let strip = ui::part::title_strip(
+        t,
+        "note-source-strip",
+        Some("Markdown"),
+        attached.as_deref(),
+        Some((words.to_string(), tone)),
+        [mode],
     );
-    if st.meta().is_some() {
-        bar =
-            bar.more(MenuOption::new("Rename…").icon(Builtin::Pencil).on_press(
-                |s: &mut App, _| {
-                    s.note.rename = s.note.meta().map(|m| m.title.clone()).unwrap_or_default();
-                    s.note.panel = Some(Panel::Rename);
-                },
-            ))
-            .more(attach_entry(app));
-        bar = bar.more(
-            MenuOption::new("Delete note…")
-                .icon(Builtin::Trash)
-                .danger(true)
-                .on_press(|s: &mut App, _| s.note.panel = Some(Panel::Delete)),
-        );
-    }
-    let bar = bar.build(app, cx);
-
-    let editor = ui::text_area("note-input", "Note text", st.shown_text().to_string())
+    let area = ui::text_area("note-input", "Note text", st.shown_text().to_string())
         .placeholder("Write in Markdown. It saves as you type.")
         .fill()
         .on_change(|s: &mut App, _, v| writer::edit(s, v))
         .build(cx);
     let source = ui::part("note-source")
-        .title("Markdown")
-        .well(editor)
+        .bar(strip)
+        .well(area)
         .build(t)
         .w_full()
         .grow(1.0)
         .h(0.0);
-    let body = match st.mode {
+    match st.mode {
         Mode::Source => col().w_full().grow(1.0).h(0.0).child(source),
-        Mode::Formatted => {
+        Mode::Split => {
             let preview = ui::part("note-preview")
                 .title("Preview")
                 .body([preview_region(cx, "note-preview-body", &st.md)])
@@ -144,32 +202,20 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                 .w_full()
                 .grow(1.0)
                 .h(0.0);
-            let span = app.body_span(cx, Pane::Note);
             col().w_full().grow(1.0).h(0.0).child(
-                ui::split("note-split", "Resize", &st.splits.get("note-split"), span)
+                ui::split("note-split", "Resize", &st.splits.get("note-split"), size)
                     .initial(0.5)
-                    .stack(size == Size::Compact)
+                    .stack(Size::of(size.0) == Size::Compact)
                     .build(cx, source, preview, |s| s.note.splits.at("note-split")),
             )
         }
-    };
-    col()
-        .key("note-pane")
-        .w_full()
-        .h_full()
-        .child(bar)
-        .child(body)
-        .children(dialogs(app, cx))
+    }
 }
 
 /// "Attach to…": the pane in focus, the request chosen in History, the finding chosen in
 /// Findings, or nothing.
 fn attach_entry(app: &App) -> MenuOption<App> {
-    let focus = app
-        .shell
-        .active_tab()
-        .map(|t| t.focus)
-        .filter(|p| p.kind != Pane::Note);
+    let focus = app.note.from;
     let request = app.history.selected();
     let finding = app.findings.selected_finding().map(str::to_string);
     let mut items = Vec::new();

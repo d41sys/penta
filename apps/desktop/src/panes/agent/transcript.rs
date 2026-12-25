@@ -2,7 +2,8 @@
 //! composer. Tool calls are folded to a line with what they came to; one that waits is
 //! followed by its approval, and an error says what to do and offers one retry.
 
-use weft::kit::Tone;
+use serde_json::Value;
+use weft::kit::{ReasoningCard, ReasoningStep};
 use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use super::acp::{PendingPermissionView, always_allow_permission, respond_permission};
@@ -12,33 +13,49 @@ use super::chats::ChatView;
 use super::composer;
 use super::mentor;
 use super::model::{
-    AgentEntry, AgentTaskState, Backend, ChatId, ChatMode, FinishReason, ToolStatus,
+    AgentEntry, AgentTaskState, Backend, ChatId, ChatMode, FinishReason, PlanStep, ToolStatus,
     result_summary, tool_target,
 };
 use crate::App;
 use ui::{self, Kind, Tokens, space, text};
 
-const EXAMPLE_PROMPTS: [&str; 3] = [
-    "List the in-scope hosts and the endpoints History has seen for each.",
-    "Search History for requests that carry an object id and check them for IDOR between the two roles.",
-    "Review the open findings and propose a proof-of-concept request for each.",
+/// The starters of each empty chat: the names of a label's words and of what it puts in the
+/// composer.
+type Starters = [(&'static str, &'static str); 3];
+
+const EXAMPLE_PROMPTS: Starters = [
+    ("agent.starter.map", "agent.starter.map_prompt"),
+    ("agent.starter.idor", "agent.starter.idor_prompt"),
+    ("agent.starter.proofs", "agent.starter.proofs_prompt"),
 ];
 
-const ASK_PROMPTS: [&str; 3] = [
-    "Which findings are still unverified, and what would verify each?",
-    "Which in-scope hosts have no coverage recorded yet?",
-    "What has History recorded for the login endpoints?",
+const ASK_PROMPTS: Starters = [
+    (
+        "agent.starter.unverified",
+        "agent.starter.unverified_prompt",
+    ),
+    ("agent.starter.coverage", "agent.starter.coverage_prompt"),
+    ("agent.starter.login", "agent.starter.login_prompt"),
 ];
 
-const PLAN_PROMPTS: [&str; 3] = [
-    "Plan a test of the invoice endpoints for IDOR between two roles.",
-    "Plan how to check the login form for account enumeration.",
-    "Plan a review of how the API handles its tokens.",
+const PLAN_PROMPTS: Starters = [
+    ("agent.starter.plan_idor", "agent.starter.plan_idor_prompt"),
+    ("agent.starter.plan_enum", "agent.starter.plan_enum_prompt"),
+    (
+        "agent.starter.plan_tokens",
+        "agent.starter.plan_tokens_prompt",
+    ),
 ];
 
-fn line_and_prompts(app: &App) -> (String, Vec<String>) {
+/// The empty chat's title, its one sentence and its starters.
+fn opening(app: &App) -> (String, String, Vec<(String, String)>) {
     let a = &app.agent.autonomous;
     let setup = a.setup();
+    let owned = |list: &Starters| {
+        list.iter()
+            .map(|(label, prompt)| (app.text(label), app.text(prompt)))
+            .collect()
+    };
     if let Some(Backend::Acp(id)) = &setup.backend {
         let name = app
             .agent
@@ -46,30 +63,50 @@ fn line_and_prompts(app: &App) -> (String, Vec<String>) {
             .acp_agent(id)
             .map_or_else(|| id.clone(), |agent| agent.name.clone());
         return (
-            format!("Work with {name}"),
-            EXAMPLE_PROMPTS.iter().map(|p| (*p).to_string()).collect(),
+            app.format("agent.open.acp_title", &[("name", &name)]),
+            app.text("agent.open.acp"),
+            owned(&EXAMPLE_PROMPTS),
         );
     }
-    let strings = |list: &[&str]| list.iter().map(|p| (*p).to_string()).collect();
-    match setup.mode {
+    let (title, sentence, starters) = match setup.mode {
         ChatMode::Ask => (
-            "Ask about this workspace".to_string(),
-            strings(&ASK_PROMPTS),
+            "agent.open.ask_title",
+            "agent.open.ask",
+            owned(&ASK_PROMPTS),
         ),
-        ChatMode::Plan => ("Plan a test".to_string(), strings(&PLAN_PROMPTS)),
+        ChatMode::Plan => (
+            "agent.open.plan_title",
+            "agent.open.plan",
+            owned(&PLAN_PROMPTS),
+        ),
         ChatMode::Act => (
-            "What should the agent test?".to_string(),
-            strings(&EXAMPLE_PROMPTS),
+            "agent.open.act_title",
+            "agent.open.act",
+            owned(&EXAMPLE_PROMPTS),
         ),
         ChatMode::Mentor => (
-            "Learn what to test and why".to_string(),
-            mentor::example_prompts(&app.agent.mentor.cards),
+            "agent.open.mentor_title",
+            "agent.open.mentor",
+            mentor::example_prompts(&app.agent.mentor.cards)
+                .into_iter()
+                .map(|p| (shortened(&p), p))
+                .collect(),
         ),
+    };
+    (app.text(title), app.text(sentence), starters)
+}
+
+/// A starter's label for a prompt that has none of its own.
+fn shortened(prompt: &str) -> String {
+    if prompt.chars().count() <= 26 {
+        return prompt.to_string();
     }
+    let head: String = prompt.chars().take(25).collect();
+    format!("{}…", head.trim_end())
 }
 
 /// The chat column: the transcript (or the empty chat) over the composer.
-pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+pub fn view(app: &App, cx: &Cx, width: f32, height: f32) -> El<App> {
     let a = &app.agent.autonomous;
     let body = match a.open.as_ref().filter(|c| !c.entries.is_empty()) {
         Some(chat_view) => chat::transcript(
@@ -79,8 +116,16 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             turns(app, cx, width, chat_view),
         ),
         None => {
-            let (line, prompts) = line_and_prompts(app);
-            chat::empty_chat(cx, "agent-empty", width, &line, &prompts, composer::fill)
+            let (title, sentence, starters) = opening(app);
+            chat::empty_chat(
+                cx,
+                "agent-empty",
+                width,
+                &title,
+                &sentence,
+                &starters,
+                composer::fill,
+            )
         }
     };
     app.agent.autonomous.md.sweep();
@@ -90,7 +135,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .child(body)
-        .child(composer::composer(app, cx, width))
+        .child(composer::composer(app, cx, width, height))
 }
 
 fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
@@ -99,7 +144,13 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
     let idle = view.state == AgentTaskState::Idle;
     let last = view.entries.len().saturating_sub(1);
     let mut out = Vec::new();
+    // Calls in a row are one group: close together, apart from the text around them.
+    let mut calls: Vec<El<App>> = Vec::new();
+    let mut waiting = view.state == AgentTaskState::WaitingApproval;
     for (idx, entry) in view.entries.iter().enumerate() {
+        if !matches!(entry, AgentEntry::Tool { .. }) {
+            close_calls(&mut out, &mut calls, idx);
+        }
         match entry {
             AgentEntry::User {
                 at_ms,
@@ -109,7 +160,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
             } => {
                 let mut meta: Vec<String> = Vec::new();
                 if goal.is_some() {
-                    meta.push("Goal".to_string());
+                    meta.push(app.text("agent.goal"));
                 }
                 meta.extend(attached.iter().cloned());
                 out.push(chat::user_turn(
@@ -139,19 +190,27 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     ));
                 }
             }
-            AgentEntry::Thought { at_ms, text: words } => out.push(chat::tool_row(
-                app,
-                cx,
-                chat::ToolRow {
-                    key: format!("agent-thought-{idx}-{at_ms}"),
-                    name: "Thinking",
-                    target: words.lines().next().unwrap_or_default().to_string(),
-                    status: "",
-                    summary: String::new(),
-                    tone: Tone::Neutral,
-                    details: vec![("Thought", words.clone())],
-                },
-            )),
+            AgentEntry::Thought { at_ms, text: words } => {
+                let key = format!("agent-thought-{idx}-{at_ms}");
+                let thinking = idx == last && view.state == AgentTaskState::Running;
+                let toggle_key = key.clone();
+                let mut card = ReasoningCard::new(
+                    key.clone(),
+                    app.text(if thinking {
+                        "agent.thinking"
+                    } else {
+                        "agent.thought"
+                    }),
+                    words.clone(),
+                )
+                .bare(true)
+                .open(chat::is_open(app, &key))
+                .on_toggle(move |app: &mut App, _| chat::toggle(app, &toggle_key));
+                if thinking {
+                    card = card.thinking(app.text("agent.thinking"));
+                }
+                out.push(card.build(cx));
+            }
             AgentEntry::Tool {
                 at_ms,
                 call_id,
@@ -161,36 +220,31 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                 status,
                 result,
             } => {
-                let mut details = Vec::new();
-                if !arguments.is_null() {
-                    details.push((
-                        "Input",
-                        serde_json::to_string_pretty(arguments)
-                            .unwrap_or_else(|_| arguments.to_string()),
-                    ));
-                }
-                if let Some(res) = result {
-                    details.push(("Output", res.clone()));
-                }
-                out.push(chat::tool_row(
+                calls.push(chat::tool_row(
                     app,
                     cx,
                     chat::ToolRow {
                         key: format!("agent-tool-{idx}-{at_ms}"),
                         name,
                         target: tool_target(target, arguments),
-                        status: status.label(),
+                        status: *status,
                         summary: result.as_deref().map(result_summary).unwrap_or_default(),
-                        tone: status.tone(),
-                        details,
+                        details: tool_details(app, arguments, result.as_deref()),
                     },
                 ));
                 if *status == ToolStatus::PendingApproval {
+                    waiting = true;
                     let offer = view.offers.get(call_id);
-                    out.push(approval_row(app, cx, id, idx, call_id, offer));
+                    calls.push(approval_row(app, cx, id, idx, call_id, offer));
                 }
             }
-            AgentEntry::Plan { steps, .. } => out.push(plan_view(cx, idx, steps)),
+            AgentEntry::Plan { steps, .. } => out.push(plan_view(
+                app,
+                cx,
+                idx,
+                steps,
+                view.state == AgentTaskState::Running,
+            )),
             AgentEntry::Notice {
                 at_ms,
                 text: words,
@@ -202,7 +256,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                         cx,
                         &key,
                         words,
-                        retry_for(cx, idle && idx == last, id),
+                        retry_for(app, cx, idle && idx == last, id),
                     ));
                 } else {
                     out.push(chat::notice(cx, &key, words));
@@ -223,8 +277,8 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     FinishReason::Error => out.push(chat::error_turn(
                         cx,
                         &key,
-                        &words,
-                        retry_for(cx, idle && idx == last, id),
+                        if detail.is_empty() { &words } else { detail },
+                        retry_for(app, cx, idle && idx == last, id),
                     )),
                     FinishReason::Answered => {}
                     _ => out.push(chat::notice(cx, &key, &words)),
@@ -232,6 +286,7 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
             }
         }
     }
+    close_calls(&mut out, &mut calls, view.entries.len());
     if !view.stream_text.is_empty() {
         out.push(chat::assistant_turn(
             cx,
@@ -242,63 +297,121 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
     }
     let acp = &app.agent.acp;
     if acp.chat_id == Some(id) {
+        waiting |= !acp.permissions.is_empty();
         for perm in &acp.permissions {
             out.push(permission_view(cx, perm));
         }
     }
-    match view.state {
-        AgentTaskState::Running if view.stream_text.is_empty() => {
-            out.push(chat::status_line(cx, "agent-working", "Working…"));
-        }
-        AgentTaskState::WaitingApproval => {
-            out.push(chat::status_line(
-                cx,
-                "agent-waiting",
-                "Waiting for your approval",
-            ));
-        }
-        _ => {}
+    if waiting {
+        out.push(chat::status_line(
+            cx,
+            "agent-waiting",
+            &app.text("agent.waiting"),
+            false,
+        ));
+    } else if view.state == AgentTaskState::Running && view.stream_text.is_empty() {
+        out.push(chat::status_line(
+            cx,
+            "agent-working",
+            &app.text("agent.working"),
+            true,
+        ));
     }
     out
 }
 
-fn retry_for(cx: &Cx, offer: bool, id: ChatId) -> Option<El<App>> {
-    offer.then(|| chat::retry_button(cx, "agent-retry", move |app| retry_last(app, id)))
+/// Puts the calls gathered so far into the transcript as one group.
+fn close_calls(out: &mut Vec<El<App>>, calls: &mut Vec<El<App>>, before: usize) {
+    if calls.is_empty() {
+        return;
+    }
+    out.push(
+        col()
+            .key(format!("agent-calls-{before}"))
+            .w_full()
+            .gap(space::XXS)
+            .children(calls.drain(..)),
+    );
 }
 
-fn plan_view(cx: &Cx, idx: usize, steps: &[super::model::PlanStep]) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let mut list = col()
-        .key(format!("agent-plan-{idx}"))
-        .w_full()
-        .gap(space::XS)
-        .child(text::caption(t, "Plan"));
-    for step in steps {
-        list = list.child(
-            row()
-                .w_full()
-                .gap(space::SM)
-                .align(Align::Start)
-                .child(
-                    weft::icon(if step.done {
-                        Builtin::CircleCheck
-                    } else {
-                        Builtin::Circle
-                    })
-                    .size(tk.icon)
-                    .color(if step.done {
-                        t.colors.success
-                    } else {
-                        t.colors.text_muted
-                    })
-                    .el()
-                    .shrink(0.0),
-                )
-                .child(text::body(t, step.content.clone()).grow(1.0).min_w(0.0)),
-        );
+fn retry_for(app: &App, cx: &Cx, offer: bool, id: ChatId) -> Option<El<App>> {
+    offer.then(|| {
+        chat::retry_button(
+            cx,
+            "agent-retry",
+            &app.text("agent.try_again"),
+            move |app| retry_last(app, id),
+        )
+    })
+}
+
+/// A call's blocks: the command or the change it makes where its input names one, else its
+/// input, then its output.
+fn tool_details(app: &App, arguments: &Value, result: Option<&str>) -> Vec<chat::Detail> {
+    let block = |label: String, lang, body| chat::Detail { label, lang, body };
+    let named = |names: [&str; 2]| {
+        names
+            .iter()
+            .find_map(|n| arguments.get(n).and_then(Value::as_str))
+    };
+    let mut out = Vec::new();
+    if let Some(command) = arguments.get("command").and_then(Value::as_str) {
+        out.push(block(app.text("agent.command"), "sh", command.to_string()));
+    } else if let (Some(old), Some(new)) = (
+        named(["old_string", "old_text"]),
+        named(["new_string", "new_text"]),
+    ) {
+        let mut diff = String::with_capacity(old.len() + new.len() + 64);
+        for (sign, side) in [('-', old), ('+', new)] {
+            for line in side.lines() {
+                diff.push(sign);
+                diff.push_str(line);
+                diff.push('\n');
+            }
+        }
+        let label = match named(["file_path", "path"]) {
+            Some(path) => app.format("agent.change_to", &[("path", &path)]),
+            None => app.text("agent.change"),
+        };
+        out.push(block(label, "diff", diff));
+    } else if !arguments.is_null() {
+        out.push(block(
+            app.text("agent.input"),
+            "",
+            serde_json::to_string_pretty(arguments).unwrap_or_else(|_| arguments.to_string()),
+        ));
     }
-    list
+    if let Some(res) = result {
+        out.push(block(app.text("agent.output"), "", res.to_string()));
+    }
+    out
+}
+
+/// An agent's plan: its steps on one rail, open until folded.
+fn plan_view(app: &App, cx: &Cx, idx: usize, steps: &[PlanStep], running: bool) -> El<App> {
+    let key = format!("agent-plan-{idx}");
+    let folded = format!("{key}-folded");
+    let done = steps.iter().filter(|s| s.done).count();
+    let active = running
+        .then(|| steps.iter().position(|s| !s.done))
+        .flatten();
+    let rail = steps.iter().enumerate().map(|(i, step)| {
+        if step.done {
+            ReasoningStep::done(step.content.clone())
+        } else if active == Some(i) {
+            ReasoningStep::active(step.content.clone())
+        } else {
+            ReasoningStep::pending(step.content.clone())
+        }
+    });
+    let total = steps.len();
+    let title = app.format("agent.plan_done", &[("done", &done), ("total", &total)]);
+    ReasoningCard::new(key, title, "")
+        .steps(rail)
+        .bare(true)
+        .open(!chat::is_open(app, &folded))
+        .on_toggle(move |app: &mut App, _| chat::toggle(app, &folded))
+        .build(cx)
 }
 
 /// What "Always allow" covers, in the words shown under the buttons.

@@ -34,7 +34,7 @@ use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message};
-use ui::{self, Size, Tokens, color, space};
+use ui::{self, Size, color};
 
 use actions::{asset_message, open_menu};
 use model::{
@@ -364,6 +364,44 @@ impl State {
         self.exploration_view.legend = self.legend_open;
     }
 
+    /// The groups of node the graph on screen holds, each with whether the filter shows it.
+    fn legend_groups(&self) -> Vec<(usize, bool)> {
+        let exploration = self.tab == GraphTab::ExplorationGraph;
+        let mut held = [false; 7];
+        if exploration {
+            for n in &self.exploration.nodes {
+                held[model::exploration_group(n.kind)] = true;
+            }
+        } else {
+            for n in &self.asset.nodes {
+                held[model::asset_group(n.kind)] = true;
+            }
+        }
+        let shown: &[bool] = if exploration {
+            &self.exploration_kinds
+        } else {
+            &self.asset_groups
+        };
+        shown
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| held[i])
+            .map(|(i, &on)| (i, on))
+            .collect()
+    }
+
+    /// Hides or shows group `i` of the canvas on screen.
+    fn toggle_group(&mut self, i: usize) {
+        let slot = if self.tab == GraphTab::ExplorationGraph {
+            self.exploration_kinds.get_mut(i)
+        } else {
+            self.asset_groups.get_mut(i)
+        };
+        if let Some(on) = slot {
+            *on = !*on;
+        }
+    }
+
     /// How many filter groups hide something on the current canvas.
     fn active_filters(&self) -> usize {
         match self.tab {
@@ -508,9 +546,9 @@ fn group_color(t: &weft::Theme, g: &Group) -> weft::Color {
 fn marker(t: &weft::Theme, g: &Group) -> El<App> {
     let c = group_color(t, g);
     let mark = match g.shape {
-        Shape::Square => el().size(10.0, 10.0).radius(2.0).fill(c),
+        Shape::Square => el().size(10.0, 10.0).fill(c),
         Shape::Circle => el().size(10.0, 10.0).radius(5.0).fill(c),
-        Shape::Diamond => el().size(8.0, 8.0).radius(1.0).fill(c).rotate(45.0),
+        Shape::Diamond => el().size(8.0, 8.0).fill(c).rotate(45.0),
     };
     el().size(12.0, 12.0).shrink(0.0).center().child(mark)
 }
@@ -539,15 +577,18 @@ pub fn select_section(app: &mut App, index: usize) {
     rebuild(app);
 }
 
-/// The island header's actions (`panes::header_actions`): Refresh.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    vec![
-        ui::chrome_button("graph-refresh", "Refresh", weft::Builtin::Refresh)
-            .disabled(app.graph.loading)
-            .on_press(|app: &mut App, _| refresh(app))
-            .build(cx)
-            .tooltip("Refresh"),
-    ]
+/// The island header's tools (`panes::header_actions`), for the tab on screen.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    match app.graph.tab {
+        GraphTab::AssetGraph | GraphTab::ExplorationGraph => graphs::header_tools(app, cx),
+        GraphTab::Hypotheses | GraphTab::Ingest => ui::header_tools("graph-toolbar").tool(
+            "graph-refresh",
+            "Refresh",
+            weft::Builtin::Refresh,
+            app.graph.loading,
+            |app: &mut App, _| refresh(app),
+        ),
+    }
 }
 
 /// Escape shuts the side part (focus then goes to the canvas, see [`actions::close_side`]); Cmd with + − 0 zoom the canvas wherever the focus is in the pane.
@@ -573,10 +614,10 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let size = Size::of(width);
     let view = graphs::canvas_box(app, cx, size);
     let body = match app.graph.tab {
-        GraphTab::AssetGraph => graphs::asset_graph_view(app, cx, size, width, view),
-        GraphTab::ExplorationGraph => graphs::exploration_graph_view(app, cx, size, width, view),
-        GraphTab::Hypotheses => hypotheses::view(app, cx, size, width),
-        GraphTab::Ingest => ingest::view(app, cx, size, width),
+        GraphTab::AssetGraph => graphs::asset_graph_view(app, cx, size, view),
+        GraphTab::ExplorationGraph => graphs::exploration_graph_view(app, cx, size, view),
+        GraphTab::Hypotheses => hypotheses::view(app, cx),
+        GraphTab::Ingest => ingest::view(app, cx, width),
     };
     // The message menu exists only while a node's menu is open: a right click anywhere else
     // (the empty canvas, a node with no request) opens nothing.
@@ -601,15 +642,4 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .h_full()
         .on_key_with(pane_keys(view))
         .child(body)
-}
-
-/// The height of a part's title strip.
-fn strip_h(tk: &Tokens) -> f32 {
-    tk.control_h + 2.0 * space::XS
-}
-
-/// The width of a quiet button with `label`.
-fn button_w(t: &weft::Theme, label: &str) -> f32 {
-    let tk = Tokens::of(t);
-    ui::text_w(tk.text.label.size, label) + 2.0 * space::MD + space::XS
 }

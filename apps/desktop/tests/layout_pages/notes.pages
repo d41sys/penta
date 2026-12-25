@@ -56,7 +56,7 @@ settle
 == package-off
 press notes-package-enable-web-kit
 tick 500
-expect notes-package-skill-off-xss-sweep w > 0
+expect-missing notes-skill-item-xss-sweep
 settle
 
 == package-remove-confirm
@@ -67,6 +67,8 @@ settle
 
 == skill-blocked
 key Escape
+tick 100
+press notes-skill-create
 tick 100
 focus notes-skill-new-id:input
 type recon

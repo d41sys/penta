@@ -494,6 +494,10 @@ fn lang_item(cx: &Cx, lang: Lang) -> Item<App> {
     .on_select(|app: &mut App, _, i| {
         if let Some(l) = LANGS.get(i) {
             let st = &mut app.blue_crypto.detection;
+            if st.lang != l.1 {
+                // A report belongs to the rule it ran.
+                st.subset_report = None;
+            }
             st.lang = l.1;
             st.error = None;
         }

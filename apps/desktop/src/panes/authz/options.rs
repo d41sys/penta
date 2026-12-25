@@ -1,11 +1,10 @@
 //! Options: the Vault roles requests can be replayed as, and how a replay is judged. A
 //! form-like page of groups in the centred column, under the same Save bar as Identities.
 
-use weft::kit::{Banner, Tone};
 use weft::{Cx, El, col};
 
 use super::identities::{problem, save_bar};
-use super::{AuthzForm, FormField, OpenMenu, VAULT_ROLES, store_vault_secret};
+use super::{AuthzForm, FormField, OpenMenu, VAULT_ROLE_NAMES, VAULT_ROLES, store_vault_secret};
 use crate::App;
 use ui::{self, FadeScroll, Kind, Size, Tokens, space};
 
@@ -48,11 +47,11 @@ fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     let s = &app.authz;
     let mut roles =
         ui::option_list("authz-vault-roles", "Replay as").two_columns(size == Size::Wide);
-    for role_name in VAULT_ROLES {
+    for (role_name, shown) in VAULT_ROLES.into_iter().zip(VAULT_ROLE_NAMES) {
         let stored = s.stored_roles.iter().any(|r| r == role_name);
         roles = roles.option(
             format!("authz-vault-role-{role_name}"),
-            role_name,
+            shown,
             if stored {
                 "A secret is stored."
             } else {
@@ -76,7 +75,7 @@ fn vault_section(app: &App, cx: &Cx, size: Size) -> El<App> {
 
     let [role, header, secret, button] = [
         ui::select("authz-vault-store-role", "Vault role")
-            .options(VAULT_ROLES)
+            .options(VAULT_ROLE_NAMES)
             .selected(Some(s.vault_role_idx))
             .open(s.open_menu == Some(OpenMenu::VaultRole))
             .on_open(|app: &mut App, open| {
@@ -184,12 +183,7 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
     if s.form.include_unsafe_methods {
         rows.push(
             col().w_full().pad_xy(0.0, tk.block).child(
-                Banner::callout(
-                    "authz-unsafe-warning",
-                    Tone::Warning,
-                    "As other users these requests can create, change or delete data on the target.",
-                )
-                .build(cx),
+                ui::form::warning(cx.theme(), "authz-unsafe-warning", "As other users these requests can create, change or delete data on the target."),
             ),
         );
     }
@@ -199,9 +193,7 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             "authz-similarity-field",
             size,
             "Similarity",
-            similarity_problem.unwrap_or(
-                "From 0 to 1: a replay at least this like the original counts as bypassed.",
-            ),
+            "From 0 to 1: a replay at least this like the original counts as bypassed.",
             ui::field(
                 cx,
                 "authz-similarity",
@@ -216,6 +208,15 @@ fn detection_section(app: &App, cx: &Cx, size: Size) -> El<App> {
             .build(cx)
             .w(96.0),
         ),
+    ]);
+    if let Some(problem) = similarity_problem {
+        rows.push(ui::form::error(
+            cx.theme(),
+            "authz-similarity-error",
+            problem,
+        ));
+    }
+    rows.extend([
         ui::form::row(
             cx,
             "authz-host-filter-field",

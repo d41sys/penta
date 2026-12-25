@@ -35,7 +35,7 @@ tick 100
 press intruder-mode:list:2
 tick 100
 settle
-press intruder-tabs:1
+press intruder-node-payloads
 tick 100
 focus intruder-payload-list-0:area
 select-all
@@ -52,14 +52,14 @@ type two
 tick 100
 settle
 
-press intruder-tabs:0
 press intruder-start
 tick 1000
 settle
-press intruder-tabs:3
+press intruder-tabs:1
 tick 100
 settle
-expect intruder-results-count label = 3 of 3
+expect intruder-row-2 w > 0
+expect-missing intruder-row-3
 
 press intruder-row-1
 tick 300

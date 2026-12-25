@@ -45,7 +45,7 @@ use crate::shell::browser::BrowserView;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
 use settings_ui::page::{self, Group};
-use ui::{self, FadeScroll, Size, Tokens, space, text};
+use ui::{self, FadeScroll, Kind, Size, Tokens, space, text};
 
 /// Whether structured app logs are also appended to the workspace log file.
 pub fn logs_write_to_file(app: &App) -> bool {
@@ -82,8 +82,6 @@ pub fn active_host_label(app: &App) -> String {
 const PANEL_W: f32 = 1040.0;
 const PANEL_H: f32 = 720.0;
 const PANEL_MARGIN: f32 = 32.0;
-/// The nav down the panel's side.
-const NAV_W: f32 = 220.0;
 /// Below this width the nav folds into a select above the section.
 const FOLD_W: f32 = 640.0;
 /// The widest a section's rows run: past it a row's control is too far from its name to read
@@ -357,6 +355,8 @@ pub struct State {
     query: String,
     /// The section select of a folded nav.
     nav_open: bool,
+    /// The nav's share of the panel, as last dragged.
+    split: ui::SplitState,
     /// The listener and CA.
     proxy: Option<ProxyPage>,
     /// Why the proxy settings could not be read.
@@ -429,7 +429,7 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .size(panel_w)
         .initial_focus("settings-search:input")
         .on_dismiss(|s: &mut App, _| close(s))
-        .child(el().key("settings-body").w(w).h(h).child(frame(app, cx, w)))
+        .child(el().key("settings-body").w(w).h(h).child(frame(app, cx, (w, h))))
         .build(cx)
         .into_iter()
         .collect()
@@ -534,29 +534,32 @@ fn change(app: &mut App, act: &mut Act, edit: impl FnOnce(&mut Appearance)) {
 
 // ---- The frame ----------------------------------------------------------------------------
 
-/// The section column's width class in a frame `w` wide, once the inset each side of the rows
-/// is taken off.
-fn section_size(w: f32, inset: f32) -> Size {
-    let room = if w < FOLD_W { w } else { w - NAV_W - 1.0 };
+/// The width class of a section column in `room`, once the inset each side of the rows is taken
+/// off.
+fn section_size(room: f32, inset: f32) -> Size {
     Size::of(room.min(PAGE_MAX_W + 2.0 * inset) - 2.0 * inset)
 }
 
 /// The settings file's place in the head: a press shows it in the file manager. Nothing when
 /// the settings are kept in memory only.
-fn file_button(app: &App, cx: &Cx) -> Option<El<App>> {
+fn file_button(app: &App, cx: &Cx, folded: bool) -> Option<El<App>> {
     let path = app.settings.path()?.to_path_buf();
-    Some(
-        ui::chrome_button(
-            "settings-file",
-            cx.text("settings.show_settings_json_your_settings"),
-            Builtin::File.icon(),
-        )
-        .on_press(move |s: &mut App, a: &mut Act| {
-            s.settings.ensure_on_disk();
-            a.reveal_in_file_manager(path.clone());
-        })
-        .build(cx),
-    )
+    let words = cx.text("settings.show_settings_json");
+    let open = move |s: &mut App, a: &mut Act| {
+        s.settings.ensure_on_disk();
+        a.reveal_in_file_manager(path.clone());
+    };
+    // In a narrow panel the room goes to the search.
+    Some(if folded {
+        ui::icon_button(cx, "settings-file", words, Builtin::File)
+            .on_press(open)
+            .build(cx)
+    } else {
+        ui::button(cx, "settings-file", words, Kind::Ghost)
+            .icon(Builtin::File.icon())
+            .on_press(open)
+            .build(cx)
+    })
 }
 
 /// Why the settings file does not read, above the section while it does not.
@@ -585,11 +588,21 @@ fn file_problem(app: &App, cx: &Cx) -> Option<El<App>> {
     )
 }
 
-/// The nav and the section, in a frame `w` wide.
-fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
+/// The nav and the section, in a frame of `area`.
+fn frame(app: &App, cx: &Cx, area: (f32, f32)) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let size = section_size(w, tk.inset);
+    let folded = area.0 < FOLD_W;
+    let split = (!folded).then(|| {
+        ui::master_detail(
+            "settings-split",
+            cx.text("settings.settings_sections"),
+            &app.scope.split,
+            area,
+        )
+    });
+    let room = split.as_ref().map_or(area.0, |s| s.layout().second.0);
+    let size = section_size(room, tk.inset);
     let found = results(app, cx, size);
     let section = if app.scope.searching() {
         shown_in(&found, app.scope.section)
@@ -597,7 +610,6 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         Some(app.scope.section)
     };
     let counts: Vec<(Section, usize)> = found.iter().map(|(s, g)| (*s, page::count(g))).collect();
-    let folded = w < FOLD_W;
     // Folded, the section select stands where the title would, naming the same section.
     let lead = if folded {
         section_select(app, cx)
@@ -623,8 +635,9 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .gap(tk.gap)
         .align(Align::Center)
         .child(lead)
-        .child(el().grow(1.0))
-        .children(file_button(app, cx));
+        .children((!folded).then(|| el().grow(1.0)))
+        .children(folded.then(|| search(app, cx).grow(1.0).w(0.0).min_w(0.0)))
+        .children(file_button(app, cx, folded));
     let body = match section {
         Some(section) => {
             let groups = if app.scope.searching() {
@@ -654,7 +667,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .min_h(0.0)
-        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Well)
+        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Island)
         .align(Align::Center)
         .pad_edges(Edges {
             top: 0.0,
@@ -669,11 +682,8 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .w(0.0)
         .min_w(0.0)
         .h_full()
-        // The page is a column of a readable width in the middle of the pane's room, in a
-        // well: the nav stands on the panel and the page is the dark step under it.
+        // The page is a column of a readable width in the middle of the detail's room.
         .align(Align::Center)
-        .radius(tk.radius.control)
-        .fill(ui::color::well(t))
         .child(head)
         .children(file_problem(app, cx))
         .child(scroll);
@@ -688,19 +698,18 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         Section::ALL.to_vec()
     };
     let shown = section;
-    let frame = if folded {
-        col()
+    let frame = match split {
+        None => col()
             .key("settings-frame")
             .w_full()
             .h_full()
-            .child(content.w_full().h(0.0).grow(1.0))
-    } else {
-        row()
-            .key("settings-frame")
-            .w_full()
-            .h_full()
-            .child(nav(app, cx, &counts))
-            .child(content)
+            .child(content.w_full().h(0.0).grow(1.0)),
+        Some(split) => el().key("settings-frame").w_full().h_full().child(split.build(
+            cx,
+            nav(app, cx, &counts),
+            content.w_full().h(0.0).grow(1.0),
+            |s: &mut App| &mut s.scope.split,
+        )),
     };
     frame.on_key(move |s: &mut App, ev: &KeyEvent| {
         if !ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || listed.is_empty() {
@@ -728,66 +737,30 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
 /// A row of the nav: an icon and a name, `trail` at its end.
 fn nav_row(
     cx: &Cx,
-    key: String,
     glyph: Icon,
-    name: &str,
+    section: Section,
     trail: Option<&str>,
     active: bool,
-    section: Section,
-) -> El<App> {
+) -> ui::RailRow<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let ink = if active {
-        t.colors.text_strong
-    } else {
-        t.colors.text_muted
-    };
-    let mut r = row()
-        .key(key)
-        .role(Role::Link)
-        .label(name)
+    let row = ui::rail_row(format!("settings-nav-{}", section.id()), cx.text(section.label()))
+        .lead(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
         .selected(active)
-        .focusable()
-        .focus_ring(t.colors.focus_ring)
-        .w_full()
-        .h(tk.control_h)
-        .pad_xy(space::SM, 0.0)
-        .radius(tk.radius.control)
-        .gap(space::SM)
-        .align(Align::Center)
-        .hover_fill(ui::color::hover(t))
-        .on_press(move |s: &mut App| select_section(s, section))
-        .child(icon(glyph).size(tk.icon).color(ink).el())
-        .child(
-            text::body(t, name)
-                .color(ink)
-                .tooltip(name)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .children(trail.map(|words| text::caption(t, words).max_lines(1).shrink(0.0)));
-    if active {
-        r = r.fill(ui::color::selection(t));
+        .on_press(move |s: &mut App, _| select_section(s, section));
+    match trail {
+        Some(words) => row.trail(text::caption(t, words).max_lines(1).shrink(0.0)),
+        None => row,
     }
-    r
 }
 
-/// The nav: the search, then the sections; while a search is typed, the sections that hold
-/// rows it finds, each with how many.
-fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.scope;
-    let current = if s.searching() {
-        shown_in_counts(counts, s.section)
-    } else {
-        Some(s.section)
-    };
-    let search = ui::field(
+/// The search over the sections' rows.
+fn search(app: &App, cx: &Cx) -> El<App> {
+    ui::field(
         cx,
         "settings-search",
         cx.text("settings.search_settings"),
-        s.query.clone(),
+        app.scope.query.clone(),
     )
     .placeholder(cx.text("settings.search_settings"))
     .on_change(|s: &mut App, _, v| {
@@ -795,63 +768,59 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
         load(s);
     })
     .build(cx)
-    .w_full();
-    let mut list = col()
+}
+
+/// The nav: the search, then the sections; while a search is typed, the sections that hold
+/// rows it finds, each with how many.
+fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let s = &app.scope;
+    let current = if s.searching() {
+        shown_in_counts(counts, s.section)
+    } else {
+        Some(s.section)
+    };
+    let rows: Vec<ui::RailRow<App>> = if s.searching() {
+        counts
+            .iter()
+            .map(|(section, n)| {
+                let n = n.to_string();
+                nav_row(cx, section.icon(), *section, Some(&n), current == Some(*section))
+            })
+            .collect()
+    } else {
+        Section::ALL
+            .into_iter()
+            .map(|section| {
+                // A section the settings file changes says so.
+                let edited = section.edited(&app.settings);
+                nav_row(
+                    cx,
+                    section.icon(),
+                    section,
+                    edited.then_some(cx.text("settings.edited")),
+                    current == Some(section),
+                )
+            })
+            .collect()
+    };
+    col()
         .key("settings-nav")
         .role(Role::Navigation)
         .label(cx.text("settings.settings_sections"))
-        .w(NAV_W)
+        .w_full()
         .h_full()
-        .shrink(0.0)
-        .pad_xy(space::SM, tk.inset)
-        .gap(space::XXS)
-        // Up and Down move through the search and the sections.
-        .arrow_nav(Nav::Vertical)
-        .child(el().w_full().pad_xy(space::SM, 0.0).child(search))
-        .child(el().h(tk.block - space::XXS));
-    if !s.searching() {
-        for section in Section::ALL {
-            // A section the settings file changes says so.
-            let edited = section.edited(&app.settings);
-            list = list.child(nav_row(
-                cx,
-                format!("settings-nav-{}", section.id()),
-                section.icon(),
-                cx.text(section.label()),
-                edited.then_some(cx.text("settings.edited")),
-                current == Some(section),
-                section,
-            ));
-        }
-        return list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well);
-    }
-    if counts.is_empty() {
-        return list.child(
-            el().w_full().pad_xy(space::SM, 0.0).child(
-                text::label(
-                    t,
-                    cx.format(
-                        "settings.no_settings_match_2",
-                        &[("trim", &(s.query.trim()))],
-                    ),
-                )
-                .key("settings-search-none")
-                .max_lines(3),
-            ),
-        );
-    }
-    for (section, n) in counts {
-        list = list.child(nav_row(
+        .child(
+            el().w_full()
+                .pad_xy(space::SM, tk.block)
+                .child(search(app, cx).w_full()),
+        )
+        .child(ui::rail_list(
             cx,
-            format!("settings-nav-{}", section.id()),
-            section.icon(),
-            cx.text(section.label()),
-            Some(&n.to_string()),
-            current == Some(*section),
-            *section,
-        ));
-    }
-    list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well)
+            "settings-nav-list",
+            cx.text("settings.settings_sections"),
+            rows,
+        ))
 }
 
 /// [`shown_in`] over the counts the nav was given.
@@ -1016,7 +985,7 @@ mod tests {
                 "and fills it: {frame:?} in {panel:?}"
             );
             let nav = rt.rect_of("settings-nav").unwrap();
-            assert_eq!(nav.w, super::NAV_W);
+            assert!((nav.w - 280.0).abs() <= 1.0, "the shared rail: {nav:?}");
             assert!(rt.rect_of("settings-nav-advanced").is_some());
             let group = rt.rect_of("settings-appearance").expect("the section");
             assert!(
@@ -1059,7 +1028,6 @@ mod tests {
         search(&mut rt, "gpu");
         assert_eq!(rt.state().scope.section, Section::Appearance);
         assert!(rt.rect_of("settings-nav-appearance").is_some());
-        assert!(rt.rect_of("settings-appearance-part-0").is_some());
     }
 
     #[test]
@@ -1161,7 +1129,6 @@ mod tests {
         );
 
         search(&mut rt, "plaid");
-        assert!(rt.rect_of("settings-search-none").is_some());
         assert!(rt.rect_of("settings-search-empty").is_some());
         search(&mut rt, "  ");
         assert!(
@@ -1282,7 +1249,10 @@ mod tests {
     #[test]
     fn the_lines_look_takes_the_gaps_and_corners_away() {
         let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.look.parts = ui::Parts::Surfaces);
+        appearance(&mut rt, |a| {
+            a.look.parts = ui::Parts::Surfaces;
+            a.look.corners = CornerStyle::Round;
+        });
         let islands = rt.rect_of(ISLAND).unwrap();
         assert!(radius(&mut rt, ISLAND) > 0.0);
         appearance(&mut rt, |a| a.look.parts = ui::Parts::Lines);
@@ -1404,8 +1374,9 @@ mod tests {
         appearance(&mut rt, |a| a.pane_headers = PaneHeaders::WhenSplit);
         assert!(rt.rect_of(bar).is_some(), "two panes: the headers stay");
         appearance(&mut rt, |a| a.pane_headers = PaneHeaders::Never);
-        assert!(rt.rect_of(bar).is_none());
+        // The name and the close go; a pane with tools keeps a slim bar so they stay in reach.
         assert!(rt.rect_of(close).is_none());
+        assert!(rt.rect_of(bar).is_some(), "Comparer's tools are in its bar");
     }
 
     #[test]

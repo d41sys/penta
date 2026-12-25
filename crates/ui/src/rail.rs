@@ -219,7 +219,9 @@ impl<S: 'static> RailRow<S> {
         self
     }
 
-    fn build(self, cx: &Cx) -> El<S> {
+    /// The row alone, for a rail that builds only the rows in sight; [`rail_list`] does it for
+    /// a rail that holds them all.
+    pub fn build(self, cx: &Cx) -> El<S> {
         let t = cx.theme();
         let tk = Tokens::of(t);
         let mut name = text::body(t, self.name.as_str())

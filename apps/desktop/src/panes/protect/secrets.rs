@@ -21,7 +21,10 @@ pub(super) fn scan_for_secrets(app: &mut App) {
     app.protect.secrets_view = SecretsView::Findings;
     app.toast(
         if n == 0 { Tone::Success } else { Tone::Warning },
-        format!("Secret scan complete: {n} hit(s)."),
+        format!(
+            "Secret scan complete: {}.",
+            ui::count_label(n, "finding", "findings")
+        ),
     );
 }
 
@@ -32,7 +35,10 @@ pub(super) fn redact_for_export(app: &mut App) {
     app.protect.redacted_count = count;
     app.toast(
         Tone::Success,
-        format!("Redacted {count} secret/PII span(s) for export."),
+        format!(
+            "Redacted {} for export.",
+            ui::count_label(count, "secret or PII span", "secret or PII spans")
+        ),
     );
 }
 

@@ -338,7 +338,7 @@ fn progress(app: &App, cx: &Cx) -> Option<El<App>> {
     let frac = if run.total == 0 {
         0.0_f64
     } else {
-        run.done as f64 / run.total as f64
+        run.tested as f64 / run.total as f64
     };
     let (state, tone) = match run.state {
         AuthzRunState::Running => ("checking", Tone::Neutral),
@@ -346,6 +346,8 @@ fn progress(app: &App, cx: &Cx) -> Option<El<App>> {
         AuthzRunState::Finished => ("finished", Tone::Success),
         AuthzRunState::Stopped => ("stopped", Tone::Warning),
     };
+    // With nothing replayed a tinted track reads as a full bar.
+    let bar_tone = if run.tested == 0 { Tone::Neutral } else { tone };
     let words = format!(
         "Run {} {state}: {} of {} replayed",
         run.id, run.tested, run.total
@@ -363,7 +365,7 @@ fn progress(app: &App, cx: &Cx) -> Option<El<App>> {
                 ProgressBar::new("authz-progress", "Run progress")
                     .value(Some(frac))
                     .value_text(format!("{}%", (frac * 100.0).round() as u32))
-                    .tone(tone)
+                    .tone(bar_tone)
                     .build(cx)
                     .w(0.0)
                     .grow(1.0),
@@ -502,7 +504,11 @@ fn results_part(
     ];
     let identity_cols: Vec<grid::Col> = columns
         .iter()
-        .map(|name| grid::Col::text(name, 140.0))
+        .map(|name| {
+            // Wide enough for the identity's name, up to a point.
+            let words = ui::text_w(Tokens::of(cx.theme()).text.body.size, name);
+            grid::Col::text(name, (words + 64.0).clamp(140.0, 260.0))
+        })
         .collect();
     let identities = grid::Table::new(&ink, &identity_cols);
     // The request takes what the identity columns leave while they all fit beside at least a

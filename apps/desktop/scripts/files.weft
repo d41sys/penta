@@ -20,7 +20,7 @@ expect files-panel w > 100
 # A new file opens in a File tab, read-only until Edit is on
 press files-options
 tick 100
-press files-new
+press files-options:menu:0
 tick 100
 focus files-new-name:input
 type field-notes.md

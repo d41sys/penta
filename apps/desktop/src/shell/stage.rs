@@ -679,7 +679,7 @@ fn subtab_strip(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<El<App>> {
     ))
 }
 
-/// The six-dot handle a pane is dragged by: a pill on the middle of the island's top edge
+/// The six-dot handle a pane is dragged by: a tab on the middle of the island's top edge
 /// (`.tn-grip`). It is drawn over the header, so it is only there while the pointer is on
 /// the island or the pane is held.
 fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
@@ -695,7 +695,7 @@ fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
         .left(((island_w - GRIP_W) / 2.0).max(0.0))
         .w(GRIP_W)
         .h(GRIP_H)
-        .radius(GRIP_H / 2.0)
+        .radius(Tokens::of(t).radius.control)
         .fill(ui::color::surface(t))
         .hover_fill(ui::color::hover(t))
         .align(Align::Center)
@@ -1195,7 +1195,7 @@ fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
     let t = cx.theme();
     let size = gutter_of(app);
     let flush = app.shell.appearance.flush();
-    let mut pill = el().radius(1.0).fill(t.colors.accent);
+    let mut pill = el().fill(t.colors.accent);
     pill = match axis {
         Axis::Right => pill.w(space::XXS).h(space::XXL),
         Axis::Down => pill.w(space::XXL).h(space::XXS),

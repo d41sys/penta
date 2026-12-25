@@ -703,7 +703,7 @@ mod tests {
     fn a_typed_name_opens_the_hidden_member_of_a_group() {
         for (typed, cell, pane) in [
             ("websockets", "proxy", Pane::WebSockets),
-            ("Site Map", "target", Pane::SiteMap),
+            ("Site map", "target", Pane::SiteMap),
             ("issues", "target", Pane::Issues),
             // A word that finds the pane, not its name.
             ("frames", "proxy", Pane::WebSockets),

@@ -328,14 +328,6 @@ pub fn toggle_tool(tools: &mut Vec<SessionRuleTool>, tool: SessionRuleTool) {
     }
 }
 
-/// Validate every rule in order, returning the first error message if any rule is invalid.
-pub fn validate_all_rules(rules: &[SessionRule]) -> Result<(), String> {
-    for rule in rules {
-        rule.validate()?;
-    }
-    Ok(())
-}
-
 fn extractor_index(extractor: &TokenExtractor) -> usize {
     match extractor {
         TokenExtractor::SetCookieOnly => 0,
@@ -432,9 +424,12 @@ fn save_rules(app: &mut App) {
         app.toast(Tone::Danger, "No workspace open.");
         return;
     };
-    if let Err(err) = validate_all_rules(&app.sessions.rules) {
-        app.sessions.last_error = Some(err.clone());
-        app.toast(Tone::Warning, err);
+    // The editor says what is wrong beside the rule, so show the first one that is.
+    if let Some(rule) = app.sessions.rules.iter().find(|r| r.validate().is_err()) {
+        let (id, name) = (rule.id.clone(), rule.name.clone());
+        app.sessions.selected_id = Some(id);
+        app.sessions.last_error = None;
+        app.toast(Tone::Warning, format!("\"{name}\" cannot be saved yet."));
         return;
     }
     let rules = app.sessions.rules.clone();
@@ -899,18 +894,18 @@ mod tests {
 
         let mut bad_scope = rule.clone();
         bad_scope.url_scope = "[unclosed".to_string();
-        assert!(validate_all_rules(&[bad_scope]).is_err());
+        assert!(bad_scope.validate().is_err());
 
         let mut bad_header = rule.clone();
         bad_header.actions = vec![SessionAction::SetHeader {
             name: "X-Bad".to_string(),
             value: "bad\r\nvalue".to_string(),
         }];
-        assert!(validate_all_rules(&[bad_header]).is_err());
+        assert!(bad_header.validate().is_err());
 
         let mut no_tools = rule;
         no_tools.tools.clear();
-        assert!(validate_all_rules(&[no_tools]).is_err());
+        assert!(no_tools.validate().is_err());
     }
 
     #[test]

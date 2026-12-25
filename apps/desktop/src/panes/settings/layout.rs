@@ -461,10 +461,24 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             &format!("settings-row-layout-preset-{idx}"),
             &preset.name,
             cx.format(
-                "settings.layout.tab_s_parked_pane_s_2",
+                "settings.layout.preset_counts",
                 &[
-                    ("tab_count", &tab_count),
-                    ("len", &(preset.parked_panes.len())),
+                    (
+                        "tabs",
+                        &cx.plural(
+                            "shell.palette.tab_count",
+                            tab_count as f64,
+                            &[("count", &tab_count)],
+                        ),
+                    ),
+                    (
+                        "parked",
+                        &cx.plural(
+                            "settings.layout.parked_count",
+                            preset.parked_panes.len() as f64,
+                            &[("count", &(preset.parked_panes.len()))],
+                        ),
+                    ),
                 ],
             ),
             row()
@@ -583,14 +597,15 @@ pub(super) fn dirty(app: &App) -> bool {
 }
 
 /// Puts the draft back at the defaults; Save keeps them.
-pub(super) fn reset_button(app: &App, cx: &Cx) -> El<App> {
+pub(super) fn reset_button(app: &App, cx: &Cx) -> Option<El<App>> {
+    (app.scope.layout.prefs != LayoutPrefs::default()).then(|| {
     ui::button(
         cx,
         "settings-layout-reset",
         cx.text("settings.layout.reset_layout"),
         Kind::Quiet,
     )
-    .disabled(app.scope.layout.prefs == LayoutPrefs::default())
     .on_press(|s: &mut App, _| s.scope.layout.prefs = LayoutPrefs::default())
     .build(cx)
+    })
 }

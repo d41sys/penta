@@ -15,7 +15,7 @@ press sitemap-hide
 tick 100
 settle
 == row-menu
-secondary-press-at 60 284
+secondary-press-at 60 244
 tick 100
 settle
 == row-menu-site-map
@@ -31,7 +31,7 @@ settle
 == expanded-all
 key Escape
 tick 100
-secondary-press-at 60 284
+secondary-press-at 60 244
 tick 100
 expect sitemap-context-menu:menu:8 label = Site map
 hover sitemap-context-menu:menu:8

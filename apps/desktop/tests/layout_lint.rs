@@ -6,7 +6,8 @@
 //! and checks it. Each pane's page is also walked in a new workspace's profile, WebApi (the
 //! other pages run with All). `LAYOUT_LINT_PANE=<id>` runs one pane; `LAYOUT_LINT_PARTS=lines|surfaces` runs
 //! one look; `LAYOUT_LINT_SHOTS=<dir>` also writes a picture of each case
-//! (`<case>-<W>x<H>-<theme>.png`). Findings print as `owner@size theme case: rule: element:
+//! (`<case>-<W>x<H>-<theme>.png` in the default look, Lines; `…-surfaces.png` in the other).
+//! Findings print as `owner@size theme case: rule: element:
 //! detail`. Every rule is 0 for every pane: there is no baseline, and one finding fails.
 //!
 //! The tree has bounds, roles, keys, labels, texts, tooltips, scroll extents and field values; it
@@ -322,9 +323,13 @@ fn run(
                 let file = dir.join(format!("{name}.json"));
                 script.push_str(&format!("size {w} {h}\nsettle\ntree {}\n", file.display()));
                 if let Some(s) = &shots {
+                    let look = match look {
+                        Look::Lines => "",
+                        Look::Surfaces => "-surfaces",
+                    };
                     script.push_str(&format!(
                         "shot {}\n",
-                        s.join(format!("{name}.png")).display()
+                        s.join(format!("{name}{look}.png")).display()
                     ));
                 }
                 // The names a screen reader says do not depend on the size or the look: one
@@ -3287,8 +3292,8 @@ impl<'a> Region<'a> {
     fn issues(&mut self) -> Option<()> {
         let (pane, list, table, detail) = (
             self.at("issues-pane")?,
-            self.at("issues-defs-list")?,
-            self.at("issues-defs")?,
+            self.at("issues-master-rail")?,
+            self.at("issues-defs-scroll")?,
             self.at("issues-def-detail")?,
         );
         self.near(

@@ -1,5 +1,5 @@
 == payloads
-press intruder-tabs:1
+press intruder-node-payloads
 == payload-added
 focus intruder-payload-add:input
 type admin
@@ -7,39 +7,61 @@ press intruder-payload-add-button
 tick 100
 settle
 == rule-added
+press intruder-node-processing
+tick 100
 press intruder-rule-add
 tick 100
 settle
 == type-open
+press intruder-node-type
+tick 100
 press intruder-payload-type
 tick 100
 settle
 == usernames
 press intruder-payload-type:list:1
 tick 100
+press intruder-node-payloads
+tick 100
 settle
 == recursive-grep
+press intruder-node-type
+tick 100
 press intruder-payload-type
 tick 100
 press intruder-payload-type:list:2
 tick 100
+press intruder-node-payloads
+tick 100
 settle
 == iterator
+press intruder-node-type
+tick 100
 press intruder-payload-type
 tick 100
 press intruder-payload-type:list:4
 tick 100
+press intruder-node-payloads
+tick 100
 settle
 == ecb
+press intruder-node-type
+tick 100
 press intruder-payload-type
 tick 100
 press intruder-payload-type:list:5
 tick 100
+press intruder-node-payloads
+tick 100
 settle
 == list-again
+press intruder-node-type
+tick 100
 press intruder-payload-type
 tick 100
 press intruder-payload-type:list:0
+tick 100
+press intruder-node-payloads
 tick 100
 settle
 == settings
@@ -47,7 +69,7 @@ press intruder-tabs:2
 == extract
 press intruder-extract-add
 == results-empty
-press intruder-tabs:3
+press intruder-tabs:1
 == mode-open
 press intruder-tabs:0
 press intruder-mode
@@ -57,10 +79,8 @@ settle
 press intruder-mode:list:3
 press intruder-add-marker
 == payloads-cluster
-press intruder-tabs:1
 press intruder-payload-set:1
 == positions-none
-press intruder-tabs:0
 press intruder-clear-marker
 == run
 press intruder-add-marker
@@ -95,10 +115,13 @@ press intruder-tabs:0
 tick 100
 settle
 == grep-invalid
-press intruder-tabs:1
+press intruder-node-type
+tick 100
 press intruder-payload-type
 tick 100
 press intruder-payload-type:list:2
+tick 100
+press intruder-node-payloads
 tick 100
 settle
 == grep-ready
@@ -118,7 +141,6 @@ press intruder-mode
 tick 100
 press intruder-mode:list:3
 press intruder-add-marker
-press intruder-tabs:1
 press intruder-payload-set:0
 tick 100
 settle
@@ -169,11 +191,16 @@ type oops
 tick 100
 settle
 == payloads-preview
-press intruder-tabs:1
+press intruder-node-type
+tick 100
 press intruder-payload-type
 tick 100
 press intruder-payload-type:list:0
 tick 100
+press intruder-node-payloads
+tick 100
+settle
+== preview-added
 focus intruder-payload-add:input
 type admin
 press intruder-payload-add-button
@@ -185,6 +212,6 @@ press intruder-redirect
 tick 100
 settle
 == results-after-run
-press intruder-tabs:3
+press intruder-tabs:1
 tick 100
 settle

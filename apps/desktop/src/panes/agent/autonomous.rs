@@ -532,7 +532,7 @@ fn attached_labels(app: &App, setup: &Setup) -> Vec<String> {
                 .iter()
                 .find(|s| &s.id == id)
                 .map_or(id.as_str(), |s| s.name.as_str());
-            format!("/{name}")
+            name.to_string()
         })
         .chain(setup.docs.iter().map(|d| d.label.clone()))
         .collect()

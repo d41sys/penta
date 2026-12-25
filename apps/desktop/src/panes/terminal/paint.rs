@@ -64,6 +64,24 @@ pub(super) fn xterm_256(i: u8) -> Color {
     Color::rgba8(LEVEL[n / 36], LEVEL[(n / 6) % 6], LEVEL[n % 6], 255)
 }
 
+/// `ink`, moved toward black or white (the one further from `on`) until it contrasts with
+/// `on` at least `ratio` to one.
+fn readable(ink: Color, on: Color, ratio: f32) -> Color {
+    let (black, white) = (Color::rgba8(0, 0, 0, 255), Color::rgba8(255, 255, 255, 255));
+    let end = if on.contrast(black) > on.contrast(white) {
+        black
+    } else {
+        white
+    };
+    let mut out = ink;
+    let mut step = 0.0;
+    while out.contrast(on) < ratio && step < 1.0 {
+        step += 0.1;
+        out = ink.mix(end, step);
+    }
+    out
+}
+
 /// How the cursor is drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CursorLook {
@@ -136,6 +154,13 @@ impl Paint {
         let mut bg = self.ink(s.bg);
         if s.inverse {
             (fg, bg) = (bg.unwrap_or(self.bg), Some(fg));
+        }
+        // A program picks its colours for a black screen. On a background it set, and for the
+        // 256 colours, which no theme maps, the ink is moved until it reads.
+        match bg {
+            Some(on) if on != fg => fg = readable(fg, on, 4.5),
+            None if matches!(s.fg, Ink::Index(16..)) => fg = readable(fg, self.bg, 3.0),
+            _ => {}
         }
         if s.dim {
             fg = fg.with_alpha(fg.a * 0.6);
@@ -312,4 +337,23 @@ pub(super) fn pieces(line: &Line, decor: &Decor) -> Vec<(Run, Tint)> {
         at = end;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_on_a_colour_is_moved_until_it_reads() {
+        let green = Color::rgba8(20, 110, 40, 255);
+        let black = Color::rgba8(20, 20, 20, 255);
+        assert!(black.contrast(green) < 4.5);
+        assert!(readable(black, green, 4.5).contrast(green) >= 4.5);
+        let white = Color::rgba8(255, 255, 255, 255);
+        assert_eq!(
+            readable(white, black, 4.5),
+            white,
+            "what reads is left alone"
+        );
+    }
 }

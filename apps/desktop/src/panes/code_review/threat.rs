@@ -261,7 +261,7 @@ pub(super) fn threat_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
 pub(super) const THREAT_COLS: [grid::Col<'static>; 4] = [
     grid::Col::text("Threat", 120.0),
     grid::Col::text("Severity", 88.0),
-    grid::Col::text("Target", 120.0),
+    grid::Col::text("Target", 120.0).drops(1),
     grid::Col::fill("Title", 140.0),
 ];
 
@@ -398,7 +398,7 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                             threat_severity_tone(item.severity),
                         )),
                         Some(grid::mono(&ink, item.component_id.clone(), ink.body)),
-                        Some(grid::words(&ink, item.title.clone(), ink.body)),
+                        Some(grid::words(&ink, plain(&item.title), ink.body)),
                     ],
                 )
                 .key(format!("code-review-atlas-{idx}"))
@@ -425,7 +425,7 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                             threat_severity_tone(item.severity),
                         )),
                         Some(grid::mono(&ink, item.target_id.clone(), ink.body)),
-                        Some(grid::words(&ink, item.title.clone(), ink.body)),
+                        Some(grid::words(&ink, plain(&item.title), ink.body)),
                     ],
                 )
                 .key(format!("code-review-stride-{idx}"))
@@ -441,17 +441,17 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
     let detail = match st.selected_threat {
         Some(ThreatRow::Atlas(i)) => report.atlas_checklist.get(i).map(|item| {
             (
-                format!("{}: {}", item.technique_name, item.title),
-                item.rationale.as_str(),
-                item.mitigation.as_str(),
+                plain(&format!("{}: {}", item.technique_name, item.title)),
+                plain(&item.rationale),
+                plain(&item.mitigation),
                 false,
             )
         }),
         Some(ThreatRow::Stride(i)) => report.stride_checklist.get(i).map(|item| {
             (
-                item.title.clone(),
-                item.rationale.as_str(),
-                item.mitigation.as_str(),
+                plain(&item.title),
+                plain(&item.rationale),
+                plain(&item.mitigation),
                 item.crosses_trust_boundary,
             )
         }),
@@ -477,4 +477,15 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
             .tooltip(mitigation),
     );
     (table, Some(strip))
+}
+
+/// The report escapes component names for its Markdown and diagrams; on screen they are
+/// plain text again.
+fn plain(words: &str) -> String {
+    words
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }

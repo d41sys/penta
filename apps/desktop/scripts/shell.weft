@@ -27,112 +27,112 @@ tick 400
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:2
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:4
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:5
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:7
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:8
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:8:sub:0
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:8:sub:1
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:8:sub:2
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:8:sub:3
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:9
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:9:sub:0
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:9:sub:1
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 hover history-menu:menu:11
 tick 200
 settle
 expect history-menu:menu x = 600
 expect history-menu:menu y = 180
-expect history-menu:menu w > 269
-expect history-menu:menu w < 270
+expect history-menu:menu w > 262
+expect history-menu:menu w < 264
 expect history-menu:menu h = 263
 key Escape
 tick 200
@@ -156,23 +156,23 @@ expect shell-find h = 28
 expect shell-settings y = 6
 expect shell-settings h = 28
 
-# The account panel opens below the avatar: who and that no account is linked, Sign in (not
-# available yet), Settings, Keyboard shortcuts, About, the device and the local user, the
-# workspace actions and Quit.
+# The account panel opens below the avatar: who this is, then Appearance and Settings.
 press shell-avatar
 tick 100
 settle
 expect shell-avatar-head w > 200
-expect shell-avatar-signin w > 200
-expect shell-avatar-signin disabled = true
-expect shell-avatar-device w > 200
-expect shell-avatar-user w > 200
+expect shell-avatar-appearance w > 200
 expect shell-avatar-settings w > 200
-expect shell-avatar-keys w > 200
-expect shell-avatar-new-workspace w > 200
-expect shell-avatar-switch-workspace w > 200
-expect shell-avatar-quit w > 200
-press shell-avatar-about
+expect-missing shell-avatar-quit
+press shell-avatar
+tick 100
+settle
+# About is in the menu bar and the palette.
+press shell-search
+tick 100
+settle
+type About Penta
+press shell-palette-row-about
 tick 100
 settle
 # A dialog leaves the header to the window: its edges and its tools move and zoom it; the
