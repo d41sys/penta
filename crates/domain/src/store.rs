@@ -1793,6 +1793,19 @@ impl WorkspaceStore {
         self.noted(written, recording::Unwritten::Lost)
     }
 
+    /// Show on a pending row what has come of a response that is still arriving. One that cannot
+    /// be written is no loss yet: [`WorkspaceStore::complete_traffic`] writes the row again.
+    pub fn show_arriving_traffic(
+        &self,
+        id: i64,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        self.update_traffic(id, record, req_body_text, resp_body_text, duration_ms)
+    }
+
     /// Name the body a held request will be sent with, before it goes: the pending row then
     /// holds what reaches the target. The body it replaces is queued for removal.
     pub fn set_pending_request_body(&self, id: i64, hash: &str) -> Result<(), StoreError> {

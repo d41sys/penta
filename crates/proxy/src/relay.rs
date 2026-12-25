@@ -26,7 +26,7 @@ use crate::in_flight::{self, InFlight};
 use crate::pool::Checkin;
 use crate::{
     HttpExchange, ProxyPipelineControls, ProxyState, ToolSource, encoding, frame_response,
-    maybe_store_blob, note_unverified_tls, passive, replay,
+    maybe_store_blob, note_unverified_tls, passive, put_body, replay,
 };
 
 /// The longest line of an event stream held back to be searched for injected secrets.
@@ -159,8 +159,9 @@ impl Exchange {
             return;
         };
         let blob_pin = domain::blobs::pin();
+        // Not noted as lost: the bodies are written again when the response has ended.
         let store = |body: &[u8]| {
-            maybe_store_blob(&self.state, &Bytes::copy_from_slice(body), &blob_pin)
+            put_body(&self.state, &Bytes::copy_from_slice(body), &blob_pin)
                 .ok()
                 .flatten()
         };

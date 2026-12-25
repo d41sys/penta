@@ -2689,7 +2689,20 @@ fn extract_target(
     Err("proxy request missing target host".to_string())
 }
 
+/// Store `data` when bodies are recorded, and note on the store whether it could be written.
 fn maybe_store_blob(
+    state: &ProxyState,
+    data: &Bytes,
+    pin: &domain::blobs::BlobPin,
+) -> Result<Option<String>, domain::BlobError> {
+    let stored = put_body(state, data, pin);
+    if !matches!(stored, Ok(None)) {
+        state.store.note_body_write(stored.as_ref().err());
+    }
+    stored
+}
+
+fn put_body(
     state: &ProxyState,
     data: &Bytes,
     pin: &domain::blobs::BlobPin,
@@ -2703,9 +2716,7 @@ fn maybe_store_blob(
             limit: state.config.max_body_bytes,
         });
     }
-    let written = state.blobs.put(data, pin);
-    state.store.note_body_write(written.as_ref().err());
-    written.map(Some)
+    state.blobs.put(data, pin).map(Some)
 }
 
 /// Every header line as hyper received it: one pair per entry, in iteration order (insertion

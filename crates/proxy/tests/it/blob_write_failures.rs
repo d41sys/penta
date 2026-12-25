@@ -730,6 +730,42 @@ async fn the_proxy_sends_nothing_it_cannot_record_and_resumes_by_itself() -> Tes
     Ok(())
 }
 
+/// The row of a response that takes seconds is written while it arrives and again at its end.
+#[tokio::test]
+async fn a_slow_response_that_cannot_be_recorded_is_one_loss() -> TestResult {
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = origin.local_addr()?;
+    tokio::spawn(async move {
+        let (mut socket, _) = origin.accept().await?;
+        let _ = socket.read(&mut [0_u8; 4096]).await?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nfirst")
+            .await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        socket.write_all(b", last").await
+    });
+    let (dir, store, blobs) = read_only_workspace("slow-loss")?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        store.clone(),
+        blobs,
+        EventBus::new(),
+        "slowloss",
+    )
+    .await?;
+    fill_the_disk(dir.0.path(), "UPDATE")?;
+    let answer = fetch(proxy.addr, addr).await?;
+    assert!(answer.ends_with("first, last"), "{answer}");
+    let status = store.recording_status();
+    assert_eq!((status.lost, status.lost_bodies), (1, 1));
+    proxy.shutdown();
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_request_whose_body_cannot_be_stored_is_not_sent() -> TestResult {
     let (addr, served) = counting_server().await?;

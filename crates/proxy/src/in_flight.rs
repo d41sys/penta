@@ -279,7 +279,7 @@ impl InFlight {
         let duration = Some(self.elapsed_ms());
         let store = &self.state.store;
         if !matches!(
-            store.complete_traffic(self.traffic_id, &record, req_text, resp_text, duration),
+            store.show_arriving_traffic(self.traffic_id, &record, req_text, resp_text, duration),
             Ok(true)
         ) {
             return false;
