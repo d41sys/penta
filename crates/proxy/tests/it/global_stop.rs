@@ -5,9 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::alone::alone;
-use domain::{BlobStore, EventBus, WorkspaceStore};
+use bytes::Bytes;
+use domain::{BlobStore, EventBus, TrafficState, WorkspaceStore};
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use policy::stop::{self, WorkKind};
-use policy::{EgressPacer, PinnedResolver, ScopePolicy};
+use policy::{EgressPacer, PaceConfig, PinnedResolver, ScopePolicy};
 use proxy::abuse_control::{AceConfig, AceScenarioKind, run_abuse_control_test_with_pacer};
 use proxy::active::{ActiveAuditConfig, AuditRequest, run_active_audit};
 use proxy::api_scan::{ApiScanOptions, run_api_scan};
@@ -20,7 +24,13 @@ use proxy::param_miner::{ParamMinerConfig, run_param_miner};
 use proxy::race::{RaceConfig, run_last_byte_race, run_race_burst_with_config};
 use proxy::replay::{ReplayRequest, replay_request};
 use proxy::ws_workbench::{WsRepeaterRecorder, WsRepeaterTarget, open_ws_repeater};
+use proxy::{
+    ProxyPipelineControls, ProxyStartOptions, RewriteAction, RewriteMatcher, RewritePhase,
+    RewriteRule,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::mitm_client::{H1, connect, listener, origin, read_request};
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
@@ -427,5 +437,179 @@ async fn an_erasure_check_sends_nothing_after_a_stop() -> Outcome {
     let said = tokio::time::timeout(Duration::from_secs(3), run).await??;
     assert!(said.is_some_and(|e| e.contains("Stop")));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// A request through the listener whose server says `said` and then nothing.
+async fn a_proxied_request_stops(said: &'static [u8]) -> Outcome {
+    let (reached, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, _) = origin(b"http/1.1", move |mut stream, _| {
+        let reached = reached.clone();
+        async move {
+            let _ = read_request(&mut stream).await;
+            let _ = stream.write_all(said).await;
+            let _ = stream.flush().await;
+            let _ = reached.send(());
+            std::future::pending::<()>().await;
+        }
+    })
+    .await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _) = listener("stop", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    // A body rule has the listener read the whole response before it passes it on.
+    proxy.rewrite.upsert_rule(RewriteRule {
+        id: "swap".to_string(),
+        name: "Swap".to_string(),
+        enabled: true,
+        priority: 1,
+        phase: RewritePhase::Response,
+        matcher: RewriteMatcher::default(),
+        actions: vec![RewriteAction::ReplaceBodyRegex {
+            pattern: "a".to_string(),
+            replacement: "b".to_string(),
+            literal: false,
+        }],
+    })?;
+    let mut client = H1::open(&proxy, addr.port()).await?;
+    let (answer, report) = tokio::join!(client.get("/"), async {
+        waits.recv().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop::stop_all(Duration::from_secs(3)).await
+    });
+
+    assert_eq!(
+        report.stopped.get(&WorkKind::Request),
+        Some(&1),
+        "{report:?}"
+    );
+    assert!(report.running.is_empty(), "{report:?}");
+    let (status, body) = answer?;
+    assert_eq!(status, 502);
+    assert!(String::from_utf8_lossy(&body).contains("Stop all"));
+    let row = store.list_traffic(1)?.pop().ok_or("no row")?;
+    assert!(
+        row.state_reason.contains("Stop all"),
+        "{}",
+        row.state_reason
+    );
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_proxied_request_the_server_has_not_answered_is_stopped() -> Outcome {
+    if !alone()? {
+        return Ok(());
+    }
+    tokio::time::timeout(Duration::from_secs(20), a_proxied_request_stops(b"")).await?
+}
+
+#[tokio::test]
+async fn a_proxied_response_being_read_whole_is_stopped() -> Outcome {
+    if !alone()? {
+        return Ok(());
+    }
+    let start = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nstart";
+    tokio::time::timeout(Duration::from_secs(20), a_proxied_request_stops(start)).await?
+}
+
+/// The server sent all of it; a client that does not read is no work of Penta's to wait for.
+#[tokio::test]
+async fn an_unread_end_of_a_download_does_not_hold_up_a_stop() -> Outcome {
+    // One byte fills the client's window, the next waits for it, sixteen are queued behind that,
+    // and the last has no place in the queue.
+    const LENGTH: usize = 19;
+    if !alone()? {
+        return Ok(());
+    }
+    let (addr, _) = origin(b"http/1.1", |mut stream, _| async move {
+        if read_request(&mut stream).await.is_some() {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {LENGTH}\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes()).await;
+            for _ in 0..LENGTH {
+                let _ = stream.write_all(b"a").await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            std::future::pending::<()>().await;
+        }
+    })
+    .await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _) = listener("unread", &store, 1 << 20, ProxyStartOptions::default()).await?;
+    let tls = connect(&proxy, addr.port(), b"h2").await?;
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(1)
+        .handshake(TokioIo::new(tls))
+        .await?;
+    tokio::spawn(conn);
+    let request = Request::get(format!("https://localhost:{}/", addr.port()))
+        .body(Full::new(Bytes::new()))?;
+    let response = sender.send_request(request).await?;
+    // The row is finished once the server is done.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store
+            .list_traffic(1)?
+            .first()
+            .is_none_or(|row| row.state != TrafficState::Complete)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, domain::StoreError>(())
+    })
+    .await??;
+
+    let report = stop::stop_all(Duration::from_secs(1)).await;
+
+    assert!(report.running.is_empty(), "{report:?}");
+    let body =
+        tokio::time::timeout(Duration::from_secs(10), response.into_body().collect()).await??;
+    assert_eq!(
+        body.to_bytes().len(),
+        LENGTH,
+        "the client still gets all of it"
+    );
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_proxied_request_waiting_its_turn_is_not_sent_after_a_stop() -> Outcome {
+    if !alone()? {
+        return Ok(());
+    }
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&sent);
+    let (addr, _) = origin(b"http/1.1", move |mut stream, _| {
+        let count = Arc::clone(&count);
+        async move {
+            while read_request(&mut stream).await.is_some() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        }
+    })
+    .await?;
+    let slow = EgressPacer::new(PaceConfig {
+        requests_per_second: 0.2,
+        burst: 1.0,
+    });
+    let options = ProxyStartOptions::default()
+        .with_pipeline(ProxyPipelineControls::default().with_pacer(slow.into()));
+    let store = WorkspaceStore::open_in_memory()?;
+    let (proxy, _) = listener("pace", &store, 1 << 20, options).await?;
+    let mut client = H1::open(&proxy, addr.port()).await?;
+    assert_eq!(client.get("/1").await?.0, 200);
+    let (answer, report) = tokio::join!(client.get("/2"), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop::stop_all(Duration::from_secs(1)).await
+    });
+
+    assert!(report.running.is_empty(), "{report:?}");
+    assert_eq!(answer?.0, 502);
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    proxy.shutdown();
     Ok(())
 }

@@ -503,9 +503,10 @@ pub(crate) async fn replay_once(
     }
     // An agent's send that changes or deletes data needs a person's permission.
     policy
-        .check_agent_send(
+        .check_filled_agent_send(
             &working_method,
             &working_url,
+            wire_url,
             wire_headers.iter(),
             wire_body,
         )

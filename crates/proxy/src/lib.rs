@@ -1054,7 +1054,10 @@ async fn forward_http_exchange(
         Ok(guard) => guard,
         Err(reason) => return error_response(StatusCode::LOCKED, &reason),
     };
-    pipeline.pace_egress(&host_port).await;
+    let pacing = pipeline.pace_egress(&host_port);
+    if let Err(stop) = policy::stop::run(policy::stop::WorkKind::Request, pacing).await {
+        return error_response(StatusCode::BAD_GATEWAY, &stop.to_string());
+    }
 
     let (parts, mut body) = req.into_parts();
     let mut req_bytes = match read_incoming_body_bounded(
@@ -1451,9 +1454,14 @@ async fn forward_http_exchange(
         policy: &policy,
         upstream: &current,
     };
-    let mut conn = match pool.connect(&target).await {
-        Ok(conn) => conn,
-        Err(reason) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+    // From here until its response is read or passed on, a Global Stop drops the request.
+    let work = policy::stop::begin(policy::stop::WorkKind::Request);
+    let stopped =
+        |stop: policy::stop::Stopped| error_response(StatusCode::BAD_GATEWAY, &stop.to_string());
+    let mut conn = match work.unless_stopped(pool.connect(&target)).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(reason)) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+        Err(stop) => return stopped(stop),
     };
 
     // HTTPS upstreams are offered h2 and http/1.1 and spoken to in what they pick; plain HTTP
@@ -1491,9 +1499,10 @@ async fn forward_http_exchange(
             Ok(req) => req,
             Err((status, reason)) => return error_response(status, &reason),
         };
-        let failure = match conn.send(upstream_req).await {
-            Ok(resp) => break (resp, version),
-            Err(failure) => failure,
+        let failure = match work.unless_stopped(conn.send(upstream_req)).await {
+            Ok(Ok(resp)) => break (resp, version),
+            Ok(Err(failure)) => failure,
+            Err(stop) => return stopped(stop),
         };
         // Once more on a new connection, when that cannot do anything twice that matters.
         let may_repeat = match failure {
@@ -1504,6 +1513,12 @@ async fn forward_http_exchange(
                 conn.reused()
                     && wire_req_bytes.is_empty()
                     && matches!(method_str.as_str(), "GET" | "HEAD" | "OPTIONS")
+                    && policy::request_effect(
+                        &method_str,
+                        &format!("{scheme_str}://{host_port}{wire_path}"),
+                        wire_headers.iter(),
+                        &wire_req_bytes,
+                    ) == policy::Effect::Read
             }
             pool::SendError::Failed(_) => false,
         };
@@ -1517,10 +1532,14 @@ async fn forward_http_exchange(
             return error_response(StatusCode::BAD_GATEWAY, &format!("upstream {failure}"));
         }
         sent_again = true;
-        pipeline.pace_egress(&host_port).await;
-        conn = match pool.connect_new(&target).await {
-            Ok(conn) => conn,
-            Err(reason) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+        let again = async {
+            pipeline.pace_egress(&host_port).await;
+            pool.connect_new(&target).await
+        };
+        conn = match work.unless_stopped(again).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(reason)) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+            Err(stop) => return stopped(stop),
         };
         // Pacing and dialling take time, in which the tester may have withdrawn the host.
         if !unchanged() {
@@ -1655,6 +1674,7 @@ async fn forward_http_exchange(
             .map(|mut inj| std::mem::take(&mut inj.redactor));
         return relay::stream(
             exchange,
+            work,
             resp_body,
             checkin,
             redactor,
@@ -1712,7 +1732,11 @@ async fn forward_http_exchange(
                 .is_ok_and(|n| n > MAX_ACCEPTED_BODY_BYTES as u64)
         });
     while holds && !over {
-        match resp_body.frame().await {
+        let next = match work.unless_stopped(resp_body.frame()).await {
+            Ok(next) => next,
+            Err(stop) => return stopped(stop),
+        };
+        match next {
             None => break,
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
@@ -1851,10 +1875,12 @@ async fn forward_http_exchange(
             capture_limit,
             checkin,
         };
-        return relay::pass_on(exchange, download, status, &client_headers);
+        return relay::pass_on(exchange, work, download, status, &client_headers);
     } else if cut.is_none() {
         checkin.done();
     }
+    // Read whole: it may now be held at Intercept, which a stop has nothing to do with.
+    drop(work);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
 
