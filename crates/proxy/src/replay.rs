@@ -40,7 +40,7 @@ pub enum ReplayError {
     InvalidUrl(String, String),
     #[error("policy denied replay: {0}")]
     PolicyDenied(String),
-    #[error("DNS pinning error: {0}")]
+    #[error("{0}")]
     Dns(String),
     #[error("network/HTTP error: {0}")]
     Transport(String),

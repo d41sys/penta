@@ -213,7 +213,12 @@ impl PinnedResolver {
                 .await
                 .map_err(|e| DnsPinError::ResolveFailed {
                     host: host.to_string(),
-                    message: e.to_string(),
+                    // The resolver's own words for this are the query as Rust prints it.
+                    message: if e.is_no_records_found() {
+                        "no address found for this name".to_string()
+                    } else {
+                        e.to_string()
+                    },
                 })?;
 
         let mut addrs = Vec::new();
