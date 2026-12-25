@@ -492,6 +492,7 @@ fn archive_export_verify_restore_tamper_and_symlink_guards()
     let restore_json: Value = serde_json::from_str(&stdout_str(&restore_out))?;
     let said = stderr_str(&restore_out);
     assert!(said.contains("the proxy password of 'ada'"), "{said}");
+    assert!(said.contains("penta trust --workspace"), "{said}");
     assert_eq!(restore_json["restored"], true);
     assert_eq!(restore_json["file_count"], export_json["file_count"]);
     assert_eq!(

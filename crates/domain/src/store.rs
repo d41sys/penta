@@ -1453,6 +1453,12 @@ impl WorkspaceStore {
         Self::open_to_read(path)?.get_kv(key)
     }
 
+    /// [`Self::peek_kv`] with what is off because it was not allowed on this machine: to tell a
+    /// person about it, never to act on.
+    pub fn peek_stored_kv(path: impl AsRef<Path>, key: &str) -> Result<Option<String>, StoreError> {
+        Self::open_to_read(path)?.stored_kv(key)
+    }
+
     /// The database as it is, without migrating it; only reads work.
     fn open_to_read(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Ok(Self {

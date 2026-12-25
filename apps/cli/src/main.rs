@@ -2387,6 +2387,12 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
             ensure_not_symlink_restore_dest(&dest)?;
             let _writer = writer(&dest, None)?;
             let summary = restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())?;
+            // One of an older schema is warned about when it is first opened and upgraded.
+            if let Ok(store) =
+                WorkspaceStore::open_read_only(WorkspaceLayout::from_root(&dest).db_file)
+            {
+                warn_inactive_grants(&store, &dest);
+            }
             for missing in restore_notes::missing_secrets(&dest)? {
                 eprintln!(
                     "Archives carry no secrets: enter {missing} again (desktop: Settings) before \
