@@ -472,7 +472,7 @@ fn reason_words(app: &App, reason: &OddReason) -> String {
     }
 }
 
-/// Why the chosen result has its score, in one line over the pair; none before the attack has
+/// Why the chosen result has its score, in one line under the table; none before the attack has
 /// ended, and none for a row without a score.
 fn why_odd(app: &App, cx: &Cx, row: &IntruderRow) -> Option<El<App>> {
     let odd = row.odd.as_ref()?;
@@ -551,18 +551,12 @@ fn result_pair(app: &App, cx: &Cx, row_idx: usize, width: f32) -> El<App> {
             None => half,
         }
     };
-    let pair = Pair::new("intruder", &s.pair, |s| &mut s.intruder.pair)
+    Pair::new("intruder", &s.pair, |s| &mut s.intruder.pair)
         .width(width)
         .hide(hide)
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx);
-    col()
-        .key("intruder-chosen")
-        .w_full()
-        .h_full()
-        .children(row.and_then(|r| why_odd(app, cx, r)))
-        .child(pair.grow(1.0).h(0.0))
+        .build(cx)
 }
 
 fn set_panel(app: &mut App, panel: Panel, open: bool) {
@@ -829,12 +823,16 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     ),
             )
     };
+    let chosen = s.selected_row.filter(|&i| s.rows.row(i).is_some());
+    let why = chosen
+        .and_then(|i| s.rows.row(i))
+        .and_then(|row| why_odd(app, cx, row));
     let table = ui::part("intruder-results")
         .bar(strip)
-        .body([body])
+        .body(std::iter::once(body).chain(why))
         .build(t);
 
-    let body = match s.selected_row.filter(|&i| s.rows.row(i).is_some()) {
+    let body = match chosen {
         Some(row_idx) => {
             let split = ui::split(
                 "intruder-results-split",
