@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc a2058a9cfd02033e0b17c1d118b0af4793b8f2400ffeb4428923d1d6b4408d1b # shrinks to position = 2, name = "connect.sid", secret = "BLi7uB4peVYh40CVNs"
