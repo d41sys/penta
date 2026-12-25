@@ -10,7 +10,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,9 +31,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn run_penta(args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
-    let out = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .args(args)
-        .output()?;
+    let out = crate::cli().args(args).output()?;
     Ok(out)
 }
 
@@ -147,7 +145,7 @@ fn mcp_serve_cli_recovers_from_malformed_and_oversized_frames()
         stderr_str(&init_out)
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cli"))
+    let mut child = crate::cli()
         .args(["mcp", "serve", "--workspace", &ws])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

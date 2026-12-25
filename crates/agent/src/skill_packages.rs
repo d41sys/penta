@@ -258,7 +258,7 @@ fn collect_zip(bytes: &[u8]) -> Result<Files, String> {
     let mut budget = Budget::default();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = file.name().to_string();
+        let name = file.name().map_err(|e| e.to_string())?.into_owned();
         if file.is_symlink() {
             return Err(format!("the archive contains a symlink: {name}"));
         }

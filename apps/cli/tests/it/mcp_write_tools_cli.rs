@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -32,7 +32,7 @@ fn mcp_serve_offers_write_tools_and_enforces_scope_and_source_confinement()
     let src = temp_dir("src")?;
     fs::write(src.join("a.txt"), "alpha\nbeta\n")?;
     let ws_arg = ws.display().to_string();
-    let init = Command::new(env!("CARGO_BIN_EXE_cli"))
+    let init = crate::cli()
         .args(["init", &ws_arg, "--scope", "127.0.0.1"])
         .output()?;
     assert!(
@@ -41,7 +41,7 @@ fn mcp_serve_offers_write_tools_and_enforces_scope_and_source_confinement()
         String::from_utf8_lossy(&init.stderr)
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cli"))
+    let mut child = crate::cli()
         .args(["mcp", "serve", "--workspace", &ws_arg, "--source"])
         .arg(&src)
         .stdin(Stdio::piped())
@@ -196,7 +196,7 @@ fn mcp_verify_poc_verifies_a_proof_holds_a_text_only_xss_open_and_dismisses_nois
     let real = serve_pages(reflect_q)?;
     let noisy = serve_pages(always_matching)?;
     let ws_arg = ws.display().to_string();
-    let init = Command::new(env!("CARGO_BIN_EXE_cli"))
+    let init = crate::cli()
         .args(["init", &ws_arg, "--scope", "127.0.0.1"])
         .output()?;
     assert!(
@@ -205,7 +205,7 @@ fn mcp_verify_poc_verifies_a_proof_holds_a_text_only_xss_open_and_dismisses_nois
         String::from_utf8_lossy(&init.stderr)
     );
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cli"))
+    let mut child = crate::cli()
         .args(["mcp", "serve", "--workspace", &ws_arg, "--source"])
         .arg(&src)
         .stdin(Stdio::piped())
@@ -383,10 +383,7 @@ impl PluginWorkspace {
 
     /// Standard output of a `penta` command that must succeed.
     fn penta(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
-        let out = Command::new(env!("CARGO_BIN_EXE_cli"))
-            .args(args)
-            .env("HOME", &self.home)
-            .output()?;
+        let out = crate::cli().args(args).env("HOME", &self.home).output()?;
         if !out.status.success() {
             return Err(format!("{args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
         }
@@ -403,7 +400,7 @@ impl PluginWorkspace {
 
     /// `(is_error, text)` of `run_plugin_action` over `penta mcp serve`.
     fn run(&self, plugin: &str) -> Result<(bool, String), Box<dyn Error>> {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cli"))
+        let mut child = crate::cli()
             .args(["mcp", "serve", "--workspace"])
             .arg(&self.ws)
             .env("HOME", &self.home)

@@ -44,10 +44,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml_ng = "0.10"
 thiserror = "2"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 blake3 = "1.8"
 petgraph = "0.8"
-hickory-resolver = "0.25"
+hickory-resolver = "0.26"
 brush-parser = "0.5"
 cap-std = "3"
 cap-primitives = "3"
@@ -86,7 +86,7 @@ zune-jpeg = "0.5"
 zune-core = "0.5"
 brotli-decompressor = "5"
 tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 zeroize = "1"
 subtle = "2"
 cvss = { version = "3.0", features = ["v4", "serde"] }

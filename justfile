@@ -1,6 +1,6 @@
 # Penta's commands: `just` lists them. CI runs `just check` and `just live`; green here means
-# green there. The toolchain is pinned in rust-toolchain.toml; `brew install just cargo-nextest`
-# gives the two tools.
+# green there. The toolchain is pinned in rust-toolchain.toml;
+# `brew install just cargo-nextest cargo-deny` gives the tools.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -12,8 +12,8 @@ live_tests := "(package(pty) & test(/^live::/)) | (package(penta) & kind(bin) & 
 default:
     @just --list --unsorted
 
-# The gate: formatting, lints, every test but the live ones, spec checks
-check: fmt lint test spec
+# The gate: formatting, lints, every test but the live ones, spec checks, dependency rules
+check: fmt lint test spec deny
 
 # rustfmt over every crate
 fmt:
@@ -37,6 +37,15 @@ spec:
     cargo xtask layers
     python3 scripts/check_spec.py
     python3 scripts/i18n.py stale --check
+
+# Dependency licences, sources and bans (deny.toml): changes only when the tree or the rules do
+deny:
+    cargo deny check bans licenses sources
+
+# Known flaws in dependencies (deny.toml). Not part of `check`: it fetches the advisory database
+# and can turn red with no change here; CI runs it daily and when Cargo.lock or deny.toml change.
+advisories:
+    cargo deny check advisories
 
 # Translations that lack a key or lag their English (`python3 scripts/i18n.py ack` once reviewed)
 i18n:
