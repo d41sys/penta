@@ -368,7 +368,11 @@ impl Sample {
             let mut came = String::with_capacity(part.len());
             let (mut bytes, mut words) = (0, 0);
             for piece in part.split_inclusive(ECHO) {
-                match piece.strip_suffix(ECHO).zip(taken.next()) {
+                // Only a piece with a mark has a payload: `zip` would use one up for any other.
+                match piece
+                    .strip_suffix(ECHO)
+                    .and_then(|piece| Some((piece, taken.next()?)))
+                {
                     Some((piece, payload)) => {
                         came.push_str(piece);
                         came.push_str(payload);

@@ -190,6 +190,20 @@ async fn answers_that_are_all_alike_are_not_flagged() {
     assert!(rows.iter().all(|r| score(r) == 0));
 }
 
+/// The page says `shop` and `cart` in the middle of several lines whatever is asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payload_that_is_a_word_of_the_page_in_several_places_is_not_odd() {
+    let page =
+        "<h1>The shop is open</h1><p>Your cart in the shop is empty</p><a>Leave the shop now</a>";
+    let same = reply(200, page);
+    let mut payloads: Vec<String> = (0..300).map(|n| format!("w{n}")).collect();
+    payloads[40] = "shop".to_string();
+    payloads[90] = "cart".to_string();
+    let rows = attack(payloads.into_iter().map(|p| (p, same.clone())).collect()).await;
+    assert_eq!(flagged(&rows), [""; 0]);
+    assert!(rows.iter().all(|r| score(r) == 0));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn in_a_small_attack_the_one_other_status_is_flagged_wherever_it_comes() {
     for at in 0..4 {
