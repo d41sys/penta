@@ -1667,8 +1667,10 @@ async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntrude
                 row.status_code = Some(status_code);
                 row.traffic_id = traffic_id;
             }
-            // A request given up on at a stop says nothing about the target.
-            let sample = (!shared.control.is_stopped()).then(Sample::unanswered);
+            // A request given up on at a stop says nothing about the target, and an answer that
+            // could not be recorded is not a missing one.
+            let unanswered = row.status_code.is_none() && !shared.control.is_stopped();
+            let sample = unanswered.then(Sample::unanswered);
             return Sent {
                 row,
                 sample,
