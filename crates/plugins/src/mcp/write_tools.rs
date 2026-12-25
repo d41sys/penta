@@ -941,7 +941,9 @@ async fn repeat_request(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let original_bytes = match (&original.response_blob_hash, ctx.blobs) {
-        (Some(hash), Some(blobs)) => blobs.get(hash).ok().map(|b| b.len()),
+        (Some(hash), Some(blobs)) if !original.response_body_cut() => {
+            blobs.get(hash).ok().map(|b| b.len())
+        }
         _ => None,
     };
     let (last, hops) = send_recorded(ctx, policy, &req, follow).await?;

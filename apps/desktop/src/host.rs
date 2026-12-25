@@ -302,6 +302,18 @@ impl Host {
         }
     }
 
+    /// Clients that would not take the running proxy's certificate.
+    pub fn tls_refusals(&self) -> impl Future<Output = Vec<proxy::TlsRefusal>> + Send + 'static {
+        let proxy = Arc::clone(&self.proxy);
+        async move {
+            proxy
+                .lock()
+                .await
+                .as_ref()
+                .map_or_else(Vec::new, RunningProxy::tls_refusals)
+        }
+    }
+
     /// The address the proxy listens on; `None` while it is stopped.
     pub fn proxy_addr(&self) -> impl Future<Output = Option<String>> + Send + 'static {
         let proxy = Arc::clone(&self.proxy);

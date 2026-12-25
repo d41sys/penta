@@ -87,6 +87,15 @@ fn build_har(
             if resp_left_out && let Some(obj) = content.as_object_mut() {
                 obj.insert("comment".to_string(), json!(BODY_LEFT_OUT));
             }
+            // Of a cut body the whole length is the one its headers name, or unknown (-1).
+            let mut resp_size = i64::try_from(resp_bytes.len()).unwrap_or(-1);
+            if rec.response_body_cut() {
+                resp_size = header_value(&rec.response_headers_json, "content-length")
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(-1);
+                content["size"] = json!(resp_size);
+                content["comment"] = json!(rec.state_reason);
+            }
 
             let http_version = if rec.http_version.is_empty() {
                 "HTTP/1.1"
@@ -125,7 +134,9 @@ fn build_har(
                     "content": content,
                     "redirectURL": "",
                     "headersSize": -1,
-                    "bodySize": resp_bytes.len(),
+                    "bodySize": resp_size,
+                    // What History says about the exchange: cut, failed, sent twice.
+                    "comment": rec.state_reason,
                 },
                 "cache": {},
                 "timings": { "send": 0, "wait": 0, "receive": 0 },
@@ -214,6 +225,13 @@ pub fn redact_har_value<R: ExportRedactor + ?Sized>(har: &mut Value, redactor: &
 
         if let Some(resp) = entry.get_mut("response").and_then(Value::as_object_mut) {
             total += redact_har_header_array(resp.get_mut("headers"), redactor);
+            if let Some(comment) = resp.get_mut("comment")
+                && let Some(s) = comment.as_str()
+            {
+                let (next, c) = redactor.redact(s);
+                *comment = json!(next);
+                total += c;
+            }
             if let Some(redir) = resp.get_mut("redirectURL")
                 && let Some(s) = redir.as_str()
             {
@@ -339,6 +357,37 @@ mod tests {
     use crate::export::ExportRedactionGate;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_cut_body_is_never_given_as_its_full_size() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("penta-har-cut-{}", std::process::id()));
+        let blobs = BlobStore::open(&dir)?;
+        let kept = blobs.put(b"start", &crate::blobs::pin())?;
+        let row = |headers: &str| TrafficRecord {
+            response_blob_hash: Some(kept.clone()),
+            request_headers_json: "[]".to_string(),
+            response_headers_json: headers.to_string(),
+            state_reason: format!("{}: the first 5 bytes are kept", crate::CAPTURE_CUT_REASON),
+            ..TrafficRecord::default()
+        };
+        let har = export_traffic_har(
+            &[row(r#"[["content-length","900"]]"#), row("[]")],
+            Some(&blobs),
+        );
+        for (at, size) in [(0, 900), (1, -1)] {
+            let response = &har["log"]["entries"][at]["response"];
+            assert_eq!(response["content"]["size"], size);
+            assert_eq!(response["bodySize"], size);
+            assert_eq!(response["content"]["text"], "start");
+            let comment = response["content"]["comment"]
+                .as_str()
+                .ok_or("no comment")?;
+            assert!(comment.contains("first 5 bytes"), "{comment}");
+            assert_eq!(response["comment"], comment);
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 
     #[test]
     fn a_compressed_body_is_redacted_unpacked_or_left_out() -> Result<(), Box<dyn std::error::Error>>

@@ -30,8 +30,8 @@ mod traffic_filter;
 mod traffic_query;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    CUT_BODY_REASON, MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult,
-    TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
+    CAPTURE_CUT_REASON, CUT_BODY_REASON, MimeClass, TrafficPage, TrafficQueryFilter,
+    TrafficQueryResult, TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
 };
 mod organizer;
 pub use organizer::{
@@ -1081,6 +1081,18 @@ pub struct TrafficRecord {
     pub request_body_missing: bool,
 }
 
+impl TrafficRecord {
+    /// The stored response body is less than what the server had to send: it broke off on the
+    /// way or History kept its start only. What is in it was received; nothing in it being
+    /// missing means anything.
+    #[must_use]
+    pub fn response_body_cut(&self) -> bool {
+        [CUT_BODY_REASON, CAPTURE_CUT_REASON]
+            .iter()
+            .any(|reason| self.state_reason.contains(reason))
+    }
+}
+
 /// Persisted finding record anchored to an asset and captured HTTP exchange.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingRecord {
@@ -1581,9 +1593,18 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
-        // A request body Intercept or a hook replaced after the pending row was written is
-        // named by nothing once the row completes: queue it for removal (rolled back with the
-        // update when the row is no longer pending).
+        // A request body Intercept or a hook replaced after the pending row was written, or the
+        // start of a response shown while it arrived, is named by nothing once the row
+        // completes: queue it for removal (rolled back with the update when the row is no
+        // longer pending).
+        tx.execute(
+            "INSERT INTO blob_removal_retries (hash, due_ms)
+             SELECT response_blob_hash, 0 FROM traffic_exchanges
+             WHERE id = ?1 AND state IN ('pending', 'interrupted')
+               AND response_blob_hash IS NOT NULL AND response_blob_hash IS NOT ?2
+             ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
+            params![id, record.response_blob_hash],
+        )?;
         tx.execute(
             "INSERT INTO blob_removal_retries (hash, due_ms)
              SELECT request_blob_hash, 0 FROM traffic_exchanges
@@ -1679,7 +1700,10 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn.execute(
             "UPDATE traffic_exchanges
-             SET state = 'interrupted', state_reason = 'Penta stopped before the response arrived'
+             SET state = 'interrupted', state_reason = CASE
+                 WHEN status_code = 0 THEN 'Penta stopped before the response arrived'
+                 ELSE state_reason || '; Penta stopped before the response ended'
+             END
              WHERE state = 'pending'",
             [],
         )?)
@@ -6744,6 +6768,21 @@ mod hardening_unit_tests {
         assert_eq!(live.search_traffic_fts("finished", 10)?.len(), 1);
         assert!(live.search_traffic_fts("again", 10)?.is_empty());
 
+        // A row already showing part of a response.
+        let shown_id = live.record_traffic_timed(&pending("/shown"), "", "", None)?;
+        let mut shown = pending("/shown");
+        shown.status_code = 200;
+        shown.state_reason = format!("{CAPTURE_CUT_REASON}: still arriving");
+        assert!(live.complete_traffic(shown_id, &shown, "", "part", None)?);
+        // A response that is whole, on a row that failed for its request body.
+        let whole = TrafficRecord {
+            state: TrafficState::Failed,
+            state_reason: "request body not stored: disk full".to_string(),
+            response_blob_hash: Some("hash".to_string()),
+            ..pending("/whole")
+        };
+        assert!(!whole.response_body_cut());
+
         // Another process opening the workspace (CLI, MCP server) leaves live rows alone.
         let other = WorkspaceStore::open(&path)?;
         let row = |id| {
@@ -6753,7 +6792,16 @@ mod hardening_unit_tests {
         };
         assert_eq!(row(slow_id)?.state, TrafficState::Pending);
         // A second proxy starting sweeps them; the live exchange still finishes its row.
-        assert_eq!(other.interrupt_pending_traffic()?, 2);
+        assert_eq!(other.interrupt_pending_traffic()?, 3);
+        let shown = row(shown_id)?;
+        assert!(shown.response_body_cut(), "{}", shown.state_reason);
+        assert!(
+            shown
+                .state_reason
+                .contains("still arriving; Penta stopped before the response ended"),
+            "{}",
+            shown.state_reason
+        );
         assert_eq!(row(slow_id)?.state, TrafficState::Interrupted);
         assert!(live.complete_traffic(slow_id, &complete("/slow"), "", "slow body", Some(9))?);
 

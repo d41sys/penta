@@ -15,6 +15,7 @@ mod filter_panel;
 mod grid;
 pub(crate) mod host;
 mod import;
+mod refused;
 mod toolbar;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -252,6 +253,8 @@ pub struct State {
     settings_loaded: bool,
     /// Why the last query failed (not an HTTPQL rejection, which shows under its field).
     error: Option<String>,
+    /// Clients that would not take the proxy's certificate.
+    refused: Vec<proxy::TlsRefusal>,
     next_rev: u64,
     loaded: bool,
     paging: bool,
@@ -314,6 +317,7 @@ impl State {
             filter_opened: None,
             settings_loaded: false,
             error: None,
+            refused: Vec::new(),
             next_rev: 0,
             loaded: false,
             paging: false,
@@ -583,6 +587,12 @@ fn load_more(app: &mut App, log: Log) -> bool {
 /// Bus events: a started exchange tails new rows, a finished one is re-read in place. A paused
 /// log counts what is stored instead.
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
+    // A refusal, or traffic that may mean one is past.
+    if ev.payload.get("tls_refused").is_some()
+        || (ev.kind == EventKind::TrafficExchangeStarted && !app.history.refused.is_empty())
+    {
+        refused::refresh(app);
+    }
     for log in Log::ALL {
         let h = log.of_mut(app);
         if h.paused.is_some() {
@@ -598,7 +608,15 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
             continue;
         }
         match ev.kind {
-            EventKind::TrafficExchangeStarted => h.want_tail = true,
+            // Said again when a long response shows what has come so far.
+            EventKind::TrafficExchangeStarted if ev.payload.get("arriving").is_none() => {
+                h.want_tail = true;
+            }
+            EventKind::TrafficExchangeStarted => h.want_settle.extend(
+                ev.payload
+                    .get("traffic_id")
+                    .and_then(serde_json::Value::as_i64),
+            ),
             EventKind::TrafficExchangeCaptured | EventKind::TrafficExchangeFailed => {
                 match ev
                     .payload
@@ -1030,6 +1048,10 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar::view(app, cx, log))
+        .children(match log {
+            Log::History => refused::view(app, cx),
+            Log::Logger => Vec::new(),
+        })
         .child(body);
     for overlay in toolbar::overlays(app, cx, log) {
         pane = pane.child(overlay);

@@ -31,6 +31,7 @@ mod rendering;
 mod sessions;
 mod target;
 mod upstream;
+pub(crate) use upstream::keep_encrypted;
 mod workbench;
 mod workspace_page;
 

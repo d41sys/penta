@@ -452,7 +452,9 @@ impl WorkspaceStore {
                     t.mime_type, t.page_title, t.extension, t.tool, t.duration_ms, {HAS_PARAMS_SQL},
                     COALESCE(a.color, ''), COALESCE(a.note, ''), COALESCE(a.bookmarked, 0),
                     COALESCE(a.tags_json, ''), t.request_blob_hash, t.response_blob_hash,
-                    t.request_body_missing, instr(t.state_reason, '{CUT_BODY_REASON}') > 0
+                    t.request_body_missing,
+                    instr(t.state_reason, '{CUT_BODY_REASON}') > 0
+                        OR instr(t.state_reason, '{CAPTURE_CUT_REASON}') > 0
                  {QUERY_FROM} {where_sql} ORDER BY {order_sql}"
             ))?;
             stmt.query_map(rusqlite::params_from_iter(args.iter()), |row| {
@@ -607,6 +609,9 @@ impl WorkspaceStore {
 /// of that body is never all of it.
 pub const CUT_BODY_REASON: &str = "upstream response body failed";
 
+/// How a row's reason starts when History kept only the start of the response body.
+pub const CAPTURE_CUT_REASON: &str = "response body cut in History";
+
 /// Body verdicts kept before the cache starts again.
 const MAX_BODY_VERDICTS: usize = 200_000;
 
@@ -758,7 +763,7 @@ struct RowFields {
     req_blob: Option<String>,
     resp_blob: Option<String>,
     request_body_missing: bool,
-    /// The server cut the response body off.
+    /// History holds only the start of the response body.
     response_cut: bool,
 }
 
