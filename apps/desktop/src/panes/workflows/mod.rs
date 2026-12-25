@@ -283,7 +283,11 @@ pub fn preview_workflow_dry_run(
             let scope_note = if scope_allow_count == 0 {
                 "scope allowlist empty (fail-closed for active targets)".to_string()
             } else {
-                format!("{scope_allow_count} in-scope host pattern(s)")
+                ui::count_label(
+                    scope_allow_count,
+                    "in-scope host pattern",
+                    "in-scope host patterns",
+                )
             };
             let summary = format!(
                 "DAG valid ({} stages), {scope_note}, {gated_count} gated, {blocked_count} blocked, cleanup: {}",
@@ -329,14 +333,22 @@ pub fn cbom_migration_recommendations(report: &CbomReadinessReport) -> Vec<Strin
     let mut recs = Vec::new();
     if report.deprecated_weak_count > 0 {
         recs.push(format!(
-            "Eliminate {} deprecated/weak primitive(s) immediately (MD5/SHA-1/RC4/3DES/RSA-1024) — replace hashes with SHA-256/SHA-384 and ciphers with AES-256-GCM or ChaCha20-Poly1305.",
-            report.deprecated_weak_count
+            "Eliminate {} immediately (MD5/SHA-1/RC4/3DES/RSA-1024) — replace hashes with SHA-256/SHA-384 and ciphers with AES-256-GCM or ChaCha20-Poly1305.",
+            ui::count_label(
+                report.deprecated_weak_count,
+                "deprecated or weak primitive",
+                "deprecated or weak primitives",
+            )
         ));
     }
     if report.quantum_vulnerable_count > 0 {
         recs.push(format!(
-            "Plan hybrid PQC migration for {} quantum-vulnerable asymmetric asset(s): adopt X25519MLKEM768 (NIST FIPS 203) for TLS key exchange and ML-DSA (NIST FIPS 204) for signatures.",
-            report.quantum_vulnerable_count
+            "Plan hybrid PQC migration for {}: adopt X25519MLKEM768 (NIST FIPS 203) for TLS key exchange and ML-DSA (NIST FIPS 204) for signatures.",
+            ui::count_label(
+                report.quantum_vulnerable_count,
+                "quantum-vulnerable asymmetric asset",
+                "quantum-vulnerable asymmetric assets",
+            )
         ));
     }
     if report.pqc_ready_count == 0 && report.total_crypto_assets > 0 {
