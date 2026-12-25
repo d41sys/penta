@@ -21,6 +21,7 @@
         "what": "API1-BOLA-SEQUENTIAL-ID"
       }
     ],
+    "to_judge": [],
     "other_reports": [
       {
         "route": "GET /lab/api/admin/users",
@@ -74,6 +75,7 @@
       }
     ],
     "false_alarms": [],
+    "to_judge": [],
     "other_reports": [],
     "untested": [
       {
@@ -307,6 +309,7 @@
         "what": "bypassed as bob"
       }
     ],
+    "to_judge": [],
     "other_reports": [
       {
         "route": "GET /.git/HEAD",
@@ -1008,6 +1011,16 @@
     "safe_routes_reported": 0,
     "missed": [],
     "false_alarms": [],
+    "to_judge": [
+      {
+        "route": "GET /lab/admin",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/login",
+        "what": "exposed file"
+      }
+    ],
     "other_reports": [
       {
         "route": "GET /.well-known/security.txt",
@@ -1031,10 +1044,6 @@
       },
       {
         "route": "GET /assets",
-        "what": "exposed file"
-      },
-      {
-        "route": "GET /lab/admin",
         "what": "exposed file"
       },
       {
@@ -1070,10 +1079,6 @@
         "what": "exposed file"
       },
       {
-        "route": "GET /lab/login",
-        "what": "exposed file"
-      },
-      {
         "route": "GET /lab/saml/login",
         "what": "exposed file"
       },
@@ -1104,6 +1109,7 @@
     "safe_routes_reported": 0,
     "missed": [],
     "false_alarms": [],
+    "to_judge": [],
     "other_reports": [],
     "untested": []
   },
@@ -1115,6 +1121,7 @@
     "safe_routes_reported": 0,
     "missed": [],
     "false_alarms": [],
+    "to_judge": [],
     "other_reports": [],
     "untested": [
       {
@@ -1672,54 +1679,10 @@
         "what": "PASSIVE-SCA-JQUERY"
       }
     ],
-    "other_reports": [
-      {
-        "route": "GET /.env",
-        "what": "SEC-GENERIC-ASSIGN"
-      },
-      {
-        "route": "GET /lab/api/v1/orders",
-        "what": "PASSIVE-ERR-STACKTRACE"
-      },
-      {
-        "route": "GET /lab/app",
-        "what": "PASSIVE-HDR-CSP"
-      },
-      {
-        "route": "GET /lab/app",
-        "what": "PASSIVE-HDR-REFERRER-POLICY"
-      },
-      {
-        "route": "GET /lab/app",
-        "what": "PASSIVE-HDR-XCTO"
-      },
-      {
-        "route": "GET /lab/app",
-        "what": "PASSIVE-HDR-XFO"
-      },
-      {
-        "route": "GET /lab/dom",
-        "what": "PASSIVE-HDR-CSP"
-      },
-      {
-        "route": "GET /lab/dom",
-        "what": "PASSIVE-HDR-REFERRER-POLICY"
-      },
-      {
-        "route": "GET /lab/dom",
-        "what": "PASSIVE-HDR-XCTO"
-      },
-      {
-        "route": "GET /lab/dom",
-        "what": "PASSIVE-HDR-XFO"
-      },
+    "to_judge": [
       {
         "route": "GET /lab/events",
         "what": "PASSIVE-HDR-XCTO"
-      },
-      {
-        "route": "GET /lab/files/.env",
-        "what": "SEC-GENERIC-ASSIGN"
       },
       {
         "route": "GET /lab/jwt/cached/token",
@@ -1764,6 +1727,76 @@
       {
         "route": "GET /lab/jwt/x5u/token",
         "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "POST /lab/login-guarded",
+        "what": "PASSIVE-COOKIE-FLAGS"
+      },
+      {
+        "route": "POST /lab/smuggle/safe",
+        "what": "PASSIVE-HDR-XCTO"
+      }
+    ],
+    "other_reports": [
+      {
+        "route": "GET /.env",
+        "what": "SEC-GENERIC-ASSIGN"
+      },
+      {
+        "route": "GET /lab/api/v1/orders",
+        "what": "PASSIVE-ERR-STACKTRACE"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/files/.env",
+        "what": "SEC-GENERIC-ASSIGN"
       },
       {
         "route": "GET /lab/privacy/collect",
@@ -1826,22 +1859,6 @@
         "what": "PASSIVE-HDR-XFO"
       },
       {
-        "route": "GET /lab/xss/safe",
-        "what": "PASSIVE-HDR-CSP"
-      },
-      {
-        "route": "GET /lab/xss/safe",
-        "what": "PASSIVE-HDR-REFERRER-POLICY"
-      },
-      {
-        "route": "GET /lab/xss/safe",
-        "what": "PASSIVE-HDR-XCTO"
-      },
-      {
-        "route": "GET /lab/xss/safe",
-        "what": "PASSIVE-HDR-XFO"
-      },
-      {
         "route": "GET /lab/xss/script",
         "what": "PASSIVE-HDR-CSP"
       },
@@ -1878,10 +1895,6 @@
         "what": "PASSIVE-COOKIE-FLAGS"
       },
       {
-        "route": "POST /lab/login-guarded",
-        "what": "PASSIVE-COOKIE-FLAGS"
-      },
-      {
         "route": "POST /lab/privacy/collect",
         "what": "PASSIVE-HDR-XCTO"
       },
@@ -1895,10 +1908,6 @@
       },
       {
         "route": "POST /lab/smuggle/cl-te",
-        "what": "PASSIVE-HDR-XCTO"
-      },
-      {
-        "route": "POST /lab/smuggle/safe",
         "what": "PASSIVE-HDR-XCTO"
       },
       {

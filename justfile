@@ -61,7 +61,7 @@ juice-test:
     PENTA_JUICE=http://127.0.0.1:3000 PENTA_JUICE_SAMPLES={{justfile_directory()}}/target/juice-samples \
         cargo test -p cli --test it juice_shop_ -- --include-ignored
 
-# How much of the running lab each tool finds, wrongly reports and misses (six minutes, `just juice` first)
+# How much of the running lab each tool finds, wrongly reports and misses (six minutes, on a lab just started with `just juice-stop juice`)
 juice-score:
     PENTA_JUICE=http://127.0.0.1:3000 cargo test -q -p proxy --test it lab_score:: -- --ignored --nocapture
 

@@ -49,7 +49,12 @@ fn audit(
     }
 }
 
-fn post(ws: &Workspace, path: &str, content: &[(&str, &str)], body: &str) -> ReplayRequest {
+pub(super) fn post(
+    ws: &Workspace,
+    path: &str,
+    content: &[(&str, &str)],
+    body: &str,
+) -> ReplayRequest {
     ReplayRequest {
         method: "POST".to_string(),
         url: ws.url(path),

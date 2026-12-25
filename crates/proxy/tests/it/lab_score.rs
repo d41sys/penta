@@ -16,7 +16,7 @@ use proxy::scan_report::ScanEnding;
 use proxy::{ReplayRequest, issue_defs};
 use serde::{Deserialize, Serialize};
 
-use super::juice_lab::{FORM, HOST_FROM_LAB, JSON, lab_catcher, lab_login, login_body};
+use super::juice_lab::{FORM, HOST_FROM_LAB, JSON, lab_catcher, lab_login, login_body, post};
 use super::juice_shop_e2e::{TestResult, Workspace, authority, get, headers, juice, via_proxy};
 
 type Error = Box<dyn std::error::Error>;
@@ -837,7 +837,10 @@ struct Score {
     safe_routes_reported: usize,
     missed: BTreeSet<Line>,
     false_alarms: BTreeSet<Line>,
-    /// Reports the index neither asks for nor rules out.
+    /// Reports on other routes without a flaw. The index does not say whether they are true: a
+    /// page without an XSS can lack a header.
+    to_judge: BTreeSet<Line>,
+    /// Reports on routes that have a flaw, which is not the one reported.
     other_reports: BTreeSet<Line>,
     untested: BTreeSet<Line>,
 }
@@ -848,6 +851,7 @@ fn score(tool: Tool, pages: &[Page], run: Run) -> Score {
     let mut score = Score::default();
     let mut wanted = BTreeSet::new();
     let mut safe = BTreeSet::new();
+    let mut without_flaw = BTreeSet::new();
     for route in pages.iter().map(|p| &p.route) {
         let id = route.id();
         if route.is_safe() {
@@ -855,8 +859,9 @@ fn score(tool: Tool, pages: &[Page], run: Run) -> Score {
             if (route.is_for(tool) || tool.claims_a_way_in())
                 && (!about(&run.untested) || about(&run.reports))
             {
-                safe.insert(id);
+                safe.insert(id.clone());
             }
+            without_flaw.insert(id);
             continue;
         }
         if !route.is_for(tool) {
@@ -887,12 +892,16 @@ fn score(tool: Tool, pages: &[Page], run: Run) -> Score {
     {
         score.recall = (score.found as f64 / score.flaws as f64 * 1_000.0).round() / 1_000.0;
     }
-    let (alarms, others) = run
+    let (alarms, others): (_, BTreeSet<Line>) = run
         .reports
         .into_iter()
         .filter(|line| !wanted.contains(line))
         .partition(|line| safe.contains(&line.route));
+    let (to_judge, others) = others
+        .into_iter()
+        .partition(|line| without_flaw.contains(&line.route));
     score.false_alarms = alarms;
+    score.to_judge = to_judge;
     score.other_reports = others;
     score.safe_routes = safe.len();
     score.safe_routes_reported = routes(&score.false_alarms).len();
@@ -911,7 +920,7 @@ fn routes(lines: &BTreeSet<Line>) -> BTreeMap<&str, Vec<&str>> {
 
 fn print(scores: &Scores) {
     println!(
-        "\n{:<18}{:>6}{:>7}{:>8}{:>8}{:>13}{:>14}{:>15}",
+        "\n{:<18}{:>6}{:>7}{:>8}{:>8}{:>13}{:>14}{:>10}{:>15}",
         "Tool",
         "Flaws",
         "Found",
@@ -919,6 +928,7 @@ fn print(scores: &Scores) {
         "Recall",
         "Safe routes",
         "False alarms",
+        "To judge",
         "Other reports"
     );
     for tool in Tool::ALL.map(Tool::name) {
@@ -926,13 +936,14 @@ fn print(scores: &Scores) {
             continue;
         };
         println!(
-            "{tool:<18}{:>6}{:>7}{:>8}{:>7.1}%{:>13}{:>14}{:>15}",
+            "{tool:<18}{:>6}{:>7}{:>8}{:>7.1}%{:>13}{:>14}{:>10}{:>15}",
             score.flaws,
             score.found,
             score.missed.len(),
             score.recall * 100.0,
             score.safe_routes,
             score.safe_routes_reported,
+            score.to_judge.len(),
             score.other_reports.len(),
         );
     }
@@ -949,9 +960,12 @@ fn print(scores: &Scores) {
     list("False alarms, on routes without a flaw", |score| {
         &score.false_alarms
     });
+    list("To judge, on routes without a flaw", |score| {
+        &score.to_judge
+    });
 }
 
-/// What `now` misses or wrongly reports and `then` did not.
+/// What `now` misses, or reports on a route without a flaw, and `then` did not.
 fn worse(now: &Scores, then: &Scores) -> Vec<String> {
     let mut lines = Vec::new();
     let none = Score::default();
@@ -960,6 +974,7 @@ fn worse(now: &Scores, then: &Scores) -> Vec<String> {
         for (what, new, old) in [
             ("misses", &score.missed, &old.missed),
             ("wrongly reports", &score.false_alarms, &old.false_alarms),
+            ("reports, to judge,", &score.to_judge, &old.to_judge),
         ] {
             let new = new.difference(old);
             lines.extend(new.map(|line| format!("{tool} {what} {}: {}", line.route, line.what)));
@@ -987,6 +1002,14 @@ async fn every_tool_on_every_route() -> TestResult {
         admin: lab_login(&ws, "admin").await?,
         bob: lab_login(&ws, "bob").await?,
     };
+    // The active scan locks alice out here until the lab restarts, and a locked page hides what the
+    // passive scan reports on it.
+    let guarded = post(&ws, "/lab/login-guarded", &[FORM], &login_body("alice"));
+    if ws.send(&guarded).await?.status_code == 423 {
+        return Err("this lab was attacked before: start a clean one with \
+             `just juice-stop juice`"
+            .into());
+    }
     let mut pages = Vec::new();
     for route in index.routes {
         let requests = requests_for(&ws, &route, sample, &sessions).await?;
@@ -1027,7 +1050,7 @@ async fn every_tool_on_every_route() -> TestResult {
         println!("To make this the score to compare with: cp {SCORE} {BASELINE}");
     }
     if !lost.is_empty() {
-        return Err(format!("{} worse than {BASELINE}", lost.len()).into());
+        return Err(format!("{} not in {BASELINE}", lost.len()).into());
     }
     Ok(())
 }

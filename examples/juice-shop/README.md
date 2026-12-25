@@ -21,16 +21,17 @@ In Penta, add `127.0.0.1:3000` to the scope. Add `127.0.0.1:3443` to `127.0.0.1:
 
 ## Score
 
-`just juice-score` runs the passive scan, active scan, API scan, content discovery, JWT attack, desync scan and authorization check on every route, and compares their reports with `/lab/index.json`. It prints a table and the list of misses and false alarms, and writes both to `target/juice-score.json`.
+`just juice-score` runs the passive scan, active scan, API scan, content discovery, JWT attack, desync scan and authorization check on every route, and compares their reports with `/lab/index.json`. It prints a table and lists the misses, the false alarms and the reports to judge, and writes them to `target/juice-score.json`. It needs a lab that was not attacked before: `just juice-stop juice` starts a clean one.
 
 |Column|Counts|
 |---|---|
 |Flaws, Found, Missed, Recall|Flaws on routes that name the tool. A route can have more than one.|
 |Safe routes|Routes marked `None` that the tool gave a verdict on. The passive scan, API scan and content discovery describe an answer, so they count only routes that name them.|
 |False alarms|Safe routes the tool reported something on.|
-|Other reports|Reports that the index neither asks for nor rules out, such as a missing header on an XSS page. They are not compared, and a lab that was attacked before can give one more or less.|
+|To judge|Reports on the other routes marked `None`. The index does not say whether they are true: a page without an XSS can still lack a header.|
+|Other reports|Reports on a route with a flaw that name something else, such as a missing header on an XSS page. They are not compared.|
 
-`score.json` in this folder is the score to compare with. The command fails when a flaw is missed or a false alarm raised that is not in it. When the new score is the one to keep, copy `target/juice-score.json` over it.
+`score.json` in this folder is the score to compare with. The command fails on a miss, a false alarm or a report to judge that is not in it. When the new score is the one to keep, copy `target/juice-score.json` over it.
 
 A new route needs its request and the rule that names its flaw in `crates/proxy/tests/it/lab_score.rs`.
 
