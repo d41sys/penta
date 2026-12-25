@@ -388,6 +388,7 @@ fn start(app: &mut App, launch: Launch, plan: Plan) {
             let egress = Egress {
                 policy: host.scope.lock().await.clone(),
                 pacer: host.pacer.lock().await.clone(),
+                upstream: proxy::Upstream::load(&host.store)?,
             };
             match launch {
                 Launch::Fuzz(approval) => {

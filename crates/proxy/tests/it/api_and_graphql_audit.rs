@@ -785,7 +785,13 @@ async fn active_probes_detect_cors_reflection_and_graphql_introspection_on_loopb
 
     let target_url = format!("http://{addr}/graphql");
     let scope = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let report = run_api_active_probes(&target_url, &scope, &ApiProbeConfig::default()).await?;
+    let report = run_api_active_probes(
+        &target_url,
+        &scope,
+        &proxy::Upstream::direct(),
+        &ApiProbeConfig::default(),
+    )
+    .await?;
 
     let _ = shutdown.send(());
 
@@ -840,7 +846,13 @@ async fn active_probes_block_mutating_graphql_post_when_passive_only_lock_enable
         ScopePolicy::new(vec![addr.to_string()], vec![], true).with_passive_only_lock(true);
 
     // 1. GraphQL POST introspection probe MUST be denied BEFORE any network dial.
-    let err = run_api_active_probes(&target_url, &locked_scope, &ApiProbeConfig::default()).await;
+    let err = run_api_active_probes(
+        &target_url,
+        &locked_scope,
+        &proxy::Upstream::direct(),
+        &ApiProbeConfig::default(),
+    )
+    .await;
     assert!(matches!(err, Err(ApiAuditError::ScopeDenied { .. })));
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -854,7 +866,13 @@ async fn active_probes_block_mutating_graphql_post_when_passive_only_lock_enable
         probe_graphql_introspection: false,
         ..ApiProbeConfig::default()
     };
-    let report = run_api_active_probes(&target_url, &locked_scope, &cors_only).await?;
+    let report = run_api_active_probes(
+        &target_url,
+        &locked_scope,
+        &proxy::Upstream::direct(),
+        &cors_only,
+    )
+    .await?;
     assert!(report.cors_probed);
     assert!(!report.graphql_introspection_probed);
     assert!(report.findings.is_empty());
@@ -891,7 +909,8 @@ async fn active_probes_never_follow_redirects_and_cap_streamed_response_body() -
         max_response_bytes: usize::MAX, // must still be clamped to 256 KiB internally
         ..ApiProbeConfig::default()
     };
-    let report = run_api_active_probes(&target_url, &scope, &config).await?;
+    let report =
+        run_api_active_probes(&target_url, &scope, &proxy::Upstream::direct(), &config).await?;
     assert!(report.cors_probed);
     assert!(report.graphql_introspection_probed);
     assert!(report.findings.is_empty());
@@ -924,20 +943,32 @@ async fn active_probes_reject_ssrf_metadata_private_ips_bad_schemes_and_out_of_s
     let imds = run_api_active_probes(
         "http://169.254.169.254/latest/meta-data/",
         &permissive_scope,
+        &proxy::Upstream::direct(),
         &cfg,
     )
     .await;
     assert!(matches!(imds, Err(ApiAuditError::DnsPinFailed { .. })));
 
     // 2. Private RFC 1918 IPs blocked fail-closed
-    let rfc1918_10 = run_api_active_probes("http://10.0.0.1/api", &permissive_scope, &cfg).await;
+    let rfc1918_10 = run_api_active_probes(
+        "http://10.0.0.1/api",
+        &permissive_scope,
+        &proxy::Upstream::direct(),
+        &cfg,
+    )
+    .await;
     assert!(matches!(
         rfc1918_10,
         Err(ApiAuditError::DnsPinFailed { .. })
     ));
 
-    let rfc1918_192 =
-        run_api_active_probes("http://192.168.1.10/api", &permissive_scope, &cfg).await;
+    let rfc1918_192 = run_api_active_probes(
+        "http://192.168.1.10/api",
+        &permissive_scope,
+        &proxy::Upstream::direct(),
+        &cfg,
+    )
+    .await;
     assert!(matches!(
         rfc1918_192,
         Err(ApiAuditError::DnsPinFailed { .. })
@@ -951,8 +982,13 @@ async fn active_probes_reject_ssrf_metadata_private_ips_bad_schemes_and_out_of_s
         Response::new(Full::new(Bytes::new()))
     })
     .await?;
-    let loopback_res =
-        run_api_active_probes(&format!("http://{addr}/api"), &permissive_scope, &cfg).await;
+    let loopback_res = run_api_active_probes(
+        &format!("http://{addr}/api"),
+        &permissive_scope,
+        &proxy::Upstream::direct(),
+        &cfg,
+    )
+    .await;
     assert!(matches!(
         loopback_res,
         Err(ApiAuditError::DnsPinFailed { .. })
@@ -961,15 +997,32 @@ async fn active_probes_reject_ssrf_metadata_private_ips_bad_schemes_and_out_of_s
     let _ = shutdown.send(());
 
     // 4. Non-http(s) schemes rejected fail-closed
-    let file_err = run_api_active_probes("file:///etc/passwd", &permissive_scope, &cfg).await;
+    let file_err = run_api_active_probes(
+        "file:///etc/passwd",
+        &permissive_scope,
+        &proxy::Upstream::direct(),
+        &cfg,
+    )
+    .await;
     assert!(matches!(file_err, Err(ApiAuditError::InvalidUrl { .. })));
 
-    let ftp_err = run_api_active_probes("ftp://127.0.0.1/api", &permissive_scope, &cfg).await;
+    let ftp_err = run_api_active_probes(
+        "ftp://127.0.0.1/api",
+        &permissive_scope,
+        &proxy::Upstream::direct(),
+        &cfg,
+    )
+    .await;
     assert!(matches!(ftp_err, Err(ApiAuditError::InvalidUrl { .. })));
 
     // 5. Out-of-scope target rejected fail-closed before DNS/dial
-    let out_of_scope =
-        run_api_active_probes("https://out-of-scope.example/api", &permissive_scope, &cfg).await;
+    let out_of_scope = run_api_active_probes(
+        "https://out-of-scope.example/api",
+        &permissive_scope,
+        &proxy::Upstream::direct(),
+        &cfg,
+    )
+    .await;
     assert!(matches!(
         out_of_scope,
         Err(ApiAuditError::ScopeDenied { .. })

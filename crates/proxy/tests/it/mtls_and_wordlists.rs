@@ -17,10 +17,11 @@ use p12_keystore::{
 };
 use policy::ScopePolicy;
 use proxy::{
-    ClientCertError, ClientCertPassphrase, ClientIdentity, MAX_CLIENT_CERT_INPUT_BYTES,
-    MAX_LAYER0_WORDLIST_BYTES, PrivateKeyFormat, ReplayError, ReplayOptions, ReplayRequest,
-    UpstreamTlsConfig, WordlistCategory, all_wordlists, deduplicated_entries, get_wordlist,
-    list_wordlist_metadata, replay_with_tls, total_embedded_bytes, wordlists_by_category,
+    ClientCertError, ClientCertPassphrase, ClientIdentity, HostPattern,
+    MAX_CLIENT_CERT_INPUT_BYTES, MAX_LAYER0_WORDLIST_BYTES, PrivateKeyFormat, ReplayError,
+    ReplayOptions, ReplayRequest, Upstream, WordlistCategory, all_wordlists, deduplicated_entries,
+    get_wordlist, list_wordlist_metadata, replay_with_options, total_embedded_bytes,
+    wordlists_by_category,
 };
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
@@ -403,16 +404,17 @@ fn debug_output_redacts_private_key_material_and_passphrases()
         leaf.pem().as_bytes(),
         key_pem.as_bytes(),
     )?);
-    let tls_cfg = UpstreamTlsConfig::new().with_client_identity(Arc::clone(&identity));
+    let upstream =
+        Upstream::direct().with_client_identity(HostPattern::parse("*")?, Arc::clone(&identity));
     let replay_opts = ReplayOptions {
-        upstream_tls: Some(&tls_cfg),
+        upstream: Some(&upstream),
         ..ReplayOptions::default()
     };
 
     for rendered in [
         format!("{identity:?}"),
         format!("{identity:#?}"),
-        format!("{tls_cfg:?}"),
+        format!("{upstream:?}"),
         format!("{replay_opts:?}"),
     ] {
         assert!(
@@ -564,6 +566,19 @@ async fn spawn_mtls_loopback_server(
     Ok((addr, accepted_http_hits, shutdown_tx, handle))
 }
 
+async fn send(
+    request: &ReplayRequest,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    upstream: &Upstream,
+) -> Result<proxy::ReplayResponse, ReplayError> {
+    let options = ReplayOptions {
+        upstream: Some(upstream),
+        ..ReplayOptions::default()
+    };
+    replay_with_options(request, policy, store, options).await
+}
+
 #[tokio::test]
 async fn live_loopback_mtls_replay_accepts_valid_pem_and_pkcs12_and_rejects_missing_or_untrusted_cert()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -593,8 +608,10 @@ async fn live_loopback_mtls_replay_accepts_valid_pem_and_pkcs12_and_rejects_miss
 
     let store = WorkspaceStore::open_in_memory()?;
     let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
-    let base_tls =
-        UpstreamTlsConfig::new().with_extra_root_ca_pem(server_ca.cert.pem().as_bytes())?;
+    let with_identity = |identity| {
+        HostPattern::parse("*")
+            .map(|every| Upstream::direct().with_client_identity(every, identity))
+    };
 
     let req = ReplayRequest {
         method: "GET".to_string(),
@@ -608,11 +625,25 @@ async fn live_loopback_mtls_replay_accepts_valid_pem_and_pkcs12_and_rejects_miss
         format!("{}{}", trusted_client_leaf.pem(), client_ca.cert.pem()).as_bytes(),
         trusted_client_key.serialize_pem().as_bytes(),
     )?);
-    let tls_pem = base_tls.clone().with_client_identity(pem_identity);
-    let resp_pem = replay_with_tls(&req, &policy, &store, None, None, &tls_pem).await?;
+    let tls_pem = with_identity(pem_identity)?;
+    let resp_pem = send(&req, &policy, &store, &tls_pem).await?;
     assert_eq!(resp_pem.status_code, 200);
     assert!(resp_pem.body_utf8.contains("\"mtls\":\"verified\""));
     assert!(resp_pem.body_utf8.contains("/api/v1/mtls-check"));
+    assert_eq!(server_hits.load(Ordering::SeqCst), 1);
+    // The server's CA is private: the exchange is recorded, tagged as unverified.
+    let tagged = store
+        .list_traffic_annotations()?
+        .get(&resp_pem.traffic_id)
+        .is_some_and(|a| a.tags.iter().any(|t| t == proxy::TLS_UNVERIFIED_TAG));
+    assert!(tagged, "the row is not tagged unverified");
+    // With strict verification the same send is refused.
+    let strict = tls_pem.clone().with_strict_tls(true);
+    let refused = send(&req, &policy, &store, &strict).await;
+    assert!(
+        matches!(refused, Err(ReplayError::Transport(_))),
+        "{refused:?}"
+    );
     assert_eq!(server_hits.load(Ordering::SeqCst), 1);
 
     // Case B: Valid PKCS#12 client identity -> 200 OK
@@ -624,14 +655,14 @@ async fn live_loopback_mtls_replay_accepts_valid_pem_and_pkcs12_and_rejects_miss
         false,
     )?;
     let p12_identity = Arc::new(ClientIdentity::from_pkcs12(&p12_bytes, "live-mtls-pass")?);
-    let tls_p12 = base_tls.clone().with_client_identity(p12_identity);
-    let resp_p12 = replay_with_tls(&req, &policy, &store, None, None, &tls_p12).await?;
+    let tls_p12 = with_identity(p12_identity)?;
+    let resp_p12 = send(&req, &policy, &store, &tls_p12).await?;
     assert_eq!(resp_p12.status_code, 200);
     assert!(resp_p12.body_utf8.contains("\"mtls\":\"verified\""));
     assert_eq!(server_hits.load(Ordering::SeqCst), 2);
 
     // Case C: Missing client certificate -> rejected by TLS handshake
-    let res_no_cert = replay_with_tls(&req, &policy, &store, None, None, &base_tls).await;
+    let res_no_cert = send(&req, &policy, &store, &Upstream::direct()).await;
     assert!(
         matches!(res_no_cert, Err(ReplayError::Transport(_))),
         "expected TLS handshake rejection when client cert is missing, got {res_no_cert:?}"
@@ -643,8 +674,8 @@ async fn live_loopback_mtls_replay_accepts_valid_pem_and_pkcs12_and_rejects_miss
         format!("{}{}", rogue_client_leaf.pem(), rogue_ca.cert.pem()).as_bytes(),
         rogue_client_key.serialize_pem().as_bytes(),
     )?);
-    let tls_rogue = base_tls.clone().with_client_identity(rogue_identity);
-    let res_rogue = replay_with_tls(&req, &policy, &store, None, None, &tls_rogue).await;
+    let tls_rogue = with_identity(rogue_identity)?;
+    let res_rogue = send(&req, &policy, &store, &tls_rogue).await;
     assert!(
         matches!(res_rogue, Err(ReplayError::Transport(_))),
         "expected TLS handshake rejection when client cert is untrusted, got {res_rogue:?}"

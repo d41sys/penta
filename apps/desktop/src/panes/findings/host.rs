@@ -263,7 +263,7 @@ impl Host {
                     let report = run_retest(
                         &policy,
                         &check,
-                        Some(route),
+                        route,
                         Some(&vault),
                         Some(ScriptHistory {
                             store: &store,

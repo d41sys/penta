@@ -6,12 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use policy::ScopePolicy;
-use proxy::ReplayRequest;
 use proxy::active::{ActiveAuditConfig, AuditReport, AuditRequest, CheckId, run_active_audit};
 use proxy::intruder::AttackControl;
 use proxy::scan_report::ScanEnding;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use proxy::{ReplayRequest, Upstream};
 
 use super::juice_shop_e2e::{
     TestResult, Workspace, authority, get, headers, juice, proxy_get, via_proxy, wait_for,
@@ -132,19 +130,18 @@ async fn browse_over_tls(
     proxy: std::net::SocketAddr,
     target: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut tcp = TcpStream::connect(proxy).await?;
-    let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
-    tcp.write_all(connect.as_bytes()).await?;
-    let mut answer = [0_u8; 1024];
-    let n = tcp.read(&mut answer).await?;
-    assert!(String::from_utf8_lossy(&answer[..n]).contains(" 200 "));
-    let mut tls = proxy::connect_upstream_tls(tcp, "127.0.0.1").await?.stream;
-    let request = format!("GET /lab/login HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n");
-    tls.write_all(request.as_bytes()).await?;
-    let mut body = Vec::new();
-    // The proxy may close without a TLS goodbye once the answer is out.
-    let _ = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut body)).await?;
-    assert!(String::from_utf8_lossy(&body).starts_with("HTTP/1.1 200"));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(format!("http://{proxy}"))?)
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let answer = client
+        .get(format!("https://{target}/lab/login"))
+        .send()
+        .await?;
+    assert_eq!(answer.status(), 200);
+    answer.bytes().await?;
     Ok(())
 }
 
@@ -849,7 +846,7 @@ async fn websocket_audit_flags_the_support_and_export_sockets() -> TestResult {
         origin: Some("https://evil.invalid".to_string()),
         ..WsReplayRequest::text(socket("/lab/ws/support?token=abc"), "{broken")
     };
-    let support = execute_ws_replay(&request, &ws.policy).await?;
+    let support = execute_ws_replay(&request, &ws.policy, &Upstream::direct()).await?;
     let rules: BTreeSet<&str> = support
         .security_findings
         .iter()
@@ -868,7 +865,7 @@ async fn websocket_audit_flags_the_support_and_export_sockets() -> TestResult {
         headers: headers(&[("Sec-WebSocket-Extensions", "permessage-deflate")]),
         ..WsReplayRequest::text(socket("/lab/ws/export"), "go")
     };
-    let export = execute_ws_replay(&request, &ws.policy).await?;
+    let export = execute_ws_replay(&request, &ws.policy, &Upstream::direct()).await?;
     let rules: BTreeSet<&str> = export
         .security_findings
         .iter()
@@ -882,8 +879,13 @@ async fn websocket_audit_flags_the_support_and_export_sockets() -> TestResult {
         origin: Some(origin),
         ..WsReplayRequest::text(socket("/lab/ws/safe"), "hi")
     };
-    execute_ws_replay(&from(ws.url("")), &ws.policy).await?;
-    let refused = execute_ws_replay(&from("https://evil.invalid".to_string()), &ws.policy).await;
+    execute_ws_replay(&from(ws.url("")), &ws.policy, &Upstream::direct()).await?;
+    let refused = execute_ws_replay(
+        &from("https://evil.invalid".to_string()),
+        &ws.policy,
+        &Upstream::direct(),
+    )
+    .await;
     let refused = refused
         .err()
         .ok_or("another origin was let in")?
@@ -1028,7 +1030,8 @@ async fn tls_assessment_names_each_certificate_problem() -> TestResult {
         ),
     ] {
         let policy = ScopePolicy::new(vec![format!("localhost:{port}")], vec![], true);
-        let assessment = assess_tls("localhost", port, &policy, &ws.pacer).await?;
+        let assessment =
+            assess_tls("localhost", port, &policy, &Upstream::direct(), &ws.pacer).await?;
         let ids: BTreeSet<String> = findings(&assessment, now)
             .into_iter()
             .map(|f| f.id)

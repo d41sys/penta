@@ -28,6 +28,8 @@ use thiserror::Error;
 use url::Url;
 
 use crate::audit_config::action_risk_for_method;
+use crate::dial::{self, RouteError};
+use crate::upstream::Upstream;
 
 /// Maximum request or response body bytes inspected during passive API auditing (`512 KiB`).
 pub const MAX_API_AUDIT_BODY_BYTES: usize = 512 * 1024;
@@ -1716,17 +1718,19 @@ pub struct ApiProbeReport {
 pub async fn run_api_active_probes(
     target_url: &str,
     scope: &ScopePolicy,
+    upstream: &Upstream,
     config: &ApiProbeConfig,
 ) -> Result<ApiProbeReport, ApiAuditError> {
     let resolver =
         PinnedResolver::from_system().map_err(|e| ApiAuditError::ResolverInit(e.to_string()))?;
-    run_api_active_probes_with_resolver(target_url, scope, config, &resolver).await
+    run_api_active_probes_with_resolver(target_url, scope, upstream, config, &resolver).await
 }
 
 /// Variant of [`run_api_active_probes`] accepting an explicit [`PinnedResolver`].
 pub async fn run_api_active_probes_with_resolver(
     target_url: &str,
     scope: &ScopePolicy,
+    upstream: &Upstream,
     config: &ApiProbeConfig,
     resolver: &PinnedResolver,
 ) -> Result<ApiProbeReport, ApiAuditError> {
@@ -1767,10 +1771,15 @@ pub async fn run_api_active_probes_with_resolver(
         evaluate_scope_fail_closed(scope, target_url, effective_risk)?;
     }
 
-    let pinned_addrs = resolver
-        .resolve_and_pin(scope, &host, port, effective_risk)
+    let route = dial::route(scope, resolver, None, upstream, &host, port, effective_risk)
         .await
-        .map_err(|err| map_dns_pin_error(target_url, &host, err))?;
+        .map_err(|err| match err {
+            RouteError::Target(err) => map_dns_pin_error(target_url, &host, err),
+            RouteError::Refused(reason) => ApiAuditError::Transport {
+                url: target_url.to_string(),
+                reason,
+            },
+        })?;
 
     let bounded_timeout = config.timeout.clamp(
         Duration::from_millis(MIN_API_PROBE_TIMEOUT_MS),
@@ -1780,17 +1789,16 @@ pub async fn run_api_active_probes_with_resolver(
         .max_response_bytes
         .clamp(1, MAX_API_PROBE_RESPONSE_BYTES);
 
-    let resolve_host = host.trim_matches(['[', ']']);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+    let transport = |reason: String| ApiAuditError::Transport {
+        url: target_url.to_string(),
+        reason,
+    };
+    let client = route
+        .http_client()
+        .map_err(transport)?
         .timeout(bounded_timeout)
-        .resolve_to_addrs(resolve_host, &pinned_addrs)
         .build()
-        .map_err(|e| ApiAuditError::Transport {
-            url: target_url.to_string(),
-            reason: e.to_string(),
-        })?;
+        .map_err(|e| transport(e.to_string()))?;
 
     let mut report = ApiProbeReport {
         target_url: sanitize_url_for_display(target_url),

@@ -509,6 +509,8 @@ fn scope() {
 
     let mut want: serde_json::Value = serde_json::from_str(listener).unwrap();
     want["port"] = 18899.into();
+    // A save writes every field of the settings.
+    want["client_certs"] = serde_json::json!([]);
     assert_eq!(
         kv("proxy_listener_json"),
         want,

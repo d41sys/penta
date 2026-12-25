@@ -19,7 +19,7 @@
 use crate::credential_names::{is_credential_name, is_secret_in_url};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -30,13 +30,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::audit_config::validate_custom_header_name;
+use crate::dial::{self, RouteError};
 use crate::egress::validate_request_target_path;
 use crate::group_send::{NO_VAULT, holds_handle};
+use crate::upstream::Upstream;
 use crate::websocket::{
     ParsedWsFrame, WsCompressedSize, WsDecodeError, WsFrameDecoder, WsFrameOwner, record_ws_frame,
 };
@@ -1063,21 +1064,23 @@ impl fmt::Debug for WsReplayResponse {
     }
 }
 
-/// Execute a scope-gated, SSRF-pinned RFC 6455 WebSocket replay using the system
-/// [`PinnedResolver`].
+/// Execute a scope-gated, SSRF-pinned RFC 6455 WebSocket replay, going the way `upstream` says,
+/// using the system [`PinnedResolver`].
 pub async fn execute_ws_replay(
     request: &WsReplayRequest,
     scope: &ScopePolicy,
+    upstream: &Upstream,
 ) -> Result<WsReplayResponse, WsWorkbenchError> {
     let resolver = PinnedResolver::from_system()
         .map_err(|err| WsWorkbenchError::ResolverInit(err.to_string()))?;
-    execute_ws_replay_with_resolver(request, scope, &resolver).await
+    execute_ws_replay_with_resolver(request, scope, upstream, &resolver).await
 }
 
 /// Variant of [`execute_ws_replay`] accepting an explicit [`PinnedResolver`].
 pub async fn execute_ws_replay_with_resolver(
     request: &WsReplayRequest,
     scope: &ScopePolicy,
+    upstream: &Upstream,
     resolver: &PinnedResolver,
 ) -> Result<WsReplayResponse, WsWorkbenchError> {
     let (payload, opcode) = request.resolved_payload_and_opcode();
@@ -1104,6 +1107,7 @@ pub async fn execute_ws_replay_with_resolver(
             headers: &request.headers,
         },
         scope,
+        upstream,
         resolver,
         deadline,
     )
@@ -1148,6 +1152,7 @@ struct WsUpgraded {
 async fn dial_ws_upgrade(
     target: &WsDialTarget<'_>,
     scope: &ScopePolicy,
+    upstream: &Upstream,
     resolver: &PinnedResolver,
     deadline: tokio::time::Instant,
 ) -> Result<WsUpgraded, WsWorkbenchError> {
@@ -1217,26 +1222,31 @@ async fn dial_ws_upgrade(
     }
     let validated_headers = validate_ws_custom_headers(target.headers)?;
 
-    let host_unbracketed = raw_host.trim_matches(['[', ']']).to_string();
-    let pinned_addrs = tokio::time::timeout_at(
+    let route = tokio::time::timeout_at(
         deadline,
-        resolver.resolve_and_pin(scope, &raw_host, port, ActionRisk::Active),
+        dial::route(
+            scope,
+            resolver,
+            None,
+            upstream,
+            &raw_host,
+            port,
+            ActionRisk::Active,
+        ),
     )
     .await
     .map_err(|_| WsWorkbenchError::Timeout {
         url: sanitized_url.clone(),
     })?
-    .map_err(|err| map_dns_pin_error(&sanitized_url, &raw_host, err))?;
+    .map_err(|err| match err {
+        RouteError::Target(err) => map_dns_pin_error(&sanitized_url, &raw_host, err),
+        RouteError::Refused(reason) => WsWorkbenchError::ScopeDenied {
+            url: sanitized_url.clone(),
+            reason,
+        },
+    })?;
 
-    let pinned_addr: SocketAddr =
-        *pinned_addrs
-            .first()
-            .ok_or_else(|| WsWorkbenchError::DnsPinFailed {
-                host: host_unbracketed.clone(),
-                reason: "resolver returned no pinned socket addresses".to_string(),
-            })?;
-
-    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(pinned_addr))
+    let tcp = tokio::time::timeout_at(deadline, route.connect(true))
         .await
         .map_err(|_| WsWorkbenchError::Timeout {
             url: sanitized_url.clone(),
@@ -1254,18 +1264,15 @@ async fn dial_ws_upgrade(
     };
 
     let (mut stream, cert_error): (Box<dyn WsIo>, _) = if use_tls {
-        let tls = tokio::time::timeout_at(
-            deadline,
-            crate::connect_upstream_tls(tcp, &host_unbracketed),
-        )
-        .await
-        .map_err(|_| WsWorkbenchError::Timeout {
-            url: sanitized_url.clone(),
-        })?
-        .map_err(|err| WsWorkbenchError::Transport {
-            url: sanitized_url.clone(),
-            reason: format!("TLS handshake failed: {err}"),
-        })?;
+        let tls = tokio::time::timeout_at(deadline, route.tls(tcp, &[]))
+            .await
+            .map_err(|_| WsWorkbenchError::Timeout {
+                url: sanitized_url.clone(),
+            })?
+            .map_err(|err| WsWorkbenchError::Transport {
+                url: sanitized_url.clone(),
+                reason: format!("TLS handshake failed: {err}"),
+            })?;
         (Box::new(tls.stream), tls.cert_error)
     } else {
         (Box::new(tcp), None)
@@ -1647,6 +1654,11 @@ async fn open_ws_repeater_now(
             .clamp(MIN_WS_TIMEOUT_MS, MAX_WS_TIMEOUT_MS),
     );
     let deadline = tokio::time::Instant::now() + timeout;
+    let upstream =
+        Upstream::load(&recorder.store).map_err(|reason| WsWorkbenchError::Transport {
+            url: target.url.clone(),
+            reason: format!("cannot apply the saved upstream settings: {reason}"),
+        })?;
     let upgraded = dial_ws_upgrade(
         &WsDialTarget {
             raw_url: &target.url,
@@ -1654,6 +1666,7 @@ async fn open_ws_repeater_now(
             headers: &target.headers,
         },
         scope,
+        &upstream,
         resolver,
         deadline,
     )

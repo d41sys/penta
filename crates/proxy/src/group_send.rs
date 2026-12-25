@@ -22,6 +22,7 @@ use crate::replay::{
     asks_to_close, follow_redirects_from, is_redirect_status, next_hop, replay_following_redirects,
     replay_with_options, vault_refusal,
 };
+use crate::upstream::Upstream;
 
 /// How a group's requests go out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,7 +233,7 @@ pub async fn send_group(
                 store,
                 options.blobs,
                 options.bus,
-                options.routing,
+                options.upstream,
                 GROUP_RESPONSE_TIMEOUT,
             )
             .await
@@ -448,20 +449,15 @@ async fn single_connection(
     } else {
         ActionRisk::Passive
     };
-    let target = match RawTarget::resolve(&first.url, policy, risk).await {
-        Ok(t) => t.routed(policy, options.routing, options.pipeline).await,
-        Err(e) => Err(e),
+    let upstream = match Upstream::given_or_saved(options.upstream, store) {
+        Ok(upstream) => upstream,
+        Err(e) => return all_failed(ReplayError::Upstream(e).to_string()),
     };
-    let target = match target {
-        Ok(t) => t,
-        Err(e) => return all_failed(e.to_string()),
-    };
-    if let Some(pipeline) = options.pipeline
-        && let Err(reason) =
-            pipeline.check_asset_intercept(&target.host_port, Some(target.addr.ip()))
-    {
-        return all_failed(reason);
-    }
+    let target =
+        match RawTarget::resolve(&first.url, policy, &upstream, options.pipeline, risk).await {
+            Ok(target) => target,
+            Err(e) => return all_failed(e.to_string()),
+        };
     // One lease for the connection's life, as a single send holds one for its request.
     let _lease = match options.pipeline {
         Some(pipeline) => match pipeline.acquire_lease(&target.host_port, options.actor_label) {

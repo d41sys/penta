@@ -439,6 +439,62 @@ mod authorized_browsing {
     }
 
     #[tokio::test]
+    async fn a_saved_proxy_may_be_private_or_loopback_but_never_metadata_or_link_local()
+    -> TestResult {
+        let resolver = PinnedResolver::from_system()?;
+        // No loopback lab switch.
+        let policy = ScopePolicy::new(vec!["example.com".to_string()], vec![], false);
+        for host in [
+            "127.0.0.1",
+            "[::1]",
+            "localhost",
+            "10.1.2.3",
+            "192.168.0.8",
+            "172.16.4.4",
+            "100.64.0.9",
+            "[fd12:3456::1]",
+            "[::ffff:10.0.0.1]",
+        ] {
+            let got = resolver.resolve_and_pin_proxy(&policy, host, 3128).await;
+            assert!(got.is_ok(), "{host}: {got:?}");
+        }
+        for host in [
+            "169.254.169.254",
+            "[::ffff:169.254.169.254]",
+            "[64:ff9b::a9fe:a9fe]",
+            "[2002:a9fe:a9fe::1]",
+            "[fe80::1]",
+            "[fd00:ec2::254]",
+            "[fd20:ce::254]",
+            "[fd00:c1::a9fe:a9fe]",
+            "100.100.100.200",
+            "metadata.google.internal",
+            "0.0.0.0",
+            "[::]",
+            "224.0.0.1",
+            "[ff02::1]",
+            "255.255.255.255",
+        ] {
+            let got = resolver.resolve_and_pin_proxy(&policy, host, 3128).await;
+            assert!(
+                matches!(
+                    got,
+                    Err(DnsPinError::ScopeDenied { .. } | DnsPinError::ForbiddenIp { .. })
+                ),
+                "{host}: {got:?}"
+            );
+        }
+        let denying = ScopePolicy::new(vec![], vec!["10.1.2.3".to_string()], false);
+        assert_denied(
+            "denylisted proxy",
+            &resolver
+                .resolve_and_pin_proxy(&denying, "10.1.2.3", 3128)
+                .await,
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn address_asset_rules_apply_to_every_ipv6_spelling() -> TestResult {
         let resolver = PinnedResolver::from_system()?;
         for (kind, pattern) in [

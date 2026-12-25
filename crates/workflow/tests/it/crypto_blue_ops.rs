@@ -90,7 +90,17 @@ async fn assess(
 ) -> std::result::Result<TlsAssessment, TlsAssessError> {
     let resolver = PinnedResolver::from_system()?;
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
-    assess_tls_with("127.0.0.1", port, scope, &pacer, &resolver, limits()).await
+    let upstream = proxy::Upstream::direct();
+    assess_tls_with(
+        "127.0.0.1",
+        port,
+        scope,
+        &upstream,
+        &pacer,
+        &resolver,
+        limits(),
+    )
+    .await
 }
 
 fn accepted(a: &TlsAssessment, version: &str) -> bool {

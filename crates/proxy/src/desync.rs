@@ -28,6 +28,7 @@ use crate::raw_http::{
 };
 use crate::replay::{ReplayError, ReplayRequest};
 use crate::suite::ToolSource;
+use crate::upstream::Upstream;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -135,6 +136,13 @@ pub async fn run_desync_scan(
         })
         .collect();
     let mut report = DesyncReport::default();
+    let upstream = match Upstream::load(ctx.store) {
+        Ok(upstream) => upstream,
+        Err(e) => {
+            report.error = Some(ReplayError::Upstream(e).to_string());
+            return report;
+        }
+    };
     let total = items.len();
     for (index, base) in items.into_iter().enumerate() {
         if !control.proceed().await {
@@ -147,6 +155,7 @@ pub async fn run_desync_scan(
         });
         let mut prober = Prober {
             ctx,
+            upstream: &upstream,
             control,
             base,
             timeout: Duration::from_millis(options.timeout_ms.max(1_000)),
@@ -188,6 +197,7 @@ pub async fn run_desync_scan(
 
 struct Prober<'a, 'b> {
     ctx: AttackContext<'a>,
+    upstream: &'b Upstream,
     control: &'b AttackControl,
     base: &'b ReplayRequest,
     timeout: Duration,
@@ -214,9 +224,15 @@ impl Prober<'_, '_> {
         if holds_handle(&self.base.url, &self.base.headers, &self.base.body) {
             return Err(ReplayError::Vault(NO_VAULT.to_string()).to_string());
         }
-        let target = RawTarget::resolve(&self.base.url, self.ctx.policy, ActionRisk::Active)
-            .await
-            .map_err(|e| e.to_string())?;
+        let target = RawTarget::resolve(
+            &self.base.url,
+            self.ctx.policy,
+            self.upstream,
+            None,
+            ActionRisk::Active,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         let baseline = self.baseline(&target).await?;
         let mut found = Vec::new();
         if options.probe_cl_te

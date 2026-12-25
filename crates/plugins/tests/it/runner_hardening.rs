@@ -7,6 +7,7 @@ use plugins::{
     run_tier0_http_probe,
 };
 use policy::ScopePolicy;
+use proxy::Upstream;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -435,12 +436,19 @@ async fn tier0_http_probe_pins_dns_blocks_ssrf_and_caps_response_body()
         false,
     );
     assert!(matches!(
-        run_tier0_http_probe(&no_lab_policy, "http://127.0.0.1:1/", None).await,
+        run_tier0_http_probe(
+            &no_lab_policy,
+            &Upstream::direct(),
+            "http://127.0.0.1:1/",
+            None
+        )
+        .await,
         Err(RunnerError::PolicyDenied(_))
     ));
     assert!(matches!(
         run_tier0_http_probe(
             &no_lab_policy,
+            &Upstream::direct(),
             "http://169.254.169.254/latest/meta-data/",
             None
         )
@@ -453,6 +461,7 @@ async fn tier0_http_probe_pins_dns_blocks_ssrf_and_caps_response_body()
     assert!(
         run_tier0_http_probe(
             &lab_policy,
+            &Upstream::direct(),
             "http://127.0.0.1:1/",
             Some("gopher://127.0.0.1:8080")
         )
@@ -462,6 +471,7 @@ async fn tier0_http_probe_pins_dns_blocks_ssrf_and_caps_response_body()
     assert!(
         run_tier0_http_probe(
             &lab_policy,
+            &Upstream::direct(),
             "http://127.0.0.1:1/",
             Some("http://127.0.0.1:8080\r\nX-Inject: 1")
         )
@@ -498,10 +508,22 @@ async fn tier0_http_probe_pins_dns_blocks_ssrf_and_caps_response_body()
         }
     });
 
-    let redir = run_tier0_http_probe(&lab_policy, &format!("http://{addr}/redirect"), None).await?;
+    let redir = run_tier0_http_probe(
+        &lab_policy,
+        &Upstream::direct(),
+        &format!("http://{addr}/redirect"),
+        None,
+    )
+    .await?;
     assert_eq!(redir.status_code, 302);
 
-    let big = run_tier0_http_probe(&lab_policy, &format!("http://{addr}/large"), None).await?;
+    let big = run_tier0_http_probe(
+        &lab_policy,
+        &Upstream::direct(),
+        &format!("http://{addr}/large"),
+        None,
+    )
+    .await?;
     assert_eq!(big.status_code, 200);
     assert_eq!(big.title.as_deref(), Some("Capped Title"));
     assert!(
@@ -693,6 +715,7 @@ async fn tier0_http_probe_refuses_a_private_proxy() {
     let policy = ScopePolicy::new(vec!["93.184.216.34".to_string()], vec![], false);
     let got = run_tier0_http_probe(
         &policy,
+        &Upstream::direct(),
         "http://93.184.216.34/",
         Some("http://10.255.255.1:3128"),
     )

@@ -2728,7 +2728,7 @@ async fn run_plugin_action(
     }
     let proxy_url = proxy.and_then(|route| match route {
         ProxyRoute::Listener { url, .. } | ProxyRoute::External(url) => Some(url),
-        ProxyRoute::History { .. } => None,
+        ProxyRoute::Direct(_) | ProxyRoute::History { .. } => None,
     });
     let started = plugins::actions::start_action(plugins::actions::ActionRequest {
         caller: "agent",

@@ -375,6 +375,7 @@ async fn a_crawl_is_stopped_and_reported() -> Outcome {
             crawl_targets(
                 &seeds,
                 &scope(addr),
+                &proxy::Upstream::direct(),
                 &CrawlConfig::default(),
                 &CrawlOptions::default().with_control(Arc::new(AttackControl::default())),
             )

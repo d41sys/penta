@@ -19,9 +19,10 @@ use domain::{
     Actor, AssetKind, AssetNode, BlobStore, EventBus, EventKind, ExplorationKind, ExplorationNode,
     ExplorationStatus, WorkflowRunRow, WorkspaceStore,
 };
-use plugins::{PluginRegistry, run_tier0_http_probe};
+use plugins::{PluginRegistry, RunnerError, run_tier0_http_probe};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy, generate_run_nonce};
 use protect::{AgentVaultBroker, ScanSurface, SecretScanner};
+use proxy::Upstream;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -610,10 +611,17 @@ async fn run_nodes(
             }
             WorkflowNodeKind::Tier0Probe => {
                 if let Some(ref target) = ctx.target_url {
-                    match tokio::time::timeout(
-                        remaining,
-                        run_tier0_http_probe(&effective_policy, target, ctx.proxy_url.as_deref()),
-                    )
+                    match tokio::time::timeout(remaining, async {
+                        let upstream =
+                            Upstream::load(runtime.store).map_err(RunnerError::Invalid)?;
+                        run_tier0_http_probe(
+                            &effective_policy,
+                            &upstream,
+                            target,
+                            ctx.proxy_url.as_deref(),
+                        )
+                        .await
+                    })
                     .await
                     {
                         Ok(Ok(probe)) => {

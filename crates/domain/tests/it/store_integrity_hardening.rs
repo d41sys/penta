@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use domain::blobs::BlobStore;
 use domain::store::{
     FindingEvidenceRecord, FindingRecord, FindingTriageRecord, MAX_FTS_QUERY_BYTES,
-    MAX_FTS_QUERY_TOKENS, MAX_QUERY_LIMIT, PocReplayRecord, ProxyPoolRecord, SessionCookieRecord,
-    StoreError, TrafficAnnotationRecord, TrafficRecord, WebSocketFrameRecord, WorkspaceStore,
+    MAX_FTS_QUERY_TOKENS, MAX_QUERY_LIMIT, PocReplayRecord, SessionCookieRecord, StoreError,
+    TrafficAnnotationRecord, TrafficRecord, WebSocketFrameRecord, WorkspaceStore,
 };
 use rusqlite::{Connection, params};
 
@@ -308,47 +308,6 @@ fn atomic_transactions_clean_and_rollback_multi_statement_mutations()
         let raw = Connection::open(&db_path)?;
         raw.execute_batch("DROP TRIGGER trg_abort_traffic_delete;")?;
     }
-
-    // 3. Atomic upsert_proxy_pool_entry rollback proof
-    store.upsert_proxy_pool_entry(&ProxyPoolRecord {
-        id: "p1".to_string(),
-        label: "Primary".to_string(),
-        scheme: "http".to_string(),
-        address: "127.0.0.1:8080".to_string(),
-        enabled: true,
-        active: true,
-        last_check_ok: true,
-        egress_ip: "127.0.0.1".to_string(),
-        updated_at_ms: 1000,
-    })?;
-    {
-        let raw = Connection::open(&db_path)?;
-        raw.execute_batch(
-            "CREATE TRIGGER trg_abort_proxy_insert
-             BEFORE INSERT ON proxy_pool
-             BEGIN
-                 SELECT RAISE(ABORT, 'injected proxy insert failure');
-             END;",
-        )?;
-    }
-    let fail_proxy = store.upsert_proxy_pool_entry(&ProxyPoolRecord {
-        id: "p2".to_string(),
-        label: "Secondary".to_string(),
-        scheme: "socks5".to_string(),
-        address: "127.0.0.1:9050".to_string(),
-        enabled: true,
-        active: true,
-        last_check_ok: false,
-        egress_ip: String::new(),
-        updated_at_ms: 1001,
-    });
-    assert!(matches!(fail_proxy, Err(StoreError::Sqlite(_))));
-    let pool = store.list_proxy_pool()?;
-    assert_eq!(pool.len(), 1);
-    assert!(
-        pool[0].active,
-        "p1 must remain active when p2 upsert rolls back"
-    );
 
     // 4. Atomic record_traffic_with_fts rollback proof when traffic_fts fails
     {

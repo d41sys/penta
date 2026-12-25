@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use agent::{
     AgentMessage, AutonomousConfig, AutonomousContext, AutonomousRunOptions, AutonomousRunSummary,
-    FinishReason, LlmBackend, LlmError, LlmTurnResponse, ProxyRoute, ToolCall, ToolSchema, Usage,
-    run_autonomous_loop_with_options,
+    FinishReason, LlmBackend, LlmError, LlmTurnResponse, ProxyRoute, SendVia, ToolCall, ToolSchema,
+    Usage, run_autonomous_loop_with_options,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -18,7 +18,7 @@ use domain::{
 };
 use policy::ScopePolicy;
 use protect::{AccessBundle, AgentVaultBroker, AuthRole};
-use proxy::{ReplayOptions, ReplayRequest, replay_with_options};
+use proxy::{ReplayOptions, ReplayRequest, Upstream, replay_with_options};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -873,7 +873,7 @@ async fn a_handle_without_a_vault_is_not_sent_by_a_poc() -> TestResult {
             )]),
             body: None,
         },
-        None,
+        SendVia::Direct(&Upstream::direct()),
     )
     .await;
     assert!(sent.is_err());
@@ -948,7 +948,14 @@ async fn a_proof_keeps_no_echo_of_the_credential_it_sent() -> TestResult {
     let (addr, wire) = server("a=b", format!("echoed {ROLE_TOKEN}")).await?;
     let env = Env::new(addr, "echo")?;
     let proof = role_proof(&env, addr)?;
-    let report = agent::run_proof(&env.policy, &proof, None, Some(&env.vault), None).await?;
+    let report = agent::run_proof(
+        &env.policy,
+        &proof,
+        ProxyRoute::Direct(&Upstream::direct()),
+        Some(&env.vault),
+        None,
+    )
+    .await?;
     assert!(
         wire.lock().map_err(|_| "poisoned")?[0].contains(ROLE_TOKEN),
         "the credential was not sent"
@@ -970,7 +977,8 @@ async fn a_proof_is_not_judged_on_a_response_that_had_to_be_withheld() -> TestRe
         store: &env.store,
         blobs: Some(&env.blobs),
     };
-    for route in [None, Some(listener)] {
+    let direct = Upstream::direct();
+    for route in [ProxyRoute::Direct(&direct), listener] {
         let outcome = agent::run_proof(&env.policy, &proof, route, Some(&env.vault), None).await;
         let Err(error) = outcome else {
             return Err(format!("{route:?} judged a withheld body").into());

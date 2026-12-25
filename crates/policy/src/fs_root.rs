@@ -1,6 +1,6 @@
 //! Capability-based workspace filesystem confinement via `cap-std` (anti-symlink & anti-traversal).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -566,14 +566,7 @@ impl WorkspaceRoot {
                 path: rel.display().to_string(),
             });
         };
-        let mut tmp_name = OsString::from(".");
-        tmp_name.push(name);
-        tmp_name.push(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tmp = rel.with_file_name(tmp_name);
+        let tmp = rel.with_file_name(temp_name(name, SEQ.fetch_add(1, Ordering::Relaxed)));
         if private {
             self.write_new_private(&tmp, data)?;
         } else {
@@ -584,6 +577,18 @@ impl WorkspaceRoot {
             map_escape(rel, e)
         })
     }
+}
+
+/// The hidden name a file is written under before it replaces `name`. A name that already
+/// starts with a dot keeps its own prefix, so whatever recognises the file recognises this too.
+fn temp_name(name: &OsStr, seq: u64) -> OsString {
+    let mut tmp = OsString::new();
+    if !name.as_encoded_bytes().starts_with(b".") {
+        tmp.push(".");
+    }
+    tmp.push(name);
+    tmp.push(format!(".tmp-{}-{seq}", std::process::id()));
+    tmp
 }
 
 /// An exclusive advisory lock on a workspace file, held until dropped
@@ -737,6 +742,17 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn the_temporary_file_of_a_hidden_file_keeps_its_prefix() {
+        let temp = |name: &str| {
+            temp_name(OsStr::new(name), 7)
+                .into_string()
+                .unwrap_or_default()
+        };
+        assert!(temp(".penta-vault-x.json").starts_with(".penta-vault-x.json.tmp-"));
+        assert!(temp("notes.md").starts_with(".notes.md.tmp-"));
+    }
 
     fn unique_tmp(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

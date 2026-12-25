@@ -195,7 +195,7 @@ impl RetestReport {
 pub async fn run_retest(
     policy: &ScopePolicy,
     check: &RetestCheck,
-    proxy: Option<ProxyRoute<'_>>,
+    proxy: ProxyRoute<'_>,
     vault: Option<&AgentVaultBroker>,
     history: Option<ScriptHistory<'_>>,
 ) -> RetestReport {
