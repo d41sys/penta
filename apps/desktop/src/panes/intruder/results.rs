@@ -58,11 +58,15 @@ pub fn start_attack(app: &mut App) {
     let ui = app.ui.clone();
     app.spawn(
         host.run_intruder(attack_id, attack, control, ui),
-        move |app, _, result| {
+        move |app, act, result| {
             if app.intruder.active_attack_id != Some(attack_id) {
                 return;
             }
+            let order = app.intruder.order();
             app.intruder.rows.replace(result.rows);
+            if app.intruder.order() != order {
+                show_first(act);
+            }
             app.intruder.active_control = None;
             app.intruder.status = Some(if result.stopped {
                 AttackStatus::Stopped
@@ -574,7 +578,15 @@ const SORTS: [(ResultSortKey, &str); 6] = [
     (ResultSortKey::Duration, "Time"),
 ];
 
-fn sort_by(app: &mut App, key: ResultSortKey) {
+const SCROLL_KEY: &str = "intruder-results-scroll";
+
+/// Go to the first row of a new order: the list would stay at the row it was at, wherever that
+/// has gone.
+fn show_first(act: &mut Act) {
+    act.scroll_to(SCROLL_KEY, 0.0, 0.0);
+}
+
+fn sort_by(app: &mut App, act: &mut Act, key: ResultSortKey) {
     let s = &mut app.intruder;
     let (was, descending) = s.order();
     s.sort = Some(if was == key {
@@ -583,6 +595,7 @@ fn sort_by(app: &mut App, key: ResultSortKey) {
         // The oddest are what one looks for.
         (key, key == ResultSortKey::Odd)
     });
+    show_first(act);
 }
 
 const FILTER_KEY: &str = "intruder-results-filter";
@@ -641,9 +654,9 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
         ))
         .child(
             sorts
-                .on_toggle(|app: &mut App, _, i, _| {
+                .on_toggle(|app: &mut App, act, i, _| {
                     if let Some(&(key, _)) = SORTS.get(i) {
-                        sort_by(app, key);
+                        sort_by(app, act, key);
                     }
                 })
                 .build(cx),
@@ -651,7 +664,8 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
         .child(
             ui::checkbox("intruder-sort-desc", "Descending")
                 .state(descending)
-                .on_change(|app: &mut App, _, c| {
+                .on_change(|app: &mut App, act, c| {
+                    show_first(act);
                     let (key, _) = app.intruder.order();
                     app.intruder.sort = Some((key, c.is_on()));
                 })
@@ -659,7 +673,8 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
         )
         .on_reset(
             s.shown_columns.contains(&false) || s.sort.is_some(),
-            |app: &mut App, _| {
+            |app: &mut App, act| {
+                show_first(act);
                 let s = &mut app.intruder;
                 s.shown_columns = [true; OPTIONAL_COLUMNS.len()];
                 s.sort = None;
@@ -786,7 +801,7 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     .w_full()
                     .grow(1.0)
                     .h(0.0)
-                    .fade_scroll_y(cx, "intruder-results-scroll", ui::Surface::Island)
+                    .fade_scroll_y(cx, SCROLL_KEY, ui::Surface::Island)
                     .child(
                         list(
                             "intruder-results-rows",
