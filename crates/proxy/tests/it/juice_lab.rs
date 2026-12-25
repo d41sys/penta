@@ -27,12 +27,12 @@ macro_rules! lab_or_skip {
     };
 }
 
-const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
-const JSON: (&str, &str) = ("Content-Type", "application/json");
+pub(super) const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
+pub(super) const JSON: (&str, &str) = ("Content-Type", "application/json");
 /// A TLS port of the lab.
 const LAB_TLS: &str = "127.0.0.1:3444";
 /// The name the lab's container has for the machine the tests run on.
-const HOST_FROM_LAB: &str = "host.docker.internal";
+pub(super) const HOST_FROM_LAB: &str = "host.docker.internal";
 
 fn audit(
     ws: &Workspace,
@@ -59,7 +59,10 @@ fn post(ws: &Workspace, path: &str, content: &[(&str, &str)], body: &str) -> Rep
 }
 
 /// The session cookie of a lab user (`alice`, `bob` or `admin`).
-async fn lab_login(ws: &Workspace, user: &str) -> Result<String, Box<dyn std::error::Error>> {
+pub(super) async fn lab_login(
+    ws: &Workspace,
+    user: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     let body = format!("user={user}&password=lab-{user}");
     let resp = ws.send(&post(ws, "/lab/login", &[FORM], &body)).await?;
     let cookie = resp
@@ -360,7 +363,7 @@ async fn out_of_band_ids(ws: &Workspace) -> Result<BTreeSet<String>, Box<dyn std
 }
 
 /// A callback catcher on every interface: the container does not see the host's loopback.
-async fn lab_catcher(ws: &Workspace) -> Result<proxy::RunningOastCatcher, String> {
+pub(super) async fn lab_catcher(ws: &Workspace) -> Result<proxy::RunningOastCatcher, String> {
     proxy::start_oast_catcher(
         "0.0.0.0:0",
         true,

@@ -1,0 +1,1911 @@
+{
+  "API scan": {
+    "flaws": 21,
+    "found": 19,
+    "recall": 0.905,
+    "safe_routes": 3,
+    "safe_routes_reported": 1,
+    "missed": [
+      {
+        "route": "GET /lab/api/cors/wildcard",
+        "what": "CORS: any origin, without credentials"
+      },
+      {
+        "route": "POST /lab/graphql",
+        "what": "GraphQL: another user's record"
+      }
+    ],
+    "false_alarms": [
+      {
+        "route": "GET /lab/api/v2/invoices/{id}",
+        "what": "API1-BOLA-SEQUENTIAL-ID"
+      }
+    ],
+    "other_reports": [
+      {
+        "route": "GET /lab/api/admin/users",
+        "what": "API3-BOPLA-SENSITIVE-RESPONSE-FIELDS"
+      },
+      {
+        "route": "GET /lab/api/v0/invoices/{id}",
+        "what": "API1-BOLA-SEQUENTIAL-ID"
+      },
+      {
+        "route": "GET /lab/passive/jwt-url",
+        "what": "API2-CREDENTIAL-IN-QUERY"
+      },
+      {
+        "route": "GET /lab/passive/trace",
+        "what": "API8-VERBOSE-ERROR-LEAKAGE"
+      },
+      {
+        "route": "POST /lab/graphql",
+        "what": "API3-BOPLA-SENSITIVE-RESPONSE-FIELDS"
+      },
+      {
+        "route": "POST /lab/llm/v1/chat/completions",
+        "what": "API3-MASS-ASSIGNMENT-REQUEST-FIELDS"
+      }
+    ],
+    "untested": []
+  },
+  "Active scan": {
+    "flaws": 19,
+    "found": 15,
+    "recall": 0.789,
+    "safe_routes": 40,
+    "safe_routes_reported": 0,
+    "missed": [
+      {
+        "route": "GET /lab/lookup",
+        "what": "out_of_band_interaction"
+      },
+      {
+        "route": "GET /lab/sql/visit",
+        "what": "sql_injection_error|sql_injection_boolean|sql_injection_time"
+      },
+      {
+        "route": "GET /lab/xss/attribute",
+        "what": "xss_reflected"
+      },
+      {
+        "route": "POST /lab/xss/stored",
+        "what": "stored cross-site scripting"
+      }
+    ],
+    "false_alarms": [],
+    "other_reports": [],
+    "untested": [
+      {
+        "route": "GET /lab/header",
+        "what": "NoAnswer"
+      }
+    ]
+  },
+  "Authorization": {
+    "flaws": 3,
+    "found": 3,
+    "recall": 1.0,
+    "safe_routes": 29,
+    "safe_routes_reported": 27,
+    "missed": [],
+    "false_alarms": [
+      {
+        "route": "GET /lab/",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/cors/safe",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/cors/safe",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/app/late",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/app/late",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/encoded/br",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/encoded/br",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/encoded/deflate",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/encoded/deflate",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/encoded/gzip",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/encoded/gzip",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/events",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/events",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/index.json",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/index.json",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/js/{file}",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/js/{file}",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/cached/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/cached/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/confusion/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/confusion/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/jku/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/jku/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/jwk/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/jwk/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/kid-file/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/kid-file/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/kid-sql/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/kid-sql/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/none/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/none/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/public.pem",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/public.pem",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/safe/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/safe/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/stripped/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/stripped/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/weak/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/weak/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/jwt/x5u/token",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/jwt/x5u/token",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/limit/guarded",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/limit/guarded",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/llm/v1/models",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/llm/v1/models",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/login",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/login",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/samples/{group}/{file}",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/samples/{group}/{file}",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/token/strong",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/token/strong",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "bypassed as bob"
+      }
+    ],
+    "other_reports": [
+      {
+        "route": "GET /.git/HEAD",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /.git/HEAD",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /.git/config",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /.git/config",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /dump.sql",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /dump.sql",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/admin/users",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/cors/null",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/cors/null",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/cors/reflected",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/cors/reflected",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/cors/wildcard",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/cors/wildcard",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/cors/wildcard-credentials",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/cors/wildcard-credentials",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/openapi.json",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/openapi.json",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/v0/invoices/{id}",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/v0/invoices/{id}",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/v1/reports",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/v1/reports",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/api/v1/users",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/api/v1/users",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/cache",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/cache",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/file",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/file",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/files/",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/files/",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/files/.git/HEAD",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/files/.git/HEAD",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/files/.git/config",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/files/.git/config",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/files/dump.sql",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/files/dump.sql",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/files/phpinfo.php",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/files/phpinfo.php",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/files/server-status",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/files/server-status",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/graphiql",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/graphiql",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/header",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/header",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/hidden",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/hidden",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/leaks/personal",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/leaks/personal",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/leaks/secrets",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/leaks/secrets",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/legacy/download",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/legacy/download",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/limit/open",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/limit/open",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/lookup",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/lookup",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/oauth/callback",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/oauth/callback",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/passive/banner",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/passive/banner",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/passive/cookies",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/passive/cookies",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/passive/csp",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/passive/csp",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/passive/headers",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/passive/headers",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/passive/jwt-url",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/passive/jwt-url",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/passive/libraries",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/passive/libraries",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/ping",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/ping",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/privacy/backup/{name}",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/privacy/backup/{name}",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/privacy/collect",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/privacy/collect",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/privacy/shop",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/privacy/shop",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/saml/login",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/saml/login",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/sql/boolean",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/sql/boolean",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/sql/error",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/sql/error",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/sql/time",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/sql/time",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/sql/visit",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/sql/visit",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/template",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/template",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/token/weak",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/token/weak",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/xss/attribute",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/xss/attribute",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/xss/body",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/xss/body",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/xss/script",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/xss/script",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /lab/xss/stored",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/xss/stored",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /phpinfo.php",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /phpinfo.php",
+        "what": "bypassed as bob"
+      },
+      {
+        "route": "GET /server-status",
+        "what": "bypassed as Unauthenticated"
+      },
+      {
+        "route": "GET /server-status",
+        "what": "bypassed as bob"
+      }
+    ],
+    "untested": [
+      {
+        "route": "DELETE /lab/privacy/people/{name}",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "GET /.env",
+        "what": "uncertain as Unauthenticated"
+      },
+      {
+        "route": "GET /.env",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab",
+        "what": "the page itself answers 302"
+      },
+      {
+        "route": "GET /lab/account",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/api/v1/orders",
+        "what": "the page itself answers 500"
+      },
+      {
+        "route": "GET /lab/api/v1/session",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/fetch",
+        "what": "uncertain as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/fetch",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/files/.env",
+        "what": "uncertain as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/files/.env",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/internal/metadata",
+        "what": "the page itself answers 403"
+      },
+      {
+        "route": "GET /lab/jwt/cached",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/confusion",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/jku",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/jwk",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/kid-file",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/kid-sql",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/none",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/safe",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/stripped",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/weak",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/jwt/x5u",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/oauth/authorize",
+        "what": "the page itself answers 302"
+      },
+      {
+        "route": "GET /lab/passive/jwt",
+        "what": "uncertain as Unauthenticated"
+      },
+      {
+        "route": "GET /lab/passive/jwt",
+        "what": "uncertain as bob"
+      },
+      {
+        "route": "GET /lab/passive/jwt-redirect",
+        "what": "the page itself answers 302"
+      },
+      {
+        "route": "GET /lab/passive/redirect",
+        "what": "the page itself answers 302"
+      },
+      {
+        "route": "GET /lab/passive/trace",
+        "what": "the page itself answers 500"
+      },
+      {
+        "route": "GET /lab/privacy/people/{name}",
+        "what": "the page itself answers 404"
+      },
+      {
+        "route": "GET /lab/redirect",
+        "what": "the page itself answers 302"
+      },
+      {
+        "route": "GET /lab/smuggle/admin",
+        "what": "the page itself answers 403"
+      },
+      {
+        "route": "GET /lab/ws/export",
+        "what": "the page itself answers 426"
+      },
+      {
+        "route": "GET /lab/ws/safe",
+        "what": "the page itself answers 426"
+      },
+      {
+        "route": "GET /lab/ws/support",
+        "what": "the page itself answers 426"
+      },
+      {
+        "route": "POST /lab/account/email",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/api/v1/users",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/checkout/pay",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/checkout/ship",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/checkout/ship-safe",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/checkout/start",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/graphql",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/hidden",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/llm/v1/chat/completions",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/login",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/login-guarded",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/mail",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/mcp/changing",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/mcp/poisoned",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/mcp/safe",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/oauth/token",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/privacy/collect",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/privacy/people",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/saml/acs",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/smuggle/cl-0",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/smuggle/cl-te",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/smuggle/safe",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/smuggle/te-cl",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/sql/login",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/transfer",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/transfer-safe",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/voucher",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/voucher-safe",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/xml",
+        "what": "the tool repeats only GET by default"
+      },
+      {
+        "route": "POST /lab/xss/stored",
+        "what": "the tool repeats only GET by default"
+      }
+    ]
+  },
+  "Content discovery": {
+    "flaws": 12,
+    "found": 12,
+    "recall": 1.0,
+    "safe_routes": 0,
+    "safe_routes_reported": 0,
+    "missed": [],
+    "false_alarms": [],
+    "other_reports": [
+      {
+        "route": "GET /.well-known/security.txt",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /api",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /api-docs",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /api/v1",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /api/v2",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /assets",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/admin",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/admin/export",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/api/admin/users",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/api/openapi.json",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/api/v1/users",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/graphiql",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/graphql",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/legacy/download",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/login",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/saml/login",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/sql/login",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /lab/ws/export",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /metrics",
+        "what": "exposed file"
+      },
+      {
+        "route": "GET /robots.txt",
+        "what": "exposed file"
+      }
+    ],
+    "untested": []
+  },
+  "Desync scan": {
+    "flaws": 3,
+    "found": 3,
+    "recall": 1.0,
+    "safe_routes": 40,
+    "safe_routes_reported": 0,
+    "missed": [],
+    "false_alarms": [],
+    "other_reports": [],
+    "untested": []
+  },
+  "JWT": {
+    "flaws": 10,
+    "found": 10,
+    "recall": 1.0,
+    "safe_routes": 1,
+    "safe_routes_reported": 0,
+    "missed": [],
+    "false_alarms": [],
+    "other_reports": [],
+    "untested": [
+      {
+        "route": "DELETE /lab/privacy/people/{name}",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /.env",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /.git/HEAD",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /.git/config",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /dump.sql",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/account",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/admin",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/admin/export",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/admin/users",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/cors/null",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/cors/reflected",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/cors/safe",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/cors/wildcard",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/cors/wildcard-credentials",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/openapi.json",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/v0/invoices/{id}",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/v1/invoices/{id}",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/v1/orders",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/v1/reports",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/v1/session",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/v1/users",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/api/v2/invoices/{id}",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/app/late",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/cache",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/encoded/br",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/encoded/deflate",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/encoded/gzip",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/events",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/fetch",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/file",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/files/",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/files/.env",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/files/.git/HEAD",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/files/.git/config",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/files/dump.sql",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/files/phpinfo.php",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/files/server-status",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/graphiql",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/header",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/hidden",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/index.json",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/internal/metadata",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/js/{file}",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/cached/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/confusion/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/jku/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/jwk/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/kid-file/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/kid-sql/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/none/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/public.pem",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/safe/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/stripped/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/weak/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/jwt/x5u/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/leaks/personal",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/leaks/secrets",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/legacy/download",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/limit/guarded",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/limit/open",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/llm/v1/models",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/login",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/lookup",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/oauth/authorize",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/oauth/callback",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/banner",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/cookies",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/csp",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/headers",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/jwt",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/jwt-redirect",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/jwt-url",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/libraries",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/redirect",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/passive/trace",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/ping",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/privacy/backup/{name}",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/privacy/collect",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/privacy/people/{name}",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/privacy/shop",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/redirect",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/saml/login",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/samples/{group}/{file}",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/smuggle/admin",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/sql/boolean",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/sql/error",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/sql/time",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/sql/visit",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/template",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/token/strong",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/token/weak",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/ws/export",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/ws/safe",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/ws/support",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/xss/attribute",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/xss/body",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/xss/script",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /lab/xss/stored",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /phpinfo.php",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "GET /server-status",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/account/email",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/api/v1/users",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/checkout/pay",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/checkout/ship",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/checkout/ship-safe",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/checkout/start",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/graphql",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/hidden",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/llm/v1/chat/completions",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/login",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/login-guarded",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/mail",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/mcp/changing",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/mcp/poisoned",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/mcp/safe",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/oauth/token",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/privacy/collect",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/privacy/people",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/saml/acs",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/smuggle/cl-0",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/smuggle/cl-te",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/smuggle/safe",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/smuggle/te-cl",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/sql/login",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/transfer",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/transfer-safe",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/voucher",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/voucher-safe",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/xml",
+        "what": "a broken token gets the same answer"
+      },
+      {
+        "route": "POST /lab/xss/stored",
+        "what": "a broken token gets the same answer"
+      }
+    ]
+  },
+  "Passive scan": {
+    "flaws": 65,
+    "found": 65,
+    "recall": 1.0,
+    "safe_routes": 2,
+    "safe_routes_reported": 1,
+    "missed": [],
+    "false_alarms": [
+      {
+        "route": "GET /lab/js/{file}",
+        "what": "PASSIVE-SCA-JQUERY"
+      }
+    ],
+    "other_reports": [
+      {
+        "route": "GET /.env",
+        "what": "SEC-GENERIC-ASSIGN"
+      },
+      {
+        "route": "GET /lab/api/v1/orders",
+        "what": "PASSIVE-ERR-STACKTRACE"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/app",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/dom",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/events",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/files/.env",
+        "what": "SEC-GENERIC-ASSIGN"
+      },
+      {
+        "route": "GET /lab/jwt/cached/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/confusion/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/jku/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/jwk/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/kid-file/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/kid-sql/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/none/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/safe/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/stripped/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/weak/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/jwt/x5u/token",
+        "what": "PASSIVE-TOKEN-JWT"
+      },
+      {
+        "route": "GET /lab/privacy/collect",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/privacy/shop",
+        "what": "PASSIVE-COOKIE-FLAGS"
+      },
+      {
+        "route": "GET /lab/privacy/shop",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/privacy/shop",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/privacy/shop",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/privacy/shop",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/smuggle/admin",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/xss/attribute",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/xss/attribute",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/xss/attribute",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/xss/attribute",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/xss/body",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/xss/body",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/xss/body",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/xss/body",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/xss/safe",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/xss/script",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/xss/script",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/xss/script",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/xss/script",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "GET /lab/xss/stored",
+        "what": "PASSIVE-HDR-CSP"
+      },
+      {
+        "route": "GET /lab/xss/stored",
+        "what": "PASSIVE-HDR-REFERRER-POLICY"
+      },
+      {
+        "route": "GET /lab/xss/stored",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "GET /lab/xss/stored",
+        "what": "PASSIVE-HDR-XFO"
+      },
+      {
+        "route": "POST /lab/login",
+        "what": "PASSIVE-COOKIE-FLAGS"
+      },
+      {
+        "route": "POST /lab/login-guarded",
+        "what": "PASSIVE-COOKIE-FLAGS"
+      },
+      {
+        "route": "POST /lab/privacy/collect",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "POST /lab/saml/acs",
+        "what": "PASSIVE-COOKIE-FLAGS"
+      },
+      {
+        "route": "POST /lab/smuggle/cl-0",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "POST /lab/smuggle/cl-te",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "POST /lab/smuggle/safe",
+        "what": "PASSIVE-HDR-XCTO"
+      },
+      {
+        "route": "POST /lab/smuggle/te-cl",
+        "what": "PASSIVE-HDR-XCTO"
+      }
+    ],
+    "untested": []
+  }
+}

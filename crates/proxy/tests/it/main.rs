@@ -33,6 +33,7 @@ mod intruder_redirects;
 mod juice_lab;
 mod juice_shop_e2e;
 mod jwt_attack;
+mod lab_score;
 mod listener_options;
 mod live_proxy_pipeline;
 mod mtls_and_wordlists;
