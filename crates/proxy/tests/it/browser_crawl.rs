@@ -345,6 +345,8 @@ async fn a_crawl_that_drops_events_says_so() -> TestResult {
     let config = BrowserCrawlConfig {
         max_depth: 0,
         dom_hooks: false,
+        // Runs on while this test stalls the crawl below, for up to a minute.
+        page_timeout_ms: 120_000,
         ..BrowserCrawlConfig::default()
     };
     let mut errors = Vec::new();

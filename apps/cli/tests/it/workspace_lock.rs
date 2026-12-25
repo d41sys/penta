@@ -21,13 +21,14 @@ struct Holder(Child);
 
 impl Holder {
     fn start(workspace: &Path) -> Result<Holder, Box<dyn std::error::Error>> {
-        let mut child = Command::new(BIN)
+        let child = Command::new(BIN)
             .args(["proxy", "--listen", "127.0.0.1:0", "--workspace"])
             .arg(workspace)
             .stdout(Stdio::piped())
             .spawn()?;
-        let stdout = child.stdout.take().ok_or("no stdout")?;
-        let holder = Holder(child);
+        let mut holder = Holder(child);
+        // Left open: the proxy prints more, and would die on a closed pipe.
+        let stdout = holder.0.stdout.as_mut().ok_or("no stdout")?;
         let mut line = String::new();
         BufReader::new(stdout).read_line(&mut line)?;
         assert!(line.contains("listening"), "{line}");
