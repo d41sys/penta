@@ -4,7 +4,9 @@ use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
-use domain::{ApprovalRuleRecord, HostRegistry, HostSource, LuauHookRecord, WorkspaceStore};
+use domain::{
+    ApprovalRuleRecord, BackupSettings, HostRegistry, HostSource, LuauHookRecord, WorkspaceStore,
+};
 
 fn dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
     let dir = std::env::temp_dir().join(format!("penta-trust-{label}-{}", std::process::id()));
@@ -62,6 +64,11 @@ fn parses(entry: Option<&str>) -> bool {
     entry.is_some_and(|e| serde_json::from_str::<serde_json::Value>(e).is_ok())
 }
 
+const NO_BACKUPS: BackupSettings = BackupSettings {
+    enabled: false,
+    interval_minutes: 60,
+    keep: 5,
+};
 const CHAT: &str = r#"{"setup":{"approval":"auto"},"grants":[],"entries":[]}"#;
 
 /// What this person saved in `author`, as another person receives it: at a path of its own.
@@ -84,6 +91,7 @@ fn received(label: &str) -> Result<(PathBuf, WorkspaceStore), Box<dyn Error>> {
         author.set_kv("rest_api_config", r#"{"enabled":true}"#, 1)?;
         author.set_kv("authz_settings", r#"{"live":true,"host_filter":"a"}"#, 1)?;
         author.set_kv("agent_chat_v1_1", CHAT, 1)?;
+        author.set_backup_settings(NO_BACKUPS)?;
         assert_eq!(author.inactive_grants()?, Vec::new(), "their own stays on");
     }
     // The database closed, its WAL is folded in: one file is the workspace.
@@ -107,6 +115,7 @@ fn a_copied_workspace_keeps_its_denials_and_none_of_its_permissions() -> Result<
     assert!(enabled(&store, "no")?);
     assert!(!store.list_luau_hooks()?[0].enabled);
     assert_eq!(store.get_kv("rest_api_config")?, None);
+    assert_eq!(store.backup_settings()?, NO_BACKUPS, "no permission");
     let authz = store.get_kv("authz_settings")?.ok_or("authz")?;
     assert!(authz.contains(r#""live":false"#), "{authz}");
     assert!(authz.contains(r#""host_filter":"a""#), "{authz}");

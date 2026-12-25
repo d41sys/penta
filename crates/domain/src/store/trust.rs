@@ -71,6 +71,7 @@ const NOT_GRANTING: &[&str] = &[
     "app_log_prefs_v1",
     "assessment_identity_json",
     "authz_results",
+    "backup_settings",
     "bench.runs",
     "blue_crypto.detection.v1",
     "blue_crypto.tls.targets.v1",
