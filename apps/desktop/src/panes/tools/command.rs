@@ -8,9 +8,16 @@ use plugins::{ActionParam, ParamKind, quote_command};
 
 use super::registry::ToolAction;
 
-/// A parameter's name as the form's label: `target_url` is "Target url".
+/// A parameter's name as the form's label: `target_url` is "Target URL".
 pub(super) fn label(key: &str) -> String {
-    let mut words = key.replace(['_', '-'], " ");
+    let mut words = key
+        .split(['_', '-'])
+        .map(|word| match word {
+            "url" | "ip" | "id" | "api" | "http" | "dns" | "json" => word.to_uppercase(),
+            _ => word.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     if let Some(first) = words.get(..1) {
         words = first.to_uppercase() + &words[1..];
     }
