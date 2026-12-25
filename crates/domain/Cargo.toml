@@ -34,10 +34,12 @@ tar.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["parsing"] }
 tokio.workspace = true
+os = { path = "../os" }
 
 [dev-dependencies]
 pdf-extract.workspace = true
 proptest.workspace = true
+os = { path = "../os", features = ["test-home"] }
 
 [features]
 # Builders for small ELF, Mach-O and PE executables, for other crates' tests.

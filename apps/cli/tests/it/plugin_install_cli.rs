@@ -104,6 +104,7 @@ fn a_blocked_playbook_loads_only_after_skill_allow() -> TestResult {
             .arg("--workspace")
             .arg(&ws)
             .env("HOME", &home)
+            .env("PENTA_HOME", home.join(".penta"))
             .output()
     };
     let blocked = || -> std::io::Result<String> {

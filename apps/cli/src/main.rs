@@ -8,7 +8,7 @@ pub mod proof_verifier;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AutonomousConfig, HttpLlmBackend, LlmProviderKind, ModelProfile, ReplayLlmBackend, ScanFormat,
-    ingest_scan_output, run_autonomous_loop,
+    AutonomousConfig, AutonomousContext, AutonomousRunOptions, HttpLlmBackend, LlmProviderKind,
+    ModelProfile, ReplayLlmBackend, ScanFormat, ingest_scan_output,
+    run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
@@ -45,8 +46,8 @@ use plugins::{
     handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
-    MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind, SigningKeyPair,
-    WorkspaceRoot, parse_burp_scope,
+    AgentGrants, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind,
+    SigningKeyPair, WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
@@ -111,6 +112,10 @@ enum Commands {
         workspace: PathBuf,
         #[arg(long, default_value = "127.0.0.1:8788")]
         listen: String,
+        /// Put the saved proxy settings back to the defaults and exit: the way out when they
+        /// cannot be read. Upstream proxies and client certificates are removed.
+        #[arg(long)]
+        reset_settings: bool,
     },
     /// Search and inspect zero-bloat JIT plugins from a registry without installing.
     Plugin {
@@ -231,6 +236,8 @@ enum Commands {
         /// Deterministically replay a previously recorded LLM session ID offline.
         #[arg(long)]
         replay_session: Option<String>,
+        #[command(flatten)]
+        allowed: AllowFlags,
     },
     /// Infisical-class protection commands: secret/PII scanning, export redaction, and honeytokens.
     Protect {
@@ -435,6 +442,19 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// List the stored permissions of a workspace that were not given on this machine, and so
+    /// do nothing, and allow the ones you name.
+    Trust {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Allow one listed permission on this machine, by the code that starts its line.
+        /// Repeatable.
+        #[arg(long = "accept", value_name = "CODE")]
+        accept: Vec<String>,
+        /// Allow every permission listed, after asking on the terminal.
+        #[arg(long, conflicts_with = "accept")]
+        all: bool,
+    },
     /// Search Penta's built-in manual and architecture reference.
     Docs {
         /// Optional search term filtering built-in topics.
@@ -571,14 +591,33 @@ enum PluginCommands {
     },
 }
 
+/// What a person lets an agent change for one run. Without it an agent only reads.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct AllowFlags {
+    /// Let the agent change data (POST, PUT, PATCH, GraphQL mutations) on this in-scope host
+    /// for this run. Repeatable. Never covers deletion.
+    #[arg(long = "allow-write", value_name = "HOST")]
+    allow_write: Vec<String>,
+    /// Let the agent delete data (DELETE and method overrides that mean it) on this in-scope
+    /// host for this run. Repeatable.
+    #[arg(long = "allow-destroy", value_name = "HOST")]
+    allow_destroy: Vec<String>,
+}
+
+impl AllowFlags {
+    fn grants(&self, scope: &ScopePolicy) -> Result<AgentGrants, String> {
+        AgentGrants::new(&self.allow_write, &self.allow_destroy, scope)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum McpCommands {
     /// Serve workspace tools over stdio JSON-RPC 2.0: the read-only ones (`list_assets`,
     /// `query_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
     /// `re_*`) and the ones behind the workspace's scope, passive lock and approval rules (`send_http`,
     /// `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
-    /// `record_finding`). A call that needs approval is refused unless an approval rule allows
-    /// it.
+    /// `record_finding`). A call that needs approval is refused unless an approval rule or an
+    /// `--allow-*` flag allows it.
     Serve {
         #[arg(long)]
         workspace: PathBuf,
@@ -589,6 +628,8 @@ enum McpCommands {
         /// Source folder served by `source_list`, `source_read` and `source_grep`.
         #[arg(long)]
         source: Option<PathBuf>,
+        #[command(flatten)]
+        allowed: AllowFlags,
     },
 }
 
@@ -3062,7 +3103,9 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Ctl { .. }
         // Takes the writer lock itself, and only when no process holds it.
         | Commands::Stop { .. }
-        | Commands::Docs { .. } => None,
+        | Commands::Docs { .. }
+        // Writes only Penta's own record of what is trusted.
+        | Commands::Trust { .. } => None,
     }
 }
 
@@ -3300,7 +3343,22 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
         },
-        Commands::Proxy { workspace, listen } => {
+        Commands::Proxy {
+            workspace,
+            listen,
+            reset_settings,
+        } => {
+            if reset_settings {
+                let layout = WorkspaceLayout::from_root(&workspace);
+                load_manifest(&layout).map_err(|e| e.to_string())?;
+                let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+                proxy::ListenerSettings::reset(&store)?;
+                println!(
+                    "Proxy settings reset to the defaults: no upstream proxy and no client \
+                     certificate."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let listen_addr = validate_loopback_listen_addr(&listen)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -3389,7 +3447,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 workspace,
                 proxy_url,
                 source,
-            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref()).await,
+                allowed,
+            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref(), &allowed).await,
         },
         Commands::Export {
             workspace,
@@ -3593,6 +3652,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             api_key_env,
             session_id,
             replay_session,
+            allowed,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -3600,27 +3660,30 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let vault = AgentVaultBroker::ephemeral();
+            warn_inactive_grants(&store, &workspace);
             let policy = scope_policy(&manifest, &store)?;
             let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
             let mut cfg = AutonomousConfig::new(sid);
+            let options = AutonomousRunOptions {
+                grants: allowed.grants(&policy)?,
+                ..AutonomousRunOptions::default()
+            };
+            let ctx = AutonomousContext {
+                policy: &policy,
+                store: &store,
+                blobs: Some(&blobs),
+                bus: &bus,
+                vault: &vault,
+                proxy: None,
+            };
 
             let summary = if let Some(replay_id) = replay_session {
                 cfg.record_turns = false;
                 let replay =
                     ReplayLlmBackend::from_store(&store, &replay_id).map_err(|e| e.to_string())?;
-                run_autonomous_loop(
-                    &replay,
-                    &cfg,
-                    &objective,
-                    &policy,
-                    &store,
-                    Some(&blobs),
-                    &bus,
-                    &vault,
-                    None,
-                )
-                .await
-                .map_err(|e| e.to_string())?
+                run_autonomous_loop_with_options(&replay, &cfg, &objective, &ctx, &options)
+                    .await
+                    .map_err(|e| e.to_string())?
             } else {
                 let kind = match provider.to_ascii_lowercase().as_str() {
                     "anthropic" => LlmProviderKind::Anthropic,
@@ -3638,19 +3701,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     },
                     api_key,
                 );
-                run_autonomous_loop(
-                    &backend,
-                    &cfg,
-                    &objective,
-                    &policy,
-                    &store,
-                    Some(&blobs),
-                    &bus,
-                    &vault,
-                    None,
-                )
-                .await
-                .map_err(|e| e.to_string())?
+                run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
+                    .await
+                    .map_err(|e| e.to_string())?
             };
             // A run cut short is not a finished one.
             if interrupted().is_some() || STARTED.is_stopped() {
@@ -3670,6 +3723,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             println!("{}", summary.final_answer);
             Ok(())
         }
+        Commands::Trust {
+            workspace,
+            accept,
+            all,
+        } => trust_command(&workspace, &accept, all),
         Commands::Protect { action } => match action {
             ProtectCommands::Scan {
                 path,
@@ -4454,13 +4512,116 @@ async fn serve_mcp_stream<R: BufRead + Send + 'static, W: Write>(
     Ok(())
 }
 
+/// Say on stderr which stored permissions do nothing here, and how to allow them. A command
+/// with nobody to ask refuses what they would have covered.
+fn warn_inactive_grants(store: &WorkspaceStore, workspace: &Path) {
+    if let Some(problem) = domain::trust_problem() {
+        eprintln!("warning: {problem}");
+    }
+    match store.inactive_grants() {
+        Ok(grants) if grants.is_empty() => {}
+        Ok(grants) => eprintln!(
+            "warning: {} stored permission(s) in this workspace were not given on this machine \
+             and are off. Review them with: penta trust --workspace {}",
+            grants.len(),
+            workspace.display()
+        ),
+        Err(err) => eprintln!("warning: could not check this workspace's permissions: {err}"),
+    }
+}
+
+/// How `--accept` names a permission: the start of the digest of what was shown. Nothing from
+/// the workspace is in it, so it is safe to paste into a shell.
+fn grant_token(grant: &domain::InactiveGrant) -> &str {
+    grant.digest.get(..16).unwrap_or(&grant.digest)
+}
+
+fn print_grants(grants: &[domain::InactiveGrant]) {
+    for grant in grants {
+        println!("{}\t{} {}", grant_token(grant), grant.id, grant.what);
+        for line in &grant.content {
+            println!("    | {line}");
+        }
+    }
+}
+
+fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), String> {
+    if let Some(problem) = domain::trust_problem() {
+        return Err(problem);
+    }
+    let layout = WorkspaceLayout::from_root(workspace);
+    let store = open_reader(&layout)?;
+    let inactive = store.inactive_grants().map_err(|e| e.to_string())?;
+    if !all && accept.is_empty() {
+        if inactive.is_empty() {
+            println!("Every stored permission of this workspace is allowed on this machine.");
+        }
+        print_grants(&inactive);
+        // Scope is not switched off for a workspace from elsewhere, so whom it names is shown.
+        let manifest = match load_manifest(&layout) {
+            Ok(manifest) => manifest,
+            // No scope, so nothing in it to show.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("cannot read this workspace's scope: {err}")),
+        };
+        let hosts = scope_policy(&manifest, &store)?.allow_hosts().join(", ");
+        if !hosts.is_empty() {
+            println!(
+                "This workspace's scope lets Penta send to: {}",
+                hosts.escape_debug()
+            );
+        }
+        return Ok(());
+    }
+    let tokens: Vec<String> = if all {
+        if inactive.is_empty() {
+            return Ok(());
+        }
+        print_grants(&inactive);
+        let stdin = io::stdin();
+        if !stdin.is_terminal() {
+            return Err(
+                "--all asks before it allows anything and there is no terminal to ask \
+                        on: name each one with --accept, as listed"
+                    .to_string(),
+            );
+        }
+        eprint!("Allow all {} of these? Type yes: ", inactive.len());
+        let mut answer = String::new();
+        stdin
+            .read_line(&mut answer)
+            .map_err(|e| format!("could not read the answer: {e}"))?;
+        if answer.trim() != "yes" {
+            return Err("nothing was allowed".to_string());
+        }
+        inactive
+            .iter()
+            .map(|g| grant_token(g).to_string())
+            .collect()
+    } else {
+        accept.to_vec()
+    };
+    for token in &tokens {
+        if !store.accept_grant(token).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "no stored permission is '{token}': give the code that starts its line in the \
+                 list, and list again if it has changed"
+            ));
+        }
+        println!("Allowed {token}");
+    }
+    Ok(())
+}
+
 async fn serve_mcp_stdio(
     workspace: &Path,
     proxy_url: Option<String>,
     source: Option<&Path>,
+    allowed: &AllowFlags,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    warn_inactive_grants(&store, workspace);
     let blobs = match fs::symlink_metadata(&layout.blobs_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -4488,6 +4649,8 @@ async fn serve_mcp_stdio(
     // The scope is read again on every call, so a change made in the desktop app applies at once.
     let scope_layout = layout.clone();
     let scope_store = store.clone();
+    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+    let grants = allowed.grants(&scope_policy(&manifest, &store)?)?;
     let ctx = McpWriteContext {
         scope: Box::new(move || {
             let manifest = load_manifest(&scope_layout).map_err(|e| e.to_string())?;
@@ -4499,6 +4662,7 @@ async fn serve_mcp_stdio(
         workspace: layout.root.clone(),
         proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
         verifier: Some(&verifier),
+        grants,
         docker: None,
     };
     let stdin = io::BufReader::new(io::stdin());
@@ -5138,6 +5302,7 @@ mod tests {
             workspace: PathBuf::new(),
             proxy_url: None,
             verifier: None,
+            grants: Default::default(),
             docker: None,
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)

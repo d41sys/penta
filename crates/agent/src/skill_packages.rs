@@ -469,15 +469,14 @@ const RECORDS_FILE: &str = "skill-package-records.json";
 type Records = BTreeMap<String, BTreeMap<String, String>>;
 
 pub(crate) fn records_dir() -> Option<std::path::PathBuf> {
+    // Tests keep a folder per thread, so that one can break its records.
     #[cfg(test)]
     {
         Some(tests::records_dir())
     }
     #[cfg(not(test))]
     {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|h| std::path::PathBuf::from(h).join(".penta"))
+        os::penta_home()
     }
 }
 

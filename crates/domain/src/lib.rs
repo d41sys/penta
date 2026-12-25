@@ -231,6 +231,7 @@ pub use store::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
     NewAttachment,
 };
+pub use store::{InactiveGrant, adopt_used_workspaces, trust_problem};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
     MAX_CWE_IDS_PER_ITEM, MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES,

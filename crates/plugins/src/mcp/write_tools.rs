@@ -6,7 +6,9 @@
 //! cannot drift apart. Every call passes one authorize step before its handler runs: target
 //! scope, the passive-only lock, the risk of the action and the workspace's approval rules give
 //! one decision. A server has no operator at hand, so a call that needs approval is refused
-//! unless a stored approval rule allows it; a caller cannot approve itself through an argument.
+//! unless a stored approval rule allows it or the person who started the server granted its
+//! host; a request that deletes data needs its own grant, which no rule stands in for. A caller
+//! cannot approve itself through an argument.
 //! A refusal is a normal tool result with `isError: true` and the reason. Every decision is
 //! written to the approval audit trail.
 
@@ -14,6 +16,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -24,8 +27,9 @@ use domain::{
     validate_confined_relative_path,
 };
 use policy::{
-    ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, PolicyDecision, ScopePolicy,
-    StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
+    ActionRisk, AgentGrants, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, Effect,
+    PolicyDecision, ScopePolicy, StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output,
+    generate_run_nonce, request_doubt, request_effect, rule_grants_write, tool_rule_note,
 };
 use proxy::active::parameter_fingerprint;
 use proxy::api_map::API_MAP_TOOL;
@@ -109,6 +113,8 @@ pub struct McpWriteContext<'a> {
     /// The recording proxy, handed to plugins that must send their traffic through it.
     pub proxy_url: Option<String>,
     pub verifier: Option<&'a dyn PocVerifier>,
+    /// The hosts the person who started the server allowed it to change or delete data on.
+    pub grants: AgentGrants,
     /// The docker client for tier 2 plugins; `None` prepares the user's `docker` on demand.
     pub docker: Option<DockerClient>,
 }
@@ -128,6 +134,10 @@ struct Intent {
     risk: ActionRisk,
     /// The network target, when the call sends a request.
     url: Option<String>,
+    /// What that request can do there; [`Effect::Read`] when none is sent.
+    effect: Effect,
+    /// Why the body could not be read, when it could not.
+    doubt: Option<String>,
     /// Short description used for approval rules and the audit trail.
     subject: String,
 }
@@ -304,6 +314,8 @@ pub(super) fn authorize_re(
             ActionRisk::Active
         },
         url: None,
+        effect: Effect::Read,
+        doubt: None,
         subject: match name {
             "re_load" => format!("re_load {}", truncate_chars(&arg("path"), 120)),
             _ => format!(
@@ -395,7 +407,8 @@ const fn risk_label(risk: ActionRisk) -> &'static str {
     }
 }
 
-fn load_rules(store: &WorkspaceStore) -> Result<Vec<ApprovalRule>, String> {
+/// The workspace's saved approval rules. A kind or action that does not read asks.
+pub fn load_approval_rules(store: &WorkspaceStore) -> Result<Vec<ApprovalRule>, String> {
     let rows = store.list_approval_rules().map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
@@ -434,7 +447,8 @@ fn authorize_phase(
         Some(url) => policy.evaluate_url(url, intent.risk),
         None => policy.evaluate_action_risk(intent.risk, &intent.subject),
     };
-    let mut approval_needed = intent.risk != ActionRisk::Passive;
+    let changes = intent.effect != Effect::Read;
+    let mut approval_needed = intent.risk != ActionRisk::Passive || changes;
     let mut verdict: Result<(), (&'static str, String)> = match scope {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny { reason } => Err(("deny", reason)),
@@ -443,38 +457,80 @@ fn authorize_phase(
             Err(("ask", reason))
         }
     };
+    // A read by method can still delete: the lock refuses that too.
+    if changes && policy.passive_only_lock() && !matches!(verdict, Err(("deny", _))) {
+        verdict = Err((
+            "deny",
+            "passive_only_lock is active: the request changes data".to_string(),
+        ));
+    }
+    let mut gated = policy.with_agent_gate(tool, Arc::from([]), ctx.grants.clone());
     if verdict.is_ok() || matches!(verdict, Err(("ask", _))) {
-        match load_rules(ctx.store) {
+        match load_approval_rules(ctx.store) {
             Err(e) => {
                 verdict = Err((
                     "ask",
                     format!("approval rules could not be read ({e}); refused"),
                 ));
             }
-            Ok(rules) => match evaluate_tool_call_rules(tool, &intent.subject, &rules) {
-                Some(m) if m.action == ApprovalRuleAction::Deny => {
-                    verdict = Err(("deny", m.reason));
+            Ok(rules) => {
+                let matched = evaluate_tool_call_rules(tool, &intent.subject, &rules);
+                let url = intent.url.as_deref().unwrap_or_default();
+                // An allow rule lets a request change data only by its method and URL, not by
+                // text quoted in the query.
+                let method = intent.subject.split(' ').next().unwrap_or_default();
+                let ruled = intent.effect == Effect::Read
+                    || intent.url.is_none()
+                    || rule_grants_write(method, url, &rules);
+                let tool_only = tool_rule_note(tool, &rules);
+                gated = policy.with_agent_gate(tool, rules.into(), ctx.grants.clone());
+                let granted = changes && gated.agent_granted(intent.effect, url);
+                match matched {
+                    Some(m) if m.action == ApprovalRuleAction::Deny => {
+                        verdict = Err(("deny", m.reason));
+                    }
+                    _ if granted => verdict = Ok(()),
+                    _ if intent.effect == Effect::Destroy => {
+                        verdict = Err(("ask", ungranted(intent)));
+                    }
+                    Some(m) if m.action == ApprovalRuleAction::Allow && ruled => {
+                        gated.agent_allow(intent.effect, url);
+                        verdict = Ok(());
+                    }
+                    Some(m) if m.action == ApprovalRuleAction::Allow => {
+                        verdict = Err(("ask", format!("{}.{tool_only}", ungranted(intent))));
+                    }
+                    Some(m) => verdict = Err(("ask", m.reason)),
+                    None if approval_needed => {
+                        let why = match verdict {
+                            Err((_, reason)) => reason,
+                            Ok(()) => format!(
+                                "{} action '{}' requires operator approval",
+                                risk_label(intent.risk),
+                                intent.subject
+                            ),
+                        };
+                        let how = if changes {
+                            ungranted(intent)
+                        } else {
+                            "no approval rule allows it and no operator is attached to this server"
+                                .to_string()
+                        };
+                        let off = ctx
+                            .store
+                            .inactive_grants()
+                            .is_ok_and(|g| g.iter().any(|g| g.id.starts_with("rule:")));
+                        let note = if off {
+                            " (this workspace has allow rules that were not given on this \
+                             machine and are off; a person can review them with `penta trust`)"
+                        } else {
+                            ""
+                        };
+                        verdict = Err(("ask", format!("{why}; {how}{note}{tool_only}")));
+                    }
+                    None => {}
                 }
-                Some(m) if m.action == ApprovalRuleAction::Allow => verdict = Ok(()),
-                Some(m) => verdict = Err(("ask", m.reason)),
-                None if approval_needed => {
-                    let why = match verdict {
-                        Err((_, reason)) => reason,
-                        Ok(()) => format!(
-                            "{} action '{}' requires operator approval",
-                            risk_label(intent.risk),
-                            intent.subject
-                        ),
-                    };
-                    verdict = Err((
-                        "ask",
-                        format!(
-                            "{why}; no approval rule allows it and no operator is attached to this server"
-                        ),
-                    ));
-                }
-                None => {}
-            },
+            }
         }
     }
     let decision = match &verdict {
@@ -500,8 +556,40 @@ fn authorize_phase(
         )
         .map_err(|e| format!("{tool}: audit trail write failed ({e}); refused"))?;
     match verdict {
-        Ok(()) => Ok(policy),
+        Ok(()) => Ok(gated),
         Err((_, reason)) => Err(format!("refused: {reason}")),
+    }
+}
+
+/// Why a request that changes or deletes data is refused here, and how a person allows it.
+fn ungranted(intent: &Intent) -> String {
+    let at = intent
+        .url
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| {
+            let host = u.host_str()?;
+            Some(match u.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            })
+        })
+        .unwrap_or_default();
+    if intent.effect == Effect::Destroy {
+        let what = intent.doubt.as_deref().map_or_else(
+            || "deletes data".to_string(),
+            |doubt| format!("may delete data ({doubt})"),
+        );
+        format!(
+            "the request {what}, and no operator is attached to this server; a person can \
+             start it with `--allow-destroy {at}`. An approval rule does not cover a deletion, and \
+             do not try it another way"
+        )
+    } else {
+        format!(
+            "no approval rule allows it and no operator is attached to this server; a person can \
+             start it with `--allow-write {at}` or save an allow rule"
+        )
     }
 }
 
@@ -677,13 +765,19 @@ fn parse_send_http(args: &Value) -> Result<ReplayRequest, String> {
     })
 }
 
-fn send_http_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
-    let req = parse_send_http(args)?;
-    Ok(Intent {
+/// The intent of one request.
+fn request_intent(req: ReplayRequest) -> Intent {
+    Intent {
         risk: ActionRisk::from_http_method(&req.method),
+        effect: request_effect(&req.method, &req.url, req.headers.iter(), &req.body),
+        doubt: request_doubt(req.headers.iter(), &req.body),
         subject: http_subject(&req.method, &req.url),
         url: Some(req.url),
-    })
+    }
+}
+
+fn send_http_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
+    Ok(request_intent(parse_send_http(args)?))
 }
 
 async fn send_http(
@@ -730,12 +824,7 @@ async fn send_recorded(
         };
         // Each hop is its own call: scope, deny rules and the audit trail see its URL. A hop
         // that is refused ends the chain at the 3xx that pointed to it.
-        let intent = Intent {
-            risk: ActionRisk::from_http_method(&next.method),
-            subject: http_subject(&next.method, &next.url),
-            url: Some(next.url.clone()),
-        };
-        if authorize(ctx, tool.name, &intent).is_err() {
+        if authorize(ctx, tool.name, &request_intent(next.clone())).is_err() {
             break;
         }
         last = replay_with_options(&next, policy, ctx.store, options())
@@ -922,12 +1011,7 @@ fn build_repeat(
 }
 
 fn repeat_request_intent(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
-    let (req, _) = build_repeat(ctx, args)?;
-    Ok(Intent {
-        risk: ActionRisk::from_http_method(&req.method),
-        subject: http_subject(&req.method, &req.url),
-        url: Some(req.url),
-    })
+    Ok(request_intent(build_repeat(ctx, args)?.0))
 }
 
 async fn repeat_request(
@@ -972,6 +1056,8 @@ fn run_plugin_action_intent(ctx: &McpWriteContext<'_>, args: &Value) -> Result<I
     Ok(Intent {
         risk: action_risk(&manifest, action)?,
         url: None,
+        effect: Effect::Read,
+        doubt: None,
         subject: format!("plugin {plugin} {action}"),
     })
 }
@@ -1037,6 +1123,8 @@ fn source_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String
     Ok(Intent {
         risk: ActionRisk::Passive,
         url: None,
+        effect: Effect::Read,
+        doubt: None,
         subject: format!("source {}", truncate_chars(subject, 120)),
     })
 }
@@ -1253,6 +1341,8 @@ fn record_finding_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent
     Ok(Intent {
         risk: ActionRisk::Passive,
         url: None,
+        effect: Effect::Read,
+        doubt: None,
         subject: format!(
             "record finding '{}'",
             truncate_chars(str_arg(args, "title")?, 80)
@@ -1507,6 +1597,8 @@ fn verify_poc_schema() -> Value {
 struct PocStep {
     method: String,
     url: String,
+    effect: Effect,
+    doubt: Option<String>,
 }
 
 fn poc_step(args: &Value, key: &str) -> Result<PocStep, String> {
@@ -1524,7 +1616,22 @@ fn poc_step(args: &Value, key: &str) -> Result<PocStep, String> {
         Some(Value::String(m)) if !m.trim().is_empty() => m.trim().to_ascii_uppercase(),
         Some(_) => return Err(format!("'{key}.method' must be a non-empty string")),
     };
-    Ok(PocStep { method, url })
+    let headers = req
+        .get("headers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)));
+    let body = req.get("body").and_then(Value::as_str).unwrap_or_default();
+    let headers: Vec<(&str, &str)> = headers.collect();
+    let effect = request_effect(&method, &url, headers.iter().copied(), body.as_bytes());
+    let doubt = request_doubt(headers.iter().copied(), body.as_bytes());
+    Ok(PocStep {
+        method,
+        url,
+        effect,
+        doubt,
+    })
 }
 
 fn poc_risk(attack: &PocStep, control: &PocStep) -> ActionRisk {
@@ -1540,13 +1647,29 @@ fn poc_intent(step: &PocStep, risk: ActionRisk) -> Intent {
         risk,
         subject: http_subject(&step.method, &step.url),
         url: Some(step.url.clone()),
+        effect: step.effect,
+        doubt: step.doubt.clone(),
     }
 }
 
 fn verify_poc_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
     let attack = poc_step(args, "attack")?;
     let control = poc_step(args, "control")?;
-    Ok(poc_intent(&attack, poc_risk(&attack, &control)))
+    let mut intent = poc_intent(&attack, poc_risk(&attack, &control));
+    if poc_destroys(&attack, &control) {
+        // The gate sends nothing for such a proof and says why; scope and deny rules still see
+        // the call.
+        intent.risk = ActionRisk::Passive;
+        intent.effect = Effect::Read;
+    }
+    Ok(intent)
+}
+
+/// Whether proving it would delete data, which the gate never does on its own.
+fn poc_destroys(attack: &PocStep, control: &PocStep) -> bool {
+    [attack, control]
+        .iter()
+        .any(|step| step.effect == Effect::Destroy)
 }
 
 async fn verify_poc(
@@ -1566,8 +1689,15 @@ async fn verify_poc(
         .iter()
         .find(|t| t.name == "verify_poc")
         .ok_or("verify_poc is not in the tool table")?;
-    authorize_phase(ctx, tool.name, &poc_intent(&control, risk), "control")?;
-    authorize_phase(ctx, tool.name, &poc_intent(&attack, risk), "replay")?;
+    let mut policy = policy.clone();
+    if !poc_destroys(&attack, &control) {
+        let allowed = authorize_phase(ctx, tool.name, &poc_intent(&control, risk), "control")?;
+        // What a rule allowed for the control is allowed when the gate sends it.
+        if allowed.agent_granted(control.effect, &control.url) {
+            policy.agent_allow(control.effect, &control.url);
+        }
+        authorize_phase(ctx, tool.name, &poc_intent(&attack, risk), "replay")?;
+    }
     // The gate sends the URLs the rules just checked, not the caller's spelling of them.
     let mut canonical = args.clone();
     for (key, step) in [("attack", &attack), ("control", &control)] {
@@ -1576,7 +1706,7 @@ async fn verify_poc(
     verifier
         .verify(PocSubmission {
             arguments: &canonical,
-            policy,
+            policy: &policy,
             store: ctx.store,
             blobs: ctx.blobs,
             repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),

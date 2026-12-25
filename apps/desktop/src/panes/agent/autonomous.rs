@@ -300,7 +300,10 @@ pub fn persist(app: &mut App, id: ChatId) {
         },
         |app, _, result| {
             if let Err(err) = result {
-                app.toast(Tone::Danger, format!("The chat was not saved: {err}"));
+                app.toast(
+                    Tone::Danger,
+                    format!("The chat was not saved in full: {err}"),
+                );
             }
         },
     );
@@ -669,15 +672,26 @@ fn build_approver(
                 &call.name,
                 &call.arguments,
             );
+            let deletes = agent::tool_call_deletes(&call);
+            // A plugin action's and a remote tool's arguments do not say what they send, so a
+            // deletion cannot be seen in them.
+            let unseen = call.name == "run_plugin_action" || call.name.starts_with("mcp__");
+            let guarded = crate::backend::trust::asks_before_deleting(&host.store);
             let rx = {
                 let mut guard = registry.lock();
                 let Some(task) = guard.get_mut(&chat_id) else {
                     return ToolDecision::Reject { message: None };
                 };
                 let approval = task.setup.approval;
+                // Asked every time, whatever the chat's mode or an earlier "always".
+                let ask_delete = guarded && (deletes || unseen && approval == ApprovalMode::Auto);
                 let granted = scope.as_ref().is_some_and(|s| task.granted(s));
-                match evaluate_tool_gate(ruled.clone(), approval, &call.name, granted) {
-                    ToolGateOutcome::Allow => return ToolDecision::Allow,
+                let mut outcome = evaluate_tool_gate(ruled.clone(), approval, &call.name, granted);
+                if ask_delete && outcome == ToolGateOutcome::Allow {
+                    outcome = ToolGateOutcome::Ask;
+                }
+                match outcome {
+                    ToolGateOutcome::Allow => return crate::backend::trust::yes(deletes),
                     ToolGateOutcome::Deny(msg) => {
                         return ToolDecision::Reject { message: Some(msg) };
                     }
@@ -685,8 +699,9 @@ fn build_approver(
                         let (tx, rx) = oneshot::channel();
                         // Offered only where the answer would be enough next time.
                         let offer = scope.filter(|_| {
-                            evaluate_tool_gate(ruled, approval, &call.name, true)
-                                == ToolGateOutcome::Allow
+                            !ask_delete
+                                && evaluate_tool_gate(ruled, approval, &call.name, true)
+                                    == ToolGateOutcome::Allow
                         });
                         task.pending
                             .insert(call.id.clone(), PendingCall { tx, offer });
@@ -702,6 +717,7 @@ fn build_approver(
                     task.set_tool(&call.id, ToolStatus::Running, None);
                 }
                 notify_ui(&ui, chat_id, Refresh::Chat);
+                return crate::backend::trust::yes(deletes);
             }
             decision
         })
@@ -1168,6 +1184,7 @@ mod tests {
         let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
         // Whether the call was put to the operator; "Always allow" is the answer then.
         let asked = async |args: Value| {
+            let deletes = args["method"] == "DELETE";
             let call = ToolCall {
                 id: "call".into(),
                 name: "http_request".into(),
@@ -1179,7 +1196,7 @@ mod tests {
                     registry
                         .resolve_tool(chat, "call", ToolCallDecision::ApproveAlways, None)
                         .unwrap();
-                    assert_eq!(decision.await.unwrap(), ToolDecision::Allow);
+                    assert_eq!(decision.await.unwrap(), crate::backend::trust::yes(deletes));
                     return true;
                 }
                 tokio::task::yield_now().await;
@@ -1198,6 +1215,45 @@ mod tests {
             assert!(asked(json!({ "method": "GET", "url": get, "role": "anon" })).await);
         };
         tokio::runtime::Runtime::new().unwrap().block_on(calls);
+    }
+
+    #[test]
+    fn a_deletion_is_asked_every_time_even_in_auto_until_the_person_turns_that_off() {
+        let dir = tempfile::tempdir().unwrap();
+        domain::init_workspace(&dir.path().join(".penta/workspace"), "lab", &[]).unwrap();
+        let host = Arc::new(Host::open(dir.path()).unwrap());
+        let registry = Arc::new(TaskRegistry::default());
+        let chat = registry.create("c", Setup::default()).unwrap();
+        registry.lock().get_mut(&chat).unwrap().setup.approval = ApprovalMode::Auto;
+        let approver = build_approver(Arc::clone(&host), Arc::clone(&registry), None, chat);
+        let delete = || ToolCall {
+            id: "call".into(),
+            name: "http_request".into(),
+            arguments: json!({
+                "method": "POST",
+                "url": "http://api.example.test/users/1",
+                "headers": { "X-HTTP-Method-Override": "DELETE" },
+            }),
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for _ in 0..2 {
+                let decision = tokio::spawn(approver(delete()));
+                while !registry.lock()[&chat].pending.contains_key("call") {
+                    assert!(!decision.is_finished(), "sent without asking");
+                    tokio::task::yield_now().await;
+                }
+                // "Always allow" is not on offer, so it answers this call only.
+                assert!(registry.lock()[&chat].pending["call"].offer.is_none());
+                registry
+                    .resolve_tool(chat, "call", ToolCallDecision::ApproveAlways, None)
+                    .unwrap();
+                assert_eq!(decision.await.unwrap(), ToolDecision::AllowDestroy);
+            }
+            host.store
+                .set_kv(crate::backend::trust::UNASKED_KV, "true", now_ms())
+                .unwrap();
+            assert_eq!(approver(delete()).await, ToolDecision::AllowDestroy);
+        });
     }
 
     /// A grant shown as "with no stored credential" must not send one the model names by the

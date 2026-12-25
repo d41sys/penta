@@ -36,6 +36,7 @@ flate2.workspace = true
 tar.workspace = true
 url.workspace = true
 proptest.workspace = true
+os = { path = "../../crates/os", features = ["test-home"] }
 
 [lints]
 workspace = true

@@ -179,6 +179,10 @@ impl WorkspaceStore {
             super::retest::put_retest_check(&tx, &f.id, spec, p.triage.updated_at_ms)?;
         }
         tx.commit()?;
+        drop(conn);
+        if let Some(spec) = p.retest_check {
+            self.record_retest_check(&f.id, spec)?;
+        }
         Ok(())
     }
 

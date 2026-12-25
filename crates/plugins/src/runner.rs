@@ -1525,6 +1525,12 @@ pub fn sandbox_read_rules(
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         deny.push(PathBuf::from(home).join(".penta"));
     }
+    // `PENTA_HOME` moves Penta's own folder; no run reads that one either.
+    if let Some(dir) = os::penta_home()
+        && !deny.contains(&dir)
+    {
+        deny.push(dir);
+    }
     if workspace_readable(manifest, action) {
         allow.push(dirs.workspace.clone());
     } else {
@@ -1911,10 +1917,9 @@ impl DockerClient {
     /// The client for `docker` on `PATH`, with its folder at `~/.penta/docker-client`
     /// (created owner-only) and the daemon address taken from the user's docker setup.
     pub async fn prepare() -> Result<Self, RunnerError> {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| RunnerError::Invalid("HOME is not set".to_string()))?;
-        let client_dir = PathBuf::from(home).join(".penta").join("docker-client");
+        let client_dir = os::penta_home()
+            .ok_or_else(|| RunnerError::Invalid("HOME is not set".to_string()))?
+            .join("docker-client");
         let io = |e: std::io::Error| {
             RunnerError::Invalid(format!("cannot prepare the docker client folder: {e}"))
         };

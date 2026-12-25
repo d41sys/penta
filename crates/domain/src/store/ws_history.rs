@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::trust::JsonRule;
 use super::{DeletedTraffic, StoreError, TrafficTool, WorkspaceStore, clamp_query_limit};
 
 pub(super) const MIGRATION_0013_NAME: &str = "0013_websocket_connections";
@@ -440,8 +441,15 @@ impl WorkspaceStore {
         })
     }
 
-    /// Ordered WebSocket rewrite rules as stored JSON documents.
+    /// Ordered WebSocket rewrite rules as stored JSON documents; one not given on this
+    /// machine reads as switched off.
     pub fn list_ws_rewrite_rules(&self) -> Result<Vec<String>, StoreError> {
+        let mut rules = self.stored_ws_rewrite_rules()?;
+        self.filter_json_rules(JsonRule::WebSocket, &mut rules);
+        Ok(rules)
+    }
+
+    pub(super) fn stored_ws_rewrite_rules(&self) -> Result<Vec<String>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -466,7 +474,8 @@ impl WorkspaceStore {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        drop(conn);
+        self.record_json_rules(JsonRule::WebSocket, rules_json)
     }
 }
 
@@ -675,9 +684,10 @@ mod tests {
     #[test]
     fn rewrite_rules_keep_order_on_replace() -> Result<(), StoreError> {
         let store = WorkspaceStore::open_in_memory()?;
-        store.replace_ws_rewrite_rules(&["b".to_string(), "a".to_string()])?;
-        store.replace_ws_rewrite_rules(&["c".to_string(), "b".to_string(), "a".to_string()])?;
-        assert_eq!(store.list_ws_rewrite_rules()?, vec!["c", "b", "a"]);
+        let [a, b, c] = ["a", "b", "c"].map(|id| format!(r#"{{"id":"{id}"}}"#));
+        store.replace_ws_rewrite_rules(&[b.clone(), a.clone()])?;
+        store.replace_ws_rewrite_rules(&[c.clone(), b.clone(), a.clone()])?;
+        assert_eq!(store.list_ws_rewrite_rules()?, vec![c, b, a]);
         Ok(())
     }
 

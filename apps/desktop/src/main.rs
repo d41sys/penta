@@ -115,6 +115,9 @@ pub struct App {
 impl App {
     /// The app over the workspace of `folder`; `inline` for headless runs (see [`App::spawn`]).
     pub fn new(folder: &Path, inline: bool) -> App {
+        if !inline {
+            backend::trust::adopt_used_workspaces();
+        }
         let (host, open_error) = match Host::open(folder) {
             Ok(host) => (Some(Arc::new(host)), None),
             Err(e) => (None, Some(e)),
@@ -523,6 +526,9 @@ impl App {
         panes::organizer::flush_pending(self);
         panes::note::flush_pending(self);
         panes::findings::flush_pending(self);
+        if !self.inline {
+            backend::trust::adopt_used_workspaces();
+        }
         let new_host = match Host::open(&folder) {
             Ok(host) => Arc::new(host),
             Err(err) => {
@@ -617,6 +623,7 @@ impl App {
         self.enter_workspace_tabs(act);
         self.toast(Tone::Success, format!("Switched workspace to {new_name}."));
         authz::announce_live(self);
+        panes::settings::trust::announce(self);
     }
 
     fn reset_pane_states(&mut self) {
@@ -1092,7 +1099,10 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     }
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
-        ui.send(|app: &mut App, _| authz::announce_live(app));
+        ui.send(|app: &mut App, _| {
+            authz::announce_live(app);
+            panes::settings::trust::announce(app);
+        });
         if !headless {
             shell::footer::watch(&host, &ui, rt.state().workspace_epoch);
             let ui_hb = ui.clone();

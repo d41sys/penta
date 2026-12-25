@@ -1,7 +1,10 @@
 {
   "history.unread": "{count} could not be read",
+  "agent.unreadable_body": "Penta cannot tell what this body does.",
   "settings.default_session": "Default session",
   "settings.local": "Local",
+  "settings.network.proxy_settings_were_reset": "Proxy settings reset: no upstream proxy, no client certificate.",
+  "settings.network.reset_proxy_settings": "Reset proxy settings",
   "settings.settings": "Settings",
   "settings.close_settings": "Close settings",
   "settings.show_settings_json_your_settings": "Show settings.json, your settings as a file",
@@ -1269,5 +1272,19 @@
   "settings.upstream.use_certificate": "Use the certificate for {destination}",
   "settings.upstream.use_rule": "Use the rule for {destination}",
   "settings.upstream.username": "Username",
-  "settings.upstream.username_hint": "Empty if it asks for none"
+  "settings.upstream.username_hint": "Empty if it asks for none",
+  "settings.trust.ask_before_delete": "Ask before an agent deletes data",
+  "settings.trust.ask_before_delete_help": "Asked for every deletion, whatever the chat's approval mode.",
+  "settings.trust.will_ask": "Agents will ask before deleting data.",
+  "settings.trust.will_not_ask": "Agents may now delete data without asking.",
+  "settings.trust.from_elsewhere": "Permissions that came with this workspace",
+  "settings.trust.from_elsewhere_help": "They were not given on this computer, so they are off. Allow only what you recognize, also for a workspace of your own that was moved or missed.",
+  "settings.trust.allow": "Allow",
+  "settings.trust.allowed": "Permission allowed.",
+  "settings.trust.found": "This workspace holds permissions that were not given on this computer. They are off. See Settings > Agents.",
+  "settings.trust.hosts": "Penta may send to",
+  "settings.trust.hosts_help": "The hosts this workspace's scope allows. Check them when the workspace came from someone else.",
+  "settings.trust.changed": "That permission has changed since it was shown. Read it again.",
+  "settings.trust.unusable": "Permission record",
+  "settings.trust.unusable_help": "Stored permissions are off until this is resolved."
 }

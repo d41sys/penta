@@ -942,6 +942,7 @@ mod tests {
                 workspace: self.dir.clone(),
                 proxy_url: None,
                 verifier: None,
+                grants: Default::default(),
                 docker: None,
             };
             self.runtime.block_on(handle_mcp_server_request_with_ctx(

@@ -5,6 +5,7 @@ mod agent_tasks;
 mod alone;
 mod autonomous_failover_streaming;
 mod budget;
+mod effect_gate;
 mod global_stop;
 mod ingest_adversarial;
 mod loop_upgrade;
