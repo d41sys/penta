@@ -425,6 +425,7 @@ pub fn refresh(app: &mut App) {
                     g.selected_exploration_id = None;
                 }
                 g.touched();
+                app.refreshed(Pane::Graph);
             }
             Err(e) => app.graph.load_error = Some(e),
         }
@@ -544,7 +545,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     vec![
         ui::chrome_button("graph-refresh", "Refresh", weft::Builtin::Refresh)
             .disabled(app.graph.loading)
-            .on_press(|app: &mut App, _| refresh(app))
+            .on_press(|app: &mut App, _| {
+                app.ask_refresh(Pane::Graph);
+                refresh(app);
+            })
             .build(cx)
             .tooltip("Refresh"),
     ]

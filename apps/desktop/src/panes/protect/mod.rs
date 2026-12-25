@@ -439,7 +439,13 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
             );
             let (mint, l2) = action("protect-ht-mint", "Mint canary", Builtin::Plus);
             vec![
-                done((refresh.on_press(|s: &mut App, _| load_honeytokens(s)), l1)),
+                done((
+                    refresh.on_press(|s: &mut App, _| {
+                        s.ask_refresh(Pane::Protect);
+                        load_honeytokens(s);
+                    }),
+                    l1,
+                )),
                 done((
                     mint.disabled(st.ht_busy)
                         .on_press(|s: &mut App, _| mint_and_persist_honeytoken(s)),

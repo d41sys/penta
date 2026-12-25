@@ -429,6 +429,7 @@ fn apply_loaded_registry(
     app.workflows.registry = reg;
     app.workflows.registry_source = source;
     app.workflows.tool_availability = availability;
+    app.refreshed(Pane::Workflows);
 }
 
 fn trigger_dry_run(app: &mut App, workflow_id: String) {
@@ -477,8 +478,8 @@ fn run_cbom_analysis(app: &mut App) {
     app.toast(
         Tone::Success,
         format!(
-            "CBOM analyzed: {} asset(s), quantum readiness {score}%.",
-            report.total_crypto_assets
+            "CBOM analyzed: {}, quantum readiness {score}%.",
+            ui::count_label(report.total_crypto_assets, "asset", "assets")
         ),
     );
     app.workflows.cbom_report = Some(cbom::Analysis::new(report));
@@ -606,7 +607,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
                 "Refresh registry",
                 Builtin::Refresh,
             )
-            .on_press(|s: &mut App, _| reload_registry(s))
+            .on_press(|s: &mut App, _| {
+                s.ask_refresh(Pane::Workflows);
+                reload_registry(s);
+            })
             .build(cx)
             .tooltip("Refresh registry"),
         ],

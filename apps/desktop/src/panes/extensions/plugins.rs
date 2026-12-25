@@ -2245,7 +2245,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let Some(dialog) = st.dialog.as_ref() else {
         return Vec::new();
     };
-    let size = Size::Regular;
+    let size = Size::of(cx.size().0);
     let value = |s: String| ui::form::value(t, s);
     let dismiss = |app: &mut App, _: &mut weft::Act| cancel_dialog(app);
     match dialog {

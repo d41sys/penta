@@ -56,6 +56,8 @@ pub struct App {
     pub shell: shell::State,
     pub palette: CommandModel,
     pub toasts: ToastQueue,
+    /// The pane whose Refresh was pressed and has not finished.
+    refresh_asked: Option<Pane>,
     /// The report of an earlier crash, while its notice is up.
     pub crash_report: Option<PathBuf>,
     /// `Some("127.0.0.1:8788")` while the proxy runs.
@@ -158,6 +160,7 @@ impl App {
             shell,
             palette: CommandModel::new(),
             toasts: ToastQueue::default(),
+            refresh_asked: None,
             crash_report: None,
             proxy_addr: None,
             proxy_busy: false,
@@ -329,6 +332,21 @@ impl App {
             ::settings::rendering::MediaEmulation::MoreContrast => {
                 act.set_themes(light.more_contrast(), dark.more_contrast());
             }
+        }
+    }
+
+    /// Refresh was pressed in `pane`: [`App::refreshed`] says when what it shows is read again.
+    pub fn ask_refresh(&mut self, pane: Pane) {
+        self.refresh_asked = Some(pane);
+    }
+
+    /// `pane` read its data again. Only a pressed Refresh is answered: the data is often the
+    /// same as before, and a button after which nothing changes looks broken. The pane also
+    /// reads on its own, which says nothing.
+    pub fn refreshed(&mut self, pane: Pane) {
+        if self.refresh_asked == Some(pane) {
+            self.refresh_asked = None;
+            self.toast(Tone::Neutral, "Refreshed.");
         }
     }
 
@@ -860,11 +878,21 @@ pub struct ToastQueue {
 
 impl ToastQueue {
     fn push(&mut self, tone: Tone, text: String) {
-        self.next += 1;
         let left = match tone {
             Tone::Warning | Tone::Danger => TOAST_STAY_LONG,
             _ => TOAST_STAY,
         };
+        // The same words again are the same news: the toast that says them stays longer, and
+        // no copy of it covers more of the pane.
+        if let Some(same) = self
+            .items
+            .iter_mut()
+            .find(|i| i.tone == tone && i.text == text)
+        {
+            same.left = left;
+            return;
+        }
+        self.next += 1;
         self.items.push(ToastItem {
             id: self.next,
             tone,

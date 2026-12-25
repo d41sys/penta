@@ -549,6 +549,7 @@ pub fn reload(app: &mut App) {
                         format!("Finding {id} is gone, so its form was closed."),
                     );
                 }
+                app.refreshed(Pane::Findings);
             }
             Err(e) => app.findings.load_error = Some(e),
         }
@@ -1029,7 +1030,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     out.push(
         ui::chrome_button("findings-refresh", "Refresh", Builtin::Refresh)
             .disabled(f.loading)
-            .on_press(|app: &mut App, _| reload(app))
+            .on_press(|app: &mut App, _| {
+                app.ask_refresh(Pane::Findings);
+                reload(app);
+            })
             .build(cx),
     );
     out

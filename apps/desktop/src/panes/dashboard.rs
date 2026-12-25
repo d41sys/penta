@@ -232,6 +232,7 @@ pub fn refresh(app: &mut App) {
                 d.lessons = snap.lessons;
                 d.staged_lessons = snap.staged_lessons;
                 d.remediation = snap.remediation;
+                app.refreshed(Pane::Dashboard);
             }
             Err(e) => app.dashboard.load_error = Some(e),
         }
@@ -662,7 +663,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     vec![
         ui::chrome_button("dashboard-refresh", "Refresh", Builtin::Refresh)
             .disabled(app.dashboard.loading)
-            .on_press(|app: &mut App, _| refresh(app))
+            .on_press(|app: &mut App, _| {
+                app.ask_refresh(Pane::Dashboard);
+                refresh(app);
+            })
             .build(cx)
             .tooltip("Refresh"),
     ]

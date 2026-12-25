@@ -18,7 +18,10 @@ pub(super) fn load_honeytokens(app: &mut App) {
                 .map_err(|e| e.to_string())
         },
         |app, _, res| match res {
-            Ok(rows) => app.protect.ht_rows = rows,
+            Ok(rows) => {
+                app.protect.ht_rows = rows;
+                app.refreshed(crate::panes::Pane::Protect);
+            }
             Err(e) => app.toast(Tone::Danger, format!("Failed to load honeytokens: {e}")),
         },
     );

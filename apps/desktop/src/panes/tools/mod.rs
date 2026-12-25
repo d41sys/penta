@@ -344,6 +344,7 @@ fn refresh_all(app: &mut App) {
                 app.tools.suites = suites;
                 app.tools.catalog = catalog;
                 app.tools.registry_notes = notes;
+                let whole = custom_tools.is_ok() && mcp_servers.is_ok();
                 match custom_tools {
                     Ok(list) => app.tools.custom_tools = list,
                     Err(err) => {
@@ -391,6 +392,9 @@ fn refresh_all(app: &mut App) {
                     && let Some(first_mcp) = app.tools.mcp_servers.first()
                 {
                     app.tools.mcp_selected_id = Some(first_mcp.id.clone());
+                }
+                if whole {
+                    app.refreshed(Pane::Tools);
                 }
             }
             Err(err) => {
@@ -446,7 +450,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.tools;
     let refresh = || {
         ui::chrome_button("tools-refresh", "Refresh", Builtin::Refresh)
-            .on_press(|app: &mut App, _| refresh_all(app))
+            .on_press(|app: &mut App, _| {
+                app.ask_refresh(Pane::Tools);
+                refresh_all(app);
+            })
             .build(cx)
             .tooltip("Reload the registry, saved tools and servers")
     };
