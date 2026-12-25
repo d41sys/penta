@@ -753,6 +753,17 @@ impl ProxyPipelineControls {
         Ok(())
     }
 
+    /// These controls for a request that goes to a host but asks for another: without the
+    /// session cookies and identity saved for the first, and without hooks unless `hooks`.
+    pub(crate) fn for_another_host(&self, hooks: bool) -> Self {
+        Self {
+            identity_rules: Vec::new(),
+            session_jar: None,
+            hooks: self.hooks.clone().filter(|_| hooks),
+            ..self.clone()
+        }
+    }
+
     /// Run response hooks (on a decompressed body), validate mutated headers, and ingest
     /// `Set-Cookie` headers into a learning `session_jar`.
     pub fn process_incoming_response(

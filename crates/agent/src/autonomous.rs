@@ -1,7 +1,7 @@
 //! Production multi-turn autonomous LLM tool-calling agent with:
 //! - Real Anthropic & OpenAI/Ollama tool-calling wire adapters
 //! - Scoped, DNS-pinned, paced tool execution (`http_request`, `diff_auth_roles`, `search_traffic`,
-//!   `list_assets`, `verify_poc`)
+//!   `api_map`, `list_assets`, `verify_poc`)
 //! - Per-run 128-bit cryptographic nonce framing of all untrusted target outputs
 //! - Context compaction & token budget enforcement
 //! - Deterministic LLM turn recording (`llm_sessions`) and offline replay (`ReplayLlmBackend`)
@@ -28,6 +28,9 @@ use policy::{
     StreamedOutcome, frame_untrusted_output, generate_run_nonce,
 };
 use protect::{AgentVaultBroker, AuthRole, ModelVisibleScrubber};
+use proxy::api_map::{
+    API_MAP_DESCRIPTION, API_MAP_TOOL, ApiMapQuery, api_map, api_map_input_schema,
+};
 use proxy::{
     ReplayOptions, ReplayRequest, ToolSource, decode_body_for_text, diff_role_replay,
     replay_with_options,
@@ -661,6 +664,7 @@ pub enum RunMode {
 const READ_ONLY_TOOLS: &[&str] = &[
     "search_traffic",
     SEARCH_RUN_HISTORY_TOOL,
+    API_MAP_TOOL,
     "list_assets",
     "knowledge_lookup",
     LIST_PLUGINS_TOOL,
@@ -762,6 +766,7 @@ const GOAL_NUDGE: &str = "Keep working toward the goal. Call `finish_goal` with 
 const WORKSPACE_ONLY_TOOLS: &[&str] = &[
     "search_traffic",
     SEARCH_RUN_HISTORY_TOOL,
+    API_MAP_TOOL,
     "list_assets",
     "knowledge_lookup",
     "upsert_hypothesis",
@@ -1097,6 +1102,11 @@ pub fn agent_tool_schemas() -> Vec<ToolSchema> {
                 },
                 "required": ["query"]
             }),
+        },
+        ToolSchema {
+            name: API_MAP_TOOL.to_string(),
+            description: API_MAP_DESCRIPTION.to_string(),
+            parameters: api_map_input_schema(),
         },
         ToolSchema {
             name: "list_assets".to_string(),
@@ -2311,6 +2321,17 @@ async fn execute_agent_tool(
                     None,
                 ),
             }
+        }
+        API_MAP_TOOL => {
+            let map = ApiMapQuery::from_arguments(Some(&call.arguments))
+                .and_then(|query| api_map(store, blobs, &query).map_err(|e| e.to_string()));
+            (
+                match map {
+                    Ok(map) => ToolOutput::framed(API_MAP_TOOL, map),
+                    Err(e) => ToolOutput::framed("tool_error", format!("api_map error: {e}")),
+                },
+                None,
+            )
         }
         "list_assets" => match store.load_asset_graph() {
             Ok(g) => {

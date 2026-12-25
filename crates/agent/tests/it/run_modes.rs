@@ -153,6 +153,7 @@ async fn ask_and_plan_offer_only_the_tools_that_read_the_workspace() -> TestResu
         assert_eq!(
             names,
             [
+                "api_map",
                 "knowledge_lookup",
                 "list_assets",
                 "search_run_history",

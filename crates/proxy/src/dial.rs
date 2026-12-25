@@ -197,6 +197,14 @@ impl Route {
         self.via.as_ref().map(PinnedProxy::proxy)
     }
 
+    /// This route without the client certificate saved for its destination, for a request that
+    /// asks for another host.
+    #[must_use]
+    pub(crate) fn without_identity(mut self) -> Self {
+        self.identity = None;
+        self
+    }
+
     pub(crate) fn identity(&self) -> Option<&Arc<ClientIdentity>> {
         self.identity.as_ref()
     }

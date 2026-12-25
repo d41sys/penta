@@ -1033,7 +1033,7 @@ mod tests {
             .as_ref()
             .and_then(|r| r["tools"].as_array())
             .map_or(0, Vec::len);
-        assert_eq!(plain_names, 5);
+        assert_eq!(plain_names, 6);
         let no_session = handle_mcp_server_request_with_re(
             &JsonRpcRequest {
                 method: "tools/call".to_string(),

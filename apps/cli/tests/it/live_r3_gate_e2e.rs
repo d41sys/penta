@@ -514,7 +514,7 @@ fn live_mcp_serve_stdio_query_binary_re_and_summary_e2e() -> Result<(), Box<dyn 
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(lines.len(), 4);
 
-    // 1. tools/list contains all 5 tools
+    // 1. tools/list contains the read tools
     let tools = lines[0]["result"]["tools"]
         .as_array()
         .ok_or("tools/list missing tools array")?;
