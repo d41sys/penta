@@ -516,7 +516,7 @@ fn ingest_nuclei_jsonl(
     let mut findings_reopened = 0;
     let mut processed = 0usize;
 
-    for (idx, line) in raw.lines().enumerate() {
+    for line in raw.lines() {
         if processed >= MAX_INGEST_RECORDS {
             break;
         }
@@ -577,7 +577,7 @@ fn ingest_nuclei_jsonl(
             None => false,
         };
 
-        let fid = format!("nuclei-{template_id}-{idx}");
+        let fid = format!("nuclei-{}", fp.get(..16).unwrap_or(&fp));
         let rec = FindingRecord {
             id: fid.clone(),
             title: name,
@@ -2639,6 +2639,35 @@ mod tests {
         assert_eq!(again.matched_findings(), "3 deduplicated");
         assert_eq!(store.get_finding("F-gate")?.ok_or("finding")?, finding);
         assert_eq!(others(&store)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_nuclei_file_leaves_the_findings_of_the_first_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = WorkspaceStore::open_in_memory()?;
+        // The same template on the same line of each file.
+        let scan = |host: &str| {
+            format!(
+                r#"{{"template-id":"xss-q","info":{{"name":"XSS on {host}","severity":"high","classification":{{"cwe-id":["cwe-79"]}}}},"host":"https://{host}","matched-at":"https://{host}/search?q=1"}}"#
+            )
+        };
+        ingest_scan_output(ScanFormat::NucleiJsonl, &scan("a.lab.local"), &store)?;
+        let first = store.list_findings()?.pop().ok_or("finding")?;
+        store.set_findings_triage_state(std::slice::from_ref(&first.id), "false_positive")?;
+        let first = store.get_finding(&first.id)?.ok_or("finding")?;
+
+        let report = ingest_scan_output(ScanFormat::NucleiJsonl, &scan("b.lab.local"), &store)?;
+        assert_eq!(report.findings_added, 1);
+        assert_eq!(store.get_finding(&first.id)?.as_ref(), Some(&first));
+        assert_eq!(store.list_findings()?.len(), 2);
+
+        // Each file again finds its own.
+        for host in ["a.lab.local", "b.lab.local"] {
+            let again = ingest_scan_output(ScanFormat::NucleiJsonl, &scan(host), &store)?;
+            assert_eq!(again.matched_findings(), "1 deduplicated", "{host}");
+        }
+        assert_eq!(store.list_findings()?.len(), 2);
         Ok(())
     }
 
