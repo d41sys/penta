@@ -40,11 +40,11 @@ press shell-gate-create-submit
 tick 100
 settle
 == shell-workspace-gate-remote
-press shell-gate-kind-remote
+press shell-gate-kind:1
 tick 100
 settle
 == shell-workspace-gate-cloud
-press shell-gate-kind-cloud
+press shell-gate-kind:2
 tick 100
 settle
 == shell-tab-menu

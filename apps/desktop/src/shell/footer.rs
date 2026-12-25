@@ -290,7 +290,8 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         );
     }
     for seg in &layout_prefs.status_segments {
-        if !seg.enabled {
+        // The proxy's state is switched under Appearance only; the layout keeps its place.
+        if !seg.enabled && seg.kind != super::layout_state::StatusSegmentKind::ProxyState {
             continue;
         }
         match seg.kind {

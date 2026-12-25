@@ -98,9 +98,9 @@ const PLUGIN_COLS: [grid::Col<'static>; 5] = [
 
 const NODE_COLS: [grid::Col<'static>; 4] = [
     grid::Col::fill("Step", 120.0),
-    grid::Col::text("Id", 120.0).drops(2),
+    grid::Col::fill("Id", 120.0).drops(2),
     grid::Col::text("Risk", 88.0).drops(1),
-    grid::Col::text("Next", 120.0).drops(3),
+    grid::Col::fill("Next", 120.0).drops(3),
 ];
 
 fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
@@ -172,7 +172,7 @@ fn plugins_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .body([
             ui::strip(cx, "dynamic-re-plugins-note").child(ui::text::caption(
                 t,
-                "What the registry says. Nothing here installs or starts a tool; Tools does.",
+                "What the registry says. Install and start tools in the Tools pane.",
             )),
             table.list(
                 cx,
@@ -239,12 +239,18 @@ fn workflow_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .collect();
     let note = format!(
         "{}. Standards: {}. Highest risk: {}.",
-        wf.summary.trim_end_matches('.'),
+        wf.summary.trim_end_matches('.').replace("->", "→"),
         wf.standards.join(", "),
         risk_label(wf.safety.max_risk)
     );
     part("dynamic-re-analysis-right")
-        .title(wf.name.clone())
+        // The catalogue's number ("W15 · ") means nothing here.
+        .title(
+            wf.name
+                .split_once(" · ")
+                .map_or(wf.name.as_str(), |(_, name)| name)
+                .to_string(),
+        )
         .actions([open])
         .body([table.list(
             cx,

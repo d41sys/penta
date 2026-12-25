@@ -140,6 +140,8 @@ pub(super) struct Row {
     pub version: String,
     pub kind: &'static str,
     pub source: String,
+    /// What it may do, in a few words.
+    pub may: String,
     pub state: StateCell,
     pub enabled: Option<bool>,
     pub error: Option<String>,
@@ -211,6 +213,7 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
             version: String::new(),
             kind: "Luau script",
             source: "This workspace".to_string(),
+            may: "sandboxed".to_string(),
             state: StateCell::plain("Ready"),
             enabled: None,
             error: None,
@@ -237,6 +240,12 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
                 "Passive check"
             },
             source: "This workspace".to_string(),
+            may: if active {
+                "sends probes"
+            } else {
+                "reads History"
+            }
+            .to_string(),
             state,
             enabled: Some(t.enabled),
             error: parsed.err(),
@@ -271,6 +280,7 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
                 m.actions.is_empty() && m.runtime.skill.is_some(),
             ),
             source: source_of(m, in_registry),
+            may: permissions::short(&permissions::of(m)),
             state,
             enabled: None,
             error: None,
@@ -290,6 +300,7 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
             version: String::new(),
             kind: "Plugin",
             source: "This workspace".to_string(),
+            may: String::new(),
             state,
             enabled: None,
             error: Some(err.clone()),
@@ -311,6 +322,7 @@ pub(super) fn installed_rows(st: &State) -> Vec<Row> {
             version: String::new(),
             kind: "Plugin",
             source: "This workspace".to_string(),
+            may: String::new(),
             state,
             enabled: None,
             error: None,
@@ -363,6 +375,7 @@ struct Entry {
     name: String,
     version: String,
     kind: String,
+    may: String,
     state: StateCell,
     dim: bool,
     press: Rc<dyn Fn(&mut App)>,
@@ -376,17 +389,19 @@ impl Entry {
         if !version.is_empty() {
             detail = format!("{detail} {version}");
         }
-        let toned = self.state.tone != Tone::Neutral;
-        if !toned && !self.state.words.is_empty() {
-            detail = format!("{detail}; {}", self.state.words);
+        // What it may do, so risk is compared without opening each.
+        if !self.may.is_empty() {
+            detail = format!("{detail}, {}", self.may);
         }
         let press = self.press;
         let mut row = ui::rail_row(self.key, self.name)
             .detail(detail)
+            // What it may do is compared across rows, so it is not cut.
+            .wrap_name()
             .selected(chosen)
             .dim(self.dim)
             .on_press(move |app: &mut App, _| press(app));
-        if toned {
+        if !self.state.words.is_empty() {
             let tag = ui::tag(cx, self.state.words, self.state.tone);
             row = row.trail(if self.state.tip.is_empty() {
                 tag
@@ -555,6 +570,7 @@ pub(super) fn view_installed(app: &App, cx: &Cx) -> El<App> {
                 name: r.name.clone(),
                 version: r.version.clone(),
                 kind: r.kind.to_string(),
+                may: r.may.clone(),
                 state: r.state.clone(),
                 dim: r.enabled == Some(false),
                 press: Rc::new(move |app: &mut App| {
@@ -854,6 +870,8 @@ fn script_detail(app: &App, cx: &Cx, size: Size, r: &Row) -> El<App> {
             .child(form::column("extensions-detail-column", body))])
         .body([ui::action_bar(cx, "extensions-detail-actions", [], [edit])])
         .build(t)
+        .grow(1.0)
+        .h(0.0)
 }
 
 // ---- Available ----------------------------------------------------------------------------
@@ -937,7 +955,8 @@ pub(super) fn view_available(app: &App, cx: &Cx) -> El<App> {
             } else if let Some(f) = st.plugins.failed.get(&p.id) {
                 StateCell::of("Failed", Tone::Danger, f.message.clone())
             } else {
-                StateCell::of("Not installed", Tone::Neutral, "")
+                // Every row of this list is not installed: only what differs gets a tag.
+                StateCell::of("", Tone::Neutral, "")
             };
             Entry {
                 key: format!("extensions-available-row-{}", p.id),
@@ -950,6 +969,7 @@ pub(super) fn view_available(app: &App, cx: &Cx) -> El<App> {
                         .is_some_and(|m| m.actions.is_empty() && m.runtime.skill.is_some()),
                 )
                 .to_string(),
+                may: permissions::short(&a.permissions),
                 state,
                 dim: false,
                 press: Rc::new(move |app: &mut App| {
@@ -1106,7 +1126,8 @@ fn detail_part(
     if !start.is_empty() || !end.is_empty() {
         part = part.body([ui::action_bar(cx, "extensions-detail-actions", start, end)]);
     }
-    part.build(t)
+    // It fills the column beside the list, so the bar sits at its foot.
+    part.build(t).grow(1.0).h(0.0)
 }
 
 fn plugin_detail(app: &App, cx: &Cx, size: Size, d: &Detail) -> El<App> {

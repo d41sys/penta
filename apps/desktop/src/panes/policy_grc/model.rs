@@ -395,7 +395,9 @@ pub fn load(app: &mut App) {
             changed(app);
             refresh_dangling(app);
         }
-        Err(e) => app.policy_grc.load = Load::Failed(e),
+        Err(e) => {
+            app.policy_grc.load = Load::Failed(format!("Penta could not read the saved data: {e}"));
+        }
     });
 }
 

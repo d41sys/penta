@@ -373,6 +373,7 @@ fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-labs-tab", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
         .child(status_row(app, cx))

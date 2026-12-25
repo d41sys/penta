@@ -41,6 +41,17 @@ pub(super) fn header_tools(
     let Some(listing) = st.gaps_listing() else {
         return tools;
     };
+    // Open in Controls acts on the chosen row, so it must be listed.
+    let listed = st
+        .open
+        .as_ref()
+        .zip(st.selected.as_ref())
+        .is_some_and(|(open, id)| {
+            listing
+                .rows
+                .iter()
+                .any(|g| open.cat.controls[g.index].id == *id)
+        });
     tools
         .count(ui::count_label(listing.len(), "gap", "gaps"))
         .search(
@@ -59,7 +70,7 @@ pub(super) fn header_tools(
             "policy-grc-gap-open",
             "Open in Controls",
             Builtin::ChevronRight,
-            st.selected.is_none(),
+            !listed,
             |s: &mut App, _| model::select_tab(s, Tab::Controls),
         )
 }

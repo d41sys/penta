@@ -9,7 +9,7 @@ use crate::App;
 use crate::host::now_ms;
 use crate::shell::layout_state::{
     DIM_STRENGTH_RANGE, GROUP, LayoutPrefs, NewPanePlacement, PANE_PADDING_RANGE, PRESETS_GROUP,
-    SIDE_TAB_WIDTH_RANGE, StatusBarStyle, default_status_segments,
+    SIDE_TAB_WIDTH_RANGE, StatusBarStyle, StatusSegmentKind, default_status_segments,
 };
 use settings_ui::page::{self, Group, Named, Row, Stepper, nudge};
 use ui::{self, Kind, Size, Tokens, space};
@@ -347,7 +347,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
     let seg_len = p.status_segments.len();
     for (idx, seg) in p.status_segments.iter().enumerate() {
         let kind_id = seg.kind.id();
-        let controls = row()
+        let mut controls = row()
             .gap(space::XS)
             .align(Align::Center)
             .child(
@@ -375,8 +375,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     s.scope.layout.prefs.move_segment(idx, 1);
                 })
                 .build(cx),
-            )
-            .child(
+            );
+        let proxy = seg.kind == StatusSegmentKind::ProxyState;
+        if !proxy {
+            controls = controls.child(
                 ui::switch(format!("settings-seg-on-{kind_id}"), seg.kind.label())
                     .hide_label()
                     .on(seg.enabled)
@@ -387,10 +389,15 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                     })
                     .build(cx),
             );
+        }
         status_rows.push(Row::inline(
             cx,
             &format!("settings-row-seg-{kind_id}"),
-            seg.kind.label(),
+            if proxy {
+                cx.text("settings.layout.proxy_state_order")
+            } else {
+                seg.kind.label()
+            },
             cx.format(
                 "settings.layout.position_in_status_bar",
                 &[("idx", &(idx + 1))],

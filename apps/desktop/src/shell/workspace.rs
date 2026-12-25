@@ -32,14 +32,6 @@ impl WorkspaceKind {
         WorkspaceKind::Cloud,
     ];
 
-    fn id(self) -> &'static str {
-        match self {
-            WorkspaceKind::Local => "local",
-            WorkspaceKind::Remote => "remote",
-            WorkspaceKind::Cloud => "cloud",
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
             WorkspaceKind::Local => "shell.workspace.kind_local",
@@ -304,29 +296,19 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
             .align(Align::Center)
             .child(text::label(t, cx.text("shell.workspace.workspaces")).color(t.colors.text_body))
             .child(el().grow(1.0));
-        // The three kinds are one choice: they stand in one track, the chosen one raised.
-        let mut kinds = row()
-            .key("shell-gate-kinds")
-            .role(weft::Role::RadioGroup)
-            .label(cx.text("shell.workspace.kind_of_workspace"))
-            .pad(space::XXS)
-            .gap(space::XXS)
-            .radius(Tokens::of(t).radius.control + space::XXS)
-            .fill(ui::color::well(t))
-            .border(1.0, ui::color::well_line(t));
-        for k in WorkspaceKind::ALL {
-            let words = cx.text(k.label());
-            let look = if k == kind { Kind::Quiet } else { Kind::Ghost };
-            kinds = kinds.child(
-                ui::button(cx, &format!("shell-gate-kind-{}", k.id()), words, look)
-                    .on_press(move |s: &mut App, _| s.shell.chrome.gate_kind = k)
-                    .build(cx)
-                    // Room for the chosen one's heavier words, so choosing moves none.
-                    .pad_xy(space::MD + space::XXS, 0.0)
-                    .selected(k == kind)
-                    .tooltip(words),
-            );
-        }
+        // The three kinds are one choice.
+        let kinds = ui::segmented(
+            "shell-gate-kind",
+            cx.text("shell.workspace.kind_of_workspace"),
+            WorkspaceKind::ALL.map(|k| cx.text(k.label())),
+        )
+        .selected(WorkspaceKind::ALL.iter().position(|k| *k == kind))
+        .on_select(|s: &mut App, _, i| {
+            if let Some(k) = WorkspaceKind::ALL.get(i) {
+                s.shell.chrome.gate_kind = *k;
+            }
+        })
+        .build(cx);
         heading = heading
             .child(kinds)
             .child(el().w(space::SM).shrink(0.0))

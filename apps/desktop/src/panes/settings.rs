@@ -1137,6 +1137,22 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_stats_switch_shows_the_overlay_once_saved() {
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Appearance);
+        rt.update(|app, _| app.scope.rendering.prefs.show_frame_stats_hud = true);
+        rt.run_proxied();
+        rt.advance(0.1);
+        assert!(rt.rect_of("shell-frame-hud").is_none(), "a draft only");
+        assert!(rt.press_key("settings-save"));
+        rt.run_proxied();
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+        assert!(rt.rect_of("shell-frame-hud").is_some());
+    }
+
+    #[test]
     fn one_save_keeps_the_layout_and_rendering_drafts() {
         let (_dir, mut rt) = window((1512.0, 949.0));
         open_on(&mut rt, Section::Appearance);

@@ -790,7 +790,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// Compact non-focusable top-right frame-stats HUD overlay shown when
-/// `Settings -> Rendering -> Frame rendering stats overlay` (or Monitoring HUD) is enabled.
+/// `Settings -> Rendering -> Frame rendering stats overlay` is enabled.
 fn frame_stats_hud(app: &App, cx: &Cx) -> Option<El<App>> {
     if !app.shell.rendering_prefs.show_frame_stats_hud {
         return None;

@@ -499,7 +499,9 @@ fn summary(parsed: &Parsed) -> String {
 fn detail(app: &App, cx: &Cx, parsed: &Parsed) -> Option<El<App>> {
     let t = cx.theme();
     let st = &app.dynamic_re.results;
-    let row = parsed.rows.get(st.selected? as usize)?;
+    // A row the filter hides has no detail.
+    let at = st.selected.filter(|i| st.calls.contains(i))?;
+    let row = parsed.rows.get(at as usize)?;
     let head = format!("{} {}", row.call, row.result).trim().to_string();
     Some(
         ui::strip(cx, "dynamic-re-call-detail")
@@ -601,10 +603,7 @@ fn results_part(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let bar = ui::part::title_strip(
         t,
         "dynamic-re-results-strip",
-        Some(match st.mode {
-            Mode::Calls => "Calls",
-            Mode::Strings => "Strings",
-        }),
+        None,
         Some(&count),
         status,
         [view],
@@ -621,6 +620,26 @@ fn results_part(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                     ui::count_label(parsed.lines, "line", "lines")
                 )),
                 None,
+            )])
+            .build(t);
+    }
+    if shown == 0 && !st.filter.is_empty() {
+        let clear = ui::button(
+            cx,
+            "dynamic-re-results-clear",
+            "Clear filter",
+            ui::Kind::Quiet,
+        )
+        .on_press(|s: &mut App, _| set_filter(s, String::new()))
+        .build(cx);
+        return part("dynamic-re-results")
+            .bar(bar)
+            .body([ui::empty_state(
+                cx,
+                "dynamic-re-results-no-match",
+                "No match",
+                Some(&format!("Nothing here matches \"{}\".", st.filter)),
+                Some(clear),
             )])
             .build(t);
     }

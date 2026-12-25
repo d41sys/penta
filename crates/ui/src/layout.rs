@@ -181,28 +181,6 @@ pub fn toolbar<S: 'static>(key: &str, width: f32) -> Toolbar<S> {
     }
 }
 
-/// Where an icon button sits: in a pane body (32) or in a bar (28).
-#[derive(Clone, Copy)]
-pub(super) enum IconBtnSize {
-    Body,
-    Chrome,
-}
-
-impl IconBtnSize {
-    fn of<S: 'static>(
-        size: IconBtnSize,
-        cx: &Cx,
-        key: &str,
-        label: &str,
-        glyph: impl Into<weft::Icon>,
-    ) -> super::IconBtn<S> {
-        match size {
-            IconBtnSize::Body => icon_button(cx, key, label, glyph),
-            IconBtnSize::Chrome => super::chrome_button(key, label, glyph),
-        }
-    }
-}
-
 /// A toolbar button that opens a panel ([`super::popover_panel`]): an icon button keyed
 /// `key`, with `count` (when not 0) as a small numeral on its corner, pressed and with
 /// `panel` hung under it while the panel is open (`Some`).
@@ -213,7 +191,6 @@ pub(super) fn panel_button<S: 'static>(
     count: usize,
     on_open: impl Fn(&mut S, bool) + 'static,
     panel: Option<El<S>>,
-    chrome: IconBtnSize,
 ) -> El<S> {
     let t = cx.theme();
     let open = panel.is_some();
@@ -222,7 +199,7 @@ pub(super) fn panel_button<S: 'static>(
     } else {
         label.to_string()
     };
-    let mut b = IconBtnSize::of(chrome, cx, key, &name, glyph)
+    let mut b = super::chrome_button(key, &name, glyph)
         .selected(open)
         .expanded(open)
         .on_press(move |s: &mut S, _| on_open(s, !open))
@@ -263,52 +240,6 @@ impl<S: UiState> Toolbar<S> {
     pub fn end(mut self, item: Item<S>) -> Self {
         self.end.push(item);
         self
-    }
-
-    /// The standard Filter button at the end, keyed `key` (a funnel): `active` is how many
-    /// filters are in force, `panel` the pane's filter panel while it is open.
-    pub fn filter(
-        self,
-        cx: &Cx,
-        key: &str,
-        active: usize,
-        on_open: impl Fn(&mut S, bool) + 'static,
-        panel: Option<El<S>>,
-    ) -> Self {
-        let size = IconBtnSize::Body;
-        let b = panel_button(
-            cx,
-            key,
-            ("Filter", Builtin::Filter),
-            active,
-            on_open,
-            panel,
-            size,
-        );
-        let w = Tokens::of(cx.theme()).control_h;
-        self.end(Item::new(b, w))
-    }
-
-    /// The standard Table settings button at the end, keyed `key` (columns), its panel
-    /// ([`super::table_settings`] in a [`super::popover_panel`]) while it is open.
-    pub fn table_settings(
-        self,
-        cx: &Cx,
-        key: &str,
-        on_open: impl Fn(&mut S, bool) + 'static,
-        panel: Option<El<S>>,
-    ) -> Self {
-        let b = panel_button(
-            cx,
-            key,
-            ("Table settings", Builtin::Sliders),
-            0,
-            on_open,
-            panel,
-            IconBtnSize::Body,
-        );
-        let w = Tokens::of(cx.theme()).control_h;
-        self.end(Item::new(b, w))
     }
 
     /// An entry that always lives in "More", after the items that folded into it.

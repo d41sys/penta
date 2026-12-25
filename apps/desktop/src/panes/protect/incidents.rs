@@ -662,6 +662,7 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "protect-blue-new-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .child(form::group(
             cx,
@@ -702,7 +703,12 @@ pub(super) fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueInc
                 .min_w(0.0)
                 .grow(1.0)
                 .gap(space::XXS)
-                .child(ui::text::title(t, inc.title.as_str()).tooltip(inc.title.clone()))
+                .child(
+                    ui::text::title(t, inc.title.as_str())
+                        .max_lines(3)
+                        .min_w(0.0)
+                        .tooltip(inc.title.clone()),
+                )
                 .child(ui::text::data_muted(t, inc.id.as_str())),
         )
         .child(
@@ -808,6 +814,7 @@ pub(super) fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueInc
                 "Containment notes",
                 inc.containment_notes.clone(),
             )
+            .placeholder("What was done to contain it…")
             .on_change(move |s: &mut App, _, v| {
                 if let Some(item) = s.protect.incidents.iter_mut().find(|x| x.id == id_notes) {
                     item.containment_notes = v;
@@ -877,9 +884,10 @@ pub(super) fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueInc
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "protect-blue-detail-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
-        .child(head)
+        .child(head.w_full().max_w(form::COLUMN_W))
         .child(form::group(
             cx,
             "protect-blue-triage",

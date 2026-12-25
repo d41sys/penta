@@ -102,8 +102,7 @@ pub(super) fn parse(app: &mut App) {
                     );
                 }
                 Err(why) => {
-                    st.error = Some(why.clone());
-                    app.toast(Tone::Danger, format!("Crash parse error: {why}"));
+                    st.error = Some(why);
                 }
             }
         },
@@ -171,8 +170,7 @@ fn promote(app: &mut App) {
                     );
                 }
                 Err(why) => {
-                    st.error = Some(why.clone());
-                    app.toast(Tone::Danger, format!("Promote to finding failed: {why}"));
+                    st.error = Some(why);
                 }
             }
         },
@@ -220,7 +218,7 @@ const LIST_COLS: [grid::Col<'static>; 4] = [
 const FRAME_COLS: [grid::Col<'static>; 3] = [
     grid::Col::num("#", 48.0),
     grid::Col::fill("Function", 140.0),
-    grid::Col::text("Location", 200.0).drops(1),
+    grid::Col::fill("Location", 200.0).drops(1),
 ];
 
 fn trace_part(app: &App, cx: &Cx) -> El<App> {
@@ -265,12 +263,20 @@ fn trace_part(app: &App, cx: &Cx) -> El<App> {
         );
     }
     body = body.child(
-        ui::text_area("dynamic-re-crash-input", "Crash trace", st.input.clone())
-            .placeholder("Paste an ASan, UBSan, Frida, GDB or lldb crash trace…")
-            .mono()
-            .fill()
-            .on_change(|s: &mut App, _, v| s.dynamic_re.crash.set_input(v))
-            .build(cx),
+        // Inset, so the editor's edge is seen.
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .pad_xy(tk.inset, tk.gap)
+            .child(
+                ui::text_area("dynamic-re-crash-input", "Crash trace", st.input.clone())
+                    .placeholder("Paste an ASan, UBSan, Frida, GDB or lldb crash trace…")
+                    .mono()
+                    .fill()
+                    .on_change(|s: &mut App, _, v| s.dynamic_re.crash.set_input(v))
+                    .build(cx),
+            ),
     );
     part("dynamic-re-crash-left")
         .title("Trace")

@@ -792,6 +792,8 @@ fn show_bytes(app: &mut App, start: u64, len: u64) {
     // Two rows of context above the selection.
     s.hex.base = (start & !(HEX_ROW - 1)).saturating_sub(2 * HEX_ROW);
     s.hex.goto_error = None;
+    // The offset field shows where the window went.
+    s.hex.goto = format!("{start:#x}");
     s.tab = Tab::Hex;
 }
 

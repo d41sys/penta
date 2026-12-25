@@ -22,7 +22,7 @@ pub enum CrashTriageError {
     InputTooLarge { size: usize, max: usize },
     #[error("crash trace is empty")]
     EmptyTrace,
-    #[error("unrecognized crash trace format: {0}")]
+    #[error("unrecognised crash trace format: {0}")]
     UnrecognizedFormat(String),
 }
 

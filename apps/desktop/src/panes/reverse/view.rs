@@ -78,7 +78,11 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             (Load::Failed { path, message, .. }, _) => ui::error_state(
                 cx,
                 "reverse-error",
-                &format!("{} could not be opened: {message}", path.display()),
+                &format!(
+                    "Could not open {}: {message}",
+                    path.file_name()
+                        .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
+                ),
                 |app: &mut App, _| retry(app),
             ),
             (Load::Idle, None) => ui::empty_state(
@@ -102,8 +106,21 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     match s.panel {
         Panel::None => pane,
         Panel::Open => pane.child(open_panel(app, cx)),
-        Panel::Rename | Panel::Comment => pane.child(edit_panel(app, cx)),
+        Panel::Rename | Panel::Comment => pane.children(edit_dialog(app, cx)),
     }
+}
+
+/// `path` with its middle left out when long: the start says where, the end which file.
+fn middle(path: &str) -> String {
+    const HEAD: usize = 14;
+    const TAIL: usize = 30;
+    let n = path.chars().count();
+    if n <= HEAD + TAIL + 1 {
+        return path.to_string();
+    }
+    let head: String = path.chars().take(HEAD).collect();
+    let tail: String = path.chars().skip(n - TAIL).collect();
+    format!("{head}…{tail}")
 }
 
 fn loading(cx: &Cx, path: &Path, (stage, done, total): (Stage, u64, u64)) -> El<App> {
@@ -259,7 +276,7 @@ fn main_part(app: &App, cx: &Cx, doc: &Doc, width: f32) -> El<App> {
                         open_edit(app, Panel::Rename, on);
                     })
                     .build(cx),
-                ui::icon_button(cx, "reverse-comment", "Comment", Builtin::PenLine)
+                ui::icon_button(cx, "reverse-comment", "Comment", Builtin::Message)
                     .disabled(none)
                     .on_press(|app: &mut App, _| {
                         let on = app.reverse.panel != Panel::Comment;
@@ -522,10 +539,10 @@ fn xrefs(
     let head = ui::strip(cx, &format!("{key}-head")).child(ui::strip_head(
         cx,
         vec![text::body_strong(t, format!("References to {place}")).max_lines(1)],
-        vec![text::caption(
-            t,
-            ui::count_label(total, "reference", "references"),
-        )],
+        (total > 0)
+            .then(|| text::caption(t, ui::count_label(total, "reference", "references")))
+            .into_iter()
+            .collect(),
     ));
     let body = if items.is_empty() {
         col()
@@ -595,7 +612,7 @@ fn file_lines(
             grid::Line::new(
                 format!("{prefix}-{i}"),
                 vec![
-                    grid::mono(ink, f.shown.clone(), ink.body),
+                    grid::mono(ink, middle(&f.shown), ink.body).tooltip(f.shown.clone()),
                     grid::figure(ink, bytes_words(f.bytes)),
                 ],
             )
@@ -631,7 +648,7 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
         ))
         .child(
             row().w_full().child(
-                ui::button(cx, "reverse-open-choose", "Choose file…", Kind::Primary)
+                ui::button(cx, "reverse-open-choose", "Choose file…", Kind::Quiet)
                     .icon(Builtin::File)
                     .on_press(|_: &mut App, act: &mut Act| {
                         act.open_panel(FILE_TAG, OpenOptions::new().title("Open binary"));
@@ -659,7 +676,7 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
                 let path = f.path.clone();
                 grid::Line::new(
                     format!("reverse-recent-{i}"),
-                    vec![grid::mono(&ink, f.shown.clone(), ink.body)],
+                    vec![grid::mono(&ink, middle(&f.shown), ink.body).tooltip(f.shown.clone())],
                 )
                 .chosen(false, move |app: &mut App| open(app, path.clone(), None))
             })
@@ -705,7 +722,7 @@ fn open_panel(app: &App, cx: &Cx) -> El<App> {
         .build(cx)
 }
 
-fn edit_panel(app: &App, cx: &Cx) -> El<App> {
+fn edit_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let t = cx.theme();
     let s = &app.reverse;
     let rename = s.panel == Panel::Rename;
@@ -726,47 +743,32 @@ fn edit_panel(app: &App, cx: &Cx) -> El<App> {
         ui::form::field(
             cx,
             "reverse-edit-comment-field",
-            "Comment",
+            "Text",
             ui::text_area("reverse-edit-comment", "Comment", &s.edit_text)
                 .placeholder("Leave empty to remove the comment")
                 .on_change(|app: &mut App, _, v: String| app.reverse.edit_text = v)
                 .build(cx),
         )
     };
-    let mut panel = ui::popover_panel(
-        "reverse-edit-panel",
-        if rename {
-            "reverse-rename"
-        } else {
-            "reverse-comment"
-        },
-        if rename { "Rename" } else { "Comment" },
-    )
-    .width(PANEL_W)
-    .child(text::caption(
-        t,
-        format!("At {at}. Saved in this workspace folder."),
-    ))
-    .child(control);
+    let mut dialog = ui::dialog("reverse-edit", if rename { "Rename" } else { "Comment" })
+        .width(PANEL_W)
+        .field(text::caption(
+            t,
+            format!("At {at}. Saved in this workspace folder."),
+        ))
+        .field(control);
     if let Some(e) = &s.edit_error {
-        panel = panel.child(
+        dialog = dialog.field(
             text::caption(t, e.clone())
                 .color(t.colors.danger)
                 .w_full()
                 .max_lines(4),
         );
     }
-    panel
-        .child(ui::dialog_footer(
-            cx,
-            vec![
-                ui::button(cx, "reverse-edit-save", "Save", Kind::Primary)
-                    .disabled(s.saving)
-                    .on_press(|app: &mut App, _| save_edit(app))
-                    .build(cx),
-            ],
-        ))
-        .on_close(|app: &mut App, _| {
+    dialog
+        .primary_enabled(!s.saving)
+        .primary("Save", |app: &mut App, _| save_edit(app))
+        .on_dismiss(|app: &mut App, _| {
             let panel = app.reverse.panel;
             open_edit(app, panel, false);
         })

@@ -118,8 +118,13 @@ pub(super) fn header_tools(
     cx: &Cx,
     tools: ui::HeaderTools<App>,
 ) -> ui::HeaderTools<App> {
-    const REF_W: f32 = 96.0;
     let tk = Tokens::of(cx.theme());
+    // Narrower fields leave the sub-tabs their room.
+    let ref_w = if app.pane_width(cx, crate::panes::Pane::CodeReview) < 1000.0 {
+        68.0
+    } else {
+        96.0
+    };
     let st = &app.code_review;
     let field = |key, label: &str, value: &str, set: fn(&mut App, String)| {
         ui::field(cx, key, label, value.to_string())
@@ -128,7 +133,7 @@ pub(super) fn header_tools(
             .on_submit(|s: &mut App, _| run_git_diff_action(s))
             .build(cx)
             .h(tk.chrome_h)
-            .w(REF_W)
+            .w(ref_w)
     };
     let refs = row()
         .key("code-review-diff-refs")
@@ -149,7 +154,7 @@ pub(super) fn header_tools(
         ));
     let busy = st.diff_busy;
     tools
-        .control(refs, 2.0 * REF_W + 2.0 * tk.gap + 16.0)
+        .control(refs, 2.0 * ref_w + 2.0 * tk.gap + 16.0)
         .more(
             MenuOption::new("Paste a diff…")
                 .icon(Builtin::Clipboard)

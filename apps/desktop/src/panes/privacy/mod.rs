@@ -84,6 +84,8 @@ pub struct State {
     tab: Tab,
     /// Demo data is on: what shows is not from this workspace and is not saved.
     demo: bool,
+    /// The folded view choice of a narrow header is open.
+    view_menu: bool,
     /// What was there before the demo, put back when it is cleared.
     backup: Option<Box<(Saved, traffic::Results)>>,
     saved: Saved,
@@ -236,6 +238,7 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
 
 /// The two-way choice of a tab that has two views, as a header control with its width.
 fn view_switch(
+    app: &App,
     cx: &Cx,
     key: &str,
     labels: [&str; 2],
@@ -243,15 +246,29 @@ fn view_switch(
     choose: fn(&mut App, bool),
 ) -> (El<App>, f32) {
     let t = cx.theme();
-    let width = labels
-        .iter()
-        .map(|l| ui::control_w(t, l, false))
-        .sum::<f32>()
-        + ui::space::SM;
+    // Beside the sub-tabs, the search and the primary, two segments do not fit a narrow pane.
+    let narrow = app.pane_width(cx, super::Pane::Privacy) < 1100.0;
+    let widths = labels.iter().map(|l| ui::control_w(t, l, false));
+    let width = if narrow {
+        widths.fold(0.0, f32::max) + ui::Tokens::of(t).icon
+    } else {
+        widths.sum::<f32>() + ui::space::SM
+    };
+    let size = if narrow {
+        ui::Size::Compact
+    } else {
+        ui::Size::Regular
+    };
     let seg = ui::segmented(key, "What to show", labels)
         .chrome()
         .selected(Some(usize::from(second)))
-        .on_select(move |app: &mut App, _, i| choose(app, i == 1))
+        .on_select(move |app: &mut App, _, i| {
+            app.privacy.view_menu = false;
+            choose(app, i == 1);
+        })
+        .fold(size, app.privacy.view_menu, |app: &mut App, open| {
+            app.privacy.view_menu = open;
+        })
         .build(cx);
     (seg, width)
 }

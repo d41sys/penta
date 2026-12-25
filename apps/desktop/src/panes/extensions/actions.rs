@@ -713,14 +713,14 @@ mod tests {
     fn a_script_save_that_finds_the_editor_unchanged_shows_the_saved_record() {
         let (_ws, mut app) = app();
         app.extensions.selected_script_id = None;
-        app.extensions.script_name = "New Script".into();
+        app.extensions.script_name = "New script".into();
         app.extensions.script_source = "return 1".into();
         let sent = SentScript {
             selected: None,
-            form_name: "New Script".into(),
+            form_name: "New script".into(),
             source: "return 1".into(),
         };
-        let saved = record("n1", "New Script", "return 1");
+        let saved = record("n1", "New script", "return 1");
         script_saved(&mut app, &sent, saved.clone(), vec![saved]);
         assert_eq!(app.extensions.selected_script_id.as_deref(), Some("n1"));
     }

@@ -7,10 +7,7 @@ press sitemap-req-3
 tick 300
 settle
 == request-headers
-press sitemap-request-mode
-tick 100
-key Down
-key Enter
+press sitemap-request-mode:1
 tick 100
 settle
 == request-hidden

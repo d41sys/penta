@@ -379,7 +379,7 @@ pub(super) fn header_tools(app: &App) -> ui::HeaderTools<App> {
             if st.kat_report.is_some() {
                 "Run again"
             } else {
-                "Run"
+                "Run known-answer tests"
             },
             Some(Builtin::Play),
             false,
@@ -499,37 +499,45 @@ fn verifier(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx,
                 "blue-crypto-timing-baseline-row",
                 "Baseline ns",
-                ui::field(
-                    cx,
-                    "blue-crypto-timing-baseline",
-                    "Baseline timings in ns, comma-separated",
-                    st.timing_baseline_input.clone(),
-                )
-                .placeholder("Comma-separated readings")
-                .on_change(|s: &mut App, a, v| {
-                    s.blue_crypto.audit.timing_baseline_input = v;
-                    // Only an action reads the text: the view has nothing to redraw.
-                    a.view_unchanged();
-                })
-                .build(cx),
+                // The area asks for the whole width: the column gives it what is left.
+                col().child(
+                    ui::text_area(
+                        "blue-crypto-timing-baseline",
+                        "Baseline timings in ns, comma-separated",
+                        st.timing_baseline_input.clone(),
+                    )
+                    .height(64.0)
+                    .mono()
+                    .placeholder("Comma-separated readings")
+                    .on_change(|s: &mut App, a, v| {
+                        s.blue_crypto.audit.timing_baseline_input = v;
+                        // Only an action reads the text: the view has nothing to redraw.
+                        a.view_unchanged();
+                    })
+                    .build(cx),
+                ),
             ))
             .child(option_row(
                 cx,
                 "blue-crypto-timing-candidate-row",
                 "Candidate ns",
-                ui::field(
-                    cx,
-                    "blue-crypto-timing-candidate",
-                    "Candidate timings in ns, comma-separated",
-                    st.timing_candidate_input.clone(),
-                )
-                .placeholder("Comma-separated readings")
-                .on_change(|s: &mut App, a, v| {
-                    s.blue_crypto.audit.timing_candidate_input = v;
-                    // Only an action reads the text: the view has nothing to redraw.
-                    a.view_unchanged();
-                })
-                .build(cx),
+                // The area asks for the whole width: the column gives it what is left.
+                col().child(
+                    ui::text_area(
+                        "blue-crypto-timing-candidate",
+                        "Candidate timings in ns, comma-separated",
+                        st.timing_candidate_input.clone(),
+                    )
+                    .height(64.0)
+                    .mono()
+                    .placeholder("Comma-separated readings")
+                    .on_change(|s: &mut App, a, v| {
+                        s.blue_crypto.audit.timing_candidate_input = v;
+                        // Only an action reads the text: the view has nothing to redraw.
+                        a.view_unchanged();
+                    })
+                    .build(cx),
+                ),
             ));
     }
     scroll = scroll.child(
@@ -759,7 +767,7 @@ fn vectors_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             scroll = scroll.child(note(
                 cx,
                 "blue-crypto-kat-empty",
-                "The NIST and RFC vectors have not run yet. Press Run.",
+                "The NIST and RFC vectors have not run yet. Press Run known-answer tests.",
                 None,
             ));
         }

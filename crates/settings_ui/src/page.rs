@@ -172,7 +172,7 @@ pub fn choice<S: UiState, T: Copy + PartialEq + 'static>(
     let menu = key.clone();
     let control = ui::segmented(&key, label, choices.iter().map(|(_, l)| *l))
         .selected(values.iter().position(|v| *v == now))
-        .fold(size, open, move |s: &mut S, o| {
+        .fold(folds_at(cx, size, choices), open, move |s: &mut S, o| {
             s.set_open_overflow(o.then(|| menu.clone()))
         })
         .on_select(move |s: &mut S, a, i| {
@@ -189,6 +189,23 @@ pub fn choice<S: UiState, T: Copy + PartialEq + 'static>(
         help,
         control,
     )
+}
+
+/// What the segments of a narrow page have room for.
+const NARROW_SEGMENTS_W: f32 = 320.0;
+
+/// The size a choice folds by: `size`, unless its segments fit a narrow page too.
+fn folds_at<T>(cx: &Cx, size: Size, choices: &[(T, &str)]) -> Size {
+    let text = Tokens::of(cx.theme()).text.label.size;
+    let w: f32 = choices
+        .iter()
+        .map(|(_, l)| ui::text_w(text, l) + 4.0 * ui::space::SM)
+        .sum();
+    if w <= NARROW_SEGMENTS_W {
+        Size::Regular
+    } else {
+        size
+    }
 }
 
 /// A switch as a row, keyed `settings-<base>` (its row `settings-row-<base>`).

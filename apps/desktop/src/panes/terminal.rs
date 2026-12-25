@@ -421,6 +421,9 @@ pub struct State {
     next_shell_num: usize,
     /// A command the shell's hook is waiting on the operator's answer for.
     pending_approval: Option<Approval>,
+    /// Why the last command sent to the terminal was refused, said in its foot until the next
+    /// command or Escape.
+    paste_blocked: Option<String>,
 }
 
 impl State {
@@ -612,11 +615,11 @@ pub fn sync(app: &mut App) {
 /// and not be denied by policy. It is pasted, not typed: Enter makes the shell's hook check
 /// it, and ask the operator when the rules say to.
 pub fn paste_command(app: &mut App, _act: &mut Act, cmd: &str) {
+    app.terminal.paste_blocked = None;
     let safe_cmd = match validate_command_for_review(cmd) {
         Ok(valid) => valid.trim().to_string(),
         Err(err) => {
-            let msg = format!("Refused unsafe command paste: {err}");
-            app.toast(Tone::Danger, msg);
+            refuse(app, format!("Refused unsafe command paste: {err}"));
             return;
         }
     };
@@ -640,6 +643,12 @@ pub fn paste_command(app: &mut App, _act: &mut Act, cmd: &str) {
     );
 }
 
+/// Says why a command did not reach the prompt: a toast now, and a line that stays.
+fn refuse(app: &mut App, why: String) {
+    app.toast(Tone::Danger, why.clone());
+    app.terminal.paste_blocked = Some(why);
+}
+
 /// The rest of [`paste_command`] once the policy has decided on `safe_cmd`.
 fn paste_decided(
     app: &mut App,
@@ -649,8 +658,7 @@ fn paste_decided(
     decision: PolicyDecision,
 ) {
     if let PolicyDecision::Deny { reason } = &decision {
-        let msg = format!("Blocked by policy: {reason}");
-        app.toast(Tone::Danger, msg);
+        refuse(app, format!("Blocked by policy: {reason}"));
         return;
     }
 
@@ -1064,6 +1072,12 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
             ],
         ));
     }
+    let blocked = app
+        .terminal
+        .paste_blocked
+        .as_ref()
+        .filter(|_| pane == app.terminal.current)
+        .map(|why| blocked_line(cx, of, why));
     let sid = tab.id.clone();
     let delta = app.shell.appearance.terminal_text;
     match &tab.life {
@@ -1080,9 +1094,13 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
         )),
         Life::Running => root
             .child(view::build_console(cx, app, of, tab, delta))
-            .children(active_lens_panel(app, cx, of, tab)),
+            .children(active_lens_panel(app, cx, of, tab))
+            .children(blocked),
         Life::Exited => root
             .on_key_with(move |app, act, ev: &weft::KeyEvent| {
+                if ev.key.eq_ignore_ascii_case("escape") {
+                    return app.terminal.paste_blocked.take().is_some();
+                }
                 let copy = ev.mods.cmd
                     && ev.mods.shift
                     && !ev.mods.ctrl
@@ -1096,6 +1114,7 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
             })
             .child(view::build_console(cx, app, of, tab, delta))
             .children(active_lens_panel(app, cx, of, tab))
+            .children(blocked)
             .child(exited_strip(cx, of, tab)),
     }
 }
@@ -1155,6 +1174,25 @@ fn check_strip(cx: &Cx, of: Of, check: Check, words: String) -> El<App> {
         .align(Align::Center)
         .child(weft::icon(icon).size(tk.icon).color(color).el())
         .child(role::caption(t, words).color(color).min_w(0.0))
+}
+
+/// Why the last command sent to the terminal did not reach its prompt.
+fn blocked_line(cx: &Cx, of: Of, why: &str) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    row()
+        .key(of.key("terminal-paste-blocked"))
+        .role(Role::Alert)
+        .label(why)
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::XS)
+        .child(
+            role::caption(t, why)
+                .color(t.colors.danger)
+                .max_lines(3)
+                .min_w(0.0),
+        )
 }
 
 /// The policy's question over the console: why it asks, the whole command, and the two

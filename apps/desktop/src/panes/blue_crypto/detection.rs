@@ -513,7 +513,7 @@ const MATCH_COLS: [Col<'static>; 6] = [
     Col::fill("Host", 130.0).drops(2),
     Col::fill("Path", 120.0),
     Col::num("Status", 56.0).drops(1),
-    Col::num("Exchange", 64.0),
+    Col::num("Exchange", 80.0),
 ];
 
 fn match_row(app: &App, cx: &Cx, width: f32, at: usize) -> El<App> {
@@ -529,6 +529,7 @@ fn match_row(app: &App, cx: &Cx, width: f32, at: usize) -> El<App> {
     };
     let id = m.traffic_id;
     Table::new(&ink, &MATCH_COLS)
+        .inset_end()
         .fit(width)
         .row(
             false,
@@ -607,6 +608,7 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
     let count = run.matches.len();
     let head = Rc::new(move |_: &App, cx: &Cx| {
         Table::new(&Ink::of(cx.theme()), &MATCH_COLS)
+            .inset_end()
             .fit(width)
             .head()
     });
@@ -627,6 +629,7 @@ fn matches_view(cx: &Cx, width: f32, run: &Rc<Held<Run>>) -> El<App> {
                 key: "blue-crypto-det-grid",
                 row_key: "blue-crypto-det-match-",
                 label: "Matches",
+                on: ui::Surface::Island,
                 count,
                 columns: MATCH_COLS.len(),
                 head: Some(head),
@@ -1156,7 +1159,10 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
                     "Full path of a rule file",
                     st.import_path.clone(),
                 )
-                .placeholder("/path/to/rules.yml")
+                .placeholder(match st.lang {
+                    Lang::Yara => "/path/to/rules.yar",
+                    _ => "/path/to/rules.yml",
+                })
                 .on_change(|s: &mut App, _, v| s.blue_crypto.detection.import_path = v)
                 .on_submit(|s: &mut App, _| import(s))
                 .build(cx),

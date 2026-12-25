@@ -34,7 +34,6 @@ settle
 press blue-crypto-tls-run
 tick 100
 settle
-expect blue-crypto-tls-error w > 100
 
 # Inventory: the workspace has no cryptography to list; demo data lists a made-up server's.
 press blue-crypto-tabs:1

@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use proxy::TlsAssessment;
 use weft::kit::{MenuOption, Tone};
-use weft::{Cursor, Cx, El, col, row};
+use weft::{Cx, El, col, row};
 use workflow::crypto_inventory::{
     AssetSource, Collected, CryptoAsset, build_cbom, collect, validate_cbom,
 };
@@ -19,9 +19,7 @@ use workflow::crypto_inventory::{
 use super::table::{Grid, grid};
 use crate::App;
 use crate::panes::Pane;
-use ui::grid::{Col, Ink, Table};
-use ui::tool::tone_ink;
-use ui::{self, FadeScroll, Held, Kind, grid as cells, space};
+use ui::{self, FadeScroll, Held, Kind, space};
 
 /// Newest exchanges read for their headers.
 pub(super) const MAX_EXCHANGES: usize = 5_000;
@@ -105,7 +103,6 @@ pub(super) fn refresh(app: &mut App) {
                     st.demo = false;
                     st.built = Some(Held::new(built));
                     st.relist();
-                    st.chosen = None;
                 }
                 Err(e) => st.error = Some(e),
             }
@@ -114,7 +111,8 @@ pub(super) fn refresh(app: &mut App) {
 }
 
 impl State {
-    /// Lists the rows the filter lets through; called when the rows or the filter change.
+    /// Lists the rows the filter lets through and chooses the first; called when the rows or
+    /// the filter change.
     fn relist(&mut self) {
         self.shown = self.built.as_ref().map(|b| {
             Held::new(
@@ -126,6 +124,7 @@ impl State {
                     .collect(),
             )
         });
+        self.chosen = self.shown.as_ref().and_then(|s| s.first().copied());
     }
 }
 
@@ -142,7 +141,6 @@ fn load_demo(app: &mut App) {
     st.error = None;
     st.built = Some(Held::new(Built { rows, exchanges: 0 }));
     st.relist();
-    st.chosen = None;
 }
 
 /// Chooses the row at place `at` of the listing.
@@ -157,96 +155,79 @@ fn choose_at(app: &mut App, at: usize) {
     app.blue_crypto.inventory.chosen = place.or(app.blue_crypto.inventory.chosen);
 }
 
-const COLS: [Col<'static>; 6] = [
-    Col::text("Kind", 88.0),
-    Col::fill("Name", 120.0),
-    Col::fill("Source", 150.0).drops(1),
-    Col::fill("Where", 180.0).drops(3),
-    Col::num("Seen", 52.0).drops(2),
-    Col::fill("Weak", 110.0),
-];
-
-fn row_of(app: &App, cx: &Cx, width: f32, at: usize) -> El<App> {
-    let ink = Ink::of(cx.theme());
+/// The row at place `at` of the listing: the name, then its kind and whether it is weak.
+fn row_of(app: &App, cx: &Cx, at: usize) -> El<App> {
     let st = &app.blue_crypto.inventory;
     let Some(place) = st.shown.as_ref().and_then(|s| s.get(at)).copied() else {
         return col();
     };
-    let Some((a, n)) = st.rows().get(place) else {
+    let Some((a, _)) = st.rows().get(place) else {
         return col();
     };
-    let weak = a.weak.as_deref().map_or_else(
-        || cells::words(&ink, "", ink.muted),
-        |w| cells::words(&ink, w, tone_ink(cx.theme(), Tone::Danger)),
-    );
-    Table::new(&ink, &COLS)
-        .fit(width)
-        .row(
-            st.chosen == Some(place),
-            [
-                Some(cells::words(&ink, a.kind.label(), ink.muted)),
-                Some(cells::words(&ink, a.name.clone(), ink.strong)),
-                Some(cells::words(&ink, a.source.label(), ink.body)),
-                Some(cells::words(&ink, a.detail.clone(), ink.muted)),
-                Some(cells::figure(&ink, n.to_string())),
-                Some(weak),
-            ],
-        )
-        .key(format!("blue-crypto-inv-row-{at}"))
-        .cursor(Cursor::Pointer)
-        .on_press(move |app: &mut App| choose_at(app, at))
+    let weak = if a.weak.is_some() { "weak" } else { "not weak" };
+    ui::rail_row(format!("blue-crypto-inv-row-{at}"), a.name.clone())
+        .detail(format!("{}, {weak}", a.kind.label()))
+        .selected(st.chosen == Some(place))
+        .on_press(move |app: &mut App, _| choose_at(app, at))
+        .build(cx)
 }
 
-fn table(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
-    let t = cx.theme();
+fn list_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
     let st = &app.blue_crypto.inventory;
     let count = st.shown.as_ref().map_or(0, |s| s.len());
-    let strip = Table::new(&Ink::of(t), &COLS)
-        .fit(width)
-        .strip(t, "blue-crypto-inv-strip");
     let chosen = st.chosen.and_then(|c| {
         st.shown
             .as_ref()
             .and_then(|s| s.iter().position(|&p| p == c))
     });
-    let body = grid(
-        cx,
-        Grid {
-            key: "blue-crypto-inv-grid",
-            row_key: "blue-crypto-inv-row-",
-            label: "Cryptographic assets",
-            count,
-            columns: COLS.len(),
-            head: None,
-            row: Rc::new(move |a, c, r| row_of(a, c, width, r)),
-            chosen,
-            choose: Some(choose_at),
-        },
-    );
+    let body = if count == 0 {
+        ui::empty_state(
+            cx,
+            "blue-crypto-inv-none",
+            "No weak assets",
+            Some("Show all to see what was found."),
+            None,
+        )
+    } else {
+        grid(
+            cx,
+            Grid {
+                key: "blue-crypto-inv-grid",
+                row_key: "blue-crypto-inv-row-",
+                label: "Cryptographic assets",
+                on: ui::Surface::Rail,
+                count,
+                columns: 1,
+                head: None,
+                row: Rc::new(row_of),
+                chosen,
+                choose: Some(choose_at),
+            },
+        )
+    };
     let weak = built.rows.iter().filter(|r| r.0.weak.is_some()).count();
-    let words = format!(
+    let mut words = format!(
         "{}, {} weak, from {}",
         ui::count_label(built.rows.len(), "asset", "assets"),
         weak,
         ui::count_label(built.exchanges, "exchange", "exchanges"),
     );
-    ui::part("blue-crypto-inv")
-        .bar(strip)
-        .body([
-            if count == 0 {
-                ui::empty_state(
-                    cx,
-                    "blue-crypto-inv-none",
-                    "No weak assets",
-                    Some("Show all to see what was found."),
-                    None,
-                )
-            } else {
-                body
-            },
-            ui::grid::note(cx, words),
-        ])
-        .build(t)
+    if st.demo {
+        words.push_str(". Demo data is not saved as a CBOM");
+    }
+    col()
+        .key("blue-crypto-inv")
+        .w_full()
+        .h_full()
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .pad_xy(space::SM, space::XS)
+                .child(body),
+        )
+        .child(ui::grid::note(cx, words))
 }
 
 fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
@@ -295,7 +276,7 @@ fn detail_part(app: &App, cx: &Cx, built: &Built) -> El<App> {
             ui::count_label(*n as usize, "time", "times"),
         ));
     for (k, v) in &a.props {
-        facts = facts.child(ui::form::fact(t, k, v.clone()));
+        facts = facts.child(ui::form::fact(t, &ui::text::capitalize(k), v.clone()));
     }
     if let Some(w) = &a.weak {
         facts = facts.child(ui::form::fact(t, "Weak", w.clone()));
@@ -385,7 +366,6 @@ pub(super) fn header_tools(
             let st = &mut app.blue_crypto.inventory;
             st.show = if i == 1 { Show::Weak } else { Show::All };
             st.relist();
-            st.chosen = None;
         })
         .chrome()
         .build(cx);
@@ -404,7 +384,6 @@ pub(super) fn header_tools(
 
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.blue_crypto.inventory;
-    let width = app.pane_width(cx, Pane::BlueCrypto);
     let mut out = col().key("blue-crypto-inv-root").w_full().h_full();
     if let Some(e) = &st.error {
         out = out.child(ui::error_line(
@@ -453,24 +432,20 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             ),
         ));
     }
-    out.child(inventory_body(app, cx, width, &built))
+    out.child(inventory_body(app, cx, &built))
 }
 
-fn inventory_body(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
-    let st = &app.blue_crypto.inventory;
-    let span = (width, app.body_box(cx, Pane::BlueCrypto).1);
-    let split = ui::split(
+fn inventory_body(app: &App, cx: &Cx, built: &Built) -> El<App> {
+    let split = ui::master_detail(
         "blue-crypto-inv-split",
         "Resize the assets and the detail",
-        &st.split,
-        span,
-    )
-    .master(ui::Size::of(width));
-    let lay = split.layout();
-    let table = table(app, cx, lay.first.0, built);
-    let detail = detail_part(app, cx, built);
+        &app.blue_crypto.inventory.split,
+        app.body_box(cx, Pane::BlueCrypto),
+    );
+    let list = list_part(app, cx, built);
+    let detail = detail_part(app, cx, built).grow(1.0).h(0.0);
     split
-        .build(cx, table, detail, |s| &mut s.blue_crypto.inventory.split)
+        .build(cx, list, detail, |s| &mut s.blue_crypto.inventory.split)
         .w_full()
         .grow(1.0)
         .h(0.0)

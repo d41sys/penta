@@ -274,11 +274,6 @@ pub mod color {
         }
     }
 
-    /// A bar of actions under a form, and a grouped form: a step off the island.
-    pub fn bar(t: &Theme) -> Color {
-        surface(t)
-    }
-
     /// The focused island's edge: the accent, 1 px.
     pub fn island_focus(t: &Theme) -> Color {
         t.colors.focus_ring

@@ -244,14 +244,10 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.bench.inspect;
     let failed = st.alert.as_ref().map(|alert| {
-        ui::text::body(
-            t,
-            "The log was rejected: it is not an Inspect AI eval log Penta can verify.",
-        )
-        .key("bench-inspect-alert")
-        .tooltip(alert.clone())
-        .color(t.colors.danger)
-        .w_full()
+        let words = format!("The log was rejected: {alert}");
+        ui::form::error(t, "bench-inspect-alert", &words)
+            .tooltip(words)
+            .w_full()
     });
     let log = ui::part("bench-inspect-left").title("Eval log").body([col()
         .w_full()

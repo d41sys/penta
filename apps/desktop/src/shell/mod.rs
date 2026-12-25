@@ -41,6 +41,7 @@ use crate::panes::{Block, Pane};
 use appearance::Appearance;
 
 pub use menubar::menu_bar;
+pub(crate) use palette::keys_of_app;
 pub use palette::{dispatch_key_window, palette, shortcuts_for};
 pub use stage::{pane_body_size, stage};
 pub use topbar::{top_bar, traffic_lights};
@@ -156,6 +157,8 @@ pub struct State {
     /// The + popover.
     add_menu: DropdownModel,
     ca_menu: DropdownModel,
+    /// The list of every tab, offered while the strip cannot show them all.
+    tab_list: DropdownModel,
     bell: DropdownModel,
     /// The tab strip's view and content widths when last laid out.
     tab_strip: (f32, f32),

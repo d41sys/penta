@@ -238,7 +238,17 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
             Area::Shell,
             format!(
                 "Needs {} on this computer, checked before the first run.",
-                host.requires.join(", ")
+                m.requirements()
+                    .ok()
+                    .filter(|reqs| !reqs.is_empty())
+                    .map_or_else(
+                        || host.requires.join(", "),
+                        |reqs| reqs
+                            .iter()
+                            .map(|q| q.label())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    )
             ),
             false,
         );
@@ -268,9 +278,12 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
             );
         }
     }
-    for (risk, label) in [
-        (policy::ActionRisk::Active, "active"),
-        (policy::ActionRisk::Intrusive, "intrusive"),
+    for (risk, what) in [
+        (policy::ActionRisk::Active, "Sends active test traffic"),
+        (
+            policy::ActionRisk::Intrusive,
+            "Runs intrusive tests, which may change or disrupt a target,",
+        ),
     ] {
         let names: Vec<&str> = m
             .actions
@@ -281,7 +294,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         if !names.is_empty() {
             add(
                 Area::Network,
-                format!("Its actions rated {label}: {}.", names.join(", ")),
+                format!("{what} when you run: {}.", names.join(", ")),
                 true,
             );
         }
@@ -314,7 +327,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
             add(
                 Area::Files,
                 format!(
-                    "Writes {what} into this workspace's data from its output: {}.",
+                    "Saves {what} in this workspace from what these return: {}.",
                     names.join(", ")
                 ),
                 false,
@@ -330,7 +343,7 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
         add(
             Area::Shell,
             format!(
-                "Its action {} passes “{}” to the program.",
+                "Running {} passes “{}” to the program.",
                 action.name,
                 action.args_template.join(" ")
             ),
@@ -401,6 +414,24 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
     out
 }
 
+/// `perms` in a few words for a list row: each kind of access once, in the order of the lines,
+/// marked where any of it is wide.
+pub(super) fn short(perms: &[Permission]) -> String {
+    [Area::Network, Area::Files, Area::Shell, Area::Secrets]
+        .into_iter()
+        .filter_map(|area| {
+            let wide = perms
+                .iter()
+                .filter(|p| p.area == area)
+                .map(|p| p.wide)
+                .max()?;
+            let name = area.label().to_ascii_lowercase();
+            Some(if wide { format!("{name} (wide)") } else { name })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Actions whose fixed arguments the summary lists one by one.
 const MAX_ACTION_LINES: usize = 5;
 
@@ -425,32 +456,71 @@ pub(super) fn list(cx: &Cx, key: &str, perms: &[Permission], new: &[Permission])
             .key(key)
             .color(t.colors.text_muted);
     }
-    let mut lines = col().key(key).w_full().gap(tk.gap);
-    for (i, p) in perms.iter().enumerate() {
-        let is_new = new.contains(p);
-        let tone = if p.wide { Tone::Warning } else { Tone::Neutral };
-        let mut line = row()
-            .key(if is_new {
-                format!("{key}-new-{i}")
-            } else {
-                format!("{key}-{i}")
-            })
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::Start)
-            .child(
-                row()
-                    .w(AREA_W)
-                    .shrink(0.0)
-                    .child(ui::tag(cx, p.area.label(), tone)),
-            )
-            .child(role::body(t, p.words.as_str()).grow(1.0).min_w(0.0));
-        if is_new {
-            line = line.child(ui::tag(cx, "New", Tone::Warning));
+    // One group a kind of access, its chip said once; a line keeps its index in `perms`.
+    let mut areas: Vec<Area> = Vec::new();
+    for p in perms {
+        if !areas.contains(&p.area) {
+            areas.push(p.area);
         }
-        lines = lines.child(line);
     }
-    lines
+    let mut groups = col().key(key).w_full().gap(tk.inset);
+    for area in areas {
+        let of_area = || {
+            perms
+                .iter()
+                .enumerate()
+                .filter(move |(_, p)| p.area == area)
+        };
+        let wide = of_area().any(|(_, p)| p.wide);
+        let mixed = wide && of_area().any(|(_, p)| !p.wide);
+        let (tone, meaning) = if wide {
+            (
+                Tone::Warning,
+                "Amber: wide access, past the proxy, the run folder or your approval of traffic.",
+            )
+        } else {
+            (
+                Tone::Neutral,
+                "Grey: access that stays inside what you already control.",
+            )
+        };
+        let mut lines = col().grow(1.0).min_w(0.0).gap(tk.gap);
+        for (i, p) in of_area() {
+            let is_new = new.contains(p);
+            let mut line = row()
+                .key(if is_new {
+                    format!("{key}-new-{i}")
+                } else {
+                    format!("{key}-{i}")
+                })
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Start)
+                .child(role::body(t, p.words.as_str()).grow(1.0).min_w(0.0));
+            // In a group with both, the chip cannot say which line made it amber.
+            if mixed && p.wide {
+                line = line.child(ui::tag(cx, "Wide", Tone::Warning));
+            }
+            if is_new {
+                line = line.child(ui::tag(cx, "New", Tone::Warning));
+            }
+            lines = lines.child(line);
+        }
+        groups = groups.child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Start)
+                .child(
+                    row()
+                        .w(AREA_W)
+                        .shrink(0.0)
+                        .child(ui::tag(cx, area.label(), tone).tooltip(meaning)),
+                )
+                .child(lines),
+        );
+    }
+    groups
 }
 
 /// A titled block of [`list`] for a dialog.
@@ -496,6 +566,14 @@ mod tests {
         );
         assert!(more.iter().all(|p| p.wide));
         assert!(added(&new, &new).is_empty());
+    }
+
+    #[test]
+    fn a_row_says_each_kind_of_access_once_and_marks_the_wide_ones() {
+        assert_eq!(
+            short(&of(&manifest("direct", "workspace_ro"))),
+            "network (wide), files, shell (wide)"
+        );
     }
 
     #[test]
@@ -637,7 +715,7 @@ mod tests {
         assert!(
             !quiet
                 .iter()
-                .any(|w| w.contains("rated") || w.contains("Writes "))
+                .any(|w| w.contains("when you run") || w.contains("Saves "))
         );
 
         let mut m = manifest("none", "none");
@@ -657,18 +735,18 @@ mod tests {
         let perms = of(&m);
         let risk = perms
             .iter()
-            .find(|p| p.words.contains("rated intrusive"))
+            .find(|p| p.words.starts_with("Runs intrusive tests"))
             .unwrap();
         assert!(risk.wide && risk.words.contains("scan"));
         assert!(
             perms
                 .iter()
-                .any(|p| p.words.starts_with("Writes findings") && p.words.contains("scan"))
+                .any(|p| p.words.starts_with("Saves findings") && p.words.contains("scan"))
         );
         assert!(
             perms
                 .iter()
-                .any(|p| p.words.starts_with("Writes assets") && p.words.contains("scan"))
+                .any(|p| p.words.starts_with("Saves assets") && p.words.contains("scan"))
         );
         assert_eq!(
             IngestTarget::Artifact,

@@ -226,16 +226,20 @@ pub(super) fn view_knowledge_base(app: &App, cx: &Cx) -> El<App> {
                 )),
         )
         .children((!entry.tags.is_empty()).then_some(tags))
-        .child(block("notes-kb-summary", "Summary", &entry.summary))
+        .child(block(
+            "notes-kb-summary",
+            "Summary",
+            &entry.summary.replace('`', ""),
+        ))
         .child(block(
             "notes-kb-verify",
             "Verification focus",
-            &entry.verification_focus,
+            &entry.verification_focus.replace('`', ""),
         ))
         .child(block(
             "notes-kb-remediation",
             "Remediation",
-            &entry.remediation,
+            &entry.remediation.replace('`', ""),
         ));
     columns(
         app,

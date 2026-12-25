@@ -227,7 +227,7 @@ impl Entry {
 }
 
 /// The chord the shortcut table binds for `id`, respecting user overrides or presets when set.
-fn keys_of_app(app: &App, id: &str) -> Option<String> {
+pub(crate) fn keys_of_app(app: &App, id: &str) -> Option<String> {
     let kb = &app.shell.keyboard_prefs;
     if kb.preset != super::keymap::KeymapPreset::Default || kb.overrides.contains_key(id) {
         let resolved =

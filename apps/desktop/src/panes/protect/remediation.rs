@@ -121,9 +121,15 @@ pub(super) fn view_remediation(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "protect-rem-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(tk.block)
-        .child(ui::text::body(t, refs).color(t.colors.text_muted))
+        .child(
+            ui::text::body(t, refs)
+                .color(t.colors.text_muted)
+                .w_full()
+                .max_w(form::COLUMN_W),
+        )
         .child(form::group(
             cx,
             "protect-rem-guidance",
@@ -134,13 +140,13 @@ pub(super) fn view_remediation(app: &App, cx: &Cx) -> El<App> {
                     cx,
                     "protect-rem-fix",
                     "Fix pattern",
-                    ui::text::body(t, rem.remediation.as_str()).min_w(0.0),
+                    ui::text::body(t, rem.remediation.replace('`', "")).min_w(0.0),
                 ),
                 form::field(
                     cx,
                     "protect-rem-verify",
                     "Verification",
-                    ui::text::body(t, rem.verification_step.as_str()).min_w(0.0),
+                    ui::text::body(t, rem.verification_step.replace('`', "")).min_w(0.0),
                 ),
                 form::field(
                     cx,

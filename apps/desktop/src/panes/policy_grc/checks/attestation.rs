@@ -187,7 +187,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                             words(f.retest_status.label()),
                             tone_ink(t, retest_status_tone(f.retest_status)),
                         ),
-                        grid::words(&ink, f.title.as_str(), ink.body),
+                        grid::words(&ink, f.title.replace('`', ""), ink.body),
                         grid::mono(&ink, f.verification_evidence_digest.as_str(), ink.body),
                     ],
                 )

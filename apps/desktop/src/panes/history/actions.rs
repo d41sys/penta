@@ -202,6 +202,12 @@ pub fn menu(app: &App, cx: &Cx, log: Log, id: i64) -> Vec<MenuOption<App>> {
     let ids = targets(app, log);
     let many = ids.len() > 1;
     let mut extra = Vec::new();
+    if row.is_some_and(|r| r.record.status_code > 0) {
+        extra.push(
+            MenuOption::new("Copy links in response")
+                .on_press(move |s: &mut App, _| copy_links(s, id)),
+        );
+    }
     extra.push(
         MenuOption::new(if many {
             "Save selected exchanges"
@@ -225,6 +231,55 @@ pub fn menu(app: &App, cx: &Cx, log: Log, id: i64) -> Vec<MenuOption<App>> {
         },
     );
     message::menu(app, cx, &msg, kind)
+}
+
+/// Every link a response body names, as Open Suite's "Copy links in response" finds them: the
+/// `href`, `src` and `action` attribute values (without a fragment), each once, in order.
+pub fn links_in(body: &str) -> Vec<String> {
+    static LINK: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:href|src|action)\s*=\s*["']([^"'#]+)"#).ok()
+    });
+    let mut out: Vec<String> = Vec::new();
+    let Some(re) = LINK.as_ref() else { return out };
+    for cap in re.captures_iter(body) {
+        let link = cap[1].trim().to_string();
+        if !link.is_empty() && !out.contains(&link) {
+            out.push(link);
+        }
+    }
+    out
+}
+
+/// Copy the links of exchange `id`'s response, one a line.
+pub fn copy_links(app: &mut App, id: i64) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(
+        host.traffic_detail(id),
+        move |app, act, result| match result {
+            Ok(d) => {
+                let body = d
+                    .response_text
+                    .split_once("\r\n\r\n")
+                    .or_else(|| d.response_text.split_once("\n\n"))
+                    .map_or("", |(_, b)| b);
+                let links = links_in(body);
+                if links.is_empty() {
+                    app.toast(
+                        Tone::Neutral,
+                        format!("The response of #{id} has no links."),
+                    );
+                    return;
+                }
+                let n = links.len();
+                act.copy(links.join("\n"));
+                app.toast(
+                    Tone::Neutral,
+                    format!("Copied {}.", ui::count_label(n, "link", "links")),
+                );
+            }
+            Err(e) => app.toast(Tone::Danger, format!("Could not read #{id}: {e}")),
+        },
+    );
 }
 
 /// Save exchanges `ids` as raw request and response files in the workspace.
@@ -672,5 +727,12 @@ mod tests {
             (Tone::Neutral, "Deleted 3 frames.".to_string())
         );
         assert_eq!(blob_failure_message(&clean), None);
+    }
+
+    #[test]
+    fn links_are_the_href_src_and_action_values_once_each_without_fragments() {
+        let body = r##"<a href="/a#top">x</a><img SRC='/b.png'><form action = "/c">
+            <a href="/a">again</a><a href="#only">no</a>"##;
+        assert_eq!(super::links_in(body), ["/a", "/b.png", "/c"]);
     }
 }

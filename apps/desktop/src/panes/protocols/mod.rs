@@ -262,10 +262,10 @@ fn body(app: &App, cx: &Cx) -> El<App> {
         Load::Running { name, .. } => {
             return ui::loading_state(cx, "protocols-loading", &format!("Reading {name}…"));
         }
-        Load::Failed { message, .. } => {
+        Load::Failed { message, .. } if st.analysis.is_none() => {
             return ui::error_state(cx, "protocols-error", message, |s: &mut App, _| retry(s));
         }
-        Load::Idle => {}
+        Load::Idle | Load::Failed { .. } => {}
     }
     let Some(a) = &st.analysis else {
         let open = ui::button(cx, "protocols-empty-open", "Open capture", Kind::Quiet)
@@ -277,7 +277,7 @@ fn body(app: &App, cx: &Cx) -> El<App> {
             "protocols-empty",
             "No capture loaded",
             Some(
-                "Open a pcap or pcapng file, paste hex, base64, a candump or BLE GATT text, or load a stored WebSocket connection from More. The list of what is not supported is in More.",
+                "Open a pcap or pcapng file, paste hex, base64, a candump or BLE GATT text, or load a stored WebSocket connection from the More menu, which also lists what is not supported.",
             ),
             Some(open),
         );
@@ -369,54 +369,62 @@ fn messages_part(app: &App, cx: &Cx, a: &Rc<Held<Analysis>>, width: f32) -> El<A
     .selected(Some(st.left))
     .on_select(|s: &mut App, _, i| s.dynamic_re.protocols.left = i)
     .build(cx);
-    let content = if st.left == 1 {
-        findings::view(app, cx, a.report.as_ref())
-    } else if a.messages.is_empty() {
-        ui::empty_state(
-            cx,
-            "protocols-no-messages",
-            "No messages",
-            Some("This input has a findings report but no messages to list."),
-            None,
-        )
-    } else {
-        let mut c = col().w_full().grow(1.0).h(0.0);
-        let mut note = a.framing_note.clone();
-        for n in &a.notes {
-            note.push(' ');
-            note.push_str(n);
-        }
-        c = c.child(
-            ui::strip(cx, "protocols-framing-note")
-                .child(
-                    ui::text::caption(t, note.clone())
-                        .max_lines(3)
-                        .tooltip(note),
-                )
-                // The strip is a column: the button sits on a row of its own, as wide as its words.
-                .child(
-                    row().child(
-                        ui::button(cx, "protocols-framing", "Change framing", Kind::Quiet)
-                            .on_press(|s: &mut App, _| {
-                                let st = &mut s.dynamic_re.protocols;
-                                st.panel = if st.panel == Panel::Framing {
-                                    Panel::None
-                                } else {
-                                    Panel::Framing
-                                };
-                            })
-                            .build(cx),
+    let content =
+        if st.left == 1 {
+            findings::view(app, cx, a.report.as_ref())
+        } else if a.messages.is_empty() {
+            ui::empty_state(
+                cx,
+                "protocols-no-messages",
+                "No messages",
+                Some("This input has a findings report but no messages to list."),
+                None,
+            )
+        } else {
+            let mut c = col().w_full().grow(1.0).h(0.0);
+            // A new input that failed leaves the capture on screen, with why over it.
+            if let Load::Failed { message, .. } = &st.load {
+                let tk = ui::Tokens::of(t);
+                c = c.child(col().w_full().shrink(0.0).pad_xy(tk.inset, tk.gap).child(
+                    ui::error_line(cx, "protocols-error", message, |s: &mut App, _| retry(s)),
+                ));
+            }
+            let mut note = a.framing_note.clone();
+            for n in &a.notes {
+                note.push(' ');
+                note.push_str(n);
+            }
+            c = c.child(
+                ui::strip(cx, "protocols-framing-note")
+                    .child(
+                        ui::text::caption(t, note.clone())
+                            .max_lines(3)
+                            .tooltip(note),
+                    )
+                    // The strip is a column: the button sits on a row of its own, as wide as its words.
+                    .child(
+                        row().child(
+                            ui::button(cx, "protocols-framing", "Change framing", Kind::Quiet)
+                                .on_press(|s: &mut App, _| {
+                                    let st = &mut s.dynamic_re.protocols;
+                                    st.panel = if st.panel == Panel::Framing {
+                                        Panel::None
+                                    } else {
+                                        Panel::Framing
+                                    };
+                                })
+                                .build(cx),
+                        ),
                     ),
-                ),
-        );
-        c.child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(list::messages(app, cx, a, width)),
-        )
-    };
+            );
+            c.child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .h(0.0)
+                    .child(list::messages(app, cx, a, width)),
+            )
+        };
     let status = a
         .report
         .as_ref()
@@ -635,7 +643,7 @@ fn framing_panel(app: &App, cx: &Cx) -> El<App> {
                 .max_lines(3),
         );
     }
-    let apply = ui::button(cx, "protocols-form-apply", "Apply", Kind::Primary)
+    let apply = ui::button(cx, "protocols-form-apply", "Apply", Kind::Quiet)
         .on_press(|s: &mut App, _| apply_form(s))
         .build(cx);
     let captured = ui::button(

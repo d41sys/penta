@@ -172,7 +172,11 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
     let span = (width, app.body_box(cx, Pane::Extensions).1);
     let vertical = split(app, "extensions-bench-split", span)
         .axis(ui::Axis::Vertical)
-        .initial(0.55);
+        .initial(if st.bench_report.is_some() || st.bench_busy {
+            0.55
+        } else {
+            0.8
+        });
     let top_span = vertical.layout().first;
     let editors = split(app, "extensions-bench-edit-split", top_span)
         .stack(size == Size::Compact)

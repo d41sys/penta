@@ -279,7 +279,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                                     ),
                                     grid::mono(&ink, f.control_id.as_str(), ink.body),
                                     grid::words(&ink, audit_domain_label(f.domain), ink.body),
-                                    grid::words(&ink, f.title.as_str(), ink.body),
+                                    grid::words(&ink, f.title.replace('`', ""), ink.body),
                                     grid::mono(&ink, loc, ink.body),
                                 ],
                             )
@@ -317,10 +317,10 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                         scroll = scroll.child(detail(
                             cx,
                             "policy-grc-finding-detail",
-                            &f.title,
+                            &f.title.replace('`', ""),
                             &[
-                                ("Evidence", &f.evidence),
-                                ("Remediation", &f.remediation),
+                                ("Evidence", &f.evidence.replace('`', "")),
+                                ("Remediation", &f.remediation.replace('`', "")),
                                 ("References", &refs),
                             ],
                         ));

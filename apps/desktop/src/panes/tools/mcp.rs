@@ -982,6 +982,7 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-mcp-add-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .child(form::group(
             cx,
@@ -1175,6 +1176,7 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-mcp-detail-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
         .child(form::group(

@@ -29,6 +29,7 @@ fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
             .key("protect-vault-notice")
             .color(t.colors.text_muted)
             .w_full()
+            .max_w(form::COLUMN_W)
     });
     let error = st
         .error
@@ -39,6 +40,7 @@ fn said(cx: &Cx, st: &State) -> Vec<El<App>> {
                 .key("protect-vault-error")
                 .color(t.colors.danger)
                 .w_full()
+                .max_w(form::COLUMN_W)
         });
     notice.into_iter().chain(error).collect()
 }
@@ -266,7 +268,7 @@ fn idle_row(app: &App, cx: &Cx) -> El<App> {
     form::rows(
         cx,
         "protect-vault-idle-rows",
-        [form::inline(
+        [form::stacked(
             cx,
             "protect-vault-idle-row",
             "Lock when idle",
@@ -282,7 +284,7 @@ fn idle_row(app: &App, cx: &Cx) -> El<App> {
                     }
                     s.protect.vault.open_menu = false;
                 })
-                .max_w(180.0)
+                .max_w(240.0)
                 .build(cx),
         )],
     )
@@ -477,6 +479,7 @@ fn secret_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "protect-vault-policy-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
         .children(said(cx, st))

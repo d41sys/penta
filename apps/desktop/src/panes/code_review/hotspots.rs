@@ -1,6 +1,7 @@
 //! Hotspots section: ranked review prompts and the line-anchored annotations.
 
 use super::*;
+use ui::form::Width;
 
 pub(super) fn scan_repo_hotspots_action(app: &mut App) {
     let root = app.code_review.opened_repo_root.clone().or_else(|| {
@@ -617,7 +618,6 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         return Vec::new();
     }
     let tk = Tokens::of(cx.theme());
-    let size = Size::Regular;
     let lines = ui::controls(
         cx,
         [
@@ -641,14 +641,12 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             .w(80.0),
         ],
     );
-    let rows = ui::form::rows(
-        cx,
-        "code-review-ann-form",
-        [
-            ui::form::row(
+    let cells = vec![
+        (
+            Width::Full,
+            ui::form::helped(
                 cx,
                 "code-review-ann-file-row",
-                size,
                 "File",
                 "The path inside the repository.",
                 ui::field(
@@ -659,22 +657,25 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 )
                 .on_change(|s: &mut App, _, v| s.code_review.ann_file_path = v)
                 .build(cx)
-                .w(240.0),
+                .w_full(),
             ),
-            ui::form::row(
+        ),
+        (
+            Width::Medium,
+            ui::form::helped(
                 cx,
                 "code-review-ann-lines-row",
-                size,
                 "Lines",
                 "The first and last line; leave the last empty for one line.",
                 lines,
             ),
-            ui::form::row(
+        ),
+        (
+            Width::Medium,
+            ui::form::field(
                 cx,
                 "code-review-ann-severity-row",
-                size,
                 "Severity",
-                "",
                 ui::select("code-review-ann-severity", "Severity")
                     .options(SEVERITY_OPTIONS.map(ui::text::capitalize))
                     .selected(Some(st.ann_severity_idx))
@@ -683,12 +684,13 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     .on_choose(|s, idx| s.code_review.ann_severity_idx = idx)
                     .build(cx),
             ),
-            ui::form::row(
+        ),
+        (
+            Width::Full,
+            ui::form::field(
                 cx,
                 "code-review-ann-category-row",
-                size,
                 "Category",
-                "",
                 ui::field(
                     cx,
                     "code-review-ann-category",
@@ -697,21 +699,24 @@ pub(super) fn annotation_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 )
                 .on_change(|s: &mut App, _, v| s.code_review.ann_category = v)
                 .build(cx)
-                .w(240.0),
+                .w_full(),
             ),
-            ui::form::stacked(
+        ),
+        (
+            Width::Full,
+            ui::form::field(
                 cx,
                 "code-review-ann-body-row",
                 "Note",
-                "",
                 ui::text_area("code-review-ann-body", "Note", st.ann_body.clone())
                     .placeholder("What a reviewer should know about these lines…")
                     .min_height(96.0)
                     .on_change(|s: &mut App, _, v| s.code_review.ann_body = v)
                     .build(cx),
             ),
-        ],
-    );
+        ),
+    ];
+    let rows = ui::form::grid(cx, DIALOG_W - 2.0 * tk.block - 2.0 * tk.inset, cells);
     let body = col()
         .key("code-review-ann-dialog-body")
         .w_full()

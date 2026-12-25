@@ -54,7 +54,7 @@ const CHECK_COLS: [grid::Col<'static>; 4] = [
     grid::Col::text("Severity", 88.0),
     grid::Col::text("Category", 160.0).drops(2),
     grid::Col::fill("Check", 140.0),
-    grid::Col::text("Standard", 120.0).drops(1),
+    grid::Col::text("Standard", 200.0).drops(1),
 ];
 
 fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {

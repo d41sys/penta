@@ -910,6 +910,7 @@ fn run_part(app: &App, cx: &Cx, width: f32, tool: &Tool) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-run-body", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL);
     if !tool.plugin.installed_on_path {

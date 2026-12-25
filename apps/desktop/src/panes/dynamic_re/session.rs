@@ -7,6 +7,7 @@ use weft::{Act, Builtin, Cx, El, col, row};
 use super::build::{self, Form, Kind as Session};
 use super::caps::{self, CAPABILITIES};
 use crate::App;
+use crate::panes::Pane;
 use crate::panes::terminal;
 use ui::{self, FadeScroll, Kind, Tokens, form, grid, part, space, text as role};
 
@@ -25,6 +26,8 @@ pub(super) struct State {
     open: Option<Menu>,
     /// The chosen row of the capability table.
     cap: usize,
+    /// Where one column fits, whether it is the builder's.
+    builder: bool,
 }
 
 impl State {
@@ -48,6 +51,21 @@ const CAP_COLS: [grid::Col<'static>; 4] = [
     grid::Col::fill("What to expect", 120.0).drops(1),
 ];
 
+fn kind_of(cap: &str) -> Option<Session> {
+    Some(match cap {
+        "lldb-launch" => Session::LldbLaunch,
+        "lldb-attach" => Session::LldbAttach,
+        "frida-spawn" => Session::Frida,
+        "frida-trace" => Session::FridaTrace,
+        "dtruss" => Session::Dtruss,
+        "dtrace" => Session::Dtrace,
+        "sample" => Session::Sample,
+        "fs-usage" => Session::FsUsage,
+        "log-stream" => Session::LogStream,
+        _ => return None,
+    })
+}
+
 fn caps_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.dynamic_re;
@@ -65,11 +83,18 @@ fn caps_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                         Some(grid::words(&ink, cap.technique, ink.body)),
                         Some(grid::words(&ink, caps::needs(cap), ink.body)),
                         Some(ui::tag(cx, words, tone)),
-                        Some(grid::words(&ink, cap.note, ink.body)),
+                        Some(grid::words(&ink, cap.note, ink.body).tooltip(cap.note)),
                     ],
                 )
                 .key(format!("dynamic-re-cap-{}", cap.id))
-                .on_press(move |s: &mut App| s.dynamic_re.session.cap = i)
+                .on_press(move |s: &mut App| {
+                    let session = &mut s.dynamic_re.session;
+                    session.cap = i;
+                    // The builder follows a technique it can build a command for.
+                    if let Some(kind) = kind_of(CAPABILITIES[i].id) {
+                        session.form.kind = kind;
+                    }
+                })
         })
         .collect();
     let chosen = &CAPABILITIES[st.session.cap.min(CAPABILITIES.len() - 1)];
@@ -96,7 +121,7 @@ fn caps_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     .build(cx);
     part("dynamic-re-caps")
         .title("What works here")
-        .actions([refresh])
+        .actions(side_switch(app, cx).into_iter().chain([refresh]))
         .body([
             table.list(
                 cx,
@@ -390,7 +415,10 @@ fn option_rows(app: &App, cx: &Cx) -> Vec<El<App>> {
                 "dynamic-re-opt-fsmode",
                 "Show",
                 "Which kind of activity.",
-                build::FS_MODES.iter().map(ToString::to_string).collect(),
+                build::FS_MODES
+                    .iter()
+                    .map(|v| ui::text::capitalize(v))
+                    .collect(),
                 f.fs_mode,
                 |f, i| f.fs_mode = i,
             ));
@@ -421,7 +449,10 @@ fn option_rows(app: &App, cx: &Cx) -> Vec<El<App>> {
                 "dynamic-re-opt-style",
                 "Style",
                 "Results reads the compact style.",
-                build::LOG_STYLES.iter().map(ToString::to_string).collect(),
+                build::LOG_STYLES
+                    .iter()
+                    .map(|v| ui::text::capitalize(v))
+                    .collect(),
                 f.style,
                 |f, i| f.style = i,
             ));
@@ -432,7 +463,10 @@ fn option_rows(app: &App, cx: &Cx) -> Vec<El<App>> {
                 "dynamic-re-opt-level",
                 "Level",
                 "",
-                build::LOG_LEVELS.iter().map(ToString::to_string).collect(),
+                build::LOG_LEVELS
+                    .iter()
+                    .map(|v| ui::text::capitalize(v))
+                    .collect(),
                 f.level,
                 |f, i| f.level = i,
             ));
@@ -525,7 +559,7 @@ fn builder_part(app: &App, cx: &Cx) -> El<App> {
         st,
         Menu::Session,
         "dynamic-re-session-row",
-        "Session",
+        "Tool",
         "What to run. Penta only builds the command.",
         sessions,
         at,
@@ -535,23 +569,11 @@ fn builder_part(app: &App, cx: &Cx) -> El<App> {
             }
         },
     );
-    let workspace = app
-        .host
-        .as_ref()
-        .map(|h| h.workspace_dir.display().to_string())
-        .unwrap_or_default();
-    let save_help = if workspace.is_empty() {
-        "Also writes the output to this file, so Results can open it.".to_string()
-    } else {
-        format!(
-            "Also writes the output to this file, so Results can open it. Results lists files in {workspace}."
-        )
-    };
     let save = text_row(
         cx,
         "dynamic-re-opt-save",
         "Save a copy to",
-        &save_help,
+        "Also writes the output to this file. Results lists the files in the workspace folder.",
         &st.form.save,
         "trace.txt",
         |f, v| f.save = v,
@@ -561,6 +583,7 @@ fn builder_part(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "dynamic-re-builder-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
         .child(form::section(
@@ -586,6 +609,7 @@ fn builder_part(app: &App, cx: &Cx) -> El<App> {
         ));
     part("dynamic-re-builder")
         .title("Session builder")
+        .actions(side_switch(app, cx))
         .body([body, run_bar(app, cx)])
         .build(t)
 }
@@ -668,17 +692,32 @@ fn run_bar(app: &App, cx: &Cx) -> El<App> {
     )
 }
 
-/// The width below which the capability table sits over the builder.
+/// The width below which there is one column: the capability table or the builder.
 const SIDE_BY_SIDE_W: f32 = 520.0 + super::FORM_MIN_W + 48.0;
 
+/// Where one column fits, each side's head chooses which is shown.
+fn side_switch(app: &App, cx: &Cx) -> Option<El<App>> {
+    (app.body_box(cx, Pane::DynamicRe).0 < SIDE_BY_SIDE_W).then(|| {
+        ui::segmented("dynamic-re-session-side", "Show", ["Techniques", "Builder"])
+            .selected(Some(usize::from(app.dynamic_re.session.builder)))
+            .on_select(|s: &mut App, _, i| s.dynamic_re.session.builder = i == 1)
+            .build(cx)
+    })
+}
+
 pub(super) fn view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
-    let split = super::place(app, cx, "dynamic-re-sessions-split", span);
-    // Side by side while both fit, else the table over the builder, a third of the height.
-    let split = if span.0 < SIDE_BY_SIDE_W {
-        split.over(0.55)
-    } else {
-        split.list_detail(520.0, super::FORM_MIN_W)
-    };
+    if span.0 < SIDE_BY_SIDE_W {
+        return if app.dynamic_re.session.builder {
+            builder_part(app, cx)
+        } else {
+            caps_part(app, cx, span.0)
+        }
+        .w_full()
+        .grow(1.0)
+        .h(0.0);
+    }
+    let split = super::place(app, cx, "dynamic-re-sessions-split", span)
+        .list_detail(520.0, super::FORM_MIN_W);
     let layout = split.layout();
     let caps = caps_part(app, cx, layout.first.0);
     let builder = builder_part(app, cx);

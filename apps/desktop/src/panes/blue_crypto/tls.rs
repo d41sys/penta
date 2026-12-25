@@ -142,8 +142,9 @@ pub(super) fn assess(app: &mut App) {
     }
     let (host_name, port) = match parse_target(&app.blue_crypto.tls.target) {
         Ok(v) => v,
+        // About the field, not about what is shown: a toast, over an old result too.
         Err(e) => {
-            app.blue_crypto.tls.error = Some(e);
+            app.toast(weft::kit::Tone::Danger, e);
             return;
         }
     };
@@ -407,6 +408,15 @@ fn facts(t: &weft::Theme, rows: Vec<(&str, String)>) -> El<App> {
     c
 }
 
+/// A grade as it is read; T and M are not on the A to F scale and say what they mean.
+fn grade_words(letter: &str) -> String {
+    match letter {
+        "T" => "Grade T, not trusted".to_string(),
+        "M" => "Grade M, wrong name".to_string(),
+        _ => format!("Grade {letter}"),
+    }
+}
+
 fn yes_no(v: Option<bool>, yes: &str, no: &str, unknown: &str) -> String {
     match v {
         Some(true) => yes,
@@ -449,26 +459,26 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         ),
         (
             "Names the host",
-            yes_no(a.name_matches, "yes", "no", "unknown"),
+            yes_no(a.name_matches, "Yes", "No", "Unknown"),
         ),
         (
             "Trust",
             if a.trust.trusted {
-                "chains to a root Penta trusts".to_string()
+                "Chains to a root Penta trusts".to_string()
             } else {
                 a.trust
                     .reason
-                    .clone()
-                    .unwrap_or_else(|| "not trusted".to_string())
+                    .as_deref()
+                    .map_or_else(|| "Not trusted".to_string(), ui::text::capitalize)
             },
         ),
         (
             "OCSP stapling",
             yes_no(
                 a.ocsp_stapled,
-                "stapled response present",
-                "no stapled response",
-                "unknown",
+                "Stapled response present",
+                "No stapled response",
+                "Unknown",
             ),
         ),
     ];
@@ -512,7 +522,7 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         .child(not_tested)
 }
 
-const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::text("What", 260.0), Col::fill("Why", 160.0)];
+const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::fill("What", 144.0), Col::fill("Why", 160.0)];
 
 const SUITE_COLS: [Col<'static>; 4] = [
     Col::text("Version", 80.0),
@@ -670,7 +680,7 @@ fn certificates(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
                 ("SHA-256", leaf.sha256.clone()),
                 (
                     "Self-signed",
-                    if leaf.self_signed { "yes" } else { "no" }.to_string(),
+                    if leaf.self_signed { "Yes" } else { "No" }.to_string(),
                 ),
                 (
                     "Valid",
@@ -728,7 +738,7 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
                         severity_label(f.severity),
                         tone_ink(t, severity_tone(f.severity)),
                     ),
-                    cells::words(&ink, f.title.as_str(), ink.body),
+                    cells::words(&ink, f.title.replace('`', ""), ink.body),
                     cells::mono(&ink, f.cwe.as_str(), ink.body),
                 ],
             )
@@ -742,8 +752,11 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     col().w_full().gap(space::SM).child(table).child(detail(
         cx,
         "blue-crypto-tls-finding-detail",
-        &f.title,
-        &[("", &f.detail), ("Remediation", &f.remediation)],
+        &f.title.replace('`', ""),
+        &[
+            ("", &f.detail.replace('`', "")),
+            ("Remediation", &f.remediation.replace('`', "")),
+        ],
     ))
 }
 
@@ -783,7 +796,7 @@ fn grade_view(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         .child(
             row()
                 .gap(space::SM)
-                .child(ui::tag(cx, format!("Grade {}", g.letter), grade_tone(&g.letter)))
+                .child(ui::tag(cx, grade_words(&g.letter), grade_tone(&g.letter)))
                 .child(ui::tag(
                     cx,
                     g.score.map_or("No score".to_string(), |s| format!("{s} of 100")),
@@ -864,7 +877,7 @@ fn assessment_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         "blue-crypto-tls-result-strip",
         Some(&title),
         None,
-        Some((format!("Grade {letter}"), grade_tone(&letter))),
+        Some((grade_words(&letter), grade_tone(&letter))),
         [],
     );
     let seg = ui::segmented(
@@ -935,7 +948,7 @@ pub(super) fn header_tools(
         "Target host and port",
         tls.target.clone(),
     )
-    .placeholder("host, host:port or https URL")
+    .placeholder("Host, host:port or https URL")
     .on_change(|s: &mut App, _, v| s.blue_crypto.tls.target = v)
     .on_submit(|s: &mut App, _| assess(s))
     .build(cx)

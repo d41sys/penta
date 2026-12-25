@@ -18,9 +18,6 @@ use ui::{self, Size, Tokens, space};
 const TARGET_PAD: f32 = 40.0;
 const TARGET_MIN_W: f32 = 180.0;
 const TARGET_MAX_W: f32 = 320.0;
-const TARGET_NARROW_W: f32 = 130.0;
-/// The pane width under which the header's full set of tools no longer fits.
-const NARROW: f32 = 620.0;
 
 /// A send in the history select (`formatRepeaterHistoryEntry`).
 fn history_label(n: usize, sent: &Sent) -> String {
@@ -46,8 +43,8 @@ fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
 }
 
 /// The island header's tools: New tab and From cURL; with a tab open, its target, the send
-/// history, the request settings, More, and Send (Cancel while one is on its way). A narrow
-/// pane keeps the history in More.
+/// history, the request settings, More, and Send (Cancel while one is on its way). The header
+/// folds them as the pane narrows.
 pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -87,16 +84,9 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .collect();
 
     // The target is as wide as what it holds, between a floor and a ceiling.
-    // Under `NARROW` the island header would drop every tool, Send too: the target shrinks
-    // and the send steps go to More.
-    let narrow = app.pane_width(cx, Pane::Repeater) < NARROW;
-    let most = match (narrow, compact) {
-        (true, _) => TARGET_NARROW_W,
-        (false, true) => TARGET_MIN_W,
-        (false, false) => TARGET_MAX_W,
-    };
+    let most = if compact { TARGET_MIN_W } else { TARGET_MAX_W };
     let target_w = (ui::text_w(tk.text.body.size, &tab.target) + TARGET_PAD)
-        .clamp(TARGET_MIN_W.min(most), most)
+        .clamp(TARGET_MIN_W, most)
         .floor();
     let target = ui::field(
         cx,
@@ -113,7 +103,7 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     .tooltip("Origin a request line with a path is sent to");
     bar = new(bar.control(target, target_w));
 
-    if count > 0 && !narrow {
+    if count > 0 {
         let step_button = |key: &str, label: &str, glyph, on: bool, by: isize| {
             ui::chrome_button(key, label, glyph)
                 .disabled(!on)
@@ -178,19 +168,6 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             .collect();
         bar = bar.more(MenuOption::new("Sends").submenu(sends));
     }
-    if narrow && count > 0 {
-        bar = bar
-            .more(
-                MenuOption::new("Previous send")
-                    .disabled(!can_back)
-                    .on_press(|s: &mut App, _| step(s, -1)),
-            )
-            .more(
-                MenuOption::new("Next send")
-                    .disabled(!can_forward)
-                    .on_press(|s: &mut App, _| step(s, 1)),
-            );
-    }
     let snippet_menu = SNIPPETS
         .iter()
         .enumerate()
@@ -217,7 +194,11 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 .on_press(|s: &mut App, _| race(s)),
         );
     if sending {
-        bar.primary(
+        bar.hint(
+            "repeater-cancel",
+            "Stop waiting for this request; hops already answered stay in History",
+        )
+        .primary(
             "repeater-cancel",
             "Cancel",
             Some(Builtin::Stop),
@@ -225,7 +206,11 @@ pub(super) fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             |s: &mut App, _| cancel(s),
         )
     } else {
-        bar.primary(
+        bar.hint(
+            "repeater-send",
+            "Send the request through the scope policy (⌘↵)",
+        )
+        .primary(
             "repeater-send",
             "Send",
             Some(Builtin::Send),

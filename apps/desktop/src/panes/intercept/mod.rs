@@ -362,6 +362,14 @@ fn traffic_url(host: &str, path: &str) -> String {
     format!("{}{slash}{path}", host.trim())
 }
 
+/// "`name` (its shortcut)`rest`", the shortcut as the key map binds command `id`.
+fn with_keys(app: &App, id: &str, name: &str, rest: &str) -> String {
+    match crate::shell::keys_of_app(app, id) {
+        Some(keys) => format!("{name} ({keys}){rest}"),
+        None => format!("{name}{rest}"),
+    }
+}
+
 /// The island header's tools: the Intercept switch, Held or Handled, Rules; Send to Repeater,
 /// Drop, Forward all, More; Forward.
 pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
@@ -422,7 +430,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         )
         .tool(
             "intercept-drop",
-            "Drop (⌘⇧X): the client gets a 502 page from Penta Intercept",
+            "Drop",
             Builtin::CircleX,
             !queue_tab || none || busy,
             |s: &mut App, _| queue::drop_shown(s),
@@ -440,6 +448,19 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             Some(Builtin::Play),
             !queue_tab || none || busy || queue::forward_blocked(app),
             |s: &mut App, _| queue::forward_shown(s),
+        )
+        .hint(
+            "intercept-drop",
+            with_keys(
+                app,
+                "intercept-drop",
+                "Drop",
+                ": the client gets a 502 page from Penta Intercept",
+            ),
+        )
+        .hint(
+            "intercept-forward",
+            with_keys(app, "intercept-forward", "Forward", ""),
         )
         .more(
             MenuOption::new("Forward and hold response")

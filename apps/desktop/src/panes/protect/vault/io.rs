@@ -80,7 +80,8 @@ pub(super) fn describe(e: &ProtectVaultError) -> String {
             "{key} was changed somewhere else. Lock the vault and unlock it again to see it as it is now."
         ),
         ProtectVaultError::OrphanedSecrets(n) => format!(
-            "This workspace holds {n} sealed secret(s) but has no key file for them. A new vault would not open them, so none is made."
+            "This workspace holds {} but has no key file for them. A new vault would not open them, so none is made.",
+            ui::count_label(*n, "sealed secret", "sealed secrets")
         ),
         ProtectVaultError::Store(why) => format!("The workspace store refused the change: {why}"),
         other => other.to_string(),
@@ -98,7 +99,7 @@ pub(super) fn probe(t: &Target) -> Result<Phase, String> {
     match sealer.probe() {
         KeyFileState::Missing if rows.is_empty() => Ok(Phase::Missing),
         KeyFileState::Missing => Err(
-            "This workspace has secrets sealed with a key the desktop app cannot open (an OS keychain key). Close this workspace in the app, then open them with `penta vault`.".to_string(),
+            "This workspace has secrets sealed with a key the desktop app cannot open (an OS keychain key). Close this workspace in the app, then open them with penta vault in a terminal.".to_string(),
         ),
         KeyFileState::Present { .. } => Ok(Phase::Locked),
         KeyFileState::Unusable(why) => Err(why),

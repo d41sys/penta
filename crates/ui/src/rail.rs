@@ -206,8 +206,7 @@ impl<S: 'static> RailRow<S> {
         self
     }
 
-    /// A long name takes a second line instead of being cut: titles the user has to tell
-    /// apart by their end.
+    /// Lets the name, and the line under it, run to two lines.
     pub fn wrap_name(mut self) -> Self {
         self.wrap = true;
         self
@@ -253,7 +252,7 @@ impl<S: 'static> RailRow<S> {
             words = words.child(
                 text::label(t, d)
                     .color(t.colors.text_muted)
-                    .max_lines(1)
+                    .max_lines(if self.wrap { 2 } else { 1 })
                     .tooltip(d),
             );
         }

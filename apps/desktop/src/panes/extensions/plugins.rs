@@ -2648,7 +2648,14 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let valid = plugins::manifest::validate_git_source(&source);
             let steps = installer::git_clone_steps(&source)
                 .iter()
-                .map(|s| s.join(" "))
+                // Each option on its own line, so no command runs out of the dialog.
+                .map(|s| {
+                    let mut line = s.join(" ");
+                    for part in [" -c ", " fetch ", " -- "] {
+                        line = line.replace(part, &format!(" \\\n    {}", &part[1..]));
+                    }
+                    line
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let rows = vec![
@@ -2693,7 +2700,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                         steps.clone(),
                         ui::text_version(&steps),
                     )
-                    .max_height(140.0)
+                    .max_height(200.0)
                     .build(cx),
                 ),
             ];

@@ -168,8 +168,8 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size) -> El<App> {
         }
         _ => {
             let empty = |body: El<App>| {
-                let count = st
-                    .has_scanned
+                // With none, the scene under the title says so.
+                let count = (st.has_scanned && !st.scan_hits.is_empty())
                     .then(|| ui::count_label(st.scan_hits.len(), "finding", "findings"));
                 ui::part("protect-scan-result")
                     .bar(ui::part::title_strip(
@@ -226,7 +226,7 @@ pub(super) fn view_secrets(app: &App, cx: &Cx, size: Size) -> El<App> {
 fn view_scan_hits(cx: &Cx, size: Size, hits: &[SecretScanHit], width: f32) -> El<App> {
     let t = cx.theme();
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let preview_w = if size == Size::Wide { 200.0 } else { 140.0 };
+    let preview_w = if size == Size::Wide { 140.0 } else { 120.0 };
     let cols = [
         Col::fill("Finding", 120.0),
         Col::text("Severity", 80.0),

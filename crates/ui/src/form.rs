@@ -131,6 +131,23 @@ pub fn field<S: 'static>(cx: &Cx, key: &str, label: &str, control: El<S>) -> El<
         .child(weft::row().w_full().child(control))
 }
 
+/// [`field`] with its `help` behind an icon beside the label. Keyed `key`, the icon
+/// `<key>-help`.
+pub fn helped<S: 'static>(cx: &Cx, key: &str, label: &str, help: &str, control: El<S>) -> El<S> {
+    col()
+        .key(key)
+        .min_w(0.0)
+        .gap(space::XS)
+        .child(
+            weft::row()
+                .gap(space::XS)
+                .align(Align::Center)
+                .child(text::label(cx.theme(), label))
+                .child(crate::info(cx, &format!("{key}-help"), help)),
+        )
+        .child(weft::row().w_full().child(control))
+}
+
 /// The row of buttons that ends a form (Cancel, Save at its end, a side action at its start),
 /// put under the form's rows rather than among them: parted from the last row by a gap, never
 /// a hairline. Keyed `key`; `buttons` in a row (a grown spacer among them pushes the rest to the

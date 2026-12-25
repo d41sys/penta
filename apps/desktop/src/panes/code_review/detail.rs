@@ -10,7 +10,7 @@ use super::viewer::{level_tone, level_word};
 use super::*;
 
 const TRACE_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::num("Step", 48.0),
+    grid::Col::num("Step", 56.0),
     grid::Col::text("Role", 72.0),
     grid::Col::fill("Where", 160.0),
 ];

@@ -237,7 +237,7 @@ impl State {
             }
             None => {
                 self.selected_script_id = None;
-                self.script_name = "New Script".to_string();
+                self.script_name = "New script".to_string();
                 self.script_source = SAMPLE_LUAU_SCRIPT.to_string();
             }
         }

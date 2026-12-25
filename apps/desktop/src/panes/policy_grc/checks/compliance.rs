@@ -166,8 +166,8 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                             ),
                             grid::mono(&ink, item.control_id.as_str(), ink.body),
                             grid::words(&ink, format!("{from} to {to}"), ink.body),
-                            grid::words(&ink, item.title.as_str(), ink.body),
-                            grid::words(&ink, item.detail.as_str(), ink.body),
+                            grid::words(&ink, item.title.replace('`', ""), ink.body),
+                            grid::words(&ink, item.detail.replace('`', ""), ink.body),
                         ],
                     )
                 })

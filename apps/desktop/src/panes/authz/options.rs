@@ -1,7 +1,7 @@
 //! Options: the Vault roles requests can be replayed as, and how a replay is judged. A
 //! form-like page of groups in the centred column, under the same Save bar as Identities.
 
-use weft::{Align, Cx, El, col, row};
+use weft::{Cx, El, col, row};
 
 use super::identities::{problem, save_bar};
 use super::{AuthzForm, FormField, OpenMenu, VAULT_ROLE_NAMES, VAULT_ROLES, store_vault_secret};
@@ -135,22 +135,6 @@ fn form_w(app: &App, cx: &Cx) -> f32 {
     (app.pane_width(cx, crate::panes::Pane::Authz) - 2.0 * tk.inset).min(form::COLUMN_W)
 }
 
-/// A field's label with its help behind an icon, over its control.
-fn helped(cx: &Cx, key: &str, label: &str, help: &str, control: El<App>) -> El<App> {
-    col()
-        .key(key)
-        .min_w(0.0)
-        .gap(space::XS)
-        .child(
-            row()
-                .gap(space::XS)
-                .align(Align::Center)
-                .child(ui::text::label(cx.theme(), label))
-                .child(ui::info(cx, &format!("{key}-help"), help)),
-        )
-        .child(row().w_full().child(control))
-}
-
 fn detection_section(app: &App, cx: &Cx) -> El<App> {
     let tk = Tokens::of(cx.theme());
     let s = &app.authz;
@@ -228,7 +212,7 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
     let cells = vec![
         (
             form::Width::Short,
-            helped(
+            form::helped(
                 cx,
                 "authz-similarity-field",
                 "Similarity",
@@ -238,7 +222,7 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
         ),
         (
             form::Width::Medium,
-            helped(
+            form::helped(
                 cx,
                 "authz-batch-limit-field",
                 "Requests per run",
@@ -254,7 +238,7 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
         ),
         (
             form::Width::Medium,
-            helped(
+            form::helped(
                 cx,
                 "authz-host-filter-field",
                 "Hosts",
@@ -268,7 +252,7 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
         ),
         (
             form::Width::Medium,
-            helped(
+            form::helped(
                 cx,
                 "authz-session-headers-field",
                 "Session headers",
@@ -286,7 +270,7 @@ fn detection_section(app: &App, cx: &Cx) -> El<App> {
         ),
         (
             form::Width::Medium,
-            helped(
+            form::helped(
                 cx,
                 "authz-markers-field",
                 "Refusal markers",

@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use ui::form::Width;
 
 use weft::kit::MenuOption;
 use weft::{Cursor, Cx, El, col};
@@ -187,7 +188,6 @@ fn edit(app: &mut App, key: &str, f: impl FnOnce(&mut Annotation)) {
 
 fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
     let t = cx.theme();
-    let size = ui::Size::of(width);
     let note = note_of(app, r).cloned().unwrap_or_default();
     let key = r.note_key();
     let text_field =
@@ -196,7 +196,7 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
             ui::field(cx, id, label, value)
                 .on_change(move |app: &mut App, _, v| edit(app, &key, |n| set(n, v)))
                 .build(cx)
-                .w(360.0)
+                .w_full()
         };
     let bases: Vec<&str> = Basis::ALL.iter().map(|b| b.label()).collect();
     let basis_key = key.clone();
@@ -231,16 +231,14 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                 ui::utc_stamp(r.last_ms)
             ),
         ));
-    let form = ui::form::section(
-        cx,
-        "privacy-inv-form",
-        "Record of processing",
-        Some("What the scan cannot know. It goes into the records export."),
-        [
-            ui::form::row(
-                cx,
+    let cell = |key: &str, label: &str, help: &str, control: El<App>| {
+        ui::form::helped(cx, key, label, help, control)
+    };
+    let cells = vec![
+        (
+            Width::Full,
+            cell(
                 "privacy-inv-purpose-row",
-                size,
                 "Purpose",
                 "Why this data is processed.",
                 text_field(
@@ -250,17 +248,20 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                     |n, v| n.purpose = v,
                 ),
             ),
-            ui::form::inline(
-                cx,
+        ),
+        (
+            Width::Medium,
+            cell(
                 "privacy-inv-basis-row",
                 "Lawful basis",
                 "GDPR Article 6.",
                 basis,
             ),
-            ui::form::row(
-                cx,
+        ),
+        (
+            Width::Medium,
+            cell(
                 "privacy-inv-retention-row",
-                size,
                 "Retention",
                 "How long it is kept.",
                 text_field(
@@ -270,10 +271,11 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                     |n, v| n.retention = v,
                 ),
             ),
-            ui::form::row(
-                cx,
+        ),
+        (
+            Width::Full,
+            cell(
                 "privacy-inv-recipient-row",
-                size,
                 "Recipient",
                 "Who receives it.",
                 text_field(
@@ -283,7 +285,23 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                     |n, v| n.recipient = v,
                 ),
             ),
-        ],
+        ),
+    ];
+    let inset = ui::Tokens::of(t).inset;
+    let form = ui::form::group(
+        cx,
+        "privacy-inv-form",
+        "Record of processing",
+        Some(ui::info(
+            cx,
+            "privacy-inv-form-help",
+            "What the scan cannot know. It goes into the records export.",
+        )),
+        [ui::form::grid(
+            cx,
+            (width - 2.0 * inset).min(ui::form::COLUMN_W) - 2.0 * inset,
+            cells,
+        )],
     );
     let body = col()
         .w_full()
@@ -317,6 +335,7 @@ pub(super) fn header_tools(
 ) -> ui::HeaderTools<App> {
     let view = app.privacy.inventory.view;
     let (switch, w) = super::view_switch(
+        app,
         cx,
         "privacy-inv-view",
         ["Records", "Lineage"],

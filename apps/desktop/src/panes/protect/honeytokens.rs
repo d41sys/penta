@@ -82,7 +82,7 @@ pub(super) fn mint_and_persist_honeytoken(app: &mut App) {
             match res {
                 Ok(rows) => {
                     app.protect.ht_rows = rows;
-                    app.toast(Tone::Success, "Minted and persisted honeytoken canary.");
+                    app.toast(Tone::Success, app.text("protect.canary_created"));
                 }
                 Err(e) => app.toast(Tone::Danger, format!("Failed to mint honeytoken: {e}")),
             }

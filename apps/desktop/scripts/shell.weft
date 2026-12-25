@@ -203,22 +203,22 @@ tick 300
 settle
 expect shell-workspace-gate w > 500
 expect shell-gate-create-submit disabled = true
-expect shell-gate-kind-local w > 20
-expect shell-gate-kind-remote tooltip = Remote (SSH)
+expect shell-gate-kind:0 w > 20
+expect shell-gate-kind:1 w > 20
 expect shell-gate-open-folder tooltip = Open folder
 
 # Remote and Cloud have no backend: each says so and shows nothing else.
-press shell-gate-kind-remote
+press shell-gate-kind:1
 tick 100
 settle
 expect shell-gate-unavailable w > 100
 expect-missing shell-gate-create-submit
 expect-missing shell-gate-current
-press shell-gate-kind-cloud
+press shell-gate-kind:2
 tick 100
 settle
 expect shell-gate-unavailable w > 100
-press shell-gate-kind-local
+press shell-gate-kind:0
 tick 100
 settle
 expect-missing shell-gate-unavailable
@@ -589,8 +589,9 @@ move -1 -1
 tick 100
 settle
 expect shell-tab-1 label = Repeater
-down 679 106
-up 679 106
+# The Rules button of the Intercept header.
+down 568 64
+up 568 64
 move -1 -1
 tick 100
 settle

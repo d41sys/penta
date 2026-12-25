@@ -232,7 +232,8 @@ fn run_audit_assessment_action(app: &mut App, notify: bool) {
                         Tone::Success
                     },
                     format!(
-                        "Compromise assessment ({source}): {finding_count} finding(s), risk {risk}/100."
+                        "Compromise assessment: {}, risk {risk}/100.",
+                        ui::count_label(finding_count, "finding", "findings")
                     ),
                 );
             }
@@ -369,7 +370,7 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
                 editor_region(
                     cx,
                     "blue-crypto-kev-input-code",
-                    "CISA KEV catalog",
+                    "CISA KEV catalogue",
                     CodeEditor::new(
                         "blue-crypto-kev-input",
                         "CISA KEV JSON",
@@ -511,7 +512,7 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                         vec![
                             grid::words(&ink, "Finding", ink.body),
                             grid::mono(&ink, mf.finding_id.as_str(), ink.body),
-                            grid::words(&ink, mf.title.as_str(), ink.body),
+                            grid::words(&ink, mf.title.replace('`', ""), ink.body),
                             grid::words(
                                 &ink,
                                 if mf.ransomware_linked {
@@ -563,7 +564,7 @@ fn cti_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx,
                 "blue-crypto-cti-idle",
                 "No feeds correlated yet",
-                "Paste a CISA KEV catalog and a STIX 2.1 bundle, then press Correlate.",
+                "Paste a CISA KEV catalogue and a STIX 2.1 bundle, then press Correlate.",
                 load_cti_demo,
             ));
         }
@@ -666,7 +667,7 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                                 ),
                                 grid::mono(&ink, cf.id.as_str(), ink.body),
                                 grid::mono(&ink, cf.actor.as_str(), ink.body),
-                                grid::words(&ink, cf.title.as_str(), ink.body),
+                                grid::words(&ink, cf.title.replace('`', ""), ink.body),
                                 grid::mono(&ink, cf.attack_techniques.join(", "), ink.body),
                             ],
                         )
@@ -693,10 +694,10 @@ fn audit_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                     scroll = scroll.child(detail(
                         cx,
                         "blue-crypto-audit-detail",
-                        &cf.title,
+                        &cf.title.replace('`', ""),
                         &[
-                            ("", &cf.summary),
-                            ("Containment", &cf.recommended_containment),
+                            ("", &cf.summary.replace('`', "")),
+                            ("Containment", &cf.recommended_containment.replace('`', "")),
                         ],
                     ));
                 }
@@ -739,7 +740,7 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             |s: &mut App, _| run_purple_mttd_action(s, true),
         ));
     }
-    let secs = |v: Option<f64>| v.map_or_else(|| "None".to_string(), |v| format!("{v:.0} s"));
+    let secs = |v: Option<f64>| v.map_or_else(|| "No data".to_string(), |v| format!("{v:.0} s"));
     match &st.purple_report {
         Some(mttd) => {
             scroll = scroll.child(summary(
@@ -768,11 +769,11 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                         secs(mttd.median_mttd_secs),
                         Tone::Neutral,
                     ),
-                    ("p95", secs(mttd.p95_mttd_secs), Tone::Neutral),
+                    ("95th percentile", secs(mttd.p95_mttd_secs), Tone::Neutral),
                     (
                         "Blind spots",
                         if mttd.blind_spots.is_empty() {
-                            "None".to_string()
+                            "No data".to_string()
                         } else {
                             mttd.blind_spots.join(", ")
                         },
@@ -815,7 +816,7 @@ fn purple_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                         grid::Col::fill("Name", 160.0),
                         grid::Col::num("Detected", 80.0),
                         grid::Col::num("Median", 72.0).drops(2),
-                        grid::Col::num("p95", 72.0).drops(3),
+                        grid::Col::num("95th percentile", 72.0).drops(3),
                         grid::Col::text("Status", 96.0).drops(1),
                     ],
                 )

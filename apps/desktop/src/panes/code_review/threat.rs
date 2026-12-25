@@ -404,7 +404,7 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                             threat_severity_tone(item.severity),
                         )),
                         Some(grid::mono(&ink, item.component_id.clone(), ink.body)),
-                        Some(grid::words(&ink, plain(&item.title), ink.body)),
+                        Some(grid::words(&ink, item.title.clone(), ink.body)),
                     ],
                 )
                 .key(format!("code-review-atlas-{idx}"))
@@ -431,7 +431,7 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
                             threat_severity_tone(item.severity),
                         )),
                         Some(grid::mono(&ink, item.target_id.clone(), ink.body)),
-                        Some(grid::words(&ink, plain(&item.title), ink.body)),
+                        Some(grid::words(&ink, item.title.clone(), ink.body)),
                     ],
                 )
                 .key(format!("code-review-stride-{idx}"))
@@ -447,17 +447,17 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
     let detail = match st.selected_threat {
         Some(ThreatRow::Atlas(i)) => report.atlas_checklist.get(i).map(|item| {
             (
-                plain(&format!("{}: {}", item.technique_name, item.title)),
-                plain(&item.rationale),
-                plain(&item.mitigation),
+                format!("{}: {}", item.technique_name, item.title),
+                item.rationale.clone(),
+                item.mitigation.clone(),
                 false,
             )
         }),
         Some(ThreatRow::Stride(i)) => report.stride_checklist.get(i).map(|item| {
             (
-                plain(&item.title),
-                plain(&item.rationale),
-                plain(&item.mitigation),
+                item.title.clone(),
+                item.rationale.clone(),
+                item.mitigation.clone(),
                 item.crosses_trust_boundary,
             )
         }),
@@ -483,15 +483,4 @@ pub(super) fn threat_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
             .tooltip(mitigation),
     );
     (table, Some(strip))
-}
-
-/// The report escapes component names for its Markdown and diagrams; on screen they are
-/// plain text again.
-fn plain(words: &str) -> String {
-    words
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&")
 }

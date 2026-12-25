@@ -28,6 +28,8 @@ const GRIP_ABOVE: f32 = 4.0;
 const HEADER_TIGHT_W: f32 = 180.0;
 /// How much wider a name is set semibold than [`ui::text_w`] measures it.
 const BOLD_ROOM: f32 = 1.06;
+/// The least width worth giving a pane's cut name.
+const NAME_LEAST: f32 = 24.0;
 /// What a pane's grip carries: this and the pane's id.
 const PANE_PAYLOAD: &str = "pane:";
 /// The share of an island's width or height each edge drop target takes.
@@ -869,8 +871,9 @@ fn island(
             + if closes { tk.chrome_h + tk.gap } else { 0.0 }
     };
     let tight = header == Header::Full && size.0 < HEADER_TIGHT_W;
-    let shown_icon = header == Header::Full && !tight;
-    let with_actions = kept(shown_icon) + actions.min_width(t) <= size.0;
+    // The tools are never left out: folded, they take their place before the icon does.
+    let least = actions.min_width(t);
+    let shown_icon = header == Header::Full && !tight && kept(true) + least <= size.0;
     // What the tools have: the island less the icon, the name, the sections and the close.
     let tabs = panes::subtabs(app, pane);
     let title_w = if header == Header::Full && !(tight && !tabs.is_empty()) {
@@ -883,10 +886,19 @@ fn island(
     } else {
         ui::subtabs_width(t, &tabs) + 2.0 * tk.gap + 1.0
     };
-    let room = size.0 - kept(shown_icon) - title_w - tabs_w - tk.gap;
+    // A sliver (a third of a narrow window) keeps More and the close button, not its name.
+    let named = size.0 >= kept(false) + least + NAME_LEAST;
+    // What neither the close button nor the gaps beside the sections and the spacer take.
+    let spare = size.0 - kept(false) - 2.0 * tk.gap;
+    let room = (size.0 - kept(shown_icon) - title_w - tabs_w - tk.gap).max(
+        actions
+            .snug_width(t)
+            .min(spare - NAME_LEAST - tk.gap)
+            .max(least.min(spare)),
+    );
     let strip = subtab_strip(app, cx, pane);
     if header == Header::Full {
-        if !tight {
+        if shown_icon {
             bar = bar.child(
                 icon(head_icon)
                     .size(tk.icon)
@@ -896,7 +908,7 @@ fn island(
             );
         }
         // Tight, an island with sections names itself by the section it shows.
-        if !(tight && strip.is_some()) {
+        if named && !(tight && strip.is_some()) {
             bar = bar.child(
                 text::body_strong(t, head_title)
                     .key(format!("shell-island-{id}-name"))
@@ -920,8 +932,10 @@ fn island(
         bar = bar.child(strip.shrink(1.0).min_w(0.0));
     }
     bar = bar.child(el().grow(1.0).min_w(0.0));
-    if with_actions {
-        bar = bar.children(actions.build(app, cx, room.max(0.0)));
+    // Under this a pane holds its close button and nothing beside it (only the Files panel
+    // dragged wide over a narrow window makes one).
+    if spare >= tk.chrome_h + tk.gap {
+        bar = bar.children(actions.build(app, cx, room.max(1.0)));
     }
     if closes {
         bar = bar.child(

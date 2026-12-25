@@ -143,7 +143,12 @@ pub(super) fn header_tools(
         crate::panes::intercept::table::segmented_w(t, &labels)
     };
     let files = st.source == Source::Files;
-    let link_off = st.selected.is_none() || (!files && st.cand_selected.is_none());
+    let link_off = st.selected.is_none()
+        || if files {
+            st.file_path.trim().is_empty()
+        } else {
+            st.cand_selected.is_none()
+        };
     let mut tools = tools.control(source, source_w);
     if !files {
         tools = tools

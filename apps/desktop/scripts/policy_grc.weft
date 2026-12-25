@@ -157,14 +157,23 @@ press policy-grc-policy-demo
 tick 400
 settle
 expect policy-grc-finding-1 w > 100
-press policy-grc-check-tool:1
+press policy-grc-check-tool
+tick 100
+settle
+press policy-grc-check-tool:menu:1
 tick 200
 settle
 expect policy-grc-ace-demo w > 50
-press policy-grc-check-tool:2
+press policy-grc-check-tool
+tick 100
+settle
+press policy-grc-check-tool:menu:2
 tick 200
 settle
-press policy-grc-check-tool:3
+press policy-grc-check-tool
+tick 100
+settle
+press policy-grc-check-tool:menu:3
 tick 200
 settle
 

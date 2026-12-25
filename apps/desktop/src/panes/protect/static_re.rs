@@ -314,46 +314,57 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         .map(|v| ui::text_w(tk.text.label.size, v) + 2.0 * tk.block)
         .sum::<f32>();
     let triage_w = ui::control_w(cx.theme(), triage_l, false);
-    let name_w =
-        (left_w - 2.0 * tk.inset - mode_w - triage_w - 2.0 * tk.gap - tk.control_h - tk.gap)
-            .max(96.0);
-    let bar = ui::toolbar("protect-re-input-bar", left_w)
-        .start(Item::new(
-            ui::field(
-                cx,
-                "protect-re-filename",
-                "Sample file name",
-                st.re_sample_name.clone(),
-            )
-            .placeholder("sample.elf")
-            .on_change(|s: &mut App, _, v| s.protect.re_sample_name = v)
-            .build(cx)
-            .w(name_w),
-            name_w,
-        ))
-        .start(Item::new(mode, mode_w))
-        .end(Item::new(
-            ui::button(cx, "protect-re-run-sample", triage_l, Kind::Primary)
-                .disabled(st.re_sample_input.trim().is_empty() || st.re_busy)
-                .on_press(|s: &mut App, _| run_sample_re_triage(s))
-                .build(cx),
-            triage_w,
-        ))
-        .build(app, cx);
+    let name_w = left_w - 2.0 * tk.inset - mode_w - triage_w - 2.0 * tk.gap;
+    // Under this the name is cut: it takes a row of its own.
+    let stacked = name_w < 160.0;
+    let name = ui::field(
+        cx,
+        "protect-re-filename",
+        "Sample file name",
+        st.re_sample_name.clone(),
+    )
+    .placeholder("sample.elf")
+    .on_change(|s: &mut App, _, v| s.protect.re_sample_name = v)
+    .build(cx);
+    let run = ui::button(cx, "protect-re-run-sample", triage_l, Kind::Primary)
+        .disabled(st.re_sample_input.trim().is_empty() || st.re_busy)
+        .on_press(|s: &mut App, _| run_sample_re_triage(s))
+        .build(cx);
+    let bar = ui::strip(cx, "protect-re-input-bar");
+    let bar = if stacked {
+        bar.child(name.w_full())
+            .child(ui::strip_head(cx, vec![mode], vec![run]))
+    } else {
+        bar.child(ui::strip_head(cx, vec![name.w(name_w), mode], vec![run]))
+    };
 
     let input = ui::part("protect-re-input-part")
         .bar(bar)
         .well(
-            ui::text_area(
-                "protect-re-sample-input",
-                "Sample bytes or text",
-                st.re_sample_input.clone(),
-            )
-            .placeholder("Paste hex bytes (7f 45 4c 46 …) or text")
-            .mono()
-            .fill()
-            .on_change(|s: &mut App, _, v| s.protect.re_sample_input = v)
-            .build(cx),
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                // What stopped the last triage is said here, by the input it was about.
+                .children(
+                    st.re_error
+                        .as_ref()
+                        .map(|e| note_line(cx, "protect-re-err", e.clone(), true)),
+                )
+                .child(
+                    col().w_full().grow(1.0).h(0.0).child(
+                        ui::text_area(
+                            "protect-re-sample-input",
+                            "Sample bytes or text",
+                            st.re_sample_input.clone(),
+                        )
+                        .placeholder("Paste hex bytes (7f 45 4c 46 …) or text")
+                        .mono()
+                        .fill()
+                        .on_change(|s: &mut App, _, v| s.protect.re_sample_input = v)
+                        .build(cx),
+                    ),
+                ),
         )
         .build(t);
 
@@ -422,16 +433,6 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
             None,
         )
     };
-    let saved_body = col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .children(
-            st.re_error
-                .as_ref()
-                .map(|e| note_line(cx, "protect-re-err", e.clone(), true)),
-        )
-        .child(saved_body);
     let saved = ui::part("protect-re-saved-part")
         .bar(ui::part::title_strip(
             t,
@@ -448,8 +449,10 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         .body([saved_body])
         .build(t);
 
-    // With nothing saved yet the paste box has the column to itself.
-    let left = if st.re_saved_reports.is_empty() && st.re_error.is_none() {
+    // With nothing saved yet the paste box has the column to itself, and so has it while it
+    // shows an error in a column too short for both.
+    let short = st.re_error.is_some() && split.layout().first.1 < 400.0;
+    let left = if st.re_saved_reports.is_empty() || short {
         input
     } else {
         ui::split(

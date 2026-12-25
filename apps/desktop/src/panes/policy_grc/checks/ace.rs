@@ -91,7 +91,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ui::form::field(
                 cx,
                 "policy-grc-ace-delay-row",
-                "Delay ms",
+                "Delay (ms)",
                 ui::field(
                     cx,
                     "policy-grc-ace-delay",

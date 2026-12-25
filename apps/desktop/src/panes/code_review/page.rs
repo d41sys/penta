@@ -168,14 +168,15 @@ pub(super) fn body(app: &App, cx: &Cx) -> El<App> {
     );
     let r = &app.code_review.review;
     let compact = app.pane_size(cx, Pane::CodeReview) == Size::Compact;
-    let outer = ui::split(
-        SPLIT_FILES,
-        "Resize the files and the code",
-        &r.splits.get(SPLIT_FILES),
-        span,
-    )
-    .list_detail(280.0, 400.0)
-    .stack(compact);
+    let split = r.splits.get(SPLIT_FILES);
+    let outer = ui::split(SPLIT_FILES, "Resize the files and the code", &split, span);
+    // Stacked, the code and the finding under it need more height than the files.
+    // Too narrow for the two side by side (280 + 400 and the split's slack).
+    let outer = if compact || span.0 < 728.0 {
+        outer.over(0.36)
+    } else {
+        outer.list_detail(280.0, 400.0)
+    };
     let room = outer.layout();
     let inner = ui::split(
         SPLIT_CODE,

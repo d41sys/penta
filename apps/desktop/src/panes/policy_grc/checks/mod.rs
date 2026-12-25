@@ -467,7 +467,7 @@ pub fn header_tools(app: &App, cx: &Cx, tools: ui::HeaderTools<App>) -> ui::Head
         ),
         CheckTool::ComplianceMaturity => tools
             .more(
-                MenuOption::new("Fill drift from workspace")
+                MenuOption::new("Fill from workspace")
                     .on_press(|s: &mut App, _| fill_drift_from_workspace(s)),
             )
             .tool(
@@ -508,7 +508,7 @@ pub fn header_tools(app: &App, cx: &Cx, tools: ui::HeaderTools<App>) -> ui::Head
 }
 
 /// Under this pane width the four checks are a menu in the header.
-const VIEWS_FOLD_UNDER: f32 = 1500.0;
+const VIEWS_FOLD_UNDER: f32 = 1450.0;
 
 /// The Checks tab: the chosen check.
 pub fn view(app: &App, cx: &Cx) -> El<App> {

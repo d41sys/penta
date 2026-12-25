@@ -702,6 +702,7 @@ pub(super) fn header_tools(
     let st = &app.privacy;
     let tr = &st.traffic;
     let (switch, w) = super::view_switch(
+        app,
         cx,
         "privacy-traffic-view",
         ["Matches", "Pre-consent audit"],

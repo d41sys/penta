@@ -601,7 +601,7 @@ pub(super) fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .field(
             role::body(
                 t,
-                "Choose, or type the absolute path of, an OSCAL catalog (JSON) or a CSV file with id, title and family columns. This is how a licensed catalogue such as SCF or CIS comes in: Penta bundles none of them.",
+                "Choose, or type the absolute path of, an OSCAL catalog (JSON) or a CSV file with ID, title and family columns. This is how a licensed catalogue such as SCF or CIS comes in: Penta bundles none of them.",
             )
             .w_full(),
         )

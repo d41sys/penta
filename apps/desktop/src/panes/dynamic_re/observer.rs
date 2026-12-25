@@ -84,9 +84,7 @@ pub(super) fn render(app: &mut App) {
             st.error = None;
         }
         Err(e) => {
-            let msg = e.to_string();
-            st.error = Some(msg.clone());
-            app.toast(Tone::Danger, format!("Observer validation failed: {msg}"));
+            st.error = Some(e.to_string());
         }
     }
 }
@@ -211,6 +209,7 @@ fn form_part(app: &App, cx: &Cx, size: Size) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "dynamic-re-observer-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
         .child(form::section(
@@ -277,13 +276,10 @@ fn script_part(app: &App, cx: &Cx) -> El<App> {
         .pad_xy(tk.inset, tk.gap)
         .gap(tk.gap)
         .child(
-            role::caption(
-                t,
-                format!("Hooks {}, read-only. {}", r.target_symbol, r.description),
-            )
-            .key("dynamic-re-observer-preview")
-            .w_full()
-            .max_lines(3),
+            role::caption(t, format!("Hooks {}. {}", r.target_symbol, r.description))
+                .key("dynamic-re-observer-preview")
+                .w_full()
+                .max_lines(3),
         );
     if let Some(why) = problem {
         bar = bar.child(

@@ -443,7 +443,7 @@ fn group_chip(app: &App, g: &TabGroup, cx: &Cx) -> El<App> {
             s.repeater.group_menu.close();
             groups::start_rename(s, act, &rename);
         }),
-        MenuOption::new("Colour").submenu(colors),
+        MenuOption::new(app.text("shell.topbar.colour")).submenu(colors),
         MenuOption::new(if g.collapsed { "Expand" } else { "Collapse" }).on_press(
             move |s: &mut App, _| {
                 s.repeater.group_menu.close();

@@ -334,6 +334,7 @@ pub(super) fn view_posture(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "protect-posture-editor-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .child(form::group(
             cx,
