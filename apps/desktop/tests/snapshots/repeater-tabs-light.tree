@@ -118,6 +118,7 @@ generic #shell @0,0,1512,949
          button #repeater-toolbar-more @1464,131,32,32 lb="More" tab tip="More"
           image @1473,140,14,14 deco
        generic #repeater-pair @0,171,1512,756
+        generic #repeater-pair-probe @0,171,1512,756 sc=0,0,0,0 end
         generic #repeater-pair-body @0,171,1512,756
          generic #repeater-halves @0,171,1512,756
           generic #repeater-request @0,171,755.5,756

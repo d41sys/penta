@@ -8,9 +8,16 @@ use plugins::{ActionParam, ParamKind, quote_command};
 
 use super::registry::ToolAction;
 
-/// A parameter's name as the form's label: `target_url` is "Target url".
+/// A parameter's name as the form's label: `target_url` is "Target URL".
 pub(super) fn label(key: &str) -> String {
-    let mut words = key.replace(['_', '-'], " ");
+    let mut words = key
+        .split(['_', '-'])
+        .map(|word| match word {
+            "url" | "ip" | "id" | "api" | "http" | "dns" | "json" => word.to_uppercase(),
+            _ => word.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     if let Some(first) = words.get(..1) {
         words = first.to_uppercase() + &words[1..];
     }
@@ -119,7 +126,7 @@ pub(super) fn render(
                     let items = values.get(key).map(|v| list_items(v)).unwrap_or_default();
                     if items.is_empty() {
                         if param.required {
-                            return Err(format!("Fill in {}.", label(key).to_lowercase()));
+                            return Err(format!("Fill in {}.", label(key)));
                         }
                         continue;
                     }
@@ -131,7 +138,7 @@ pub(super) fn render(
                 }
                 _ => match typed(values, key) {
                     None if param.required => {
-                        return Err(format!("Fill in {}.", label(key).to_lowercase()));
+                        return Err(format!("Fill in {}.", label(key)));
                     }
                     None => {}
                     Some(value) => {
@@ -167,7 +174,7 @@ pub(super) fn render(
                     value.to_string()
                 }
                 None if param.required => {
-                    return Err(format!("Fill in {}.", label(&key).to_lowercase()));
+                    return Err(format!("Fill in {}.", label(&key)));
                 }
                 None => {
                     dropped = true;
@@ -252,7 +259,7 @@ mod tests {
         let a = fuzz();
         assert_eq!(
             render(&a, &values(&[("wordlist", "w.txt")])),
-            Err("Fill in target url.".to_string())
+            Err("Fill in Target URL.".to_string())
         );
         assert_eq!(
             render(

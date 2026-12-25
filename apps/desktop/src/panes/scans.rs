@@ -312,8 +312,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
             .tooltip("New scan"),
         ui::chrome_button("scans-refresh", "Refresh", Builtin::Refresh)
             .on_press(|app: &mut App, _| {
+                app.ask_refresh(Pane::Scans);
                 refresh_tasks(app);
                 wizard::refresh_oast_status(app);
+                app.refresh_ended(Pane::Scans, true);
             })
             .build(cx)
             .tooltip("Refresh"),

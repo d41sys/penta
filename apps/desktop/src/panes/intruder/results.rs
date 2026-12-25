@@ -207,10 +207,11 @@ fn result_cols(shown: [bool; OPTIONAL_COLUMNS.len()]) -> (Vec<grid::Col<'static>
     let optional = [
         (grid::Col::num("Odd", 56.0), Kind::Odd),
         (grid::Col::num("Length", 88.0).drops(3), Kind::Length),
-        (grid::Col::num("Time ms", 88.0).drops(2), Kind::Time),
-        (grid::Col::text("Grep match", 200.0).drops(1), Kind::Grep),
+        (grid::Col::num("Time ms", 88.0).drops(4), Kind::Time),
+        (grid::Col::text("Grep match", 200.0).drops(2), Kind::Grep),
+        // Last to go: a run that stopped or failed says so nowhere else in the row.
         (
-            grid::Col::text("Error or stop", 200.0).drops(4),
+            grid::Col::text("Error or stop", 200.0).drops(1),
             Kind::Error,
         ),
     ];
@@ -502,7 +503,7 @@ fn why_odd(app: &App, cx: &Cx, row: &IntruderRow) -> Option<El<App>> {
             .w_full()
             .shrink(0.0)
             .min_h(tk.control_h)
-            .pad_xy(tk.inset, 0.0)
+            .pad_xy(tk.inset, ui::space::SM)
             .align(weft::Align::Center)
             .child(
                 ui::text::label(t, ui::text::sanitize_display(words.clone()))

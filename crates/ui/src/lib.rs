@@ -178,7 +178,7 @@ pub use layout::{
 pub use options::option_list;
 pub use part::{card, heading_bar, part};
 pub use popover::{Column, dropdown, popover_panel, table_settings};
-pub use scroll::{FadeScroll, Surface, fades_over, track, wheel_for};
+pub use scroll::{FadeScroll, Surface, fades_over, probe, probed, track, wheel_for};
 pub use split::{Axis, DIVIDER, Split, SplitState, Splits, split};
 pub use tabs::{SubTab, subtab_bar, tab_cell, tab_strip, tab_words};
 pub use time::{clock, clock_or, utc_stamp};

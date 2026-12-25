@@ -283,7 +283,11 @@ pub fn preview_workflow_dry_run(
             let scope_note = if scope_allow_count == 0 {
                 "scope allowlist empty (fail-closed for active targets)".to_string()
             } else {
-                format!("{scope_allow_count} in-scope host pattern(s)")
+                ui::count_label(
+                    scope_allow_count,
+                    "in-scope host pattern",
+                    "in-scope host patterns",
+                )
             };
             let summary = format!(
                 "DAG valid ({} stages), {scope_note}, {gated_count} gated, {blocked_count} blocked, cleanup: {}",
@@ -329,14 +333,22 @@ pub fn cbom_migration_recommendations(report: &CbomReadinessReport) -> Vec<Strin
     let mut recs = Vec::new();
     if report.deprecated_weak_count > 0 {
         recs.push(format!(
-            "Eliminate {} deprecated/weak primitive(s) immediately (MD5/SHA-1/RC4/3DES/RSA-1024) — replace hashes with SHA-256/SHA-384 and ciphers with AES-256-GCM or ChaCha20-Poly1305.",
-            report.deprecated_weak_count
+            "Eliminate {} immediately (MD5/SHA-1/RC4/3DES/RSA-1024) — replace hashes with SHA-256/SHA-384 and ciphers with AES-256-GCM or ChaCha20-Poly1305.",
+            ui::count_label(
+                report.deprecated_weak_count,
+                "deprecated or weak primitive",
+                "deprecated or weak primitives",
+            )
         ));
     }
     if report.quantum_vulnerable_count > 0 {
         recs.push(format!(
-            "Plan hybrid PQC migration for {} quantum-vulnerable asymmetric asset(s): adopt X25519MLKEM768 (NIST FIPS 203) for TLS key exchange and ML-DSA (NIST FIPS 204) for signatures.",
-            report.quantum_vulnerable_count
+            "Plan hybrid PQC migration for {}: adopt X25519MLKEM768 (NIST FIPS 203) for TLS key exchange and ML-DSA (NIST FIPS 204) for signatures.",
+            ui::count_label(
+                report.quantum_vulnerable_count,
+                "quantum-vulnerable asymmetric asset",
+                "quantum-vulnerable asymmetric assets",
+            )
         ));
     }
     if report.pqc_ready_count == 0 && report.total_crypto_assets > 0 {
@@ -398,10 +410,11 @@ fn reload_registry(app: &mut App) {
                 })
                 .await
             },
-            |app, _, res| {
-                if let Ok((reg, source, availability)) = res {
+            |app, _, res| match res {
+                Ok((reg, source, availability)) => {
                     apply_loaded_registry(app, reg, source, availability);
                 }
+                Err(_) => app.refresh_ended(Pane::Workflows, false),
             },
         );
     } else {
@@ -429,6 +442,7 @@ fn apply_loaded_registry(
     app.workflows.registry = reg;
     app.workflows.registry_source = source;
     app.workflows.tool_availability = availability;
+    app.refresh_ended(Pane::Workflows, true);
 }
 
 fn trigger_dry_run(app: &mut App, workflow_id: String) {
@@ -477,8 +491,8 @@ fn run_cbom_analysis(app: &mut App) {
     app.toast(
         Tone::Success,
         format!(
-            "CBOM analyzed: {} asset(s), quantum readiness {score}%.",
-            report.total_crypto_assets
+            "CBOM analyzed: {}, quantum readiness {score}%.",
+            ui::count_label(report.total_crypto_assets, "asset", "assets")
         ),
     );
     app.workflows.cbom_report = Some(cbom::Analysis::new(report));
@@ -606,7 +620,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
                 "Refresh registry",
                 Builtin::Refresh,
             )
-            .on_press(|s: &mut App, _| reload_registry(s))
+            .on_press(|s: &mut App, _| {
+                s.ask_refresh(Pane::Workflows);
+                reload_registry(s);
+            })
             .build(cx)
             .tooltip("Refresh registry"),
         ],

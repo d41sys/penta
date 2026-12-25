@@ -405,8 +405,12 @@ fn reload_rules(app: &mut App) {
                 app.sessions.last_error = None;
                 app.sessions.clear_drafts();
                 app.sessions.close_step();
+                app.refresh_ended(Pane::Sessions, true);
             }
-            Err(err) => app.sessions.last_error = Some(err),
+            Err(err) => {
+                app.sessions.last_error = Some(err);
+                app.refresh_ended(Pane::Sessions, false);
+            }
         }
     });
 }
@@ -666,7 +670,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
             .build(cx),
         ui::chrome_button("sessions-reload", "Reload rules", Builtin::Refresh)
             .disabled(s.busy)
-            .on_press(|app: &mut App, _| reload_rules(app))
+            .on_press(|app: &mut App, _| {
+                app.ask_refresh(Pane::Sessions);
+                reload_rules(app);
+            })
             .build(cx),
     ]
 }

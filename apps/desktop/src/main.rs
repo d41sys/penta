@@ -56,6 +56,8 @@ pub struct App {
     pub shell: shell::State,
     pub palette: CommandModel,
     pub toasts: ToastQueue,
+    /// The pane whose Refresh was pressed and has not finished.
+    refresh_asked: Option<Pane>,
     /// The report of an earlier crash, while its notice is up.
     pub crash_report: Option<PathBuf>,
     /// `Some("127.0.0.1:8788")` while the proxy runs.
@@ -158,6 +160,7 @@ impl App {
             shell,
             palette: CommandModel::new(),
             toasts: ToastQueue::default(),
+            refresh_asked: None,
             crash_report: None,
             proxy_addr: None,
             proxy_busy: false,
@@ -328,6 +331,24 @@ impl App {
             }
             ::settings::rendering::MediaEmulation::MoreContrast => {
                 act.set_themes(light.more_contrast(), dark.more_contrast());
+            }
+        }
+    }
+
+    /// Refresh was pressed in `pane`: [`App::refresh_ended`] says when what it shows is read again.
+    pub fn ask_refresh(&mut self, pane: Pane) {
+        self.refresh_asked = Some(pane);
+    }
+
+    /// `pane` read its data again, `whole` when nothing in it failed. Only a pressed Refresh is
+    /// answered: the data is often the same as before, and a button after which nothing changes
+    /// looks broken. The pane also reads on its own, which says nothing, and what failed is
+    /// told by the pane.
+    pub fn refresh_ended(&mut self, pane: Pane, whole: bool) {
+        if self.refresh_asked == Some(pane) {
+            self.refresh_asked = None;
+            if whole {
+                self.toast(Tone::Neutral, "Refreshed.");
             }
         }
     }
@@ -860,11 +881,21 @@ pub struct ToastQueue {
 
 impl ToastQueue {
     fn push(&mut self, tone: Tone, text: String) {
-        self.next += 1;
         let left = match tone {
             Tone::Warning | Tone::Danger => TOAST_STAY_LONG,
             _ => TOAST_STAY,
         };
+        // The same words again are the same news: the toast that says them stays longer, and
+        // no copy of it covers more of the pane.
+        if let Some(same) = self
+            .items
+            .iter_mut()
+            .find(|i| i.tone == tone && i.text == text)
+        {
+            same.left = left;
+            return;
+        }
+        self.next += 1;
         self.items.push(ToastItem {
             id: self.next,
             tone,
@@ -1215,9 +1246,76 @@ fn main() -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{TOAST_STAY, ToastQueue};
+    use std::time::{Duration, Instant};
+
+    use super::{App, TOAST_STAY, ToastQueue};
+    use crate::panes::Pane;
+    use weft::Runtime;
     use weft::kit::Tone;
+
+    fn until(rt: &mut Runtime<App>, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(rt.state()) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            rt.run_proxied();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A pressed Refresh that fails is over: the next read, which nobody pressed for, says
+    /// nothing.
+    #[test]
+    fn a_refresh_that_failed_is_not_answered_by_a_later_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder =
+            crate::backend::workspace_catalog::create_workspace_dir(&temp.path().join("w"), "W")
+                .unwrap();
+        let mut rt = Runtime::new(
+            App::new(&folder, true),
+            crate::view,
+            (1280.0, 800.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let dir = rt.state().host.as_ref().unwrap().workspace_dir.clone();
+        let db = rusqlite::Connection::open(dir.join("workspace.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let panes = [
+            (Pane::Organizer, "organizer-refresh", "organizer_items"),
+            (Pane::Sessions, "sessions-reload", "session_rules"),
+            (Pane::SiteMap, "sitemap-refresh", "traffic_exchanges"),
+        ];
+        for (pane, refresh, table) in panes {
+            let said = |a: &App| a.toasts.shown().iter().any(|t| t.text == "Refreshed.");
+            rt.update(|app, act| app.open_pane(act, pane));
+            rt.run_proxied();
+            let rename = |from: &str, to: &str| {
+                db.execute_batch(&format!(
+                    "PRAGMA legacy_alter_table=ON; ALTER TABLE {from} RENAME TO {to};"
+                ))
+                .unwrap();
+            };
+            rename(table, "gone");
+            assert!(rt.press_key(refresh), "{refresh}");
+            until(&mut rt, "the failure", |a| a.refresh_asked.is_none());
+            rename("gone", table);
+            assert!(!said(rt.state()), "{table}");
+            if pane == Pane::Organizer {
+                // Opening the pane reads it again with nobody pressing.
+                rt.update(crate::panes::organizer::opened);
+                let quiet = Instant::now() + Duration::from_millis(300);
+                until(&mut rt, "the next read", |_| Instant::now() > quiet);
+                assert!(!said(rt.state()), "nobody pressed Refresh");
+            }
+            // A press that works is answered.
+            assert!(rt.press_key(refresh), "{refresh}");
+            until(&mut rt, "the answer", said);
+            rt.update(|app, _| app.toasts = ToastQueue::default());
+        }
+    }
 
     #[test]
     fn a_toast_closed_under_the_pointer_lets_later_toasts_expire() {

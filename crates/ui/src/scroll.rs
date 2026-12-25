@@ -204,6 +204,24 @@ pub fn track(key: &str, st: &ScrollState) -> bool {
     })
 }
 
+/// An empty view laid over its parent, which says how large the parent was drawn: put it first
+/// in the parent, so that it is under what takes a press, and read [`probed`] in the next view.
+pub fn probe<S: 'static>(key: &str) -> El<S> {
+    weft::el()
+        .key(key)
+        .absolute()
+        .left(0.0)
+        .top(0.0)
+        .w_full()
+        .h_full()
+        .scroll_y()
+}
+
+/// The size of the box the [`probe`] keyed `key` fills, one frame late (`None` before that).
+pub fn probed(cx: &Cx, key: &str) -> Option<(f32, f32)> {
+    cx.scroll(key).map(|s| (s.viewport.w, s.viewport.h))
+}
+
 /// The size of the scroll view `key` as it last said so (`None` before it has): what a key
 /// handler needs to move by a page, since it has no `Cx`.
 pub fn viewport(key: &str) -> Option<(f32, f32)> {

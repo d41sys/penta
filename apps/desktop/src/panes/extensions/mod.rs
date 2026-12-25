@@ -342,7 +342,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.extensions;
     let refresh = || {
         ui::chrome_button("extensions-refresh", "Refresh", Builtin::Refresh)
-            .on_press(|app: &mut App, _| refresh_workspace_data(app))
+            .on_press(|app: &mut App, _| {
+                app.ask_refresh(Pane::Extensions);
+                refresh_workspace_data(app);
+            })
             .build(cx)
             .tooltip("Reload extensions from the workspace")
     };

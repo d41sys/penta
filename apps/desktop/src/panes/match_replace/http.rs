@@ -306,17 +306,20 @@ pub fn restore_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     if !app.match_replace.http.confirm_restore {
         return Vec::new();
     }
+    let bundled = PRESETS.len();
+    let had = app.match_replace.http.rules.len();
+    let words = if had == 0 {
+        format!("This adds the {bundled} bundled HTTP rules, switched off.")
+    } else {
+        format!(
+            "This deletes your {} and adds the {bundled} bundled ones, switched off. It cannot be undone.",
+            ui::count_label(had, "HTTP rule", "HTTP rules")
+        )
+    };
     ui::dialog("match-replace-restore-confirm", "Restore default rules?")
-        .field(ui::text::body(
-            cx.theme(),
-            format!(
-                "This deletes all {} HTTP rules and adds the {} bundled ones, switched off. It cannot be undone.",
-                app.match_replace.http.rules.len(),
-                PRESETS.len()
-            ),
-        ))
+        .field(ui::text::body(cx.theme(), words))
         .primary("Restore defaults", |s: &mut App, _| restore_defaults(s))
-        .danger(true)
+        .danger(had > 0)
         .on_dismiss(|s: &mut App, _| s.match_replace.http.confirm_restore = false)
         .build(cx)
 }

@@ -17,7 +17,7 @@ use domain::store::{
 use domain::{BlobStore, HeaderList, TrafficTool, WorkspaceStore};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, SortOrder, TextAlign, Theme, col, el,
+    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, SortOrder, TextAlign, Theme, col,
     icon, list, row,
 };
 
@@ -798,7 +798,8 @@ fn reload_collections(app: &mut App) {
                 app.organizer.collections = cols;
             }
             Err(e) => {
-                app.organizer.list_error = Some(format!("The collections could not be read: {e}"))
+                app.organizer.list_error = Some(format!("The collections could not be read: {e}"));
+                app.refresh_ended(Pane::Organizer, false);
             }
         }
     });
@@ -828,8 +829,12 @@ fn reload_items(app: &mut App) {
                         app.organizer.notes.draft.clear();
                     }
                 }
+                app.refresh_ended(Pane::Organizer, true);
             }
-            Err(e) => app.organizer.list_error = Some(format!("The items could not be read: {e}")),
+            Err(e) => {
+                app.organizer.list_error = Some(format!("The items could not be read: {e}"));
+                app.refresh_ended(Pane::Organizer, false);
+            }
         }
     });
 }
@@ -1678,13 +1683,9 @@ fn manual_stash_panel(app: &App, cx: &Cx, anchor: &str) -> El<App> {
             .on_change(|app: &mut App, _, v| app.organizer.manual_response = v)
             .build(cx),
         ))
-        .child(
-            row().w_full().child(el().grow(1.0)).child(
-                ui::button(cx, "organizer-manual-save", "Stash", Kind::Primary)
-                    .on_press(|app: &mut App, _| submit_manual_stash(app))
-                    .build(cx),
-            ),
-        )
+        .primary("organizer-manual-save", "Stash", |app: &mut App, _| {
+            submit_manual_stash(app)
+        })
         .on_close(|s: &mut App, _| s.organizer.panel = None)
         .build(cx)
 }
@@ -2167,11 +2168,19 @@ fn detail_region(app: &App, cx: &Cx, width: f32) -> El<App> {
     );
     ui::part("organizer-detail")
         .bar(heading)
-        .body(if o.notes.open {
-            vec![messages, notes::area(app, cx, item)]
+        .body([if o.notes.open {
+            // In a low window the detail scrolls: the messages keep a readable height over the
+            // note area instead of giving it theirs.
+            col()
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .fade_scroll_y(cx, "organizer-detail-scroll", ui::Surface::Island)
+                .child(messages.min_h(editor::pair::MIN_H))
+                .child(notes::area(app, cx, item))
         } else {
-            vec![messages]
-        })
+            messages
+        }])
         .build(t)
 }
 
@@ -2204,7 +2213,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
         .tooltip("Stash latest exchange"),
         ui::chrome_button("organizer-refresh", "Reload Organizer", Builtin::Refresh)
-            .on_press(|s: &mut App, _| reload_all(s))
+            .on_press(|s: &mut App, _| {
+                s.ask_refresh(Pane::Organizer);
+                reload_all(s);
+            })
             .build(cx)
             .tooltip("Reload Organizer"),
     ]
