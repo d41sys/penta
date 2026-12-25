@@ -567,7 +567,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         ),
         cmd(
             "storage",
-            "Purge captured traffic and garbage-collect unreferenced BLAKE3 blobs.",
+            "Purge captured traffic, garbage-collect unreferenced blobs, back up, restore and salvage the database.",
             true,
             true,
             false,

@@ -17,7 +17,6 @@ use proxy::{
 
 use crate::host::Host;
 
-const CONNECTION_LIMIT: usize = 500;
 const FRAME_LIMIT: usize = 500;
 const SECURITY_FRAME_LIMIT: usize = 200;
 
@@ -125,7 +124,7 @@ impl Host {
     ) -> impl Future<Output = Result<Vec<WsConnectionRecord>, String>> + Send + 'static {
         let store = self.store.clone();
         async move {
-            tokio::task::spawn_blocking(move || store.list_ws_connections(CONNECTION_LIMIT))
+            tokio::task::spawn_blocking(move || store.all_ws_connections())
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())

@@ -493,7 +493,7 @@ pub(crate) fn record_ws_notice(
         direction: direction.to_string(),
         opcode: WS_NOTICE_OPCODE.to_string(),
         payload_preview: text.chars().take(240).collect(),
-        payload_blob_hash: put_ws_payload(blobs, bus, direction, text.as_bytes(), &pin),
+        payload_blob_hash: put_ws_payload(store, blobs, bus, direction, text.as_bytes(), &pin),
         connection_id: owner.connection_id,
         payload_len: i64::try_from(text.len()).ok(),
         compressed_len: None,
@@ -504,6 +504,7 @@ pub(crate) fn record_ws_notice(
 /// Store a frame's payload; `None` when it is empty or could not be stored. The frame is then
 /// listed with its preview, and the log says why it has no payload.
 fn put_ws_payload(
+    store: &WorkspaceStore,
     blobs: &BlobStore,
     bus: &EventBus,
     direction: &str,
@@ -513,8 +514,9 @@ fn put_ws_payload(
     if payload.is_empty() {
         return None;
     }
-    blobs
-        .put(payload, pin)
+    let written = blobs.put(payload, pin);
+    store.note_body_write(written.as_ref().err());
+    written
         .map_err(|err| {
             bus.publish(
                 Actor::System,
@@ -553,7 +555,7 @@ pub fn record_ws_frame(
     let preview: String = String::from_utf8_lossy(payload).chars().take(240).collect();
     // Pinned from writing the payload until the row names it (see `domain::blobs::pin`).
     let blob_pin = domain::blobs::pin();
-    let blob_hash = put_ws_payload(blobs, bus, direction.as_str(), payload, &blob_pin);
+    let blob_hash = put_ws_payload(store, blobs, bus, direction.as_str(), payload, &blob_pin);
     let label = opcode_label(opcode);
     let payload_len = compressed.map_or(payload.len(), |c| c.inflated);
     let rec = WebSocketFrameRecord {

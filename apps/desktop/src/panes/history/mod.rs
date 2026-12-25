@@ -13,6 +13,7 @@ pub mod detail;
 mod filter;
 mod filter_panel;
 mod grid;
+mod har_export;
 pub(crate) mod host;
 mod import;
 mod toolbar;
@@ -31,6 +32,7 @@ use weft::{Act, Cx, El, col};
 pub use filter::tool_name;
 use filter::{FilterPreset, HistoryFilter, SavedExpression};
 use grid::{GridRow, Rows};
+use har_export::HarRows;
 pub use host::HistoryDetail;
 pub use import::on_file_choice;
 

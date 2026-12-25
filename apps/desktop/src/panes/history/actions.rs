@@ -6,7 +6,7 @@ use weft::kit::{MenuOption, Tone};
 use weft::{Act, ContextEvent, Cx};
 
 use super::filter::{self, FilterPreset, SavedExpression};
-use super::{Log, NoteEdit, grid, reload};
+use super::{HarRows, Log, NoteEdit, grid, reload};
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{self, MenuKind, Message, Part};
@@ -314,9 +314,16 @@ pub fn ask_delete(app: &mut App, log: Log, ids: Vec<i64>) {
 pub fn delete(app: &mut App, log: Log, ids: Vec<i64>) {
     let Some(host) = app.host.clone() else { return };
     log.of_mut(app).confirm_delete.clear();
+    // One exchange goes without a confirmation, so the result says what backups keep.
+    let unasked = ids.len() == 1;
     app.spawn(host.delete_traffic(ids), move |app, _, result| {
         match result {
-            Ok(gone) => report_deletion(app, &gone, "exchange", "exchanges"),
+            Ok(gone) => {
+                report_deletion(app, &gone, "exchange", "exchanges");
+                if unasked && gone.deleted > 0 {
+                    app.toast(Tone::Neutral, app.text("settings.backups.keep_note"));
+                }
+            }
             Err(e) => app.toast(Tone::Danger, format!("Could not delete: {e}")),
         }
         log.of_mut(app).detail = None;
@@ -454,19 +461,46 @@ pub fn close_note(app: &mut App, act: &mut Act, log: Log, save: bool) {
     patch(app, log, vec![edit.id], p);
 }
 
-/// HAR: the chosen rows when more than one is chosen, else the newest 500 (React's export).
+/// HAR: the chosen rows when more than one is chosen, else every one the filter matches.
 pub fn export_har(app: &mut App, log: Log) {
     let Some(host) = app.host.clone() else { return };
-    let chosen = log.of_mut(app).chosen();
-    let ids = (chosen.len() > 1).then_some(chosen);
-    app.spawn(host.export_har(ids), move |app, act, result| match result {
-        Ok(har) => {
-            let bytes = har.len();
-            act.copy(har);
-            app.toast(
-                Tone::Neutral,
-                format!("Copied HAR 1.2 ({bytes} bytes) to clipboard."),
-            );
+    let h = log.of_mut(app);
+    let chosen = h.chosen();
+    let rows = if chosen.len() > 1 {
+        HarRows::Chosen(chosen)
+    } else {
+        HarRows::Matching {
+            filter: Box::new(h.query()),
+            in_scope_only: h.filter.in_scope_only,
+            sort: h.sort,
+        }
+    };
+    app.spawn(host.export_har(rows), |app, _, result| match result {
+        Ok(saved) => {
+            let mut words = format!("Saved {} exchange(s) to {}.", saved.entries, saved.path);
+            let mut tone = Tone::Success;
+            if saved.unreadable_bodies > 0 {
+                tone = Tone::Warning;
+                words = format!(
+                    "{words} {} bodies could not be read; the file says which.",
+                    saved.unreadable_bodies
+                );
+            }
+            if saved.missing > 0 {
+                tone = Tone::Warning;
+                words = format!(
+                    "{words} {} exchanges were deleted meanwhile and are not in the file.",
+                    saved.missing
+                );
+            }
+            if saved.unread > 0 {
+                tone = Tone::Warning;
+                words = format!(
+                    "{words} {} could not be searched and are not in it.",
+                    saved.unread
+                );
+            }
+            app.toast(tone, words);
         }
         Err(e) => app.toast(Tone::Danger, format!("HAR export failed: {e}")),
     });

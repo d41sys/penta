@@ -1,5 +1,9 @@
 //! W3C HAR 1.2 export for captured HTTP traffic exchanges (import is [`crate::import`]).
 
+use std::fs;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -7,10 +11,14 @@ use serde_json::{Value, json};
 use crate::blobs::BlobStore;
 use crate::export::ExportRedactor;
 use crate::headers::HeaderList;
-use crate::store::TrafficRecord;
+use crate::store::{StoreError, TrafficRecord, WorkspaceStore};
 
 /// The HAR `comment` of a message whose body was left out of a redacted export.
 const BODY_LEFT_OUT: &str = "Body left out: it is compressed in a way Penta cannot unpack, so it was not checked for secrets.";
+
+/// The HAR `comment` of a message whose stored body is not there to be read.
+const BODY_UNREADABLE: &str =
+    "Body could not be read from the workspace, so it is not in this file.";
 
 /// Export recorded traffic exchanges (and optional BLAKE3 request/response bodies) into HAR 1.2 JSON.
 #[must_use]
@@ -31,22 +39,30 @@ fn build_har(
             let req_headers = json_map_to_har_headers(&rec.request_headers_json);
             let resp_headers = json_map_to_har_headers(&rec.response_headers_json);
 
-            let req_bytes = rec
-                .request_blob_hash
-                .as_deref()
-                .and_then(|h| blobs.and_then(|b| b.get(h).ok()))
-                .unwrap_or_default();
-            let req_read = read(&rec.request_headers_json, req_bytes);
-            let req_left_out = req_read.is_none();
-            let req_bytes = req_read.unwrap_or_default();
-            let resp_bytes = rec
-                .response_blob_hash
-                .as_deref()
-                .and_then(|h| blobs.and_then(|b| b.get(h).ok()))
-                .unwrap_or_default();
-            let resp_read = read(&rec.response_headers_json, resp_bytes);
-            let resp_left_out = resp_read.is_none();
-            let resp_bytes = resp_read.unwrap_or_default();
+            // The body, or the comment that says why the entry does not have it.
+            let body = |hash: Option<&str>, headers: &str, lost: bool| {
+                let stored = match hash {
+                    Some(hash) => blobs.and_then(|b| b.get(hash).ok()),
+                    None => (!lost).then(Vec::new),
+                };
+                match stored {
+                    Some(bytes) => match read(headers, bytes) {
+                        Some(bytes) => (bytes, None),
+                        None => (Vec::new(), Some(BODY_LEFT_OUT)),
+                    },
+                    None => (Vec::new(), Some(BODY_UNREADABLE)),
+                }
+            };
+            let (req_bytes, req_comment) = body(
+                rec.request_blob_hash.as_deref(),
+                &rec.request_headers_json,
+                rec.request_body_missing,
+            );
+            let (resp_bytes, resp_comment) = body(
+                rec.response_blob_hash.as_deref(),
+                &rec.response_headers_json,
+                false,
+            );
 
             let (resp_text, resp_encoding) = match String::from_utf8(resp_bytes.clone()) {
                 Ok(text) => (text, None),
@@ -84,8 +100,10 @@ fn build_har(
             {
                 obj.insert("encoding".to_string(), json!(enc));
             }
-            if resp_left_out && let Some(obj) = content.as_object_mut() {
-                obj.insert("comment".to_string(), json!(BODY_LEFT_OUT));
+            if let Some(comment) = resp_comment
+                && let Some(obj) = content.as_object_mut()
+            {
+                obj.insert("comment".to_string(), json!(comment));
             }
 
             let http_version = if rec.http_version.is_empty() {
@@ -108,8 +126,10 @@ fn build_har(
             {
                 obj.insert("postData".to_string(), req_post);
             }
-            if req_left_out && let Some(obj) = request_obj.as_object_mut() {
-                obj.insert("comment".to_string(), json!(BODY_LEFT_OUT));
+            if let Some(comment) = req_comment
+                && let Some(obj) = request_obj.as_object_mut()
+            {
+                obj.insert("comment".to_string(), json!(comment));
             }
 
             json!({
@@ -144,6 +164,98 @@ fn build_har(
             "entries": entries,
         }
     })
+}
+
+/// What [`write_traffic_har`] wrote.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HarWritten {
+    pub entries: usize,
+    /// Stored bodies that could not be read; their messages say so in a `comment`.
+    pub unreadable_bodies: usize,
+    /// Exchanges deleted between being chosen and being written, so not in the file.
+    pub missing: usize,
+}
+
+/// Write a HAR 1.2 of the exchanges `ids`, in that order, to `out`, holding one at a time, so
+/// that any number fits. `document` makes the HAR of one exchange ([`export_traffic_har`] or
+/// [`export_traffic_har_redacted`]); its entry is the one written. An exchange deleted meanwhile
+/// is not written.
+///
+/// # Errors
+/// The store cannot be read or `out` cannot be written.
+pub fn write_traffic_har(
+    store: &WorkspaceStore,
+    ids: &[i64],
+    out: &mut dyn Write,
+    mut document: impl FnMut(&TrafficRecord) -> Value,
+) -> Result<HarWritten, StoreError> {
+    write!(
+        out,
+        r#"{{"log":{{"version":"1.2","creator":{{"name":"Penta","version":"{}"}},"entries":["#,
+        env!("CARGO_PKG_VERSION")
+    )?;
+    let mut written = HarWritten::default();
+    for &id in ids {
+        let Some(record) = store.get_traffic_by_id(id)? else {
+            written.missing += 1;
+            continue;
+        };
+        out.write_all(if written.entries == 0 { b"\n" } else { b",\n" })?;
+        let har = document(&record);
+        let entry = &har["log"]["entries"][0];
+        written.unreadable_bodies += [&entry["request"], &entry["response"]["content"]]
+            .iter()
+            .filter(|m| m["comment"] == BODY_UNREADABLE)
+            .count();
+        serde_json::to_writer(&mut *out, entry)?;
+        written.entries += 1;
+    }
+    out.write_all(b"\n]}}\n")?;
+    out.flush()?;
+    Ok(written)
+}
+
+/// [`write_traffic_har`] into the file `path`, readable only by its owner. The file appears
+/// only once whole: a failure leaves what was at `path` as it was.
+///
+/// # Errors
+/// As [`write_traffic_har`]; `path` is a symlink.
+pub fn save_traffic_har(
+    store: &WorkspaceStore,
+    ids: &[i64],
+    path: &Path,
+    document: impl FnMut(&TrafficRecord) -> Value,
+) -> Result<HarWritten, StoreError> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(StoreError::InvalidInput(format!(
+            "refusing to write through the symlink '{}'",
+            path.display()
+        )));
+    }
+    let mut partial = path.as_os_str().to_os_string();
+    partial.push(format!(".partial-{}", std::process::id()));
+    let partial = PathBuf::from(partial);
+    let _ = fs::remove_file(&partial);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&partial)
+        .map_err(StoreError::from)
+        .and_then(|file| {
+            let mut out = BufWriter::new(file);
+            let written = write_traffic_har(store, ids, &mut out, document)?;
+            fs::rename(&partial, path)?;
+            Ok(written)
+        });
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written
 }
 
 /// Export recorded traffic exchanges into HAR 1.2 JSON and pass every URL, header, request body,

@@ -40,7 +40,6 @@ const MAX_IDENTIFIERS: usize = 500;
 const MAX_GENERATE_PER_CALL: usize = 100;
 const MAX_INTERACTIONS: usize = 1_000;
 const INTERACTION_LIMIT: usize = 500;
-const HIT_COUNT_WINDOW: usize = 10_000;
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -155,6 +154,8 @@ pub struct CollaboratorSnapshot {
     pub status: CollaboratorStatus,
     pub identifiers: Vec<CollaboratorIdentifierRow>,
     pub interactions: Vec<CollaboratorInteraction>,
+    /// Interactions before the listed ones, which are the newest.
+    pub older: usize,
     /// The comments of the interactions that have one, by callback id.
     pub comments: BTreeMap<i64, String>,
 }
@@ -544,12 +545,11 @@ fn build_snapshot(
 ) -> Result<CollaboratorSnapshot, String> {
     let status = status_of(store, on);
     let generated: Vec<GeneratedIdentifier> = load_json(store, IDENTIFIERS_KV);
-    let callbacks = store
-        .list_oast_callbacks(HIT_COUNT_WINDOW)
-        .map_err(|e| e.to_string())?;
+    let callbacks = store.all_oast_callbacks().map_err(|e| e.to_string())?;
     let mut hits: HashMap<&str, (usize, i64)> = HashMap::new();
     let mut interactions = Vec::new();
     let shown = limit.clamp(1, MAX_INTERACTIONS);
+    let mut older = 0;
     for record in callbacks {
         let matched =
             attribute_oast_callback(&record, generated.iter().map(|g| g.identifier.as_str()));
@@ -558,7 +558,11 @@ fn build_snapshot(
             entry.0 += 1;
             entry.1 = entry.1.max(record.timestamp_ms);
         }
-        if record.id > status.settings.cleared_through_id && interactions.len() < shown {
+        if record.id > status.settings.cleared_through_id {
+            if interactions.len() >= shown {
+                older += 1;
+                continue;
+            }
             interactions.push(CollaboratorInteraction {
                 matched_identifier: matched.map(str::to_string),
                 smtp: SmtpConversation::of(&record),
@@ -588,6 +592,7 @@ fn build_snapshot(
         status,
         identifiers,
         interactions,
+        older,
         comments,
     })
 }
@@ -1696,7 +1701,10 @@ fn toolbar(app: &App, cx: &Cx, width: f32, shown: usize, total: usize) -> El<App
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.collaborator;
-    let count = if shown == total {
+    let older = s.snapshot.as_ref().map_or(0, |sn| sn.older);
+    let count = if older > 0 {
+        format!("showing {shown} of {}", total + older)
+    } else if shown == total {
         ui::count_label(total, "interaction", "interactions")
     } else {
         format!("{shown} of {total}")

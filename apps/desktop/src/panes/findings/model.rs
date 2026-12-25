@@ -1071,7 +1071,7 @@ pub fn promote_passive_alert_in_store(
     store: &WorkspaceStore,
     alert_id: i64,
 ) -> Result<(FindingRecord, bool), String> {
-    let alerts = store.list_passive_alerts(500).map_err(|e| e.to_string())?;
+    let alerts = store.all_passive_alerts().map_err(|e| e.to_string())?;
     let alert = alerts
         .into_iter()
         .find(|a| a.id == alert_id)
@@ -1260,7 +1260,7 @@ pub fn render_redacted_export(
                 .list_coverage_entries()
                 .map_err(|e| format!("list coverage entries: {e}"))?;
             let passive = store
-                .list_passive_alerts(500)
+                .all_passive_alerts()
                 .map_err(|e| format!("list passive alerts: {e}"))?;
             let (name, in_name) = redactor.redact(workspace_name);
             secrets_redacted += in_name;

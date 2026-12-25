@@ -1147,8 +1147,8 @@ async fn forward_http_exchange(
         frame_request(&mut headers, &method_str, req_bytes.len(), parts.version);
         headers
     });
-    if record_this {
-        in_flight.begin(
+    if record_this
+        && let Err(why) = in_flight.begin(
             &state,
             &ExchangeStart {
                 scheme: scheme_str,
@@ -1160,7 +1160,9 @@ async fn forward_http_exchange(
                 tool: traffic_tool,
                 http_version: client_http_version,
             },
-        );
+        )
+    {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
     }
 
     // 2a. Request-phase interactive intercept breakpoint (never for Penta's own crawler, nor
@@ -1220,6 +1222,11 @@ async fn forward_http_exchange(
                 match intercept::decode_body_b64(&b64) {
                     Ok(bytes) => req_bytes = bytes,
                     Err(err) => return error_response(StatusCode::BAD_REQUEST, &err),
+                }
+                if let Err(why) = in_flight.edited_body(&Bytes::copy_from_slice(&req_bytes)) {
+                    return in_flight
+                        .fail_with_response(error_response(StatusCode::SERVICE_UNAVAILABLE, &why))
+                        .await;
                 }
             }
             if let Err(err) = egress::validate_request_target_path(&path_and_query) {
@@ -1933,8 +1940,45 @@ async fn complete_ws_tunnel<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let ws_scheme = if scheme == TrafficScheme::Https {
+        "wss"
+    } else {
+        "ws"
+    };
+    let ws_url = format!("{ws_scheme}://{host_port}{path_and_query}");
+    // Same rule as plain HTTP: when out-of-scope traffic passes through unrecorded, path and
+    // protocol scope rules decide whether this connection and its frames are recorded.
+    let in_scope = |judge: fn(&ScopePolicy, &str) -> bool| {
+        let policy = state.scope_snapshot();
+        judge(&policy, &ws_url)
+            && asked.all_urls(ws_scheme, path_and_query, |url| judge(&policy, url))
+    };
+    let record_this = !state.passthrough_out_of_scope || in_scope(ScopePolicy::url_in_scope);
+    let mut pending = InFlightSlot::default();
+    if record_this
+        && let Err(why) = pending.begin(
+            &state,
+            &ExchangeStart {
+                scheme: scheme.as_http_str().unwrap_or("http"),
+                host_port,
+                method: "GET",
+                path_and_query,
+                headers: &req_headers,
+                body: &[],
+                tool: TrafficTool::Proxy,
+                http_version: "HTTP/1.1",
+            },
+        )
+    {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
+    }
     if upstream.write_all(raw_handshake.as_bytes()).await.is_err() {
-        return error_response(StatusCode::BAD_GATEWAY, "websocket handshake write failed");
+        return pending
+            .fail_with_response(error_response(
+                StatusCode::BAD_GATEWAY,
+                "websocket handshake write failed",
+            ))
+            .await;
     }
 
     let mut header_buf = Vec::new();
@@ -1942,7 +1986,12 @@ where
     let header_end = loop {
         match upstream.read(&mut tmp).await {
             Ok(0) | Err(_) => {
-                return error_response(StatusCode::BAD_GATEWAY, "websocket handshake EOF");
+                return pending
+                    .fail_with_response(error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "websocket handshake EOF",
+                    ))
+                    .await;
             }
             Ok(n) => {
                 header_buf.extend_from_slice(&tmp[..n]);
@@ -1950,7 +1999,12 @@ where
                     break pos + 4;
                 }
                 if header_buf.len() > 32 * 1024 {
-                    return error_response(StatusCode::BAD_GATEWAY, "websocket header too large");
+                    return pending
+                        .fail_with_response(error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "websocket header too large",
+                        ))
+                        .await;
                 }
             }
         }
@@ -1982,49 +2036,44 @@ where
         resp_headers.get("retry-after"),
     );
 
-    let ws_scheme = if scheme == TrafficScheme::Https {
-        "wss"
-    } else {
-        "ws"
-    };
-    let ws_url = format!("{ws_scheme}://{host_port}{path_and_query}");
-    // Same rule as plain HTTP: when out-of-scope traffic passes through unrecorded, path and
-    // protocol scope rules decide whether this connection and its frames are recorded.
-    let in_scope = |judge: fn(&ScopePolicy, &str) -> bool| {
-        let policy = state.scope_snapshot();
-        judge(&policy, &ws_url)
-            && asked.all_urls(ws_scheme, path_and_query, |url| judge(&policy, url))
-    };
-    let record_this = !state.passthrough_out_of_scope || in_scope(ScopePolicy::url_in_scope);
-    let traffic_id = if record_this {
-        state
-            .store
-            .record_traffic_with_fts(
-                &TrafficRecord {
-                    request_body_missing: false,
-                    id: 0,
-                    timestamp_ms: now_ms(),
-                    method: "GET".to_string(),
-                    host: host_port.to_string(),
-                    path: path_and_query.to_string(),
-                    status_code: status_num,
-                    request_blob_hash: None,
-                    response_blob_hash: None,
-                    request_headers_json: req_headers.to_json(),
-                    response_headers_json: resp_headers.to_json(),
-                    scheme,
-                    tool: TrafficTool::Proxy,
-                    http_version: "HTTP/1.1".to_string(),
-                    state: TrafficState::Complete,
-                    state_reason: String::new(),
-                },
-                "",
-                "websocket-upgrade",
-            )
-            .ok()
-    } else {
-        None
-    };
+    let traffic_id = pending.take().and_then(|row| {
+        let record = TrafficRecord {
+            request_body_missing: false,
+            id: 0,
+            timestamp_ms: now_ms(),
+            method: "GET".to_string(),
+            host: host_port.to_string(),
+            path: path_and_query.to_string(),
+            status_code: status_num,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: req_headers.to_json(),
+            response_headers_json: resp_headers.to_json(),
+            scheme,
+            tool: TrafficTool::Proxy,
+            http_version: "HTTP/1.1".to_string(),
+            state: TrafficState::Complete,
+            state_reason: String::new(),
+        };
+        match row.complete(&record, "", "websocket-upgrade", 0) {
+            in_flight::Completion::Recorded(id) => {
+                state.bus.publish_with_payload(
+                    Actor::System,
+                    EventKind::TrafficExchangeCaptured,
+                    format!("GET {host_port}{path_and_query} -> {status_num}"),
+                    json!({
+                        "traffic_id": id,
+                        "method": "GET",
+                        "host": host_port,
+                        "path": path_and_query,
+                        "status": status_num,
+                    }),
+                );
+                Some(id)
+            }
+            in_flight::Completion::Gone | in_flight::Completion::Failed => None,
+        }
+    });
     if let (Some(id), Some(err)) = (traffic_id, cert_error.as_deref()) {
         note_unverified_tls(&state.store, id, err);
     }
@@ -2445,7 +2494,9 @@ fn maybe_store_blob(
             limit: state.config.max_body_bytes,
         });
     }
-    state.blobs.put(data, pin).map(Some)
+    let written = state.blobs.put(data, pin);
+    state.store.note_body_write(written.as_ref().err());
+    written.map(Some)
 }
 
 /// Every header line as hyper received it: one pair per entry, in iteration order (insertion

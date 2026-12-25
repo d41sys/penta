@@ -30,14 +30,22 @@ mod traffic_filter;
 mod traffic_query;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    CUT_BODY_REASON, MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult,
+    CUT_BODY_REASON, MimeClass, SiteExchange, TrafficPage, TrafficQueryFilter, TrafficQueryResult,
     TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
 };
+mod backup;
+pub use backup::{
+    BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
+    PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
+    restore_backup, salvage_workspace, workspace_database,
+};
 mod organizer;
+mod recording;
 pub use organizer::{
     NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
     OrganizerItem, OrganizerStatus,
 };
+pub use recording::{LOW_DISK_BYTES, RecordingNotice, RecordingStatus, RecordingWatch};
 mod code_review;
 mod finding_priority;
 mod imports;
@@ -796,15 +804,121 @@ const BLOB_REFERENCES: [(&str, &str); 8] = [
     ("finding_attachments", "blob_hash"),
 ];
 
+/// The number a migration's name starts with: the schema it brings a database to.
+fn schema_number(name: &str) -> u32 {
+    name.split('_')
+        .next()
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Refuse a database that a newer Penta migrated, before anything is written to it: this
+/// build does not know what the newer schema expects of its writers.
+pub(crate) fn refuse_newer_schema(conn: &Connection) -> Result<(), StoreError> {
+    // Damage in the pages that hold the schema shows here first.
+    let damaged = |err: rusqlite::Error| match err.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseCorrupt) => StoreError::Damaged(err.to_string()),
+        _ => StoreError::Sqlite(err),
+    };
+    let ledger: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(damaged)?;
+    if !ledger {
+        return Ok(());
+    }
+    let mut applied = conn
+        .prepare("SELECT name FROM schema_migrations")
+        .map_err(damaged)?;
+    let newest = applied
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(damaged)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(damaged)?
+        .into_iter()
+        .filter(|name| !MIGRATIONS.iter().any(|(known, _)| known == name))
+        .map(|name| schema_number(&name))
+        .max();
+    match newest {
+        None => Ok(()),
+        Some(found) => Err(StoreError::NewerSchema {
+            found,
+            supported: MIGRATIONS.last().map_or(0, |(name, _)| schema_number(name)),
+            app: env!("CARGO_PKG_VERSION"),
+        }),
+    }
+}
+
 /// Refuse a database whose pages or write-ahead log do not add up (`PRAGMA quick_check`).
+/// A check that could not run, because the database is busy or the disk failed, says nothing
+/// about damage.
 fn check_integrity(conn: &Connection) -> Result<(), StoreError> {
     let verdict: String = conn
         .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
-        .map_err(|e| StoreError::Damaged(e.to_string()))?;
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+                StoreError::Damaged(e.to_string())
+            }
+            _ => StoreError::Sqlite(e),
+        })?;
     if verdict.eq_ignore_ascii_case("ok") {
         Ok(())
     } else {
         Err(StoreError::Damaged(verdict))
+    }
+}
+
+/// Apply the migrations `wanted` that `conn` lacks, in order.
+fn migrate(conn: &mut Connection, wanted: impl Fn(&str) -> bool) -> Result<(), StoreError> {
+    conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+    for &(name, sql) in MIGRATIONS {
+        if !wanted(name) {
+            continue;
+        }
+        // 0017 rewrites rows in the transaction that records it, so a crash can never
+        // leave it marked applied with rows still in the legacy form.
+        let applied = if name == MIGRATION_0017_NAME {
+            apply_migration_with(conn, name, sql, convert_legacy_header_rows)?
+        } else {
+            apply_migration(conn, name, sql)?
+        };
+        if applied && name == traffic_query::MIGRATION_0012_NAME {
+            traffic_query::backfill_traffic_metadata(conn)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether an existing database lacks a migration this build would apply to it.
+fn upgrade_pending(conn: &Connection) -> Result<bool, StoreError> {
+    let ledger: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+         WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !ledger {
+        return Ok(false);
+    }
+    let mut applied = conn.prepare("SELECT 1 FROM schema_migrations WHERE name = ?1")?;
+    for (name, _) in MIGRATIONS {
+        if !applied.exists([name])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn with_damage_advice(error: StoreError, path: &Path) -> StoreError {
+    match error {
+        StoreError::Damaged(what) => {
+            StoreError::Damaged(format!("{what}. {}", backup::damage_advice(path)))
+        }
+        other => other,
     }
 }
 
@@ -901,12 +1015,24 @@ pub enum StoreError {
     #[error("invalid hypothesis transition: {0}")]
     InvalidHypothesisTransition(String),
     #[error(
-        "workspace database failed its integrity check: {0}. Restore the workspace from an \
-         archive, or run `penta doctor` for details"
+        "workspace database failed its integrity check: {0}. Restore the workspace from a \
+         backup or an archive, or run `penta doctor` for details"
     )]
     Damaged(String),
     #[error("workspace database needs an upgrade: open it once with a command that writes")]
     NeedsUpgrade,
+    #[error("backup: {0}")]
+    Backup(String),
+    #[error(
+        "this workspace was written by a newer Penta: it has database schema {found}, and this \
+         Penta ({app}) knows schemas up to {supported}. Nothing was changed. Open it with a \
+         newer Penta, or restore a backup made before it was upgraded"
+    )]
+    NewerSchema {
+        found: u32,
+        supported: u32,
+        app: &'static str,
+    },
     #[error(
         "proof manifest {hash} cannot be read, so the blobs it names are unknown and nothing was \
          removed: {source}. Restore that file under blobs/ from a workspace archive, or delete \
@@ -917,6 +1043,21 @@ pub enum StoreError {
         finding: String,
         source: crate::blobs::BlobError,
     },
+}
+
+impl StoreError {
+    /// Another connection held the database for longer than a write waits for it.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1219,6 +1360,11 @@ pub struct WorkspaceStore {
     body_reader: Option<BodyReader>,
     /// What reading bodies answered, by query and exchange.
     body_verdicts: BodyVerdicts,
+    /// Shared by every clone: what recording has lost.
+    health: Arc<recording::Health>,
+    purge_notice: Arc<std::sync::Mutex<Option<PurgedBackups>>>,
+    /// Why the last backup found the database damaged.
+    damage: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
@@ -1246,10 +1392,14 @@ impl WorkspaceStore {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        // Opening would create an empty database where the restored one belongs.
+        crate::archive::refuse_interrupted_restore(path)?;
         #[cfg(unix)]
         ensure_private_db_file(path)?;
         let conn = Connection::open(path)?;
-        let store = Self::configure_and_migrate(conn)?;
+        let mut store = Self::configure_and_migrate(conn, Some(path))
+            .map_err(|e| with_damage_advice(e, path))?;
+        store.health = Arc::new(recording::Health::in_dir(path.parent()));
         #[cfg(unix)]
         restrict_db_file_permissions(path)?;
         Ok(store)
@@ -1261,8 +1411,9 @@ impl WorkspaceStore {
     /// # Errors
     /// [`StoreError::NeedsUpgrade`] when a migration is missing.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let conn = Self::read_only_connection(path)?;
-        check_integrity(&conn)?;
+        let conn = Self::read_only_connection(path.as_ref())?;
+        check_integrity(&conn).map_err(|e| with_damage_advice(e, path.as_ref()))?;
+        refuse_newer_schema(&conn)?;
         {
             let mut applied = conn.prepare("SELECT 1 FROM schema_migrations WHERE name = ?1")?;
             for (name, _) in MIGRATIONS {
@@ -1275,6 +1426,9 @@ impl WorkspaceStore {
             conn: Arc::new(Mutex::new(conn)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            health: Arc::default(),
+            purge_notice: Arc::default(),
+            damage: Arc::default(),
         })
     }
 
@@ -1285,6 +1439,9 @@ impl WorkspaceStore {
             conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            health: Arc::default(),
+            purge_notice: Arc::default(),
+            damage: Arc::default(),
         }
         .get_kv(key)
     }
@@ -1295,21 +1452,50 @@ impl WorkspaceStore {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        refuse_newer_schema(&conn)?;
         Ok(conn)
+    }
+
+    /// A new database at `path` with only the migrations in `only` (all, when `None`), for
+    /// salvage to copy rows of that schema into.
+    fn create_with_migrations(path: &Path, only: Option<&[String]>) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        ensure_private_db_file(path)?;
+        let mut conn = Connection::open(path)?;
+        migrate(&mut conn, |name| {
+            only.is_none_or(|only| only.iter().any(|n| n == name))
+        })
+    }
+
+    /// Run the migrations `path` lacks, without the copy made before an upgrade: for a
+    /// database that salvage has just written.
+    fn open_upgrading(path: &Path) -> Result<Self, StoreError> {
+        Self::configure_and_migrate(Connection::open(path)?, None)
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::configure_and_migrate(conn)
+        Self::configure_and_migrate(conn, None)
     }
 
-    fn configure_and_migrate(mut conn: Connection) -> Result<Self, StoreError> {
+    /// `file` is the database on disk, backed up before an upgrade of its schema.
+    fn configure_and_migrate(
+        mut conn: Connection,
+        file: Option<&Path>,
+    ) -> Result<Self, StoreError> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Before the first statement that writes, `journal_mode` included.
+        refuse_newer_schema(&conn)?;
+        let upgrading = file.is_some() && upgrade_pending(&conn)?;
+        if upgrading && let Some(file) = file {
+            check_integrity(&conn)?;
+            backup::before_upgrade(&conn, file)?;
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA secure_delete = ON;",
         )
         // Damage in the pages that hold the schema shows here, before the check below.
         .map_err(|err| match err.sqlite_error_code() {
@@ -1318,24 +1504,18 @@ impl WorkspaceStore {
         })?;
         check_integrity(&conn)?;
 
-        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
-        for &(name, sql) in MIGRATIONS {
-            // 0017 rewrites rows in the transaction that records it, so a crash can never
-            // leave it marked applied with rows still in the legacy form.
-            let applied = if name == MIGRATION_0017_NAME {
-                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?
-            } else {
-                apply_migration(&mut conn, name, sql)?
-            };
-            if applied && name == traffic_query::MIGRATION_0012_NAME {
-                traffic_query::backfill_traffic_metadata(&mut conn)?;
-            }
+        migrate(&mut conn, |_| true)?;
+        if let Some(file) = file {
+            backup::after_upgrade(file)?;
         }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
+            health: Arc::default(),
+            purge_notice: Arc::default(),
+            damage: Arc::default(),
         })
     }
 
@@ -1545,6 +1725,28 @@ impl WorkspaceStore {
         resp_body_text: &str,
         duration_ms: Option<u64>,
     ) -> Result<i64, StoreError> {
+        let written = self.insert_traffic(record, req_body_text, resp_body_text, duration_ms);
+        self.noted(written, recording::Unwritten::Lost)
+    }
+
+    /// Write the row of an exchange nothing has been sent for yet: one that fails means the
+    /// caller refuses the request instead of sending it unrecorded.
+    pub fn begin_traffic(
+        &self,
+        record: &TrafficRecord,
+        req_body_text: &str,
+    ) -> Result<i64, StoreError> {
+        let written = self.insert_traffic(record, req_body_text, "", None);
+        self.noted(written, recording::Unwritten::Refused)
+    }
+
+    fn insert_traffic(
+        &self,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<i64, StoreError> {
         let mut conn = self
             .conn
             .lock()
@@ -1561,6 +1763,46 @@ impl WorkspaceStore {
     ///
     /// Returns `false` when the row is gone or already finished.
     pub fn complete_traffic(
+        &self,
+        id: i64,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let written = self.update_traffic(id, record, req_body_text, resp_body_text, duration_ms);
+        self.noted(written, recording::Unwritten::Lost)
+    }
+
+    /// Name the body a held request will be sent with, before it goes: the pending row then
+    /// holds what reaches the target. The body it replaces is queued for removal.
+    pub fn set_pending_request_body(&self, id: i64, hash: &str) -> Result<(), StoreError> {
+        let written = (|| {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO blob_removal_retries (hash, due_ms)
+                 SELECT request_blob_hash, 0 FROM traffic_exchanges
+                 WHERE id = ?1 AND state = 'pending'
+                   AND request_blob_hash IS NOT NULL AND request_blob_hash IS NOT ?2
+                 ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
+                params![id, hash],
+            )?;
+            tx.execute(
+                "UPDATE traffic_exchanges SET request_blob_hash = ?2, request_body_missing = 0
+                 WHERE id = ?1 AND state = 'pending'",
+                params![id, hash],
+            )?;
+            tx.commit()?;
+            Ok::<_, StoreError>(())
+        })();
+        self.noted(written, recording::Unwritten::Refused)
+    }
+
+    fn update_traffic(
         &self,
         id: i64,
         record: &TrafficRecord,
@@ -1686,6 +1928,17 @@ impl WorkspaceStore {
     }
 
     /// Fetch a single captured traffic exchange by primary key.
+    /// Every exchange's id, newest first.
+    pub fn traffic_ids(&self) -> Result<Vec<i64>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare("SELECT id FROM traffic_exchanges ORDER BY id DESC")?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
     pub fn get_traffic_by_id(&self, id: i64) -> Result<Option<TrafficRecord>, StoreError> {
         let conn = self
             .conn
@@ -3259,11 +3512,20 @@ impl WorkspaceStore {
     }
 
     pub fn list_passive_alerts(&self, limit: usize) -> Result<Vec<PassiveAlertRecord>, StoreError> {
+        self.passive_alerts(clamp_query_limit(limit))
+    }
+
+    /// Every passive alert, newest first: what a report counts and what an alert is looked up in.
+    pub fn all_passive_alerts(&self) -> Result<Vec<PassiveAlertRecord>, StoreError> {
+        // SQLite reads a negative limit as none.
+        self.passive_alerts(-1)
+    }
+
+    fn passive_alerts(&self, lim: i64) -> Result<Vec<PassiveAlertRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, traffic_id, rule_id, severity, title, host, path, evidence, promoted_finding_id, created_at_ms
              FROM passive_alerts ORDER BY id DESC LIMIT ?1",
@@ -3629,11 +3891,20 @@ impl WorkspaceStore {
     }
 
     pub fn list_oast_callbacks(&self, limit: usize) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        self.oast_callbacks(clamp_query_limit(limit))
+    }
+
+    /// Every out-of-band callback, newest first: what hits are counted over.
+    pub fn all_oast_callbacks(&self) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        // SQLite reads a negative limit as none.
+        self.oast_callbacks(-1)
+    }
+
+    fn oast_callbacks(&self, lim: i64) -> Result<Vec<OastCallbackRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms
              FROM oast_callbacks ORDER BY id DESC LIMIT ?1",
@@ -3929,7 +4200,7 @@ impl WorkspaceStore {
         host: &str,
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, |tx| {
+        self.delete_traffic_matching(blobs, true, |tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id)
                  SELECT id FROM traffic_exchanges WHERE host = ?1",
@@ -3947,7 +4218,7 @@ impl WorkspaceStore {
         schemes: &[&str],
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, |tx| {
+        self.delete_traffic_matching(blobs, true, |tx| {
             let mut insert = tx.prepare(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id)
                  SELECT id FROM traffic_exchanges WHERE host = ?1 AND COALESCE(scheme, '') = ?2",
@@ -3964,7 +4235,7 @@ impl WorkspaceStore {
         &self,
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, |tx| {
+        self.delete_traffic_matching(blobs, true, |tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id) SELECT id FROM traffic_exchanges",
                 [],
@@ -3985,7 +4256,7 @@ impl WorkspaceStore {
         ids: &[i64],
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, |tx| {
+        self.delete_traffic_matching(blobs, false, |tx| {
             let mut insert =
                 tx.prepare("INSERT OR IGNORE INTO temp.doomed_traffic (id) VALUES (?1)")?;
             for id in ids {
@@ -3996,10 +4267,12 @@ impl WorkspaceStore {
     }
 
     /// [`WorkspaceStore::delete_traffic`] of the exchanges `choose` puts in
-    /// `temp.doomed_traffic`.
+    /// `temp.doomed_traffic`. A `purge` replaces the older backups once the rows are gone,
+    /// whether or not their bodies then can be removed.
     fn delete_traffic_matching(
         &self,
         blobs: &crate::blobs::BlobStore,
+        purge: bool,
         choose: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
     ) -> Result<DeletedTraffic, StoreError> {
         let (deleted, kept) = {
@@ -4054,6 +4327,9 @@ impl WorkspaceStore {
             tx.commit()?;
             (deleted, kept)
         };
+        if purge && deleted > 0 {
+            self.purged();
+        }
         let removed = self.finish_blob_removals(blobs)?;
         Ok(DeletedTraffic {
             deleted,
@@ -6280,7 +6556,7 @@ mod retest_tests {
                         (2, 'GET', 'h', '/none', 200, '');",
         )?;
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
 
         let mut verdicts: Vec<_> = store
             .list_finding_retests(Some("F"))?
@@ -6424,7 +6700,7 @@ mod hardening_unit_tests {
         )?;
         let id = conn.last_insert_rowid();
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let Some(row) = store.get_traffic_by_id(id)? else {
             panic!("legacy traffic must survive the migration");
         };
@@ -6466,7 +6742,7 @@ mod hardening_unit_tests {
         )?;
         let bad_id = conn.last_insert_rowid();
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let Some(bad) = store.get_traffic_by_id(bad_id)? else {
             panic!("unparseable legacy row must survive the migration");
         };
@@ -6576,7 +6852,7 @@ mod hardening_unit_tests {
         };
         assert!(referenced_blob_hashes_in(&conn, &blobs)?.is_empty());
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         assert!(store.list_finding_attachments(None)?.is_empty());
         assert_eq!(store.list_findings()?.len(), 1);
         Ok(())
@@ -6607,7 +6883,7 @@ mod hardening_unit_tests {
                  VALUES ('F-old', 1, 'claimed', '', 1);",
         )?;
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         assert_eq!(
             store.list_finding_evidence(Some("F-old"))?[0].poe_level,
             "L1"
@@ -6644,7 +6920,7 @@ mod hardening_unit_tests {
             [],
         )?;
         let id = conn.last_insert_rowid();
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let Some(row) = store.get_traffic_by_id(id)? else {
             panic!("legacy traffic must survive the migration");
         };
@@ -6686,7 +6962,7 @@ mod hardening_unit_tests {
                 rusqlite::params![id, color, note],
             )?;
         }
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let annotations = store.list_traffic_annotations()?;
         let colour = |id: i64| annotations.get(&id).map(|a| a.color.as_str());
         assert_eq!(colour(1), Some("red"));

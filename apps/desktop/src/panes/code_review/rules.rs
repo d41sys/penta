@@ -23,9 +23,23 @@ pub(super) fn extract_and_correlate_routes_action(app: &mut App) {
                 let routes = extract_repo_routes(&repo).map_err(|e| e.to_string())?;
                 let (graph, traffic) = if let Some(store) = store {
                     let graph = store.load_asset_graph().unwrap_or_default();
+                    // All of History: a route is matched however long ago it was called.
                     let traffic = store
-                        .list_traffic(MAX_TRAFFIC_CORRELATE)
-                        .unwrap_or_default();
+                        .list_site_exchanges()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| domain::TrafficRecord {
+                            id: e.id,
+                            timestamp_ms: e.timestamp_ms,
+                            method: e.method,
+                            host: e.host,
+                            path: e.path,
+                            status_code: e.status_code,
+                            scheme: e.scheme,
+                            tool: e.tool,
+                            ..domain::TrafficRecord::default()
+                        })
+                        .collect();
                     (graph, traffic)
                 } else {
                     (domain::AssetGraph::default(), Vec::new())

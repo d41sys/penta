@@ -618,3 +618,39 @@ async fn the_master_switch_keeps_phase_settings_and_releases_everything_held() -
     proxy.shutdown();
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_edited_body_that_cannot_be_recorded_is_not_sent() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (up, mut seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    let blobs = std::env::temp_dir().join(format!(
+        "penta-intercept-flow-{}-{}/blobs",
+        up.port(),
+        std::process::id()
+    ));
+    proxy.intercept.set_enabled(true);
+
+    let client = tokio::spawn(send(proxy.addr, get(up, "/a")));
+    let req = held(&proxy, InterceptPhase::Request).await?;
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o500))?;
+    proxy.intercept.resolve(
+        req.id,
+        InterceptResolution::Modify {
+            method: None,
+            path: None,
+            status_code: None,
+            headers: req.headers.clone(),
+            body_b64: Some("aGVsbG8=".to_string()),
+            intercept_response: false,
+        },
+    )?;
+    let response = tokio::time::timeout(STEP, client).await???;
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700))?;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(seen.try_recv().is_err(), "the request reached the target");
+    Ok(())
+}
