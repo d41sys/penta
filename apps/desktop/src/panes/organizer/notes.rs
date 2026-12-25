@@ -202,7 +202,13 @@ pub(super) fn toggle(app: &App, cx: &Cx, item: &OrganizerItem) -> El<App> {
         label,
         app.organizer.notes.open,
     )
-    .on_change(|app: &mut App, _, on| app.organizer.notes.open = on)
+    .on_change(|app: &mut App, act, on| {
+        app.organizer.notes.open = on;
+        if on {
+            // In a low window the area is under the messages, past the edge of the detail.
+            act.scroll_into_view("organizer-notes");
+        }
+    })
     .build(cx)
 }
 
