@@ -379,10 +379,14 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
     })
     .fold(
         // Its five words do not fit beside "Type" in a narrow composer.
-        if room < OPCODES_W { Size::Compact } else { size },
+        if room < OPCODES_W {
+            Size::Compact
+        } else {
+            size
+        },
         s.opcode_open,
         |app: &mut App, open| {
-        app.websockets.repeater.opcode_open = open;
+            app.websockets.repeater.opcode_open = open;
         },
     )
     .build(cx);
@@ -459,21 +463,20 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
             t.colors.danger,
         ));
     }
-    out = out
-        .child(form::field(
-            cx,
-            "websockets-rep-headers-field",
-            &headers_label,
-            ui::text_area(
-                "websockets-rep-headers",
-                "Handshake headers",
-                s.headers.clone(),
-            )
-            .placeholder("Origin: https://app.example\nCookie: sid=...")
-            .min_height(tk.control_h * 3.0)
-            .on_change(|app: &mut App, _, v| app.websockets.repeater.headers = v)
-            .build(cx),
-        ));
+    out = out.child(form::field(
+        cx,
+        "websockets-rep-headers-field",
+        &headers_label,
+        ui::text_area(
+            "websockets-rep-headers",
+            "Handshake headers",
+            s.headers.clone(),
+        )
+        .placeholder("Origin: https://app.example\nCookie: sid=...")
+        .min_height(tk.control_h * 3.0)
+        .on_change(|app: &mut App, _, v| app.websockets.repeater.headers = v)
+        .build(cx),
+    ));
     if let Some(err) = header_err {
         out = out.child(note(cx, "websockets-rep-hdr-err", err, t.colors.danger));
     }

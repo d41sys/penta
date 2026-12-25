@@ -220,10 +220,24 @@ fn fitting(size: f32, status: &Status, room: f32) -> (String, String) {
     (kept, full)
 }
 
+/// A failed send in one line: a name that does not resolve is told as that, not as the
+/// resolver's record of its query.
+pub fn failed_words(error: &str) -> String {
+    match error
+        .split_once("DNS resolution failed for '")
+        .and_then(|(_, rest)| rest.split_once('\''))
+    {
+        Some((host, _)) => format!("Request failed: could not resolve {host}."),
+        None => format!("Request failed: {error}"),
+    }
+}
+
 /// What a half shows.
 enum Body<'a> {
     /// Words in the well: nothing to show yet.
     Empty(&'a str),
+    /// Why there is nothing to show: the send or the exchange failed.
+    Failed(&'a str),
     Read {
         view: Arc<DetailView>,
         rev: u64,
@@ -279,6 +293,16 @@ impl<'a> Half<'a> {
     /// Nothing to show: `words` in the well (Select an exchange to inspect its request.).
     pub fn empty(words: &'a str) -> Half<'a> {
         Half::new(Body::Empty(words))
+    }
+
+    /// The words of an empty half report a failure, when `yes`: they are drawn as one.
+    pub fn failed(mut self, yes: bool) -> Self {
+        if let Body::Empty(words) = self.body
+            && yes
+        {
+            self.body = Body::Failed(words);
+        }
+        self
     }
 
     /// A side of a laid-out message. `rev` moves whenever `view` is replaced. An empty side (no
@@ -752,6 +776,7 @@ fn side(
         (Some(rendered), true) => rendered,
         _ => match body {
             Body::Empty(words) => view::empty(cx.theme(), &format!("{base}-view"), words),
+            Body::Failed(words) => view::failed(cx.theme(), &format!("{base}-view"), words),
             Body::Read { view, rev } => {
                 lines(cx, &base, (view, which, rev), (mode, state.wrap), marks)
             }

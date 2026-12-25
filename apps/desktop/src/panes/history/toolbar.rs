@@ -174,18 +174,18 @@ pub(super) fn header_tools(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App>
             .count(ui::count_label(total, "exchange", "exchanges"));
     }
     out = out
-            .filter(
-                &log.key("chip-filter"),
-                (h.filter.describe().len() + usize::from(!h.filter.expression.is_empty()))
-                    .saturating_sub(usize::from(!h.filter.search.is_empty())),
-                move |s, on| set_panel(s, log, Panel::Filter, on),
-                filter,
-            )
-            .table_settings(
-                &log.key("chip-columns"),
-                move |s, on| set_panel(s, log, Panel::Columns, on),
-                columns,
-            );
+        .filter(
+            &log.key("chip-filter"),
+            (h.filter.describe().len() + usize::from(!h.filter.expression.is_empty()))
+                .saturating_sub(usize::from(!h.filter.search.is_empty())),
+            move |s, on| set_panel(s, log, Panel::Filter, on),
+            filter,
+        )
+        .table_settings(
+            &log.key("chip-columns"),
+            move |s, on| set_panel(s, log, Panel::Columns, on),
+            columns,
+        );
     if some {
         let none = h.selected().is_none();
         let send = move |s: &mut App, act: &mut Act| {
@@ -201,7 +201,13 @@ pub(super) fn header_tools(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App>
                     .on_press(send),
             );
         } else {
-            out = out.tool(&log.key("to-repeater"), "Send to Repeater", Builtin::Send, none, send);
+            out = out.tool(
+                &log.key("to-repeater"),
+                "Send to Repeater",
+                Builtin::Send,
+                none,
+                send,
+            );
         }
     }
     for e in more_entries(app, log) {

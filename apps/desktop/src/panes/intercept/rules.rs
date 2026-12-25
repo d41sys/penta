@@ -311,6 +311,7 @@ fn select<T: Copy + PartialEq + 'static>(
     set: fn(&mut Draft, T),
 ) -> El<App> {
     ui::select(key, label)
+        .max_w(PANEL_W)
         .options(options.iter().map(|(_, words)| *words))
         .selected(options.iter().position(|(v, _)| *v == value))
         .open(app.intercept.rule_form.open == Some(key))
@@ -323,6 +324,7 @@ fn select<T: Copy + PartialEq + 'static>(
             }
         })
         .build(cx)
+        .w_full()
 }
 
 /// A labelled select of the rule form.
@@ -335,7 +337,7 @@ fn select_field<T: Copy + PartialEq + 'static>(
     set: fn(&mut Draft, T),
 ) -> (form::Width, El<App>) {
     let control = select(app, cx, key, label, (options, value), set);
-    let field = form::field(cx, &format!("{key}-row"), label, control);
+    let field = form::field(cx, &format!("{key}-field"), label, control);
     (form::Width::Medium, field)
 }
 
@@ -366,7 +368,7 @@ fn input_field(
         .on_submit(|s: &mut App, _| submit(s))
         .build(cx)
         .w_full();
-    let field = form::field(cx, &format!("{key}-row"), label, control);
+    let field = form::field(cx, &format!("{key}-field"), label, control);
     (form::Width::Medium, field)
 }
 

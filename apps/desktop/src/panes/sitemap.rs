@@ -12,8 +12,7 @@ use domain::{EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool, W
 use policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
-    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, col, el, icon, list,
-    row,
+    Act, Align, Builtin, ContextEvent, Cursor, Cx, El, Role, TextAlign, col, el, icon, list, row,
 };
 
 use crate::App;
@@ -1650,13 +1649,15 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
 
 // ---- Requests table ----------------------------------------------------------------------
 
-const REQUEST_COLS: [grid::Col<'static>; 6] = [
+const REQUEST_COLS: [grid::Col<'static>; 7] = [
     grid::Col::num("#", 64.0).drops(3),
     grid::Col::text("Method", 72.0).drops(2),
     grid::Col::fill("Path", 120.0),
     grid::Col::num("Status", 68.0).drops(4),
     grid::Col::text("Tool", 84.0).drops(5),
     grid::Col::num("Issues", 60.0).drops(6),
+    // Room at the end, so the last figures stop on the inset every strip keeps.
+    grid::Col::text("", 0.0),
 ];
 
 /// The requests of the chosen branch, newest first, in a part of their own.
@@ -1727,6 +1728,7 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                             grid::data(&ink, r.findings.to_string(), t.colors.danger)
                                 .text_align(TextAlign::End)
                         }),
+                        None,
                     ],
                 )
                 .key(format!("sitemap-req-{id}"))
@@ -2061,11 +2063,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .grow(1.0)
         .h(0.0);
 
-    let mut pane = col()
-        .key("sitemap-pane")
-        .w_full()
-        .h_full()
-        .child(regions);
+    let mut pane = col().key("sitemap-pane").w_full().h_full().child(regions);
     if let Some(Panel::Delete(key)) = &s.panel {
         pane = pane.children(delete_dialog(app, cx, key));
     }

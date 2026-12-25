@@ -249,6 +249,13 @@ impl<S: 'static> RailRow<S> {
             .color(t.colors.text_muted)
             .el()
         });
+        // A child without a chevron keeps the room of its parent's, so its words start one
+        // level right of the parent's.
+        let under = if self.level > 0 && self.open.is_none() && self.lead.is_none() {
+            tk.icon + tk.gap
+        } else {
+            0.0
+        };
         let mut r = row()
             .key(self.key.as_str())
             .role(Role::Row)
@@ -261,7 +268,7 @@ impl<S: 'static> RailRow<S> {
                 top: space::XS,
                 right: space::SM,
                 bottom: space::XS,
-                left: space::SM + LEVEL * f32::from(self.level),
+                left: space::SM + under + LEVEL * f32::from(self.level),
             })
             .gap(tk.gap)
             .align(Align::Center)

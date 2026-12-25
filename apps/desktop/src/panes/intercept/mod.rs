@@ -397,8 +397,7 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         .build(cx)
         .shrink(0.0)
         .children(panel);
-    let mut bar = ui::header_tools("intercept-toolbar")
-        .control(switch, switch_w);
+    let mut bar = ui::header_tools("intercept-toolbar").control(switch, switch_w);
     if compact {
         for (i, label) in modes.into_iter().enumerate() {
             let tab = if i == 1 { Tab::History } else { Tab::Queue };
@@ -511,22 +510,18 @@ fn body(app: &App, cx: &Cx, size: Size) -> El<App> {
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Intercept);
     let size = Size::of(width);
-    col()
-        .key("intercept-pane")
-        .w_full()
-        .h_full()
-        .child(
-            col()
-                .key(match app.intercept.tab {
-                    Tab::Queue => "intercept-body-queue",
-                    Tab::History => "intercept-body-history",
-                })
-                .role(Role::Region)
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(body(app, cx, size)),
-        )
+    col().key("intercept-pane").w_full().h_full().child(
+        col()
+            .key(match app.intercept.tab {
+                Tab::Queue => "intercept-body-queue",
+                Tab::History => "intercept-body-history",
+            })
+            .role(Role::Region)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(body(app, cx, size)),
+    )
 }
 
 #[cfg(test)]

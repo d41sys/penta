@@ -694,7 +694,13 @@ pub(crate) async fn run_task_in_registry(
     if matches!(spec.kind, ScanKind::Crawl | ScanKind::CrawlAndAudit) {
         update_and_emit(&registry, &ui, id, |e| {
             e.summary.state = ScanState::Crawling;
-            e.log("info", format!("Crawling {}", ui::count_label(spec.seeds.len(), "seed URL", "seed URLs")));
+            e.log(
+                "info",
+                format!(
+                    "Crawling {}",
+                    ui::count_label(spec.seeds.len(), "seed URL", "seed URLs")
+                ),
+            );
         });
         let config = CrawlConfig {
             max_depth: spec.crawl.max_depth,

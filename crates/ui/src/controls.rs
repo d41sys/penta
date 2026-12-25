@@ -355,7 +355,11 @@ impl<S: 'static> Select<S> {
             .child(
                 kit.build(cx)
                     .expanded(open)
-                    .h(if self.chrome { tk.chrome_h } else { tk.control_h })
+                    .h(if self.chrome {
+                        tk.chrome_h
+                    } else {
+                        tk.control_h
+                    })
                     .min_w(0.0),
             )
             .children(list)

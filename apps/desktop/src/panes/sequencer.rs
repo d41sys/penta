@@ -1153,22 +1153,18 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     );
     let layout = split.layout();
 
-    col()
-        .key("sequencer-pane")
-        .w_full()
-        .h_full()
-        .child(
-            split
-                .build(
-                    cx,
-                    source_part(app, Size::of(layout.first.0), cx),
-                    analysis_part(app, layout.second.0, cx),
-                    |s| &mut s.sequencer.split,
-                )
-                .w_full()
-                .grow(1.0)
-                .h(0.0),
-        )
+    col().key("sequencer-pane").w_full().h_full().child(
+        split
+            .build(
+                cx,
+                source_part(app, Size::of(layout.first.0), cx),
+                analysis_part(app, layout.second.0, cx),
+                |s| &mut s.sequencer.split,
+            )
+            .w_full()
+            .grow(1.0)
+            .h(0.0),
+    )
 }
 
 /// The samples text changed by hand (not while a capture fills it).

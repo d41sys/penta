@@ -318,6 +318,7 @@ pub(super) fn column(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full()
         .tooltip("Origin every request of the attack goes to");
     let mode = ui::select("intruder-mode", "Attack mode")
+        .max_w(TREE_W * 2.0)
         .options(MODES.iter().map(|(_, l)| *l))
         .selected(MODES.iter().position(|(m, _)| *m == s.mode))
         .open(s.mode_open)
@@ -334,16 +335,21 @@ pub(super) fn column(app: &App, cx: &Cx, width: f32) -> El<App> {
         .shrink(0.0)
         .pad_xy(tk.inset, space::SM)
         .gap(tk.block)
-        .child(form::field(cx, "intruder-target-field", "Target URL", target))
+        .child(form::field(
+            cx,
+            "intruder-target-field",
+            "Target URL",
+            target,
+        ))
         .child(form::field(
             cx,
             "intruder-mode-field",
             "Attack mode",
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(mode)
-                .child(ui::text::caption(t, mode_desc(s.mode)).w_full().max_lines(3)),
+            col().w_full().gap(space::XS).child(mode).child(
+                ui::text::caption(t, mode_desc(s.mode))
+                    .w_full()
+                    .max_lines(3),
+            ),
         ));
 
     let summary = plan_summary(s);
@@ -373,14 +379,19 @@ pub(super) fn column(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full()
         .shrink(0.0)
         .h(n * tk.control_h + (n - 1.0).max(0.0) * space::XXS + 2.0 * space::XS)
-        .child(ui::rail_list(cx, "intruder-tree", "Payload positions", rows));
+        .child(ui::rail_list(
+            cx,
+            "intruder-tree",
+            "Payload positions",
+            rows,
+        ));
 
     let settings = col()
         .key("intruder-payload-set")
         .w_full()
         .shrink(0.0)
         .pad_xy(0.0, space::SM)
-        .child(node_settings(app, cx, width, active, sets));
+        .child(node_settings(app, cx, width, active, sets).fill(ui::color::rail(t)));
 
     let column = col()
         .w_full()
@@ -425,6 +436,7 @@ fn type_group(app: &App, cx: &Cx, set: Option<&EditablePayloadSet>, set_count: u
     let s = &app.intruder;
     let kind = set.map_or(PayloadKind::List, |x| x.kind);
     let type_select = ui::select("intruder-payload-type", "Payload type")
+        .max_w(TREE_W * 2.0)
         .options(
             KINDS
                 .iter()
@@ -453,7 +465,12 @@ fn type_group(app: &App, cx: &Cx, set: Option<&EditablePayloadSet>, set_count: u
         "",
         None,
         [
-            form::field(cx, "intruder-payload-type-field", "Payload type", type_select),
+            form::field(
+                cx,
+                "intruder-payload-type-field",
+                "Payload type",
+                type_select,
+            ),
             ui::text::caption(t, kind_help(kind)).w_full().max_lines(4),
             ui::text::caption(t, note).w_full().max_lines(3),
         ],
@@ -486,6 +503,7 @@ fn list_group(app: &App, cx: &Cx, active: usize) -> El<App> {
         .map(|(name, vals)| format!("{} ({})", preset_name(name), vals.len()))
         .collect::<Vec<_>>();
     let preset_select = ui::select("intruder-preset", "Preset")
+        .max_w(TREE_W * 2.0)
         .options(presets)
         .selected((!s.presets.is_empty()).then_some(s.selected_preset))
         .open(s.preset_open)
@@ -504,7 +522,7 @@ fn list_group(app: &App, cx: &Cx, active: usize) -> El<App> {
                     .disabled(s.presets.is_empty())
                     .on_press(|app: &mut App, _| load_preset(app, false))
                     .build(cx),
-                ui::button(cx, "intruder-preset-append", "Append", Kind::Ghost)
+                ui::button(cx, "intruder-preset-append", "Append", Kind::Quiet)
                     .disabled(s.presets.is_empty())
                     .on_press(|app: &mut App, _| load_preset(app, true))
                     .build(cx),
@@ -527,11 +545,16 @@ fn list_group(app: &App, cx: &Cx, active: usize) -> El<App> {
     .build(cx);
     let add = beside(
         cx,
-        ui::field(cx, "intruder-payload-add", "Payload to add", s.add_payload.clone())
-            .placeholder("admin")
-            .on_change(|app: &mut App, _, v| app.intruder.add_payload = v)
-            .on_submit(|app: &mut App, _| add_payload(app))
-            .build(cx),
+        ui::field(
+            cx,
+            "intruder-payload-add",
+            "Payload to add",
+            s.add_payload.clone(),
+        )
+        .placeholder("admin")
+        .on_change(|app: &mut App, _, v| app.intruder.add_payload = v)
+        .on_submit(|app: &mut App, _| add_payload(app))
+        .build(cx),
         ui::button(cx, "intruder-payload-add-button", "Add", Kind::Quiet)
             .icon(Builtin::Plus)
             .disabled(s.add_payload.is_empty())
@@ -671,12 +694,14 @@ fn processing_group(app: &App, cx: &Cx, active: usize) -> El<App> {
                 cx,
                 "intruder-payload-preview",
                 "First payloads as sent",
-                col().w_full().children(list.iter().enumerate().map(|(i, p)| {
-                    ui::text::figure(t, p.clone())
-                        .key(format!("intruder-payload-preview-{i}"))
-                        .max_lines(1)
-                        .tooltip(p.clone())
-                })),
+                col()
+                    .w_full()
+                    .children(list.iter().enumerate().map(|(i, p)| {
+                        ui::text::figure(t, p.clone())
+                            .key(format!("intruder-payload-preview-{i}"))
+                            .max_lines(1)
+                            .tooltip(p.clone())
+                    })),
             )
         });
     form::group(
@@ -1176,10 +1201,16 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 size,
                 "Delay (ms)",
                 "Wait this long between requests.",
-                number(cx, "intruder-delay", "Delay (ms)", &s.delay_text, |app, v| {
-                    app.intruder.pool.delay_ms = clamp_u64(&v, 0, 600_000, 0);
-                    app.intruder.delay_text = v;
-                }),
+                number(
+                    cx,
+                    "intruder-delay",
+                    "Delay (ms)",
+                    &s.delay_text,
+                    |app, v| {
+                        app.intruder.pool.delay_ms = clamp_u64(&v, 0, 600_000, 0);
+                        app.intruder.delay_text = v;
+                    },
+                ),
             ),
             form::row(
                 cx,
@@ -1187,10 +1218,16 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 size,
                 "Jitter (ms)",
                 "Up to this much more, at random.",
-                number(cx, "intruder-jitter", "Jitter (ms)", &s.jitter_text, |app, v| {
-                    app.intruder.pool.jitter_ms = clamp_u64(&v, 0, 600_000, 0);
-                    app.intruder.jitter_text = v;
-                }),
+                number(
+                    cx,
+                    "intruder-jitter",
+                    "Jitter (ms)",
+                    &s.jitter_text,
+                    |app, v| {
+                        app.intruder.pool.jitter_ms = clamp_u64(&v, 0, 600_000, 0);
+                        app.intruder.jitter_text = v;
+                    },
+                ),
             ),
             form::row(
                 cx,
@@ -1460,25 +1497,21 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size) -> El<App> {
         ))
         .child(add);
 
-    col()
-        .key("intruder-settings")
-        .w_full()
-        .h_full()
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "intruder-settings-scroll", ui::Surface::Island)
-                .pad_xy(tk.inset, space::LG)
-                .child(form::column(
-                    "intruder-settings-column",
-                    form::sections(
-                        "intruder-settings-sections",
-                        vec![engine, redirects, grep, extract],
-                    ),
-                )),
-        )
+    col().key("intruder-settings").w_full().h_full().child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "intruder-settings-scroll", ui::Surface::Island)
+            .pad_xy(tk.inset, space::LG)
+            .child(form::column(
+                "intruder-settings-column",
+                form::sections(
+                    "intruder-settings-sections",
+                    vec![engine, redirects, grep, extract],
+                ),
+            )),
+    )
 }
 
 #[cfg(test)]

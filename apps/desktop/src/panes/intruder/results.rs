@@ -12,7 +12,7 @@ use weft::{Act, Builtin, ContextEvent, Cx, El, col, el, list};
 use super::host::ControlAction;
 use super::{AttackStatus, OPTIONAL_COLUMNS, Panel, ResultSortKey, Tab, row_flagged};
 use crate::App;
-use crate::panes::editor::pair::{Half, Pair, Status, Which};
+use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 use crate::panes::message::{self, MenuKind, Message};
 use ui::theme;
 use ui::{self, FadeScroll, Tokens, grid};
@@ -69,7 +69,12 @@ pub fn start_attack(app: &mut App) {
             } else {
                 Tone::Success
             };
-            let failed = app.intruder.rows.iter().filter(|r| r.error.is_some()).count();
+            let failed = app
+                .intruder
+                .rows
+                .iter()
+                .filter(|r| r.error.is_some())
+                .count();
             let tone = if failed > 0 { Tone::Warning } else { tone };
             let failed = if failed > 0 {
                 format!(", {failed} failed")
@@ -403,7 +408,7 @@ fn result_pair(app: &App, cx: &Cx, row_idx: usize, width: f32) -> El<App> {
     let unsent = row
         .filter(|r| r.traffic_id.is_none())
         .and_then(|r| r.error.clone())
-        .map(|e| format!("Not sent: {e}"));
+        .map(|e| failed_words(&e));
     let sent_nothing = "Not sent.";
     let half = |which: Which| {
         let reading = match which {
@@ -421,6 +426,7 @@ fn result_pair(app: &App, cx: &Cx, row_idx: usize, width: f32) -> El<App> {
             Some(d) => Half::read(&d.view, which, s.detail_rev, words),
             None => Half::empty(words),
         };
+        let half = half.failed(failed.is_some() || (unsent.is_some() && which == Which::Response));
         match row {
             Some(r) => half.status(status_of(s, r, which)),
             None => half,

@@ -1522,10 +1522,11 @@ mod tests {
 
         assert_eq!(app.intruder.raw, before);
         assert_eq!(app.intruder.position_count(), 1);
-        let said = app
-            .shell
-            .app_logs
-            .query(domain::AppLogLevel::Info, "No query, cookie or body values", 1);
+        let said = app.shell.app_logs.query(
+            domain::AppLogLevel::Info,
+            "No query, cookie or body values",
+            1,
+        );
         assert_eq!(said.len(), 1, "the toast says why nothing was marked");
     }
 

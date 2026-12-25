@@ -305,36 +305,36 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
         } else {
             format!("{shown} of {}", s.tasks.len())
         };
-    let panel = s.filter_open.then(|| {
-        let at = TaskFilter::ALL
-            .iter()
-            .position(|&f| f == s.filter)
-            .unwrap_or(0);
-        ui::popover_panel("scans-filter-panel", "scans-filter", "Filter")
-            .width(280.0)
-            .child(ui::form::field(
-                cx,
-                "scans-filter-state-field",
-                "Status",
-                ui::segmented(
-                    "scans-filter-state",
-                    "Scan status",
-                    TaskFilter::ALL.map(TaskFilter::label),
-                )
-                .selected(Some(at))
-                .on_select(|app: &mut App, _, i| {
-                    if let Some(&f) = TaskFilter::ALL.get(i) {
-                        app.scans.filter = f;
-                    }
+        let panel = s.filter_open.then(|| {
+            let at = TaskFilter::ALL
+                .iter()
+                .position(|&f| f == s.filter)
+                .unwrap_or(0);
+            ui::popover_panel("scans-filter-panel", "scans-filter", "Filter")
+                .width(280.0)
+                .child(ui::form::field(
+                    cx,
+                    "scans-filter-state-field",
+                    "Status",
+                    ui::segmented(
+                        "scans-filter-state",
+                        "Scan status",
+                        TaskFilter::ALL.map(TaskFilter::label),
+                    )
+                    .selected(Some(at))
+                    .on_select(|app: &mut App, _, i| {
+                        if let Some(&f) = TaskFilter::ALL.get(i) {
+                            app.scans.filter = f;
+                        }
+                    })
+                    .build(cx),
+                ))
+                .on_reset(s.filter != TaskFilter::All, |app: &mut App, _| {
+                    app.scans.filter = TaskFilter::All;
                 })
-                .build(cx),
-            ))
-            .on_reset(s.filter != TaskFilter::All, |app: &mut App, _| {
-                app.scans.filter = TaskFilter::All;
-            })
-            .on_close(|app: &mut App, _| app.scans.filter_open = false)
-            .build(cx)
-    });
+                .on_close(|app: &mut App, _| app.scans.filter_open = false)
+                .build(cx)
+        });
 
         bar = bar
             .search(
@@ -351,6 +351,17 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 panel,
             );
     }
+    bar = bar.primary(
+        "scans-new",
+        "New scan",
+        Some(Builtin::Plus),
+        s.wizard_open,
+        |app: &mut App, _| open_wizard(app),
+    );
+    // With no scan there is nothing to refresh, pause or stop.
+    if s.tasks.is_empty() {
+        return bar;
+    }
     bar.tool(
         "scans-refresh",
         "Refresh",
@@ -361,32 +372,25 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             wizard::refresh_oast_status(app);
         },
     )
-    .primary(
-        "scans-new",
-        "New scan",
-        Some(Builtin::Plus),
-        s.wizard_open,
-        |app: &mut App, _| open_wizard(app),
+    .more(
+        MenuOption::new("Pause all")
+            .icon(Builtin::Pause)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Pause)),
     )
-        .more(
-            MenuOption::new("Pause all")
-                .icon(Builtin::Pause)
-                .disabled(!any_running)
-                .on_press(|app, _| control_task(app, None, ScanControlAction::Pause)),
-        )
-        .more(
-            MenuOption::new("Resume all")
-                .icon(Builtin::Play)
-                .disabled(!any_running)
-                .on_press(|app, _| control_task(app, None, ScanControlAction::Resume)),
-        )
-        .more(
-            MenuOption::new("Stop all")
-                .icon(Builtin::CircleX)
-                .danger(true)
-                .disabled(!any_running)
-                .on_press(|app, _| control_task(app, None, ScanControlAction::Stop)),
-        )
+    .more(
+        MenuOption::new("Resume all")
+            .icon(Builtin::Play)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Resume)),
+    )
+    .more(
+        MenuOption::new("Stop all")
+            .icon(Builtin::CircleX)
+            .danger(true)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Stop)),
+    )
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {

@@ -162,7 +162,7 @@ tick 100
 settle
 == auto-nothing-to-mark
 press intruder-tabs:0
-focus intruder-template-code:input
+focus intruder-template-code:area
 select-all
 type GET /api/invoices/101 HTTP/1.1
 key Enter
@@ -173,7 +173,7 @@ press intruder-auto-marker
 tick 100
 settle
 == auto-marked
-focus intruder-template-code:input
+focus intruder-template-code:area
 select-all
 type POST /login?next=home HTTP/1.1
 key Enter
@@ -185,7 +185,7 @@ press intruder-auto-marker
 tick 100
 settle
 == template-invalid
-focus intruder-template-code:input
+focus intruder-template-code:area
 select-all
 type oops
 tick 100

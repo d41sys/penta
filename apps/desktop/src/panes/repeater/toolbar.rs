@@ -2,13 +2,13 @@
 //! ceiling), the send history, the settings popover, More and Send.
 
 use weft::Builtin;
-use weft::kit::MenuOption;
 use weft::Cx;
+use weft::kit::MenuOption;
 
 use super::settings;
 use super::{
-    Busy, Open, SNIPPETS, Sent, cancel, copy_code, race, race_count, refresh_session, send,
-    new_tab, set_target, show_send, step,
+    Busy, Open, SNIPPETS, Sent, cancel, copy_code, new_tab, race, race_count, refresh_session,
+    send, set_target, show_send, step,
 };
 use crate::App;
 use crate::panes::Pane;
