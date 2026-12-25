@@ -174,7 +174,7 @@ fn checked<'a>(label: &str, value: &'a str) -> Result<&'a str, String> {
 fn word<'a>(label: &str, value: &'a str) -> Result<&'a str, String> {
     let v = checked(label, value)?;
     if v.is_empty() {
-        return Err(format!("Fill in {}.", label.to_lowercase()));
+        return Err(format!("Fill in {label}."));
     }
     if v.starts_with('-') {
         return Err(format!(
@@ -672,7 +672,7 @@ mod tests {
     fn missing_and_option_like_values_say_what_to_fix() {
         assert_eq!(
             build(&form(Kind::LldbLaunch)),
-            Err("Fill in program.".to_string())
+            Err("Fill in Program.".to_string())
         );
         let dash = Form {
             target: "-x".into(),

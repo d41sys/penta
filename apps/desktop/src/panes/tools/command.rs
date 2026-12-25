@@ -126,7 +126,7 @@ pub(super) fn render(
                     let items = values.get(key).map(|v| list_items(v)).unwrap_or_default();
                     if items.is_empty() {
                         if param.required {
-                            return Err(format!("Fill in {}.", label(key).to_lowercase()));
+                            return Err(format!("Fill in {}.", label(key)));
                         }
                         continue;
                     }
@@ -138,7 +138,7 @@ pub(super) fn render(
                 }
                 _ => match typed(values, key) {
                     None if param.required => {
-                        return Err(format!("Fill in {}.", label(key).to_lowercase()));
+                        return Err(format!("Fill in {}.", label(key)));
                     }
                     None => {}
                     Some(value) => {
@@ -174,7 +174,7 @@ pub(super) fn render(
                     value.to_string()
                 }
                 None if param.required => {
-                    return Err(format!("Fill in {}.", label(&key).to_lowercase()));
+                    return Err(format!("Fill in {}.", label(&key)));
                 }
                 None => {
                     dropped = true;
@@ -259,7 +259,7 @@ mod tests {
         let a = fuzz();
         assert_eq!(
             render(&a, &values(&[("wordlist", "w.txt")])),
-            Err("Fill in target url.".to_string())
+            Err("Fill in Target URL.".to_string())
         );
         assert_eq!(
             render(

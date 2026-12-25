@@ -1137,7 +1137,7 @@ mod tests {
         let mut st = state();
         st.choose_tool("httpx", None);
         let command = |st: &State| st.command(st.shown_tool().unwrap());
-        assert_eq!(command(&st), Err("Fill in target url.".to_string()));
+        assert_eq!(command(&st), Err("Fill in Target URL.".to_string()));
         st.run
             .values
             .insert("target_url".into(), "http://127.0.0.1:3000".into());

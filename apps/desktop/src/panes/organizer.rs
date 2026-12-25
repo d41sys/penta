@@ -828,6 +828,7 @@ fn reload_items(app: &mut App) {
                         app.organizer.notes.draft.clear();
                     }
                 }
+                app.refreshed(Pane::Organizer);
             }
             Err(e) => app.organizer.list_error = Some(format!("The items could not be read: {e}")),
         }
@@ -2200,7 +2201,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
         .tooltip("Stash latest exchange"),
         ui::chrome_button("organizer-refresh", "Reload Organizer", Builtin::Refresh)
-            .on_press(|s: &mut App, _| reload_all(s))
+            .on_press(|s: &mut App, _| {
+                s.ask_refresh(Pane::Organizer);
+                reload_all(s);
+            })
             .build(cx)
             .tooltip("Reload Organizer"),
     ]

@@ -1061,6 +1061,7 @@ fn reload(app: &mut App) {
                 s.host_issues = host_issues;
                 s.apply_rows(rows);
                 load_chosen(app);
+                app.refreshed(Pane::SiteMap);
             }
             Err(e) => app.sitemap.load_error = Some(e),
         }
@@ -2046,7 +2047,10 @@ pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
             .tooltip("Open in Repeater"),
         ui::chrome_button("sitemap-refresh", "Reload site map", Builtin::Refresh)
             .disabled(app.sitemap.loading)
-            .on_press(|app: &mut App, _| reload(app))
+            .on_press(|app: &mut App, _| {
+                app.ask_refresh(Pane::SiteMap);
+                reload(app);
+            })
             .build(cx)
             .tooltip("Reload site map"),
     ]
