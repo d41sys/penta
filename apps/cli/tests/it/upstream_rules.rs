@@ -179,10 +179,13 @@ async fn the_proxy_command_takes_the_saved_rule() -> TestResult {
     let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
     let line = lines.next_line().await?.ok_or("the proxy did not start")?;
     let address = line.rsplit("http://").next().ok_or("no address")?;
-    let url = format!("http://{}/listener", chain.origin_addr()?);
+    let origin = chain.origin_addr()?;
+    let url = format!("http://{origin}/listener");
     let mut client = tokio::net::TcpStream::connect(address).await?;
     client
-        .write_all(format!("GET {url} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("GET {url} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
         .await?;
     let mut answer = Vec::new();
     client.read_to_end(&mut answer).await?;

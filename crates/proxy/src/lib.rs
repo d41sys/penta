@@ -997,6 +997,9 @@ async fn forward_http_exchange(
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
     if is_ws_upgrade {
+        if !asked.is_empty() {
+            route = route.without_identity();
+        }
         return handle_websocket_upgrade(
             &mut req,
             state,
@@ -1273,6 +1276,9 @@ async fn forward_http_exchange(
             Ok(route) => route,
             Err(err) => return denied_response(&err.to_string()),
         };
+    }
+    if !asked.is_empty() {
+        route = route.without_identity();
     }
     drop(initial_policy);
 

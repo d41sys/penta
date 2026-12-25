@@ -686,3 +686,63 @@ async fn live_loopback_mtls_replay_accepts_valid_pem_and_pkcs12_and_rejects_miss
     let _ = server_task.await;
     Ok(())
 }
+
+/// The server turns away whoever shows no certificate, so an answer means it was sent.
+#[tokio::test]
+async fn the_proxy_sends_a_client_certificate_only_for_the_host_it_is_saved_for()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ca = EphemeralCa::new("Penta Proxy mTLS CA")?;
+    let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let server_leaf = ca.issue_loopback_server_cert(&server_key)?;
+    let client_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let client_leaf = ca.issue_client_cert("operator", &client_key)?;
+    let (addr, hits, _shutdown, _server) = spawn_mtls_loopback_server(
+        vec![CertificateDer::from(server_leaf.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+        CertificateDer::from(ca.cert.der().to_vec()),
+    )
+    .await?;
+    let identity = Arc::new(ClientIdentity::from_pem(
+        client_leaf.pem().as_bytes(),
+        client_key.serialize_pem().as_bytes(),
+    )?);
+    let upstream = Upstream::direct().with_client_identity(HostPattern::parse("*")?, identity);
+
+    let blobs = std::env::temp_dir().join(format!("penta-proxy-mtls-{}", addr.port()));
+    let own = format!("localhost:{}", addr.port());
+    let running = proxy::start_proxy_with_options(
+        proxy::ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..proxy::ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![own.clone(), "also.example".to_string()], vec![], true)
+            .for_operator(),
+        WorkspaceStore::open_in_memory()?,
+        domain::BlobStore::open(&blobs)?,
+        domain::EventBus::new(),
+        "mtls",
+        proxy::ProxyStartOptions::default().with_upstream(upstream),
+    )
+    .await?;
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .proxy(reqwest::Proxy::all(format!("http://{}", running.addr))?)
+        .add_root_certificate(reqwest::Certificate::from_pem(running.ca_pem.as_bytes())?)
+        .build()?;
+    for websocket in [false, true] {
+        for (host, status) in [(own.as_str(), 200), ("also.example", 502)] {
+            let mut request = client.get(format!("https://{own}/")).header("Host", host);
+            if websocket {
+                request = request
+                    .header("Connection", "Upgrade")
+                    .header("Upgrade", "websocket");
+            }
+            let answer = request.send().await?;
+            assert_eq!(answer.status(), status, "{host}, websocket: {websocket}");
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    running.shutdown();
+    let _ = std::fs::remove_dir_all(&blobs);
+    Ok(())
+}
