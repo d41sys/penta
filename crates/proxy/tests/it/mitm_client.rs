@@ -19,6 +19,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+use crate::in_folder::ProxyInFolder;
+
 pub type TestResult = Result<(), Box<dyn Error>>;
 pub type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
 pub type ClientStream = tokio_rustls::client::TlsStream<TcpStream>;
@@ -36,9 +38,9 @@ pub async fn listener(
     store: &WorkspaceStore,
     max_body_bytes: usize,
     options: ProxyStartOptions,
-) -> Result<(RunningProxy, BlobStore), Box<dyn Error>> {
-    let dir = std::env::temp_dir().join(format!("penta-{tag}-{}", std::process::id()));
-    let blobs = BlobStore::open(dir.join("blobs"))?;
+) -> Result<(ProxyInFolder, BlobStore), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::open(dir.path().join("blobs"))?;
     let proxy = start_proxy_with_options(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -53,7 +55,7 @@ pub async fn listener(
         options,
     )
     .await?;
-    Ok((proxy, blobs))
+    Ok((ProxyInFolder::new(proxy, dir), blobs))
 }
 
 /// An origin that hands each TLS connection, and its number from 1, to `serve`.

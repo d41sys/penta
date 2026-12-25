@@ -19,6 +19,7 @@ use proxy::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::in_folder::ProxyInFolder;
 use crate::mitm_client::{
     H1, ServerStream, TestResult, h2, listener, origin, origin_after, read_request, scope,
 };
@@ -664,7 +665,7 @@ async fn a_request_that_failed_on_both_sends_says_it_went_twice() -> TestResult 
 async fn a_host_withdrawn_while_the_second_connection_opens_is_not_sent_to() -> TestResult {
     let sent = Sent::default();
     let log = Arc::clone(&sent);
-    let proxy: Arc<std::sync::OnceLock<proxy::RunningProxy>> = Arc::default();
+    let proxy: Arc<std::sync::OnceLock<ProxyInFolder>> = Arc::default();
     let running = Arc::clone(&proxy);
     let (addr, _) = origin_after(
         b"http/1.1",

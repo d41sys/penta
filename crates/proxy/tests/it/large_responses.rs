@@ -11,13 +11,12 @@ use hyper::body::Frame;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use proxy::{
-    ProxyStartOptions, RewriteAction, RewriteMatcher, RewritePhase, RewriteRule, RunningProxy,
-};
+use proxy::{ProxyStartOptions, RewriteAction, RewriteMatcher, RewritePhase, RewriteRule};
 use std::io::Write as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
+use crate::in_folder::ProxyInFolder;
 use crate::mitm_client::{H1, TestResult, h2, listener, origin, read_request};
 
 const CAPTURE: usize = 64 * 1024;
@@ -75,7 +74,7 @@ fn ok_head(length: usize, extra: &str) -> String {
 async fn start(
     tag: &str,
     store: &WorkspaceStore,
-) -> Result<(RunningProxy, BlobStore), Box<dyn std::error::Error>> {
+) -> Result<(ProxyInFolder, BlobStore), Box<dyn std::error::Error>> {
     listener(tag, store, CAPTURE, ProxyStartOptions::default()).await
 }
 
