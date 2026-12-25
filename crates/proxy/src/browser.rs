@@ -406,10 +406,11 @@ impl Running {
         }
     }
 
-    /// Kill the browser and wait for it to exit; its profile is removed meanwhile.
+    /// Kill what is left of the browser, and wait for it to exit and its profile to be removed.
     async fn kill(&mut self) {
-        std::thread::spawn(self.end());
+        let removed = tokio::task::spawn_blocking(self.end());
         let _ = self.child.kill().await;
+        let _ = removed.await;
     }
 }
 
@@ -562,12 +563,8 @@ impl Browser {
             }
             self.running.child.wait().await
         };
-        let exited = tokio::time::timeout(Duration::from_secs(5), exited).await;
-        let remove = self.running.end();
-        if exited.is_err() {
-            let _ = self.running.child.kill().await;
-        }
-        let _ = tokio::task::spawn_blocking(remove).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), exited).await;
+        self.running.kill().await;
     }
 }
 

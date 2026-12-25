@@ -628,7 +628,8 @@ kill -KILL "-$1"
 
 /// Ends a child's process group when this process goes away, however it goes: even `SIGKILL`
 /// closes the pipe the guard process waits on. Dropping it tells the guard to leave the group
-/// alone. Without `/bin/sh` (so on Windows) there is no guard.
+/// alone; [`Guard::end_group`] has it end the group now. Without `/bin/sh` (so on Windows) there
+/// is no guard.
 #[derive(Debug)]
 pub struct Guard {
     #[cfg(unix)]
@@ -647,7 +648,10 @@ pub fn guard_group(pid: Option<u32>, folder: Option<&std::path::Path>) -> Guard 
             .args(["-c", GUARD_SCRIPT, "penta-guard", &pid.to_string()])
             .arg(folder.unwrap_or_default())
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
             .current_dir("/")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
@@ -665,6 +669,17 @@ pub fn guard_group(pid: Option<u32>, folder: Option<&std::path::Path>) -> Guard 
 #[must_use]
 pub fn guard_group(_pid: Option<u32>, _folder: Option<&std::path::Path>) -> Guard {
     Guard {}
+}
+
+impl Guard {
+    /// End what is left of the group, for a leader that has exited by itself. Does not wait.
+    pub fn end_group(self) {
+        #[cfg(unix)]
+        {
+            let mut guard = self;
+            drop(guard.line.take());
+        }
+    }
 }
 
 #[cfg(unix)]

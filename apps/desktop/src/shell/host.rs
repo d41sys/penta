@@ -270,10 +270,14 @@ impl Host {
                 }
             }
             let guard = ends_with_penta.then(|| policy::stop::guard_group(Some(child.id()), None));
-            // Reap the browser whenever it exits.
+            // Reap the browser whenever it exits. A helper of its can be left running; one that
+            // starts the browser again, as after an update, is given the time to.
             std::thread::spawn(move || {
                 let _ = child.wait();
-                drop(guard);
+                if let Some(guard) = guard {
+                    std::thread::sleep(Duration::from_secs(3));
+                    guard.end_group();
+                }
             });
             bus.publish(
                 Actor::Operator,
