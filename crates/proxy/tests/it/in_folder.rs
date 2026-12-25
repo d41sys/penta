@@ -2,21 +2,23 @@
 //! the test fails.
 
 use std::ops::Deref;
+use std::path::Path;
 
 use proxy::RunningProxy;
 use tempfile::TempDir;
 
 pub struct ProxyInFolder {
     proxy: RunningProxy,
-    _folder: TempDir,
+    folder: TempDir,
 }
 
 impl ProxyInFolder {
     pub const fn new(proxy: RunningProxy, folder: TempDir) -> Self {
-        Self {
-            proxy,
-            _folder: folder,
-        }
+        Self { proxy, folder }
+    }
+
+    pub fn folder(&self) -> &Path {
+        self.folder.path()
     }
 
     pub fn shutdown(self) {

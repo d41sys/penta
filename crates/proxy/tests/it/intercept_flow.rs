@@ -625,11 +625,7 @@ async fn an_edited_body_that_cannot_be_recorded_is_not_sent() -> TestResult {
     let (up, mut seen) = upstream().await?;
     let store = WorkspaceStore::open_in_memory()?;
     let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
-    let blobs = std::env::temp_dir().join(format!(
-        "penta-intercept-flow-{}-{}/blobs",
-        up.port(),
-        std::process::id()
-    ));
+    let blobs = proxy.folder().join("blobs");
     proxy.intercept.set_enabled(true);
 
     let client = tokio::spawn(send(proxy.addr, get(up, "/a")));

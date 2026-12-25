@@ -795,13 +795,14 @@ async fn a_shown_part_stays_marked_as_cut_when_the_whole_cannot_be_recorded() ->
 fn a_row_abandoned_while_its_response_arrives_keeps_what_it_said() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
     let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async {
+    // Held until the runtime is gone, so that the client has not left first.
+    let _held = runtime.block_on(async {
         let addr = stalls().await?;
         let (proxy, _) = start("abandoned", &store).await?;
         let mut client = H1::open(&proxy, addr.port()).await?;
-        let _body = client.request("GET", "/", &[]).await?.into_body();
+        let body = client.request("GET", "/", &[]).await?.into_body();
         arriving(&store).await?;
-        Ok::<_, Box<dyn std::error::Error>>(())
+        Ok::<_, Box<dyn std::error::Error>>((proxy, client, body))
     })?;
     // Takes the task that reads the body with it, as quitting does.
     drop(runtime);
