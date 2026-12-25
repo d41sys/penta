@@ -14,12 +14,8 @@ const SCRIPT_TAGS: [&str; 3] = ["script-src-elem", "script-src", "default-src"];
 const HANDLERS: [&str; 3] = ["script-src-attr", "script-src", "default-src"];
 const EVAL: [&str; 2] = ["script-src", "default-src"];
 
-/// Kinds of URL a script can load from, with the sources that allow every URL of that kind.
-const URL_KINDS: [(&str, &[&str]); 3] = [
-    ("https:", &["https:", "http:", "*", "https://*", "http://*"]),
-    ("http:", &["http:", "*", "http://*"]),
-    ("data:", &["data:"]),
-];
+/// Kinds of URL a script can load from.
+const URL_KINDS: [&str; 3] = ["https:", "http:", "data:"];
 
 impl<'a> Policies<'a> {
     /// The policies of every `Content-Security-Policy` line, those joined by a comma included.
@@ -61,10 +57,10 @@ impl<'a> Policies<'a> {
 
         let mut kinds = Vec::new();
         let mut url_reasons = Vec::new();
-        for (kind, wildcards) in URL_KINDS {
-            let any_url = |sources: &[&str]| {
-                let mut wildcards = wildcards.iter().copied();
-                wildcards.find(|w| has(sources, w) && !has(sources, "'strict-dynamic'"))
+        for kind in URL_KINDS {
+            let any_url = |sources: &[&'a str]| {
+                let mut found = sources.iter().copied().filter(|s| allows_any(s, kind));
+                found.next().filter(|_| !has(sources, "'strict-dynamic'"))
             };
             if let Some(reasons) = self.allowed_by(&SCRIPT_TAGS, any_url) {
                 kinds.push(kind);
@@ -101,12 +97,12 @@ impl<'a> Policies<'a> {
     fn allowed_by(
         &self,
         directives: &[&'static str],
-        grants: impl Fn(&[&str]) -> Option<&'static str>,
+        grants: impl Fn(&[&'a str]) -> Option<&'a str>,
     ) -> Option<Vec<String>> {
         let mut reasons = Vec::new();
         for policy in &self.0 {
             if let Some((name, sources)) = policy.first_of(directives) {
-                let reason = format!("{name} {}", grants(&sources)?);
+                let reason = format!("{name} {}", grants(&sources)?.to_ascii_lowercase());
                 if !reasons.contains(&reason) {
                     reasons.push(reason);
                 }
@@ -142,6 +138,27 @@ impl<'a> Policy<'a> {
 
 fn has(sources: &[&str], wanted: &str) -> bool {
     sources.iter().any(|s| s.eq_ignore_ascii_case(wanted))
+}
+
+/// Whether `source` allows a URL of `kind` on any host. `http` stands for `https` too, and a
+/// wildcard host without a scheme for both.
+fn allows_any(source: &str, kind: &str) -> bool {
+    let source = source.to_ascii_lowercase();
+    let scheme = match source.split_once("://") {
+        Some((scheme, host)) if is_wildcard_host(host) => scheme,
+        None if is_wildcard_host(&source) => "http",
+        _ => source.strip_suffix(':').unwrap_or_default(),
+    };
+    match kind {
+        "https:" => matches!(scheme, "https" | "http"),
+        _ => kind.strip_suffix(':') == Some(scheme),
+    }
+}
+
+/// `*`, with or without a port.
+fn is_wildcard_host(host: &str) -> bool {
+    host.strip_prefix('*')
+        .is_some_and(|port| port.is_empty() || port.starts_with(':'))
 }
 
 /// `'unsafe-inline'`, unless a source beside it makes browsers ignore it.
@@ -211,6 +228,7 @@ mod tests {
             &["script-src 'self'; script-src * 'unsafe-inline' 'unsafe-eval'"],
             &["script-src 'self' unsafe-inline unsafe-eval"],
             &["default-src 'self'; img-src * data:; style-src 'unsafe-inline'"],
+            &["script-src *.app.local https://*.cdn.test https://cdn.test:* blob:"],
             // Every policy must let a source through, in either header order.
             &["script-src https:", "script-src data:"],
             &["script-src https:, script-src data:"],
@@ -249,6 +267,10 @@ mod tests {
             (
                 &["script-src 'self' https://*"],
                 "scripts from any https: URL (script-src https://*)",
+            ),
+            (
+                &["script-src *:* https://*.cdn.test"],
+                "scripts from any https: or http: URL (script-src *:*)",
             ),
             (
                 &["script-src *", "default-src https:"],
