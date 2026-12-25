@@ -5,6 +5,7 @@
 #[path = "../../../crates/policy/tests/it/alone.rs"]
 mod alone;
 mod backend;
+mod crash_notice;
 mod host;
 mod http_text;
 mod i18n;
@@ -55,6 +56,8 @@ pub struct App {
     pub shell: shell::State,
     pub palette: CommandModel,
     pub toasts: ToastQueue,
+    /// The report of an earlier crash, while its notice is up.
+    pub crash_report: Option<PathBuf>,
     /// `Some("127.0.0.1:8788")` while the proxy runs.
     pub proxy_addr: Option<String>,
     /// A start or stop of the proxy is in flight.
@@ -115,6 +118,9 @@ pub struct App {
 impl App {
     /// The app over the workspace of `folder`; `inline` for headless runs (see [`App::spawn`]).
     pub fn new(folder: &Path, inline: bool) -> App {
+        if !inline {
+            backend::trust::adopt_used_workspaces();
+        }
         let (host, open_error) = match Host::open(folder) {
             Ok(host) => (Some(Arc::new(host)), None),
             Err(e) => (None, Some(e)),
@@ -152,6 +158,7 @@ impl App {
             shell,
             palette: CommandModel::new(),
             toasts: ToastQueue::default(),
+            crash_report: None,
             proxy_addr: None,
             proxy_busy: false,
             history: history::State::default(),
@@ -326,7 +333,7 @@ impl App {
     }
 
     /// Show `msg` as a toast, keep it in notification history, and record a redacted structured
-    /// log entry (plus optional workspace file sink when `Settings -> Logs -> Write to file` is on).
+    /// log entry (also in Penta's log file when `Settings -> Logs -> Write to file` is on).
     pub fn toast(&mut self, tone: Tone, msg: impl Into<String>) {
         let msg = ui::text::sanitize_display(msg);
         let level = match tone {
@@ -341,27 +348,8 @@ impl App {
             &msg,
             std::collections::BTreeMap::new(),
         ) && settings::logs_write_to_file(self)
-            && !self.inline
-            && let Some(host) = self.host.clone()
-            && let Ok(line) = serde_json::to_string(&entry)
         {
-            let folder = host.folder.clone();
-            host.runtime().spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(root) = policy::WorkspaceRoot::open(&folder) {
-                        let mut existing = root
-                            .read_to_string("logs/penta-app.log")
-                            .unwrap_or_default();
-                        if existing.len() > 2 * 1024 * 1024 {
-                            existing.clear();
-                        }
-                        existing.push_str(&line);
-                        existing.push('\n');
-                        let _ = root.write_bytes("logs/penta-app.log", existing.as_bytes());
-                    }
-                })
-                .await;
-            });
+            ::host::diag::log(level, &entry.target, &entry.message);
         }
         self.shell.push_note(tone, msg.clone());
         self.toasts.push(tone, msg);
@@ -523,6 +511,9 @@ impl App {
         panes::organizer::flush_pending(self);
         panes::note::flush_pending(self);
         panes::findings::flush_pending(self);
+        if !self.inline {
+            backend::trust::adopt_used_workspaces();
+        }
         let new_host = match Host::open(&folder) {
             Ok(host) => Arc::new(host),
             Err(err) => {
@@ -593,6 +584,9 @@ impl App {
         self.proxy_addr = None;
         self.proxy_busy = false;
         self.reset_pane_states();
+        // The log names the targets worked on, and an export of it goes into the open
+        // workspace: nothing of the one left behind stays.
+        self.shell.app_logs.clear();
         self.shell.workspace_gate_open = false;
         self.shell.workspace_gate_error = None;
         self.shell.workspace_create_path.clear();
@@ -617,6 +611,7 @@ impl App {
         self.enter_workspace_tabs(act);
         self.toast(Tone::Success, format!("Switched workspace to {new_name}."));
         authz::announce_live(self);
+        panes::settings::trust::announce(self);
     }
 
     fn reset_pane_states(&mut self) {
@@ -772,6 +767,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .chain(panes::settings::dialog(app, cx))
         .chain(panes::message::overlay(app, cx))
         .chain(shell::palette(app, cx))
+        .chain(crash_notice::dialog(app, cx))
         .collect();
     let toasts = toast_stack(app, cx);
     let hud = frame_stats_hud(app, cx);
@@ -1092,7 +1088,10 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     }
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
-        ui.send(|app: &mut App, _| authz::announce_live(app));
+        ui.send(|app: &mut App, _| {
+            authz::announce_live(app);
+            panes::settings::trust::announce(app);
+        });
         if !headless {
             shell::footer::watch(&host, &ui, rt.state().workspace_epoch);
             let ui_hb = ui.clone();
@@ -1133,10 +1132,13 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             });
             let ui_rest = ui.clone();
             let resume = host.resume_rest_api();
+            let epoch = rt.state().workspace_epoch;
             host.runtime().spawn(async move {
                 if let Err(err) = resume.await {
                     ui_rest.send(move |app: &mut App, _| {
-                        app.toast(Tone::Warning, format!("REST API did not resume: {err}"));
+                        if app.workspace_epoch == epoch {
+                            app.toast(Tone::Warning, format!("REST API did not resume: {err}"));
+                        }
                     });
                 }
             });
@@ -1151,6 +1153,9 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             });
         }
         app.ui = Some(handle);
+        if !headless {
+            crash_notice::check(app);
+        }
         shell::footer::refresh(app);
         if let Some((open, w)) = app.host.as_ref().and_then(|h| h.saved_files_panel()) {
             panes::files::restore_panel(app, open, w);
@@ -1199,6 +1204,7 @@ fn end_on_signals() -> std::io::Result<()> {
 }
 
 fn main() -> Result<(), String> {
+    ::host::diag::init("desktop");
     let args = Args::from_env()?;
     let headless = args.headless();
     end_on_signals().map_err(|e| format!("cannot watch for signals: {e}"))?;

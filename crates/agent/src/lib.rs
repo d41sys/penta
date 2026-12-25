@@ -9,6 +9,7 @@ pub mod budget;
 pub mod compaction;
 mod coverage_claim;
 pub mod cti_refresh;
+mod effect_gate;
 pub mod evidence;
 pub mod fingerprint;
 pub mod guardrails;
@@ -63,6 +64,7 @@ pub use cti_refresh::{
     CATALOG_MAX_AGE_MS, EPSS_FEED_URL, KEV_FEED_URL, RefreshError, RefreshReport, refresh_epss,
     refresh_kev,
 };
+pub use effect_gate::{tool_call_deletes, tool_call_doubt};
 pub use evidence::{
     CodeRef, EvidenceClaim, EvidenceError, MAX_BLOB_HASHES, MAX_CODE_REF_LINES, MAX_CODE_REFS,
     MAX_TRAFFIC_IDS, check_evidence, check_traffic_matches_target,

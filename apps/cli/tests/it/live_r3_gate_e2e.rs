@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -59,9 +59,7 @@ impl Drop for TempDirGuard {
 }
 
 fn run_penta(args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
-    let out = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .args(args)
-        .output()?;
+    let out = crate::cli().args(args).output()?;
     Ok(out)
 }
 
@@ -471,7 +469,7 @@ fn live_gate_eval_report_preregistered_verdict_exit_codes_0_2_3()
 fn live_mcp_serve_stdio_query_binary_re_and_summary_e2e() -> Result<(), Box<dyn std::error::Error>>
 {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let temp = TempDirGuard::new("penta-r3-mcp-e2e")?;
     let ws_dir = temp.path().join("ws");
@@ -489,7 +487,7 @@ fn live_mcp_serve_stdio_query_binary_re_and_summary_e2e() -> Result<(), Box<dyn 
         serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "query_binary_re", "arguments": {"blob_hash": "../../etc/passwd", "kind": "strings"}}}),
     ];
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cli"))
+    let mut child = crate::cli()
         .args(["mcp", "serve", "--workspace", &path_str(&ws_dir)])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

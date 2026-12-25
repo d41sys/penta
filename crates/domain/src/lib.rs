@@ -10,6 +10,7 @@ pub mod crash_triage;
 pub mod cti;
 pub mod cve_patch_check;
 pub mod cvss4;
+pub mod disk;
 pub mod dsl;
 pub mod events;
 pub mod export;
@@ -139,7 +140,10 @@ pub use grc::{
     render_grc_board_report_html, render_retest_attestation_html,
     render_retest_attestation_markdown,
 };
-pub use har::{export_traffic_har, export_traffic_har_redacted, redact_har_value};
+pub use har::{
+    HarWritten, export_traffic_har, export_traffic_har_redacted, redact_har_value,
+    save_traffic_har, write_traffic_har,
+};
 pub use headers::{CREDENTIAL_HEADERS, HeaderList, is_credential_header};
 pub use hosts::{
     DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
@@ -211,26 +215,34 @@ pub use static_re::{
 pub use store::{
     AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
     AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord, AuthMacroRecord, BodyReader,
-    CUT_BODY_REASON, CatalogStatus, CommandAuditRecord, ControlCheck, CoverageEntryRecord,
-    CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
-    FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
-    HiddenTurns, HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow,
-    LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT,
-    MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
-    MAX_LLM_TELEMETRY_LIMIT, NewWsConnection, OastCallbackRecord, PamDynamicLeaseRow,
-    PamElevationRow, PamMachineIdentityRow, PassiveAlertRecord, PersistedRewriteRule,
-    PkiCertificateRow, PocReplayRecord, ProofManifest, ProtectionAuditRow, ProvenFinding,
-    ProviderTelemetrySummary, RESOLVED_FINDING_STATUSES, RUN_HISTORY_TURN_WINDOW,
-    RetestTransitionOutcome, RetestVerdict, RsiLessonRecord, RunHistoryHit, RunHistoryKind,
-    SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
-    TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,
-    TrafficState, TrafficTool, VaultSecretRow, VerdictBy, WebSocketFrameRecord, WorkflowRunRow,
-    WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved, given_by_words,
+    CAPTURE_CUT_REASON, CUT_BODY_REASON, CatalogStatus, CommandAuditRecord, ControlCheck,
+    CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord,
+    FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord,
+    FindingTriageRecord, HiddenTurns, HoneytokenRow, HypothesisRecord, IntegrityReport,
+    KEV_CATALOG, KmsKeyRow, LOW_DISK_BYTES, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord,
+    MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
+    MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
+    OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
+    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord, ProofManifest,
+    ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, RESOLVED_FINDING_STATUSES,
+    RUN_HISTORY_TURN_WINDOW, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
+    RunHistoryHit, RunHistoryKind, SessionCookieRecord, SseEventRecord, StoreError,
+    StoredBinaryTriageRecord, TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord,
+    TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, VerdictBy,
+    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open,
+    finding_is_resolved, given_by_words,
 };
 pub use store::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
     NewAttachment,
 };
+pub use store::{
+    BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
+    PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
+    restore_backup, salvage_workspace, workspace_database,
+};
+pub use store::{InactiveGrant, adopt_used_workspaces, trust_problem};
+pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
     MAX_CWE_IDS_PER_ITEM, MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES,

@@ -642,6 +642,34 @@ impl RewriteEngine {
         body: &mut Vec<u8>,
         in_scope: bool,
     ) -> Vec<RewriteTraceEntry> {
+        self.response_rules(method, host, path, status, headers, Some(body), in_scope)
+    }
+
+    /// The status and header actions of [`Self::apply_response`], for a response whose body is
+    /// not here: a body pattern that matches nothing (`$`) would still write one.
+    pub(crate) fn apply_response_head(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        status: &mut u16,
+        headers: &mut HeaderList,
+        in_scope: bool,
+    ) -> Vec<RewriteTraceEntry> {
+        self.response_rules(method, host, path, status, headers, None, in_scope)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn response_rules(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        status: &mut u16,
+        headers: &mut HeaderList,
+        body: Option<&mut Vec<u8>>,
+        in_scope: bool,
+    ) -> Vec<RewriteTraceEntry> {
         let rules = self
             .rules
             .read()
@@ -651,6 +679,9 @@ impl RewriteEngine {
         let vars = self.variables();
         let mut method = method.to_string();
         let mut path_copy = path.to_string();
+        let head_only = body.is_none();
+        let mut nothing = Vec::new();
+        let body = body.unwrap_or(&mut nothing);
         for rule in &rules {
             if !rule.matches(
                 RewritePhase::Response,
@@ -663,6 +694,9 @@ impl RewriteEngine {
                 continue;
             }
             for action in &rule.actions {
+                if head_only && matches!(action, CompiledAction::ReplaceBody(..)) {
+                    continue;
+                }
                 let message = Message {
                     method: &mut method,
                     path: &mut path_copy,

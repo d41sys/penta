@@ -302,6 +302,18 @@ impl Host {
         }
     }
 
+    /// Clients that would not take the running proxy's certificate.
+    pub fn tls_refusals(&self) -> impl Future<Output = Vec<proxy::TlsRefusal>> + Send + 'static {
+        let proxy = Arc::clone(&self.proxy);
+        async move {
+            proxy
+                .lock()
+                .await
+                .as_ref()
+                .map_or_else(Vec::new, RunningProxy::tls_refusals)
+        }
+    }
+
     /// The address the proxy listens on; `None` while it is stopped.
     pub fn proxy_addr(&self) -> impl Future<Output = Option<String>> + Send + 'static {
         let proxy = Arc::clone(&self.proxy);
@@ -486,6 +498,15 @@ impl Host {
             *guard = Some(running);
             Ok(addr)
         }
+    }
+
+    /// Put the saved listener settings back to the defaults, for when they cannot be read.
+    pub fn reset_listener(&self) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        let task = self
+            .runtime
+            .spawn_blocking(move || ListenerSettings::reset(&store));
+        async move { task.await.map_err(|e| e.to_string())? }
     }
 
     /// Change the saved listener settings with `edit` and hand them to the running proxy and
@@ -1464,7 +1485,13 @@ mod upstream_tests {
                 .await
                 .unwrap_err();
             assert!(refused.contains("unreadable"), "{refused}");
+            assert!(direct.lock().unwrap().is_empty());
+            // The way out: back to the defaults, and requests go again.
+            host.reset_listener().await.unwrap();
+            host.replay(request(origin), None, SendSettings::default())
+                .await
+                .unwrap();
         });
-        assert!(direct.lock().unwrap().is_empty());
+        assert!(!direct.lock().unwrap().is_empty());
     }
 }

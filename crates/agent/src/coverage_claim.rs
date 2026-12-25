@@ -154,7 +154,11 @@ pub(crate) fn check_coverage(
         // A finding with no exchange, such as an imported one.
         return Ok(());
     }
-    cited.retain(|exchange| exchange.state == TrafficState::Complete);
+    // A cut answer shows that something is there, never that it is not.
+    let finds = claim.outcome == CoverageOutcome::Reported;
+    cited.retain(|exchange| {
+        exchange.state == TrafficState::Complete && (finds || !exchange.response_body_cut())
+    });
     if cited.is_empty() {
         return Err("none of the exchanges got a response, so they show nothing".to_string());
     }
@@ -342,6 +346,19 @@ mod tests {
             state,
             ..TrafficRecord::default()
         }
+    }
+
+    #[test]
+    fn a_cut_answer_cannot_show_that_nothing_is_there() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let cut = store.record_traffic(&TrafficRecord {
+            state_reason: format!("{}: the first 1 bytes are kept", domain::CAPTURE_CUT_REASON),
+            ..exchange("GET", "a.example", "/api", TrafficState::Complete)
+        })?;
+        for outcome in [CoverageOutcome::NoIssueFound, CoverageOutcome::RuledOut] {
+            assert!(check_coverage(&store, &claim("/api", outcome, vec![cut])).is_err());
+        }
+        Ok(())
     }
 
     fn claim(surface: &str, outcome: CoverageOutcome, traffic_ids: Vec<i64>) -> CoverageClaim<'_> {

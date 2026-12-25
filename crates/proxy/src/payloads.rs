@@ -1504,7 +1504,8 @@ mod tests {
     #[test]
     fn file_source_reads_lines_and_reports_missing_files() -> Result<(), Box<dyn std::error::Error>>
     {
-        let path = std::env::temp_dir().join(format!("penta-payloads-{}.txt", std::process::id()));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("payloads.txt");
         std::fs::write(&path, "one\r\ntwo\n")?;
         let from_file = set(PayloadSource::File { path: path.clone() });
         assert_eq!(build_payloads(&from_file, None, 100)?, ["one", "two"]);

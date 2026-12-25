@@ -1,24 +1,31 @@
 //! Native cross-OS `penta` CLI entry point.
 
+// First: its printing macros are in scope for what follows.
+#[macro_use]
+mod out;
+
+mod backup_cmd;
 pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
 pub mod openapi_cmd;
 pub mod proof_verifier;
+mod recording_notes;
+mod restore_notes;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AutonomousConfig, HttpLlmBackend, LlmProviderKind, ModelProfile, ReplayLlmBackend, ScanFormat,
-    ingest_scan_output, run_autonomous_loop,
+    AutonomousConfig, AutonomousContext, AutonomousRunOptions, HttpLlmBackend, LlmProviderKind,
+    ModelProfile, ReplayLlmBackend, ScanFormat, ingest_scan_output,
+    run_autonomous_loop_with_options,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use doctor::{
@@ -30,13 +37,14 @@ use domain::protocols::{CaptureFormat, MAX_CAPTURE_BYTES, dissect_capture};
 use domain::{
     AssetGraph, BlobStore, ConfinedRepo, EventBus, ExportRedactionGate, ExportRedactor,
     FindingRecord, FindingRetestInput, HeaderList, ImportLimits, LinkedReport, ReportFormat,
-    Screenshots, VerdictBy, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
+    Screenshots, TrafficRecord, VerdictBy, WorkspaceLayout, WorkspaceManifest, WorkspaceStore,
     enrich_findings_with_retests, export_executive_report_html_linked, export_findings_csv,
     export_findings_json, export_findings_markdown_linked, export_findings_sarif,
     export_traffic_har, export_traffic_har_redacted, export_workspace_archive,
     export_workspace_attestation, export_workspace_pdf, import_burp_items, import_traffic_har,
     is_xml_file, load_manifest, open_import_file, redact_enriched_findings,
-    restore_workspace_archive, sha256_hex,
+    restore_workspace_archive, save_traffic_har, sha256_hex, verify_workspace_archive,
+    write_traffic_har,
 };
 use lab::{STARTER_LABS, start_practice_lab};
 use plugins::{
@@ -45,8 +53,8 @@ use plugins::{
     handle_mcp_server_request_with_ctx, installer,
 };
 use policy::{
-    MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind, SigningKeyPair,
-    WorkspaceRoot, parse_burp_scope,
+    AgentGrants, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeRuleKind,
+    SigningKeyPair, WorkspaceRoot, parse_burp_scope,
 };
 use protect::keychain::EncryptedFileKeySealer;
 use protect::screenshot::{ScreenshotSanitizer, write_markdown_report};
@@ -111,6 +119,10 @@ enum Commands {
         workspace: PathBuf,
         #[arg(long, default_value = "127.0.0.1:8788")]
         listen: String,
+        /// Put the saved proxy settings back to the defaults and exit: the way out when they
+        /// cannot be read. Upstream proxies and client certificates are removed.
+        #[arg(long)]
+        reset_settings: bool,
     },
     /// Search and inspect zero-bloat JIT plugins from a registry without installing.
     Plugin {
@@ -231,6 +243,8 @@ enum Commands {
         /// Deterministically replay a previously recorded LLM session ID offline.
         #[arg(long)]
         replay_session: Option<String>,
+        #[command(flatten)]
+        allowed: AllowFlags,
     },
     /// Infisical-class protection commands: secret/PII scanning, export redaction, and honeytokens.
     Protect {
@@ -435,6 +449,19 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// List the stored permissions of a workspace that were not given on this machine, and so
+    /// do nothing, and allow the ones you name.
+    Trust {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Allow one listed permission on this machine, by the code that starts its line.
+        /// Repeatable.
+        #[arg(long = "accept", value_name = "CODE")]
+        accept: Vec<String>,
+        /// Allow every permission listed, after asking on the terminal.
+        #[arg(long, conflicts_with = "accept")]
+        all: bool,
+    },
     /// Search Penta's built-in manual and architecture reference.
     Docs {
         /// Optional search term filtering built-in topics.
@@ -571,14 +598,33 @@ enum PluginCommands {
     },
 }
 
+/// What a person lets an agent change for one run. Without it an agent only reads.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct AllowFlags {
+    /// Let the agent change data (POST, PUT, PATCH, GraphQL mutations) on this in-scope host
+    /// for this run. Repeatable. Never covers deletion.
+    #[arg(long = "allow-write", value_name = "HOST")]
+    allow_write: Vec<String>,
+    /// Let the agent delete data (DELETE and method overrides that mean it) on this in-scope
+    /// host for this run. Repeatable.
+    #[arg(long = "allow-destroy", value_name = "HOST")]
+    allow_destroy: Vec<String>,
+}
+
+impl AllowFlags {
+    fn grants(&self, scope: &ScopePolicy) -> Result<AgentGrants, String> {
+        AgentGrants::new(&self.allow_write, &self.allow_destroy, scope)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum McpCommands {
     /// Serve workspace tools over stdio JSON-RPC 2.0: the read-only ones (`list_assets`,
     /// `query_traffic`, `api_map`, `list_findings`, `query_binary_re`, `get_workspace_summary`,
     /// `re_*`) and the ones behind the workspace's scope, passive lock and approval rules (`send_http`,
     /// `repeat_request`, `run_plugin_action`, `source_list`, `source_read`, `source_grep`,
-    /// `record_finding`). A call that needs approval is refused unless an approval rule allows
-    /// it.
+    /// `record_finding`). A call that needs approval is refused unless an approval rule or an
+    /// `--allow-*` flag allows it.
     Serve {
         #[arg(long)]
         workspace: PathBuf,
@@ -589,6 +635,8 @@ enum McpCommands {
         /// Source folder served by `source_list`, `source_read` and `source_grep`.
         #[arg(long)]
         source: Option<PathBuf>,
+        #[command(flatten)]
+        allowed: AllowFlags,
     },
 }
 
@@ -814,7 +862,37 @@ enum SuiteCommands {
 
 #[derive(Debug, Subcommand)]
 enum StorageCommands {
-    /// Purge captured traffic records (and FTS5 index entries) for a specific host or the entire workspace.
+    /// Back up the workspace database now.
+    Backup {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
+    /// List the backups of the workspace database, newest first.
+    Backups {
+        #[arg(long)]
+        workspace: PathBuf,
+    },
+    /// Put a backup back in place of the database (the workspace must be closed). The database
+    /// it replaces is kept beside the backups.
+    Restore {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// The backup's name, as `storage backups` lists it.
+        #[arg(long)]
+        from: String,
+    },
+    /// Copy what can be read of a damaged workspace into a new one, leaving it as it is.
+    Salvage {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// An empty or new folder.
+        #[arg(long)]
+        into: PathBuf,
+    },
+    /// Purge captured traffic records (and FTS5 index entries) for a specific host or the entire
+    /// workspace. Older hourly and upgrade backups are deleted once a fresh one has been made
+    /// and checked; if it cannot be, they are kept and the output names them. Databases a
+    /// restore replaced are never deleted.
     Purge {
         #[arg(long)]
         workspace: PathBuf,
@@ -1011,23 +1089,31 @@ fn is_rfc9110_tchar(byte: u8) -> bool {
 
 fn parse_cli_headers(raw_headers: &[String]) -> Result<HeaderList, String> {
     let mut map = HeaderList::new();
-    for raw in raw_headers {
+    // A header often carries a credential, and errors reach the log: a message names the
+    // header by its position, and its name when that is a name, never what was typed.
+    for (at, raw) in raw_headers.iter().enumerate() {
+        let nth = at + 1;
+        let name = raw
+            .split_once(':')
+            .map(|(name, _)| name)
+            .filter(|name| !name.is_empty() && name.bytes().all(is_rfc9110_tchar));
+        let which = name.map_or_else(|| format!("#{nth}"), |name| format!("#{nth} ({name})"));
         if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
             return Err(format!(
-                "invalid --header {raw:?}: CR, LF, and NUL bytes are forbidden in HTTP headers (RFC 9110 §5.5)"
+                "invalid --header {which}: CR, LF, and NUL bytes are forbidden in HTTP headers (RFC 9110 §5.5)"
             ));
         }
         let Some((name, value)) = raw.split_once(':') else {
             return Err(format!(
-                "invalid --header {raw:?}: expected 'Name: Value' format"
+                "invalid --header {which}: expected 'Name: Value' format"
             ));
         };
         if name.trim().is_empty() {
-            return Err(format!("invalid --header {raw:?}: header name is empty"));
+            return Err(format!("invalid --header {which}: header name is empty"));
         }
         if !name.bytes().all(is_rfc9110_tchar) {
             return Err(format!(
-                "invalid --header {raw:?}: header name '{name}' contains invalid RFC 9110 §5.6.2 token character(s)"
+                "invalid --header {which}: the header name contains invalid RFC 9110 §5.6.2 token character(s)"
             ));
         }
         map.push(name, value.trim_matches([' ', '\t']));
@@ -2017,63 +2103,6 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug)]
-struct EphemeralTempDir {
-    path: PathBuf,
-}
-
-impl EphemeralTempDir {
-    fn create(prefix: &str) -> Result<Self, String> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let base = std::env::temp_dir();
-
-        for _ in 0..32 {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = base.join(format!("penta-{prefix}-{pid}-{nanos}-{seq}"));
-            match create_private_dir_exclusive(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(format!(
-                        "failed to create ephemeral verification directory '{}': {err}",
-                        candidate.display()
-                    ));
-                }
-            }
-        }
-        Err("failed to allocate unique ephemeral verification directory".to_string())
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for EphemeralTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn create_private_dir_exclusive(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir(path)
-    }
-}
-
 fn ensure_not_symlink_output_path(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -2138,6 +2167,10 @@ fn ensure_archive_file_readable(archive: &Path) -> Result<(), String> {
 
 fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
     match action {
+        StorageCommands::Backup { workspace } => backup_cmd::now(&workspace),
+        StorageCommands::Backups { workspace } => backup_cmd::list(&workspace),
+        StorageCommands::Restore { workspace, from } => backup_cmd::restore(&workspace, &from),
+        StorageCommands::Salvage { workspace, into } => backup_cmd::salvage(&workspace, &into),
         StorageCommands::Purge {
             workspace,
             host,
@@ -2164,25 +2197,29 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
             let layout = WorkspaceLayout::from_root(&workspace);
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
-            let (gone, scope_label) = match scope {
-                Some(target_host) => {
-                    let gone = store
-                        .purge_traffic_by_host(&target_host, &blobs)
-                        .map_err(|e| e.to_string())?;
-                    (gone, format!("host:{target_host}"))
-                }
-                None => {
-                    let gone = store.purge_all_traffic(&blobs).map_err(|e| e.to_string())?;
-                    (gone, "all".to_string())
-                }
+            let (purged, scope_label) = match scope {
+                Some(target_host) => (
+                    store.purge_traffic_by_host(&target_host, &blobs),
+                    format!("host:{target_host}"),
+                ),
+                None => (store.purge_all_traffic(&blobs), "all".to_string()),
             };
+            // A purge can fail after its rows are gone: the backups are still to be told.
+            let gone = purged.map_err(|e| match store.take_purge_notice() {
+                Some(backups) => format!("{e}. {backups}"),
+                None => e.to_string(),
+            })?;
             let deleted_traffic = gone.deleted;
             for failure in &gone.blob_failures {
                 eprintln!("warning: stored body not removed: {failure}");
             }
 
+            let backups = store.take_purge_notice().unwrap_or_default();
             if as_json {
                 let out = serde_json::json!({
+                    "backups_removed": backups.removed,
+                    "backups_still_holding_it": backups.kept,
+                    "backup_trouble": backups.trouble,
                     "deleted_traffic": deleted_traffic,
                     "kept_traffic": gone.kept.len(),
                     "bodies_kept_until_gc": gone.kept_fresh,
@@ -2197,6 +2234,9 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
                 );
                 if let Some(kept) = gone.kept_summary() {
                     println!("{kept}.");
+                }
+                if backups.removed > 0 || backups.kept > 0 {
+                    println!("{backups}");
                 }
                 match gone.kept_fresh {
                     0 => {}
@@ -2278,46 +2318,15 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
                     workspace.display()
                 ));
             }
-            let existed_before = ensure_not_symlink_output_path(&out)?;
+            ensure_not_symlink_output_path(&out)?;
             let export_target = match out.parent() {
                 Some(parent) if parent.as_os_str().is_empty() => Path::new(".").join(&out),
                 _ => out.clone(),
             };
-            if let Some(parent) = export_target.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "failed to create parent directory for archive '{}': {e}",
-                        out.display()
-                    )
-                })?;
-            }
-            write_private_no_symlink(&export_target, &[])?;
-
-            let summary = match export_workspace_archive(&workspace, &export_target, now_epoch_ms())
-            {
-                Ok(summary) => summary,
-                Err(err) => {
-                    if !existed_before {
-                        let _ = fs::remove_file(&export_target);
-                    }
-                    return Err(err.to_string());
-                }
-            };
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&export_target, fs::Permissions::from_mode(0o600)).map_err(
-                    |e| {
-                        format!(
-                            "failed to set 0o600 permissions on archive '{}': {e}",
-                            out.display()
-                        )
-                    },
-                )?;
-            }
+            // Written beside `out` and renamed over it only once it is known to restore, so
+            // a refused export leaves an earlier archive there as it was.
+            let summary = export_workspace_archive(&workspace, &export_target, now_epoch_ms())
+                .map_err(|e| e.to_string())?;
 
             if as_json {
                 let payload = serde_json::json!({
@@ -2345,28 +2354,26 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
             json: as_json,
         } => {
             ensure_archive_file_readable(&archive)?;
-            let ephemeral = EphemeralTempDir::create("archive-verify")?;
-            let summary =
-                restore_workspace_archive(&archive, ephemeral.path()).map_err(|e| e.to_string())?;
-            drop(ephemeral);
+            // Read through without unpacking: the workspace may not fit the temporary disk.
+            let report = verify_workspace_archive(&archive).map_err(|e| e.to_string())?;
 
             if as_json {
                 let payload = serde_json::json!({
                     "verified": true,
-                    "archive_path": summary.archive_path,
-                    "file_count": summary.file_count,
-                    "total_bytes": summary.total_bytes,
-                    "archive_blake3": summary.archive_blake3,
+                    "archive_path": archive.display().to_string(),
+                    "file_count": report.file_count,
+                    "total_bytes": report.archive_bytes,
+                    "archive_blake3": report.archive_blake3,
                 });
                 let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
                 println!("{text}");
             } else {
                 println!(
                     "Archive OK: {} ({} file(s), {} bytes, blake3:{})",
-                    summary.archive_path,
-                    summary.file_count,
-                    summary.total_bytes,
-                    summary.archive_blake3
+                    archive.display(),
+                    report.file_count,
+                    report.archive_bytes,
+                    report.archive_blake3
                 );
             }
             Ok(())
@@ -2380,6 +2387,18 @@ fn execute_archive_cmd(action: ArchiveCommands) -> Result<(), String> {
             ensure_not_symlink_restore_dest(&dest)?;
             let _writer = writer(&dest, None)?;
             let summary = restore_workspace_archive(&archive, &dest).map_err(|e| e.to_string())?;
+            // One of an older schema is warned about when it is first opened and upgraded.
+            if let Ok(store) =
+                WorkspaceStore::open_read_only(WorkspaceLayout::from_root(&dest).db_file)
+            {
+                warn_inactive_grants(&store, &dest);
+            }
+            for missing in restore_notes::missing_secrets(&dest)? {
+                eprintln!(
+                    "Archives carry no secrets: enter {missing} again (desktop: Settings) before \
+                     sending through it."
+                );
+            }
 
             if as_json {
                 let payload = serde_json::json!({
@@ -2755,6 +2774,80 @@ fn execute_ingest_capture_cmd(opts: &IngestCaptureOptions<'_>) -> Result<(), Str
     Ok(())
 }
 
+/// Where [`export_har`] writes.
+enum HarOut<'a> {
+    File(&'a Path),
+    Stream(&'a mut dyn Write),
+}
+
+/// `penta export --format har`: every recorded exchange, one at a time, so that none is left
+/// out however many there are. Returns how many secrets were masked.
+fn export_har(
+    layout: &WorkspaceLayout,
+    store: &WorkspaceStore,
+    out: HarOut<'_>,
+    no_redact: bool,
+    known_secrets: Vec<String>,
+) -> Result<(usize, usize), String> {
+    let redactor = CliExportRedactor::new(known_secrets);
+    let blobs = BlobStore::for_workspace(layout).ok();
+    let ids = store.traffic_ids().map_err(|e| e.to_string())?;
+    let mut redacted = 0;
+    let document = |record: &TrafficRecord| {
+        let one = std::slice::from_ref(record);
+        if no_redact {
+            export_traffic_har(one, blobs.as_ref())
+        } else {
+            let (har, count) = export_traffic_har_redacted(
+                one,
+                blobs.as_ref(),
+                &redactor,
+                proxy::unpack_for_export,
+            );
+            redacted += count;
+            har
+        }
+    };
+    let written = match out {
+        HarOut::File(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            save_traffic_har(store, &ids, path, document)
+        }
+        HarOut::Stream(out) => write_traffic_har(store, &ids, out, document),
+    }
+    .map_err(|e| e.to_string())?;
+    if written.missing > 0 {
+        eprintln!(
+            "warning: {} exchanges were deleted meanwhile and are not in the HAR",
+            written.missing
+        );
+    }
+    if written.unreadable_bodies > 0 {
+        eprintln!(
+            "warning: {} bodies could not be read; the HAR says which",
+            written.unreadable_bodies
+        );
+    }
+    Ok((redacted, written.unreadable_bodies))
+}
+
+fn fail_on_breach(
+    store: &WorkspaceStore,
+    threshold: Option<SeverityThreshold>,
+) -> Result<ExitCode, String> {
+    if let Some(threshold) = threshold {
+        let findings = gate_findings_from_store(store).map_err(|e| e.to_string())?;
+        if evaluate_severity_gate(&findings, threshold, false, GateLane::Any).breached {
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn render_workspace_export(
     layout: &WorkspaceLayout,
     manifest_name: &str,
@@ -2764,7 +2857,7 @@ fn render_workspace_export(
     no_redact: bool,
     known_secrets: Vec<String>,
 ) -> Result<(LinkedReport, usize), String> {
-    let redactor = CliExportRedactor::new(known_secrets);
+    let redactor = CliExportRedactor::new(known_secrets.clone());
     let plain = LinkedReport::plain;
     let blobs = || BlobStore::for_workspace(layout).map_err(|e| e.to_string());
     // The report makers mask as they lay out; `--no-redact` hands them a mask that keeps all.
@@ -2807,20 +2900,11 @@ fn render_workspace_export(
             Ok((plain(report.content), report.secrets_redacted))
         }
         ExportFormat::Har => {
-            let blobs = BlobStore::for_workspace(layout).ok();
-            let traffic = store.list_traffic(5000).map_err(|e| e.to_string())?;
-            let (har, count) = if no_redact {
-                (export_traffic_har(&traffic, blobs.as_ref()), 0)
-            } else {
-                export_traffic_har_redacted(
-                    &traffic,
-                    blobs.as_ref(),
-                    &redactor,
-                    proxy::unpack_for_export,
-                )
-            };
-            let rendered = serde_json::to_string_pretty(&har).map_err(|e| e.to_string())?;
-            Ok((plain(rendered), count))
+            let mut har = Vec::new();
+            let sink = HarOut::Stream(&mut har);
+            let (count, _) = export_har(layout, store, sink, no_redact, known_secrets)?;
+            let har = String::from_utf8(har).map_err(|e| e.to_string())?;
+            Ok((plain(har), count))
         }
         ExportFormat::Md
         | ExportFormat::Sarif
@@ -2861,7 +2945,7 @@ fn render_workspace_export(
                 ExportFormat::Sarif => LinkedReport::plain(export_findings_sarif(&items)),
                 ExportFormat::Html => {
                     let coverage = store.list_coverage_entries().map_err(|e| e.to_string())?;
-                    let passive = store.list_passive_alerts(1000).map_err(|e| e.to_string())?;
+                    let passive = store.all_passive_alerts().map_err(|e| e.to_string())?;
                     let mut name = manifest_name.to_string();
                     if !no_redact {
                         (name, name_count) = redactor.redact(manifest_name);
@@ -3032,9 +3116,12 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
             | WorkflowCommands::CbomTls { .. } => None,
         },
         Commands::Storage { action } => match action {
-            StorageCommands::Purge { workspace, .. } | StorageCommands::Gc { workspace, .. } => {
-                Some(Existing(workspace))
-            }
+            StorageCommands::Purge { workspace, .. }
+            | StorageCommands::Gc { workspace, .. }
+            | StorageCommands::Restore { workspace, .. }
+            // Salvage copies the database and its log one after the other.
+            | StorageCommands::Salvage { workspace, .. } => Some(Existing(workspace)),
+            StorageCommands::Backup { .. } | StorageCommands::Backups { .. } => None,
         },
         Commands::Bench { action } => match action {
             BenchCommands::Pentestbench(args) => args.workspace.as_deref().map(Existing),
@@ -3062,7 +3149,9 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Ctl { .. }
         // Takes the writer lock itself, and only when no process holds it.
         | Commands::Stop { .. }
-        | Commands::Docs { .. } => None,
+        | Commands::Docs { .. }
+        // Writes only Penta's own record of what is trusted.
+        | Commands::Trust { .. } => None,
     }
 }
 
@@ -3300,14 +3389,33 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             }
         },
-        Commands::Proxy { workspace, listen } => {
+        Commands::Proxy {
+            workspace,
+            listen,
+            reset_settings,
+        } => {
+            if reset_settings {
+                let layout = WorkspaceLayout::from_root(&workspace);
+                load_manifest(&layout).map_err(|e| e.to_string())?;
+                let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+                proxy::ListenerSettings::reset(&store)?;
+                println!(
+                    "Proxy settings reset to the defaults: no upstream proxy and no client \
+                     certificate."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let listen_addr = validate_loopback_listen_addr(&listen)?;
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
+            let mut events = bus.subscribe();
             let policy = scope_policy(&manifest, &store)?;
+            let recording = recording_notes::watch(store.clone());
+            let watched = store.clone();
+            let backups = backup_cmd::watch(store.clone(), layout.db_file.clone());
             let running = start_proxy(
                 ProxyConfig {
                     listen_addr: listen_addr.to_string(),
@@ -3323,9 +3431,48 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             .map_err(|e| e.to_string())?;
             println!("Penta MITM Proxy listening on http://{}", running.addr);
             println!("Press Ctrl+C to stop.");
+            // Why there is no traffic, said once for each host.
+            let reporting = tokio::spawn(async move {
+                let mut told = std::collections::HashSet::new();
+                loop {
+                    match events.recv().await {
+                        Ok(event) if event.payload.get("tls_refused").is_some() => {
+                            let host = format!(
+                                "{}:{}",
+                                event.payload["host"].as_str().unwrap_or_default(),
+                                event.payload["port"]
+                            );
+                            if told.insert(host.clone()) {
+                                println!(
+                                    "{}. Nothing from it is recorded: trust the CA (http://{} \
+                                     through the proxy), or add {host} to the TLS pass-through \
+                                     hosts.",
+                                    event.summary,
+                                    proxy::ca::CA_DOWNLOAD_HOST
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        Ok(_) | Err(_) => {}
+                    }
+                }
+            });
             let serving = until_stopped().await;
+            reporting.abort();
+            for refusal in running.tls_refusals() {
+                println!(
+                    "{} refused Penta's certificate for {} {} time(s) ({})",
+                    refusal.client,
+                    refusal.passthrough_pattern(),
+                    refusal.count,
+                    refusal.reason
+                );
+            }
             running.shutdown();
             drop(serving);
+            recording.abort();
+            backups.abort();
+            recording_notes::summarize(&watched);
             Ok(())
         }
         Commands::Plugin { action } => match action {
@@ -3389,7 +3536,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 workspace,
                 proxy_url,
                 source,
-            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref()).await,
+                allowed,
+            } => serve_mcp_stdio(&workspace, proxy_url, source.as_deref(), &allowed).await,
         },
         Commands::Export {
             workspace,
@@ -3406,6 +3554,20 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 eprintln!(
                     "warning: --no-redact: the export holds secrets and personal data as recorded"
                 );
+            }
+            if format == ExportFormat::Har {
+                let mut stdout = io::stdout().lock();
+                let sink = out
+                    .as_deref()
+                    .map_or(HarOut::Stream(&mut stdout), HarOut::File);
+                let (redacted, _) = export_har(&layout, &store, sink, no_redact, Vec::new())?;
+                if let Some(out_path) = out {
+                    println!(
+                        "Exported report to {} ({redacted} secret/PII item(s) auto-redacted)",
+                        out_path.display()
+                    );
+                }
+                return fail_on_breach(&store, fail_on);
             }
             let (report, redacted_count) = render_workspace_export(
                 &layout,
@@ -3434,14 +3596,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     println!("Exported report to {}", out_path.display());
                 }
             }
-            if let Some(threshold) = fail_on {
-                let findings = gate_findings_from_store(&store).map_err(|e| e.to_string())?;
-                let gate = evaluate_severity_gate(&findings, threshold, false, GateLane::Any);
-                if gate.breached {
-                    return Ok(ExitCode::from(2));
-                }
-            }
-            Ok(())
+            return fail_on_breach(&store, fail_on);
         }
         Commands::Retest {
             workspace,
@@ -3593,6 +3748,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             api_key_env,
             session_id,
             replay_session,
+            allowed,
         } => {
             let layout = WorkspaceLayout::from_root(&workspace);
             let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
@@ -3600,27 +3756,30 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
             let vault = AgentVaultBroker::ephemeral();
+            warn_inactive_grants(&store, &workspace);
             let policy = scope_policy(&manifest, &store)?;
             let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
             let mut cfg = AutonomousConfig::new(sid);
+            let options = AutonomousRunOptions {
+                grants: allowed.grants(&policy)?,
+                ..AutonomousRunOptions::default()
+            };
+            let ctx = AutonomousContext {
+                policy: &policy,
+                store: &store,
+                blobs: Some(&blobs),
+                bus: &bus,
+                vault: &vault,
+                proxy: None,
+            };
 
             let summary = if let Some(replay_id) = replay_session {
                 cfg.record_turns = false;
                 let replay =
                     ReplayLlmBackend::from_store(&store, &replay_id).map_err(|e| e.to_string())?;
-                run_autonomous_loop(
-                    &replay,
-                    &cfg,
-                    &objective,
-                    &policy,
-                    &store,
-                    Some(&blobs),
-                    &bus,
-                    &vault,
-                    None,
-                )
-                .await
-                .map_err(|e| e.to_string())?
+                run_autonomous_loop_with_options(&replay, &cfg, &objective, &ctx, &options)
+                    .await
+                    .map_err(|e| e.to_string())?
             } else {
                 let kind = match provider.to_ascii_lowercase().as_str() {
                     "anthropic" => LlmProviderKind::Anthropic,
@@ -3638,19 +3797,9 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                     },
                     api_key,
                 );
-                run_autonomous_loop(
-                    &backend,
-                    &cfg,
-                    &objective,
-                    &policy,
-                    &store,
-                    Some(&blobs),
-                    &bus,
-                    &vault,
-                    None,
-                )
-                .await
-                .map_err(|e| e.to_string())?
+                run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
+                    .await
+                    .map_err(|e| e.to_string())?
             };
             // A run cut short is not a finished one.
             if interrupted().is_some() || STARTED.is_stopped() {
@@ -3670,6 +3819,11 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             println!("{}", summary.final_answer);
             Ok(())
         }
+        Commands::Trust {
+            workspace,
+            accept,
+            all,
+        } => trust_command(&workspace, &accept, all),
         Commands::Protect { action } => match action {
             ProtectCommands::Scan {
                 path,
@@ -4454,13 +4608,116 @@ async fn serve_mcp_stream<R: BufRead + Send + 'static, W: Write>(
     Ok(())
 }
 
+/// Say on stderr which stored permissions do nothing here, and how to allow them. A command
+/// with nobody to ask refuses what they would have covered.
+fn warn_inactive_grants(store: &WorkspaceStore, workspace: &Path) {
+    if let Some(problem) = domain::trust_problem() {
+        eprintln!("warning: {problem}");
+    }
+    match store.inactive_grants() {
+        Ok(grants) if grants.is_empty() => {}
+        Ok(grants) => eprintln!(
+            "warning: {} stored permission(s) in this workspace were not given on this machine \
+             and are off. Review them with: penta trust --workspace {}",
+            grants.len(),
+            workspace.display()
+        ),
+        Err(err) => eprintln!("warning: could not check this workspace's permissions: {err}"),
+    }
+}
+
+/// How `--accept` names a permission: the start of the digest of what was shown. Nothing from
+/// the workspace is in it, so it is safe to paste into a shell.
+fn grant_token(grant: &domain::InactiveGrant) -> &str {
+    grant.digest.get(..16).unwrap_or(&grant.digest)
+}
+
+fn print_grants(grants: &[domain::InactiveGrant]) {
+    for grant in grants {
+        println!("{}\t{} {}", grant_token(grant), grant.id, grant.what);
+        for line in &grant.content {
+            println!("    | {line}");
+        }
+    }
+}
+
+fn trust_command(workspace: &Path, accept: &[String], all: bool) -> Result<(), String> {
+    if let Some(problem) = domain::trust_problem() {
+        return Err(problem);
+    }
+    let layout = WorkspaceLayout::from_root(workspace);
+    let store = open_reader(&layout)?;
+    let inactive = store.inactive_grants().map_err(|e| e.to_string())?;
+    if !all && accept.is_empty() {
+        if inactive.is_empty() {
+            println!("Every stored permission of this workspace is allowed on this machine.");
+        }
+        print_grants(&inactive);
+        // Scope is not switched off for a workspace from elsewhere, so whom it names is shown.
+        let manifest = match load_manifest(&layout) {
+            Ok(manifest) => manifest,
+            // No scope, so nothing in it to show.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(format!("cannot read this workspace's scope: {err}")),
+        };
+        let hosts = scope_policy(&manifest, &store)?.allow_hosts().join(", ");
+        if !hosts.is_empty() {
+            println!(
+                "This workspace's scope lets Penta send to: {}",
+                hosts.escape_debug()
+            );
+        }
+        return Ok(());
+    }
+    let tokens: Vec<String> = if all {
+        if inactive.is_empty() {
+            return Ok(());
+        }
+        print_grants(&inactive);
+        let stdin = io::stdin();
+        if !stdin.is_terminal() {
+            return Err(
+                "--all asks before it allows anything and there is no terminal to ask \
+                        on: name each one with --accept, as listed"
+                    .to_string(),
+            );
+        }
+        eprint!("Allow all {} of these? Type yes: ", inactive.len());
+        let mut answer = String::new();
+        stdin
+            .read_line(&mut answer)
+            .map_err(|e| format!("could not read the answer: {e}"))?;
+        if answer.trim() != "yes" {
+            return Err("nothing was allowed".to_string());
+        }
+        inactive
+            .iter()
+            .map(|g| grant_token(g).to_string())
+            .collect()
+    } else {
+        accept.to_vec()
+    };
+    for token in &tokens {
+        if !store.accept_grant(token).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "no stored permission is '{token}': give the code that starts its line in the \
+                 list, and list again if it has changed"
+            ));
+        }
+        println!("Allowed {token}");
+    }
+    Ok(())
+}
+
 async fn serve_mcp_stdio(
     workspace: &Path,
     proxy_url: Option<String>,
     source: Option<&Path>,
+    allowed: &AllowFlags,
 ) -> Result<(), String> {
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+    warn_inactive_grants(&store, workspace);
     let blobs = match fs::symlink_metadata(&layout.blobs_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -4488,6 +4745,8 @@ async fn serve_mcp_stdio(
     // The scope is read again on every call, so a change made in the desktop app applies at once.
     let scope_layout = layout.clone();
     let scope_store = store.clone();
+    let manifest = load_manifest(&layout).map_err(|e| e.to_string())?;
+    let grants = allowed.grants(&scope_policy(&manifest, &store)?)?;
     let ctx = McpWriteContext {
         scope: Box::new(move || {
             let manifest = load_manifest(&scope_layout).map_err(|e| e.to_string())?;
@@ -4499,6 +4758,7 @@ async fn serve_mcp_stdio(
         workspace: layout.root.clone(),
         proxy_url: proxy_url.or_else(|| std::env::var("PENTA_PROXY_URL").ok()),
         verifier: Some(&verifier),
+        grants,
         docker: None,
     };
     let stdin = io::BufReader::new(io::stdin());
@@ -4718,6 +4978,7 @@ fn main() -> ExitCode {
     // Windows defaults the main thread to a 1 MiB stack, which overflows in debug builds
     // when parsing the full CLI tree and polling the top-level async dispatch future.
     const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+    host::diag::init("cli");
     let handle = std::thread::Builder::new()
         .name("penta-main".to_string())
         .stack_size(CLI_STACK_BYTES)
@@ -4739,6 +5000,7 @@ fn main() -> ExitCode {
                     Ok(code) => code,
                     Err(msg) => {
                         eprintln!("error: {msg}");
+                        host::diag::log(host::diag::AppLogLevel::Error, "cli", &msg);
                         ExitCode::FAILURE
                     }
                 }
@@ -4746,6 +5008,10 @@ fn main() -> ExitCode {
         });
     match handle {
         Ok(join) => match join.join() {
+            Ok(_) if out::lost() => {
+                eprintln!("error: not all of the output could be written");
+                ExitCode::FAILURE
+            }
             Ok(code) => code,
             Err(_) => {
                 eprintln!("error: penta runtime thread panicked");
@@ -5088,6 +5354,17 @@ mod tests {
                 "expected parse_cli_headers to reject {raw:?}"
             );
         }
+        // What was typed after a header's name is not said back: errors reach the log.
+        for raw in [
+            "X-Auth-Token 9f2c81aa",
+            "X-Session: 9f2c81aa\r\n",
+            "X 9f2c81aa:v",
+        ] {
+            let said = parse_cli_headers(&[raw.to_string()])
+                .err()
+                .ok_or("accepted")?;
+            assert!(!said.contains("9f2c81aa"), "{said}");
+        }
         Ok(())
     }
 
@@ -5138,6 +5415,7 @@ mod tests {
             workspace: PathBuf::new(),
             proxy_url: None,
             verifier: None,
+            grants: Default::default(),
             docker: None,
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)

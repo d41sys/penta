@@ -520,10 +520,10 @@ fn seatbelt_read_rules(
 /// The owner-only folder holding the run tag files (`~/.penta/run-tags`), which no run can
 /// read: it is denied to every OS-sandboxed run.
 fn run_tag_dir() -> PathBuf {
-    match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        Some(home) => PathBuf::from(home).join(".penta").join("run-tags"),
-        None => std::env::temp_dir().join("penta-run-tags"),
-    }
+    os::penta_home().map_or_else(
+        || std::env::temp_dir().join("penta-run-tags"),
+        |dir| dir.join("run-tags"),
+    )
 }
 
 /// Create [`run_tag_dir`] owner-only (0700), tightening it if it already exists.

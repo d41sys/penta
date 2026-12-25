@@ -2332,8 +2332,6 @@ pub(crate) fn samples_from_records(
 mod tests {
     use super::*;
     use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn a_page_keyed_by_email_address_does_not_stop_the_export() -> Result<(), TrafficSchemaError> {
@@ -2384,14 +2382,6 @@ mod tests {
             bundle.openapi_json
         );
         Ok(())
-    }
-
-    fn unique_tmp_dir(label: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!("penta-traffic-schema-{label}-{nanos}"))
     }
 
     fn json_depth(val: &Value) -> usize {
@@ -3143,8 +3133,8 @@ mod tests {
     #[test]
     fn workspace_store_end_to_end_synthesis_reads_records_and_blobs()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = unique_tmp_dir("e2e");
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
 
         let resp_body =
@@ -3224,7 +3214,6 @@ mod tests {
         assert_eq!(action.query_params.len(), 1);
         assert_eq!(action.query_params[0].name, "expand");
 
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 

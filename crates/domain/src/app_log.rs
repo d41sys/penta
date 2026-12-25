@@ -211,7 +211,6 @@ pub struct AppLogPrefs {
     pub filter_directive: String,
     pub max_level: AppLogLevel,
     pub show_timestamps: bool,
-    pub preserve_log: bool,
     pub ring_capacity: usize,
     pub write_to_file: bool,
 }
@@ -222,7 +221,6 @@ impl Default for AppLogPrefs {
             filter_directive: "info".to_string(),
             max_level: AppLogLevel::Info,
             show_timestamps: true,
-            preserve_log: false,
             ring_capacity: DEFAULT_LOG_CAPACITY,
             write_to_file: true,
         }
@@ -395,7 +393,13 @@ impl RotatingLogWriter {
 
     pub fn append_entry(&self, entry: &AppLogEntry) -> Result<(), AppLogError> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| AppLogError::Io(e.to_string()))?;
+            let mut folder = fs::DirBuilder::new();
+            folder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+            folder
+                .create(parent)
+                .map_err(|e| AppLogError::Io(e.to_string()))?;
         }
         let mut scrubbed = entry.clone();
         scrubbed.message = LogRedactor::scrub(&scrubbed.message);
@@ -410,9 +414,11 @@ impl RotatingLogWriter {
         if current_len.saturating_add(line.len() as u64) > self.max_bytes {
             self.rotate()?;
         }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut f = options
             .open(&self.path)
             .map_err(|e| AppLogError::Io(e.to_string()))?;
         f.write_all(line.as_bytes())

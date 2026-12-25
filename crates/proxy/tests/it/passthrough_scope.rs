@@ -8,7 +8,8 @@ use proxy::{ProxyConfig, ProxyStartOptions, start_proxy_with_options};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Upstream that answers each connection with its first request line.
+/// Upstream that answers each connection with its first request line, and `MARKED` if the crawler's
+/// header came with it.
 async fn spawn_echo_upstream() -> Result<std::net::SocketAddr, std::io::Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -18,8 +19,9 @@ async fn spawn_echo_upstream() -> Result<std::net::SocketAddr, std::io::Error> {
                 let mut buf = [0_u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]);
-                let line = head.lines().next().unwrap_or_default().to_string();
-                let body = format!("SAW {line}");
+                let line = head.lines().next().unwrap_or_default();
+                let marked = head.to_lowercase().contains("x-penta-tool");
+                let body = format!("SAW {line}{}", if marked { " MARKED" } else { "" });
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -34,7 +36,7 @@ async fn spawn_echo_upstream() -> Result<std::net::SocketAddr, std::io::Error> {
 #[tokio::test]
 async fn out_of_scope_http_and_connect_pass_through_unrecorded() -> Result<(), Box<dyn Error>> {
     let upstream = spawn_echo_upstream().await?;
-    let dir = std::env::temp_dir().join(format!("penta-passthrough-{}", std::process::id()));
+    let dir = tempfile::tempdir()?;
     let store = WorkspaceStore::open_in_memory()?;
     let running = start_proxy_with_options(
         ProxyConfig {
@@ -44,7 +46,7 @@ async fn out_of_scope_http_and_connect_pass_through_unrecorded() -> Result<(), B
         // The lab switch lets the loopback upstream stand in for a public host.
         ScopePolicy::new(vec!["in-scope.test".to_string()], vec![], true).for_operator(),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "passthrough",
         ProxyStartOptions::default().with_passthrough_out_of_scope(true),
@@ -56,13 +58,15 @@ async fn out_of_scope_http_and_connect_pass_through_unrecorded() -> Result<(), B
     let mut client = TcpStream::connect(running.addr).await?;
     client
         .write_all(
-            format!("GET http://{upstream}/plain?q=1 HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n")
+            format!("GET http://{upstream}/plain?q=1 HTTP/1.1\r\nHost: {upstream}\r\nX-Penta-Tool: t\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await?;
     let mut out = String::new();
     client.read_to_string(&mut out).await?;
     assert!(out.contains("SAW GET /plain?q=1 HTTP/1.1"), "{out}");
+    // The crawler's mark is for the proxy only.
+    assert!(!out.contains("MARKED"), "{out}");
 
     // CONNECT: blind tunnel, the upstream sees the client's bytes verbatim.
     let mut client = TcpStream::connect(running.addr).await?;
@@ -80,7 +84,6 @@ async fn out_of_scope_http_and_connect_pass_through_unrecorded() -> Result<(), B
     assert!(running.intercept.list_pending().is_empty());
     assert!(store.list_traffic(10)?.is_empty());
     running.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -99,7 +102,7 @@ async fn denylisted_host_is_refused_without_contacting_upstream() -> Result<(), 
         }
     });
 
-    let dir = std::env::temp_dir().join(format!("penta-passthrough-deny-{}", std::process::id()));
+    let dir = tempfile::tempdir()?;
     let store = WorkspaceStore::open_in_memory()?;
     let running = start_proxy_with_options(
         ProxyConfig {
@@ -108,7 +111,7 @@ async fn denylisted_host_is_refused_without_contacting_upstream() -> Result<(), 
         },
         ScopePolicy::new(vec![], vec![upstream.to_string()], false).for_operator(),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "passthrough-deny",
         ProxyStartOptions::default().with_passthrough_out_of_scope(true),
@@ -132,7 +135,6 @@ async fn denylisted_host_is_refused_without_contacting_upstream() -> Result<(), 
     assert_eq!(contacted.load(Ordering::SeqCst), 0);
     assert!(store.list_traffic(10)?.is_empty());
     running.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -141,7 +143,7 @@ async fn path_rules_decide_recording_on_in_scope_hosts() -> Result<(), Box<dyn E
     use policy::{ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
 
     let upstream = spawn_echo_upstream().await?;
-    let dir = std::env::temp_dir().join(format!("penta-passthrough-path-{}", std::process::id()));
+    let dir = tempfile::tempdir()?;
     let store = WorkspaceStore::open_in_memory()?;
     let exclude_static = ScopeRule::try_from(ScopeRuleSpec {
         kind: ScopeRuleKind::Exclude,
@@ -161,7 +163,7 @@ async fn path_rules_decide_recording_on_in_scope_hosts() -> Result<(), Box<dyn E
             .for_operator()
             .with_rules(vec![exclude_static]),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "passthrough-path",
         ProxyStartOptions::default().with_passthrough_out_of_scope(true),
@@ -191,13 +193,12 @@ async fn path_rules_decide_recording_on_in_scope_hosts() -> Result<(), Box<dyn E
     // body behind and nothing waiting for removal.
     let body_path = |body: &str| {
         let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
-        dir.join("blobs").join(&hash[..2]).join(hash)
+        dir.path().join("blobs").join(&hash[..2]).join(hash)
     };
     assert!(body_path("SAW GET /api/users HTTP/1.1").exists());
     assert!(!body_path("SAW GET /static/app.js HTTP/1.1").exists());
     assert!(store.queued_blob_removals()?.is_empty());
     running.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -206,7 +207,7 @@ async fn out_of_scope_browsing_never_reaches_loopback_private_or_metadata()
 -> Result<(), Box<dyn Error>> {
     let upstream = spawn_echo_upstream().await?;
     let port = upstream.port();
-    let dir = std::env::temp_dir().join(format!("penta-passthrough-ssrf-{}", std::process::id()));
+    let dir = tempfile::tempdir()?;
     let store = WorkspaceStore::open_in_memory()?;
     let running = start_proxy_with_options(
         ProxyConfig {
@@ -215,7 +216,7 @@ async fn out_of_scope_browsing_never_reaches_loopback_private_or_metadata()
         },
         ScopePolicy::new(vec!["in-scope.test".to_string()], vec![], false).for_operator(),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "passthrough",
         ProxyStartOptions::default().with_passthrough_out_of_scope(true),
@@ -241,6 +242,5 @@ async fn out_of_scope_browsing_never_reaches_loopback_private_or_metadata()
         }
     }
     running.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

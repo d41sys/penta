@@ -18,10 +18,6 @@ use crate::host::{Host, now_ms};
 
 const KEY_ACTIVE: &str = "grc.active";
 const KEY_IMPORTED: &str = "grc.imported";
-/// Most exchanges offered as evidence (the newest).
-pub(super) const MAX_CANDIDATES: usize = 500;
-/// A candidate list longer than this is cut.
-const MAX_FINDINGS: usize = 2_000;
 
 /// This run's scan session. Task ids restart with the process, so a scan link names the run
 /// that made it and resolves only in that run.
@@ -320,7 +316,6 @@ impl Host {
                     .map_err(|e| e.to_string())
                     .map(|rows| {
                         rows.into_iter()
-                            .take(MAX_FINDINGS)
                             .map(|f| Candidate {
                                 label: f.title.clone(),
                                 detail: format!("{}, {}", f.severity, f.status),
@@ -345,18 +340,20 @@ impl Host {
                         link: scan_link(s.id),
                     })
                     .collect()),
-                Source::History => store
-                    .list_traffic(MAX_CANDIDATES)
-                    .map_err(|e| e.to_string())
-                    .map(|rows| {
-                        rows.into_iter()
-                            .map(|r| Candidate {
-                                label: format!("{} {}{}", r.method, r.host, r.path),
-                                detail: r.status_code.to_string(),
-                                link: EvidenceLink::Traffic(r.id),
-                            })
-                            .collect()
-                    }),
+                Source::History => {
+                    store
+                        .list_site_exchanges()
+                        .map_err(|e| e.to_string())
+                        .map(|rows| {
+                            rows.into_iter()
+                                .map(|r| Candidate {
+                                    label: format!("{} {}{}", r.method, r.host, r.path),
+                                    detail: r.status_code.to_string(),
+                                    link: EvidenceLink::Traffic(r.id),
+                                })
+                                .collect()
+                        })
+                }
                 Source::Files => Ok(Vec::new()),
             })
             .await

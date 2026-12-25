@@ -5,6 +5,7 @@
 //! whose exchange is abandoned (proxy error response, client gone, task cancelled) fails when
 //! its [`InFlight`] is dropped, so no row stays pending while the process runs.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,7 +22,9 @@ use crate::{ProxyState, encoding, maybe_store_blob, now_ms};
 
 /// Longest proxy error text kept as a failure reason.
 const MAX_REASON_CHARS: usize = 512;
-const CLIENT_GONE_REASON: &str = "client disconnected before the response";
+/// Dropped mid-exchange: the client left, or Penta quit and took the task with it.
+const CLIENT_GONE_REASON: &str =
+    "the client disconnected or Penta stopped before the response ended";
 
 /// History label for a hyper protocol version: "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | ...
 #[must_use]
@@ -43,6 +46,8 @@ pub(crate) struct ExchangeStart<'a> {
     pub path_and_query: &'a str,
     pub headers: &'a HeaderList,
     pub body: &'a [u8],
+    /// Why the request has a body that `body` does not hold.
+    pub body_omitted: Option<&'a str>,
     pub tool: TrafficTool,
     pub http_version: &'static str,
 }
@@ -52,14 +57,32 @@ pub(crate) struct ExchangeStart<'a> {
 pub(crate) struct InFlightSlot(Option<InFlight>);
 
 impl InFlightSlot {
-    /// Write the pending row and announce it. A store failure leaves the exchange unrecorded,
-    /// as a failed insert after the response did before.
-    pub(crate) fn begin(&mut self, state: &Arc<ProxyState>, start: &ExchangeStart<'_>) {
+    /// Write the pending row and announce it.
+    ///
+    /// # Errors
+    /// Why the exchange cannot be recorded; the caller refuses the request, so that nothing
+    /// reaches a target without a record of it.
+    pub(crate) fn begin(
+        &mut self,
+        state: &Arc<ProxyState>,
+        start: &ExchangeStart<'_>,
+    ) -> Result<(), String> {
+        let cannot_record = |why: &dyn std::fmt::Display| {
+            format!(
+                "Penta did not send this request: it cannot record it ({why}). Free disk \
+                 space or make the workspace writable; sending resumes by itself."
+            )
+        };
         let body = Bytes::copy_from_slice(start.body);
         // Pinned from writing the body until the pending row names it.
         let blob_pin = domain::blobs::pin();
         let (request_blob_hash, unstored) = match maybe_store_blob(state, &body, &blob_pin) {
-            Ok(hash) => (hash, String::new()),
+            Ok(hash) => (hash, start.body_omitted.unwrap_or_default().to_string()),
+            // The disk failed: a request whose body cannot be kept is not sent.
+            Err(err @ domain::BlobError::Io(_)) => {
+                state.store.refused_for_body();
+                return Err(cannot_record(&err));
+            }
             Err(err) => (None, format!("request body not stored: {err}")),
         };
         let record = TrafficRecord {
@@ -84,13 +107,18 @@ impl InFlightSlot {
             start.headers.get_joined("content-encoding").as_deref(),
             &body,
         );
-        let recorded = state
-            .store
-            .record_traffic_timed(&record, &req_text, "", None);
+        let recorded = state.store.begin_traffic(&record, &req_text);
         drop(blob_pin);
-        let Ok(traffic_id) = recorded else {
-            return;
-        };
+        let traffic_id = recorded.map_err(|err| {
+            if err.is_busy() {
+                format!(
+                    "Penta did not send this request: another process holds the workspace \
+                     database, so it cannot be recorded ({err}). Send it again."
+                )
+            } else {
+                cannot_record(&err)
+            }
+        })?;
         state.bus.publish_with_payload(
             Actor::System,
             EventKind::TrafficExchangeStarted,
@@ -116,7 +144,50 @@ impl InFlightSlot {
             started: Instant::now(),
             finished: false,
             unstored,
+            note: None,
         });
+        Ok(())
+    }
+
+    /// Store the body Intercept changed before it is sent.
+    ///
+    /// # Errors
+    /// Why it cannot be recorded; the caller refuses the request.
+    pub(crate) fn edited_body(&mut self, body: &Bytes) -> Result<(), String> {
+        let Some(row) = &mut self.0 else {
+            return Ok(());
+        };
+        let cannot = |why: &dyn std::fmt::Display| {
+            format!(
+                "Penta did not send this request: it cannot record the edited body ({why}). \
+                 Free disk space or make the workspace writable."
+            )
+        };
+        // Pinned until the row names it.
+        let pin = domain::blobs::pin();
+        match maybe_store_blob(&row.state, body, &pin) {
+            Ok(Some(hash)) => {
+                row.state
+                    .store
+                    .set_pending_request_body(row.traffic_id, &hash)
+                    .map_err(|e| cannot(&e))?;
+                row.unstored.clear();
+                Ok(())
+            }
+            Err(err @ domain::BlobError::Io(_)) => {
+                row.state.store.refused_for_body();
+                Err(cannot(&err))
+            }
+            // Over a configured limit: sent, and the finished row says so.
+            Ok(None) | Err(_) => Ok(()),
+        }
+    }
+
+    /// Say `note` on the row, however it ends.
+    pub(crate) fn note(&mut self, note: String) {
+        if let Some(pending) = &mut self.0 {
+            pending.note = Some(note);
+        }
     }
 
     /// The pending row, for the code path that finishes it.
@@ -163,6 +234,8 @@ pub(crate) struct InFlight {
     finished: bool,
     /// Why the request body is missing from the pending row; empty when it is there.
     unstored: String,
+    /// Something the row says whatever becomes of the exchange.
+    note: Option<String>,
 }
 
 /// What became of a pending row the finished exchange was written to.
@@ -180,6 +253,50 @@ impl InFlight {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// `record` with what the row is to say whatever becomes of the exchange.
+    fn noted<'a>(&self, record: &'a TrafficRecord) -> Cow<'a, TrafficRecord> {
+        let Some(note) = &self.note else {
+            return Cow::Borrowed(record);
+        };
+        let mut record = record.clone();
+        if !record.state_reason.is_empty() {
+            record.state_reason.push_str("; ");
+        }
+        record.state_reason.push_str(note);
+        Cow::Owned(record)
+    }
+
+    /// Show on the still pending row what has come of a response that has not ended; `record`
+    /// is `Pending`. [`InFlight::complete`] replaces it. `false` when the row was not written,
+    /// which leaves the bodies `record` names to the caller.
+    pub(crate) fn show_arriving(
+        &mut self,
+        record: &TrafficRecord,
+        req_text: &str,
+        resp_text: &str,
+    ) -> bool {
+        let record = self.noted(record);
+        let duration = Some(self.elapsed_ms());
+        let store = &self.state.store;
+        if !matches!(
+            store.show_arriving_traffic(self.traffic_id, &record, req_text, resp_text, duration),
+            Ok(true)
+        ) {
+            return false;
+        }
+        // The same exchange again, so that whoever shows the row reads it once more.
+        self.state.bus.publish_with_payload(
+            Actor::System,
+            EventKind::TrafficExchangeStarted,
+            format!(
+                "{} {}{} -> {}, still arriving",
+                record.method, record.host, record.path, record.status_code
+            ),
+            json!({ "traffic_id": self.traffic_id, "arriving": true }),
+        );
+        true
+    }
+
     /// Replace the pending row with the finished exchange (`record.state` is `Complete`, or
     /// `Dropped` when the response was dropped at Intercept). On [`Completion::Recorded`] the
     /// caller runs passive checks and publishes the capture.
@@ -191,9 +308,10 @@ impl InFlight {
         duration_ms: u64,
     ) -> Completion {
         self.finished = true;
+        let record = self.noted(record);
         match self.state.store.complete_traffic(
             self.traffic_id,
-            record,
+            &record,
             req_text,
             resp_text,
             Some(duration_ms),
@@ -248,16 +366,26 @@ impl InFlight {
 
     /// `reason`, and that the row has no request body when it could not be stored.
     fn reason_with_unstored(&self, reason: &str) -> String {
-        if self.unstored.is_empty() {
-            reason.to_string()
-        } else {
-            format!("{reason}; {}", self.unstored)
-        }
+        [
+            Some(reason),
+            Some(self.unstored.as_str()),
+            self.note.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
     }
 
+    /// Fail the row. One that already shows part of a response keeps what it says about it: that
+    /// text is what marks the part as cut.
     fn fail_row(&self, reason: &str) {
-        let reason = &self.reason_with_unstored(reason);
-        let Ok(Some(row)) = self.finish_row(TrafficState::Failed, reason) else {
+        let reason = match self.state.store.get_traffic_by_id(self.traffic_id) {
+            Ok(Some(row)) if row.status_code != 0 => format!("{}; {reason}", row.state_reason),
+            _ => self.reason_with_unstored(reason),
+        };
+        let Ok(Some(row)) = self.finish_row(TrafficState::Failed, &reason) else {
             return;
         };
         self.state.bus.publish_with_payload(

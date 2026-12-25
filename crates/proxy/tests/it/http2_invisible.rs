@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use bytes::Bytes;
 use domain::{BlobStore, EventBus, TrafficRecord, WorkspaceStore};
 use http_body_util::{BodyExt, Full};
@@ -33,9 +34,9 @@ async fn start(
     store: &WorkspaceStore,
     bus: &EventBus,
     routing: ListenerRouting,
-) -> Result<RunningProxy, Box<dyn Error>> {
-    let dir = std::env::temp_dir().join(format!("penta-{tag}-{}", std::process::id()));
-    Ok(start_proxy_with_options(
+) -> Result<ProxyInFolder, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy_with_options(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
@@ -47,12 +48,13 @@ async fn start(
         )
         .for_operator(),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         bus.clone(),
         tag,
         ProxyStartOptions::default().with_upstream(proxy::Upstream::new(routing)),
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 fn origin_tls(alpn: &[&[u8]]) -> Result<tokio_rustls::TlsAcceptor, Box<dyn Error>> {

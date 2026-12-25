@@ -51,19 +51,36 @@ fn stand_in(dir: &Path, chrome: &Path, edit: &str) -> std::io::Result<PathBuf> {
     Ok(script)
 }
 
+/// A folder of the test's own. Chrome's helpers outlive it briefly and may still write under the
+/// `HOME` given to them, so removing it is tried more than once.
 #[cfg(unix)]
-fn scratch(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("penta-oracle-test-{name}-{}", std::process::id()))
+struct Scratch(tempfile::TempDir);
+
+#[cfg(unix)]
+impl Scratch {
+    fn new(name: &str) -> std::io::Result<Self> {
+        Ok(Self(tempfile::Builder::new().prefix(name).tempdir()?))
+    }
 }
 
-/// Chrome's helpers outlive it briefly and may still write under the `HOME` given to them.
 #[cfg(unix)]
-async fn remove_scratch(dir: &Path) {
-    for _ in 0..10 {
-        let _ = std::fs::remove_dir_all(dir);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        if !dir.exists() {
-            return;
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for _ in 0..10 {
+            let _ = std::fs::remove_dir_all(self.0.path());
+            std::thread::sleep(Duration::from_millis(300));
+            if !self.0.path().exists() {
+                return;
+            }
         }
     }
 }
@@ -405,7 +422,7 @@ async fn a_page_cannot_write_a_file_to_the_machine() -> TestResult {
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     };
-    let dir = scratch("download");
+    let dir = Scratch::new("download")?;
     let mut renderer = OfflineRenderer::launch(&stand_in(&dir, &chrome, "")?).await?;
     // From the page itself, from a window it opens and from a link into a new tab.
     let body = r#"<body><script>
@@ -430,7 +447,6 @@ async fn a_page_cannot_write_a_file_to_the_machine() -> TestResult {
     files_named(&dir.join("home"), "penta_probe", &mut written);
     files_named(&dir.join("home"), ".crdownload", &mut written);
     renderer.close().await;
-    remove_scratch(&dir).await;
     assert!(written.is_empty(), "{written:?}");
     Ok(())
 }
@@ -442,7 +458,7 @@ async fn the_deadline_holds_and_stops_the_browser_however_much_a_page_logs() -> 
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     };
-    let dir = scratch("flood");
+    let dir = Scratch::new("flood")?;
     let script = stand_in(&dir, &chrome, "")?;
     // Before its load event and after it.
     for body in [
@@ -482,7 +498,6 @@ async fn the_deadline_holds_and_stops_the_browser_however_much_a_page_logs() -> 
     let result = calls(&mut renderer, burst).await;
     assert!(result.is_err(), "{result:?}");
     renderer.close().await;
-    remove_scratch(&dir).await;
     Ok(())
 }
 
@@ -493,7 +508,7 @@ async fn closing_removes_the_browser_profile() -> TestResult {
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     };
-    let dir = scratch("profile");
+    let dir = Scratch::new("profile")?;
     let renderer = OfflineRenderer::launch(&stand_in(&dir, &chrome, "")?).await?;
     let args = std::fs::read_to_string(dir.join("args"))?;
     let profile = args
@@ -504,8 +519,70 @@ async fn closing_removes_the_browser_profile() -> TestResult {
     assert!(profile.is_dir());
     renderer.close().await;
     assert!(!profile.exists(), "{}", profile.display());
-    remove_scratch(&dir).await;
     Ok(())
+}
+
+/// Run by the next test, which kills it: a renderer left open.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "the child of the test below"]
+async fn renderer_left_open() -> TestResult {
+    let dir = PathBuf::from(std::env::var("PENTA_RENDERER_TEST_DIR")?);
+    let chrome = find_chromium().ok_or("no browser")?;
+    let _renderer = OfflineRenderer::launch(&stand_in(&dir, &chrome, "")?).await?;
+    std::fs::write(dir.join("open"), "")?;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_killed_process_leaves_no_browser_and_no_profile() -> TestResult {
+    if find_chromium().is_none() {
+        eprintln!("no Chromium-family browser installed; skipping");
+        return Ok(());
+    }
+    let dir = Scratch::new("killed")?;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "offline_render::renderer_left_open", "--ignored"])
+        .env("PENTA_RENDERER_TEST_DIR", &*dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let mut opened = false;
+    for _ in 0..300 {
+        opened = dir.join("open").exists();
+        if opened || child.try_wait()?.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    child.kill()?;
+    child.wait()?;
+    assert!(opened, "the browser did not start");
+
+    let args = std::fs::read_to_string(dir.join("args"))?;
+    let profile = args
+        .lines()
+        .find_map(|a| a.strip_prefix("--user-data-dir="))
+        .ok_or("no profile argument")?;
+    let running = || -> std::io::Result<bool> {
+        let ps = std::process::Command::new("ps")
+            .args(["-axww", "-o", "args="])
+            .output()?;
+        Ok(String::from_utf8_lossy(&ps.stdout).contains(&format!("--user-data-dir={profile}")))
+    };
+    for _ in 0..100 {
+        if !Path::new(profile).exists() && !running()? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!(
+        "10 s after the kill: browser running {}, {profile} there {}",
+        running()?,
+        Path::new(profile).exists()
+    )
+    .into())
 }
 
 /// The dead proxy is replaced by a listener the browser can reach, so only the refusal at the
@@ -530,7 +607,7 @@ async fn a_request_the_page_makes_is_refused_not_continued() -> TestResult {
             }
         }
     });
-    let dir = scratch("refused");
+    let dir = Scratch::new("refused")?;
     let edit = format!(
         "for a; do shift; case \"$a\" in --proxy-server=*) a=--proxy-server=http://127.0.0.1:{port};; \
          --host-resolver-rules=*) a=\"$a, EXCLUDE 127.0.0.1\";; esac; set -- \"$@\" \"$a\"; done"
@@ -540,7 +617,6 @@ async fn a_request_the_page_makes_is_refused_not_continued() -> TestResult {
       <script>fetch("/leak-fetch").catch(() => {})</script>"#;
     assert!(!calls(&mut renderer, body).await?);
     renderer.close().await;
-    remove_scratch(&dir).await;
     let leaked: Vec<String> = seen
         .lock()
         .map_err(|_| "poisoned")?
@@ -560,7 +636,7 @@ async fn a_request_the_page_makes_is_refused_not_continued() -> TestResult {
 async fn scripted_browser(
     name: &str,
     mut script: impl FnMut(&str, &str) -> (Vec<Value>, Duration) + Send + 'static,
-) -> Result<(OfflineRenderer, PathBuf), Box<dyn std::error::Error>> {
+) -> Result<(OfflineRenderer, Scratch), Box<dyn std::error::Error>> {
     use std::os::unix::fs::PermissionsExt;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -609,8 +685,7 @@ async fn scripted_browser(
             }
         }
     });
-    let dir = scratch(name);
-    std::fs::create_dir_all(&dir)?;
+    let dir = Scratch::new(name)?;
     let chrome = dir.join("chrome");
     std::fs::write(
         &chrome,
@@ -668,7 +743,7 @@ async fn stalled(
     then: Vec<Value>,
 ) -> Result<Result<bool, String>, Box<dyn std::error::Error>> {
     let mut then = Some(then);
-    let (mut renderer, dir) = scripted_browser(name, move |method, session| match method {
+    let (mut renderer, _dir) = scripted_browser(name, move |method, session| match method {
         "Page.navigate" => (
             vec![
                 context(session, SITE),
@@ -683,7 +758,6 @@ async fn stalled(
     .await?;
     let result = calls(&mut renderer, "").await.map_err(|e| e.to_string());
     renderer.close().await;
-    remove_scratch(&dir).await;
     Ok(result)
 }
 
@@ -725,7 +799,7 @@ async fn the_event_queue_holds_no_more_than_its_bytes() -> TestResult {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_context_that_returns_in_another_origin_no_longer_counts() -> TestResult {
-    let (mut renderer, dir) = scripted_browser("context", |method, session| {
+    let (mut renderer, _dir) = scripted_browser("context", |method, session| {
         let events = if method == "Page.navigate" {
             vec![
                 context(session, SITE),
@@ -741,14 +815,13 @@ async fn a_context_that_returns_in_another_origin_no_longer_counts() -> TestResu
     .await?;
     assert!(!calls(&mut renderer, "").await?);
     renderer.close().await;
-    remove_scratch(&dir).await;
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn what_one_page_left_queued_does_not_crowd_out_the_next() -> TestResult {
-    let (mut renderer, dir) = scripted_browser("leftover", |method, session| {
+    let (mut renderer, _dir) = scripted_browser("leftover", |method, session| {
         let events = match (method, session) {
             // The first page answers at its call, with a full queue behind it.
             ("Page.navigate", "s1") => [context(session, SITE), called(session, 0)]
@@ -765,7 +838,6 @@ async fn what_one_page_left_queued_does_not_crowd_out_the_next() -> TestResult {
     assert!(calls(&mut renderer, "").await?);
     assert!(calls(&mut renderer, "").await?);
     renderer.close().await;
-    remove_scratch(&dir).await;
     Ok(())
 }
 

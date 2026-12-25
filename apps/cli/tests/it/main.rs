@@ -3,6 +3,7 @@
 mod adversarial_security;
 mod bench_asr_gate;
 mod cli_security_boundaries;
+mod closed_pipe;
 mod doctor_and_ci_gate;
 mod export_reports;
 mod global_stop;
@@ -22,3 +23,17 @@ mod upstream_rules;
 mod workbench_cli_parity;
 mod workflow_and_suites_integration;
 mod workspace_lock;
+
+/// The `cli` binary, with a Penta folder that is this test's alone, so that no test writes to
+/// the real `~/.penta`. Every test starts `cli` through this.
+fn cli() -> std::process::Command {
+    thread_local! {
+        static HOME: std::io::Result<tempfile::TempDir> = tempfile::tempdir();
+    }
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cli"));
+    HOME.with(|home| match home {
+        Ok(home) => command.env("PENTA_HOME", home.path()),
+        Err(e) => panic!("no folder for PENTA_HOME: {e}"),
+    });
+    command
+}

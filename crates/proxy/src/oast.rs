@@ -163,10 +163,10 @@ pub async fn start_oast_catcher(
                                     .to_string();
                                 let headers_json =
                                     crate::capture_headers(req.headers()).to_json();
-                                let (parts, body) = req.into_parts();
+                                let (parts, mut body) = req.into_parts();
                                 let body_bytes = match crate::read_incoming_body_bounded(
                                     &parts.headers,
-                                    body,
+                                    &mut body,
                                     MAX_OAST_CALLBACK_BODY_BYTES,
                                 )
                                 .await

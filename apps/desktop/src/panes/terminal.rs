@@ -1995,7 +1995,12 @@ mod tests {
     #[tokio::test]
     async fn real_pty_output_lands_on_the_screen_and_the_session_drops_cleanly() {
         let bus = EventBus::new();
-        let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        // The shell starts on an empty home: it reads and writes nothing of the developer's.
+        let home = tempfile::tempdir().expect("scratch home");
+        let cfg = PtyConfig {
+            scratch_home: Some(home.path().to_path_buf()),
+            ..PtyConfig::for_workspace(std::env::temp_dir(), None)
+        };
         let (session, mut rx) = PtySession::spawn(&cfg, bus).expect("spawn pty");
 
         session.io().resize(100, 30).expect("resize");

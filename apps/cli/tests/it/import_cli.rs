@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,7 +53,7 @@ impl Drop for Work {
 }
 
 fn run(args: &[&str]) -> Result<Output, std::io::Error> {
-    Command::new(env!("CARGO_BIN_EXE_cli")).args(args).output()
+    crate::cli().args(args).output()
 }
 
 fn text(out: &Output) -> String {
@@ -313,7 +313,7 @@ fn serve() -> Result<u16, std::io::Error> {
 
 /// Whether each URL was refused by scope, sent through `replay` and through `mcp serve`.
 fn refused(work: &Work, urls: &[String]) -> Result<Vec<(bool, bool)>, Box<dyn std::error::Error>> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cli"))
+    let mut child = crate::cli()
         .args(["mcp", "serve", "--workspace", &work.ws])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

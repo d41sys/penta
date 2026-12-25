@@ -383,11 +383,60 @@ fn nonce() -> u128 {
         ^ u128::from(std::process::id())
 }
 
+/// The processes of a browser and the profile folder they write to, which end together.
+struct Running {
+    watch: policy::stop::GroupWatch,
+    child: tokio::process::Child,
+    /// Empty once its removal has begun.
+    profile: PathBuf,
+}
+
+impl Running {
+    /// Kill what is left of the browser, and return what removes its profile; that blocks.
+    fn end(&mut self) -> impl FnOnce() + Send + use<> {
+        // Kept until the profile is gone, in case this process ends before that.
+        let guard = self.watch.take_guard();
+        self.watch.end();
+        let profile = std::mem::take(&mut self.profile);
+        move || {
+            if !profile.as_os_str().is_empty() {
+                remove_profile(&profile);
+            }
+            drop(guard);
+        }
+    }
+
+    /// Kill what is left of the browser, and wait for it to exit and its profile to be removed.
+    async fn kill(&mut self) {
+        let removed = tokio::task::spawn_blocking(self.end());
+        let _ = self.child.kill().await;
+        let _ = removed.await;
+    }
+}
+
+impl Drop for Running {
+    /// The fallback when [`Browser::close`] was not awaited: nothing here waits.
+    fn drop(&mut self) {
+        if !self.profile.as_os_str().is_empty() {
+            std::thread::spawn(self.end());
+        }
+    }
+}
+
+/// Remove a profile directory a browser used, retrying while its helper processes, which outlive
+/// the main one briefly, may still write into it.
+fn remove_profile(profile: &Path) {
+    for _ in 0..10 {
+        match std::fs::remove_dir_all(profile) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
+
 /// A running headless browser; killed when dropped.
 pub struct Browser {
-    /// Before `_child`: dropped while it is still unreaped, so its whole group is ended.
-    watch: policy::stop::GroupWatch,
-    _child: tokio::process::Child,
+    running: Running,
     cdp: Cdp,
     via_penta_proxy: bool,
 }
@@ -399,16 +448,28 @@ impl std::fmt::Debug for Browser {
 }
 
 impl Browser {
-    /// Start `executable` headless with a fresh profile in `profile_dir` (which must be empty or
-    /// absent) plus `extra_args` (e.g. proxy flags). Downloads are denied before any page loads.
+    /// Start `executable` headless with a fresh profile in `profile_dir` plus `extra_args` (e.g.
+    /// proxy flags). `profile_dir` must be empty or absent, and is removed when the browser ends,
+    /// also when this process is killed. Downloads are denied before any page loads.
     pub async fn launch(
         executable: &Path,
         profile_dir: &Path,
         extra_args: &[String],
     ) -> Result<Self, BrowserError> {
-        std::fs::create_dir_all(profile_dir).map_err(|e| BrowserError::Launch(e.to_string()))?;
+        let launch_error = |e: std::io::Error| BrowserError::Launch(e.to_string());
+        std::fs::create_dir_all(profile_dir).map_err(launch_error)?;
+        // It is removed later, so it must hold nothing of anybody else's.
+        if std::fs::read_dir(profile_dir)
+            .map_err(launch_error)?
+            .next()
+            .is_some()
+        {
+            return Err(BrowserError::Launch(format!(
+                "the profile folder {} is not empty",
+                profile_dir.display()
+            )));
+        }
         let port_file = profile_dir.join("DevToolsActivePort");
-        let _ = std::fs::remove_file(&port_file);
         let mut command = tokio::process::Command::new(executable);
         command
             .arg("--headless=new")
@@ -436,10 +497,19 @@ impl Browser {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         policy::stop::own_group(&mut command);
-        let child = command
-            .spawn()
-            .map_err(|e| BrowserError::Launch(format!("{}: {e}", executable.display())))?;
-        let watch = policy::stop::watch_group(child.id(), policy::stop::WorkKind::Browser);
+        let child = command.spawn().map_err(|e| {
+            let _ = std::fs::remove_dir(profile_dir);
+            BrowserError::Launch(format!("{}: {e}", executable.display()))
+        })?;
+        let running = Running {
+            watch: policy::stop::watch_group_and_folder(
+                child.id(),
+                policy::stop::WorkKind::Browser,
+                Some(profile_dir),
+            ),
+            child,
+            profile: profile_dir.to_path_buf(),
+        };
         let deadline = Instant::now() + Duration::from_secs(20);
         let (port, path) = loop {
             if let Ok(text) = std::fs::read_to_string(&port_file) {
@@ -451,7 +521,7 @@ impl Browser {
                     break (port, path.trim().to_string());
                 }
             }
-            if watch.is_stopped() {
+            if running.watch.is_stopped() {
                 return Err(BrowserError::Launch(policy::stop::Stopped.to_string()));
             }
             if Instant::now() > deadline {
@@ -470,8 +540,7 @@ impl Browser {
         )
         .await?;
         Ok(Self {
-            watch,
-            _child: child,
+            running,
             cdp,
             via_penta_proxy: false,
         })
@@ -483,6 +552,19 @@ impl Browser {
     pub const fn via_penta_proxy(mut self) -> Self {
         self.via_penta_proxy = true;
         self
+    }
+
+    /// Close the browser, wait for it to exit and remove its profile.
+    pub async fn close(mut self) {
+        let exited = async {
+            tokio::select! {
+                _ = self.cdp.call(None, "Browser.close", json!({})) => {}
+                _ = self.running.child.wait() => {}
+            }
+            self.running.child.wait().await
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), exited).await;
+        self.running.kill().await;
     }
 }
 
@@ -522,7 +604,6 @@ const OFFLINE_SETTLE: Duration = Duration::from_secs(1);
 /// DNS and no UDP outside a proxy, so a WebSocket or WebRTC peer reaches nothing either.
 pub struct OfflineRenderer {
     browser: Browser,
-    profile: PathBuf,
     /// The browser was killed for running past a deadline.
     stopped: bool,
 }
@@ -530,30 +611,6 @@ pub struct OfflineRenderer {
 impl std::fmt::Debug for OfflineRenderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OfflineRenderer").finish_non_exhaustive()
-    }
-}
-
-/// Remove a profile directory a browser used, retrying while its helper processes, which outlive
-/// the main one briefly, may still write into it.
-fn remove_profile(profile: &Path) {
-    for _ in 0..10 {
-        match std::fs::remove_dir_all(profile) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            _ => std::thread::sleep(Duration::from_millis(200)),
-        }
-    }
-}
-
-impl Drop for OfflineRenderer {
-    /// The fallback when [`OfflineRenderer::close`] was not awaited: kill the browser and clear
-    /// its profile off the async runtime.
-    fn drop(&mut self) {
-        self.browser.watch.end();
-        let _ = self.browser._child.start_kill();
-        let profile = std::mem::take(&mut self.profile);
-        if !profile.as_os_str().is_empty() {
-            std::thread::spawn(move || remove_profile(&profile));
-        }
     }
 }
 
@@ -647,17 +704,10 @@ impl OfflineRenderer {
             "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MacAppCodeSignClone",
         ]
         .map(str::to_string);
-        match Browser::launch(executable, &profile, &args).await {
-            Ok(browser) => Ok(Self {
-                browser,
-                profile,
-                stopped: false,
-            }),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&profile);
-                Err(e)
-            }
-        }
+        Ok(Self {
+            browser: Browser::launch(executable, &profile, &args).await?,
+            stopped: false,
+        })
     }
 
     /// Whether the browser was killed for running past a deadline; it loads nothing more.
@@ -669,30 +719,12 @@ impl OfflineRenderer {
     /// Kill the browser and wait for it to exit.
     async fn stop(&mut self) {
         self.stopped = true;
-        self.browser.watch.end();
-        let _ = self.browser._child.kill().await;
+        self.browser.running.kill().await;
     }
 
     /// Close the browser, wait for it to exit and remove its profile.
-    pub async fn close(mut self) {
-        if !self.stopped {
-            let _ = self
-                .browser
-                .cdp
-                .call(None, "Browser.close", json!({}))
-                .await;
-        }
-        let child = &mut self.browser._child;
-        if tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .is_err()
-        {
-            self.browser.watch.end();
-            let _ = child.kill().await;
-        }
-        self.browser.watch.end();
-        let profile = std::mem::take(&mut self.profile);
-        let _ = tokio::task::spawn_blocking(move || remove_profile(&profile)).await;
+    pub async fn close(self) {
+        self.browser.close().await;
     }
 
     /// Load `page` in a new tab and report whether script running in the page's own origin

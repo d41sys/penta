@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,9 +29,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn run_penta(args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
-    let out = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .args(args)
-        .output()?;
+    let out = crate::cli().args(args).output()?;
     Ok(out)
 }
 

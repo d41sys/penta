@@ -74,7 +74,7 @@ impl Host {
             tokio::task::spawn_blocking(move || {
                 let issues = load_issue_rows(&store)?;
                 let passive_alerts = store
-                    .list_passive_alerts(500)
+                    .all_passive_alerts()
                     .map_err(|e| format!("list passive alerts: {e}"))?;
                 let coverage = store
                     .list_coverage_entries()

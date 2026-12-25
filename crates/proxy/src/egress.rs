@@ -787,12 +787,23 @@ impl ProxyPipelineControls {
             hook.on_response(resp)?;
         }
         validate_hook_response(resp)?;
+        self.learn_cookies(origin_host, &resp.headers, now_ms);
+        Ok(())
+    }
+
+    /// Whether a hook reads or changes response bodies, so they must be read whole first.
+    #[must_use]
+    pub(crate) fn reads_responses(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.handles_responses())
+    }
+
+    /// Put the response's `Set-Cookie` lines in the session jar, when it learns them.
+    pub(crate) fn learn_cookies(&self, origin_host: &str, headers: &HeaderList, now_ms: i64) {
         if self.learn_session_cookies
             && let Some(jar) = &self.session_jar
         {
-            jar.ingest_set_cookie_headers(origin_host, &resp.headers, now_ms);
+            jar.ingest_set_cookie_headers(origin_host, headers, now_ms);
         }
-        Ok(())
     }
 
     /// Resolve and pin a proxy of the upstream rules, enforcing the saved-proxy address rule and
@@ -1107,8 +1118,6 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
     #[tokio::test]
     async fn live_loopback_proxy_repeater_and_intruder_enforce_path_scope_before_upstream()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
         use domain::{BlobStore, EventBus, WorkspaceStore};
         use policy::PaceConfig;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1151,12 +1160,8 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
             }
         });
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("penta-path-scope-live-{nanos}"));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
 
@@ -1327,15 +1332,12 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
 
         running.shutdown();
         server_handle.abort();
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
     #[tokio::test]
     async fn default_proxy_websocket_and_replay_enforce_path_scope_without_pipeline_opt_in()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
         use domain::{BlobStore, EventBus, WorkspaceStore};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
@@ -1380,12 +1382,8 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
             }
         });
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("penta-default-path-scope-{nanos}"));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
 
@@ -1570,7 +1568,6 @@ allow_hosts:\n  - 127.0.0.1:8080\ndeny_hosts: []\nallow_loopback_lab: true\nallo
 
         running.shutdown();
         server_handle.abort();
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

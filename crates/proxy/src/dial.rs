@@ -24,6 +24,17 @@ pub enum RouteError {
     Refused(String),
 }
 
+/// What a kept connection must have in common with a [`Route`] for a request to go out on it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ReuseKey {
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+    /// The certificate presented, by its digest.
+    client_cert: Option<String>,
+    strict_tls: bool,
+}
+
 /// A checked, pinned way to one `host:port`.
 #[derive(Debug, Clone)]
 pub struct Route {
@@ -179,6 +190,19 @@ pub fn proxy_may_resolve(host: &str) -> bool {
 }
 
 impl Route {
+    /// The destination's host (unbracketed) and port.
+    /// Read from this route and nothing else, so a connection is reused only by a request that
+    /// would have opened it the same way.
+    pub(crate) fn reuse_key(&self) -> ReuseKey {
+        ReuseKey {
+            host: self.host.clone(),
+            port: self.port,
+            proxy: self.proxy().map(ToString::to_string),
+            client_cert: self.identity().map(|i| i.leaf_sha256().to_string()),
+            strict_tls: self.strict_tls(),
+        }
+    }
+
     /// The destination's pinned addresses; empty when only the upstream proxy knows them.
     #[must_use]
     pub fn addrs(&self) -> &[SocketAddr] {

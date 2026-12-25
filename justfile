@@ -1,6 +1,6 @@
 # Penta's commands: `just` lists them. CI runs `just check` and `just live`; green here means
-# green there. The toolchain is pinned in rust-toolchain.toml; `brew install just cargo-nextest`
-# gives the two tools.
+# green there. The toolchain is pinned in rust-toolchain.toml;
+# `brew install just cargo-nextest cargo-deny` gives the tools.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -12,8 +12,8 @@ live_tests := "(package(pty) & test(/^live::/)) | (package(penta) & kind(bin) & 
 default:
     @just --list --unsorted
 
-# The gate: formatting, lints, every test but the live ones, spec checks
-check: fmt lint test spec
+# The gate: formatting, lints, every test but the live ones, spec checks, dependency rules
+check: fmt lint test spec deny
 
 # rustfmt over every crate
 fmt:
@@ -38,6 +38,15 @@ spec:
     python3 scripts/check_spec.py
     python3 scripts/i18n.py stale --check
 
+# Dependency licences, sources and bans (deny.toml): changes only when the tree or the rules do
+deny:
+    cargo deny check bans licenses sources
+
+# Known flaws in dependencies (deny.toml). Not part of `check`: it fetches the advisory database
+# and can turn red with no change here; CI runs it daily and when Cargo.lock or deny.toml change.
+advisories:
+    cargo deny check advisories
+
 # Translations that lack a key or lag their English (`python3 scripts/i18n.py ack` once reviewed)
 i18n:
     python3 scripts/i18n.py missing
@@ -60,6 +69,10 @@ juice-test:
     PENTA_JUICE=http://127.0.0.1:3000 cargo test -p proxy --test it juice_ -- --ignored
     PENTA_JUICE=http://127.0.0.1:3000 PENTA_JUICE_SAMPLES={{justfile_directory()}}/target/juice-samples \
         cargo test -p cli --test it juice_shop_ -- --include-ignored
+
+# How much of the running lab each tool finds, wrongly reports and misses (six minutes, on a lab just started with `just juice-stop juice`)
+juice-score:
+    PENTA_JUICE=http://127.0.0.1:3000 cargo test -q -p proxy --test it lab_score:: -- --ignored --nocapture
 
 # Stop the lab and forget what was done to it
 juice-stop:

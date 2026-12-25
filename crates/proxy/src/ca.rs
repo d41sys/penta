@@ -937,15 +937,9 @@ mod tests {
     #[test]
     fn stored_ca_is_reused_across_loads_and_signs_leaves() -> Result<(), Box<dyn std::error::Error>>
     {
-        let dir = std::env::temp_dir().join(format!(
-            "penta-ca-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        let first = WorkspaceCa::load_or_generate(&dir, "persist-ws")?;
-        let second = WorkspaceCa::load_or_generate(&dir, "persist-ws")?;
+        let dir = tempfile::tempdir()?;
+        let first = WorkspaceCa::load_or_generate(dir.path(), "persist-ws")?;
+        let second = WorkspaceCa::load_or_generate(dir.path(), "persist-ws")?;
         assert_eq!(first.ca_cert_pem(), second.ca_cert_pem());
         assert_eq!(first.spki_sha256_base64(), second.spki_sha256_base64());
         assert_eq!(first.ca_der, second.ca_der);
@@ -968,7 +962,6 @@ mod tests {
             rustls::pki_types::UnixTime::now(),
         )?;
 
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

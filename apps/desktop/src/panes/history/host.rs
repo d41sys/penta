@@ -1,21 +1,15 @@
 //! The calls History makes besides the shared ones in `crate::host`, each the Rust behind a
-//! Tauri command React's History uses: `purge_traffic_cmd`, `export_traffic_har_json` and the
-//! exchange detail with its exact body bytes for the Hex view.
+//! Tauri command React's History uses: `purge_traffic_cmd` and the exchange detail with its
+//! exact body bytes for the Hex view.
 
 use domain::store::DeletedTraffic;
-use domain::{
-    BlobStore, ExportRedactor, HeaderList, TrafficRecord, WorkspaceStore,
-    export_traffic_har_redacted,
-};
+use domain::{BlobStore, ExportRedactor, HeaderList, TrafficRecord, WorkspaceStore};
 
 use crate::host::{Detail, Host};
 use crate::panes::editor::view::DetailView;
 
 /// The workspace folder exports and saved items are written to.
 pub const EXPORT_DIR: &str = "exports";
-
-/// Most exchanges a HAR export holds, as React's HAR button asks (`limit: 500`).
-const HAR_LIMIT: usize = 500;
 
 /// A read exchange with the views of both sides made ready off the UI thread.
 #[derive(Clone)]
@@ -66,45 +60,6 @@ impl Host {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())
-        }
-    }
-
-    /// HAR 1.2 JSON with secrets redacted, as the Tauri host's `export_traffic_har_json`: the
-    /// newest [`HAR_LIMIT`] exchanges, or exactly `ids` when given.
-    pub fn export_har(
-        &self,
-        ids: Option<Vec<i64>>,
-    ) -> impl Future<Output = Result<String, String>> + Send + 'static {
-        let store = self.store.clone();
-        let blobs = self.blobs.clone();
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let records = match ids {
-                    Some(ids) => {
-                        let mut out = Vec::with_capacity(ids.len());
-                        for id in ids {
-                            if let Some(r) =
-                                store.get_traffic_by_id(id).map_err(|e| e.to_string())?
-                            {
-                                out.push(r);
-                            }
-                        }
-                        out
-                    }
-                    None => store.list_traffic(HAR_LIMIT).map_err(|e| e.to_string())?,
-                };
-                let scanner = protect::SecretScanner::new();
-                let redact = |text: &str| scanner.redact_safe(text).0;
-                let (har, _) = export_traffic_har_redacted(
-                    &records,
-                    Some(&blobs),
-                    &redact,
-                    proxy::unpack_for_export,
-                );
-                serde_json::to_string_pretty(&har).map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|e| e.to_string())?
         }
     }
 
@@ -241,6 +196,9 @@ fn raw_item(store: &WorkspaceStore, blobs: &BlobStore, id: i64) -> Result<Vec<u8
             &r.response_headers_json,
             &body(r.response_blob_hash.as_deref())?,
         ));
+        if r.response_body_cut() {
+            out.extend(format!("\n\n[{}]", r.state_reason).bytes());
+        }
     }
     Ok(out)
 }
@@ -291,6 +249,7 @@ fn raw_message(first: &str, headers_json: &str, body: &[u8]) -> Vec<u8> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use super::super::HarRows;
     use super::*;
 
     #[test]
@@ -367,7 +326,8 @@ mod tests {
             })
             .unwrap();
         let (har, saved, export) = host.runtime().block_on(async {
-            let har = host.export_har(Some(vec![id])).await.unwrap();
+            let har = host.export_har(HarRows::Chosen(vec![id])).await.unwrap();
+            let har = std::fs::read_to_string(har.path).unwrap();
             let item = host.save_traffic_items(vec![id]).await.unwrap();
             let export = host
                 .save_export("notes.txt".to_string(), text.to_string())

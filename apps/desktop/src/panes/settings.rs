@@ -19,6 +19,7 @@ mod agent_page;
 mod agents;
 mod appearance;
 mod assistant;
+mod backups;
 mod general;
 mod hosts;
 mod keyboard;
@@ -30,7 +31,9 @@ mod prefs;
 mod rendering;
 mod sessions;
 mod target;
+pub(crate) mod trust;
 mod upstream;
+pub(crate) use upstream::keep_encrypted;
 mod workbench;
 mod workspace_page;
 
@@ -1619,6 +1622,96 @@ mod tests {
         rt.run_proxied();
         rt.update(|app, _| size = app.shell.appearance.terminal_text);
         assert_eq!(size, 0);
+    }
+
+    /// A workspace moved since its allow rule was saved, so the rule is off, opened on the
+    /// Agents page; its buttons switch the rule on and the deletion question off and on.
+    #[test]
+    fn permissions_from_elsewhere_are_allowed_from_their_row() {
+        use crate::backend::trust::asks_before_deleting;
+        let temp = tempfile::tempdir().unwrap();
+        let author = temp.path().join("author");
+        let root = author.join(".penta/workspace");
+        domain::init_workspace(&root, "lab", &["api.test".to_string()]).unwrap();
+        let store =
+            WorkspaceStore::open(domain::WorkspaceLayout::from_root(&root).db_file).unwrap();
+        store
+            .upsert_approval_rule(&domain::ApprovalRuleRecord {
+                id: "r".to_string(),
+                name: "Let health checks through".to_string(),
+                enabled: true,
+                match_kind: "string".to_string(),
+                pattern: "POST https://api.test/health".to_string(),
+                action: "allow".to_string(),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        drop(store);
+        let moved = temp.path().join("received");
+        std::fs::rename(author, &moved).unwrap();
+
+        let mut rt = Runtime::new(
+            App::new(&moved, true),
+            crate::view,
+            (1280.0, 900.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let settle = |rt: &mut Runtime<App>| {
+            for _ in 0..8 {
+                rt.run_proxied();
+                rt.advance(0.1);
+            }
+        };
+        let off = |rt: &mut Runtime<App>| {
+            let mut off = (0, false);
+            rt.update(|app, _| {
+                let store = &app.host.as_ref().unwrap().store;
+                off = (
+                    store.inactive_grants().unwrap().len(),
+                    asks_before_deleting(store),
+                );
+            });
+            off
+        };
+        open_on(&mut rt, Section::Agents);
+        settle(&mut rt);
+        assert_eq!(off(&mut rt), (1, true));
+
+        search(&mut rt, "workspace");
+        settle(&mut rt);
+        picture(&mut rt, "trust-rows");
+        assert!(rt.rect_of("settings-row-trust-hosts").is_some());
+        assert!(rt.press_key("settings-trust-allow-0"));
+        settle(&mut rt);
+        assert_eq!(off(&mut rt), (0, true), "allowed");
+        assert!(rt.rect_of("settings-trust-allow-0").is_none());
+
+        search(&mut rt, "deletes");
+        settle(&mut rt);
+        picture(&mut rt, "trust-ask");
+        assert!(rt.press_key("settings-agent-ask-delete"));
+        settle(&mut rt);
+        assert_eq!(off(&mut rt), (0, false), "asking turned off");
+        assert!(rt.press_key("settings-agent-ask-delete"));
+        settle(&mut rt);
+        assert_eq!(off(&mut rt), (0, true), "and on again");
+    }
+
+    /// Write a picture of the window when `PENTA_TRUST_SHOTS` names a folder.
+    fn picture(rt: &mut Runtime<App>, name: &str) {
+        let Some(dir) = std::env::var_os("PENTA_TRUST_SHOTS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = weft::script::Options::new("trust-shots", &dir);
+        opts.pictures = true;
+        let shot = format!(
+            "settle\nshot {}\n",
+            dir.join(format!("{name}.png")).display()
+        );
+        weft::script::run(rt, &shot, &opts).unwrap();
     }
 
     #[test]

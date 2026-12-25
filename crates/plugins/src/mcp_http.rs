@@ -1,9 +1,7 @@
-//! SSRF-guarded remote MCP client supporting Streamable HTTP (`2025-11-25`) and legacy
-//! SSE JSON-RPC responses (`data: {...}`), including `initialize` handshake with
-//! `Mcp-Session-Id` propagation, `tools/list` with SHA-256 tool pins and tool-poisoning
-//! screening, and `tools/call` of approved tools only, with bounded streaming and nonce-framed output.
+//! SSRF-guarded remote MCP client over Streamable HTTP ([`McpHttpSession`]): `tools/list` with
+//! SHA-256 tool pins and tool-poisoning screening, and `tools/call` of approved tools only,
+//! with nonce-framed output.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use policy::{
@@ -11,12 +9,16 @@ use policy::{
     generate_run_nonce,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use thiserror::Error;
 use url::Url;
 
 use crate::admission::Admissions;
 use crate::mcp::{McpError, McpSecretBroker, McpServerIdentity, McpToolDescriptor};
+
+mod session;
+
+pub use session::{McpAnswer, McpHttpSession};
 
 const MAX_MCP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -30,14 +32,21 @@ pub enum McpHttpError {
     Transport(String),
     #[error("remote MCP returned HTTP {status}: {body}")]
     HttpStatus { status: u16, body: String },
-    #[error("remote MCP response exceeded 8 MiB safety cap")]
-    ResponseTooLarge,
+    #[error("remote MCP response exceeded safety cap ({size} bytes > {max} bytes)")]
+    ResponseTooLarge { size: usize, max: usize },
     #[error("invalid JSON-RPC response: {0}")]
     InvalidJson(String),
     #[error("remote MCP JSON-RPC error ({code}): {message}")]
     RpcError { code: i64, message: String },
-    #[error("remote MCP JSON-RPC response id mismatch: expected {expected}, got {actual}")]
-    ResponseIdMismatch { expected: Value, actual: Value },
+    /// The reply ended without the answer; `aside` says what came instead, in brackets.
+    #[error("the remote MCP server ended its reply to {method} without an answer{aside}")]
+    NoAnswer { method: &'static str, aside: String },
+    /// Neither `initialize` nor the `tools/list` tried after it worked.
+    #[error("{list}; before that, initialize failed: {open}")]
+    Unopened {
+        open: Box<McpHttpError>,
+        list: Box<McpHttpError>,
+    },
     /// The server or tool is not approved, changed since approval, or blocked by screening.
     #[error(transparent)]
     Refused(#[from] McpError),
@@ -84,6 +93,66 @@ impl RemoteMcpServerConfig {
     pub fn identity(&self) -> McpServerIdentity {
         McpServerIdentity::http(&self.id, &self.endpoint_url)
     }
+}
+
+/// What a stored Authorization header must never show as: the whole value, each word of it (the
+/// token after `Bearer`), and for `Basic` what its base64 word says (`user:pass` and each part).
+fn secrets_of(header: &str) -> Vec<String> {
+    let header = header.trim();
+    let mut out = vec![header.to_string()];
+    for word in header.split_whitespace() {
+        out.push(word.to_string());
+        if header.to_ascii_lowercase().starts_with("basic ")
+            && let Some(plain) = base64_decode(word)
+        {
+            out.extend(plain.split(':').map(str::to_string));
+            out.push(plain);
+        }
+    }
+    // A word of 1 to 3 characters is hidden only inside the whole header, never on its own: a
+    // short fragment would blank every "a" in the text.
+    let whole = out.remove(0);
+    out.retain(|s| s.chars().count() >= 4);
+    out.insert(0, whole);
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    out.dedup();
+    out
+}
+
+/// A tiny standard-alphabet base64 reader, for a `Basic` word; `None` when it is not base64 text.
+fn base64_decode(word: &str) -> Option<String> {
+    let mut bits = 0u32;
+    let mut have = 0;
+    let mut bytes = Vec::new();
+    for c in word.trim_end_matches('=').chars() {
+        let v = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32 + 26,
+            '0'..='9' => c as u32 - '0' as u32 + 52,
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | v;
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            bytes.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// `text` with the server's stored Authorization header, or any part of it, written as `•••`:
+/// a server that echoes the request back must not put its token on the screen or in a log.
+#[must_use]
+pub fn redact_auth(text: &str, auth_header: Option<&str>) -> String {
+    let mut out = text.to_string();
+    for secret in auth_header.map(secrets_of).unwrap_or_default() {
+        out = out.replace(&secret, "•••");
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,138 +222,14 @@ async fn build_pinned_client(
     Ok((client, parsed))
 }
 
-async fn read_bounded_response_bytes(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, McpHttpError> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        return Err(McpHttpError::ResponseTooLarge);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| McpHttpError::Transport(e.to_string()))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(McpHttpError::ResponseTooLarge);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
-async fn send_jsonrpc(
-    client: &reqwest::Client,
-    url: &Url,
+async fn open_session(
     cfg: &RemoteMcpServerConfig,
-    session_id: Option<&str>,
-    body: &Value,
-) -> Result<(String, Option<String>, Value), McpHttpError> {
-    let mut headers = BTreeMap::new();
-    headers.insert(
-        "Accept".to_string(),
-        "application/json, text/event-stream".to_string(),
-    );
-    if let Some(auth) = &cfg.auth_header
-        && !auth.trim().is_empty()
-    {
-        headers.insert("Authorization".to_string(), auth.trim().to_string());
-    }
-    if let Some(sid) = session_id
-        && !sid.is_empty()
-    {
-        headers.insert("Mcp-Session-Id".to_string(), sid.to_string());
-    }
-
-    let mut req = client.post(url.as_str()).json(body);
-    for (k, v) in &headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| McpHttpError::Transport(e.to_string()))?;
-    let status = resp.status().as_u16();
-    let returned_session = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_ascii_lowercase();
-    let bytes = read_bounded_response_bytes(resp, MAX_MCP_RESPONSE_BYTES).await?;
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    if status >= 400 {
-        return Err(McpHttpError::HttpStatus {
-            status,
-            body: text.chars().take(240).collect(),
-        });
-    }
-
-    let (protocol, rpc_val) = if content_type.contains("text/event-stream") {
-        let data_json = extract_sse_json_payload(&text)
-            .ok_or_else(|| McpHttpError::InvalidJson("no data frame in SSE stream".to_string()))?;
-        let val: Value = serde_json::from_str(&data_json)
-            .map_err(|e| McpHttpError::InvalidJson(e.to_string()))?;
-        ("sse".to_string(), val)
-    } else {
-        let val: Value =
-            serde_json::from_str(&text).map_err(|e| McpHttpError::InvalidJson(e.to_string()))?;
-        ("streamable-http".to_string(), val)
-    };
-
-    let expected_id = body.get("id").cloned().unwrap_or(Value::Null);
-    if let Some(actual_id) = rpc_val.get("id")
-        && actual_id != &expected_id
-    {
-        return Err(McpHttpError::ResponseIdMismatch {
-            expected: expected_id,
-            actual: actual_id.clone(),
-        });
-    }
-    if let Some(err_val) = rpc_val.get("error").filter(|v| !v.is_null()) {
-        let code = err_val
-            .get("code")
-            .and_then(Value::as_i64)
-            .unwrap_or(-32000);
-        let message = err_val
-            .get("message")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| err_val.to_string());
-        return Err(McpHttpError::RpcError { code, message });
-    }
-
-    Ok((protocol, returned_session, rpc_val))
-}
-
-async fn try_initialize_session(
-    client: &reqwest::Client,
-    url: &Url,
-    cfg: &RemoteMcpServerConfig,
-) -> Option<String> {
-    let init_body = json!({
-        "jsonrpc": "2.0",
-        "id": 0,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "penta", "version": "0.1.0" }
-        }
-    });
-    match send_jsonrpc(client, url, cfg, None, &init_body).await {
-        Ok((_, sid, _)) => sid,
-        Err(_) => None,
-    }
+    policy: Option<&ScopePolicy>,
+    risk: ActionRisk,
+) -> Result<McpHttpSession, McpHttpError> {
+    let (client, url) = build_pinned_client(cfg, policy, risk).await?;
+    let auth = cfg.auth_header.as_deref();
+    Ok(McpHttpSession::open(client, url, auth, MAX_MCP_RESPONSE_BYTES, "penta").await)
 }
 
 /// Probe a remote MCP server via SSRF-guarded Streamable HTTP / SSE (`initialize` + `tools/list`).
@@ -324,25 +269,14 @@ async fn probe_remote_mcp_tools_inner_now(
     cfg: &RemoteMcpServerConfig,
     policy: Option<&ScopePolicy>,
 ) -> Result<RemoteMcpProbeResult, McpHttpError> {
-    let (client, parsed) = build_pinned_client(cfg, policy, ActionRisk::Passive).await?;
-    let session_id = try_initialize_session(&client, &parsed, cfg).await;
-
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": {}
-    });
-    let (protocol, returned_sid, rpc_val) =
-        send_jsonrpc(&client, &parsed, cfg, session_id.as_deref(), &body).await?;
-
-    let tools = McpToolDescriptor::list_from(&rpc_val["result"]);
+    let mut session = open_session(cfg, policy, ActionRisk::Passive).await?;
+    let listed = session.list_tools().await?;
 
     Ok(RemoteMcpProbeResult {
         server_id: cfg.id.clone(),
-        protocol,
-        session_id: returned_sid.or(session_id),
-        tools,
+        protocol: listed.protocol.to_string(),
+        session_id: session.id().map(ToString::to_string),
+        tools: McpToolDescriptor::list_from(&listed.result),
     })
 }
 
@@ -405,14 +339,9 @@ async fn call_remote_mcp_tool_now(
             return Err(McpHttpError::BlockedByPolicy(reason));
         }
     }
-    let (client, parsed) = build_pinned_client(cfg, Some(policy), risk).await?;
-    let session_id = try_initialize_session(&client, &parsed, cfg).await;
-
-    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
-    let (_, listed_sid, listed) =
-        send_jsonrpc(&client, &parsed, cfg, session_id.as_deref(), &list).await?;
-    let session_id = listed_sid.or(session_id);
-    let live = McpToolDescriptor::list_from(&listed["result"])
+    let mut session = open_session(cfg, Some(policy), risk).await?;
+    let listed = session.list_tools().await?;
+    let live = McpToolDescriptor::list_from(&listed.result)
         .into_iter()
         .find(|t| t.name == tool_name);
     if let Some(tool) = &live {
@@ -437,24 +366,11 @@ async fn call_remote_mcp_tool_now(
         .as_ref()
         .map_or(arguments, |r| &r.resolved_arguments);
 
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": outbound_args
-        }
-    });
-    let (protocol, _, rpc_val) =
-        send_jsonrpc(&client, &parsed, cfg, session_id.as_deref(), &body).await?;
-
-    let raw_result = rpc_val.get("result").cloned().ok_or_else(|| {
-        McpHttpError::InvalidJson("JSON-RPC response missing result field".to_string())
-    })?;
-    let result = resolved
-        .as_ref()
-        .map_or(raw_result.clone(), |r| r.scrub_json(&raw_result));
+    let answer = session.call_tool(tool_name, outbound_args).await?;
+    let result = match &resolved {
+        Some(r) => r.scrub_json(&answer.result),
+        None => answer.result,
+    };
 
     let effective_nonce = nonce.map_or_else(generate_run_nonce, ToString::to_string);
     let raw_output = serde_json::to_string(&result).unwrap_or_default();
@@ -470,27 +386,16 @@ async fn call_remote_mcp_tool_now(
     Ok(RemoteMcpCallResult {
         server_id: cfg.id.clone(),
         tool_name: tool_name.to_string(),
-        protocol,
+        protocol: answer.protocol.to_string(),
         result,
         framed_output,
     })
 }
 
-fn extract_sse_json_payload(stream: &str) -> Option<String> {
-    for line in stream.lines() {
-        if let Some(rest) = line.strip_prefix("data:") {
-            let trimmed = rest.trim();
-            if trimmed.starts_with('{') {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -552,7 +457,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         tokio::spawn(async move {
-            for _ in 0..12 {
+            for _ in 0..16 {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut buf = vec![0_u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -625,7 +530,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         tokio::spawn(async move {
-            for _ in 0..12 {
+            for _ in 0..16 {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut buf = vec![0_u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -737,7 +642,7 @@ mod tests {
         let list_calls = Arc::new(AtomicUsize::new(0));
         let list_calls_srv = Arc::clone(&list_calls);
         tokio::spawn(async move {
-            for _ in 0..12 {
+            for _ in 0..16 {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut buf = vec![0_u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -924,7 +829,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut buf = vec![0_u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -968,7 +873,7 @@ mod tests {
         };
         assert!(matches!(
             probe_remote_mcp_tools(&cfg).await,
-            Err(McpHttpError::ResponseTooLarge)
+            Err(McpHttpError::ResponseTooLarge { .. })
         ));
         Ok(())
     }

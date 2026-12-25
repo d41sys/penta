@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use domain::store::{TrafficPage, TrafficQueryFilter, TrafficSort};
 use domain::{BlobStore, EventBus, HeaderList, TrafficState, WorkspaceStore};
 use policy::{ScopePolicy, ScopeRule, ScopeRuleSpec};
@@ -107,13 +108,9 @@ async fn proxy_with(
     upstream: SocketAddr,
     store: &WorkspaceStore,
     pipeline: ProxyPipelineControls,
-) -> Result<RunningProxy, Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!(
-        "penta-intercept-flow-{}-{}",
-        upstream.port(),
-        std::process::id()
-    ));
-    Ok(start_proxy_with_pipeline(
+) -> Result<ProxyInFolder, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy_with_pipeline(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             record_bodies: true,
@@ -121,12 +118,13 @@ async fn proxy_with(
         },
         ScopePolicy::new(vec![upstream.to_string()], vec![], true),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "intercept-flow",
         pipeline,
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 fn get(upstream: SocketAddr, path: &str) -> String {
@@ -616,5 +614,37 @@ async fn the_master_switch_keeps_phase_settings_and_releases_everything_held() -
         "{released:?}"
     );
     proxy.shutdown();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_edited_body_that_cannot_be_recorded_is_not_sent() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (up, mut seen) = upstream().await?;
+    let store = WorkspaceStore::open_in_memory()?;
+    let proxy = proxy_with(up, &store, ProxyPipelineControls::default()).await?;
+    let blobs = proxy.folder().join("blobs");
+    proxy.intercept.set_enabled(true);
+
+    let client = tokio::spawn(send(proxy.addr, get(up, "/a")));
+    let req = held(&proxy, InterceptPhase::Request).await?;
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o500))?;
+    proxy.intercept.resolve(
+        req.id,
+        InterceptResolution::Modify {
+            method: None,
+            path: None,
+            status_code: None,
+            headers: req.headers.clone(),
+            body_b64: Some("aGVsbG8=".to_string()),
+            intercept_response: false,
+        },
+    )?;
+    let response = tokio::time::timeout(STEP, client).await???;
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700))?;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(seen.try_recv().is_err(), "the request reached the target");
     Ok(())
 }

@@ -43,6 +43,7 @@ pub mod oast_smtp;
 pub mod param_miner;
 pub mod passive;
 pub mod payloads;
+mod pool;
 pub mod privacy_audit;
 pub mod race;
 mod raw_http;
@@ -62,6 +63,7 @@ pub mod suite;
 pub mod templates;
 pub mod tls_assess;
 pub mod tls_profile;
+mod tls_refusals;
 pub mod traffic_schema;
 pub mod upstream;
 mod upstream_tls;
@@ -81,7 +83,7 @@ use domain::{
     Actor, BlobStore, CUT_BODY_REASON, EventBus, EventKind, HeaderList, TrafficRecord,
     TrafficScheme, TrafficState, TrafficTool, WorkspaceStore,
 };
-use http_body_util::{BodyExt, Either, Full, Limited};
+use http_body_util::{BodyExt, Either, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -271,6 +273,7 @@ pub use tls_profile::{
     inspect_client_hello_bytes, inspect_profile_client_hello, inspect_spec_client_hello, is_grease,
     parse_client_hello,
 };
+pub use tls_refusals::TlsRefusal;
 pub use traffic_schema::{
     ActionParamSpec, CapturedHttpSample, FoldedPath, FoldedPathParam, MAX_ARRAY_SAMPLE_ITEMS,
     MAX_BODY_BYTES, MAX_GRAPHQL_OPERATIONS, MAX_HEADERS_PER_OP, MAX_JSON_NODES_PER_BODY,
@@ -416,6 +419,7 @@ struct ProxyState {
     upstream: Arc<RwLock<Arc<Upstream>>>,
     /// The port the listener is bound to, recorded with each exchange.
     listen_port: u16,
+    tls_refusals: Arc<tls_refusals::TlsRefusals>,
 }
 
 impl ProxyState {
@@ -461,6 +465,7 @@ pub struct RunningProxy {
     pipeline: Arc<RwLock<Arc<ProxyPipelineControls>>>,
     policy: Arc<RwLock<Arc<ScopePolicy>>>,
     upstream: Arc<RwLock<Arc<Upstream>>>,
+    tls_refusals: Arc<tls_refusals::TlsRefusals>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -472,6 +477,21 @@ impl RunningProxy {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .chains()
+    }
+
+    /// Which clients refused Penta's certificate, for which host and how often. A host that is
+    /// now passed through, or a client that has since accepted, is no longer listed.
+    #[must_use]
+    pub fn tls_refusals(&self) -> Vec<TlsRefusal> {
+        let upstream = Arc::clone(
+            &self
+                .upstream
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut refusals = self.tls_refusals.list();
+        refusals.retain(|r| !upstream.is_tls_passthrough(&r.host, r.port));
+        refusals
     }
 
     /// Replace the scope for new requests without restarting the listener.
@@ -644,6 +664,7 @@ pub async fn start_proxy_with_options(
     let policy = Arc::new(RwLock::new(Arc::new(policy)));
     let upstream = Arc::new(RwLock::new(Arc::new(upstream)));
 
+    let tls_refusals = Arc::new(tls_refusals::TlsRefusals::default());
     let state = Arc::new(ProxyState {
         config,
         policy: Arc::clone(&policy),
@@ -660,6 +681,7 @@ pub async fn start_proxy_with_options(
         passthrough_out_of_scope: options.passthrough_out_of_scope,
         upstream: Arc::clone(&upstream),
         listen_port: addr.port(),
+        tls_refusals: Arc::clone(&tls_refusals),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -685,6 +707,7 @@ pub async fn start_proxy_with_options(
         pipeline,
         policy,
         upstream,
+        tls_refusals,
         shutdown_tx: Some(shutdown_tx),
     })
 }
@@ -706,9 +729,11 @@ async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: A
         }
         Ok(_) => {}
     }
+    let pool = Arc::new(pool::Pool::default());
     let svc = service_fn(move |req| {
         let state = Arc::clone(&state);
-        async move { handle_proxy_request(req, state).await }
+        let pool = Arc::clone(&pool);
+        async move { handle_proxy_request(req, state, pool, peer).await }
     });
     let _ = http1::Builder::new()
         .preserve_header_case(true)
@@ -720,11 +745,13 @@ async fn serve_listener_connection(stream: TcpStream, peer: SocketAddr, state: A
 async fn handle_proxy_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
+    pool: Arc<pool::Pool>,
+    peer: SocketAddr,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
     if req.method() == Method::CONNECT {
-        return Ok(handle_connect(req, state).await);
+        return Ok(handle_connect(req, state, peer).await);
     }
-    Ok(forward_http_request(req, state, None, false).await)
+    Ok(forward_http_request(req, state, &pool, None, false).await)
 }
 
 /// A TLS client that connected straight to the listener: the target host is the ClientHello's
@@ -765,7 +792,8 @@ async fn serve_invisible_tls(mut stream: TcpStream, peer: SocketAddr, state: Arc
                 prefix: Bytes::from(hello),
                 inner: stream,
             };
-            serve_mitm(client, server_cfg, state, host, port).await;
+            let client_name = peer.ip().to_string();
+            serve_mitm(client, server_cfg, state, host, port, client_name).await;
         }
         Err(refusal) => {
             log_invisible_tls_refusal(
@@ -890,17 +918,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 async fn forward_http_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
+    pool: &Arc<pool::Pool>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
 ) -> Response<ProxyBody> {
     let mut in_flight = InFlightSlot::default();
-    let resp = forward_http_exchange(req, state, mitm_host, upstream_tls, &mut in_flight).await;
+    let resp =
+        forward_http_exchange(req, state, pool, mitm_host, upstream_tls, &mut in_flight).await;
     in_flight.fail_with_response(resp).await
 }
 
 async fn forward_http_exchange(
     mut req: Request<Incoming>,
     state: Arc<ProxyState>,
+    pool: &Arc<pool::Pool>,
     mitm_host: Option<(String, u16)>,
     upstream_tls: bool,
     in_flight: &mut InFlightSlot,
@@ -923,11 +954,15 @@ async fn forward_http_exchange(
     let host_port = format!("{host}:{port}");
     let initial_policy = state.scope_snapshot();
     let pipeline = state.pipeline_snapshot();
-    let mut req_headers = capture_headers(req.headers());
-    let from_crawler = req_headers
+    let pipeline_judged = Arc::clone(&pipeline);
+    // Taken off the request itself: pass-through and WebSocket send its headers on.
+    let from_crawler = req
+        .headers()
         .get_all(CRAWLER_TOOL_HEADER)
+        .iter()
         .any(|v| v == CRAWLER_TOKEN.as_str());
-    req_headers.remove(CRAWLER_TOOL_HEADER);
+    req.headers_mut().remove(CRAWLER_TOOL_HEADER);
+    let mut req_headers = capture_headers(req.headers());
     asked_host::name_authority(&mut req_headers, req.uri(), &host, port);
     let asked_hosts = |headers: &HeaderList| {
         AskedHosts::of(headers, &host, port)
@@ -1021,23 +1056,58 @@ async fn forward_http_exchange(
     };
     pipeline.pace_egress(&host_port).await;
 
-    let (parts, body) = req.into_parts();
-    let mut req_bytes =
-        match read_incoming_body_bounded(&parts.headers, body, MAX_ACCEPTED_BODY_BYTES).await {
-            Ok(bytes) => bytes,
-            Err(BoundedBodyError::TooLarge { limit }) => {
-                return error_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    &format!("request body exceeded maximum allowed size of {limit} bytes"),
+    let (parts, mut body) = req.into_parts();
+    let mut req_bytes = match read_incoming_body_bounded(
+        &parts.headers,
+        &mut body,
+        MAX_ACCEPTED_BODY_BYTES,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(BoundedBodyError::TooLarge { limit }) => {
+            let scheme = if upstream_tls { "https" } else { "http" };
+            if !untouched
+                && (!state.passthrough_out_of_scope
+                    || initial_policy
+                        .url_in_scope(&format!("{scheme}://{host_port}{path_and_query}")))
+            {
+                // Refused for its size whether or not the row could be written; the store has
+                // counted a row that was not.
+                let _ = in_flight.begin(
+                    &state,
+                    &ExchangeStart {
+                        scheme,
+                        host_port: &host_port,
+                        method: &method_str,
+                        path_and_query: &path_and_query,
+                        headers: &req_headers,
+                        body: &[],
+                        body_omitted: Some("request body not stored: over the size limit"),
+                        tool: if from_crawler {
+                            TrafficTool::Crawler
+                        } else {
+                            TrafficTool::Proxy
+                        },
+                        http_version: in_flight::version_label(parts.version),
+                    },
                 );
             }
-            Err(BoundedBodyError::ReadFailed(err)) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("failed to read request body: {err}"),
-                );
-            }
-        };
+            discard_upload(&parts.headers, body).await;
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!(
+                    "request body exceeded maximum allowed size of {limit} bytes: the request was not sent"
+                ),
+            );
+        }
+        Err(BoundedBodyError::ReadFailed(err)) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("failed to read request body: {err}"),
+            );
+        }
+    };
 
     // 1. Request-phase compiled rewrite rules. "Only in-scope items" is decided once per
     // exchange, on the URL the client asked for, and only a declared scope counts: an empty
@@ -1147,8 +1217,8 @@ async fn forward_http_exchange(
         frame_request(&mut headers, &method_str, req_bytes.len(), parts.version);
         headers
     });
-    if record_this {
-        in_flight.begin(
+    if record_this
+        && let Err(why) = in_flight.begin(
             &state,
             &ExchangeStart {
                 scheme: scheme_str,
@@ -1157,10 +1227,13 @@ async fn forward_http_exchange(
                 path_and_query: &path_and_query,
                 headers: reframed.as_ref().unwrap_or(&req_headers),
                 body: &req_bytes,
+                body_omitted: None,
                 tool: traffic_tool,
                 http_version: client_http_version,
             },
-        );
+        )
+    {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
     }
 
     // 2a. Request-phase interactive intercept breakpoint (never for Penta's own crawler, nor
@@ -1220,6 +1293,11 @@ async fn forward_http_exchange(
                 match intercept::decode_body_b64(&b64) {
                     Ok(bytes) => req_bytes = bytes,
                     Err(err) => return error_response(StatusCode::BAD_REQUEST, &err),
+                }
+                if let Err(why) = in_flight.edited_body(&Bytes::copy_from_slice(&req_bytes)) {
+                    return in_flight
+                        .fail_with_response(error_response(StatusCode::SERVICE_UNAVAILABLE, &why))
+                        .await;
                 }
             }
             if let Err(err) = egress::validate_request_target_path(&path_and_query) {
@@ -1350,16 +1428,6 @@ async fn forward_http_exchange(
     }
 
     let started = Instant::now();
-    let stream = match route.connect(upstream_tls).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("upstream connect failed: {err}"),
-            );
-        }
-    };
-    let remote_ip = route.remote_ip(&stream);
     let (wire_uri, proxy_auth_hdr) = match route.proxy() {
         Some(proxy) if proxy.forwards_absolute_form(upstream_tls) => (
             format!("http://{host_port}{wire_path}"),
@@ -1367,7 +1435,6 @@ async fn forward_http_exchange(
         ),
         _ => (wire_path.clone(), None),
     };
-
     let wire_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(parts.method);
     // An HTTP/2 client names the target in `:authority`; HTTP/1 falls back to `host:port`. One
     // that names another host was judged as a `Host` line, and is not used if that is gone.
@@ -1376,26 +1443,26 @@ async fn forward_http_exchange(
         .authority()
         .filter(|a| replay::names_host(a.as_str(), &host, port))
         .map_or_else(|| host_port.clone(), |a| a.as_str().to_string());
+    let wire_req_bytes = Bytes::from(wire_req_bytes);
+    // Everything above ran for this request whether or not a connection is reused.
+    let target = pool::Target {
+        route: &route,
+        https: upstream_tls,
+        policy: &policy,
+        upstream: &current,
+    };
+    let mut conn = match pool.connect(&target).await {
+        Ok(conn) => conn,
+        Err(reason) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+    };
 
     // HTTPS upstreams are offered h2 and http/1.1 and spoken to in what they pick; plain HTTP
     // upstreams speak HTTP/1.1. Framing follows the version actually used (vault injection can
     // also change the body length), and the recorded request matches the wire.
-    let mut upstream_cert_error = None;
-    let upstream_result = if upstream_tls {
-        let tls = match route.tls(stream, &[b"h2", b"http/1.1"]).await {
-            Ok(tls) => {
-                upstream_cert_error = tls.cert_error;
-                tls.stream
-            }
-            Err(err) => {
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("upstream TLS handshake failed: {err}"),
-                );
-            }
-        };
+    let mut sent_again = false;
+    let (upstream_resp, upstream_version) = loop {
         if let Err(reason) = upstream_tls::guard_secrets_on_unverified_tls(
-            upstream_cert_error.as_deref(),
+            conn.cert_error.as_deref(),
             vault_injected
                 .as_ref()
                 .map_or(&[][..], |inj| inj.verified_tls_handles.as_slice()),
@@ -1404,11 +1471,7 @@ async fn forward_http_exchange(
         ) {
             return error_response(StatusCode::BAD_GATEWAY, &reason);
         }
-        let version = if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-            Version::HTTP_2
-        } else {
-            Version::HTTP_11
-        };
+        let version = conn.version();
         frame_request(&mut req_headers, &method_str, req_bytes.len(), version);
         frame_request(
             &mut wire_headers,
@@ -1417,60 +1480,62 @@ async fn forward_http_exchange(
             version,
         );
         let upstream_req = match build_upstream_request(
-            wire_method,
+            wire_method.clone(),
             &wire_uri,
             &wire_headers,
             &authority,
             proxy_auth_hdr.as_deref(),
-            wire_req_bytes,
+            wire_req_bytes.clone(),
             version,
         ) {
             Ok(req) => req,
             Err((status, reason)) => return error_response(status, &reason),
         };
-        send_upstream(tls, upstream_req, version)
-            .await
-            .map(|resp| (resp, version))
-    } else {
-        frame_request(
-            &mut req_headers,
-            &method_str,
-            req_bytes.len(),
-            Version::HTTP_11,
-        );
-        frame_request(
-            &mut wire_headers,
-            &method_str,
-            wire_req_bytes.len(),
-            Version::HTTP_11,
-        );
-        let upstream_req = match build_upstream_request(
-            wire_method,
-            &wire_uri,
-            &wire_headers,
-            &authority,
-            proxy_auth_hdr.as_deref(),
-            wire_req_bytes,
-            Version::HTTP_11,
-        ) {
-            Ok(req) => req,
-            Err((status, reason)) => return error_response(status, &reason),
+        let failure = match conn.send(upstream_req).await {
+            Ok(resp) => break (resp, version),
+            Err(failure) => failure,
         };
-        send_upstream(stream, upstream_req, Version::HTTP_11)
-            .await
-            .map(|resp| (resp, Version::HTTP_11))
-    };
-    let (upstream_resp, upstream_version) = match upstream_result {
-        Ok(sent) => sent,
-        Err(err) => {
-            return error_response(StatusCode::BAD_GATEWAY, &format!("upstream {err}"));
+        // Once more on a new connection, when that cannot do anything twice that matters.
+        let may_repeat = match failure {
+            // The server did not process it. A fresh HTTP/1 connection says no such thing.
+            pool::SendError::Unsent(_) => conn.reused() || version == Version::HTTP_2,
+            // A kept connection closed under it, as a browser expects of an idle one.
+            pool::SendError::Dropped(_) => {
+                conn.reused()
+                    && wire_req_bytes.is_empty()
+                    && matches!(method_str.as_str(), "GET" | "HEAD" | "OPTIONS")
+            }
+            pool::SendError::Failed(_) => false,
+        };
+        // Everything this request was checked against still has to be in force.
+        let unchanged = || {
+            Arc::ptr_eq(&policy, &state.scope_snapshot())
+                && Arc::ptr_eq(&current, &state.upstream_snapshot())
+                && Arc::ptr_eq(&pipeline_judged, &state.pipeline_snapshot())
+        };
+        if sent_again || !may_repeat || !unchanged() {
+            return error_response(StatusCode::BAD_GATEWAY, &format!("upstream {failure}"));
         }
+        sent_again = true;
+        pipeline.pace_egress(&host_port).await;
+        conn = match pool.connect_new(&target).await {
+            Ok(conn) => conn,
+            Err(reason) => return error_response(StatusCode::BAD_GATEWAY, &reason),
+        };
+        // Pacing and dialling take time, in which the tester may have withdrawn the host.
+        if !unchanged() {
+            return error_response(StatusCode::BAD_GATEWAY, &format!("upstream {failure}"));
+        }
+        in_flight.note(format!("sent twice: the first attempt failed: {failure}"));
     };
+    let remote_ip = conn.remote_ip.clone();
+    let upstream_cert_error = conn.cert_error.clone();
     let http_version = in_flight::version_label(upstream_resp.version());
 
     let mut status_code = upstream_resp.status().as_u16();
     let mut resp_headers = capture_headers(upstream_resp.headers());
-    let (_, resp_body) = upstream_resp.into_parts();
+    let (_, mut resp_body) = upstream_resp.into_parts();
+    let checkin = pool.checkin(conn, &wire_headers, &resp_headers);
     // An event stream is relayed as it arrives: see `relay`.
     let stream = egress::is_sse_response(&resp_headers)
         && !method_str.eq_ignore_ascii_case("HEAD")
@@ -1506,13 +1571,12 @@ async fn forward_http_exchange(
         }
         status_code = head.status_code;
         let mut resp_headers = head.headers;
-        let resp_trace = rewrite.apply_response(
+        let resp_trace = rewrite.apply_response_head(
             &method_str,
             &host_port,
             &path_and_query,
             &mut status_code,
             &mut resp_headers,
-            &mut Vec::new(),
             rewrite_in_scope,
         );
         emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &resp_trace);
@@ -1584,81 +1648,213 @@ async fn forward_http_exchange(
             remote_ip,
             upstream_cert_error,
             notes,
+            response_cut: false,
         };
         let redactor = vault_injected
             .filter(|inj| !inj.injected_handles.is_empty())
             .map(|mut inj| std::mem::take(&mut inj.redactor));
-        return relay::stream(exchange, resp_body, redactor, status, &client_headers);
+        return relay::stream(
+            exchange,
+            resp_body,
+            checkin,
+            redactor,
+            status,
+            &client_headers,
+        );
     }
+    // A response passes to the client as it arrives, unless something has to read it whole:
+    // an injected secret to mask, a breakpoint, a body rule or a hook. A redirect or a
+    // challenge is read whole too, so that one cut short still reaches the client.
+    let vault = vault_injected
+        .as_ref()
+        .is_some_and(|inj| !inj.redactor.is_empty());
+    let held_at_intercept = !never_held
+        && state.intercept.will_hold(
+            InterceptPhase::Response,
+            &InterceptExchange {
+                method: &method_str,
+                host: &host_port,
+                path: &path_and_query,
+                scheme: scheme_str,
+                in_scope: intercept_in_scope,
+                has_params: request_has_params(&path_and_query, &req_headers, &req_bytes),
+                request_intercepted,
+                intercept_response,
+                http_version,
+                request: None,
+            },
+            Some(status_code),
+            &resp_headers,
+        );
+    let body_rule = rewrite.response_body_rule_applies(
+        &method_str,
+        &host_port,
+        &path_and_query,
+        status_code,
+        rewrite_in_scope,
+    );
+    let hooked = pipeline.reads_responses();
+    let holds = !withheld_stream
+        && (vault || held_at_intercept || body_rule || hooked || headers_suffice(status_code));
+
     // Why the body the upstream cut short is not here, when the answer still goes on.
     let mut cut = None;
-    let mut resp_bytes = if withheld_stream {
-        resp_headers.remove("content-encoding");
-        WITHHELD_BODY.as_bytes().to_vec()
-    } else {
-        if resp_headers.get_all("content-length").any(|v| {
+    // Why the body is not the one the server sent.
+    let mut too_large = None;
+    let mut resp_bytes = Vec::new();
+    // Whether what has to be read whole turns out to be over the limit.
+    let mut over = holds
+        && !method_str.eq_ignore_ascii_case("HEAD")
+        && status_code != 304
+        && resp_headers.get_all("content-length").any(|v| {
             v.trim()
                 .parse::<u64>()
                 .is_ok_and(|n| n > MAX_ACCEPTED_BODY_BYTES as u64)
-        }) {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!(
-                    "upstream response body exceeded maximum allowed size of {MAX_ACCEPTED_BODY_BYTES} bytes"
-                ),
-            );
-        }
-        let mut resp_body = resp_body;
-        let mut out = Vec::new();
-        while let Some(frame_res) = resp_body.frame().await {
-            match frame_res {
-                Ok(frame) => {
-                    if let Ok(data) = frame.into_data() {
-                        if out.len().saturating_add(data.len()) > MAX_ACCEPTED_BODY_BYTES {
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                &format!(
-                                    "upstream response body exceeded maximum allowed size of {MAX_ACCEPTED_BODY_BYTES} bytes"
-                                ),
-                            );
-                        }
-                        out.extend_from_slice(&data);
-                    }
-                }
-                Err(err) => {
-                    let reason = format!(
-                        "{CUT_BODY_REASON} after {} bytes (status {status_code}): {err}",
-                        out.len()
-                    );
-                    if !headers_suffice(status_code) {
-                        // The cookie was set whatever became of the body.
-                        let shown = match &vault_injected {
-                            Some(inj) => inj.redactor.redact_headers(&resp_headers),
-                            None => resp_headers,
-                        };
-                        let mut failed = error_response(StatusCode::BAD_GATEWAY, &reason);
-                        for value in shown.get_all("set-cookie") {
-                            if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
-                                failed
-                                    .headers_mut()
-                                    .append(hyper::header::SET_COOKIE, value);
-                            }
-                        }
-                        return failed;
-                    }
-                    // An empty body must not be kept or revalidated as the real one.
-                    for name in ["cache-control", "etag", "last-modified"] {
-                        resp_headers.remove(name);
-                    }
-                    resp_headers.push("Cache-Control", "no-store");
-                    out.clear();
-                    cut = Some(reason);
-                    break;
+        });
+    while holds && !over {
+        match resp_body.frame().await {
+            None => break,
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    over = resp_bytes.len().saturating_add(data.len()) > MAX_ACCEPTED_BODY_BYTES;
+                    resp_bytes.extend_from_slice(&data);
                 }
             }
+            Some(Err(err)) => {
+                let reason = format!(
+                    "{CUT_BODY_REASON} after {} bytes (status {status_code}): {err}",
+                    resp_bytes.len()
+                );
+                if !headers_suffice(status_code) {
+                    // The cookie was set whatever became of the body.
+                    let shown = match &vault_injected {
+                        Some(inj) => inj.redactor.redact_headers(&resp_headers),
+                        None => resp_headers,
+                    };
+                    let mut failed = error_response(StatusCode::BAD_GATEWAY, &reason);
+                    for value in shown.get_all("set-cookie") {
+                        if let Ok(value) = hyper::header::HeaderValue::from_str(value) {
+                            failed
+                                .headers_mut()
+                                .append(hyper::header::SET_COOKIE, value);
+                        }
+                    }
+                    return failed;
+                }
+                // An empty body must not be kept or revalidated as the real one.
+                for name in ["cache-control", "etag", "last-modified"] {
+                    resp_headers.remove(name);
+                }
+                resp_headers.push("Cache-Control", "no-store");
+                resp_bytes.clear();
+                cut = Some(reason);
+                break;
+            }
         }
-        out
-    };
+    }
+    // What cannot be searched for the secrets sent with its request is not passed on.
+    if over && vault {
+        resp_bytes = WITHHELD_BODY.as_bytes().to_vec();
+        resp_headers.remove("content-encoding");
+        resp_headers.set("content-length", resp_bytes.len().to_string());
+        too_large = Some(format!(
+            "response body withheld: over {MAX_ACCEPTED_BODY_BYTES} bytes, too large to search for injected secrets"
+        ));
+    } else if withheld_stream {
+        resp_headers.remove("content-encoding");
+        resp_bytes = WITHHELD_BODY.as_bytes().to_vec();
+    } else if over || !holds {
+        pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
+        let ts_ms = now_ms();
+        let mut notes = Vec::new();
+        if over {
+            // Passed on unchanged: what would have read it is named on the row.
+            for (applies, what) in [
+                (held_at_intercept, "not held at Intercept"),
+                (body_rule, "response rules not applied"),
+                (hooked, "response hooks not run"),
+            ] {
+                if applies {
+                    notes.push(format!(
+                        "{what}: the response is over {MAX_ACCEPTED_BODY_BYTES} bytes"
+                    ));
+                }
+            }
+            pipeline.learn_cookies(&host, &resp_headers, ts_ms);
+        } else {
+            let mut head = HookHttpResponse {
+                method: method_str.clone(),
+                host: host_port.clone(),
+                path: path_and_query.clone(),
+                status_code,
+                headers: resp_headers,
+                body: Vec::new(),
+            };
+            if let Err(err) = pipeline.process_incoming_response(&host, &mut head, ts_ms) {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("response hook error: {err}"),
+                );
+            }
+            status_code = head.status_code;
+            resp_headers = head.headers;
+        }
+        // Status and header rules apply whatever the size; the body is not here to edit.
+        let resp_trace = rewrite.apply_response_head(
+            &method_str,
+            &host_port,
+            &path_and_query,
+            &mut status_code,
+            &mut resp_headers,
+            rewrite_in_scope,
+        );
+        emit_rewrite_trace(&state.bus, &host_port, &path_and_query, &resp_trace);
+        edited |= !resp_trace.is_empty();
+        resp_headers.remove("transfer-encoding");
+        let mut client_headers = resp_headers.clone();
+        if parts.version == Version::HTTP_2 {
+            strip_connection_specific(&mut client_headers);
+        }
+        let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
+        let exchange = relay::Exchange {
+            state: Arc::clone(&state),
+            pipeline,
+            policy,
+            pending: in_flight.take(),
+            record_this,
+            started,
+            ts_ms,
+            scheme: scheme_str,
+            upstream_tls,
+            host,
+            host_port,
+            port,
+            method: method_str,
+            path_and_query,
+            status_code,
+            request_headers: req_headers,
+            request_body: Bytes::from(req_bytes),
+            response_headers: resp_headers,
+            tool: traffic_tool,
+            http_version,
+            edited,
+            remote_ip,
+            upstream_cert_error,
+            notes,
+            response_cut: false,
+        };
+        let capture_limit = state.config.max_body_bytes.min(MAX_ACCEPTED_BODY_BYTES);
+        let download = relay::Download {
+            prefix: resp_bytes,
+            upstream: resp_body,
+            upstream_version,
+            capture_limit,
+            checkin,
+        };
+        return relay::pass_on(exchange, download, status, &client_headers);
+    } else if cut.is_none() {
+        checkin.done();
+    }
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     pipeline.record_egress_status(&host_port, status_code, resp_headers.get("retry-after"));
 
@@ -1825,7 +2021,8 @@ async fn forward_http_exchange(
         edited,
         remote_ip,
         upstream_cert_error,
-        notes: withheld.into_iter().chain(cut).collect(),
+        response_cut: cut.is_some(),
+        notes: withheld.into_iter().chain(too_large).chain(cut).collect(),
     };
     let (method_str, mut resp_headers) =
         exchange.record(&resp_bytes_obj, dropped, failed, duration_ms);
@@ -1933,8 +2130,46 @@ async fn complete_ws_tunnel<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let ws_scheme = if scheme == TrafficScheme::Https {
+        "wss"
+    } else {
+        "ws"
+    };
+    let ws_url = format!("{ws_scheme}://{host_port}{path_and_query}");
+    // Same rule as plain HTTP: when out-of-scope traffic passes through unrecorded, path and
+    // protocol scope rules decide whether this connection and its frames are recorded.
+    let in_scope = |judge: fn(&ScopePolicy, &str) -> bool| {
+        let policy = state.scope_snapshot();
+        judge(&policy, &ws_url)
+            && asked.all_urls(ws_scheme, path_and_query, |url| judge(&policy, url))
+    };
+    let record_this = !state.passthrough_out_of_scope || in_scope(ScopePolicy::url_in_scope);
+    let mut pending = InFlightSlot::default();
+    if record_this
+        && let Err(why) = pending.begin(
+            &state,
+            &ExchangeStart {
+                scheme: scheme.as_http_str().unwrap_or("http"),
+                host_port,
+                method: "GET",
+                path_and_query,
+                headers: &req_headers,
+                body: &[],
+                body_omitted: None,
+                tool: TrafficTool::Proxy,
+                http_version: "HTTP/1.1",
+            },
+        )
+    {
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, &why);
+    }
     if upstream.write_all(raw_handshake.as_bytes()).await.is_err() {
-        return error_response(StatusCode::BAD_GATEWAY, "websocket handshake write failed");
+        return pending
+            .fail_with_response(error_response(
+                StatusCode::BAD_GATEWAY,
+                "websocket handshake write failed",
+            ))
+            .await;
     }
 
     let mut header_buf = Vec::new();
@@ -1942,7 +2177,12 @@ where
     let header_end = loop {
         match upstream.read(&mut tmp).await {
             Ok(0) | Err(_) => {
-                return error_response(StatusCode::BAD_GATEWAY, "websocket handshake EOF");
+                return pending
+                    .fail_with_response(error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "websocket handshake EOF",
+                    ))
+                    .await;
             }
             Ok(n) => {
                 header_buf.extend_from_slice(&tmp[..n]);
@@ -1950,7 +2190,12 @@ where
                     break pos + 4;
                 }
                 if header_buf.len() > 32 * 1024 {
-                    return error_response(StatusCode::BAD_GATEWAY, "websocket header too large");
+                    return pending
+                        .fail_with_response(error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "websocket header too large",
+                        ))
+                        .await;
                 }
             }
         }
@@ -1982,49 +2227,44 @@ where
         resp_headers.get("retry-after"),
     );
 
-    let ws_scheme = if scheme == TrafficScheme::Https {
-        "wss"
-    } else {
-        "ws"
-    };
-    let ws_url = format!("{ws_scheme}://{host_port}{path_and_query}");
-    // Same rule as plain HTTP: when out-of-scope traffic passes through unrecorded, path and
-    // protocol scope rules decide whether this connection and its frames are recorded.
-    let in_scope = |judge: fn(&ScopePolicy, &str) -> bool| {
-        let policy = state.scope_snapshot();
-        judge(&policy, &ws_url)
-            && asked.all_urls(ws_scheme, path_and_query, |url| judge(&policy, url))
-    };
-    let record_this = !state.passthrough_out_of_scope || in_scope(ScopePolicy::url_in_scope);
-    let traffic_id = if record_this {
-        state
-            .store
-            .record_traffic_with_fts(
-                &TrafficRecord {
-                    request_body_missing: false,
-                    id: 0,
-                    timestamp_ms: now_ms(),
-                    method: "GET".to_string(),
-                    host: host_port.to_string(),
-                    path: path_and_query.to_string(),
-                    status_code: status_num,
-                    request_blob_hash: None,
-                    response_blob_hash: None,
-                    request_headers_json: req_headers.to_json(),
-                    response_headers_json: resp_headers.to_json(),
-                    scheme,
-                    tool: TrafficTool::Proxy,
-                    http_version: "HTTP/1.1".to_string(),
-                    state: TrafficState::Complete,
-                    state_reason: String::new(),
-                },
-                "",
-                "websocket-upgrade",
-            )
-            .ok()
-    } else {
-        None
-    };
+    let traffic_id = pending.take().and_then(|row| {
+        let record = TrafficRecord {
+            request_body_missing: false,
+            id: 0,
+            timestamp_ms: now_ms(),
+            method: "GET".to_string(),
+            host: host_port.to_string(),
+            path: path_and_query.to_string(),
+            status_code: status_num,
+            request_blob_hash: None,
+            response_blob_hash: None,
+            request_headers_json: req_headers.to_json(),
+            response_headers_json: resp_headers.to_json(),
+            scheme,
+            tool: TrafficTool::Proxy,
+            http_version: "HTTP/1.1".to_string(),
+            state: TrafficState::Complete,
+            state_reason: String::new(),
+        };
+        match row.complete(&record, "", "websocket-upgrade", 0) {
+            in_flight::Completion::Recorded(id) => {
+                state.bus.publish_with_payload(
+                    Actor::System,
+                    EventKind::TrafficExchangeCaptured,
+                    format!("GET {host_port}{path_and_query} -> {status_num}"),
+                    json!({
+                        "traffic_id": id,
+                        "method": "GET",
+                        "host": host_port,
+                        "path": path_and_query,
+                        "status": status_num,
+                    }),
+                );
+                Some(id)
+            }
+            in_flight::Completion::Gone | in_flight::Completion::Failed => None,
+        }
+    });
     if let (Some(id), Some(err)) = (traffic_id, cert_error.as_deref()) {
         note_unverified_tls(&state.store, id, err);
     }
@@ -2065,12 +2305,25 @@ where
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "ws upgrade response failed"))
 }
 
-async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<ProxyBody> {
+async fn handle_connect(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    peer: SocketAddr,
+) -> Response<ProxyBody> {
     let Some(authority) = req.uri().authority() else {
         return error_response(StatusCode::BAD_REQUEST, "CONNECT missing authority");
     };
     let host = authority.host().to_string();
     let port = authority.port_u16().unwrap_or(443);
+    // What the client calls itself, to tell one that refuses the certificate from another.
+    let client_name = req
+        .headers()
+        .get(hyper::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(
+            || peer.ip().to_string(),
+            |agent| agent.chars().take(200).collect(),
+        );
     let plan = match plan_tls_target(&state, &host, port).await {
         Ok(plan) => plan,
         Err(refusal) => return refusal.into_response(),
@@ -2085,7 +2338,9 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
             TlsPlan::Tunnel(mut upstream) => {
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             }
-            TlsPlan::Mitm(server_cfg) => serve_mitm(client, server_cfg, state, host, port).await,
+            TlsPlan::Mitm(server_cfg) => {
+                serve_mitm(client, server_cfg, state, host, port, client_name).await;
+            }
         }
     });
 
@@ -2173,17 +2428,30 @@ async fn serve_mitm<S>(
     state: Arc<ProxyState>,
     host: String,
     port: u16,
+    client_name: String,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok(tls) = TlsAcceptor::from(server_cfg).accept(client).await else {
-        return;
+    let bare = host.trim_matches(['[', ']']);
+    let tls = match TlsAcceptor::from(server_cfg).accept(client).await {
+        Ok(tls) => tls,
+        Err(err) => {
+            state
+                .tls_refusals
+                .note(bare, port, &client_name, &err, &state.bus);
+            return;
+        }
     };
+    state.tls_refusals.accepted(bare, port, &client_name);
     let target = (host, port);
+    let pool = Arc::new(pool::Pool::default());
     let svc = service_fn(move |req| {
         let state = Arc::clone(&state);
         let target = target.clone();
-        async move { Ok::<_, hyper::Error>(forward_http_request(req, state, Some(target), true).await) }
+        let pool = Arc::clone(&pool);
+        async move {
+            Ok::<_, hyper::Error>(forward_http_request(req, state, &pool, Some(target), true).await)
+        }
     });
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     let _ = builder
@@ -2282,14 +2550,7 @@ async fn passthrough_http(
             );
         }
     };
-    let (parts, body) = resp.into_parts();
-    match Limited::new(body, MAX_ACCEPTED_BODY_BYTES).collect().await {
-        Ok(collected) => Response::from_parts(parts, full(collected.to_bytes())),
-        Err(err) => error_response(
-            StatusCode::BAD_GATEWAY,
-            &format!("upstream response failed: {err}"),
-        ),
-    }
+    resp.map(|body| Either::Right(relay::Streamed::Direct(body)))
 }
 
 fn emit_rewrite_trace(bus: &EventBus, host: &str, path: &str, trace: &[RewriteTraceEntry]) {
@@ -2377,6 +2638,8 @@ pub fn redact_response_with_vault(
 
 /// Header Penta's browser crawler adds to its requests; the proxy strips it, records the
 /// exchange as crawler traffic and never holds it for interception.
+/// It cannot strip it in a tunnel it does not decrypt, so servers behind one (out-of-scope HTTPS,
+/// hosts set to pass through) do see it.
 pub const CRAWLER_TOOL_HEADER: &str = "x-penta-tool";
 
 /// Per-process secret value of [`CRAWLER_TOOL_HEADER`], so pages cannot claim to be the crawler.
@@ -2431,7 +2694,20 @@ fn extract_target(
     Err("proxy request missing target host".to_string())
 }
 
+/// Store `data` when bodies are recorded, and note on the store whether it could be written.
 fn maybe_store_blob(
+    state: &ProxyState,
+    data: &Bytes,
+    pin: &domain::blobs::BlobPin,
+) -> Result<Option<String>, domain::BlobError> {
+    let stored = put_body(state, data, pin);
+    if !matches!(stored, Ok(None)) {
+        state.store.note_body_write(stored.as_ref().err());
+    }
+    stored
+}
+
+fn put_body(
     state: &ProxyState,
     data: &Bytes,
     pin: &domain::blobs::BlobPin,
@@ -2499,7 +2775,8 @@ pub(crate) fn frame_request(
 }
 
 /// Response framing: like [`frame_request`], with `Content-Length` set on HTTP/1 unless the
-/// status (1xx/204/304) or a HEAD request means no body.
+/// status (1xx/204/304) or a HEAD request means no body. A HEAD or 304 answer keeps the length
+/// the server named: it describes the body that was not sent.
 pub(crate) fn frame_response(
     headers: &mut HeaderList,
     status: u16,
@@ -2508,14 +2785,15 @@ pub(crate) fn frame_response(
     version: Version,
 ) {
     headers.remove("transfer-encoding");
-    headers.remove("content-length");
+    let names_unsent_body = status == 304 || request_method.eq_ignore_ascii_case("HEAD");
+    if !names_unsent_body {
+        headers.remove("content-length");
+    }
     if version == Version::HTTP_2 {
         strip_connection_specific(headers);
         return;
     }
-    let bodiless = (100..200).contains(&status)
-        || matches!(status, 204 | 304)
-        || request_method.eq_ignore_ascii_case("HEAD");
+    let bodiless = names_unsent_body || (100..200).contains(&status) || status == 204;
     if !bodiless {
         headers.push("Content-Length", body_len.to_string());
     }
@@ -2541,7 +2819,7 @@ fn build_upstream_request(
     headers: &HeaderList,
     authority: &str,
     proxy_authorization: Option<&str>,
-    body: Vec<u8>,
+    body: Bytes,
     version: Version,
 ) -> Result<Request<Full<Bytes>>, (StatusCode, String)> {
     let h2 = version == Version::HTTP_2;
@@ -2589,47 +2867,12 @@ fn build_upstream_request(
     if let Some(auth) = proxy_authorization {
         builder = builder.header(hyper::header::PROXY_AUTHORIZATION, auth);
     }
-    builder.body(Full::new(Bytes::from(body))).map_err(|err| {
+    builder.body(Full::new(body)).map_err(|err| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to build upstream request: {err}"),
         )
     })
-}
-
-/// Send `req` over `io` as HTTP/2 or HTTP/1.1.
-async fn send_upstream<S>(
-    io: S,
-    req: Request<Full<Bytes>>,
-    version: Version,
-) -> Result<Response<Incoming>, String>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    if version == Version::HTTP_2 {
-        let (mut sender, conn) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io))
-                .await
-                .map_err(|err| format!("HTTP/2 handshake failed: {err}"))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
-            .send_request(req)
-            .await
-            .map_err(|err| format!("HTTP/2 request failed: {err}"))
-    } else {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|err| format!("HTTP/1 handshake failed: {err}"))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        sender
-            .send_request(req)
-            .await
-            .map_err(|err| format!("request failed: {err}"))
-    }
 }
 
 fn denied_response(reason: &str) -> Response<ProxyBody> {
@@ -2706,9 +2949,29 @@ pub(crate) fn content_length_exceeds(headers: &hyper::HeaderMap, max_bytes: usiz
         })
 }
 
+/// Read and drop the rest of an upload that is being refused, so that the client gets to read
+/// the answer. A client waiting for `100 Continue` has sent nothing and is not asked to.
+async fn discard_upload(headers: &hyper::HeaderMap, mut body: Incoming) {
+    /// The most that is read for the sake of an error message.
+    const LIMIT: usize = 1024 * 1024 * 1024;
+    /// How long an upload may pause before the answer is sent anyway.
+    const QUIET: std::time::Duration = std::time::Duration::from_secs(1);
+    if headers.contains_key(hyper::header::EXPECT)
+        && content_length_exceeds(headers, MAX_ACCEPTED_BODY_BYTES)
+    {
+        return;
+    }
+    let mut read = 0_usize;
+    while read < LIMIT
+        && let Ok(Some(Ok(frame))) = tokio::time::timeout(QUIET, body.frame()).await
+    {
+        read = read.saturating_add(frame.data_ref().map_or(0, Bytes::len));
+    }
+}
+
 pub(crate) async fn read_incoming_body_bounded(
     headers: &hyper::HeaderMap,
-    mut body: Incoming,
+    body: &mut Incoming,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BoundedBodyError> {
     if content_length_exceeds(headers, max_bytes) {
@@ -2745,7 +3008,6 @@ mod traffic_provenance;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn proxy_blocks_out_of_scope_hosts() {
@@ -2785,8 +3047,8 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("penta-proxy-test-{}", now_ms()));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
@@ -2832,7 +3094,6 @@ mod tests {
         assert!(String::from_utf8_lossy(&blocked_buf).contains("403 Forbidden"));
 
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -2852,7 +3113,7 @@ mod tests {
                 }
             }
         });
-        let dir = std::env::temp_dir().join(format!("penta-proxy-prov-{}", now_ms()));
+        let dir = tempfile::tempdir()?;
         let store = WorkspaceStore::open_in_memory()?;
         let running = start_proxy(
             ProxyConfig {
@@ -2862,7 +3123,7 @@ mod tests {
             },
             ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true),
             store.clone(),
-            BlobStore::open(dir.join("blobs"))?,
+            BlobStore::open(dir.path().join("blobs"))?,
             EventBus::new(),
             "prov-test",
         )
@@ -2912,7 +3173,6 @@ mod tests {
             assert_eq!(r.listener_port, Some(running.addr.port()));
         }
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -2932,7 +3192,7 @@ mod tests {
                     .await;
             }
         });
-        let dir = std::env::temp_dir().join(format!("penta-proxy-unscoped-{}", now_ms()));
+        let dir = tempfile::tempdir()?;
         let store = WorkspaceStore::open_in_memory()?;
         // The operator's policy with nothing in scope: every host may be reached.
         let running = start_proxy(
@@ -2943,7 +3203,7 @@ mod tests {
             },
             ScopePolicy::new(vec![], vec![], true).for_operator(),
             store.clone(),
-            BlobStore::open(dir.join("blobs"))?,
+            BlobStore::open(dir.path().join("blobs"))?,
             EventBus::new(),
             "unscoped-test",
         )
@@ -2989,7 +3249,6 @@ mod tests {
         );
         assert!(!String::from_utf8_lossy(&out).contains("X-Mark"));
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -3035,8 +3294,8 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("penta-rewrite-int-{}", now_ms()));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
@@ -3138,7 +3397,6 @@ mod tests {
         assert!(intercepted_resp.contains("edited=1"));
 
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -3249,8 +3507,8 @@ mod tests {
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("penta-passive-ctx-{}", now_ms()));
-        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path().join("blobs"))?;
         let store = WorkspaceStore::open_in_memory()?;
         let bus = EventBus::new();
         let policy = ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true);
@@ -3287,7 +3545,6 @@ mod tests {
         assert!(rule_ids.contains(&"PASSIVE-CORS-REFLECTED-ORIGIN"));
 
         running.shutdown();
-        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

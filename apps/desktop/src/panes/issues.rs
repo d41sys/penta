@@ -21,8 +21,6 @@ use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, findings};
 use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space, text_w};
 
-/// Newest passive alerts read; the findings are read whole.
-const ALERT_LIMIT: usize = 10_000;
 const TOOLBAR: &str = "issues-toolbar";
 const MODES: [&str; 2] = ["Found", "Definitions"];
 const SORT_PANEL_W: f32 = 280.0;
@@ -301,9 +299,7 @@ impl Host {
         async move {
             tokio::task::spawn_blocking(move || {
                 let findings = store.list_findings().map_err(|e| e.to_string())?;
-                let alerts = store
-                    .list_passive_alerts(ALERT_LIMIT)
-                    .map_err(|e| e.to_string())?;
+                let alerts = store.all_passive_alerts().map_err(|e| e.to_string())?;
                 Ok(raised_of(findings, alerts))
             })
             .await

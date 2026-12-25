@@ -211,6 +211,16 @@ pub async fn run_retest(
             );
         }
     };
+    if proof.destroys() {
+        return RetestReport::new(
+            ControlCheck::NotConfigured,
+            None,
+            None,
+            "Not verified: this check deletes data, and a deletion is never sent again on its \
+             own, so nothing was sent."
+                .to_string(),
+        );
+    }
     let via = match route(proof, proxy) {
         Ok(via) => via,
         Err(err) => {

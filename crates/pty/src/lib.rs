@@ -1425,11 +1425,22 @@ mod tests {
         Ok(())
     }
 
+    /// A shell on an empty home, so it reads and writes nothing of the developer's.
+    #[cfg(unix)]
+    fn on_scratch_home(label: &str) -> std::io::Result<PtyConfig> {
+        let home = std::env::temp_dir().join(format!("penta-pty-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&home)?;
+        Ok(PtyConfig {
+            scratch_home: Some(home),
+            ..PtyConfig::for_workspace(std::env::temp_dir(), None)
+        })
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn foreground_moves_to_a_job_and_back_to_the_shell()
     -> Result<(), Box<dyn std::error::Error>> {
-        let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        let cfg = on_scratch_home("job")?;
         let (session, mut rx) = PtySession::spawn(&cfg, EventBus::new())?;
         // Drains output (so the shell never blocks on a full pty) until the foreground matches.
         let mut wait_for = async |want: bool| {
@@ -1492,7 +1503,7 @@ mod tests {
     #[tokio::test]
     async fn interrupting_the_foreground_job_returns_the_prompt()
     -> Result<(), Box<dyn std::error::Error>> {
-        let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        let cfg = on_scratch_home("interrupt")?;
         let mut sh = cfg.clone();
         sh.shell = Some(ShellLaunch {
             program: PathBuf::from("/bin/sh"),

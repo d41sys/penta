@@ -529,7 +529,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut buf = vec![0_u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);

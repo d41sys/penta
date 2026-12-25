@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use domain::{AuthMacroRecord, BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::{ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, ScopePolicy};
 use proxy::desync::DesyncOptions;
@@ -132,15 +133,6 @@ fn through(kind: UpstreamKind, host: &str, port: u16) -> ListenerSettings {
     }
 }
 
-fn scratch(tag: &str) -> std::path::PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    std::env::temp_dir().join(format!(
-        "penta-everywhere-{tag}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ))
-}
-
 fn get(url: String) -> ReplayRequest {
     ReplayRequest {
         method: "GET".to_string(),
@@ -197,7 +189,8 @@ async fn send(
     let request = get(http.clone());
     let resolver = PinnedResolver::from_system()?;
     let pacer = EgressPacer::from_profile(NoiseProfile::Off);
-    let blobs = BlobStore::open(scratch("blobs"))?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::open(dir.path().join("blobs"))?;
     let bus = EventBus::new();
     match sender {
         "replay" => {
@@ -284,7 +277,7 @@ async fn send(
                 blobs,
                 bus,
                 "everywhere",
-                ProxyStartOptions::default().with_ca_dir(scratch("ca")),
+                ProxyStartOptions::default().with_ca_dir(dir.path().join("ca")),
             )
             .await?;
             let asked = match sender {
@@ -430,29 +423,28 @@ async fn every_sender_goes_through_the_upstream_proxy() -> TestResult {
 }
 
 /// A listener that relays what is out of scope, with one proxy rule for `destination`.
-async fn relaying(
-    destination: &str,
-    proxy: SocketAddr,
-) -> Result<proxy::RunningProxy, Box<dyn Error>> {
+async fn relaying(destination: &str, proxy: SocketAddr) -> Result<ProxyInFolder, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
     let store = WorkspaceStore::open_in_memory()?;
     let mut settings = through(UpstreamKind::Http, "127.0.0.1", proxy.port());
     settings.upstream_rules[0].destination = destination.to_string();
     settings.save(&store, SecretChanges::default())?;
-    Ok(proxy::start_proxy_with_options(
+    let running = proxy::start_proxy_with_options(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
         ScopePolicy::new(vec!["elsewhere.invalid".to_string()], vec![], true),
         store,
-        BlobStore::open(scratch("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "everywhere",
         ProxyStartOptions::default()
-            .with_ca_dir(scratch("ca"))
+            .with_ca_dir(dir.path().join("ca"))
             .with_passthrough_out_of_scope(true),
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 #[tokio::test]
@@ -531,6 +523,8 @@ async fn a_proxy_rule_naming_the_listener_itself_is_refused() -> TestResult {
     let store = WorkspaceStore::open_in_memory()?;
     let upstream =
         through(UpstreamKind::Http, "localhost", free).save(&store, SecretChanges::default())?;
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
     let start = |listen_addr: String, upstream: Upstream| async move {
         proxy::start_proxy_with_options(
             ProxyConfig {
@@ -539,11 +533,11 @@ async fn a_proxy_rule_naming_the_listener_itself_is_refused() -> TestResult {
             },
             ScopePolicy::new(vec![], vec![], true),
             WorkspaceStore::open_in_memory().map_err(std::io::Error::other)?,
-            BlobStore::open(scratch("blobs")).map_err(std::io::Error::other)?,
+            BlobStore::open(dir.join("blobs")).map_err(std::io::Error::other)?,
             EventBus::new(),
             "everywhere",
             ProxyStartOptions::default()
-                .with_ca_dir(scratch("ca"))
+                .with_ca_dir(dir.join("ca"))
                 .with_upstream(upstream),
         )
         .await
@@ -661,9 +655,8 @@ async fn refused(store: &WorkspaceStore) -> Result<String, Box<dyn Error>> {
 
 #[tokio::test]
 async fn unreadable_settings_and_missing_secrets_refuse_the_send() -> TestResult {
-    let dir = scratch("secrets");
-    std::fs::create_dir_all(&dir)?;
-    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
 
     store.set_kv(proxy::LISTENER_SETTINGS_KEY, "{not json", 1)?;
     assert!(refused(&store).await?.contains("unreadable"));
@@ -697,9 +690,8 @@ async fn unreadable_settings_and_missing_secrets_refuse_the_send() -> TestResult
 
 #[test]
 fn secrets_stay_in_owner_only_files() -> TestResult {
-    let dir = scratch("owner-only");
-    std::fs::create_dir_all(&dir)?;
-    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
     let certified = rcgen::generate_simple_self_signed(vec!["client".to_string()])?;
     let key_pem = certified.key_pair.serialize_pem();
     let key_line = key_pem.lines().nth(1).ok_or("no key body")?.to_string();
@@ -747,7 +739,9 @@ fn secrets_stay_in_owner_only_files() -> TestResult {
             ".penta-vault-proxy-auth.json",
             ".penta-vault-client-cert-lab.pem",
         ] {
-            let mode = std::fs::metadata(dir.join(name))?.permissions().mode();
+            let mode = std::fs::metadata(dir.path().join(name))?
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600, "{name}");
         }
     }
@@ -769,6 +763,7 @@ fn secrets_stay_in_owner_only_files() -> TestResult {
 async fn a_request_held_at_intercept_follows_the_settings_at_forward() -> TestResult {
     let (target, direct) = origin().await?;
     let (proxy, log) = upstream_proxy().await?;
+    let dir = tempfile::tempdir()?;
     let running = proxy::start_proxy_with_options(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -776,10 +771,10 @@ async fn a_request_held_at_intercept_follows_the_settings_at_forward() -> TestRe
         },
         ScopePolicy::new(vec![target.to_string()], vec![], true),
         WorkspaceStore::open_in_memory()?,
-        BlobStore::open(scratch("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "everywhere",
-        ProxyStartOptions::default().with_ca_dir(scratch("ca")),
+        ProxyStartOptions::default().with_ca_dir(dir.path().join("ca")),
     )
     .await?;
     running.intercept.set_enabled(true);
@@ -849,10 +844,9 @@ async fn a_host_name_cannot_write_into_the_proxy_request() -> TestResult {
 
 /// A store in its own folder, with a password saved for one proxy rule.
 fn with_saved_password()
--> Result<(std::path::PathBuf, WorkspaceStore, ListenerSettings), Box<dyn Error>> {
-    let dir = scratch("password");
-    std::fs::create_dir_all(&dir)?;
-    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+-> Result<(tempfile::TempDir, WorkspaceStore, ListenerSettings), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
     let mut settings = through(UpstreamKind::Http, "proxy.one.invalid", 3128);
     settings.upstream_rules[0].username = "operator".to_string();
     settings.save(
@@ -900,7 +894,7 @@ async fn a_password_is_only_sent_to_the_proxy_it_was_typed_for() -> TestResult {
     }
     // A password file from before the proxy was recorded with it.
     std::fs::write(
-        dir.join(".penta-vault-proxy-auth.json"),
+        dir.path().join(".penta-vault-proxy-auth.json"),
         r#"{"corp":"first-secret"}"#,
     )?;
     let old = refused(&store).await?;
@@ -928,13 +922,13 @@ fn saving_removes_keys_no_certificate_setting_lists() -> TestResult {
         ".penta-vault-proxy-auth.json.tmp-1-1",
     ];
     for name in leftovers {
-        std::fs::write(dir.join(name), "key")?;
+        std::fs::write(dir.path().join(name), "key")?;
     }
     settings.save(&store, SecretChanges::default())?;
     for name in leftovers {
-        assert!(!dir.join(name).exists(), "{name} is left");
+        assert!(!dir.path().join(name).exists(), "{name} is left");
     }
-    assert!(dir.join(".penta-vault-proxy-auth.json").exists());
+    assert!(dir.path().join(".penta-vault-proxy-auth.json").exists());
     Ok(())
 }
 
@@ -995,9 +989,8 @@ fn signed_in(id: &str, to: SocketAddr, proxy: SocketAddr) -> UpstreamRuleSetting
 
 #[tokio::test]
 async fn a_rule_missing_its_password_refuses_only_its_own_destinations() -> TestResult {
-    let dir = scratch("two-rules");
-    std::fs::create_dir_all(&dir)?;
-    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
     let (proxy, log) = upstream_proxy().await?;
     let (a, a_direct) = origin().await?;
     let (b, b_direct) = origin().await?;
@@ -1058,9 +1051,8 @@ async fn a_rule_missing_its_password_refuses_only_its_own_destinations() -> Test
 
 #[tokio::test]
 async fn a_certificate_missing_its_key_refuses_only_its_own_destinations() -> TestResult {
-    let dir = scratch("cert-and-rule");
-    std::fs::create_dir_all(&dir)?;
-    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let dir = tempfile::tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.db"))?;
     let (proxy, log) = upstream_proxy().await?;
     let (a, a_direct) = origin().await?;
     let (b, b_direct) = origin().await?;
@@ -1118,10 +1110,74 @@ fn spaces_around_the_listener_address_do_not_hide_it() {
     }
 }
 
+/// The proxy password and client certificate files in `dir`.
+fn secret_files(dir: &std::path::Path) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(name, _)| name.starts_with(".penta-vault-"))
+        .map(|(name, path)| Ok((name, std::fs::read(path)?)))
+        .collect()
+}
+
+/// A workspace moved to another folder has its proxy settings off until they are allowed.
+#[test]
+fn a_save_keeps_the_secrets_of_settings_that_are_off() -> TestResult {
+    let key = rcgen::KeyPair::generate()?;
+    let cert = rcgen::CertificateParams::new(vec!["client".to_string()])?.self_signed(&key)?;
+    let identity =
+        proxy::ClientIdentity::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes())?;
+    let (old, store, mut settings) = with_saved_password()?;
+    settings.client_certs = vec![proxy::ClientCertSetting {
+        id: "lab".to_string(),
+        enabled: true,
+        destination: "*".to_string(),
+        subject: "client".to_string(),
+    }];
+    settings.save(
+        &store,
+        SecretChanges {
+            passwords: BTreeMap::new(),
+            client_certs: BTreeMap::from([("lab".to_string(), identity)]),
+        },
+    )?;
+    drop(store);
+    let elsewhere = tempfile::tempdir()?;
+    let dir = elsewhere.path().join("moved");
+    std::fs::rename(&old, &dir)?;
+    let secrets = secret_files(&dir)?;
+    assert_eq!(secrets.len(), 2, "{:?}", secrets.keys());
+
+    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let mut shown = ListenerSettings::load(&store)?;
+    assert!(shown.upstream_rules.is_empty() && shown.client_certs.is_empty());
+    shown.invisible_tls_port = 8443;
+    shown.save(&store, SecretChanges::default())?;
+    assert!(secret_files(&dir)? == secrets, "after another port");
+
+    let mut added = shown.clone();
+    let mut rule = rule(UpstreamKind::Http, "proxy.two.invalid", 8080);
+    rule.id = "new".to_string();
+    rule.username = "operator".to_string();
+    added.upstream_rules.push(rule);
+    let refused = added.save(&store, password("new")).err().ok_or("saved")?;
+    assert!(refused.contains("allow it first"), "{refused}");
+    assert!(secret_files(&dir)? == secrets, "after a refused save");
+
+    for grant in store.inactive_grants()? {
+        assert!(store.accept_grant(&grant.digest)?);
+    }
+    settings.invisible_tls_port = 8443;
+    assert_eq!(ListenerSettings::load(&store)?, settings);
+    settings.save(&store, SecretChanges::default())?;
+    assert!(secret_files(&dir)? == secrets, "after they were allowed");
+    Ok(())
+}
+
 #[test]
 fn a_leftover_that_cannot_be_removed_does_not_fail_a_saved_change() -> TestResult {
     let (dir, store, mut settings) = with_saved_password()?;
-    std::fs::create_dir(dir.join(".penta-vault-client-cert-stuck.pem"))?;
+    std::fs::create_dir(dir.path().join(".penta-vault-client-cert-stuck.pem"))?;
     settings.tls_passthrough = vec!["pinned.example".to_string()];
     settings.save(&store, SecretChanges::default())?;
     assert_eq!(ListenerSettings::load(&store)?, settings);
