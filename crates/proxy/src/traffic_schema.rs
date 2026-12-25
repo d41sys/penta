@@ -917,6 +917,7 @@ fn is_clean_float_literal(s: &str) -> bool {
 /// A captured exchange with its URL parsed and its path split.
 struct Route<'a> {
     sample: &'a CapturedHttpSample,
+    sighting: Option<Sighting>,
     method: String,
     url: Url,
     origin: String,
@@ -1467,7 +1468,7 @@ impl OperationAccum {
     }
 }
 
-fn extract_origin(url: &Url) -> Option<String> {
+pub(crate) fn extract_origin(url: &Url) -> Option<String> {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
         return None;
@@ -1653,12 +1654,24 @@ pub fn synthesize_openapi(
 /// Operations keyed by origin, path template and method.
 type Operations = BTreeMap<(String, String, String), OperationAccum>;
 
+/// What an exchange says of its endpoint when only the untested ones are listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sighting {
+    /// Nothing: out of scope, or no answer of an endpoint.
+    Ignored,
+    Untested,
+    /// The endpoint is not listed, whatever its other exchanges say.
+    Tested,
+}
+
 /// Build the OpenAPI 3.1.0 document of `samples`, which no redaction gate has passed yet. Paths
-/// are folded over all of them; only the origins `keep_origin` accepts are then described.
+/// are folded over all of them; only the origins `keep_origin` accepts are then described, and
+/// with `sightings`, one for each sample, only the untested endpoints.
 fn build_openapi(
     samples: &[CapturedHttpSample],
     mask_lone_names: bool,
     keep_origin: impl Fn(&str) -> bool,
+    sightings: Option<&[Sighting]>,
 ) -> (Value, Operations, SynthesisStats) {
     // What is built from a URL keeps its path segments and parameter names, so the URL goes
     // through safe mode first: the gate below knows fewer forms.
@@ -1674,7 +1687,7 @@ fn build_openapi(
     let mut servers: BTreeSet<String> = BTreeSet::new();
     let mut routes: Vec<Route<'_>> = Vec::with_capacity(bounded.len());
 
-    for sample in bounded {
+    for (at, sample) in bounded.iter().enumerate() {
         stats.exchanges_inspected += 1;
 
         let method_upper = sample.method.trim().to_ascii_uppercase();
@@ -1697,6 +1710,7 @@ fn build_openapi(
             .and_then(|_| next_data::route(&sample.response_body));
         routes.push(Route {
             sample,
+            sighting: sightings.and_then(|sightings| sightings.get(at).copied()),
             method: method_upper,
             url,
             origin,
@@ -1708,6 +1722,23 @@ fn build_openapi(
         fold_page_routes(&mut routes) + fold_slugs(&mut routes, mask_lone_names);
     unify_path_params(&mut routes);
     routes.retain(|route| keep_origin(&route.origin));
+    if sightings.is_some() {
+        // Before the limits below, so that what is not listed does not use up their room.
+        let endpoint = |route: &Route<'_>| {
+            let path = render_path(&route.segments).template;
+            (route.origin.clone(), path, route.method.clone())
+        };
+        let tested: BTreeSet<_> = routes
+            .iter()
+            .filter(|route| route.sighting == Some(Sighting::Tested))
+            .map(endpoint)
+            .collect();
+        routes.retain(|route| {
+            route.sighting == Some(Sighting::Untested) && !tested.contains(&endpoint(route))
+        });
+        let origins: BTreeSet<&String> = routes.iter().map(|route| &route.origin).collect();
+        servers = origins.into_iter().take(MAX_SERVERS).cloned().collect();
+    }
 
     let mut operations = Operations::new();
     let mut host_paths: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1715,6 +1746,7 @@ fn build_openapi(
     for route in routes {
         let Route {
             sample,
+            sighting: _,
             method,
             url,
             origin,
@@ -1871,8 +1903,9 @@ fn build_openapi(
 pub(crate) fn openapi_for_model(
     samples: &[CapturedHttpSample],
     keep_origin: impl Fn(&str) -> bool,
+    sightings: Option<&[Sighting]>,
 ) -> (Value, SynthesisStats) {
-    let (openapi, _, stats) = build_openapi(samples, true, keep_origin);
+    let (openapi, _, stats) = build_openapi(samples, true, keep_origin, sightings);
     (openapi, stats)
 }
 
@@ -1882,7 +1915,7 @@ pub fn synthesize_openapi_with_known_secrets(
     samples: &[CapturedHttpSample],
     known_secrets: &[String],
 ) -> Result<SynthesizedApiBundle, TrafficSchemaError> {
-    let (mut openapi, operations, mut stats) = build_openapi(samples, false, |_| true);
+    let (mut openapi, operations, mut stats) = build_openapi(samples, false, |_| true, None);
     drop_refused_next_data(&mut openapi, known_secrets);
     let openapi_json = serde_json::to_string_pretty(&openapi)
         .map_err(|e| TrafficSchemaError::Serialization(e.to_string()))?;
@@ -2211,7 +2244,9 @@ pub fn synthesize_from_workspace_store(
     synthesize_openapi(&samples_from_records(records, blobs, usize::MAX).0)
 }
 
-fn record_url(record: &TrafficRecord) -> String {
+/// The URL `record` was an exchange with.
+#[must_use]
+pub fn record_url(record: &TrafficRecord) -> String {
     let scheme = record.scheme.as_http_str().unwrap_or_else(|| {
         if record.host.ends_with(":443") {
             "https"

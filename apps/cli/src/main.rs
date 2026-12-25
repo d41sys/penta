@@ -2592,12 +2592,12 @@ fn execute_ingest_cmd(
         println!("{text}");
     } else {
         println!(
-            "Ingested {} scan from {}: {} asset(s), {} finding(s) ({} deduplicated), {} coverage entry(ies)",
+            "Ingested {} scan from {}: {} asset(s), {} finding(s) ({}), {} coverage entry(ies)",
             report.format,
             input.display(),
             report.assets_added,
             report.findings_added,
-            report.findings_deduplicated,
+            report.matched_findings(),
             report.coverage_added
         );
     }
