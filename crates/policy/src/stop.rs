@@ -14,7 +14,8 @@
 //! are ended with `taskkill /T`.
 //!
 //! A process that ends on a signal ([`on_termination`]) calls [`end_children`] first.
-//! `SIGKILL` cannot be heard, and leaves the children running.
+//! `SIGKILL` and a crash run nothing here, so on Unix each watched group also has a [`Guard`]: a
+//! small process outside this one that ends the group once this one is gone.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -611,12 +612,79 @@ pub fn own_group(command: &mut tokio::process::Command) {
     command.kill_on_drop(true);
 }
 
+/// What the guard process runs, with the group's id and a folder or nothing as its arguments. A
+/// line on its input is its leave; the end of its input is the end of the process it was started
+/// by. It then ends the group, waiting up to 5 seconds before `KILL`, and removes the folder.
+#[cfg(unix)]
+const GUARD_SCRIPT: &str = r#"trap '' HUP INT TERM
+read -r _ && exit
+kill -TERM "-$1"
+for _ in 1 2 3 4 5; do
+  kill -0 "-$1" || break
+  sleep 1
+done
+kill -KILL "-$1"
+[ -z "$2" ] || rm -rf -- "$2" || { sleep 1; rm -rf -- "$2"; }"#;
+
+/// Ends a child's process group when this process goes away, however it goes: even `SIGKILL`
+/// closes the pipe the guard process waits on. Dropping it tells the guard to leave the group
+/// alone. Without `/bin/sh` (so on Windows) there is no guard.
+#[derive(Debug)]
+pub struct Guard {
+    #[cfg(unix)]
+    line: Option<std::fs::File>,
+}
+
+/// Guard the group led by the child `pid`, and with it `folder`, which is removed once the group
+/// has ended. Must run inside a Tokio runtime.
+#[cfg(unix)]
+#[must_use]
+pub fn guard_group(pid: Option<u32>, folder: Option<&std::path::Path>) -> Guard {
+    let line = pid.and_then(|pid| {
+        let folder = folder.map(std::path::absolute).transpose().ok()?;
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args(["-c", GUARD_SCRIPT, "penta-guard", &pid.to_string()])
+            .arg(folder.unwrap_or_default())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir("/")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            // What a terminal sends this process's group must not reach it.
+            .process_group(0);
+        // Dropping the child does not end it; Tokio reaps it once it has left.
+        let input = command.spawn().ok()?.stdin.take()?;
+        Some(std::fs::File::from(input.into_owned_fd().ok()?))
+    });
+    Guard { line }
+}
+
+#[cfg(not(unix))]
+#[must_use]
+pub fn guard_group(_pid: Option<u32>, _folder: Option<&std::path::Path>) -> Guard {
+    Guard {}
+}
+
+#[cfg(unix)]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Some(line) = &mut self.line {
+            // Fails only when the guard is gone already.
+            let _ = line.write_all(b"\n");
+        }
+    }
+}
+
 /// The watch on a child's process group; held by whoever waits for the child.
 #[derive(Debug)]
 pub struct GroupWatch {
     group: Arc<Group>,
     ticket: Ticket,
     watcher: Option<tokio::task::AbortHandle>,
+    guard: Option<Guard>,
 }
 
 #[derive(Debug)]
@@ -704,6 +772,18 @@ fn leader_exited(_pid: u32) -> bool {
 /// have been started as its group's leader ([`own_group`]). Must run inside a Tokio runtime.
 #[must_use]
 pub fn watch_group(pid: Option<u32>, kind: WorkKind) -> GroupWatch {
+    watch_group_and_folder(pid, kind, None)
+}
+
+/// [`watch_group`], with a `folder` only the child uses: it is removed when this process goes
+/// away before [`GroupWatch::take_guard`]'s guard is dropped.
+#[must_use]
+pub fn watch_group_and_folder(
+    pid: Option<u32>,
+    kind: WorkKind,
+    folder: Option<&std::path::Path>,
+) -> GroupWatch {
+    let guard = guard_group(pid, folder);
     let group = Arc::new(Group {
         pid,
         live: Mutex::new(pid.is_some()),
@@ -739,6 +819,7 @@ pub fn watch_group(pid: Option<u32>, kind: WorkKind) -> GroupWatch {
         group,
         ticket,
         watcher: Some(watcher.abort_handle()),
+        guard: Some(guard),
     }
 }
 
@@ -766,9 +847,15 @@ impl GroupWatch {
         self.ticket.is_stopped()
     }
 
+    /// The guard, for whoever still has the folder to remove after [`Self::end`].
+    pub const fn take_guard(&mut self) -> Option<Guard> {
+        self.guard.take()
+    }
+
     /// The leader has been reaped: kill what it left in its group, and stop watching.
     pub fn end(&mut self) {
         self.group.close();
+        self.guard = None;
         // After a stop the watcher ends by itself, once nothing of the child is left.
         if let Some(watcher) = self.watcher.take()
             && !self.ticket.is_stopped()

@@ -215,7 +215,7 @@ async fn signal_test_child() -> Outcome {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_process_a_signal_ends_takes_its_children_with_it() -> Outcome {
-    for name in ["TERM", "HUP", "INT"] {
+    for name in ["TERM", "HUP", "INT", "KILL"] {
         let dir = tempfile::tempdir()?;
         let mut child = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "stop::signal_test_child", "--ignored"])
@@ -229,7 +229,8 @@ async fn a_process_a_signal_ends_takes_its_children_with_it() -> Outcome {
         assert!(sent.success());
 
         assert!(gone(grandchild).await, "{name} left the grandchild running");
-        assert!(child.wait()?.code().is_some(), "{name} killed the process");
+        // `KILL` cannot be heard; the others end the process by its own exit.
+        assert_eq!(child.wait()?.code().is_none(), name == "KILL", "{name}");
     }
     Ok(())
 }

@@ -239,7 +239,15 @@ impl Host {
             };
             let proxy_addr = client.to_string();
             std::fs::create_dir_all(&user_data_dir).map_err(|e| e.to_string())?;
-            let mut child = std::process::Command::new(&chosen.path)
+            let mut command = std::process::Command::new(&chosen.path);
+            // Penta's own browser is of no use without Penta's proxy, so it ends with Penta. The
+            // operator's own one is left to them.
+            let ends_with_penta = profile_directory.is_none();
+            #[cfg(unix)]
+            if ends_with_penta {
+                std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            }
+            let mut child = command
                 .args(browser::launch_args(
                     &proxy_addr,
                     &spki,
@@ -261,8 +269,12 @@ impl Host {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
+            let guard = ends_with_penta.then(|| policy::stop::guard_group(Some(child.id()), None));
             // Reap the browser whenever it exits.
-            std::thread::spawn(move || child.wait());
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                drop(guard);
+            });
             bus.publish(
                 Actor::Operator,
                 EventKind::AssetUpdated,
