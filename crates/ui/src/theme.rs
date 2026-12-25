@@ -224,14 +224,15 @@ pub fn method_color(t: &Theme, method: &str) -> Color {
     }
 }
 
-/// The colour of a status code (`statusClass`): 2xx green, 3xx accent, 4xx amber, 5xx red;
-/// no response or 1xx is muted. React draws these semibold.
+/// The colour of a status code (`statusClass`): 2xx green, 3xx blue, 4xx amber, 5xx red;
+/// no response or 1xx is muted. A redirect is never the accent: the default one is amber too,
+/// and it would read as a refusal.
 pub fn status_color(t: &Theme, status: Option<u16>) -> Color {
     let sem = Sem::of(t.scheme);
     match status {
         Some(500..) => sem.err,
         Some(400..=499) => sem.warn,
-        Some(300..=399) => t.colors.accent,
+        Some(300..=399) => sem.info,
         Some(200..=299) => sem.ok,
         _ => t.colors.text_faint,
     }
@@ -243,7 +244,7 @@ pub const HIGHLIGHTS: [&str; 8] = [
 ];
 
 /// The colour of a highlight name (`[data-highlight=*]`); unknown names are `None`. A row is
-/// tinted with it at 14 % (26 % selected, 20 % hovered): see [`highlight_tint`].
+/// tinted with it at 14 % (42 % selected, 20 % hovered): see [`highlight_tint`].
 pub fn highlight_color(t: &Theme, name: &str) -> Option<Color> {
     let sem = Sem::of(t.scheme);
     Some(match name {
@@ -299,7 +300,8 @@ pub fn syntax_color(t: &Theme, s: Syntax) -> Color {
     })
 }
 
-/// A highlighted row's fill: the highlight at 14 %, or 26 % when the row is selected.
+/// A highlighted row's fill: the highlight at 14 %, or 42 % when the row is selected, so that
+/// the chosen one stands out among neighbours of the same colour.
 pub fn highlight_tint(color: Color, selected: bool) -> Color {
-    color.with_alpha(if selected { 0.26 } else { 0.14 })
+    color.with_alpha(if selected { 0.42 } else { 0.14 })
 }
