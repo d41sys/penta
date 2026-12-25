@@ -33,6 +33,7 @@ pub mod group_send;
 mod in_flight;
 pub mod intercept;
 pub mod intruder;
+mod intruder_rank;
 pub mod issue_defs;
 pub mod jwt_attack;
 pub mod linkfinder;
@@ -196,6 +197,7 @@ pub use intruder::{
     expand_intruder_requests, preview_intruder_attack, retargeted_host, run_intruder_attack,
     run_intruder_batch,
 };
+pub use intruder_rank::{OddReason, Oddity};
 pub use oast::{
     OAST_IDENTIFIER_LEN, RunningOastCatcher, attribute_oast_callback, generate_oast_identifier,
     reachable_callback_addr, start_loopback_oast_catcher,

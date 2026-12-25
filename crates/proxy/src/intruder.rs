@@ -2,7 +2,8 @@
 //! (Burp Intruder / Caido Automate parity for authorized testing).
 //!
 //! Enforces `ScopePolicy`, `PinnedResolver`, and `EgressPacer` (with 429/503 backoff) on
-//! every generated request and flags anomalous responses by status or body-length delta.
+//! every generated request, and ranks the responses once the attack has ended by how unlike
+//! the others each is.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher as _, RandomState};
@@ -20,6 +21,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use url::Url;
 
+use crate::intruder_rank::{Oddity, Ranker, Sample};
 use crate::payloads::{
     GrepMiss, MAX_RECURSIVE_GREP_BYTES, PayloadProcessor, PayloadSet, PayloadSource,
     RecursiveGrepRule, build_payload_lists, build_payloads, count_payloads, uses_base,
@@ -89,7 +91,13 @@ pub struct IntruderRow {
     pub response_bytes: usize,
     pub duration_ms: u64,
     pub traffic_id: Option<i64>,
+    /// The request failed, or its answer is unlike the others. Until the attack has ended:
+    /// its status is not the baseline's.
     pub anomaly: bool,
+    /// How unlike the others the answer is; known once the attack has ended, and never for the
+    /// baseline or a request that was not sent.
+    #[serde(default)]
+    pub odd: Option<Oddity>,
     pub error: Option<String>,
     /// One flag per grep match term, in configuration order.
     #[serde(default)]
@@ -117,6 +125,7 @@ impl IntruderRow {
             duration_ms: 0,
             traffic_id: None,
             anomaly: true,
+            odd: None,
             error: Some(reason),
             matches: Vec::new(),
             extracts: Vec::new(),
@@ -1438,14 +1447,6 @@ fn jitter_ms(max: u64) -> u64 {
     u64::from(nanos) % (max + 1)
 }
 
-async fn send_one(
-    shared: &AttackShared<'_>,
-    index: usize,
-    item: ExpandedIntruderRequest,
-) -> IntruderRow {
-    send_one_keeping(shared, index, item).await.0
-}
-
 /// The host a request goes to, for the pacer.
 fn host_of(url: &str) -> String {
     Url::parse(url)
@@ -1580,12 +1581,25 @@ async fn follow_redirects(
     }
 }
 
-/// [`send_one`], also handing back the response.
-async fn send_one_keeping(
-    shared: &AttackShared<'_>,
-    index: usize,
-    item: ExpandedIntruderRequest,
-) -> (IntruderRow, Option<ReplayResponse>) {
+/// What came of one request of the attack.
+struct Sent {
+    row: IntruderRow,
+    /// What the ranking compares; none for a request that was not sent.
+    sample: Option<Sample>,
+    response: Option<ReplayResponse>,
+}
+
+impl Sent {
+    fn unsent(row: IntruderRow) -> Self {
+        Self {
+            row,
+            sample: None,
+            response: None,
+        }
+    }
+}
+
+async fn send_one(shared: &AttackShared<'_>, index: usize, item: ExpandedIntruderRequest) -> Sent {
     let ExpandedIntruderRequest {
         payloads,
         method,
@@ -1597,12 +1611,12 @@ async fn send_one_keeping(
     if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
         ctx.policy.evaluate_url(&url, ActionRisk::Active)
     {
-        return (IntruderRow::failed(index, payloads, url, reason), None);
+        return Sent::unsent(IntruderRow::failed(index, payloads, url, reason));
     }
     let host = host_of(&url);
     if !pace(shared, &host).await {
         let why = "Stopped before it was sent.".to_string();
-        return (IntruderRow::failed(index, payloads, url, why), None);
+        return Sent::unsent(IntruderRow::failed(index, payloads, url, why));
     }
     shared.sent.fetch_add(1, Ordering::Relaxed);
     let req = ReplayRequest {
@@ -1653,7 +1667,13 @@ async fn send_one_keeping(
                 row.status_code = Some(status_code);
                 row.traffic_id = traffic_id;
             }
-            return (row, None);
+            // A request given up on at a stop says nothing about the target.
+            let sample = (!shared.control.is_stopped()).then(Sample::unanswered);
+            return Sent {
+                row,
+                sample,
+                response: None,
+            };
         }
     };
     if !host.is_empty() {
@@ -1676,14 +1696,13 @@ async fn send_one_keeping(
     shared.throttle_ms.store(next, Ordering::Relaxed);
 
     let len = resp.body.len();
-    let (baseline_status, baseline_bytes) = *shared
+    let (baseline_status, _) = *shared
         .baseline
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert((resp.status_code, len));
-    let threshold = (baseline_bytes / 6).max(32);
-    let anomaly = baseline_status != resp.status_code || len.abs_diff(baseline_bytes) > threshold;
     let (matches, extracts, reflected) = shared.grep.inspect(&resp, &payloads);
+    let sample = Sample::of(&resp, &payloads);
     let row = IntruderRow {
         index,
         payloads,
@@ -1692,14 +1711,19 @@ async fn send_one_keeping(
         response_bytes: len,
         duration_ms: resp.duration_ms,
         traffic_id: Some(resp.traffic_id),
-        anomaly,
+        anomaly: baseline_status != resp.status_code,
+        odd: None,
         error: None,
         matches,
         extracts,
         reflected,
         chain_stop: chain_note,
     };
-    (row, Some(resp))
+    Sent {
+        row,
+        sample: Some(sample),
+        response: Some(resp),
+    }
 }
 
 /// The `Host` a template takes when its target moves from the origin `old` to `new` (both
@@ -1800,20 +1824,27 @@ where
         hops: AtomicUsize::new(0),
     };
     let mut rows = Vec::with_capacity(items.len() + 1);
-    let mut record = |row: IntruderRow, rows: &mut Vec<IntruderRow>| {
+    let mut ranker = Ranker::default();
+    let mut record = |row: IntruderRow, sample: Option<Sample>, rows: &mut Vec<IntruderRow>| {
         if pause_on_match && row.matches.contains(&true) {
             control.pause();
         }
         on_row(&row);
+        // The baseline is what the others are compared with, not one of them.
+        if row.index > 0
+            && let Some(sample) = sample
+        {
+            ranker.add(row.index, sample);
+        }
         rows.push(row);
     };
 
     if attack.send_baseline && control.proceed().await {
         let row = match CompiledTemplates::compile(&cfg).render(&cfg, Vec::new(), |_| None) {
-            Ok(item) => send_one(&shared, 0, item).await,
+            Ok(item) => send_one(&shared, 0, item).await.row,
             Err(reason) => IntruderRow::failed(0, Vec::new(), cfg.url_template.clone(), reason),
         };
-        record(row, &mut rows);
+        record(row, None, &mut rows);
     }
     if let Some(plan) = chain {
         // One request at a time, whatever the pool's concurrency: each payload comes from
@@ -1847,14 +1878,20 @@ where
                     .collect();
                 let rendered =
                     compiled.render(&cfg, values.clone(), |p| run.fill.get(p).and_then(value));
-                let (mut row, resp) = match rendered {
-                    Ok(item) => send_one_keeping(&shared, index, item).await,
-                    Err(reason) => (
-                        IntruderRow::failed(index, values, cfg.url_template.clone(), reason),
-                        None,
-                    ),
+                let Sent {
+                    mut row,
+                    sample,
+                    response,
+                } = match rendered {
+                    Ok(item) => send_one(&shared, index, item).await,
+                    Err(reason) => Sent::unsent(IntruderRow::failed(
+                        index,
+                        values,
+                        cfg.url_template.clone(),
+                        reason,
+                    )),
                 };
-                let next = match resp {
+                let next = match response {
                     Some(resp) => {
                         let headers: String = resp
                             .headers
@@ -1885,13 +1922,13 @@ where
                     (Some(redirect), Some(chain)) => Some(format!("{redirect} {chain}")),
                     (redirect, chain) => redirect.or(chain),
                 };
-                record(row, &mut rows);
+                record(row, sample, &mut rows);
                 if ended {
                     break;
                 }
             }
         }
-        return finish_run(&shared, rows, control);
+        return finish_run(&shared, rows, ranker, control).await;
     }
     let mut queue = items.into_iter().enumerate();
     // Without an explicit baseline the first response is the anomaly reference, so send it
@@ -1900,31 +1937,34 @@ where
         && let Some((idx, item)) = queue.next()
         && control.proceed().await
     {
-        record(send_one(&shared, idx + 1, item).await, &mut rows);
+        let sent = send_one(&shared, idx + 1, item).await;
+        record(sent.row, sent.sample, &mut rows);
     }
     let concurrency = attack.pool.concurrency.clamp(1, MAX_INTRUDER_CONCURRENCY);
     let shared_ref = &shared;
     let mut in_flight = futures_util::stream::iter(queue.map(|(idx, item)| async move {
         if control.proceed().await {
-            Some(send_one(shared_ref, idx + 1, item).await)
+            let sent = send_one(shared_ref, idx + 1, item).await;
+            Some((sent.row, sent.sample))
         } else {
             None
         }
     }))
     .buffer_unordered(concurrency);
-    while let Some(row) = in_flight.next().await {
-        if let Some(row) = row {
-            record(row, &mut rows);
+    while let Some(sent) = in_flight.next().await {
+        if let Some((row, sample)) = sent {
+            record(row, sample, &mut rows);
         }
     }
     drop(in_flight);
-    finish_run(&shared, rows, control)
+    finish_run(&shared, rows, ranker, control).await
 }
 
-/// The run's result: its rows in order and the baseline the anomalies were measured against.
-fn finish_run(
+/// The run's result, finished or stopped: its rows in order, ranked, and the baseline.
+async fn finish_run(
     shared: &AttackShared<'_>,
     mut rows: Vec<IntruderRow>,
+    ranker: Ranker,
     control: &AttackControl,
 ) -> IntruderRunResult {
     rows.sort_by_key(|row| row.index);
@@ -1932,10 +1972,23 @@ fn finish_run(
         .baseline
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let status = baseline.map(|(status, _)| status);
+    // Off the runtime's own threads: the proxy answers on them while a long attack is ranked.
+    // Should it fail, the rows are there without their scores.
+    let verdicts = tokio::task::spawn_blocking(move || ranker.finish(status))
+        .await
+        .unwrap_or_default();
+    for verdict in verdicts {
+        if let Ok(at) = rows.binary_search_by_key(&verdict.id, |row| row.index) {
+            let row = &mut rows[at];
+            row.anomaly = verdict.flagged || row.error.is_some();
+            row.odd = Some(verdict.odd);
+        }
+    }
     IntruderRunResult {
         total_sent: shared.sent.load(Ordering::Relaxed),
         asked: shared.asked,
-        baseline_status: baseline.map(|(status, _)| status),
+        baseline_status: status,
         baseline_bytes: baseline.map_or(0, |(_, bytes)| bytes),
         rows,
         stopped: control.is_stopped(),

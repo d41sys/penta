@@ -29,6 +29,7 @@ mod in_folder;
 mod intercept_flow;
 mod intercept_rules;
 mod intruder_modes;
+mod intruder_ranking;
 mod intruder_redirects;
 mod intruder_sets;
 mod juice_lab;
