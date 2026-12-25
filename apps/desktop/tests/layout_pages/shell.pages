@@ -230,7 +230,8 @@ tick 300
 settle
 expect shell-island-history w > 100
 expect shell-island-repeater w > 100
-expect shell-island-proxy-tabs:1 w > 0
+# Narrow, the sections are one menu button under the same key, with no tab of their own.
+expect shell-island-history-subtabs w > 0
 == shell-files-panel
 key Escape
 # Two panes beside the panel: a pane is not asked to hold its header in under ~220 px.

@@ -12,6 +12,7 @@ use super::UiState;
 use super::controls::{chrome_button, field};
 use super::layout::{panel_button, text_w};
 use super::popover::popover_panel;
+use super::space;
 use super::text;
 use super::tokens::Tokens;
 
@@ -255,6 +256,15 @@ impl<S: UiState> HeaderTools<S> {
         plan
     }
 
+    /// The narrowest the search field is: wide enough that its placeholder is whole.
+    fn search_min(&self, tk: &Tokens) -> f32 {
+        self.search.as_ref().map_or(SEARCH_MIN, |s| {
+            // The magnifier, the field's padding and the gap between them.
+            let around = tk.icon + 2.0 * space::MD + space::SM;
+            (text_w(tk.text.body.size, &s.label) + around).clamp(SEARCH_MIN, SEARCH_W)
+        })
+    }
+
     /// The room the buttons and controls of `plan` take, each with its gap. The count is not
     /// in it: it is left out when there is no room.
     fn width(&self, tk: &Tokens, plan: &Plan) -> f32 {
@@ -266,7 +276,7 @@ impl<S: UiState> HeaderTools<S> {
         };
         let search = match plan.search {
             _ if self.search.is_none() => 0.0,
-            SearchAt::Field => SEARCH_MIN + tk.gap,
+            SearchAt::Field => self.search_min(tk) + tk.gap,
             SearchAt::Button => one,
             SearchAt::More => 0.0,
         };
@@ -320,6 +330,21 @@ impl<S: UiState> HeaderTools<S> {
         self.width(&tk, &plan)
     }
 
+    /// The width the elements [`HeaderTools::build`] makes for `room` px take, gaps and all.
+    pub fn taken(&self, t: &weft::Theme, room: f32) -> f32 {
+        let tk = Tokens::of(t);
+        let plan = self.plan(&tk, room.max(1.0));
+        let taken = self.width(&tk, &plan);
+        let count = self.count.as_deref().map_or(0.0, |c| {
+            text_w(tk.text.label.size, c) + (tk.chrome_h - tk.icon) / 2.0 + tk.gap
+        });
+        if plan.search != SearchAt::More && taken + count <= room {
+            taken + count
+        } else {
+            taken
+        }
+    }
+
     /// The header's elements for `room` px.
     pub fn build(self, app: &S, cx: &Cx, room: f32) -> Vec<El<S>> {
         let t = cx.theme();
@@ -328,6 +353,7 @@ impl<S: UiState> HeaderTools<S> {
         let gap = tk.gap;
         let plan = self.plan(&tk, room);
         let taken = self.width(&tk, &plan);
+        let search_min = self.search_min(&tk);
         let count_pad = (h - tk.icon) / 2.0;
         let hints = self.hints;
         let hinted = |key: &str, el: El<S>| match hints.iter().find(|h| h.0 == key) {
@@ -393,8 +419,8 @@ impl<S: UiState> HeaderTools<S> {
             };
             match plan.search {
                 SearchAt::Field => {
-                    let beside = taken - SEARCH_MIN + if show_count { count_w } else { 0.0 };
-                    let w = (room - beside - gap).clamp(SEARCH_MIN, SEARCH_W);
+                    let beside = taken - search_min + if show_count { count_w } else { 0.0 };
+                    let w = (room - beside - gap).clamp(search_min, SEARCH_W);
                     out.push(search_field(cx, s).w(w).shrink(0.0));
                 }
                 SearchAt::Button => {

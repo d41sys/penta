@@ -29,7 +29,9 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
+# This row has a response, so its own entries (links, save, delete) fold under the source.
+expect history-menu:menu:11 label = Proxy
 hover history-menu:menu:2
 tick 200
 settle
@@ -37,7 +39,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:4
 tick 200
 settle
@@ -45,7 +47,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:5
 tick 200
 settle
@@ -53,7 +55,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:7
 tick 200
 settle
@@ -61,7 +63,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:8
 tick 200
 settle
@@ -69,7 +71,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:8:sub:0
 tick 200
 settle
@@ -77,7 +79,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:8:sub:1
 tick 200
 settle
@@ -85,7 +87,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:8:sub:2
 tick 200
 settle
@@ -93,7 +95,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:8:sub:3
 tick 200
 settle
@@ -101,7 +103,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:9
 tick 200
 settle
@@ -109,7 +111,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:9:sub:0
 tick 200
 settle
@@ -117,7 +119,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:9:sub:1
 tick 200
 settle
@@ -125,7 +127,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 hover history-menu:menu:11
 tick 200
 settle
@@ -133,7 +135,7 @@ expect history-menu:menu x = 600
 expect history-menu:menu y = 180
 expect history-menu:menu w > 262
 expect history-menu:menu w < 264
-expect history-menu:menu h = 300
+expect history-menu:menu h = 263
 key Escape
 tick 200
 settle
@@ -381,7 +383,7 @@ move -1 -1
 tick 100
 settle
 expect shell-tab-1 label = Repeater
-press-at 550 60
+press-at 500 60
 move -1 -1
 tick 100
 settle
@@ -401,6 +403,7 @@ press shell-island-decoder-close
 tick 100
 settle
 expect-missing shell-island-decoder
+expect-missing history-search-pop
 snapshot shell-split-light
 
 # Divider drag moves the split ratio interactively (gutter sits at x=756 in 1512px window).
@@ -601,8 +604,9 @@ key Escape
 tick 100
 settle
 expect-missing intercept-rules-panel
-down 939 147
-up 939 147
+# Repeater's target field, in its island header.
+down 1159 64
+up 1159 64
 move -1 -1
 tick 100
 settle

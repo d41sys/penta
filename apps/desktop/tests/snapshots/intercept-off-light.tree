@@ -94,14 +94,14 @@ generic #shell @0,0,1280,800
        image @1013.67,54,14,14 deco
       button #intercept-repeater @1042.67,47,28,28 lb="Send to Repeater, with your edits" dis tip="Send to Repeater, with your edits"
        image @1049.67,54,14,14 deco dis
-      button #intercept-drop @1078.67,47,28,28 lb="Drop (⌘⇧X): the client gets a 502 page from Penta Intercept" dis tip="Drop (⌘⇧X): the client gets a 502 page from Penta Intercept"
+      button #intercept-drop @1078.67,47,28,28 lb="Drop" dis tip="Drop (⇧⌘X): the client gets a 502 page from Penta Intercept"
        image @1085.67,54,14,14 deco dis
       button #intercept-forward-all @1114.67,47,28,28 lb="Forward all" dis tip="Forward all"
        image @1121.67,54,14,14 deco dis
       generic @1150.67,47,28,28
        button #intercept-toolbar-more @1150.67,47,28,28 lb="More" tab tip="More"
         image @1157.67,54,14,14 deco
-      button #intercept-forward @1186.67,47,85.33,28 lb="Forward" dis
+      button #intercept-forward @1186.67,47,85.33,28 lb="Forward" dis tip="Forward (⇧⌘F)"
        image @1194.67,54,14,14 deco dis
        text @1214.67,53,49.33,16 t="Forward" dis
      generic @0,81,1280,1
@@ -130,10 +130,10 @@ generic #shell @0,0,1280,800
   generic #shell-footer-path @16,782,90.05,14
    image @16,782,14,14 deco
    text @34,782,72.05,14 t="…/acme-shop" tip="…/acme-shop"
-  generic @118.05,789,962.5,0
-  button #shell-footer-stop-all @1092.56,778,81.32,22 lb="Stop all" tab tip="Stop everything Penta is doing"
-   image @1100.56,782,14,14 deco
-   text @1120.56,781,45.32,16 t="Stop all"
+  generic @118.05,789,976.45,0
+  button #shell-footer-stop-all @1106.5,778,67.38,22 lb="Stop all" tab tip="Stop everything Penta is doing"
+   generic @1114.5,785,8,8
+   text @1126.5,782,39.38,14 t="Stop all"
   generic #shell-footer-sep-r-1 @1185.88,784,1,10
   generic #shell-footer-proxy @1198.88,782,65.12,14
    image @1198.88,782,14,14 deco

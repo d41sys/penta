@@ -153,7 +153,10 @@ pub use rail::{
 };
 pub use scroll::{FadeScroll, Surface, fades_over, track, wheel_for};
 pub use split::{Axis, DIVIDER, Split, SplitState, Splits, split};
-pub use tabs::{SubTab, subtab_bar, subtabs_width, tab_cell, tab_divider, tab_strip, tab_words};
+pub use tabs::{
+    SubTab, subtab_bar, subtab_menu, subtab_menu_width, subtab_shows_active, subtabs_width,
+    tab_cell, tab_divider, tab_strip, tab_words,
+};
 pub use time::{clock, clock_or, utc_stamp};
 pub use tokens::{Parts, Tokens, color, space};
 pub use wells::{
