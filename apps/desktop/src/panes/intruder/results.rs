@@ -5,7 +5,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use proxy::{AttackControl, IntruderRow};
+use proxy::{AttackControl, IntruderRow, OddReason};
 use weft::kit::{ContextMenu, MenuOption, Tone};
 use weft::{Act, ContextEvent, Cx, El, col, el, list};
 
@@ -184,6 +184,7 @@ enum Kind {
     Index,
     Payload,
     Status,
+    Odd,
     Length,
     Time,
     Grep,
@@ -192,7 +193,7 @@ enum Kind {
 
 /// The table's columns: `#`, Payload and Status always, then the shown ones of
 /// [`super::OPTIONAL_COLUMNS`]; the narrow ones leave a narrow table, Grep match last.
-fn result_cols(shown: [bool; 4]) -> (Vec<grid::Col<'static>>, Vec<Kind>) {
+fn result_cols(shown: [bool; OPTIONAL_COLUMNS.len()]) -> (Vec<grid::Col<'static>>, Vec<Kind>) {
     let mut cols = vec![
         grid::Col::num("#", 56.0),
         grid::Col::fill("Payload", 160.0),
@@ -200,6 +201,7 @@ fn result_cols(shown: [bool; 4]) -> (Vec<grid::Col<'static>>, Vec<Kind>) {
     ];
     let mut kinds = vec![Kind::Index, Kind::Payload, Kind::Status];
     let optional = [
+        (grid::Col::num("Odd", 56.0), Kind::Odd),
         (grid::Col::num("Length", 88.0).drops(3), Kind::Length),
         (grid::Col::num("Time ms", 88.0).drops(2), Kind::Time),
         (grid::Col::text("Grep match", 200.0).drops(1), Kind::Grep),
@@ -232,7 +234,7 @@ fn grep_summary(row: &IntruderRow, terms: &[String]) -> String {
         parts.push("reflected".to_string());
     }
     if row.anomaly && row.error.is_none() {
-        parts.push("anomaly".to_string());
+        parts.push("odd".to_string());
     }
     if parts.is_empty() {
         "—".to_string()
@@ -289,6 +291,18 @@ fn result_row(
                     .map_or_else(|| "ERR".to_string(), |c| c.to_string()),
             )
             .color(theme::status_color(t, row_data.status_code)),
+            Kind::Odd => match &row_data.odd {
+                Some(odd) => grid::figure(&ink, shown_score(odd.score)).color(
+                    if row_data.anomaly && row_data.error.is_none() {
+                        t.colors.warning
+                    } else if odd.score == 0 {
+                        ink.muted
+                    } else {
+                        ink.body
+                    },
+                ),
+                None => grid::figure(&ink, "—").color(ink.muted),
+            },
             Kind::Length => grid::figure(&ink, row_data.response_bytes.to_string()),
             Kind::Time => grid::figure(&ink, row_data.duration_ms.to_string()),
             Kind::Grep => {
@@ -391,6 +405,112 @@ fn status_of(s: &super::State, row: &IntruderRow, which: Which) -> Status {
     }
 }
 
+/// A score of 0 to 1000 as the table shows it, out of 100; one that is not nothing is not 0.
+fn shown_score(score: u16) -> String {
+    match score {
+        1..10 => "<1".to_string(),
+        _ => (score / 10).to_string(),
+    }
+}
+
+/// `reason` in words.
+fn reason_words(app: &App, reason: &OddReason) -> String {
+    let or_none = |value: &str| {
+        if value.is_empty() {
+            app.text("intruder.odd.none")
+        } else {
+            value.to_string()
+        }
+    };
+    // A label as it stands in the body carries its brackets and quotes: `{"id"`.
+    let bare = |name: &str| {
+        name.trim_matches(|c: char| "{}[]()\"' ".contains(c))
+            .to_string()
+    };
+    match reason {
+        OddReason::Status { got, usual } => {
+            let words = |status: &Option<u16>| {
+                status.map_or_else(|| app.text("intruder.odd.no_answer"), |c| c.to_string())
+            };
+            app.format(
+                "intruder.odd.status",
+                &[("got", &words(got)), ("usual", &words(usual))],
+            )
+        }
+        OddReason::ContentType { got, usual } => app.format(
+            "intruder.odd.type",
+            &[("got", &or_none(got)), ("usual", &or_none(usual))],
+        ),
+        OddReason::Location { got, usual } => app.format(
+            "intruder.odd.location",
+            &[("got", &or_none(got)), ("usual", &or_none(usual))],
+        ),
+        OddReason::Cookies { got, usual } => app.format(
+            "intruder.odd.cookies",
+            &[("got", &or_none(got)), ("usual", &or_none(usual))],
+        ),
+        OddReason::Length { got, usual } => {
+            app.format("intruder.odd.length", &[("got", got), ("usual", usual)])
+        }
+        OddReason::Time { got_ms, usual_ms } => {
+            app.format("intruder.odd.time", &[("got", got_ms), ("usual", usual_ms)])
+        }
+        OddReason::Part { name } | OddReason::Extra { name } => {
+            let extra = matches!(reason, OddReason::Extra { .. });
+            let name = bare(name);
+            match (extra, name.is_empty()) {
+                (false, false) => app.format("intruder.odd.part", &[("name", &name)]),
+                (false, true) => app.text("intruder.odd.body"),
+                (true, false) => app.format("intruder.odd.extra", &[("name", &name)]),
+                (true, true) => app.text("intruder.odd.extra_text"),
+            }
+        }
+    }
+}
+
+/// Why the chosen result has its score, in one line over the pair; none before the attack has
+/// ended, and none for a row without a score.
+fn why_odd(app: &App, cx: &Cx, row: &IntruderRow) -> Option<El<App>> {
+    let odd = row.odd.as_ref()?;
+    let words = if odd.reasons.is_empty() {
+        app.text("intruder.odd.like_most")
+    } else {
+        let mut reasons: Vec<String> = Vec::new();
+        for reason in &odd.reasons {
+            let words = reason_words(app, reason);
+            if !reasons.contains(&words) {
+                reasons.push(words);
+            }
+        }
+        app.format(
+            "intruder.odd.why",
+            &[
+                ("score", &shown_score(odd.score)),
+                ("reasons", &reasons.join(" · ")),
+            ],
+        )
+    };
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    Some(
+        weft::row()
+            .key("intruder-odd-why")
+            .w_full()
+            .shrink(0.0)
+            .min_h(tk.control_h)
+            .pad_xy(tk.inset, 0.0)
+            .align(weft::Align::Center)
+            .child(
+                ui::text::label(t, ui::text::sanitize_display(words.clone()))
+                    .key("intruder-odd-why-words")
+                    .label(words)
+                    .max_lines(3)
+                    .w(0.0)
+                    .grow(1.0),
+            ),
+    )
+}
+
 /// The shared pair of the chosen result: its request as sent and the response it got.
 fn result_pair(app: &App, cx: &Cx, row_idx: usize, width: f32) -> El<App> {
     let s = &app.intruder;
@@ -427,34 +547,42 @@ fn result_pair(app: &App, cx: &Cx, row_idx: usize, width: f32) -> El<App> {
             None => half,
         }
     };
-    Pair::new("intruder", &s.pair, |s| &mut s.intruder.pair)
+    let pair = Pair::new("intruder", &s.pair, |s| &mut s.intruder.pair)
         .width(width)
         .hide(hide)
         .request(half(Which::Request))
         .response(half(Which::Response))
-        .build(cx)
+        .build(cx);
+    col()
+        .key("intruder-chosen")
+        .w_full()
+        .h_full()
+        .children(row.and_then(|r| why_odd(app, cx, r)))
+        .child(pair.grow(1.0).h(0.0))
 }
 
 fn set_panel(app: &mut App, panel: Panel, open: bool) {
     app.intruder.panel = if open { panel } else { Panel::None };
 }
 
-const SORTS: [(ResultSortKey, &str); 5] = [
+const SORTS: [(ResultSortKey, &str); 6] = [
     (ResultSortKey::Index, "#"),
     (ResultSortKey::Payload, "Payload"),
     (ResultSortKey::Status, "Status"),
+    (ResultSortKey::Odd, "Odd"),
     (ResultSortKey::Length, "Length"),
     (ResultSortKey::Duration, "Time"),
 ];
 
 fn sort_by(app: &mut App, key: ResultSortKey) {
     let s = &mut app.intruder;
-    if s.sort_key == key {
-        s.sort_desc = !s.sort_desc;
+    let (was, descending) = s.order();
+    s.sort = Some(if was == key {
+        (key, !descending)
     } else {
-        s.sort_key = key;
-        s.sort_desc = false;
-    }
+        // The oddest are what one looks for.
+        (key, key == ResultSortKey::Odd)
+    });
 }
 
 const FILTER_KEY: &str = "intruder-results-filter";
@@ -472,7 +600,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         .child(
             ui::text::label(
                 cx.theme(),
-                "Flagged: a grep match, a reflected payload, an anomaly or an error.",
+                "Flagged: a grep match, a reflected payload, an odd answer or an error.",
             )
             .max_lines(3),
         )
@@ -485,6 +613,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
 
 fn columns_panel(app: &App, cx: &Cx) -> El<App> {
     let s = &app.intruder;
+    let (sort_key, descending) = s.order();
     let columns: Vec<ui::Column> = OPTIONAL_COLUMNS
         .iter()
         .zip(s.shown_columns)
@@ -496,7 +625,7 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
             format!("intruder-sort-{}", label.to_ascii_lowercase()),
             label,
             "",
-            s.sort_key == key,
+            sort_key == key,
         );
     }
     ui::popover_panel("intruder-columns-panel", COLUMNS_KEY, "Table settings")
@@ -521,17 +650,19 @@ fn columns_panel(app: &App, cx: &Cx) -> El<App> {
         )
         .child(
             ui::checkbox("intruder-sort-desc", "Descending")
-                .state(s.sort_desc)
-                .on_change(|app: &mut App, _, c| app.intruder.sort_desc = c.is_on())
+                .state(descending)
+                .on_change(|app: &mut App, _, c| {
+                    let (key, _) = app.intruder.order();
+                    app.intruder.sort = Some((key, c.is_on()));
+                })
                 .build(cx),
         )
         .on_reset(
-            s.shown_columns != [true; 4] || s.sort_key != ResultSortKey::Index || s.sort_desc,
+            s.shown_columns.contains(&false) || s.sort.is_some(),
             |app: &mut App, _| {
                 let s = &mut app.intruder;
-                s.shown_columns = [true; 4];
-                s.sort_key = ResultSortKey::Index;
-                s.sort_desc = false;
+                s.shown_columns = [true; OPTIONAL_COLUMNS.len()];
+                s.sort = None;
             },
         )
         .on_close(|app: &mut App, _| set_panel(app, Panel::None, false))
@@ -544,14 +675,19 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let s = &app.intruder;
 
+    let (sort_key, descending) = s.order();
     let visible = s
         .rows
-        .shown(&s.filter_text, s.flagged_only, s.sort_key, s.sort_desc);
+        .shown(&s.filter_text, s.flagged_only, sort_key, descending);
     let mut count_str = format!("{} of {}", visible.len(), s.rows.len());
     if s.status.is_some()
         && let Some(requests) = cut_requests(app, s.planned_for_run, s.asked_for_run)
     {
         count_str = format!("{count_str} · {requests}");
+    }
+    // Until the run hands over its rows, also while it stops.
+    if s.active_control.is_some() {
+        count_str = format!("{count_str} · {}", app.text("intruder.odd.pending"));
     }
     let count_w = text_w(tk.text.label.size, &count_str);
     let (attack, attack_w) = attack_items(app, cx);
