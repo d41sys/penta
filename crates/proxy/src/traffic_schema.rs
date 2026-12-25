@@ -42,6 +42,7 @@ use crate::api_import::is_valid_graphql_name;
 use crate::credential_names::is_credential_name;
 use crate::encoding::{DEFAULT_MAX_DECODED_BYTES, decode_http_body};
 use crate::graphql_doc::{graphql_operations, is_graphql_mutation_document};
+use crate::next_data;
 
 /// Maximum number of HTTP exchanges inspected in a single synthesis pass.
 pub const MAX_SYNTH_EXCHANGES: usize = 5_000;
@@ -82,6 +83,9 @@ pub const MAX_JSON_NODES_PER_BODY: usize = 4_096;
 
 /// Maximum elements inspected per JSON array payload.
 pub const MAX_ARRAY_SAMPLE_ITEMS: usize = 64;
+
+/// In the schema of an HTML page: the schema of the data a Next.js page was rendered from.
+pub(crate) const NEXT_DATA_KEY: &str = "x-next-data";
 
 /// Maximum distinct origins recorded in the OpenAPI `servers` array.
 pub const MAX_SERVERS: usize = 64;
@@ -917,6 +921,8 @@ struct Route<'a> {
     url: Url,
     origin: String,
     segments: Vec<Segment>,
+    /// The route a Next.js page says rendered it.
+    page: Option<String>,
 }
 
 const ID_KEYS: [&str; 3] = ["id", "_id", "uuid"];
@@ -1146,6 +1152,55 @@ fn fold_slugs(routes: &mut [Route<'_>], mask_lone_names: bool) -> usize {
     folded
 }
 
+/// Turn the names into parameters that a page says are some: the `__NEXT_DATA__` of
+/// `/en/users/alice` gives its route as `/users/[name]`. As in [`fold_slugs`], such a name is one
+/// on every route below the same prefix. Returns how many names were folded.
+fn fold_page_routes(routes: &mut [Route<'_>]) -> usize {
+    let mut names: BTreeMap<String, BTreeSet<Vec<Segment>>> = BTreeMap::new();
+    for route in routes.iter() {
+        let Some(page) = &route.page else { continue };
+        let parts: Vec<&str> = page.split('/').filter(|part| !part.is_empty()).collect();
+        // A base path or a locale may stand before the route.
+        let Some(start) = route.segments.len().checked_sub(parts.len()) else {
+            continue;
+        };
+        if route.segments.len() > MAX_SLUG_POSITIONS {
+            continue;
+        }
+        // `[...path]` stands for any number of segments.
+        let is_param =
+            |part: &str| part.starts_with('[') && part.ends_with(']') && !part.contains("...");
+        let fits = parts
+            .iter()
+            .zip(&route.segments[start..])
+            .all(|(part, segment)| is_param(part) || segment.literal() == Some(part));
+        if !fits {
+            continue;
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let position = start + i;
+            if is_param(part) && route.segments[position].literal().is_some() {
+                names
+                    .entry(route.origin.clone())
+                    .or_default()
+                    .insert(route.segments[..=position].to_vec());
+            }
+        }
+    }
+    for route in routes.iter_mut() {
+        let Some(names) = names.get(&route.origin) else {
+            continue;
+        };
+        let hits: Vec<usize> = (0..route.segments.len().min(MAX_SLUG_POSITIONS))
+            .filter(|&position| names.contains(&route.segments[..=position]))
+            .collect();
+        for position in hits {
+            route.segments[position] = Segment::Slug;
+        }
+    }
+    names.values().map(BTreeSet::len).sum()
+}
+
 /// Give paths that differ only in the kind of a parameter one template, on every host: OpenAPI
 /// takes `/users/{id}` and `/users/{slug}` for the same path and forbids having both.
 fn unify_path_params(routes: &mut [Route<'_>]) {
@@ -1339,6 +1394,10 @@ fn normalize_media_type(raw: &str) -> Option<String> {
     }
 }
 
+fn is_html_media_type(mt: &str) -> bool {
+    mt == "text/html" || mt == "application/xhtml+xml"
+}
+
 fn is_json_media_type(mt: &str) -> bool {
     mt == "application/json" || mt.ends_with("+json")
 }
@@ -1358,6 +1417,8 @@ fn is_read_only_method(method_upper: &str) -> bool {
 struct BodyMediaAccum {
     schema: InferredSchema,
     has_structured_schema: bool,
+    /// The data in a Next.js page.
+    next_data: Option<InferredSchema>,
 }
 
 impl BodyMediaAccum {
@@ -1365,6 +1426,7 @@ impl BodyMediaAccum {
         Self {
             schema: InferredSchema::new(),
             has_structured_schema: false,
+            next_data: None,
         }
     }
 }
@@ -1471,6 +1533,15 @@ fn ingest_body(
         entry.schema.has_string = true;
         entry.schema.string_format = FormatTrack::Mixed;
         entry.has_structured_schema = true;
+        if is_html_media_type(&media_type)
+            && let Some(props) = next_data::props(body)
+        {
+            let mut budget = MAX_JSON_NODES_PER_BODY;
+            entry
+                .next_data
+                .get_or_insert_with(InferredSchema::new)
+                .observe_json(&props, 0, &mut budget);
+        }
     }
 }
 
@@ -1548,6 +1619,29 @@ pub(crate) fn verify_zero_leak_gate(
     Ok(())
 }
 
+/// Leave out the page data the gate would refuse the whole document for, as when a page keys it
+/// by email address: the document is complete without it.
+fn drop_refused_next_data(value: &mut Value, known_secrets: &[String]) {
+    match value {
+        Value::Object(map) => {
+            if map.get(NEXT_DATA_KEY).is_some_and(|data| {
+                verify_zero_leak_gate(&data.to_string(), known_secrets).is_err()
+            }) {
+                map.remove(NEXT_DATA_KEY);
+            }
+            for inner in map.values_mut() {
+                drop_refused_next_data(inner, known_secrets);
+            }
+        }
+        Value::Array(items) => {
+            for inner in items {
+                drop_refused_next_data(inner, known_secrets);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
 /// Synthesize a deterministic OpenAPI 3.1.0 specification and strictly read-only action
 /// catalog from captured HTTP exchanges.
 pub fn synthesize_openapi(
@@ -1598,15 +1692,20 @@ fn build_openapi(
             servers.insert(origin.clone());
         }
         let segments = split_path(url.path());
+        let page = find_content_type(&sample.response_headers)
+            .filter(|media_type| is_html_media_type(media_type))
+            .and_then(|_| next_data::route(&sample.response_body));
         routes.push(Route {
             sample,
             method: method_upper,
             url,
             origin,
             segments,
+            page,
         });
     }
-    stats.path_slugs_folded = fold_slugs(&mut routes, mask_lone_names);
+    stats.path_slugs_folded =
+        fold_page_routes(&mut routes) + fold_slugs(&mut routes, mask_lone_names);
     unify_path_params(&mut routes);
     routes.retain(|route| keep_origin(&route.origin));
 
@@ -1620,6 +1719,7 @@ fn build_openapi(
             url,
             origin,
             segments,
+            page: _,
         } = route;
 
         // Strip all auth/session/secret headers BEFORE synthesis.
@@ -1782,7 +1882,8 @@ pub fn synthesize_openapi_with_known_secrets(
     samples: &[CapturedHttpSample],
     known_secrets: &[String],
 ) -> Result<SynthesizedApiBundle, TrafficSchemaError> {
-    let (openapi, operations, mut stats) = build_openapi(samples, false, |_| true);
+    let (mut openapi, operations, mut stats) = build_openapi(samples, false, |_| true);
+    drop_refused_next_data(&mut openapi, known_secrets);
     let openapi_json = serde_json::to_string_pretty(&openapi)
         .map_err(|e| TrafficSchemaError::Serialization(e.to_string()))?;
 
@@ -1939,11 +2040,14 @@ fn render_content<'a>(
     let mut by_media: BTreeMap<&str, Vec<SeenSchema<'_>>> = BTreeMap::new();
     for (operation, host, media_map) in bodies {
         for (media_type, body) in media_map {
-            let schema = if body.has_structured_schema {
+            let mut schema = if body.has_structured_schema {
                 body.schema.to_openapi_value(0)
             } else {
                 json!({})
             };
+            if let Some(next_data) = &body.next_data {
+                schema[NEXT_DATA_KEY] = next_data.to_openapi_value(0);
+            }
             by_media
                 .entry(media_type)
                 .or_default()
@@ -2140,6 +2244,16 @@ pub(crate) fn samples_from_records(
                 .map_or(raw, |decoded| decoded.bytes),
             None => raw,
         };
+        // Of a page only this is read, and it stands at the end.
+        if body.len() > MAX_BODY_BYTES
+            && headers
+                .get("content-type")
+                .and_then(normalize_media_type)
+                .is_some_and(|media_type| is_html_media_type(&media_type))
+            && let Some(element) = next_data::element(&body)
+        {
+            body = body[element].to_vec();
+        }
         // Enough to be counted as too large; the rest would only be held in memory.
         if body.len() > MAX_BODY_BYTES + 1 {
             body.truncate(MAX_BODY_BYTES + 1);
@@ -2185,6 +2299,37 @@ mod tests {
     use domain::{TrafficRecord, TrafficScheme, TrafficState, TrafficTool};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_page_keyed_by_email_address_does_not_stop_the_export() -> Result<(), TrafficSchemaError> {
+        let page = |path: &str, data: &str| CapturedHttpSample {
+            method: "GET".to_string(),
+            url: format!("https://a.example/{path}"),
+            request_headers: Vec::new(),
+            request_body: Vec::new(),
+            response_status: 200,
+            response_headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+            response_body: format!(
+                r#"<script id="__NEXT_DATA__">{{"props":{{{data}}},"page":"/{path}"}}</script>"#
+            )
+            .into_bytes(),
+        };
+        let bundle = synthesize_openapi(&[
+            page("members", r#""ann@corp.example":{"age":3}"#),
+            page("prices", r#""total":3"#),
+        ])?;
+        let schema = |path: &str| {
+            bundle.openapi["paths"][path]["get"]["responses"]["200"]["content"]["text/html"]
+                ["schema"]
+                .clone()
+        };
+        assert_eq!(schema("/members"), json!({ "type": "string" }));
+        assert_eq!(
+            schema("/prices")["x-next-data"]["properties"]["total"]["type"],
+            "integer"
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_credential_in_a_url_path_stays_out_of_the_specification() -> Result<(), TrafficSchemaError>

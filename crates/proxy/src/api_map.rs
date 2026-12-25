@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::intercept::{STATIC_FILE_EXTENSIONS, path_extension};
 use crate::traffic_schema::{
-    MAX_SYNTH_EXCHANGES, TrafficSchemaError, openapi_for_model, samples_from_records,
-    verify_zero_leak_gate,
+    MAX_SYNTH_EXCHANGES, NEXT_DATA_KEY, TrafficSchemaError, openapi_for_model,
+    samples_from_records, verify_zero_leak_gate,
 };
 
 /// Most bytes of JSON one answer holds.
@@ -34,7 +34,7 @@ const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 
 pub const API_MAP_TOOL: &str = "api_map";
 
-pub const API_MAP_DESCRIPTION: &str = "Map of the API seen in captured traffic. Without `path`: every endpoint with its query parameters, statuses and GraphQL operations. With `path`, exactly as listed: the request and response schemas of that endpoint. Values are never shown, and a `{slug}`, `{id}`, `{uuid}` or `{token_id}` in a path stands for one.";
+pub const API_MAP_DESCRIPTION: &str = "Map of the API seen in captured traffic. Without `path`: every endpoint with its query parameters, statuses and GraphQL operations. With `path`, exactly as listed: the request and response schemas of that endpoint. Values are never shown, and a `{slug}`, `{id}`, `{uuid}` or `{token_id}` in a path stands for one. `x-next-data` on an HTML page is the schema of the data a Next.js page was rendered from.";
 
 /// What to show. The default is the first page of all endpoints.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -284,8 +284,10 @@ fn rename_in_schema(schema: &mut Value, change: &mut impl FnMut(String, usize) -
             rename_in_schema(property, change);
         }
     }
-    if let Some(items) = map.get_mut("items") {
-        rename_in_schema(items, change);
+    for key in ["items", NEXT_DATA_KEY] {
+        if let Some(inner) = map.get_mut(key) {
+            rename_in_schema(inner, change);
+        }
     }
     if let Some(Value::Array(branches)) = map.get_mut("anyOf") {
         for branch in branches {
@@ -564,8 +566,10 @@ fn cut_schema(schema: &mut Value, depth: usize) {
             cut_schema(property, depth - 1);
         }
     }
-    if let Some(items) = map.get_mut("items") {
-        cut_schema(items, depth - 1);
+    for key in ["items", NEXT_DATA_KEY] {
+        if let Some(inner) = map.get_mut(key) {
+            cut_schema(inner, depth - 1);
+        }
     }
 }
 
@@ -813,6 +817,73 @@ mod tests {
         let other = ws.ask(&json!({ "path": "/other" }))?;
         let ok = &other["methods"]["get"]["responses"]["200"]["content"]["application/json"];
         assert!(ok["schema"]["properties"]["total"].is_object(), "{other}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_next_js_page_shows_its_data_and_which_segments_are_names() -> TestResult {
+        let ws = Workspace::new("next")?;
+        let html = r#"{"content-type":"text/html; charset=utf-8"}"#;
+        let page = |filler: usize, props: &str, route: &str| {
+            format!(
+                r#"<html>{}<script id="__NEXT_DATA__" type="application/json">{{"props":{props},"page":"{route}","query":{{"name":"alice"}}}}</script></html>"#,
+                "x".repeat(filler)
+            )
+        };
+        let user =
+            r#"{"pageProps":{"user":{"age":3,"session":"ordinary9Qm2Lx7"},"bob@corp.example":1}}"#;
+        let user_page = page(0, user, "/users/[name]");
+        ws.record(
+            "GET",
+            "a.example/en/users/alice",
+            "",
+            user_page.as_bytes(),
+            html,
+        )?;
+        ws.add("DELETE", "a.example/en/users/alice", "", "{}")?;
+        ws.add("GET", "a.example/en/users/alice/posts", "", "{}")?;
+        // More than is read of a body, with the data at the end.
+        let large = page(400 * 1024, r#"{"pageProps":{"total":1}}"#, "/reports");
+        ws.record("GET", "a.example/reports", "", large.as_bytes(), html)?;
+        // A route that is not the one of this path says nothing about it.
+        let rewritten = page(0, r#"{"pageProps":{}}"#, "/shop/[item]");
+        ws.record(
+            "GET",
+            "a.example/about/team",
+            "",
+            rewritten.as_bytes(),
+            html,
+        )?;
+        let catch_all = page(0, r#"{"pageProps":{}}"#, "/docs/[...path]");
+        ws.record(
+            "GET",
+            "a.example/docs/install",
+            "",
+            catch_all.as_bytes(),
+            html,
+        )?;
+
+        assert_eq!(
+            paths(&ws.ask(&json!({}))?),
+            [
+                "/about/team",
+                "/docs/install",
+                "/en/users/{slug}",
+                "/en/users/{slug}",
+                "/en/users/{slug}/posts",
+                "/reports"
+            ]
+        );
+        let data = |path: &str| -> Result<Value, Box<dyn std::error::Error>> {
+            let one = ws.ask(&json!({ "path": path }))?;
+            let ok = &one["methods"]["get"]["responses"]["200"]["content"]["text/html"]["schema"];
+            assert_eq!(ok["type"], "string", "{one}");
+            Ok(ok["x-next-data"]["properties"]["pageProps"]["properties"].clone())
+        };
+        let user = data("/en/users/{slug}")?;
+        assert_eq!(user["user"]["properties"]["age"]["type"], "integer");
+        assert_eq!(user["[redacted]"]["type"], "integer", "{user}");
+        assert_eq!(data("/reports")?["total"]["type"], "integer");
         Ok(())
     }
 
