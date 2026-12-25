@@ -171,6 +171,19 @@ const COLUMN_MAX_W: f32 = 64.0;
 /// Columns side by side on one scale, `height` tall, stacked when a group has several parts.
 /// Under them the span from the first label to the last; each one's own is in its tooltip.
 pub fn columns<S: 'static>(cx: &Cx, key: &str, groups: &[Group], height: f32, none: &str) -> El<S> {
+    columns_noted(cx, key, groups, height, none, "")
+}
+
+/// [`columns`] with `note` (what one column stands for) after the labels under the plot, on the
+/// same line.
+pub fn columns_noted<S: 'static>(
+    cx: &Cx,
+    key: &str,
+    groups: &[Group],
+    height: f32,
+    none: &str,
+    note: &str,
+) -> El<S> {
     if nothing(groups) {
         return empty(cx, key, none);
     }
@@ -207,20 +220,23 @@ pub fn columns<S: 'static>(cx: &Cx, key: &str, groups: &[Group], height: f32, no
         }
         plot = plot.child(column);
     }
-    axis(cx, key, plot, groups)
+    axis(cx, key, plot, groups, note)
 }
 
 /// `plot` over the first and last labels of `groups`.
-fn axis<S: 'static>(cx: &Cx, key: &str, plot: El<S>, groups: &[Group]) -> El<S> {
+fn axis<S: 'static>(cx: &Cx, key: &str, plot: El<S>, groups: &[Group], note: &str) -> El<S> {
     let t = cx.theme();
     let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
         return plot;
     };
-    let span = if groups.len() > 1 {
+    let mut span = if groups.len() > 1 {
         format!("{} to {}", first.label, last.label)
     } else {
         first.tip()
     };
+    if !note.is_empty() {
+        span = format!("{span}, {note}");
+    }
     let ends = role::caption(t, span).color(t.colors.text_muted);
     col()
         .key(key)

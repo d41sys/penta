@@ -7,7 +7,7 @@ use domain::FindingLane;
 use weft::{Act, Align, Color, Cx, El, KeyEvent, ScrollState, col, el, list, row};
 
 use super::IssueRow;
-use super::model::{SEVERITIES, lane_bucket, lane_label, severity_bucket};
+use super::model::{SEVERITIES, lane_bucket, severity_bucket};
 use crate::App;
 use ui::listing as table;
 use ui::{self, Held, Tokens, grid, space, text as role};
@@ -40,7 +40,7 @@ impl GroupBy {
     fn heading(self, bucket: usize) -> &'static str {
         match self {
             GroupBy::Severity => SEVERITIES[bucket],
-            GroupBy::State => lane_label(FindingLane::ALL[bucket]),
+            GroupBy::State => FindingLane::ALL[bucket].label(),
         }
     }
 

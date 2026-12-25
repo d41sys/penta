@@ -7,12 +7,11 @@
 use std::rc::Rc;
 
 use domain::FindingLane;
+use domain::triage_label;
 use weft::kit::{ContextMenu, MenuOption};
 use weft::{Builtin, ContextEvent, Cx, El, col, row};
 
-use super::model::{
-    SEVERITIES, TRIAGE_STATES, lane_bucket, lane_label, severity_bucket, triage_label,
-};
+use super::model::{SEVERITIES, TRIAGE_STATES, lane_bucket, severity_bucket};
 use super::rail::{self, GroupBy};
 use super::{
     IssueRow, Panel, bulk_delete, bulk_lane, bulk_triage, delete_issues, detail, due_words, edit,
@@ -84,7 +83,7 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
         let n = f.issues.iter().filter(|r| lane_bucket(r.lane) == i).count();
         lanes = lanes.option(
             format!("findings-filter-lane-{}", lane.as_str()),
-            lane_label(*lane),
+            lane.label(),
             ui::count_label(n, "issue", "issues"),
             f.lanes[i],
         );
@@ -248,7 +247,7 @@ pub(super) fn move_items(app: &App, id: &str) -> Vec<MenuOption<App>> {
         .iter()
         .map(|&lane| {
             let id = id.to_string();
-            MenuOption::new(lane_label(lane))
+            MenuOption::new(lane.label())
                 .disabled(current == Some(lane))
                 .on_press(move |app: &mut App, _| set_lane(app, vec![id.clone()], lane))
         })
@@ -318,9 +317,7 @@ fn issue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
     .collect::<Vec<_>>()
     .join(", ");
     let tag = match f.group_by {
-        GroupBy::Severity => {
-            lane.then(|| ui::tag(cx, lane_label(issue.lane), lane_tone(issue.lane)))
-        }
+        GroupBy::Severity => lane.then(|| ui::tag(cx, issue.lane.label(), lane_tone(issue.lane))),
         GroupBy::State => severity.then(|| {
             ui::tag(
                 cx,

@@ -34,7 +34,7 @@ use self::load::{Load, PASTE_FORMATS, Source};
 use self::model::{Analysis, Choice, FramingForm, WIDTHS, field_at};
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Held, Item, Kind, Size, Tokens, form};
+use ui::{self, FadeScroll, Held, Kind, Size, Tokens, form};
 
 /// The native file panel's tag (`panes::on_file_choice`).
 pub const FILE_TAG: &str = "protocols-open";
@@ -96,11 +96,6 @@ impl Default for State {
             run: run::State::new(),
         }
     }
-}
-
-/// The sub-tab's header actions: none.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
 }
 
 /// The sub-tab opened: read which WebSocket connections are stored.
@@ -195,58 +190,60 @@ fn retry(app: &mut App) {
 
 // ---- View ------------------------------------------------------------------------------
 
-/// The whole Protocols body, toolbar included.
-pub fn view(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The whole Protocols body.
+pub fn view(app: &App, cx: &Cx) -> El<App> {
     col()
         .key("protocols-root")
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(toolbar(app, cx, pane_w))
         .child(body(app, cx))
         .children(overlays(app, cx))
 }
 
-fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// Open a capture, paste one, and the stored WebSocket connections.
+pub fn header_tools(
+    app: &App,
+    _cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.dynamic_re.protocols;
-    let open = ui::button(cx, "protocols-open-file", "Open capture", Kind::Primary)
-        .icon(Builtin::Folder)
-        .on_press(|_: &mut App, act| open_file(act))
-        .build(cx);
-    let open_w = ui::control_w(cx.theme(), "Open capture", true);
-    let paste = ui::icon_button(cx, "protocols-paste", "Paste a capture", Builtin::Clipboard)
-        .on_press(|s: &mut App, _| s.dynamic_re.protocols.panel = Panel::Paste)
-        .build(cx);
-    let paste_w = Tokens::of(cx.theme()).control_h;
-    let mut bar = ui::toolbar("protocols-toolbar", pane_w)
-        .start(Item::new(open, open_w))
-        .start(Item::new(paste, paste_w));
     if let Some(a) = &st.analysis
         && !a.messages.is_empty()
     {
-        let count = format!(
+        tools = tools.count(format!(
             "{} from {}, {}",
             ui::count_label(a.messages.len(), "message", "messages"),
             a.source,
             ui::count_label(a.packets, "packet", "packets"),
-        );
-        let w = ui::text_w(cx.theme().text.sm.size, &count) + 8.0;
-        bar = bar.end(Item::new(
-            ui::text::caption(cx.theme(), count.clone()).tooltip(count),
-            w,
         ));
     }
-    bar = bar.more(
+    tools = tools
+        .tool(
+            "protocols-paste",
+            "Paste a capture",
+            Builtin::Clipboard,
+            false,
+            |s, _| s.dynamic_re.protocols.panel = Panel::Paste,
+        )
+        .primary(
+            "protocols-open-file",
+            "Open capture",
+            Some(Builtin::Folder),
+            false,
+            |_, act| open_file(act),
+        );
+    tools = tools.more(
         MenuOption::new("What is not supported").on_press(|s: &mut App, _| {
             s.dynamic_re.protocols.panel = Panel::Limits;
         }),
     );
     if st.connections.is_empty() {
-        bar = bar.more(MenuOption::new("No stored WebSocket connection").disabled(true));
+        tools = tools.more(MenuOption::new("No stored WebSocket connection").disabled(true));
     }
     for (id, label) in &st.connections {
         let (id, shown) = (*id, label.clone());
-        bar = bar.more(MenuOption::new(format!("Load WebSocket {label}")).on_press(
+        tools = tools.more(MenuOption::new(format!("Load WebSocket {label}")).on_press(
             move |s: &mut App, _| {
                 load::start(
                     s,
@@ -260,7 +257,7 @@ fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
             },
         ));
     }
-    bar.build(app, cx)
+    tools
 }
 
 fn body(app: &App, cx: &Cx) -> El<App> {
@@ -275,7 +272,7 @@ fn body(app: &App, cx: &Cx) -> El<App> {
         Load::Idle => {}
     }
     let Some(a) = &st.analysis else {
-        let open = ui::button(cx, "protocols-empty-open", "Open capture", Kind::Primary)
+        let open = ui::button(cx, "protocols-empty-open", "Open capture", Kind::Quiet)
             .icon(Builtin::Folder)
             .on_press(|_: &mut App, act| open_file(act))
             .build(cx);
@@ -293,7 +290,7 @@ fn body(app: &App, cx: &Cx) -> El<App> {
     let compact = size == Size::Compact;
     let span = (
         app.pane_width(cx, Pane::DynamicRe),
-        app.below_toolbar(cx, Pane::DynamicRe),
+        app.body_box(cx, Pane::DynamicRe).1,
     );
     if span.0 < SIDE_BY_SIDE_W {
         return compact_body(app, cx, a, span.0);

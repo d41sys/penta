@@ -22,68 +22,43 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         .map(|h| (h.origin.clone(), h.raw_request.clone()))
         .collect();
 
-    let sample_l = "Active sample";
-    let mut bar = ui::toolbar("extensions-bench-controls", width);
-    if !active_names.is_empty() {
-        bar = bar.start(Item::new(
-            ui::select("extensions-bench-tpl", "Saved active check")
-                .options(active_names)
-                .open(st.open_menu == Some(OpenMenu::BenchTemplate))
-                .on_open(|app: &mut App, open| {
-                    app.extensions.open_menu = open.then_some(OpenMenu::BenchTemplate);
-                })
-                .on_choose(move |app, idx| {
-                    if let Some(yaml) = active_yamls.get(idx) {
-                        app.extensions.bench_yaml = yaml.clone();
-                        app.extensions.bench_error = None;
-                    }
-                    app.extensions.open_menu = None;
-                })
-                .max_w(200.0)
-                .build(cx),
-            200.0,
-        ));
-    }
-    bar = bar.start(
-        Item::new(
-            ui::button(cx, "extensions-bench-sample", sample_l, Kind::Quiet)
-                .on_press(|app: &mut App, _| {
-                    app.extensions.bench_yaml = sample_active_template_yaml().to_string();
+    let saved = (!active_names.is_empty()).then(|| {
+        let select = ui::select("extensions-bench-tpl", "Saved active check")
+            .options(active_names)
+            .open(st.open_menu == Some(OpenMenu::BenchTemplate))
+            .on_open(|app: &mut App, open| {
+                app.extensions.open_menu = open.then_some(OpenMenu::BenchTemplate);
+            })
+            .on_choose(move |app, idx| {
+                if let Some(yaml) = active_yamls.get(idx) {
+                    app.extensions.bench_yaml = yaml.clone();
                     app.extensions.bench_error = None;
-                })
-                .build(cx),
-            ui::control_w(cx.theme(), sample_l, false),
-        )
-        .fold(
-            1,
-            MenuOption::new(sample_l).on_press(|app: &mut App, _| {
-                app.extensions.bench_yaml = sample_active_template_yaml().to_string();
-                app.extensions.bench_error = None;
-            }),
-        ),
-    );
-    if !hist_labels.is_empty() {
-        bar = bar.end(Item::new(
-            ui::select("extensions-bench-hist", "Request from History")
-                .options(hist_labels)
-                .open(st.open_menu == Some(OpenMenu::BenchHistory))
-                .on_open(|app: &mut App, open| {
-                    app.extensions.open_menu = open.then_some(OpenMenu::BenchHistory);
-                })
-                .on_choose(move |app, idx| {
-                    if let Some((origin, raw)) = hist_seeds.get(idx) {
-                        app.extensions.bench_origin = origin.clone();
-                        app.extensions.bench_raw_request = raw.clone();
-                        app.extensions.bench_error = None;
-                    }
-                    app.extensions.open_menu = None;
-                })
-                .max_w(240.0)
-                .build(cx),
-            240.0,
-        ));
-    }
-    let bar = bar.build(app, cx);
+                }
+                app.extensions.open_menu = None;
+            })
+            .max_w(360.0)
+            .build(cx);
+        form::stacked(cx, "extensions-bench-tpl-row", "Saved check", "", select)
+    });
+    let history = (!hist_labels.is_empty()).then(|| {
+        let select = ui::select("extensions-bench-hist", "Request from History")
+            .options(hist_labels)
+            .open(st.open_menu == Some(OpenMenu::BenchHistory))
+            .on_open(|app: &mut App, open| {
+                app.extensions.open_menu = open.then_some(OpenMenu::BenchHistory);
+            })
+            .on_choose(move |app, idx| {
+                if let Some((origin, raw)) = hist_seeds.get(idx) {
+                    app.extensions.bench_origin = origin.clone();
+                    app.extensions.bench_raw_request = raw.clone();
+                    app.extensions.bench_error = None;
+                }
+                app.extensions.open_menu = None;
+            })
+            .max_w(220.0)
+            .build(cx);
+        form::stacked(cx, "extensions-bench-hist-row", "From History", "", select)
+    });
 
     let active_valid = parse_yaml_template(&st.bench_yaml)
         .ok()
@@ -138,7 +113,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
             "extensions-bench-target",
             "Target request",
             Some("Sent in scope, through the workspace pacer."),
-            [
+            saved.into_iter().chain(history).chain([
                 form::stacked(
                     cx,
                     "extensions-bench-origin-row",
@@ -186,7 +161,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
                     .on_change(|app: &mut App, _, v: String| app.extensions.bench_raw_request = v)
                     .build(cx),
                 ),
-            ],
+            ]),
         ));
 
     let req_pane = ui::part("extensions-bench-req-part")
@@ -194,7 +169,7 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         .body([req_body])
         .build(t);
 
-    let span = (width, app.below_toolbar(cx, Pane::Extensions));
+    let span = (width, app.body_box(cx, Pane::Extensions).1);
     let vertical = split(app, "extensions-bench-split", span)
         .axis(ui::Axis::Vertical)
         .initial(0.55);
@@ -395,7 +370,6 @@ pub(super) fn view_active_bench(app: &App, cx: &Cx, width: f32, size: Size) -> E
         .grow(1.0)
         .h(0.0)
         .w_full()
-        .child(bar)
         .child(
             vertical
                 .build(cx, editors.w_full().grow(1.0).h(0.0), results_part, |s| {

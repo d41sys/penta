@@ -166,6 +166,21 @@ pub enum FindingLane {
     Refuted,
 }
 
+/// A finding's triage status in the words the app and the human-readable reports use; an empty
+/// or unknown status is new. Machine formats keep the stored value.
+#[must_use]
+pub fn triage_label(status: &str) -> &'static str {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "confirmed" => "Confirmed",
+        "false_positive" => "False positive",
+        "fixed" => "Fixed",
+        "duplicate" => "Duplicate",
+        "ignored" => "Ignored",
+        "wont_fix" => "Won't fix",
+        _ => "New",
+    }
+}
+
 impl FindingLane {
     pub const ALL: [FindingLane; 3] = [
         FindingLane::Candidate,
@@ -187,7 +202,7 @@ impl FindingLane {
         match self {
             Self::Candidate => "Candidate",
             Self::Exploited => "Exploited",
-            Self::Refuted => "Refuted",
+            Self::Refuted => "Not exploitable",
         }
     }
 

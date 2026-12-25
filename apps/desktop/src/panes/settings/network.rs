@@ -312,6 +312,8 @@ fn steps(cx: &Cx, key: &str, lines: impl IntoIterator<Item = String>) -> El<App>
         .w_full()
         .gap(space::XS)
         .children(lines.into_iter().enumerate().map(|(i, line)| {
+            // The setup guide is written for a document: a window has no code marks.
+            let line = line.replace('`', "").replace("->", "→");
             text::label(t, format!("{}. {line}", i + 1))
                 .selectable()
                 .max_lines(8)

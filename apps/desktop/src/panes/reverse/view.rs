@@ -89,7 +89,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                     "Choose an executable, library or object file, or drop one here. It is read, never run.",
                 ),
                 Some(
-                    ui::button(cx, "reverse-empty-open", "Open binary", Kind::Primary)
+                    ui::button(cx, "reverse-empty-open", "Open binary", Kind::Quiet)
                         .icon(Builtin::Folder)
                         .on_press(|app: &mut App, _| toggle_open_panel(app, true))
                         .build(cx),
@@ -163,7 +163,7 @@ fn parts(app: &App, cx: &Cx, doc: &Doc) -> El<App> {
     )
     .axis(ui::Axis::Vertical)
     .min(120.0, 240.0)
-    .initial_px(200.0)
+    .initial_px(176.0)
     .bounds(0.1, 0.5);
     let below = rows.layout().second;
     let cols = ui::split(

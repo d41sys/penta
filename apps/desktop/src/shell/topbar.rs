@@ -136,7 +136,7 @@ fn tab_menu(app: &App, at: usize) -> Vec<MenuOption<App>> {
     let colors = TabColor::ALL
         .into_iter()
         .map(|c| {
-            MenuOption::new(c.label())
+            MenuOption::new(c.name())
                 .checked(tab.color == c)
                 .on_press(move |s: &mut App, _| {
                     s.shell.set_tab_color(id, c);

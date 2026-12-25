@@ -18,12 +18,11 @@ use super::evidence::{
 };
 use super::model::label;
 use super::samples::{sample_pre_consent_exchanges_json, sample_privacy_lineage_json};
-use super::traffic;
 use crate::App;
 use crate::panes::Pane;
 use ui::grid::{self as cells, Col, Ink, Table};
 use ui::tool::{detail, note, preview, region, result_scroll, summary, tone_ink};
-use ui::{self, Held, Item, Kind};
+use ui::{self, Held, Kind};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -127,17 +126,6 @@ fn risk_tone(score: u8) -> Tone {
     }
 }
 
-fn run_button(cx: &Cx, key: &str, words: &str, disabled: bool, f: fn(&mut App)) -> Item<App> {
-    Item::new(
-        ui::button(cx, key, words, Kind::Primary)
-            .icon(Builtin::Play)
-            .disabled(disabled)
-            .on_press(move |app: &mut App, _| f(app))
-            .build(cx),
-        ui::control_w(cx.theme(), words, true),
-    )
-}
-
 fn table_head(cx: &Cx, key: &str, title: &str) -> El<App> {
     ui::section_header(cx, key, title, std::iter::empty::<El<App>>())
 }
@@ -154,19 +142,10 @@ fn input_region(cx: &Cx, key: &str, title: &str, editor: CodeEditor<App>) -> El<
 
 // ---- Lineage ------------------------------------------------------------------------------
 
-/// Inventory's Lineage view; `switch` is the Records / Lineage switch at the start of its bar.
-pub(super) fn view(app: &App, cx: &Cx, switch: Item<App>) -> El<App> {
+/// The Lineage view's header tools: Analyze, and the samples in More.
+pub(super) fn header_tools(app: &App, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
     let st = &app.privacy.lineage;
-    let width = app.pane_width(cx, Pane::Privacy);
-    let bar = ui::toolbar("privacy-lineage-bar", width)
-        .start(switch)
-        .end(run_button(
-            cx,
-            "privacy-lineage-run",
-            "Analyze",
-            st.input.trim().is_empty(),
-            analyze,
-        ))
+    tools
         .more(
             MenuOption::new("Insert the multi-surface sample")
                 .on_press(|a: &mut App, _| insert_lineage(a, false)),
@@ -180,7 +159,38 @@ pub(super) fn view(app: &App, cx: &Cx, switch: Item<App>) -> El<App> {
                 .disabled(st.report.is_none())
                 .on_press(|a: &mut App, _| send_to_exports(a)),
         )
-        .build(app, cx);
+        .primary(
+            "privacy-lineage-run",
+            "Analyze",
+            Some(Builtin::Play),
+            st.input.trim().is_empty(),
+            |a: &mut App, _| analyze(a),
+        )
+}
+
+/// The Pre-consent audit's header tools: Audit, and the samples in More.
+pub(super) fn preconsent_tools(app: &App, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
+    tools
+        .more(
+            MenuOption::new("Insert a capture with violations")
+                .on_press(|a: &mut App, _| insert_capture(a, false)),
+        )
+        .more(
+            MenuOption::new("Insert a compliant capture")
+                .on_press(|a: &mut App, _| insert_capture(a, true)),
+        )
+        .primary(
+            "privacy-preconsent-run",
+            "Audit",
+            Some(Builtin::Play),
+            app.privacy.lineage.pc_input.trim().is_empty(),
+            |a: &mut App, _| audit(a),
+        )
+}
+
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.privacy.lineage;
+    let width = app.pane_width(cx, Pane::Privacy);
     let input = input_region(
         cx,
         "privacy-lineage-input",
@@ -197,7 +207,7 @@ pub(super) fn view(app: &App, cx: &Cx, switch: Item<App>) -> El<App> {
         "privacy-lineage-split",
         "Resize the input and the assessment",
         &st.split,
-        (width, app.below_toolbar(cx, Pane::Privacy)),
+        (width, app.body_box(cx, Pane::Privacy).1),
     )
     .list_detail(280.0, 320.0);
     let rw = split.layout().second.0;
@@ -207,13 +217,9 @@ pub(super) fn view(app: &App, cx: &Cx, switch: Item<App>) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0);
-    let mut out = col()
-        .key("privacy-lineage-root")
-        .w_full()
-        .h_full()
-        .child(bar);
+    let mut out = col().key("privacy-lineage-root").w_full().h_full();
     if app.privacy.demo {
-        out = out.child(super::demo_banner(cx));
+        out = out.child(super::demo_line(cx));
     }
     out.child(body)
 }
@@ -578,24 +584,6 @@ fn ai_alerts_table(t: &Theme, r: &PrivacyLineageReport, rw: f32) -> El<App> {
 pub(super) fn preconsent(app: &App, cx: &Cx) -> El<App> {
     let st = &app.privacy.lineage;
     let width = app.pane_width(cx, Pane::Privacy);
-    let bar = ui::toolbar("privacy-preconsent-bar", width)
-        .start(traffic::switch(cx, traffic::View::PreConsent))
-        .end(run_button(
-            cx,
-            "privacy-preconsent-run",
-            "Audit",
-            st.pc_input.trim().is_empty(),
-            audit,
-        ))
-        .more(
-            MenuOption::new("Insert a capture with violations")
-                .on_press(|a: &mut App, _| insert_capture(a, false)),
-        )
-        .more(
-            MenuOption::new("Insert a compliant capture")
-                .on_press(|a: &mut App, _| insert_capture(a, true)),
-        )
-        .build(app, cx);
     let input = input_region(
         cx,
         "privacy-preconsent-input",
@@ -612,7 +600,7 @@ pub(super) fn preconsent(app: &App, cx: &Cx) -> El<App> {
         "privacy-preconsent-split",
         "Resize the capture and the findings",
         &st.pc_split,
-        (width, app.below_toolbar(cx, Pane::Privacy)),
+        (width, app.body_box(cx, Pane::Privacy).1),
     )
     .list_detail(280.0, 320.0);
     let rw = split.layout().second.0;
@@ -626,7 +614,6 @@ pub(super) fn preconsent(app: &App, cx: &Cx) -> El<App> {
         .key("privacy-preconsent-root")
         .w_full()
         .h_full()
-        .child(bar)
         .child(body)
 }
 

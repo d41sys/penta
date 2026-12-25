@@ -147,7 +147,7 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
     };
     let _ = writeln!(
         out,
-        "- Findings: {} recorded; {} exploited, {} candidate, {} refuted.",
+        "- Findings: {} recorded; {} exploited, {} candidate, {} not exploitable.",
         input.findings.len(),
         lane_count(FindingLane::Exploited),
         lane_count(FindingLane::Candidate),
@@ -165,7 +165,7 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
         return out;
     }
     out.push_str(
-        "| ID | Title | Severity | Lane | Proof of concept | Fix verification | State |\n\
+        "| ID | Title | Severity | State | Proof of concept | Fix verification | Outcome |\n\
          |---|---|---|---|---|---|---|\n",
     );
     for item in input.findings {
@@ -206,7 +206,7 @@ pub fn export_attestation_markdown(input: &AttestationInput<'_>) -> String {
         } else if finding_is_resolved(&f.status, triage) {
             "Closed"
         } else {
-            "Refuted"
+            FindingLane::Refuted.label()
         };
         let _ = writeln!(
             out,
@@ -287,7 +287,7 @@ mod tests {
             utc_minute(1_699_999_000_000),
             utc_minute(1_700_000_900_000)
         )));
-        assert!(md.contains("1 exploited, 0 candidate, 0 refuted"));
+        assert!(md.contains("1 exploited, 0 candidate, 0 not exploitable"));
         assert!(md.contains("IDOR \\| invoices"));
         assert!(md.contains("PoC and 1 exchange"));
         assert!(md.contains(&format!("Fixed on {}", utc_minute(1_700_000_900_000))));
@@ -307,7 +307,7 @@ mod tests {
             lanes: &lanes,
             generated_at_ms: 1_700_001_000_000,
         });
-        assert!(md.contains("| Refuted |") && !md.contains("| Open |"));
+        assert!(md.contains("| Not exploitable |") && !md.contains("| Open |"));
     }
 
     #[test]

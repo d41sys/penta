@@ -253,7 +253,8 @@ impl Stepper<'_> {
                 text::figure(t, self.shown)
                     .key(format!("settings-{b}-value"))
                     .color(t.colors.text_strong)
-                    .w(space::XXL * 2.0 + space::LG),
+                    .w(space::XXL * 2.0 + space::LG)
+                    .text_align(weft::TextAlign::Center),
                 ui::icon_button(
                     cx,
                     &format!("settings-{b}-up"),

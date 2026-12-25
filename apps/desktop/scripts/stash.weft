@@ -59,7 +59,7 @@ settle
 key f alt cmd
 tick 200
 settle
-expect shell-float-title text = Attack Graph
+expect shell-float-title text = Attack graph
 expect shell-park-findings w = 28
 press shell-float-close
 tick 200

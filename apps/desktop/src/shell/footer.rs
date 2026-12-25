@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use policy::WorkspaceRoot;
-use weft::kit::{Button, ButtonSize, ButtonVariant};
-use weft::{Align, Builtin, Cx, El, Proxy, el, icon, row};
+use weft::{Align, Builtin, Cursor, Cx, El, Proxy, el, icon, row};
 
 use crate::App;
 use crate::host::Host;
@@ -238,17 +237,30 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
     let mut left_items: Vec<El<App>> = Vec::new();
     let mut right_items: Vec<El<App>> = Vec::new();
     // Always there, and not a segment the layout can drop: it ends everything Penta is doing.
+    let stop_words = cx.text("shell.footer.stop_all");
     right_items.push(
-        Button::new("shell-footer-stop-all", cx.text("shell.footer.stop_all"))
-            .icon(Builtin::Stop)
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Compact)
-            .on_press(|app: &mut App, _| super::stop::stop_everything(app))
-            .build(cx)
-            .tooltip(cx.text("shell.footer.stop_all_tooltip"))
+        row()
+            .key("shell-footer-stop-all")
+            .role(weft::Role::Button)
+            .label(stop_words)
             .shrink(0.0)
             // As tall as the bar, so it never reaches into the pane above.
-            .h(BAR_H),
+            .h(BAR_H)
+            .pad_xy(space::SM, 0.0)
+            .gap(space::XS)
+            .align(Align::Center)
+            .cursor(Cursor::Pointer)
+            .focusable()
+            .focus_ring(t.colors.focus_ring)
+            .hover_fill(ui::color::hover(t))
+            .tooltip(cx.text("shell.footer.stop_all_tooltip"))
+            .on_press_with(|app: &mut App, _| super::stop::stop_everything(app))
+            .child(
+                el().size(space::SM, space::SM)
+                    .shrink(0.0)
+                    .fill(t.colors.text_muted),
+            )
+            .child(text::caption(t, stop_words).color(t.colors.text_muted)),
     );
     // Not a segment the layout can drop: requests are going to targets while this shows.
     if app.host.as_ref().is_some_and(|h| h.authz.is_on()) {

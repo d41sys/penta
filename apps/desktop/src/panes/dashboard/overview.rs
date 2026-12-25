@@ -123,7 +123,6 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .fade_scroll_y(cx, "dashboard-overview-scroll", ui::Surface::Island)
         .child(cards)
         .child(charts::view(
-            app,
             cx,
             size,
             &series,

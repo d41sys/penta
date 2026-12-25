@@ -143,69 +143,79 @@ fn tabletop_scenario_short_label(scenario: &TabletopScenario) -> String {
     }
 }
 
-pub(super) fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The scenario, restarting it, and the step the exercise is at.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.blue_crypto.tabletop;
-
     let titles: Vec<String> = st
         .scenarios
         .iter()
         .map(tabletop_scenario_short_label)
         .collect();
     let title_refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+    let width = select_w(cx.theme(), &title_refs, 220.0);
     let scenario_select = ui::select("blue-crypto-tt-scenario", "Scenario")
         .options(titles.iter().cloned())
         .selected(Some(st.scenario_idx))
         .open(st.scenario_open)
         .on_open(|s: &mut App, open| s.blue_crypto.tabletop.scenario_open = open)
-        .on_choose(|s, idx| start_tabletop_scenario_action(s, idx, true));
-    let complete = st
-        .session
-        .as_ref()
-        .is_some_and(TabletopSession::is_complete);
+        .on_choose(|s, idx| start_tabletop_scenario_action(s, idx, true))
+        .max_w(220.0)
+        .chrome()
+        .build(cx);
+    let tools = tools.control(scenario_select, width);
     let scenario_idx = st.scenario_idx;
-    let mut bar = ui::toolbar("blue-crypto-tt-bar", app.blue_crypto.splits.input_w(width))
-        .start(select_item(
-            cx,
-            scenario_select.max_w(220.0).build(cx),
-            &title_refs,
-            220.0,
-        ))
-        .end(
-            Item::new(
-                ui::button(cx, "blue-crypto-tt-restart", "Restart", Kind::Quiet)
-                    .on_press(move |s: &mut App, _| {
-                        start_tabletop_scenario_action(s, scenario_idx, true);
-                    })
-                    .build(cx),
-                ui::control_w(t, "Restart", false),
-            )
-            .fold(
-                1,
-                MenuOption::new("Restart").on_press(move |s: &mut App, _| {
-                    start_tabletop_scenario_action(s, scenario_idx, true);
-                }),
-            ),
+    let Some(session) = &st.session else {
+        return tools.primary(
+            "blue-crypto-tt-start",
+            "Start the exercise",
+            Some(Builtin::Play),
+            false,
+            move |s, _| start_tabletop_scenario_action(s, scenario_idx, true),
         );
-    bar = if complete {
-        bar.end(Item::new(
-            ui::button(cx, "blue-crypto-tt-finalize", "Finalize", Kind::Primary)
-                .icon(Builtin::Check)
-                .on_press(|s: &mut App, _| finalize_tabletop_action(s))
-                .build(cx),
-            ui::control_w(t, "Finalize", true),
-        ))
-    } else if st.session.is_some() {
-        bar.end(run_item(
-            cx,
+    };
+    let tools = tools.tool(
+        "blue-crypto-tt-restart",
+        "Restart",
+        Builtin::Refresh,
+        false,
+        move |s, _| start_tabletop_scenario_action(s, scenario_idx, true),
+    );
+    if session.is_complete() {
+        tools.primary(
+            "blue-crypto-tt-finalize",
+            "Finalize",
+            Some(Builtin::Check),
+            false,
+            |s, _| finalize_tabletop_action(s),
+        )
+    } else {
+        tools.primary(
             "blue-crypto-tt-submit",
             "Submit",
-            advance_tabletop_action,
-        ))
-    } else {
-        bar
-    };
+            Some(Builtin::Play),
+            false,
+            |s, _| advance_tabletop_action(s),
+        )
+    }
+}
+
+pub(super) fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.blue_crypto.tabletop;
+    if st.session.is_none() && st.aar.is_none() && st.error.is_none() {
+        return ui::empty_state(
+            cx,
+            "blue-crypto-tt-idle",
+            "No exercise running",
+            Some("Choose a scenario, then start. Each inject asks for a decision and a rationale, and the score follows the NIST SP 800-61r3 phases."),
+            None,
+        );
+    }
 
     let mut body = col().w_full().grow(1.0).h(0.0).fade_scroll_y(
         cx,
@@ -220,8 +230,7 @@ pub(super) fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
             |s: &mut App, _| advance_tabletop_action(s),
         ));
     }
-    match &st.session {
-        Some(session) => {
+    if let Some(session) = &st.session {
             let scenario = session.scenario();
             let total = scenario.injects.len();
             let done = session.evaluations().len().min(total);
@@ -357,24 +366,8 @@ pub(super) fn view_tabletop_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
                     ));
                 }
             }
-        }
-        None => {
-            body = body.child(ui::empty_state(
-                cx,
-                "blue-crypto-tt-idle",
-                "No exercise running",
-                Some("Choose a scenario, then start. Each inject asks for a decision and a rationale, and the score follows the NIST SP 800-61r3 phases."),
-                Some(
-                    ui::button(cx, "blue-crypto-tt-start", "Start the exercise", Kind::Primary)
-                        .on_press(move |s: &mut App, _| {
-                            start_tabletop_scenario_action(s, scenario_idx, true);
-                        })
-                        .build(cx),
-                ),
-            ));
-        }
     }
-    let input = region("blue-crypto-tt-left", t, bar.build(app, cx), [body]);
+    let input = input_part(cx, "blue-crypto-tt-left", [body]);
 
     tool(
         app,

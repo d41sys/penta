@@ -21,7 +21,7 @@ use crate::App;
 use crate::panes::Pane;
 use ui::grid::{Col, Ink, Table};
 use ui::tool::tone_ink;
-use ui::{self, FadeScroll, Held, Item, Kind, grid as cells, space};
+use ui::{self, FadeScroll, Held, Kind, grid as cells, space};
 
 /// Newest exchanges read for their headers.
 pub(super) const MAX_EXCHANGES: usize = 5_000;
@@ -366,10 +366,18 @@ fn save_cbom(app: &mut App) {
 
 // ---- View ---------------------------------------------------------------------------------
 
-pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
+/// Which assets to list, and the CBOM's actions.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let t = cx.theme();
     let st = &app.blue_crypto.inventory;
-    let width = app.pane_width(cx, Pane::BlueCrypto);
+    tools = tools.more(MenuOption::new("Refresh").on_press(|app: &mut App, _| refresh(app)));
+    if st.rows().is_empty() {
+        return tools;
+    }
     let labels = ["All", "Weak only"];
     let seg = ui::segmented("blue-crypto-inv-show", "Which assets to list", labels)
         .selected(Some(usize::from(st.show == Show::Weak)))
@@ -379,28 +387,25 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             st.relist();
             st.chosen = None;
         })
+        .chrome()
         .build(cx);
     let seg_w = ui::control_w(t, labels[0], false) + ui::control_w(t, labels[1], false) + 8.0;
-    let save = ui::button(
-        cx,
-        "blue-crypto-inv-save",
-        if st.busy { "Reading" } else { "Save CBOM" },
-        Kind::Primary,
-    )
-    .disabled(st.busy || st.demo || st.rows().is_empty())
-    .on_press(|app: &mut App, _| save_cbom(app))
-    .build(cx);
-    let bar = ui::toolbar("blue-crypto-inv-bar", width)
-        .start(Item::new(seg, seg_w))
-        .end(Item::new(save, ui::control_w(t, "Save CBOM", false)))
+    tools
+        .control(seg, seg_w)
         .more(MenuOption::new("Copy CBOM").on_press(|app: &mut App, act| copy_cbom(app, act)))
-        .more(MenuOption::new("Refresh").on_press(|app: &mut App, _| refresh(app)))
-        .build(app, cx);
-    let mut out = col()
-        .key("blue-crypto-inv-root")
-        .w_full()
-        .h_full()
-        .child(bar);
+        .primary(
+            "blue-crypto-inv-save",
+            if st.busy { "Reading" } else { "Save CBOM" },
+            None,
+            st.busy || st.demo,
+            |app, _| save_cbom(app),
+        )
+}
+
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.blue_crypto.inventory;
+    let width = app.pane_width(cx, Pane::BlueCrypto);
+    let mut out = col().key("blue-crypto-inv-root").w_full().h_full();
     if let Some(e) = &st.error {
         out = out.child(ui::error_line(
             cx,
@@ -453,7 +458,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
 
 fn inventory_body(app: &App, cx: &Cx, width: f32, built: &Rc<Held<Built>>) -> El<App> {
     let st = &app.blue_crypto.inventory;
-    let span = (width, app.below_toolbar(cx, Pane::BlueCrypto));
+    let span = (width, app.body_box(cx, Pane::BlueCrypto).1);
     let split = ui::split(
         "blue-crypto-inv-split",
         "Resize the assets and the detail",

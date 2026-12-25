@@ -2637,7 +2637,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                 cx,
                 "collaborator-empty-start",
                 "Start the HTTP listener",
-                Kind::Primary,
+                Kind::Quiet,
             )
             .disabled(s.busy)
             .on_press(|app: &mut App, _| start_http(app, false))
@@ -2905,8 +2905,15 @@ fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     // Mail addresses exist only while the SMTP listener runs.
     let mail = ids.iter().any(|r| r.mail.is_some());
+    // The URL ends in the ID that names the payload: its column holds the longest whole, and
+    // the other addresses give way first.
+    let url_w = ids.iter().fold(240.0f32, |w, r| {
+        w.max(ui::data_w(Tokens::of(t).text.body.size, &r.url) + 2.0 * ink.pad)
+    });
+    // A narrow pane keeps the figures beside it.
+    let url_w = url_w.min((span.0 - 240.0).max(240.0));
     let mut cols = vec![
-        grid::Col::fill("URL", 240.0),
+        grid::Col::fill("URL", url_w),
         grid::Col::fill("DNS host", 160.0).drops(2),
     ];
     if mail {

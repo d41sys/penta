@@ -24,12 +24,13 @@ use policy::{
     WorkspaceRoot, detect_sandbox_backend, proxy_only_enforced, run_sandboxed_command_streaming,
 };
 use weft::kit::{SwitchSize, Tone};
-use weft::{Align, Builtin, Cursor, Cx, El, col, el, row, wrap_row};
+use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use super::permissions::{self, Permission};
 use crate::App;
 use crate::host::now_ms;
-use ui::{self, Kind, Size, Tokens, form, grid, text as role};
+use crate::panes::Pane;
+use ui::{self, Kind, Size, Tokens, form, text as role};
 
 const APPROVALS_KV: &str = "extensions_plugin_approvals";
 /// Lines of a job's output kept for the live tail.
@@ -2008,11 +2009,15 @@ fn view_secrets(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<App> {
             ui::controls(cx, [field, save]),
         ));
     }
-    form::section(
+    form::group(
         cx,
         "extensions-plugin-vault",
         "Vault",
-        Some("Kept in memory for this session only, and passed only to this plugin."),
+        Some(ui::info(
+            cx,
+            "extensions-plugin-vault-info",
+            "Kept in memory for this session only, and passed only to this plugin.",
+        )),
         rows,
     )
 }
@@ -2151,7 +2156,7 @@ fn view_action_form(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<Ap
         .key("extensions-plugin-actions")
         .w_full()
         .gap(Tokens::of(t).gap)
-        .child(form::section(
+        .child(form::group(
             cx,
             "extensions-plugin-run-form",
             "Run",
@@ -2764,22 +2769,14 @@ fn ingest_words(job: &Job) -> String {
 }
 
 /// The Runs page: every job of this session, with its live output, outputs and ingest counts.
-pub(super) fn view_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
-    let t = cx.theme();
+pub(super) fn view_runs(app: &App, cx: &Cx) -> El<App> {
     let st = &app.extensions.plugins;
-    let ink = grid::Ink::of(t);
-    let cols = [
-        grid::Col::fill("Run", 160.0),
-        grid::Col::text("Status", 96.0),
-        grid::Col::num("Duration", 88.0).drops(2),
-        grid::Col::text("Outputs", 180.0).drops(1),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
+    let tab = col().key("extensions-runs-tab").grow(1.0).h(0.0).w_full();
     let selected = st
         .job_sel
-        .filter(|id| st.jobs.iter().any(|j| j.id == *id))
-        .or_else(|| st.jobs.first().map(|j| j.id));
-    let list: El<App> = if st.jobs.is_empty() {
+        .and_then(|id| st.jobs.iter().find(|j| j.id == id))
+        .or_else(|| st.jobs.first());
+    let Some(selected) = selected else {
         let action = match st.installed().first() {
             Some(p) => {
                 let id = p.manifest.id.clone();
@@ -2787,7 +2784,7 @@ pub(super) fn view_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                     cx,
                     "extensions-runs-open",
                     "Open installed plugins",
-                    Kind::Quiet,
+                    Kind::Primary,
                 )
                 .on_press(move |app: &mut App, _| {
                     app.extensions.catalog.show_installed_plugin(&id);
@@ -2795,84 +2792,59 @@ pub(super) fn view_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                 })
                 .build(cx)
             }
-            None => ui::button(cx, "extensions-runs-store", "Open Available", Kind::Quiet)
+            None => ui::button(cx, "extensions-runs-store", "Open Available", Kind::Primary)
                 .on_press(|app: &mut App, _| app.extensions.tab = super::ExtensionsTab::Available)
                 .build(cx),
         };
-        ui::empty_state(
+        return tab.child(ui::empty_state(
             cx,
             "extensions-runs-empty",
             "No runs yet",
             Some("Run an installed plugin's action; its jobs are listed here while Penta is open."),
             Some(action),
-        )
-    } else {
-        let rows: Vec<El<App>> = st
-            .jobs
-            .iter()
-            .map(|job| {
-                let (words, tone) = status_words(&job.status);
-                let color = ui::tool::tone_ink(t, tone);
-                let id = job.id;
-                table
-                    .row(
-                        selected == Some(job.id),
-                        [
-                            Some(
-                                grid::words(
-                                    &ink,
-                                    format!(
-                                        "{}: {}",
-                                        job.plugin_name,
-                                        job.action.replace('_', " ")
-                                    ),
-                                    ink.strong,
-                                )
-                                .tooltip(job.command.clone()),
-                            ),
-                            Some(grid::words(&ink, words, color)),
-                            Some(grid::figure(&ink, duration_words(job))),
-                            Some(grid::words(&ink, ingest_words(job), ink.body)),
-                        ],
-                    )
-                    .key(format!("extensions-runs-row-{}", job.id))
-                    .label(format!("{} {}", job.plugin_name, job.action))
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |app: &mut App| app.extensions.plugins.job_sel = Some(id))
-            })
-            .collect();
-        table.list(
-            cx,
-            "extensions-runs-list",
-            "extensions-runs-scroll",
-            rows,
-            None,
-        )
+        ));
     };
-    let list = ui::part("extensions-runs-part")
-        .title("Runs")
-        .actions([
-            role::label(t, ui::count_label(st.jobs.len(), "run", "runs"))
-                .color(t.colors.text_muted),
-        ])
-        .body([list])
-        .build(t);
-    let detail = selected
-        .and_then(|id| st.jobs.iter().find(|j| j.id == id))
-        .map(|job| view_job(cx, size, job));
-    col()
-        .key("extensions-runs-tab")
-        .grow(1.0)
-        .h(0.0)
-        .w_full()
-        .child(super::table_over_detail(
-            app,
-            cx,
-            "extensions-runs-split",
-            size,
-            list,
-            detail,
-        ))
+    let state = app.extensions.splits.get("extensions-runs-split");
+    let split = ui::master_detail(
+        "extensions-runs-split",
+        "Resize the list and the detail",
+        &state,
+        app.body_box(cx, Pane::Extensions),
+    );
+    let detail = view_job(cx, Size::of(split.layout().second.0), selected);
+    let rows = st
+        .jobs
+        .iter()
+        .map(|job| {
+            let (words, tone) = status_words(&job.status);
+            let id = job.id;
+            let mut outputs = ingest_words(job);
+            if !outputs.is_empty() {
+                outputs.insert_str(0, "; ");
+            }
+            ui::rail_row(
+                format!("extensions-runs-row-{}", job.id),
+                format!("{}: {}", job.plugin_name, job.action.replace('_', " ")),
+            )
+            .detail(format!("{}{outputs}", duration_words(job)))
+            .trail(ui::tag(cx, words, tone))
+            .selected(selected.id == job.id)
+            .on_press(move |app: &mut App, _| app.extensions.plugins.job_sel = Some(id))
+        })
+        .collect::<Vec<_>>();
+    let rail =
+        col()
+            .w_full()
+            .h_full()
+            .child(ui::rail_list(cx, "extensions-runs-list", "Runs", rows));
+    tab.child(
+        split
+            .build(cx, rail, detail, |s: &mut App| {
+                s.extensions.splits.at("extensions-runs-split")
+            })
+            .grow(1.0)
+            .h(0.0),
+    )
 }
 
 fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
@@ -2902,12 +2874,20 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
     let (words, tone) = status_words(&job.status);
     let mut facts = vec![form::row(
         cx,
+        "extensions-run-command",
+        size,
+        "Command",
+        "",
+        ui::form::value(t, job.command.clone()),
+    )];
+    facts.push(form::row(
+        cx,
         "extensions-run-folder",
         size,
         "Run folder",
         "",
         ui::form::value(t, job.run_rel.clone()),
-    )];
+    ));
     if let JobStatus::Failed(e) = &job.status {
         facts.push(form::row(
             cx,

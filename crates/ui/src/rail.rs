@@ -150,8 +150,10 @@ pub struct RailRow<S> {
     trail: Option<El<S>>,
     selected: bool,
     dim: bool,
+    wrap: bool,
     level: u8,
     open: Option<bool>,
+    wide: bool,
     press: Option<Press<S>>,
 }
 
@@ -165,8 +167,10 @@ pub fn rail_row<S: 'static>(key: impl Into<String>, name: impl Into<String>) -> 
         trail: None,
         selected: false,
         dim: false,
+        wrap: false,
         level: 0,
         open: None,
+        wide: false,
         press: None,
     }
 }
@@ -202,6 +206,13 @@ impl<S: 'static> RailRow<S> {
         self
     }
 
+    /// A long name takes a second line instead of being cut: titles the user has to tell
+    /// apart by their end.
+    pub fn wrap_name(mut self) -> Self {
+        self.wrap = true;
+        self
+    }
+
     /// How deep in a tree, 16 px a level.
     pub fn level(mut self, level: u8) -> Self {
         self.level = level;
@@ -211,6 +222,13 @@ impl<S: 'static> RailRow<S> {
     /// A row with rows under it: a chevron, down while `open`.
     pub fn expanded(mut self, open: bool) -> Self {
         self.open = Some(open);
+        self
+    }
+
+    /// For a row with no [`rail_list`] round it (a virtual list): it reaches the rail's edges
+    /// and keeps its words on the rail title's line itself.
+    pub fn edge_to_edge(mut self) -> Self {
+        self.wide = true;
         self
     }
 
@@ -225,7 +243,7 @@ impl<S: 'static> RailRow<S> {
         let t = cx.theme();
         let tk = Tokens::of(t);
         let mut name = text::body(t, self.name.as_str())
-            .max_lines(1)
+            .max_lines(if self.wrap { 2 } else { 1 })
             .tooltip(self.name.as_str());
         if self.dim {
             name = name.color(t.colors.text_muted);
@@ -266,9 +284,11 @@ impl<S: 'static> RailRow<S> {
             .min_h(tk.control_h)
             .pad_edges(Edges {
                 top: space::XS,
-                right: space::SM,
+                right: if self.wide { tk.inset } else { space::SM },
                 bottom: space::XS,
-                left: space::SM + under + LEVEL * f32::from(self.level),
+                left: if self.wide { tk.inset } else { space::SM }
+                    + under
+                    + LEVEL * f32::from(self.level),
             })
             .gap(tk.gap)
             .align(Align::Center)

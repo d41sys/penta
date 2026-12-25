@@ -697,7 +697,7 @@ impl AuthzForm {
             _ => {
                 errors.push(FormError::new(
                     FormField::Similarity,
-                    "Similarity threshold must be a number between 0.0 and 1.0.".to_string(),
+                    "Similarity must be a number from 0 to 1.".to_string(),
                 ));
                 DEFAULT_SIMILARITY_THRESHOLD
             }
@@ -1700,10 +1700,14 @@ pub fn select_section(app: &mut App, index: usize) {
     app.authz.filter_open = false;
 }
 
-/// The island header's tools: Run, or Stop while a run is going.
-pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
+/// The island header's tools: the results' search and filter, then Run, or Stop while a run
+/// is going.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.authz;
-    let tools = ui::header_tools("authz-tools");
+    let mut tools = ui::header_tools("authz-toolbar");
+    if s.tab == SubTab::Matrix {
+        tools = matrix::header_tools(app, cx, tools);
+    }
     if s.active_control.is_some() {
         return tools.tool(
             "authz-stop-batch",
@@ -1845,10 +1849,7 @@ mod tests {
         });
         let errs = bad.to_settings().unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("listed twice")));
-        assert!(
-            errs.iter()
-                .any(|e| e.message.contains("between 0.0 and 1.0"))
-        );
+        assert!(errs.iter().any(|e| e.message.contains("from 0 to 1")));
     }
 
     #[test]

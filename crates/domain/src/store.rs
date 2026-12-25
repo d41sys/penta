@@ -57,7 +57,7 @@ pub use finding_priority::{
 };
 pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
-    finding_is_open, finding_is_resolved,
+    finding_is_open, finding_is_resolved, triage_label,
 };
 pub use run_history::{HiddenTurns, RUN_HISTORY_TURN_WINDOW, RunHistoryHit, RunHistoryKind};
 

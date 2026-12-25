@@ -282,7 +282,12 @@ fn run_purple_mttd_action(app: &mut App, notify: bool) {
 
 // ---- Tab 3: CTI & Forensics ---------------------------------------------------------------
 
-pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// Which source to read, and its run.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let t = cx.theme();
     let st = &app.blue_crypto.cti;
     let view_select = ui::select("blue-crypto-cti-view", "Source")
@@ -290,27 +295,58 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
         .selected(Some(st.view.index()))
         .open(st.view_open)
         .on_open(|s: &mut App, open| s.blue_crypto.cti.view_open = open)
-        .on_choose(|s, idx| s.blue_crypto.cti.view = CtiView::from_index(idx));
-    let mut bar = ui::toolbar("blue-crypto-cti-bar", app.blue_crypto.splits.input_w(width)).start(
-        select_item(
-            cx,
-            view_select.max_w(160.0).build(cx),
-            &CTI_VIEW_LABELS,
-            160.0,
+        .on_choose(|s, idx| s.blue_crypto.cti.view = CtiView::from_index(idx))
+        .max_w(160.0)
+        .chrome()
+        .build(cx);
+    tools = tools.control(view_select, select_w(t, &CTI_VIEW_LABELS, 160.0));
+    match st.view {
+        CtiView::ThreatIntel => tools.primary(
+            "blue-crypto-cti-correlate",
+            "Correlate",
+            Some(Builtin::Play),
+            false,
+            |s, _| correlate_cti_action(s, true),
         ),
-    );
+        CtiView::AuditLog => {
+            let src_select = ui::select("blue-crypto-audit-src", "Audit log source")
+                .options(AUDIT_SOURCE_LABELS)
+                .selected(Some(audit_source_index(st.audit_source)))
+                .open(st.audit_source_open)
+                .on_open(|s: &mut App, open| s.blue_crypto.cti.audit_source_open = open)
+                .on_choose(|s, idx| {
+                    s.blue_crypto.cti.audit_sel = 0;
+                    switch_audit_source_action(s, audit_source_from_index(idx));
+                })
+                .max_w(180.0)
+                .chrome()
+                .build(cx);
+            tools
+                .control(src_select, select_w(t, &AUDIT_SOURCE_LABELS, 180.0))
+                .primary(
+                    "blue-crypto-audit-run",
+                    "Assess",
+                    Some(Builtin::Play),
+                    false,
+                    |s, _| run_audit_assessment_action(s, true),
+                )
+        }
+        CtiView::PurpleTeam => tools.primary(
+            "blue-crypto-purple-run",
+            "Compute",
+            Some(Builtin::Play),
+            false,
+            |s, _| run_purple_mttd_action(s, true),
+        ),
+    }
+}
+
+pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let st = &app.blue_crypto.cti;
     let rw = app.blue_crypto.splits.result_w(width);
 
     let (input_body, result) = match st.view {
         CtiView::ThreatIntel => {
-            bar = bar.end(run_item(
-                cx,
-                "blue-crypto-cti-correlate",
-                "Correlate",
-                |s| {
-                    correlate_cti_action(s, true);
-                },
-            ));
             let body = vec![
                 option_row(
                     cx,
@@ -358,25 +394,6 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
             (body, cti_report(app, cx, rw))
         }
         CtiView::AuditLog => {
-            let src_select = ui::select("blue-crypto-audit-src", "Audit log source")
-                .options(AUDIT_SOURCE_LABELS)
-                .selected(Some(audit_source_index(st.audit_source)))
-                .open(st.audit_source_open)
-                .on_open(|s: &mut App, open| s.blue_crypto.cti.audit_source_open = open)
-                .on_choose(|s, idx| {
-                    s.blue_crypto.cti.audit_sel = 0;
-                    switch_audit_source_action(s, audit_source_from_index(idx));
-                });
-            bar = bar
-                .start(select_item(
-                    cx,
-                    src_select.max_w(180.0).build(cx),
-                    &AUDIT_SOURCE_LABELS,
-                    180.0,
-                ))
-                .end(run_item(cx, "blue-crypto-audit-run", "Assess", |s| {
-                    run_audit_assessment_action(s, true);
-                }));
             let body = vec![ui::code_editor(
                 cx,
                 "blue-crypto-audit-input-code",
@@ -391,9 +408,6 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
             (body, audit_report(app, cx, rw))
         }
         CtiView::PurpleTeam => {
-            bar = bar.end(run_item(cx, "blue-crypto-purple-run", "Compute", |s| {
-                run_purple_mttd_action(s, true);
-            }));
             let body = vec![ui::code_editor(
                 cx,
                 "blue-crypto-purple-input-code",
@@ -408,7 +422,7 @@ pub(super) fn view_cti_forensics_tab(app: &App, cx: &Cx, width: f32) -> El<App> 
             (body, purple_report(app, cx, rw))
         }
     };
-    let input = region("blue-crypto-cti-left", t, bar.build(app, cx), input_body);
+    let input = input_part(cx, "blue-crypto-cti-left", input_body);
     tool(app, cx, "blue-crypto-cti-body", width, input, result)
 }
 

@@ -234,6 +234,7 @@ pub struct Table<'a> {
     ink: Ink,
     cols: &'a [Col<'a>],
     keep: Vec<usize>,
+    end_inset: bool,
 }
 
 impl<'a> Table<'a> {
@@ -243,6 +244,22 @@ impl<'a> Table<'a> {
             ink: *ink,
             cols,
             keep: (0..cols.len()).collect(),
+            end_inset: false,
+        }
+    }
+
+    /// The last column ends as far from the edge as the first starts.
+    pub fn inset_end(mut self) -> Table<'a> {
+        self.end_inset = true;
+        self
+    }
+
+    /// `cell`, the `d`th of those shown, with the closing inset when it is the last.
+    fn closed<S>(&self, d: usize, cell: El<S>) -> El<S> {
+        if self.end_inset && d + 1 == self.keep.len() {
+            cell.pad_end(self.ink.inset)
+        } else {
+            cell
         }
     }
 
@@ -284,7 +301,10 @@ impl<'a> Table<'a> {
         let ink = &self.ink;
         let cells = self.keep.iter().enumerate().map(|(d, &i)| {
             let c = &self.cols[i];
-            Self::sized(c, header_cell(ink, d, c.w, c.title, c.numeric))
+            self.closed(
+                d,
+                Self::sized(c, header_cell(ink, d, c.w, c.title, c.numeric)),
+            )
         });
         head_row(ink, self.min_w(), cells)
     }
@@ -301,7 +321,7 @@ impl<'a> Table<'a> {
         let shown = self.keep.iter().enumerate().map(|(d, &i)| {
             let c = &self.cols[i];
             let inner = cells.get_mut(i).and_then(Option::take);
-            Self::sized(c, cell(ink, d, c.w, inner))
+            self.closed(d, Self::sized(c, cell(ink, d, c.w, inner)))
         });
         row_of(ink, selected, None, self.min_w(), shown.collect::<Vec<_>>())
     }

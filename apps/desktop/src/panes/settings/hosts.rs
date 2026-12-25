@@ -575,7 +575,7 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         key_rows.push(Row::inline(
             cx,
             "settings-row-host-keys-empty",
-            cx.text("settings.hosts.pinned_host_keys"),
+            cx.text("settings.hosts.saved_keys"),
             cx.text("settings.hosts.no_host_keys_pinned_yet"),
             ui::tag(cx, cx.text("settings.hosts.none"), Tone::Neutral),
         ));

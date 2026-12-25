@@ -29,7 +29,7 @@ use crate::App;
 use crate::panes::Pane;
 use ui::grid::{Col, Ink, Table};
 use ui::tool::tone_ink;
-use ui::{self, FadeScroll, Held, Item, Kind, grid as cells, space};
+use ui::{self, FadeScroll, Held, Kind, grid as cells, space};
 
 /// Most test cases kept.
 const MAX_CASES: usize = 200;
@@ -478,7 +478,7 @@ fn remove_case(app: &mut App) {
 
 // ---- Views --------------------------------------------------------------------------------
 
-fn lang_item(cx: &Cx, lang: Lang) -> Item<App> {
+fn lang_switch(cx: &Cx, lang: Lang) -> (El<App>, f32) {
     let t = cx.theme();
     let w: f32 = LANGS
         .iter()
@@ -490,6 +490,7 @@ fn lang_item(cx: &Cx, lang: Lang) -> Item<App> {
         "Rule language",
         LANGS.iter().map(|l| l.0),
     )
+    .chrome()
     .selected(Some(lang.at()))
     .on_select(|app: &mut App, _, i| {
         if let Some(l) = LANGS.get(i) {
@@ -503,7 +504,7 @@ fn lang_item(cx: &Cx, lang: Lang) -> Item<App> {
         }
     })
     .build(cx);
-    Item::new(seg, w)
+    (seg, w)
 }
 
 const MATCH_COLS: [Col<'static>; 6] = [
@@ -898,7 +899,7 @@ fn sigma_results(app: &App, cx: &Cx, width: f32) -> El<App> {
                 "Write a Sigma rule or import a file, then run it over the traffic captured in this workspace. Matches list here and open their exchange.",
             ),
             Some(
-                ui::button(cx, "blue-crypto-det-demo", "Load demo data", Kind::Primary)
+                ui::button(cx, "blue-crypto-det-demo", "Load demo data", Kind::Quiet)
                     .on_press(|s: &mut App, _| load_demo(s))
                     .build(cx),
             ),
@@ -1058,7 +1059,7 @@ fn subset_results(app: &App, cx: &Cx, width: f32) -> El<App> {
                         cx,
                         "blue-crypto-det-subset-demo",
                         "Load demo data",
-                        Kind::Primary,
+                        Kind::Quiet,
                     )
                     .on_press(|s: &mut App, _| load_demo(s))
                     .build(cx),
@@ -1204,26 +1205,24 @@ fn editor_part(app: &App, cx: &Cx) -> El<App> {
         .build(t)
 }
 
-pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
+/// The rule language, the run, and the demo and export entries.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.blue_crypto.detection;
-    let width = app.pane_width(cx, Pane::BlueCrypto);
+    let (seg, seg_w) = lang_switch(cx, st.lang);
     let run_label = match (st.lang, st.busy) {
         (_, true) => "Running",
         (Lang::Sigma, false) => "Run on traffic",
         _ => "Run tests",
     };
-    let run_btn = ui::button(cx, "blue-crypto-det-run", run_label, Kind::Primary)
-        .icon(weft::Builtin::Play)
-        .disabled(st.busy)
-        .on_press(|s: &mut App, _| run(s))
-        .build(cx);
-    let mut bar = ui::toolbar("blue-crypto-det-bar", width)
-        .start(lang_item(cx, st.lang))
-        .end(Item::new(run_btn, ui::control_w(t, "Run on traffic", true)))
+    let mut tools = tools
+        .control(seg, seg_w)
         .more(MenuOption::new("Load demo data").on_press(|s: &mut App, _| load_demo(s)));
     if st.lang == Lang::Sigma {
-        bar = bar
+        tools = tools
             .more(
                 MenuOption::new("Copy first rule as Sentinel KQL")
                     .on_press(|s: &mut App, a| copy_export(s, a, true)),
@@ -1233,7 +1232,19 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                     .on_press(|s: &mut App, a| copy_export(s, a, false)),
             );
     }
-    let span = (width, app.below_toolbar(cx, Pane::BlueCrypto));
+    tools.primary(
+        "blue-crypto-det-run",
+        run_label,
+        Some(weft::Builtin::Play),
+        st.busy,
+        |s, _| run(s),
+    )
+}
+
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.blue_crypto.detection;
+    let width = app.pane_width(cx, Pane::BlueCrypto);
+    let span = (width, app.body_box(cx, Pane::BlueCrypto).1);
     let split = ui::split(
         "blue-crypto-det-split",
         "Resize the rules and the results",
@@ -1250,7 +1261,6 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         .key("blue-crypto-det-root")
         .w_full()
         .h_full()
-        .child(bar.build(app, cx))
         .child(
             split
                 .build(cx, editor_part(app, cx), results, |s| {

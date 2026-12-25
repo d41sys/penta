@@ -642,6 +642,7 @@ fn cases_part(app: &App, cx: &Cx, cache: &Cache, width: f32) -> El<App> {
                     cells,
                     choose: choose_row,
                     under_strip: Some(ui::Surface::Island),
+                    inset_end: false,
                 },
             ),
             grid::note(cx, words),

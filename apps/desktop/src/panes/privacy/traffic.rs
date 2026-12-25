@@ -692,22 +692,86 @@ fn detail(app: &App, cx: &Cx, width: f32, at: usize) -> Option<El<App>> {
 
 // ---- The tab ------------------------------------------------------------------------------
 
-/// The segmented switch between what the tab shows.
-pub(super) fn switch(cx: &Cx, current: View) -> Item<App> {
-    let labels = ["Matches", "Pre-consent audit"];
-    let w =
-        ui::control_w(cx.theme(), labels[1], false) + ui::control_w(cx.theme(), labels[0], false);
-    let seg = ui::segmented("privacy-traffic-view", "What to show", labels)
-        .selected(Some(usize::from(current == View::PreConsent)))
-        .on_select(|app: &mut App, _, i| {
-            app.privacy.traffic.view = if i == 1 {
+/// The header's tools: the Matches / Pre-consent switch, then for the matches the host
+/// search, the filter (types, rules, time and scope) and Scan or Stop.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.privacy;
+    let tr = &st.traffic;
+    let (switch, w) = super::view_switch(
+        cx,
+        "privacy-traffic-view",
+        ["Matches", "Pre-consent audit"],
+        tr.view == View::PreConsent,
+        |app, second| {
+            app.privacy.traffic.view = if second {
                 View::PreConsent
             } else {
                 View::Matches
             };
-        })
-        .build(cx);
-    Item::new(seg, w + 8.0)
+        },
+    );
+    let mut tools = tools.control(switch, w);
+    if tr.view == View::PreConsent {
+        return lineage::preconsent_tools(app, tools);
+    }
+    let busy = tr.phase != Phase::Idle;
+    let filter = &st.saved.filter;
+    let groups = tr.results.groups.len();
+    tools = tools
+        .search(
+            "privacy-host",
+            "Host contains",
+            &filter.host,
+            |app: &mut App, v| {
+                app.privacy.saved.filter.host = v;
+                saved_changed(app);
+            },
+        )
+        .filter(
+            "privacy-filter",
+            st.saved.types_off.len()
+                + st.saved.ignores.len()
+                + usize::from(filter.window != Window::default())
+                + usize::from(filter.in_scope_only),
+            |app: &mut App, on| {
+                app.privacy.traffic.panel = if on { Panel::Filter } else { Panel::None };
+                app.privacy.traffic.window_open = false;
+            },
+            (tr.panel == Panel::Filter).then(|| filter_panel(app, cx)),
+        )
+        .more(
+            MenuOption::new("Scan all traffic again")
+                .disabled(busy)
+                .on_press(|app: &mut App, _| start(app, true)),
+        )
+        .more(
+            MenuOption::new("Clear results")
+                .icon(Builtin::Trash)
+                .disabled(busy || groups == 0)
+                .on_press(|app: &mut App, _| clear_results(app)),
+        );
+    if groups > 0 {
+        tools = tools.count(ui::count_label(groups, "match", "matches"));
+    }
+    // With nothing found yet the empty state holds Scan traffic.
+    if busy {
+        tools = tools.primary(
+            "privacy-scan",
+            "Stop scan",
+            None,
+            tr.phase == Phase::Stopping,
+            |app: &mut App, _| stop(app),
+        );
+    } else if groups > 0 {
+        tools = tools.primary("privacy-scan", scan_label(app), None, false, |app, _| {
+            start(app, false);
+        });
+    }
+    tools
 }
 
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
@@ -729,127 +793,15 @@ fn scan_label(app: &App) -> &'static str {
 }
 
 fn matches(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let st = &app.privacy;
     let tr = &st.traffic;
     let width = app.pane_width(cx, Pane::Privacy);
     let busy = tr.phase != Phase::Idle;
+    let below = app.body_box(cx, Pane::Privacy).1;
 
-    let scan_words = if busy { "Stop scan" } else { scan_label(app) };
-    let scan = if busy {
-        ui::button(cx, "privacy-scan", scan_words, Kind::Quiet)
-            .disabled(tr.phase == Phase::Stopping)
-            .on_press(|app: &mut App, _| stop(app))
-            .build(cx)
-    } else {
-        ui::button(cx, "privacy-scan", scan_words, Kind::Primary)
-            .on_press(|app: &mut App, _| start(app, false))
-            .build(cx)
-    };
-    let windows: Vec<&str> = Window::ALL.iter().map(|w| w.label()).collect();
-    let window_w = ui::tool::select_w(t, &windows, 180.0);
-    let window = ui::select("privacy-window", "Time")
-        .options(windows)
-        .selected(
-            Window::ALL
-                .iter()
-                .position(|&w| w == st.saved.filter.window),
-        )
-        .open(tr.window_open)
-        .on_open(|app: &mut App, open| app.privacy.traffic.window_open = open)
-        .on_choose(|app: &mut App, i| {
-            app.privacy.traffic.window_open = false;
-            if let Some(&w) = Window::ALL.get(i) {
-                app.privacy.saved.filter.window = w;
-                saved_changed(app);
-            }
-        })
-        .max_w(window_w)
-        .build(cx);
-    let host = ui::field(
-        cx,
-        "privacy-host",
-        "Host contains",
-        st.saved.filter.host.clone(),
-    )
-    .placeholder("Host contains")
-    .on_change(|app: &mut App, _, v| {
-        app.privacy.saved.filter.host = v;
-        saved_changed(app);
-    })
-    .build(cx);
-    let scope = ui::chip_toggle(
-        cx,
-        "privacy-scope",
-        "In scope only",
-        st.saved.filter.in_scope_only,
-    )
-    .on_change(|app: &mut App, _, on| {
-        app.privacy.saved.filter.in_scope_only = on;
-        saved_changed(app);
-    })
-    .build(cx);
-    let scope_w = ui::control_w(t, "In scope only", false);
-    let active = st.saved.types_off.len() + st.saved.ignores.len();
-    let more_clear = MenuOption::new("Clear results")
-        .icon(Builtin::Trash)
-        .disabled(busy || tr.results.groups.is_empty())
-        .on_press(|app: &mut App, _| clear_results(app));
-    let more_rescan = MenuOption::new("Scan all traffic again")
-        .disabled(busy)
-        .on_press(|app: &mut App, _| start(app, true));
-    let on_scope = st.saved.filter.in_scope_only;
-    let scope = Item::new(scope, scope_w).fold(
-        1,
-        MenuOption::new("In scope only")
-            .checked(on_scope)
-            .on_press(move |app: &mut App, _| {
-                app.privacy.saved.filter.in_scope_only = !on_scope;
-                saved_changed(app);
-            }),
-    );
-    let scan = Item::new(scan, ui::control_w(t, "Scan new traffic", false)).fold(
-        3,
-        MenuOption::new(scan_words)
-            .disabled(busy && tr.phase == Phase::Stopping)
-            .on_press(move |app: &mut App, _| if busy { stop(app) } else { start(app, false) }),
-    );
-    let filter_panel = (tr.panel == Panel::Filter).then(|| filter_panel(app, cx));
-    let set_panel = |app: &mut App, on: bool| {
-        app.privacy.traffic.panel = if on { Panel::Filter } else { Panel::None }
-    };
-    let two_rows = Size::of(width) != Size::Wide;
-    let bar = if two_rows {
-        let top = ui::toolbar("privacy-pii-bar", width)
-            .start(switch(cx, View::Matches))
-            .start(scan)
-            .filter(cx, "privacy-filter", active, set_panel, filter_panel)
-            .more(more_rescan)
-            .more(more_clear)
-            .build(app, cx);
-        let find = ui::toolbar("privacy-pii-find-bar", width)
-            .start(Item::fill(host, 120.0))
-            .start(Item::new(window, window_w))
-            .start(scope)
-            .build(app, cx);
-        col().w_full().child(top).child(find)
-    } else {
-        ui::toolbar("privacy-pii-bar", width)
-            .start(switch(cx, View::Matches))
-            .start(scan)
-            .start(Item::fill(host, 120.0))
-            .start(Item::new(window, window_w))
-            .start(scope)
-            .filter(cx, "privacy-filter", active, set_panel, filter_panel)
-            .more(more_rescan)
-            .more(more_clear)
-            .build(app, cx)
-    };
-    let below = app.below_toolbar(cx, Pane::Privacy) - if two_rows { bar_h(t) } else { 0.0 };
-
-    let mut out = col().key("privacy-pii").w_full().h_full().child(bar);
+    let mut out = col().key("privacy-pii").w_full().h_full();
     if st.demo {
-        out = out.child(super::demo_banner(cx));
+        out = out.child(super::demo_line(cx));
     }
     if busy {
         out = out.child(progress(app, cx));
@@ -879,11 +831,6 @@ fn matches(app: &App, cx: &Cx) -> El<App> {
         None => table.w_full().grow(1.0).h(0.0),
     };
     out.child(body)
-}
-
-/// One toolbar row's height.
-fn bar_h(t: &weft::Theme) -> f32 {
-    ui::Tokens::of(t).control_h + 2.0 * ui::space::SM
 }
 
 fn empty(app: &App, cx: &Cx) -> El<App> {
@@ -990,6 +937,44 @@ fn status(app: &App, cx: &Cx) -> El<App> {
 fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let saved = &app.privacy.saved;
+    let windows: Vec<&str> = Window::ALL.iter().map(|w| w.label()).collect();
+    let window = ui::select("privacy-window", "Time")
+        .options(windows)
+        .selected(Window::ALL.iter().position(|&w| w == saved.filter.window))
+        .open(app.privacy.traffic.window_open)
+        .on_open(|app: &mut App, open| app.privacy.traffic.window_open = open)
+        .on_choose(|app: &mut App, i| {
+            app.privacy.traffic.window_open = false;
+            if let Some(&w) = Window::ALL.get(i) {
+                app.privacy.saved.filter.window = w;
+                saved_changed(app);
+            }
+        })
+        .build(cx);
+    let scope = ui::chip_toggle(
+        cx,
+        "privacy-scope",
+        "In scope only",
+        saved.filter.in_scope_only,
+    )
+    .on_change(|app: &mut App, _, on| {
+        app.privacy.saved.filter.in_scope_only = on;
+        saved_changed(app);
+    })
+    .build(cx);
+    let exchanges = col()
+        .key("privacy-exchanges")
+        .w_full()
+        .gap(ui::space::XS)
+        .child(ui::text::body_strong(t, "Exchanges"))
+        .child(
+            row()
+                .w_full()
+                .gap(ui::space::SM)
+                .align(Align::Center)
+                .child(window.w(0.0).grow(1.0))
+                .child(scope),
+        );
     let mut types = ui::option_list("privacy-types", "Look for");
     for &c in &CATEGORIES {
         types = types.option(
@@ -1061,11 +1046,17 @@ fn filter_panel(app: &App, cx: &Cx) -> El<App> {
     }
     ui::popover_panel("privacy-filter-panel", "privacy-filter", "Filter")
         .width(360.0)
+        .child(exchanges)
         .child(types)
         .child(rules)
         .on_reset(
-            !saved.types_off.is_empty() || !saved.ignores.is_empty(),
+            !saved.types_off.is_empty()
+                || !saved.ignores.is_empty()
+                || saved.filter.window != Window::default()
+                || saved.filter.in_scope_only,
             |app: &mut App, _| {
+                app.privacy.saved.filter.window = Window::default();
+                app.privacy.saved.filter.in_scope_only = false;
                 app.privacy.saved.types_off.clear();
                 app.privacy.saved.ignores.clear();
                 saved_changed(app);

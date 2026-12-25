@@ -86,7 +86,6 @@ pub struct State {
     /// What is wrong with a promotion or a rejection, under those fields.
     review_error: Option<String>,
     /// The sample under the pointer in each of the Overview's charts.
-    hover_status: Option<usize>,
     hover_weeks: Option<usize>,
     next_seq: u64,
     loaded: bool,
@@ -132,7 +131,6 @@ impl Default for State {
             staged_reject_reason: String::new(),
             staged_gate_error: None,
             review_error: None,
-            hover_status: None,
             hover_weeks: None,
             next_seq: 0,
             loaded: false,

@@ -833,17 +833,31 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
         .label(cx.text("settings.settings_sections"))
         .w_full()
         .h_full()
+        // Up and Down move through the search and the sections, so the list here is not a
+        // `rail_list`, which keeps the arrows to its own rows.
+        .arrow_nav(Nav::Vertical)
         .child(
             el().w_full()
                 .pad_xy(space::SM, tk.block)
                 .child(search(app, cx).w_full()),
         )
-        .child(ui::rail_list(
-            cx,
-            "settings-nav-list",
-            cx.text("settings.settings_sections"),
-            rows,
-        ))
+        .child(
+            el().key("settings-nav-list")
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .min_h(0.0)
+                .fade_scroll_y(cx, "settings-nav-list-scroll", ui::Surface::Rail)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::XXS)
+                        .pad_xy(space::SM, space::XS)
+                        .role(Role::List)
+                        .label(cx.text("settings.settings_sections"))
+                        .children(rows.into_iter().map(|r| r.build(cx))),
+                ),
+        )
 }
 
 /// [`shown_in`] over the counts the nav was given.

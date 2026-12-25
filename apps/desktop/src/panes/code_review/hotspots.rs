@@ -212,7 +212,70 @@ pub(super) fn shown_hotspots(st: &State) -> (Vec<&domain::SecurityHotspot>, &'st
     (items, source)
 }
 
-pub(super) fn hotspots_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The header's tools: the list shown, its category filter, its count and the scan.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let t = cx.theme();
+    let st = &app.code_review;
+    let labels = ["Hotspots", "Annotations"];
+    let list_tabs = ui::segmented("code-review-hs-view", "List", labels)
+        .chrome()
+        .selected(Some(match st.finding_list {
+            FindingList::Hotspots => 0,
+            FindingList::Annotations => 1,
+        }))
+        .on_select(|s: &mut App, _, idx| {
+            s.code_review.finding_list = if idx == 1 {
+                FindingList::Annotations
+            } else {
+                FindingList::Hotspots
+            };
+            s.code_review.finding_list_open = false;
+        })
+        .build(cx);
+    let mut tools = tools.control(
+        list_tabs,
+        crate::panes::intercept::table::segmented_w(t, &labels),
+    );
+    match st.finding_list {
+        FindingList::Hotspots => {
+            let (items, source) = shown_hotspots(st);
+            if !items.is_empty() {
+                tools = tools.count(format!(
+                    "{} {source}",
+                    shown_caption(items.len(), MAX_HOTSPOT_ROWS)
+                ));
+            }
+            tools = tools.filter(
+                "code-review-hs-filter",
+                usize::from(st.hotspot_category_filter.is_some()),
+                |s: &mut App, on| {
+                    s.code_review.filters_open = on;
+                    s.code_review.category_open = false;
+                },
+                st.filters_open.then(|| category_panel(app, cx)),
+            );
+        }
+        FindingList::Annotations => {
+            if !st.annotations.is_empty() {
+                tools = tools.count(format!("{} saved", st.annotations.len()));
+            }
+        }
+    }
+    let scanning = st.hotspot_scanning;
+    tools.primary(
+        "code-review-scan-hotspots",
+        if scanning { "Scanning…" } else { "Scan" },
+        Some(Builtin::Play),
+        scanning,
+        |s: &mut App, _| scan_repo_hotspots_action(s),
+    )
+}
+
+fn category_panel(app: &App, cx: &Cx) -> El<App> {
     let st = &app.code_review;
     let selected = st
         .hotspot_category_filter
@@ -230,18 +293,19 @@ pub(super) fn hotspots_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
                 .and_then(|i| ALL_HOTSPOT_CATEGORIES.get(i).copied());
         })
         .build(cx);
-    let (items, source) = shown_hotspots(st);
-    let caption = match st.finding_list {
-        FindingList::Hotspots => {
-            format!("{} {source}", shown_caption(items.len(), MAX_HOTSPOT_ROWS))
-        }
-        FindingList::Annotations => format!("{} saved", st.annotations.len()),
-    };
-    let caption_w = ui::text_w(Tokens::of(cx.theme()).text.caption.size, &caption);
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(category, 200.0))
-        .end(Item::new(ui::text::caption(cx.theme(), caption), caption_w))
-        .build(app, cx)
+    ui::popover_panel("code-review-hs-panel", "code-review-hs-filter", "Filter")
+        .width(300.0)
+        .child(ui::form::field(
+            cx,
+            "code-review-hs-category-field",
+            "Category",
+            category.w_full(),
+        ))
+        .on_reset(st.hotspot_category_filter.is_some(), |s: &mut App, _| {
+            s.code_review.hotspot_category_filter = None;
+        })
+        .on_close(|s: &mut App, _| s.code_review.filters_open = false)
+        .build(cx)
 }
 
 pub(super) const HOTSPOT_COLS: [grid::Col<'static>; 4] = [
@@ -257,36 +321,15 @@ pub(super) const ANNOTATION_COLS: [grid::Col<'static>; 3] = [
     grid::Col::fill("Location", 120.0),
 ];
 
-pub(super) fn view_hotspots(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub(super) fn view_hotspots(app: &App, cx: &Cx, _size: Size) -> El<App> {
     let st = &app.code_review;
-    let list_tabs = ui::segmented("code-review-hs-view", "List", ["Hotspots", "Annotations"])
-        .selected(Some(match st.finding_list {
-            FindingList::Hotspots => 0,
-            FindingList::Annotations => 1,
-        }))
-        .on_select(|s: &mut App, _, idx| {
-            s.code_review.finding_list = if idx == 1 {
-                FindingList::Annotations
-            } else {
-                FindingList::Hotspots
-            };
-            s.code_review.finding_list_open = false;
-        })
-        .fold(size, st.finding_list_open, |s, open| {
-            s.code_review.finding_list_open = open;
-        })
-        .build(cx);
     let list_body = match st.finding_list {
         FindingList::Hotspots => hotspot_list(app, cx),
         FindingList::Annotations => annotation_list(app, cx),
     };
-    let list = ui::region(
-        cx,
-        "code-review-hotspots-left",
-        "Findings",
-        vec![list_tabs],
-        list_body,
-    );
+    let list = ui::part("code-review-hotspots-left")
+        .body([list_body])
+        .build(cx.theme());
     let detail = ui::region(
         cx,
         "code-review-ann-pane",

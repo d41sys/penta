@@ -180,15 +180,6 @@ pub(super) fn shown_count(total: usize, cap: usize) -> String {
     }
 }
 
-pub(super) fn status_tone(status: &str) -> Tone {
-    match status.trim().to_ascii_lowercase().as_str() {
-        "resolved" => Tone::Success,
-        "contained" => Tone::Accent,
-        "investigating" => Tone::Warning,
-        _ => Tone::Danger,
-    }
-}
-
 pub(super) fn open_incidents_panel(act: &mut Act) {
     act.open_panel(
         "protect-blue-incidents",
@@ -239,70 +230,10 @@ pub(super) fn create_incident(s: &mut App) {
     s.toast(Tone::Success, "Incident added to the triage queue.");
 }
 
-pub(super) fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
-    let t = cx.theme();
-    let st = &app.protect;
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-
-    let search_w = if size == Size::Compact { 150.0 } else { 220.0 };
-    let mut bar = ui::toolbar("protect-blue-toolbar", pane_w).start(Item::new(
-        ui::field(
-            cx,
-            "protect-blue-search",
-            "Search incidents or IOCs",
-            st.incident_search.clone(),
-        )
-        .placeholder(if size == Size::Compact {
-            "Search incidents"
-        } else {
-            "Search incidents or IOCs"
-        })
-        .on_change(|s: &mut App, _, v| s.protect.incident_search = v)
-        .build(cx)
-        .w(search_w),
-        search_w,
-    ));
-    let sev_chip = |key: String, words: &'static str, sev: Option<&'static str>, priority: u8| {
-        let on = match sev {
-            None => st.incident_filter_sev.is_none(),
-            Some(v) => st
-                .incident_filter_sev
-                .as_deref()
-                .is_some_and(|x| x.eq_ignore_ascii_case(v)),
-        };
-        let set = move |s: &mut App| s.protect.incident_filter_sev = sev.map(str::to_string);
-        let item = Item::new(
-            filter_chip(cx, &key, words, on, set),
-            filter_chip_w(cx, words),
-        );
-        if on || sev.is_none() {
-            item
-        } else {
-            item.fold(
-                priority,
-                MenuOption::new(words).on_press(move |s: &mut App, _| set(s)),
-            )
-        }
-    };
-    bar = bar.start(sev_chip("protect-blue-sev-all".to_string(), "All", None, 0));
-    for (at, sev) in SEVERITY_LABELS.into_iter().enumerate() {
-        let priority = u8::try_from(SEVERITY_LABELS.len() - at).unwrap_or(1);
-        bar = bar.start(sev_chip(
-            format!("protect-blue-sev-{sev}"),
-            sev,
-            Some(sev),
-            priority,
-        ));
-    }
-    let bar = bar
-        .more(
-            MenuOption::new("Import incidents JSON…").on_press(|_s, act| open_incidents_panel(act)),
-        )
-        .build(app, cx);
-
+/// The incidents the search and the severity filter let through.
+fn visible_incidents(st: &State) -> Vec<&BlueIncident> {
     let needle = st.incident_search.trim().to_ascii_lowercase();
-    let visible: Vec<&BlueIncident> = st
-        .incidents
+    st.incidents
         .iter()
         .filter(|i| {
             let sev_ok = st
@@ -315,136 +246,208 @@ pub(super) fn view_blue_incidents(app: &App, cx: &Cx, size: Size, pane_w: f32) -
                 || i.id.to_ascii_lowercase().contains(&needle);
             sev_ok && text_ok
         })
-        .collect();
+        .collect()
+}
+
+/// Search, the severity filter, the count, import, and New incident.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.protect;
+    if !st.incidents.is_empty() {
+        let panel = (st.open == Some(OpenMenu::IncidentFilter)).then(|| {
+            let tk = Tokens::of(cx.theme());
+            let chips = std::iter::once(None)
+                .chain(SEVERITY_LABELS.into_iter().map(Some))
+                .map(|sev: Option<&'static str>| {
+                    let words = sev.unwrap_or("All");
+                    let on = match sev {
+                        None => st.incident_filter_sev.is_none(),
+                        Some(v) => st
+                            .incident_filter_sev
+                            .as_deref()
+                            .is_some_and(|x| x.eq_ignore_ascii_case(v)),
+                    };
+                    let key = sev.map_or_else(
+                        || "protect-blue-sev-all".to_string(),
+                        |v| format!("protect-blue-sev-{v}"),
+                    );
+                    filter_chip(cx, &key, words, on, move |s| {
+                        s.protect.incident_filter_sev = sev.map(str::to_string);
+                    })
+                });
+            ui::popover_panel(
+                "protect-blue-filter-panel",
+                "protect-blue-filter",
+                "Severity",
+            )
+            .width(320.0)
+            .child(weft::wrap_row().w_full().gap(tk.gap).children(chips))
+            .on_reset(st.incident_filter_sev.is_some(), |s: &mut App, _| {
+                s.protect.incident_filter_sev = None
+            })
+            .on_close(|s: &mut App, _| s.protect.open = None)
+            .build(cx)
+        });
+        tools = tools
+            .search(
+                "protect-blue-search",
+                "Search incidents or IOCs",
+                &st.incident_search,
+                |s: &mut App, v| s.protect.incident_search = v,
+            )
+            .count(ui::count_label(
+                visible_incidents(st).len(),
+                "incident",
+                "incidents",
+            ))
+            .filter(
+                "protect-blue-filter",
+                usize::from(st.incident_filter_sev.is_some()),
+                |s, open| s.protect.open = open.then_some(OpenMenu::IncidentFilter),
+                panel,
+            );
+    }
+    tools
+        .tool(
+            "protect-blue-import",
+            "Import incidents JSON",
+            Builtin::Upload,
+            false,
+            |_s, act| open_incidents_panel(act),
+        )
+        .primary(
+            "protect-blue-new",
+            "New incident",
+            Some(Builtin::Plus),
+            false,
+            |s, _| s.protect.inc_creating = true,
+        )
+}
+
+pub(super) fn view_blue_incidents(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let st = &app.protect;
+    let notice = st
+        .incidents_error
+        .as_ref()
+        .map(|err| incidents_error_notice(cx, err));
+    let page = |body: El<App>| {
+        col()
+            .key("protect-blue-body")
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .children(notice)
+            .child(body)
+            .children(dialogs(app, cx))
+    };
+
+    // With nothing to list: the new form alone, else the one scene.
+    if st.incidents.is_empty() {
+        return page(if st.inc_creating {
+            view_new_incident(app, cx)
+        } else {
+            ui::empty_state(
+                cx,
+                "protect-blue-empty",
+                "No incidents yet",
+                Some("New incident adds one; Import reads a saved Blue monitor file."),
+                Some(
+                    ui::button(cx, "protect-blue-new-empty", "New incident", Kind::Quiet)
+                        .icon(Builtin::Plus)
+                        .on_press(|s: &mut App, _| s.protect.inc_creating = true)
+                        .build(cx),
+                ),
+            )
+            .grow(1.0)
+            .h(0.0)
+        });
+    }
+
+    let visible = visible_incidents(st);
     let selected = st
         .selected_incident_id
         .as_deref()
         .and_then(|id| visible.iter().copied().find(|i| i.id == id))
         .or_else(|| visible.first().copied());
 
-    let split = ui::split(
+    let (width, body_h) = app.body_box(cx, Pane::Protect);
+    let split = ui::master_detail(
         "protect-blue-split",
         "Drag to resize",
         &st.splits.get("protect-blue-split"),
-        app.body_span(cx, Pane::Protect),
-    )
-    .master(size);
-    let layout = split.layout();
-    let list_w = layout.first.0;
-    let detail_size = Size::of(layout.second.0);
-    let cols = [
-        Col::fill("Incident", 120.0),
-        Col::text("Severity", 80.0).drops(1),
-        Col::text("Status", 104.0),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(list_w);
-    let rows: Vec<El<App>> = visible
-        .iter()
-        .map(|inc| {
-            let chosen = !st.inc_creating && selected.is_some_and(|s| s.id == inc.id);
-            let iid = inc.id.clone();
-            table
-                .row(
-                    chosen,
-                    [
-                        Some(
-                            grid::words(&ink, inc.title.as_str(), ink.strong)
-                                .tooltip(inc.id.clone()),
-                        ),
-                        Some(grid::words(
-                            &ink,
-                            inc.severity.clone(),
-                            ui::tool::tone_ink(t, ui::tool::severity_tone(&inc.severity)),
-                        )),
-                        Some(grid::words(
-                            &ink,
-                            inc.status.clone(),
-                            ui::tool::tone_ink(t, status_tone(&inc.status)),
-                        )),
-                    ],
-                )
-                .key(format!("protect-blue-item-{}", inc.id))
-                .label(inc.title.clone())
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App| {
-                    s.protect.selected_incident_id = Some(iid.clone());
-                    s.protect.inc_creating = false;
-                })
-        })
-        .collect();
-    let list = if visible.is_empty() {
+        (width, body_h),
+    );
+    let detail_size = Size::of(split.layout().second.0);
+    let rows = visible.iter().map(|inc| {
+        let chosen = !st.inc_creating && selected.is_some_and(|s| s.id == inc.id);
+        let iid = inc.id.clone();
+        ui::rail_row(format!("protect-blue-item-{}", inc.id), inc.title.clone())
+            .detail(inc.status.clone())
+            .trail(
+                ui::text::label(t, inc.severity.clone())
+                    .color(ui::tool::tone_ink(
+                        t,
+                        ui::tool::severity_tone(&inc.severity),
+                    ))
+                    .shrink(0.0),
+            )
+            .selected(chosen)
+            .on_press(move |s: &mut App, _| {
+                s.protect.selected_incident_id = Some(iid.clone());
+                s.protect.inc_creating = false;
+            })
+    });
+    let list: El<App> = if visible.is_empty() {
         ui::empty_state(
             cx,
             "protect-blue-empty",
-            if st.incidents.is_empty() {
-                "No incidents yet"
-            } else {
-                "No incidents match"
-            },
-            Some("New incident adds one; Import reads a saved Blue monitor file."),
-            Some(
-                ui::button(cx, "protect-blue-new-empty", "New incident", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|s: &mut App, _| s.protect.inc_creating = true)
-                    .build(cx),
-            ),
+            "No incidents match",
+            Some("Clear the search and the filter to list every incident."),
+            None,
         )
     } else {
-        table.body(
-            cx,
-            "protect-blue-table",
-            "protect-blue-list",
-            rows,
-            Some(ui::count_label(visible.len(), "incident", "incidents")),
-        )
+        ui::rail_list(cx, "protect-blue-table", "Incidents", rows)
     };
-    let master = ui::part("protect-blue-left")
-        .bar(table.strip(t, "protect-blue-left-strip"))
-        .body([list])
-        .build(t);
+    let master = col()
+        .key("protect-blue-left")
+        .w_full()
+        .h_full()
+        .child(list);
 
-    let (detail_title, detail_body) = if st.inc_creating {
-        ("New incident", view_new_incident(app, cx))
+    let detail = if st.inc_creating {
+        ui::part("protect-blue-detail-part")
+            .title("New incident")
+            .body([view_new_incident(app, cx)])
+            .build(t)
     } else {
         match selected {
-            Some(inc) => ("Incident", view_incident_detail(app, cx, detail_size, inc)),
-            None => (
-                "Incident",
-                ui::empty_state(
-                    cx,
-                    "protect-blue-detail-empty",
-                    "No incident chosen",
-                    Some("Choose an incident to triage it."),
-                    None,
-                ),
+            Some(inc) => ui::part("protect-blue-detail-part")
+                .title("Incident")
+                .body([view_incident_detail(app, cx, detail_size, inc)])
+                .build(t),
+            None => ui::empty_state(
+                cx,
+                "protect-blue-detail-empty",
+                "No incident chosen",
+                Some("Choose an incident to triage it."),
+                None,
             ),
         }
     };
-    let detail = ui::part("protect-blue-detail-part")
-        .title(detail_title)
-        .body([detail_body])
-        .build(t);
 
-    col()
-        .key("protect-blue-body")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(bar)
-        .children(
-            st.incidents_error
-                .as_ref()
-                .map(|err| incidents_error_notice(cx, err)),
-        )
-        .child(
-            split
-                .build(cx, master, detail, |s| {
-                    s.protect.splits.at("protect-blue-split")
-                })
-                .grow(1.0)
-                .h(0.0),
-        )
-        .children(dialogs(app, cx))
+    page(
+        split
+            .build(cx, master, detail.grow(1.0).h(0.0), |s| {
+                s.protect.splits.at("protect-blue-split")
+            })
+            .w_full()
+            .grow(1.0)
+            .h(0.0),
+    )
 }
 
 /// The confirmations the section has open: giving up the saved list that could not be read,
@@ -536,7 +539,11 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
-    let rows = [
+    let width = app.body_box(cx, Pane::Protect).0;
+    let inner = width.min(form::COLUMN_W) - 4.0 * tk.inset;
+    let fields = vec![
+        (
+        form::Width::Full,
         form::field(
             cx,
             "protect-blue-new-title-field",
@@ -550,8 +557,11 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
             .placeholder("Credential use from an unknown host")
             .on_change(|s: &mut App, _, v| s.protect.new_inc_title = v)
             .build(cx)
-            .w(260.0),
+            .w_full(),
         ),
+        ),
+        (
+        form::Width::Short,
         form::field(
             cx,
             "protect-blue-new-sev-field",
@@ -567,8 +577,12 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
                     s.protect.new_inc_sev_idx = idx;
                     s.protect.open = None;
                 })
-                .build(cx),
+                .build(cx)
+            .w_full(),
         ),
+        ),
+        (
+        form::Width::Short,
         form::field(
             cx,
             "protect-blue-new-status-field",
@@ -582,8 +596,12 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
                     s.protect.new_inc_status_idx = idx;
                     s.protect.open = None;
                 })
-                .build(cx),
+                .build(cx)
+            .w_full(),
         ),
+        ),
+        (
+        form::Width::Medium,
         form::field(
             cx,
             "protect-blue-new-iocs-field",
@@ -597,8 +615,11 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
             .placeholder("203.0.113.7")
             .on_change(|s: &mut App, _, v| s.protect.new_inc_iocs = v)
             .build(cx)
-            .w(260.0),
+            .w_full(),
         ),
+        ),
+        (
+        form::Width::Full,
         form::field(
             cx,
             "protect-blue-new-notes-field",
@@ -610,9 +631,12 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
             )
             .placeholder("What was done to contain it…")
             .on_change(|s: &mut App, _, v| s.protect.new_inc_notes = v)
-            .build(cx),
+            .build(cx)
+            .w_full(),
         ),
-        row()
+        ),
+    ];
+    let buttons = row()
             .key("protect-blue-new-actions")
             .w_full()
             .gap(tk.gap)
@@ -633,8 +657,7 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
                         },
                     )
                     .build(cx)
-            }),
-    ];
+            });
     col()
         .key("protect-blue-new-form")
         .w_full()
@@ -642,9 +665,13 @@ pub(super) fn view_new_incident(app: &App, cx: &Cx) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "protect-blue-new-scroll", ui::Surface::Island)
         .pad_xy(tk.inset, tk.inset)
-        .gap(tk.gap)
-        .child(ui::text::title(t, "New incident"))
-        .children(rows)
+        .child(form::group(
+            cx,
+            "protect-blue-new",
+            "Incident",
+            None,
+            [form::grid(cx, inner, fields), buttons],
+        ))
 }
 
 pub(super) fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueIncident) -> El<App> {
@@ -855,12 +882,12 @@ pub(super) fn view_incident_detail(app: &App, cx: &Cx, size: Size, inc: &BlueInc
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
         .child(head)
-        .child(form::section(
+        .child(form::group(
             cx,
             "protect-blue-triage",
             "Triage",
             None,
-            triage,
+            [form::rows(cx, "protect-blue-triage-rows", triage)],
         ))
         .child(form::section(
             cx,

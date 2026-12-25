@@ -1,6 +1,6 @@
 //! What a plugin may do on this computer, from its manifest, in plain words: the hosts it
-//! reaches, the folders it uses, the programs it starts and the secrets it is given. The Installed
-//! and Available lists show it as badges, the detail part as the full list, and the install
+//! reaches, the folders it uses, the programs it starts and the secrets it is given. The detail
+//! part shows it as the full list, and the install
 //! confirmation names every line before anything is written.
 
 use plugins::{IngestTarget, PluginManifest};
@@ -40,23 +40,6 @@ pub(super) struct Permission {
     /// It names a web address that cannot be read, so it cannot be worded: the line shows the
     /// address as written and the plugin cannot be installed from this dialog.
     pub unreadable: bool,
-}
-
-/// A permission summarised for a list row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Badge {
-    pub label: &'static str,
-    pub wide: bool,
-}
-
-impl Badge {
-    pub fn tone(&self) -> Tone {
-        if self.wide {
-            Tone::Warning
-        } else {
-            Tone::Neutral
-        }
-    }
 }
 
 /// The host of `url` as the network reads it (with its port when it is not the scheme's
@@ -421,26 +404,6 @@ pub(super) fn of(m: &PluginManifest) -> Vec<Permission> {
 /// Actions whose fixed arguments the summary lists one by one.
 const MAX_ACTION_LINES: usize = 5;
 
-/// One badge per kind of access, in the order of [`Area`]; `None` when the list is empty.
-pub(super) fn badges(perms: &[Permission]) -> Vec<Badge> {
-    let mut out: Vec<Badge> = Vec::new();
-    for p in perms {
-        match out.iter_mut().find(|b| b.label == p.area.label()) {
-            Some(b) => b.wide |= p.wide,
-            None => out.push(Badge {
-                label: p.area.label(),
-                wide: p.wide,
-            }),
-        }
-    }
-    out.sort_by_key(|b| {
-        [Area::Network, Area::Files, Area::Shell, Area::Secrets]
-            .iter()
-            .position(|a| a.label() == b.label)
-    });
-    out
-}
-
 /// What `new` asks for that `old` did not.
 pub(super) fn added(old: &[Permission], new: &[Permission]) -> Vec<Permission> {
     new.iter()
@@ -533,15 +496,6 @@ mod tests {
         );
         assert!(more.iter().all(|p| p.wide));
         assert!(added(&new, &new).is_empty());
-    }
-
-    #[test]
-    fn badges_say_each_kind_of_access_once_and_warn_for_the_wide_ones() {
-        let b = badges(&of(&manifest("direct", "workspace_ro")));
-        assert_eq!(
-            b.iter().map(|b| (b.label, b.wide)).collect::<Vec<_>>(),
-            [("Network", true), ("Files", false), ("Shell", true)]
-        );
     }
 
     #[test]

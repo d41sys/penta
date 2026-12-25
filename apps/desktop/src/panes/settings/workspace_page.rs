@@ -1462,7 +1462,7 @@ pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row<App> {
     Row::stacked(
         cx,
         "settings-row-workspace-socks5",
-        cx.text("settings.workspace_page.socks5_proxy"),
+        cx.text("settings.workspace_page.socks5_listener"),
         cx.text("settings.workspace_page.socks5_proxy_on_127_0"),
         body,
     )

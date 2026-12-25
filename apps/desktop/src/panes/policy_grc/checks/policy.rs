@@ -2,6 +2,84 @@
 
 use super::*;
 
+/// The audit's header tools: the findings' search and domain, the samples and Audit.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.policy_grc.checks;
+    if st
+        .policy_report
+        .as_ref()
+        .is_some_and(|r| !r.findings.is_empty())
+    {
+        tools = tools
+            .search(
+                "policy-grc-findings-search",
+                "Filter findings",
+                &st.findings_query,
+                |s: &mut App, v| {
+                    s.policy_grc.checks.findings_query = v;
+                    s.policy_grc.checks.policy_sel = 0;
+                },
+            )
+            .filter(
+                "policy-grc-domain",
+                usize::from(st.domain_filter != DomainFilter::All),
+                |s: &mut App, on| {
+                    s.policy_grc.filters_open = on;
+                    s.policy_grc.checks.domain_filter_open = false;
+                },
+                app.policy_grc.filters_open.then(|| domain_panel(app, cx)),
+            );
+    }
+    tools
+        .more(
+            MenuOption::new("Load demo data, vulnerable")
+                .on_press(|s: &mut App, _| load_policy_samples(s, false)),
+        )
+        .more(
+            MenuOption::new("Load demo data, hardened")
+                .on_press(|s: &mut App, _| load_policy_samples(s, true)),
+        )
+        .primary(
+            "policy-grc-audit-run",
+            "Audit",
+            Some(Builtin::Play),
+            false,
+            |s: &mut App, _| run_policy_sspm_action(s, true),
+        )
+}
+
+fn domain_panel(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.policy_grc.checks;
+    let select = ui::select("policy-grc-domain-filter", "Domain")
+        .options(DOMAIN_FILTER_LABELS)
+        .selected(Some(st.domain_filter.index()))
+        .open(st.domain_filter_open)
+        .on_open(|s: &mut App, open| s.policy_grc.checks.domain_filter_open = open)
+        .on_choose(|s, idx| {
+            s.policy_grc.checks.domain_filter = DomainFilter::from_index(idx);
+            s.policy_grc.checks.policy_sel = 0;
+        })
+        .build(cx);
+    ui::popover_panel("policy-grc-domain-panel", "policy-grc-domain", "Filter")
+        .width(300.0)
+        .child(ui::form::field(
+            cx,
+            "policy-grc-domain-field",
+            "Domain",
+            select.w_full(),
+        ))
+        .on_reset(st.domain_filter != DomainFilter::All, |s: &mut App, _| {
+            s.policy_grc.checks.domain_filter = DomainFilter::All;
+            s.policy_grc.checks.policy_sel = 0;
+        })
+        .on_close(|s: &mut App, _| s.policy_grc.filters_open = false)
+        .build(cx)
+}
+
 pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ink = grid::Ink::of(cx.theme());
     let t = cx.theme();
@@ -17,23 +95,14 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         })
         .max_w(180.0)
         .build(cx);
-    let bar = ui::toolbar("policy-grc-policy-bar", st.splits.input_w(width))
-        .start(Item::new(
-            kind_select,
-            select_w(t, &POLICY_INPUT_LABELS, 180.0),
-        ))
-        .end(run_item(cx, "policy-grc-audit-run", "Audit", false, |s| {
-            run_policy_sspm_action(s, true);
-        }))
-        .more(
-            MenuOption::new("Load demo data, vulnerable")
-                .on_press(|s: &mut App, _| load_policy_samples(s, false)),
-        )
-        .more(
-            MenuOption::new("Load demo data, hardened")
-                .on_press(|s: &mut App, _| load_policy_samples(s, true)),
-        )
-        .build(app, cx);
+    let bar = ui::part::title_strip(
+        t,
+        "policy-grc-policy-bar",
+        Some("Input"),
+        None,
+        None,
+        [kind_select],
+    );
 
     let (editor_key, editor_label, editor_value, editor_lang) = match st.policy_input_kind {
         PolicyInputKind::OpaRego => (
@@ -181,46 +250,6 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                     None,
                 ));
             } else {
-                let domain_select = ui::select("policy-grc-domain-filter", "Domain")
-                    .options(DOMAIN_FILTER_LABELS)
-                    .selected(Some(st.domain_filter.index()))
-                    .open(st.domain_filter_open)
-                    .on_open(|s: &mut App, open| s.policy_grc.checks.domain_filter_open = open)
-                    .on_choose(|s, idx| {
-                        s.policy_grc.checks.domain_filter = DomainFilter::from_index(idx);
-                        s.policy_grc.checks.policy_sel = 0;
-                    })
-                    .max_w(160.0)
-                    .build(cx);
-                let search_w = (rw
-                    - 2.0 * Tokens::of(t).inset
-                    - select_w(t, &DOMAIN_FILTER_LABELS, 160.0)
-                    - Tokens::of(t).gap)
-                    .clamp(160.0, 360.0);
-                scroll = scroll.child(
-                    ui::toolbar("policy-grc-filter-bar", rw)
-                        .start(Item::new(
-                            ui::field(
-                                cx,
-                                "policy-grc-findings-search",
-                                "Filter by control, framework or resource",
-                                st.findings_query.clone(),
-                            )
-                            .placeholder("Filter by control, framework or resource")
-                            .on_change(|s: &mut App, _, v| {
-                                s.policy_grc.checks.findings_query = v;
-                                s.policy_grc.checks.policy_sel = 0;
-                            })
-                            .build(cx)
-                            .w(search_w),
-                            search_w,
-                        ))
-                        .end(Item::new(
-                            domain_select,
-                            select_w(t, &DOMAIN_FILTER_LABELS, 160.0),
-                        ))
-                        .build(app, cx),
-                );
                 let filtered =
                     filter_policy_findings(&report.findings, st.domain_filter, &st.findings_query);
                 if filtered.is_empty() {

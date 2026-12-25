@@ -881,20 +881,26 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
 
 // ---- The tab ------------------------------------------------------------------------------
 
+/// The header's tools: New request, once there are requests (the empty page holds its own).
+pub(super) fn header_tools(app: &App, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
+    if app.privacy.saved.requests.is_empty() {
+        return tools;
+    }
+    tools.primary(
+        "privacy-req-new",
+        "New request",
+        Some(Builtin::Plus),
+        false,
+        |app: &mut App, _| app.privacy.requests.draft = Some(Draft::default()),
+    )
+}
+
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.privacy;
     let width = app.pane_width(cx, Pane::Privacy);
-    let t = cx.theme();
-    let new = ui::button(cx, "privacy-req-new", "New request", Btn::Primary)
-        .icon(Builtin::Plus)
-        .on_press(|app: &mut App, _| app.privacy.requests.draft = Some(Draft::default()))
-        .build(cx);
-    let bar = ui::toolbar("privacy-req-bar", width)
-        .start(ui::Item::new(new, ui::control_w(t, "New request", true)))
-        .build(app, cx);
-    let mut out = col().key("privacy-req-root").w_full().h_full().child(bar);
+    let mut out = col().key("privacy-req-root").w_full().h_full();
     if st.demo {
-        out = out.child(super::demo_banner(cx));
+        out = out.child(super::demo_line(cx));
     }
     if st.saved.requests.is_empty() {
         let action = ui::button_row("privacy-req-actions-empty")
@@ -923,7 +929,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             "privacy-req-split",
             "Resize the requests and the chosen request",
             &st.requests.split,
-            (width, app.below_toolbar(cx, Pane::Privacy)),
+            (width, app.body_box(cx, Pane::Privacy).1),
         )
         .over(0.4)
         .build(cx, table, detail(app, cx, width, r), |s| {

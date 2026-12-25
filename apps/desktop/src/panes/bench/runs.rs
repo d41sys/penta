@@ -452,6 +452,7 @@ fn detail_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                         cells,
                         choose: choose_case_row,
                         under_strip: None,
+                        inset_end: true,
                     },
                 )),
         );

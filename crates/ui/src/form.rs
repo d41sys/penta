@@ -240,14 +240,10 @@ pub fn grid_rows(width: f32, gap: f32, cells: &[Width]) -> Vec<Vec<f32>> {
             used = 0;
         }
         used += span;
+        // A whole line takes the px the floored unit leaves; a shorter one leaves its room
+        // empty, so the columns of one line stand under those of the next.
         if let Some(line) = lines.last_mut() {
-            line.push(span_w(span));
-        }
-    }
-    for line in &mut lines {
-        let taken: f32 = line.iter().sum::<f32>() + gap * line.len().saturating_sub(1) as f32;
-        if let Some(last) = line.last_mut() {
-            *last += (width - taken).max(0.0);
+            line.push(if span == columns { width } else { span_w(span) });
         }
     }
     lines
@@ -350,7 +346,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_field_of_a_grid_is_narrower_than_its_class_and_full_lines_end_together() {
+    fn no_field_of_a_grid_is_narrower_than_its_class_and_lines_share_their_columns() {
         use Width::{Full, Medium, Short};
         let cells = [Short, Short, Medium, Full, Medium, Short];
         let gap = 8.0;
@@ -364,11 +360,12 @@ mod tests {
             }
             for line in &lines {
                 let end = line.iter().sum::<f32>() + gap * (line.len() - 1) as f32;
-                assert!(
-                    (end - width).abs() < 0.5,
-                    "{line:?} ends at {end} of {width}"
-                );
+                assert!(end <= width + 0.5, "{line:?} ends at {end} of {width}");
             }
+            // A short field is as wide on a full line as on a line it has to itself, and a
+            // whole line reaches the edge.
+            assert!((widths[0] - widths[cells.len() - 1]).abs() < 0.5);
+            assert!((widths[3] - width).abs() < 0.5);
         }
     }
 }

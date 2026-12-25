@@ -117,6 +117,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- The PDF, Markdown, HTML and attestation reports name a finding's state and status as the Findings pane does ("Not exploitable", "New"), and fix advice no longer shows stray backticks in the pane, the PDF or the HTML report. JSON, CSV and SARIF keep their stored values.
 - Decoder: a failed step is said at the output; a Smart decode that finds nothing keeps your steps.
 - `penta export-openapi` no longer lists an endpoint as read-only when its GraphQL mutation follows a comment that ends in a lone carriage return.
 - **PDF reports show Vietnamese and other text.** Characters outside Latin-1 were written as `?`. The report now embeds its fonts and draws Latin with Vietnamese (composed or decomposed), Greek and Cyrillic; a character the fonts lack, such as CJK, Arabic or emoji, is a box that still copies and searches as itself. The preview and Copy give the report's text.

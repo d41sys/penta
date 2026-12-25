@@ -3,6 +3,7 @@
 //! the bar of its actions.
 
 use agent::OwaspTop10;
+use domain::triage_label;
 use domain::{FindingLane, SlaPolicy, lookup_living_remediation};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, row, wrap_row};
@@ -10,12 +11,11 @@ use weft::{Align, Builtin, Cx, El, row, wrap_row};
 use super::due_words;
 use super::issues::move_items;
 use super::model::{
-    SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, triage_label,
-    verdict_words,
+    SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, verdict_words,
 };
 use super::{
-    IssueRow, OpenMenu, delete_issues, edit, evidence, lane_label, lane_tone, now_ms,
-    retest_selected, screenshots, verdict_tone,
+    IssueRow, OpenMenu, delete_issues, edit, evidence, lane_tone, now_ms, retest_selected,
+    screenshots, verdict_tone,
 };
 use crate::App;
 use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
@@ -193,7 +193,7 @@ pub(super) fn meta(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
                     SEVERITIES[severity_bucket(&finding.severity)],
                     ui::tool::severity_tone(&finding.severity),
                 ))
-                .child(ui::tag(cx, lane_label(issue.lane), lane_tone(issue.lane)))
+                .child(ui::tag(cx, issue.lane.label(), lane_tone(issue.lane)))
                 .child(ui::tag(
                     cx,
                     triage_label(&issue.triage_state),
@@ -349,7 +349,7 @@ fn reproduction(cx: &Cx, issue: &IssueRow) -> El<App> {
 
 fn remediation(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
-    let rem = lookup_living_remediation(&issue.finding.vuln_class);
+    let rem = lookup_living_remediation(&issue.finding.vuln_class).plain();
     let mut body = vec![role::body(t, rem.remediation)];
     if !rem.verification_step.trim().is_empty() {
         body.push(
@@ -417,7 +417,7 @@ fn details(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
         "findings-sec-details",
         "Details",
         Vec::new(),
-        [fact(t, "State", lane_label(issue.lane).to_string(), false)]
+        [fact(t, "State", issue.lane.label().to_string(), false)]
             .into_iter()
             .chain(lifecycle)
             .chain(

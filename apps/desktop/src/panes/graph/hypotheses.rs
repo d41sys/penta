@@ -182,7 +182,7 @@ fn chosen(cx: &Cx, h: &HypothesisRecord, typed: &str, busy: bool) -> El<App> {
     .build(cx);
     let said = note(h);
     let mut body = vec![
-        role::body_strong(t, h.hypothesis.clone()).min_w(0.0),
+        role::title(t, h.hypothesis.clone()).min_w(0.0),
         role::label(t, h.direction.clone()).color(t.colors.text_muted),
     ];
     if !said.is_empty() {
@@ -200,5 +200,5 @@ fn chosen(cx: &Cx, h: &HypothesisRecord, typed: &str, busy: bool) -> El<App> {
         reason,
     ));
     body.push(row().w_full().child(el().grow(1.0)).child(toggle));
-    form::group(cx, "graph-hyp-detail", "Hypothesis", None, body)
+    form::group(cx, "graph-hyp-detail", "", None, body)
 }

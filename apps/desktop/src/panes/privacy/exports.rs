@@ -26,7 +26,7 @@ use crate::host::now_ms;
 use crate::panes::Pane;
 use ui::grid::{self as cells, Col, Ink, Table};
 use ui::tool::{region, result_scroll, summary, tone_ink};
-use ui::{self, Held, Item, Kind};
+use ui::{self, Held, Kind};
 
 const W18_WORKFLOW_ID: &str = "privacy-lineage-dsar-audit";
 
@@ -454,7 +454,7 @@ fn preview_text(content: &str) -> (String, Option<usize>) {
     )
 }
 
-fn result(cx: &Cx, width: f32, b: &Built, pack: bool) -> El<App> {
+fn result(app: &App, cx: &Cx, width: f32, b: &Built, pack: bool) -> El<App> {
     let t = cx.theme();
     let mut scroll = result_scroll(cx, "privacy-export-scroll");
     if let Some(e) = &b.error {
@@ -515,87 +515,47 @@ fn result(cx: &Cx, width: f32, b: &Built, pack: bool) -> El<App> {
             scroll = scroll.child(workflow_table(cx, width, wf));
         }
     }
+    let actions = (b.error.is_none() && !b.empty).then(|| save_actions(app, cx, &b.content));
     region(
         "privacy-export-result",
         t,
-        ui::part::title_strip(t, "privacy-export-strip", Some("Preview"), None, None, []),
+        ui::part::title_strip(
+            t,
+            "privacy-export-strip",
+            Some("Preview"),
+            None,
+            None,
+            actions.into_iter().flatten(),
+        ),
         [scroll],
     )
 }
 
-pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
+/// The header's tools: which export, the samples in More, and Save as report.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let t = cx.theme();
-    let st = &app.privacy;
-    let width = app.pane_width(cx, Pane::Privacy);
-    let which = st.exports.which.min(ALL.len() - 1);
-    let export = ALL[which];
+    let st = &app.privacy.exports;
+    let which = st.which.min(ALL.len() - 1);
     let b = built(app);
-    let pack = matches!(export, Export::Pack(_));
-
     let labels: Vec<String> = ALL.iter().map(|e| e.label()).collect();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let select_w = ui::tool::select_w(t, &label_refs, 300.0);
+    let select_w = ui::tool::select_w(t, &label_refs, 240.0);
     let format = ui::select("privacy-export-format", "Export")
         .options(labels.iter().cloned())
         .selected(Some(which))
-        .open(st.exports.which_open)
+        .open(st.which_open)
         .on_open(|app: &mut App, open| app.privacy.exports.which_open = open)
         .on_choose(choose)
         .max_w(select_w)
+        .chrome()
         .build(cx);
-    let name = ui::field(
-        cx,
-        "privacy-export-name",
-        "File name",
-        st.exports.file_name.clone(),
-    )
-    .placeholder("File name")
-    .on_change(|app: &mut App, _, v| app.privacy.exports.file_name = v)
-    .on_submit(|app: &mut App, _| save(app))
-    .build(cx);
-    let can_save = !b.content.is_empty() && b.error.is_none();
-    let save_button = ui::button(cx, "privacy-export-save", "Save as report", Kind::Primary)
-        .icon(Builtin::Save)
-        .disabled(!can_save)
-        .on_press(|app: &mut App, _| save(app))
-        .build(cx);
-    let copied = b.content.clone();
-    let copy = {
-        let content = b.content.clone();
-        ui::icon_button(cx, "privacy-export-copy", "Copy export", Builtin::Copy)
-            .disabled(!can_save)
-            .on_press(move |app: &mut App, act: &mut Act| {
-                act.copy(content.clone());
-                app.toast(Tone::Success, "Copied the masked export.");
-            })
-            .build(cx)
-    };
-    let mut bar = ui::toolbar("privacy-export-bar", width)
-        .start(Item::new(format, select_w))
-        .start(Item::fill(name, 140.0))
-        .end(
-            Item::new(copy, ui::Tokens::of(t).control_h).fold(
-                1,
-                MenuOption::new("Copy export")
-                    .icon(Builtin::Copy)
-                    .disabled(!can_save)
-                    .on_press(move |app: &mut App, act: &mut Act| {
-                        act.copy(copied.clone());
-                        app.toast(Tone::Success, "Copied the masked export.");
-                    }),
-            ),
-        )
-        .end(
-            Item::new(save_button, ui::control_w(t, "Save as report", true)).fold(
-                2,
-                MenuOption::new("Save as report")
-                    .icon(Builtin::Save)
-                    .disabled(!can_save)
-                    .on_press(|app: &mut App, _| save(app)),
-            ),
-        );
-    if pack {
-        bar = bar
+    tools = tools.control(format, select_w);
+    if matches!(ALL[which], Export::Pack(_)) {
+        tools = tools
             .more(
                 MenuOption::new("Load demo data").on_press(|app: &mut App, _| {
                     app.privacy.exports.pack = sample_evidence_pack_json(false);
@@ -607,25 +567,63 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
                 ),
             );
     }
-    let mut out = col()
-        .key("privacy-export-root")
-        .w_full()
-        .h_full()
-        .child(bar.build(app, cx));
+    if b.content.is_empty() || b.error.is_some() {
+        return tools;
+    }
+    tools.primary(
+        "privacy-export-save",
+        "Save as report",
+        Some(Builtin::Save),
+        false,
+        |app: &mut App, _| save(app),
+    )
+}
+
+/// The file's name and Copy, in the preview's strip.
+fn save_actions(app: &App, cx: &Cx, content: &str) -> [El<App>; 2] {
+    let name = ui::field(
+        cx,
+        "privacy-export-name",
+        "File name",
+        app.privacy.exports.file_name.clone(),
+    )
+    .placeholder("File name")
+    .on_change(|app: &mut App, _, v| app.privacy.exports.file_name = v)
+    .on_submit(|app: &mut App, _| save(app))
+    .build(cx)
+    .w(240.0);
+    let content = content.to_string();
+    let copy = ui::icon_button(cx, "privacy-export-copy", "Copy export", Builtin::Copy)
+        .on_press(move |app: &mut App, act: &mut Act| {
+            act.copy(content.clone());
+            app.toast(Tone::Success, "Copied the masked export.");
+        })
+        .build(cx);
+    [name, copy]
+}
+
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let st = &app.privacy;
+    let width = app.pane_width(cx, Pane::Privacy);
+    let which = st.exports.which.min(ALL.len() - 1);
+    let b = built(app);
+    let pack = matches!(ALL[which], Export::Pack(_));
+    let mut out = col().key("privacy-export-root").w_full().h_full();
     if st.demo {
-        out = out.child(super::demo_banner(cx));
+        out = out.child(super::demo_line(cx));
     }
     let split = pack.then(|| {
         ui::split(
             "privacy-export-split",
             "Resize the pack and the preview",
             &st.exports.split,
-            (width, app.below_toolbar(cx, Pane::Privacy)),
+            (width, app.body_box(cx, Pane::Privacy).1),
         )
         .list_detail(280.0, 440.0)
     });
     let rw = split.as_ref().map_or(width, |s| s.layout().second.0);
-    let result = result(cx, rw, &b, pack);
+    let result = result(app, cx, rw, &b, pack);
     let body = if let Some(split) = split {
         let input = region(
             "privacy-export-input",

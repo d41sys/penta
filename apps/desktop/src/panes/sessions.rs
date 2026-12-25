@@ -1,8 +1,8 @@
 //! Session rules pane: ordered, workspace-persisted session handling rules applied to
 //! Scanner, Intruder, Repeater and Sequencer requests, persisted through
-//! `proxy::session_rules::{load_session_rules, save_session_rules}`. One toolbar row, then
-//! two parts: the rule list (`rules`) and the chosen rule's editor (`editor`), whose login
-//! macro steps are a list of their own (`steps`) with a panel per step.
+//! `proxy::session_rules::{load_session_rules, save_session_rules}`. The header holds the
+//! tools; under it the rail of rules (`rules`) beside the chosen rule's editor (`editor`), whose
+//! login macro steps are a list of their own (`steps`) with a panel per step.
 
 mod editor;
 mod rules;
@@ -18,12 +18,12 @@ use proxy::session_rules::{
 };
 use proxy::{MAX_AUTH_MACRO_STEPS, TokenExtractor};
 use weft::kit::{MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col, row};
+use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::host::Host;
 use crate::panes::Pane;
-use ui::{self, Item, Kind, Size, Tokens, space};
+use ui::{self, Kind};
 
 static NEXT_RULE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -56,6 +56,7 @@ const ALL_ACTION_KINDS: [ActionKind; 4] = [
 ];
 
 /// Session Rules pane state.
+#[derive(Default)]
 pub struct State {
     rules: Vec<SessionRule>,
     selected_id: Option<String>,
@@ -67,34 +68,15 @@ pub struct State {
     step: Option<(usize, usize)>,
     /// The step panel's token-source select is open.
     extractor_open: bool,
-    /// The table's search text.
+    /// The rail's search text.
     search: String,
-    /// The rule table's share of the body beside (or over) the editor.
+    /// Where the divider between the rail and the editor stands.
     split: ui::SplitState,
     /// Uncommitted status-code input strings keyed by `(rule_id, action_idx)` so typing commas
     /// or spaces is never eaten mid-edit.
     statuses_draft: HashMap<(String, usize), String>,
     /// Uncommitted login-step header text keyed by `(rule_id, action_idx, step_idx)`.
     headers_draft: HashMap<(String, usize, usize), String>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            rules: Vec::new(),
-            selected_id: None,
-            dirty: false,
-            loaded: false,
-            busy: false,
-            last_error: None,
-            step: None,
-            extractor_open: false,
-            search: String::new(),
-            split: ui::SplitState::new(0.4),
-            statuses_draft: HashMap::new(),
-            headers_draft: HashMap::new(),
-        }
-    }
 }
 
 impl State {
@@ -398,6 +380,7 @@ fn reload_rules(app: &mut App) {
                 app.sessions.clear_drafts();
                 app.sessions.close_step();
             }
+            Err(err) if app.sessions.loaded => app.toast(Tone::Danger, err),
             Err(err) => app.sessions.last_error = Some(err),
         }
     });
@@ -428,7 +411,6 @@ fn save_rules(app: &mut App) {
     if let Some(rule) = app.sessions.rules.iter().find(|r| r.validate().is_err()) {
         let (id, name) = (rule.id.clone(), rule.name.clone());
         app.sessions.selected_id = Some(id);
-        app.sessions.last_error = None;
         app.toast(Tone::Warning, format!("\"{name}\" cannot be saved yet."));
         return;
     }
@@ -452,7 +434,6 @@ fn save_rules(app: &mut App) {
                     app.sessions.dirty = false;
                     app.sessions.clear_drafts();
                 }
-                app.sessions.last_error = None;
                 app.toast(
                     Tone::Success,
                     format!(
@@ -461,10 +442,7 @@ fn save_rules(app: &mut App) {
                     ),
                 );
             }
-            Err(err) => {
-                app.sessions.last_error = Some(err.clone());
-                app.toast(Tone::Danger, err);
-            }
+            Err(err) => app.toast(Tone::Danger, err),
         }
     });
 }
@@ -476,7 +454,6 @@ fn add_rule(app: &mut App) {
     app.sessions.rules.push(rule);
     app.sessions.selected_id = Some(id);
     app.sessions.dirty = true;
-    app.sessions.last_error = None;
     app.sessions.close_step();
 }
 
@@ -502,7 +479,6 @@ fn duplicate_rule_at(app: &mut App, idx: usize) {
     app.sessions.rules.insert(insert_at, copy);
     app.sessions.selected_id = Some(id);
     app.sessions.dirty = true;
-    app.sessions.last_error = None;
     app.sessions.close_step();
 }
 
@@ -521,7 +497,6 @@ fn delete_rule_at(app: &mut App, idx: usize) {
         app.sessions.selected_id = next;
     }
     app.sessions.dirty = true;
-    app.sessions.last_error = None;
     app.sessions.clear_drafts();
     app.sessions.close_step();
 }
@@ -651,136 +626,23 @@ pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
 /// The header's sub-tab at `index` was chosen.
 pub fn select_section(_app: &mut App, _index: usize) {}
 
-/// The island header's actions (`panes::header_actions`): Add rule and Reload.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`): search and count over the rules, Reload,
+/// the chosen rule's moves under More, and Save changes. With no rule, only Reload.
+pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
     let s = &app.sessions;
-    vec![
-        ui::chrome_button("sessions-add", "Add rule", Builtin::Plus)
-            .disabled(!s.loaded)
-            .on_press(|app: &mut App, _| add_rule(app))
-            .build(cx),
-        ui::chrome_button("sessions-reload", "Reload rules", Builtin::Refresh)
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| reload_rules(app))
-            .build(cx),
-    ]
-}
-
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let width = app.pane_width(cx, Pane::Sessions);
-    let size = Size::of(width);
-    let s = &app.sessions;
-
-    let mut root = col().key("sessions-pane").w_full().h_full();
-
-    if !s.loaded {
-        let content = match &s.last_error {
-            Some(err) => ui::empty_state(
-                cx,
-                "sessions-load-error",
-                "Session rules did not load",
-                Some(err.as_str()),
-                Some(
-                    ui::button(cx, "sessions-retry", "Try again", Kind::Quiet)
-                        .icon(Builtin::Refresh)
-                        .on_press(|app: &mut App, _| reload_rules(app))
-                        .build(cx),
-                ),
-            ),
-            None => ui::empty_state(cx, "sessions-loading", "Loading session rules…", None, None),
-        };
-        return root.child(content);
-    }
-
-    if s.rules.is_empty() && !s.dirty {
-        let add_btn = ui::button(cx, "sessions-empty-add", "Add rule", Kind::Quiet)
-            .icon(Builtin::Plus)
-            .on_press(|app: &mut App, _| add_rule(app))
-            .build(cx);
-        return root.child(ui::empty_state(
-            cx,
-            "sessions-empty",
-            "No session rules",
-            Some(
-                "A rule keeps Scanner, Intruder, Repeater and Sequencer requests signed in: it adds recorded cookies, sets a header or cookie, or runs a login macro when the session is lost.",
-            ),
-            Some(add_btn),
-        ));
-    }
-
-    root = root.child(toolbar(app, width, cx));
-    if let Some(err) = &s.last_error {
-        root = root.child(
-            row()
-                .key("sessions-error")
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, space::SM)
-                .child(
-                    ui::text::label(t, err.clone())
-                        .color(t.colors.danger)
-                        .tooltip(err.clone())
-                        .min_w(0.0),
-                ),
-        );
-    }
-
-    // Side by side when wide, the list over the editor otherwise; the divider resizes.
-    // Less the error strip, when one shows.
-    let error_h = if s.last_error.is_some() {
-        tk.row_h
-    } else {
-        0.0
-    };
-    let split = ui::split(
-        "sessions-split",
-        "Resize the rule list and the editor",
-        &s.split,
-        (width, app.below_toolbar(cx, Pane::Sessions) - error_h),
-    )
-    .stack(size != Size::Wide)
-    .bounds(0.2, 0.8);
-    let layout = split.layout();
-    let body = split.build(
-        cx,
-        rules::list(app, cx, layout.first.0),
-        editor::editor(app, cx, layout.second.0),
-        |s| &mut s.sessions.split,
+    let mut tools = ui::header_tools("sessions-toolbar").tool(
+        "sessions-reload",
+        "Reload rules",
+        Builtin::Refresh,
+        s.busy,
+        |app: &mut App, _| reload_rules(app),
     );
-    root = root.child(body.w_full().grow(1.0).h(0.0));
-    if let Some(panel) = steps::panel(app, cx) {
-        root = root.child(panel);
+    if !s.loaded || (s.rules.is_empty() && !s.dirty) {
+        return tools;
     }
-    root
-}
-
-fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.sessions;
-
-    let search_w = (width * 0.36).clamp(200.0, 320.0);
-    let search = ui::field(cx, "sessions-search", "Search rules", s.search.clone())
-        .placeholder("Search name or scope…")
-        .on_change(|app: &mut App, _, v| app.sessions.search = v)
-        .build(cx)
-        .w(search_w);
-    let save_label = if s.dirty { "Save changes" } else { "Saved" };
-    let save_btn = ui::button(cx, "sessions-save", save_label, Kind::Primary)
-        .disabled(!s.dirty || s.busy)
-        .on_press(|app: &mut App, _| save_rules(app))
-        .build(cx);
-    let shown = visible_rules(&s.rules, &s.search).len();
-    let count = if shown == s.rules.len() {
-        ui::count_label(shown, "rule", "rules")
-    } else {
-        format!("{shown} of {}", s.rules.len())
-    };
-    let count_w = ui::text_w(tk.text.label.size, &count) + space::XS;
-    let idx = s.selected_index();
     let total = s.rules.len();
+    let shown = visible_rules(&s.rules, &s.search).len();
+    let idx = s.selected_index();
     let on_rule = |label: &str, enabled: bool, f: fn(&mut App, usize)| {
         MenuOption::new(label)
             .disabled(!enabled)
@@ -790,18 +652,18 @@ fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
                 }
             })
     };
-    ui::toolbar("sessions-toolbar", width)
-        .start(Item::new(search, search_w))
-        .end(Item::new(
-            ui::text::label(t, count)
-                .key("sessions-count")
-                .tabular_nums(),
-            count_w,
-        ))
-        .end(Item::new(
-            save_btn,
-            ui::text_w(tk.text.label.size, "Save changes") + 2.0 * space::MD + space::XS,
-        ))
+    tools = tools
+        .search(
+            "sessions-search",
+            "Search rules",
+            &s.search,
+            |app: &mut App, v| app.sessions.search = v,
+        )
+        .count(if shown == total {
+            ui::count_label(total, "rule", "rules")
+        } else {
+            format!("{shown} of {total}")
+        })
         .more(on_rule(
             "Move rule up",
             idx.is_some_and(|i| i > 0),
@@ -818,8 +680,84 @@ fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
             on_rule("Delete rule", idx.is_some(), delete_rule_at)
                 .icon(Builtin::Trash)
                 .danger(true),
+        );
+    tools.primary(
+        "sessions-save",
+        if s.dirty { "Save changes" } else { "Saved" },
+        None,
+        !s.dirty || s.busy,
+        |app: &mut App, _| save_rules(app),
+    )
+}
+
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let s = &app.sessions;
+    let root = col().key("sessions-pane").w_full().h_full();
+
+    if !s.loaded {
+        return root.child(match &s.last_error {
+            Some(err) => ui::error_state(
+                cx,
+                "sessions-load-error",
+                &format!("Session rules did not load: {err}"),
+                |app: &mut App, _| reload_rules(app),
+            ),
+            None => ui::loading_state(cx, "sessions-loading", "Loading session rules…"),
+        });
+    }
+
+    if s.rules.is_empty() && !s.dirty {
+        let add = ui::button(cx, "sessions-empty-add", "Add rule", Kind::Primary)
+            .icon(Builtin::Plus)
+            .on_press(|app: &mut App, _| add_rule(app))
+            .build(cx);
+        return root.child(ui::empty_state(
+            cx,
+            "sessions-empty",
+            "No session rules yet",
+            Some(
+                "A rule keeps Scanner, Intruder, Repeater and Sequencer requests signed in: it adds recorded cookies, sets a header or cookie, or runs a login macro when the session is lost.",
+            ),
+            Some(add),
+        ));
+    }
+
+    let split = ui::master_detail(
+        "sessions-split",
+        "Resize the rule list and the editor",
+        &s.split,
+        app.body_box(cx, Pane::Sessions),
+    );
+    let detail_w = split.layout().second.0;
+    let add = ui::icon_button(cx, "sessions-add", "Add rule", Builtin::Plus)
+        .on_press(|app: &mut App, _| add_rule(app))
+        .build(cx);
+    let rows = rules::rows(app, cx);
+    let list = if rows.is_empty() && !s.search.trim().is_empty() {
+        ui::empty_scene(
+            cx,
+            "sessions-filtered-empty",
+            ui::Art::NoResults,
+            "No rules match",
+            Some("Clear the search to see every rule."),
+            None,
         )
-        .build(app, cx)
+    } else {
+        ui::rail_list(cx, "sessions-rules", "Session rules", rows)
+    };
+    let rail = col()
+        .w_full()
+        .h_full()
+        .child(ui::rail_head(cx, "sessions-rules-head", "Rules", [add]))
+        .child(list);
+    let body = split.build(cx, rail, editor::editor(app, cx, detail_w), |s| {
+        &mut s.sessions.split
+    });
+    let mut root = root.child(body.w_full().grow(1.0).h(0.0));
+    if let Some(panel) = steps::panel(app, cx) {
+        root = root.child(panel);
+    }
+    root
 }
 
 #[cfg(test)]

@@ -646,7 +646,12 @@ fn header(
     });
     let mut folded = width < FOLD_BELOW + own;
     // The code is whole or it is not there: the views fold to their menu to make room for it.
-    if !folded && width - fixed(segments) < code_w {
+    // Both halves keep that room, under the longer title and beside a Hide, so two side by
+    // side fold together.
+    let either = ui::data_w(tk.text.label.size, "HTTP 000") + tk.gap;
+    let longer = (strong("Response") - strong(&title)).max(0.0);
+    let beside = if hide.is_none() { 32.0 + tk.gap } else { 0.0 };
+    if !folded && width - fixed(segments) - longer - beside < either {
         folded = true;
     }
     let room = width - fixed(if folded { 100.0 } else { segments });

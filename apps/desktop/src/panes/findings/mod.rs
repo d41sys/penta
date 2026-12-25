@@ -33,6 +33,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use domain::triage_label;
 use domain::{
     CoverageEntryRecord, EventKind, FindingLane, PassiveAlertRecord, SlaPolicy, TrafficRecord,
     WorkspaceEvent,
@@ -54,7 +55,7 @@ use ui::{self, Size};
 pub(crate) use model::{
     DAY_MS, IssueRow, Mttr, WeekCount, load_issue_rows, mttr_by_severity, weekly_trend,
 };
-use model::{ExportFormat, FindingsTab, RedactedExport, lane_label, triage_label};
+use model::{ExportFormat, FindingsTab, RedactedExport};
 pub(crate) use sla::mttr_days;
 use ui::listing::{self as table, Cache};
 
@@ -844,7 +845,7 @@ fn set_lane(app: &mut App, ids: Vec<String>, lane: FindingLane) {
                     format!(
                         "Moved {} to {}.",
                         ui::count_label(changed, "issue", "issues"),
-                        lane_label(lane).to_ascii_lowercase()
+                        lane.label().to_ascii_lowercase()
                     ),
                 );
                 reload(app);

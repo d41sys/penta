@@ -19,7 +19,7 @@ use super::{OpenMenu, REMOTE_MCP_KV, State, ToolsTab, refresh_all};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Tokens, form, space, text as role};
 
 // ---- Remote MCP persistence & scope validation -------------------------------------------
 
@@ -747,16 +747,35 @@ pub(super) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
 
 // ---- The sub-tab -------------------------------------------------------------------------
 
-pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
-    let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
+/// Whether the detail shows the add-server form: asked for, or no server is chosen.
+pub(super) fn adding(st: &State) -> bool {
+    st.mcp_adding
+        || !st
+            .mcp_servers
+            .iter()
+            .any(|s| st.mcp_selected_id.as_deref() == Some(s.id.as_str()))
+}
+
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let st = &app.tools;
-    let split = ui::split(
+    // With no server there is no list to choose from: the form alone, under what went wrong
+    // reading the saved ones.
+    if st.mcp_servers.is_empty() {
+        return col()
+            .key("tools-mcp-alone")
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .children(load_error(app, cx))
+            .child(add_part(app, cx, width).w_full().grow(1.0).h(0.0));
+    }
+    let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
+    let split = ui::master_detail(
         "tools-mcp-split",
         "Drag to resize",
         &st.splits.get("tools-mcp-split"),
         (width, body_h),
-    )
-    .master(size);
+    );
     let layout = split.layout();
     let selected = st
         .mcp_selected_id
@@ -767,7 +786,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         _ => add_part(app, cx, layout.second.0),
     };
     split
-        .build(cx, servers_part(app, cx, layout.first.0), detail, |s| {
+        .build(cx, servers_part(app, cx), detail.grow(1.0).h(0.0), |s| {
             s.tools.splits.at("tools-mcp-split")
         })
         .w_full()
@@ -775,221 +794,188 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
 }
 
-/// The servers: a row each, how many tools a probe found, Probe and Remove. The notice of a
-/// saved list that cannot be read is over the rows.
-fn servers_part(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// Why the saved list cannot be read, in red over the list it would have filled.
+fn load_error(app: &App, cx: &Cx) -> Option<El<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.tools;
-    let ink = grid::Ink::of(t);
-
-    let error = st.mcp_load_error.as_ref().map(|err| {
-        // Refresh retries a read that failed for a passing reason; data that will never parse
-        // can only be discarded, and that erases it, so it takes a second press.
-        let (words, actions) = if st.mcp_discard_armed {
-            (
-                "Discard the saved list? Its servers cannot be recovered here.".to_string(),
-                vec![
-                    ui::button(cx, "tools-mcp-discard-keep", "Keep", Kind::Quiet)
-                        .on_press(|app: &mut App, _| app.tools.mcp_discard_armed = false)
-                        .build(cx),
-                    ui::button(cx, "tools-mcp-discard-confirm", "Discard", Kind::Danger)
-                        .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
-                        .build(cx),
-                ],
-            )
-        } else {
-            (
-                format!("The saved servers could not be read: {err}"),
-                vec![
-                    ui::button(cx, "tools-mcp-retry", "Try again", Kind::Quiet)
-                        .on_press(|app: &mut App, _| refresh_all(app))
-                        .build(cx),
-                    ui::button(cx, "tools-mcp-discard", "Discard saved list…", Kind::Quiet)
-                        .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
-                        .build(cx),
-                ],
-            )
-        };
-        col().key("tools-mcp-load-err").w_full().child(
-            row()
-                .w_full()
-                .pad_xy(tk.inset, tk.gap)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    role::body(t, words)
-                        .color(t.colors.danger)
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .children(actions),
-        )
-    });
-
-    let cols = [
-        grid::Col::fill("Server", 120.0),
-        grid::Col::num("Tools", 64.0),
-        grid::Col::text("", 2.0 * tk.control_h + 3.0 * tk.gap),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
-    let rows: Vec<El<App>> = st
-        .mcp_servers
-        .iter()
-        .map(|srv| {
-            let chosen = !st.mcp_adding && st.mcp_selected_id.as_deref() == Some(srv.id.as_str());
-            let probe = st.mcp_probes.get(&srv.id);
-            let (id_sel, srv_probe, id_del) = (srv.id.clone(), srv.clone(), srv.id.clone());
-            let actions = row()
-                .gap(tk.gap)
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("tools-mcp-probe-{}", srv.id),
-                        &format!("Probe {}", srv.name),
-                        Builtin::Zap,
-                    )
-                    .disabled(st.mcp_probe_busy)
-                    .on_press(move |app: &mut App, _| probe_mcp_server(app, srv_probe.clone()))
-                    .build(cx)
-                    .tooltip("Probe: list its tools"),
-                )
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("tools-mcp-del-{}", srv.id),
-                        &format!("Remove {}", srv.name),
-                        Builtin::Trash,
-                    )
-                    .on_press(move |app: &mut App, _| remove_mcp_server(app, id_del.clone()))
-                    .build(cx)
-                    .tooltip("Remove"),
-                );
-            table
-                .row(
-                    chosen,
-                    [
-                        Some(
-                            grid::words(&ink, srv.name.clone(), ink.strong)
-                                .tooltip(format!("{}\n{}", srv.name, srv.endpoint_url)),
-                        ),
-                        Some(grid::figure(
-                            &ink,
-                            probe.map_or_else(
-                                || "\u{2014}".to_string(),
-                                |p| p.tools.len().to_string(),
-                            ),
-                        )),
-                        Some(actions),
-                    ],
-                )
-                .key(format!("tools-mcp-row-{}", srv.id))
-                .label(srv.name.clone())
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| {
-                    app.tools.mcp_selected_id = Some(id_sel.clone());
-                    app.tools.mcp_adding = false;
-                })
-        })
-        .collect();
-    let list = if st.mcp_servers.is_empty() && st.mcp_load_error.is_none() {
-        ui::empty_state(
-            cx,
-            "tools-mcp-empty",
-            "No servers yet",
-            Some("Add one with the form beside this list."),
-            None,
+    let err = st.mcp_load_error.as_ref()?;
+    // Refresh retries a read that failed for a passing reason; data that will never parse
+    // can only be discarded, and that erases it, so it takes a second press.
+    let (words, actions) = if st.mcp_discard_armed {
+        (
+            "Discard the saved list? Its servers cannot be recovered here.",
+            vec![
+                ui::button(cx, "tools-mcp-discard-keep", "Keep", Kind::Quiet)
+                    .on_press(|app: &mut App, _| app.tools.mcp_discard_armed = false)
+                    .build(cx),
+                ui::button(cx, "tools-mcp-discard-confirm", "Discard", Kind::Danger)
+                    .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
+                    .build(cx),
+            ],
         )
     } else {
-        table.list(cx, "tools-mcp-servers", "tools-mcp-list", rows, None)
+        (
+            "The saved servers could not be read.",
+            vec![
+                ui::button(cx, "tools-mcp-retry", "Try again", Kind::Quiet)
+                    .on_press(|app: &mut App, _| refresh_all(app))
+                    .build(cx),
+                ui::button(cx, "tools-mcp-discard", "Discard saved list…", Kind::Quiet)
+                    .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
+                    .build(cx),
+            ],
+        )
     };
-    ui::part("tools-mcp-list-part")
-        .title("Servers")
-        .body(error.into_iter().chain([list]))
-        .build(t)
+    Some(
+        col()
+            .key("tools-mcp-load-err")
+            .w_full()
+            .shrink(0.0)
+            .pad_xy(tk.inset, tk.gap)
+            .gap(tk.gap)
+            .child(
+                role::body(t, words)
+                    .color(t.colors.danger)
+                    .min_w(0.0)
+                    .tooltip(err.clone()),
+            )
+            .child(weft::wrap_row().w_full().gap(tk.gap).children(actions)),
+    )
+}
+
+/// The servers, two lines each: the name, then how many tools a probe found and where it is;
+/// Probe and Remove at the end.
+fn servers_part(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.tools;
+    let rows = st.mcp_servers.iter().map(|srv| {
+        let chosen = !st.mcp_adding && st.mcp_selected_id.as_deref() == Some(srv.id.as_str());
+        let (id_sel, srv_probe, id_del) = (srv.id.clone(), srv.clone(), srv.id.clone());
+        let found = st.mcp_probes.get(&srv.id).map_or_else(
+            || "Not probed".to_string(),
+            |p| {
+                if p.tools.len() == 1 {
+                    "1 tool".to_string()
+                } else {
+                    format!("{} tools", p.tools.len())
+                }
+            },
+        );
+        let actions = row()
+            .child(
+                ui::icon_button(
+                    cx,
+                    &format!("tools-mcp-probe-{}", srv.id),
+                    &format!("Probe {}", srv.name),
+                    Builtin::Zap,
+                )
+                .disabled(st.mcp_probe_busy)
+                .on_press(move |app: &mut App, _| probe_mcp_server(app, srv_probe.clone()))
+                .build(cx)
+                .tooltip("Probe: list its tools"),
+            )
+            .child(
+                ui::icon_button(
+                    cx,
+                    &format!("tools-mcp-del-{}", srv.id),
+                    &format!("Remove {}", srv.name),
+                    Builtin::Trash,
+                )
+                .on_press(move |app: &mut App, _| remove_mcp_server(app, id_del.clone()))
+                .build(cx)
+                .tooltip("Remove"),
+            );
+        ui::rail_row(format!("tools-mcp-row-{}", srv.id), srv.name.clone())
+            .detail(format!("{found}, {}", srv.endpoint_url))
+            .selected(chosen)
+            .trail(actions)
+            .on_press(move |app: &mut App, _| {
+                app.tools.mcp_selected_id = Some(id_sel.clone());
+                app.tools.mcp_adding = false;
+            })
+    });
+    col()
+        .key("tools-mcp-list-part")
+        .w_full()
+        .h_full()
+        .children(load_error(app, cx))
+        .child(ui::rail_list(cx, "tools-mcp-servers", "Servers", rows))
 }
 
 fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let size = Size::of(width);
     let tk = Tokens::of(t);
     let st = &app.tools;
-    let rows = [
-        form::row(
-            cx,
-            "tools-mcp-name-row",
-            size,
-            "Name",
-            "",
-            ui::field(cx, "tools-mcp-name", "Server name", st.mcp_name.as_str())
-                .placeholder("Server name")
-                .on_change(|app: &mut App, _, v| app.tools.mcp_name = v)
-                .build(cx)
-                .w(280.0),
-        ),
-        form::row(
-            cx,
-            "tools-mcp-url-row",
-            size,
-            "Endpoint",
-            "Streamable HTTP or SSE.",
-            ui::field(cx, "tools-mcp-url", "Endpoint URL", st.mcp_url.as_str())
-                .placeholder("https://mcp.example.com/mcp")
-                .on_change(|app: &mut App, _, v| app.tools.mcp_url = v)
-                .build(cx)
-                .w(280.0),
-        ),
-        form::row(
-            cx,
-            "tools-mcp-auth-row",
-            size,
-            "Authorization",
-            "Optional header value. Stored in this workspace's database, not in the vault.",
-            ui::field(
+    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let fields = vec![
+        (
+            form::Width::Medium,
+            form::field(
                 cx,
-                "tools-mcp-auth",
-                "Authorization header",
-                st.mcp_auth_header.as_str(),
-            )
-            .placeholder("Bearer …")
-            .password(true)
-            .on_change(|app: &mut App, _, v| app.tools.mcp_auth_header = v)
-            .build(cx)
-            .w(280.0),
+                "tools-mcp-name-row",
+                "Name",
+                ui::field(cx, "tools-mcp-name", "Server name", st.mcp_name.as_str())
+                    .placeholder("Server name")
+                    .on_change(|app: &mut App, _, v| app.tools.mcp_name = v)
+                    .build(cx)
+                    .w_full(),
+            ),
         ),
-        form::row(
-            cx,
-            "tools-mcp-local-row",
-            size,
-            "Allow local",
-            "Let it reach loopback and private addresses.",
-            ui::switch("tools-mcp-local", "Allow local")
+        (
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-mcp-auth-row",
+                "Authorization (optional)",
+                ui::field(
+                    cx,
+                    "tools-mcp-auth",
+                    "Authorization header",
+                    st.mcp_auth_header.as_str(),
+                )
+                .placeholder("Bearer …")
+                .password(true)
+                .on_change(|app: &mut App, _, v| app.tools.mcp_auth_header = v)
+                .build(cx)
+                .w_full(),
+            ),
+        ),
+        (
+            form::Width::Full,
+            form::field(
+                cx,
+                "tools-mcp-url-row",
+                "Endpoint",
+                ui::field(cx, "tools-mcp-url", "Endpoint URL", st.mcp_url.as_str())
+                    .placeholder("https://mcp.example.com/mcp")
+                    .on_change(|app: &mut App, _, v| app.tools.mcp_url = v)
+                    .build(cx)
+                    .w_full(),
+            ),
+        ),
+        (
+            form::Width::Medium,
+            ui::switch("tools-mcp-local", "Allow local and private addresses")
                 .on(st.mcp_allow_local)
-                .hide_label()
                 .on_change(|app: &mut App, _, v| app.tools.mcp_allow_local = v)
                 .build(cx),
         ),
     ];
-    let actions = form::actions(
-        "tools-mcp-add-actions",
-        [el().grow(1.0), {
-            let mut actions = ui::button_row("tools-mcp-add-group");
-            if st.mcp_adding && !st.mcp_servers.is_empty() {
-                actions = actions.button("tools-mcp-add-cancel", "Cancel", Kind::Quiet, |b| {
-                    b.on_press(|app: &mut App, _| app.tools.mcp_adding = false)
-                });
-            }
-            let off = st.mcp_url.trim().is_empty();
-            actions
-                .button("tools-mcp-add-btn", "Add server", Kind::Primary, move |b| {
-                    b.disabled(off).on_press(|app: &mut App, _| {
-                        add_mcp_server(app);
-                        app.tools.mcp_adding = false;
-                    })
-                })
-                .build(cx)
-        }],
-    );
+    let off = st.mcp_url.trim().is_empty();
+    let mut buttons = ui::button_row("tools-mcp-add-group");
+    if st.mcp_adding && !st.mcp_servers.is_empty() {
+        buttons = buttons.button("tools-mcp-add-cancel", "Cancel", Kind::Quiet, |b| {
+            b.on_press(|app: &mut App, _| app.tools.mcp_adding = false)
+        });
+    }
+    let buttons = buttons
+        .button("tools-mcp-add-btn", "Add server", Kind::Primary, move |b| {
+            b.disabled(off).on_press(|app: &mut App, _| {
+                add_mcp_server(app);
+                app.tools.mcp_adding = false;
+            })
+        })
+        .build(cx);
     let page = col()
         .key("tools-mcp-add")
         .w_full()
@@ -997,14 +983,20 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "tools-mcp-add-scroll", ui::Surface::Island)
         .pad_xy(tk.inset, tk.inset)
-        .child(form::section(
+        .child(form::group(
             cx,
             "tools-mcp-add-section",
             "Connection",
-            Some("Requests stay in scope, with SSRF checks when the connection opens."),
-            rows,
-        ))
-        .child(actions);
+            Some(ui::info(
+                cx,
+                "tools-mcp-add-help",
+                "Streamable HTTP or SSE. Requests stay in scope, with SSRF checks when the connection opens. The Authorization header is stored in this workspace's database, not in the vault.",
+            )),
+            [
+                form::grid(cx, inner, fields),
+                row().w_full().child(el().grow(1.0)).child(buttons),
+            ],
+        ));
     ui::part("tools-mcp-add-part")
         .title("Add server")
         .body([page])
@@ -1013,30 +1005,36 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> El<App> {
     let t = cx.theme();
-    let size = Size::of(width);
+    let inner = (width - 2.0 * Tokens::of(t).inset).min(form::COLUMN_W) - 2.0 * Tokens::of(t).inset;
     let tk = Tokens::of(t);
     let st = &app.tools;
     let probe = st.mcp_probes.get(&srv.id);
     let srv_probe = srv.clone();
     let approval = approval_row(app, cx, srv);
 
-    let facts = [
-        form::stacked(
-            cx,
-            "tools-mcp-endpoint",
-            "Endpoint",
-            "",
-            role::data(t, srv.endpoint_url.as_str()).tooltip(srv.endpoint_url.clone()),
+    let facts = vec![
+        (
+            form::Width::Full,
+            form::field(
+                cx,
+                "tools-mcp-endpoint",
+                "Endpoint",
+                role::data(t, srv.endpoint_url.as_str())
+                    .max_lines(2)
+                    .min_w(0.0)
+                    .tooltip(srv.endpoint_url.clone()),
+            ),
         ),
-        form::row(
-            cx,
-            "tools-mcp-protocol",
-            size,
-            "Protocol",
-            "",
-            role::body(
-                t,
-                probe.map_or_else(|| "Not probed".to_string(), |p| p.protocol.clone()),
+        (
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-mcp-protocol",
+                "Protocol",
+                role::body(
+                    t,
+                    probe.map_or_else(|| "Not probed".to_string(), |p| p.protocol.clone()),
+                ),
             ),
         ),
     ];
@@ -1072,22 +1070,23 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
             .collect(),
     };
 
-    let mut call_rows = vec![form::row(
-        cx,
-        "tools-mcp-tool-name-row",
-        size,
-        "Tool",
-        "",
-        ui::field(
+    let mut fields = vec![(
+        form::Width::Medium,
+        form::field(
             cx,
-            "tools-mcp-tool-name",
-            "Tool name",
-            st.mcp_call_tool_name.as_str(),
-        )
-        .placeholder("lookup_cve")
-        .on_change(|app: &mut App, _, v| app.tools.mcp_call_tool_name = v)
-        .build(cx)
-        .w(240.0),
+            "tools-mcp-tool-name-row",
+            "Tool",
+            ui::field(
+                cx,
+                "tools-mcp-tool-name",
+                "Tool name",
+                st.mcp_call_tool_name.as_str(),
+            )
+            .placeholder("lookup_cve")
+            .on_change(|app: &mut App, _, v| app.tools.mcp_call_tool_name = v)
+            .build(cx)
+            .w_full(),
+        ),
     )];
     let names: Vec<String> = probe
         .map(|p| p.tools.iter().map(|tool| tool.name.clone()).collect())
@@ -1095,44 +1094,49 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
     if !names.is_empty() {
         let current = names.iter().position(|n| n == st.mcp_call_tool_name.trim());
         let names_cb = names.clone();
-        call_rows.push(form::row(
-            cx,
-            "tools-mcp-tool-pick-row",
-            size,
-            "Discovered",
-            "",
-            ui::select("tools-mcp-tool-pick", "Discovered tools")
-                .options(names)
-                .selected(current)
-                .open(st.open_menu == Some(OpenMenu::McpTool))
-                .on_open(|app: &mut App, open| {
-                    app.tools.open_menu = open.then_some(OpenMenu::McpTool)
-                })
-                .on_choose(move |app, idx| {
-                    if let Some(name) = names_cb.get(idx) {
-                        app.tools.mcp_call_tool_name = name.clone();
-                    }
-                    app.tools.open_menu = None;
-                })
-                .max_w(240.0)
-                .build(cx),
+        fields.push((
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-mcp-tool-pick-row",
+                "Discovered",
+                ui::select("tools-mcp-tool-pick", "Discovered tools")
+                    .options(names)
+                    .selected(current)
+                    .open(st.open_menu == Some(OpenMenu::McpTool))
+                    .on_open(|app: &mut App, open| {
+                        app.tools.open_menu = open.then_some(OpenMenu::McpTool)
+                    })
+                    .on_choose(move |app, idx| {
+                        if let Some(name) = names_cb.get(idx) {
+                            app.tools.mcp_call_tool_name = name.clone();
+                        }
+                        app.tools.open_menu = None;
+                    })
+                    .build(cx)
+                    .w_full(),
+            ),
         ));
     }
-    call_rows.push(form::stacked(
-        cx,
-        "tools-mcp-tool-args-row",
-        "Arguments",
-        "A JSON object.",
-        ui::text_area(
-            "tools-mcp-tool-args",
-            "JSON arguments",
-            st.mcp_call_args.clone(),
-        )
-        .placeholder("{\"id\":\"CVE-2025-0001\"}")
-        .mono()
-        .on_change(|app: &mut App, _, v| app.tools.mcp_call_args = v)
-        .build(cx),
+    fields.push((
+        form::Width::Full,
+        form::field(
+            cx,
+            "tools-mcp-tool-args-row",
+            "Arguments (a JSON object)",
+            ui::text_area(
+                "tools-mcp-tool-args",
+                "JSON arguments",
+                st.mcp_call_args.clone(),
+            )
+            .placeholder("{\"id\":\"CVE-2025-0001\"}")
+            .mono()
+            .on_change(|app: &mut App, _, v| app.tools.mcp_call_args = v)
+            .build(cx)
+            .w_full(),
+        ),
     ));
+    let mut call_rows = vec![form::grid(cx, inner, fields)];
     call_rows.push(
         row()
             .key("tools-mcp-call-actions")
@@ -1173,7 +1177,13 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
         .fade_scroll_y(cx, "tools-mcp-detail-scroll", ui::Surface::Island)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
-        .child(form::section(cx, "tools-mcp-facts", "Server", None, facts))
+        .child(form::group(
+            cx,
+            "tools-mcp-facts",
+            "Server",
+            None,
+            [form::grid(cx, inner, facts)],
+        ))
         .child(form::section(
             cx,
             "tools-mcp-tools",
@@ -1181,7 +1191,7 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
             None,
             approval.into_iter().chain(tool_rows),
         ))
-        .child(form::section(
+        .child(form::group(
             cx,
             "tools-mcp-call",
             "Call a tool",

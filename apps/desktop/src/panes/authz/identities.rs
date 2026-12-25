@@ -1,6 +1,5 @@
-//! Identities: the other users the requests are replayed as, a list (name, colour, how each
-//! authenticates) beside an editor part for the chosen one, on the shared rules form
-//! (`panes::filter_form`). Changes apply when saved.
+//! Identities: the other users the requests are replayed as, a rail (name, color, how each
+//! authenticates) beside the chosen one's editor. Changes apply when saved.
 
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, el, row};
@@ -10,14 +9,9 @@ use super::{
     revert_settings, save_settings,
 };
 use crate::App;
-use crate::panes::filter_form::{Form, chip, chip_w, chips, line};
+use crate::panes::filter_form::{Form, chip, chip_w, chips};
 use ui::theme;
-use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space};
-
-const COLS: [grid::Col<'static>; 2] = [
-    grid::Col::fill("Identity", 160.0),
-    grid::Col::text("Authenticates with", 240.0).drops(1),
-];
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space};
 
 /// The dot that shows an identity's colour.
 fn dot(cx: &Cx, name: &str) -> El<App> {
@@ -84,115 +78,92 @@ pub(super) fn save_bar(app: &App, cx: &Cx) -> El<App> {
         )
 }
 
-/// The Identities tab.
-pub(super) fn tab(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+/// The Identities tab: the identities as a rail beside the chosen one's editor.
+pub(super) fn tab(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {
     let s = &app.authz;
     if !s.loaded {
         return ui::loading_state(cx, "authz-settings-loading", "Loading settings…");
     }
-    let split = ui::split(
-        "authz-identities-split",
-        "Resize the identities and the editor",
-        &s.split_identities,
-        (width, app.below_toolbar(cx, crate::panes::Pane::Authz)),
-    )
-    .stack(size != Size::Wide)
-    .bounds(0.2, 0.8);
-    let layout = split.layout();
-    let body = split.build(
-        cx,
-        list(app, cx, layout.first.0),
-        editor(app, cx, layout.second.0),
-        |s| &mut s.authz.split_identities,
-    );
-    col()
-        .key("authz-identities-root")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(body.w_full().grow(1.0).h(0.0))
-        .child(save_bar(app, cx))
-}
-
-/// The identities part: a row each, its colour, name and how it authenticates.
-fn list(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let s = &app.authz;
-    let selected = s.selected_identity.filter(|&i| i < s.form.identities.len());
-    let add = ui::icon_button(cx, "authz-add-identity", "Add identity", Builtin::Plus)
-        .on_press(|app: &mut App, _| add_identity(app))
-        .build(cx);
-
-    let body = if s.form.identities.is_empty() {
-        ui::empty_state(
+    let root = col().key("authz-identities-root").w_full().grow(1.0).h(0.0);
+    if s.form.identities.is_empty() {
+        let add = ui::button(cx, "authz-add-identity", "Add identity", Kind::Primary)
+            .icon(Builtin::Plus)
+            .on_press(|app: &mut App, _| add_identity(app))
+            .build(cx);
+        let root = root.child(ui::empty_state(
             cx,
             "authz-identities-empty",
             "No identities yet",
             Some(
                 "An identity is another user's session: its token, cookie and headers replace the recorded ones when a request is replayed.",
             ),
-            Some(
-                ui::button(cx, "authz-add-identity-empty", "Add identity", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| add_identity(app))
-                    .build(cx),
-            ),
-        )
-    } else {
-        let table = grid::Table::new(&ink, &COLS).fit(width);
-        let rows = s
-            .form
-            .identities
-            .iter()
-            .enumerate()
-            .map(|(idx, draft)| {
-                let name = if draft.name.trim().is_empty() {
-                    format!("Identity {}", idx + 1)
-                } else {
-                    draft.name.clone()
-                };
-                let who = row()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .w(0.0)
-                    .grow(1.0)
-                    .child(dot(cx, draft_color(s, idx)))
-                    .child(grid::words(&ink, name, ink.body));
-                table
-                    .row(
-                        selected == Some(idx),
-                        [
-                            Some(who),
-                            Some(grid::words(&ink, draft.authenticates_with(), ink.muted)),
-                        ],
-                    )
-                    .key(format!("authz-id-row-{idx}"))
-                    .cursor(weft::Cursor::Pointer)
-                    .on_press(move |app: &mut App| app.authz.selected_identity = Some(idx))
-            })
-            .collect();
-        table.list(
-            cx,
-            "authz-identities-table",
-            "authz-identities-scroll",
-            rows,
-            None,
-        )
-    };
-    ui::part("authz-identities")
-        .title("Identities")
-        .actions([add])
-        .body([body])
-        .build(t)
+            Some(add),
+        ));
+        // A removal not yet saved is saved from here.
+        return if s.is_dirty() {
+            root.child(save_bar(app, cx))
+        } else {
+            root
+        };
+    }
+    let height = app.body_box(cx, crate::panes::Pane::Authz).1
+        - (Tokens::of(cx.theme()).control_h + 2.0 * space::SM);
+    let split = ui::master_detail(
+        "authz-identities-split",
+        "Resize the identities and the editor",
+        &s.split_identities,
+        (width, height),
+    );
+    let detail_w = split.layout().second.0;
+    let body = split.build(cx, list(app, cx), editor(app, cx, detail_w), |s| {
+        &mut s.authz.split_identities
+    });
+    root.child(body.w_full().grow(1.0).h(0.0))
+        .child(save_bar(app, cx))
 }
 
-/// A line of the form with one single-line field across it. `invalid` marks the field;
-/// `caption` is the problem written under it.
+/// The identities: a row each, its colour, name and how it authenticates.
+fn list(app: &App, cx: &Cx) -> El<App> {
+    let s = &app.authz;
+    let selected = s.selected_identity.filter(|&i| i < s.form.identities.len());
+    let add = ui::icon_button(cx, "authz-add-identity", "Add identity", Builtin::Plus)
+        .on_press(|app: &mut App, _| add_identity(app))
+        .build(cx);
+    let rows = s.form.identities.iter().enumerate().map(|(idx, draft)| {
+        let name = if draft.name.trim().is_empty() {
+            format!("Identity {}", idx + 1)
+        } else {
+            draft.name.clone()
+        };
+        ui::rail_row(format!("authz-id-row-{idx}"), name)
+            .detail(draft.authenticates_with())
+            .lead(dot(cx, draft_color(s, idx)))
+            .selected(selected == Some(idx))
+            .on_press(move |app: &mut App, _| app.authz.selected_identity = Some(idx))
+    });
+    col()
+        .key("authz-identities")
+        .w_full()
+        .h_full()
+        .child(ui::rail_head(
+            cx,
+            "authz-identities-head",
+            "Identities",
+            [add],
+        ))
+        .child(ui::rail_list(
+            cx,
+            "authz-identities-table",
+            "Identities",
+            rows,
+        ))
+}
+
+/// One single-line field of the editor. `invalid` marks the field; `caption` is the problem
+/// written under it.
 #[allow(clippy::too_many_arguments)]
-fn field_line(
+fn field_cell(
     cx: &Cx,
-    form: Form,
     key: &str,
     label: &str,
     value: &str,
@@ -207,9 +178,8 @@ fn field_line(
         .on_change(move |app: &mut App, _, v: String| on_change(app, v))
         .build(cx)
         .w_full();
-    line(
+    form::field(
         cx,
-        form,
         &format!("{key}-line"),
         label,
         with_problem(cx, field, caption),
@@ -231,12 +201,14 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 cx,
                 "authz-identity-empty",
                 "Choose an identity",
-                Some("Its colour, token, cookie and headers show here."),
+                Some("Its color, token, cookie and headers show here."),
                 None,
             )])
             .build(t);
     };
-    let form = Form::of(cx, width);
+    // The chips wrap inside the grid's width.
+    let cell_w = (width.min(form::COLUMN_W) - 2.0 * tk.inset).max(96.0);
+    let chips_form = Form::of(cx, cell_w);
     let title = if draft.name.trim().is_empty() {
         format!("Identity {}", idx + 1)
     } else {
@@ -268,60 +240,11 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let auth_problem = problem(&errors, FormField::IdentityAuth(idx));
     let headers_problem = problem(&errors, FormField::IdentityHeaders(idx));
 
-    let page = col()
-        .key("authz-identity-form")
+    let headers = col()
         .w_full()
-        .gap(tk.block)
-        .child(field_line(
-            cx,
-            form,
-            &format!("authz-id-{idx}-name"),
-            "Name",
-            &draft.name,
-            "Low-privilege user",
-            name_problem.is_some(),
-            name_problem,
-            move |app, v| edit_identity(app, idx, |d| d.name = v),
-        ))
-        .child(line(
-            cx,
-            form,
-            &format!("authz-id-{idx}-color-line"),
-            "Colour",
-            chips(cx, form, swatches),
-        ))
-        .child(field_line(
-            cx,
-            form,
-            &format!("authz-id-{idx}-token"),
-            "Token",
-            &draft.token_text,
-            "Bearer eyJ…",
-            auth_problem.is_some(),
-            auth_problem,
-            move |app, v| edit_identity(app, idx, |d| d.token_text = v),
-        ))
-        .child(field_line(
-            cx,
-            form,
-            &format!("authz-id-{idx}-cookie"),
-            "Cookie",
-            &draft.cookies_text,
-            "sid=user_b_session; role=viewer",
-            auth_problem.is_some(),
-            None,
-            move |app, v| edit_identity(app, idx, |d| d.cookies_text = v),
-        ))
-        .child(line(
-            cx,
-            form,
-            &format!("authz-id-{idx}-headers-line"),
-            "Other headers",
-            col()
-                .w_full()
-                .gap(space::XS)
-                .child(
-                    ui::text_area(
+        .gap(space::XS)
+        .child(
+            ui::text_area(
                         format!("authz-id-{idx}-headers"),
                         format!("Headers for identity {}", idx + 1),
                         &draft.headers_text,
@@ -333,7 +256,7 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                         edit_identity(app, idx, |d| d.headers_text = v);
                     })
                     .build(cx),
-                )
+        )
                 .child(
                     ui::text::caption(
                         t,
@@ -346,8 +269,70 @@ fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                     })
                     .max_lines(3)
                     .min_w(0.0),
-                ),
-        ));
+                );
+    let cells = vec![
+        (
+            form::Width::Medium,
+            field_cell(
+                cx,
+                &format!("authz-id-{idx}-name"),
+                "Name",
+                &draft.name,
+                "Low-privilege user",
+                name_problem.is_some(),
+                name_problem,
+                move |app, v| edit_identity(app, idx, |d| d.name = v),
+            ),
+        ),
+        (
+            form::Width::Full,
+            form::field(
+                cx,
+                &format!("authz-id-{idx}-color-line"),
+                "Color",
+                chips(cx, chips_form, swatches),
+            ),
+        ),
+        (
+            form::Width::Full,
+            field_cell(
+                cx,
+                &format!("authz-id-{idx}-token"),
+                "Token",
+                &draft.token_text,
+                "Bearer eyJ…",
+                auth_problem.is_some(),
+                auth_problem,
+                move |app, v| edit_identity(app, idx, |d| d.token_text = v),
+            ),
+        ),
+        (
+            form::Width::Full,
+            field_cell(
+                cx,
+                &format!("authz-id-{idx}-cookie"),
+                "Cookie",
+                &draft.cookies_text,
+                "sid=user_b_session; role=viewer",
+                auth_problem.is_some(),
+                None,
+                move |app, v| edit_identity(app, idx, |d| d.cookies_text = v),
+            ),
+        ),
+        (
+            form::Width::Full,
+            form::field(
+                cx,
+                &format!("authz-id-{idx}-headers-line"),
+                "Other headers",
+                headers,
+            ),
+        ),
+    ];
+    let page = col()
+        .key("authz-identity-form")
+        .w_full()
+        .child(form::grid(cx, cell_w, cells));
 
     ui::part("authz-identity")
         .title(title)

@@ -2,14 +2,14 @@
 //! [`ui::chart`]. A chart's series are built apart from drawing so a test can compare
 //! them with the store.
 
-use weft::kit::{BarChart, BarPoint, BreakdownItem, BreakdownList};
+use weft::kit::{BreakdownItem, BreakdownList, ChartSwatch};
 use weft::{Cx, El, Theme, col};
 
 use super::model::{DURATION_BOUNDS_MS, TrafficStats};
 use super::overview;
 use crate::App;
 use ui::chart::{self, Group};
-use ui::{self, Parts, Size, Tokens, space, text as role};
+use ui::{self, Parts, Size, Tokens};
 
 /// The series of the six charts, each a list of bars in drawing order.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +24,10 @@ pub struct Series {
 
 /// How tall a chart's plot is.
 pub const CHART_H: f32 = 128.0;
+/// The time line's plot is lower: it spans the pane and is not the first thing to read.
+const TIME_H: f32 = 72.0;
+/// How strong its columns are against the other charts' ink.
+const TIME_INK: f32 = 0.45;
 
 const CLASS_NAMES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "No response"];
 
@@ -94,7 +98,9 @@ pub fn series(t: &Theme, s: &TrafficStats) -> Series {
         over_time: s
             .over_time
             .iter()
-            .map(|&(start, n)| Group::one(bin_stamp(start, s.bin_ms), n, plain))
+            .map(|&(start, n)| {
+                Group::one(bin_stamp(start, s.bin_ms), n, plain.with_alpha(TIME_INK))
+            })
             .collect(),
         status_classes: s
             .status_classes
@@ -123,48 +129,23 @@ pub(super) fn kit(key: &str, chart: El<App>) -> El<App> {
     col().key(key).w_full().child(chart)
 }
 
-/// Columns of the kit, one per group in the group's own ink, the value over each.
-fn columns(
-    key: &str,
-    label: &str,
-    groups: &[Group],
-    hover: Option<usize>,
-    on_hover: impl Fn(&mut App, &mut weft::Act, Option<usize>) + 'static,
-    cx: &Cx,
-) -> El<App> {
-    kit(
-        key,
-        BarChart::new(
-            format!("{key}:chart"),
-            label,
-            groups.iter().map(|g| {
-                let point = BarPoint::new(g.label.clone(), g.total() as f64);
-                match g.parts.first() {
-                    Some(p) => point.color(p.ink),
-                    None => point,
-                }
-            }),
-        )
-        .height(CHART_H)
-        .active(hover)
-        .on_hover(on_hover)
-        .framed(false)
-        .build(cx),
-    )
-}
-
-/// Named counts in the kit's breakdown: the name, the bar and the count. The card's title names
-/// the column, so it has no headings of its own.
-fn breakdown(cx: &Cx, key: &str, name: &str, groups: &[Group]) -> El<App> {
+/// Named counts in the kit's breakdown: the name, the bar and the count, with a swatch of the
+/// group's ink when `swatches` is on. The card's title names the column, so it has no headings
+/// of its own.
+fn breakdown(cx: &Cx, key: &str, name: &str, groups: &[Group], swatches: bool) -> El<App> {
     let t = cx.theme();
     kit(
         key,
         BreakdownList::new(
             format!("{key}:chart"),
             name,
-            groups
-                .iter()
-                .map(|g| BreakdownItem::new(g.label.clone(), g.total() as f64)),
+            groups.iter().map(|g| {
+                let item = BreakdownItem::new(g.label.clone(), g.total() as f64);
+                match g.parts.first().filter(|_| swatches) {
+                    Some(p) => item.prefix(ChartSwatch::new(p.ink).build(cx)),
+                    None => item,
+                }
+            }),
         )
         .sort(false)
         .color(chart::ink(t))
@@ -175,14 +156,7 @@ fn breakdown(cx: &Cx, key: &str, name: &str, groups: &[Group]) -> El<App> {
 
 /// The charts in parts, two to a line when the pane is wide enough: the time line across the
 /// pane, then `severity` beside the status classes and the rest.
-pub fn view(
-    app: &App,
-    cx: &Cx,
-    size: Size,
-    sr: &Series,
-    bin_ms: i64,
-    severity: El<App>,
-) -> El<App> {
+pub fn view(cx: &Cx, size: Size, sr: &Series, bin_ms: i64, severity: El<App>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let none = "No traffic yet. Browse through the proxy or send a request from Repeater.";
@@ -190,20 +164,19 @@ pub fn view(
     let time = if empty(&sr.over_time) {
         overview::nothing(cx, "dashboard-chart-time-plot", none)
     } else {
-        col()
-            .w_full()
-            .gap(tk.gap)
-            .child(chart::columns(
-                cx,
-                "dashboard-chart-time-plot",
-                &sr.over_time,
-                CHART_H,
-                none,
-            ))
-            .children((bin_ms > 0).then(|| {
-                role::caption(t, format!("Each column is {}.", span_words(bin_ms)))
-                    .color(t.colors.text_muted)
-            }))
+        let each = if bin_ms > 0 {
+            format!("each column is {}", span_words(bin_ms))
+        } else {
+            String::new()
+        };
+        chart::columns_noted(
+            cx,
+            "dashboard-chart-time-plot",
+            &sr.over_time,
+            TIME_H,
+            none,
+            &each,
+        )
     };
     let duration = if empty(&sr.durations) {
         overview::nothing(
@@ -218,30 +191,26 @@ pub fn view(
             "dashboard-chart-duration-plot",
             "Response time (ms)",
             &sr.durations,
+            false,
         )
     };
+    // Rows too: under the kit's columns the names drift from their bars.
     let status = if empty(&sr.status_classes) {
         overview::nothing(cx, "dashboard-chart-status-bars", none)
     } else {
-        columns(
+        breakdown(
+            cx,
             "dashboard-chart-status-bars",
             "Status classes",
             &sr.status_classes,
-            app.dashboard.hover_status,
-            |app, _, i| app.dashboard.hover_status = i,
-            cx,
+            true,
         )
-        // The top grid line stands clear of the card's title.
-        .pad_edges(weft::Edges {
-            top: space::LG,
-            ..weft::Edges::default()
-        })
     };
     let list = |key: &str, name: &str, groups: &[Group]| {
         if empty(groups) {
             overview::nothing(cx, key, none)
         } else {
-            breakdown(cx, key, name, groups)
+            breakdown(cx, key, name, groups, false)
         }
     };
     // A card of rows sits closer to its edge; words in place of the rows keep the card's inset.
@@ -253,7 +222,7 @@ pub fn view(
         }
     };
     let cards = vec![
-        overview::card(cx, "dashboard-chart-status", "Status classes", status),
+        list_card(&sr.status_classes)(cx, "dashboard-chart-status", "Status classes", status),
         list_card(&sr.durations)(
             cx,
             "dashboard-chart-duration",

@@ -11,7 +11,7 @@ use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Item, Kind, Tokens, form, grid, part};
+use ui::{self, FadeScroll, Kind, Tokens, form, grid, part};
 
 /// The most crashes kept; the oldest leaves when a new one comes.
 const MAX_CRASHES: usize = 200;
@@ -179,7 +179,11 @@ fn promote(app: &mut App) {
     );
 }
 
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.dynamic_re.crash;
     let example = ui::select("dynamic-re-crash-example", "Load an example trace")
         .options(EXAMPLE_LABELS)
@@ -194,17 +198,16 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
                 st.error = None;
             }
         })
+        .max_w(240.0)
+        .chrome()
         .build(cx);
-    let w = ui::control_w(cx.theme(), "Parse", true);
-    let run = ui::button(cx, "dynamic-re-crash-parse", "Parse", Kind::Primary)
-        .icon(Builtin::Play)
-        .disabled(st.working)
-        .on_press(|s: &mut App, _| parse(s))
-        .build(cx);
-    ui::toolbar("dynamic-re-toolbar", pane_w)
-        .start(Item::new(example, 280.0))
-        .end(Item::new(run, w))
-        .build(app, cx)
+    tools.control(example, 240.0).primary(
+        "dynamic-re-crash-parse",
+        "Parse",
+        Some(Builtin::Play),
+        st.working,
+        |s, _| parse(s),
+    )
 }
 
 const LIST_COLS: [grid::Col<'static>; 4] = [

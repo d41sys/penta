@@ -128,8 +128,7 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
                         .tooltip(doc.path.display().to_string())
                         .min_w(0.0),
                 ),
-        )
-        .child(wrap_row().w_full().gap(space::XS).children(facts));
+        );
     if sum.fat_slices.len() > 1 {
         let names: Vec<String> = sum.fat_slices.iter().map(|s| s.arch.clone()).collect();
         body = body.child(
@@ -146,20 +145,20 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
                 ),
         );
     }
-    if !sum.protections.is_empty() {
-        body = body.child(
-            wrap_row()
-                .key("reverse-protections")
-                .w_full()
-                .gap(space::XS)
-                .children(sum.protections.iter().map(|p| protection_tag(cx, p))),
-        );
-    }
+    // The facts and the protections are one run of tags.
+    facts.extend(sum.protections.iter().map(|p| protection_tag(cx, p)));
+    body = body.child(
+        wrap_row()
+            .key("reverse-protections")
+            .w_full()
+            .gap(space::XS)
+            .children(facts),
+    );
     body = body.child(entropy_strip(cx, doc)).child(
         text::caption(
             t,
             format!(
-                "Mean entropy {:.2} of 8 bits per byte. BLAKE3 {}",
+                "Entropy strip, start to end of the file: mean {:.2} of 8 bits per byte. BLAKE3 {}",
                 mean_entropy(doc),
                 sum.binary_blake3
             ),

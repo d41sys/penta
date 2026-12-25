@@ -1,6 +1,7 @@
 //! Diff section: a pasted or `git diff` range, its files, hunks and ranked hotspots.
 
 use super::*;
+use weft::{Align, row};
 
 /// A small diff the Diff section loads when asked, to show what it reads.
 pub(super) const SAMPLE_UNIFIED_DIFF: &str = r#"diff --git a/src/auth/middleware.rs b/src/auth/middleware.rs
@@ -111,31 +112,44 @@ pub(super) fn run_git_diff_action(app: &mut App) {
     );
 }
 
-pub(super) fn diff_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The header's tools: the two refs, the pasted or sample diff, and Run git diff.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    const REF_W: f32 = 96.0;
+    let tk = Tokens::of(cx.theme());
     let st = &app.code_review;
-    let base = ui::field(
-        cx,
-        "code-review-diff-base",
-        "Base ref",
-        st.diff_base_ref.clone(),
-    )
-    .placeholder("Base ref")
-    .on_change(|s: &mut App, _, v| s.code_review.diff_base_ref = v)
-    .build(cx)
-    .w(120.0);
-    let head = ui::field(
-        cx,
-        "code-review-diff-head-ref",
-        "Head ref",
-        st.diff_head_ref.clone(),
-    )
-    .placeholder("Head ref")
-    .on_change(|s: &mut App, _, v| s.code_review.diff_head_ref = v)
-    .build(cx)
-    .w(120.0);
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(base, 120.0))
-        .start(Item::new(head, 120.0))
+    let field = |key, label: &str, value: &str, set: fn(&mut App, String)| {
+        ui::field(cx, key, label, value.to_string())
+            .placeholder(label)
+            .on_change(move |s: &mut App, _, v| set(s, v))
+            .on_submit(|s: &mut App, _| run_git_diff_action(s))
+            .build(cx)
+            .h(tk.chrome_h)
+            .w(REF_W)
+    };
+    let refs = row()
+        .key("code-review-diff-refs")
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(field(
+            "code-review-diff-base",
+            "Base ref",
+            &st.diff_base_ref,
+            |s, v| s.code_review.diff_base_ref = v,
+        ))
+        .child(ui::text::caption(cx.theme(), "to"))
+        .child(field(
+            "code-review-diff-head-ref",
+            "Head ref",
+            &st.diff_head_ref,
+            |s, v| s.code_review.diff_head_ref = v,
+        ));
+    let busy = st.diff_busy;
+    tools
+        .control(refs, 2.0 * REF_W + 2.0 * tk.gap + 16.0)
         .more(
             MenuOption::new("Paste a diff…")
                 .icon(Builtin::Clipboard)
@@ -147,7 +161,17 @@ pub(super) fn diff_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
                 parse_diff_action(s);
             }),
         )
-        .build(app, cx)
+        .primary(
+            "code-review-git-diff",
+            if busy {
+                "Running git diff…"
+            } else {
+                "Run git diff"
+            },
+            Some(Builtin::GitFork),
+            busy,
+            |s: &mut App, _| run_git_diff_action(s),
+        )
 }
 
 pub(super) const DIFF_COLS: [grid::Col<'static>; 5] = [
@@ -167,8 +191,8 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
         .as_ref()
         .map(|d| {
             format!(
-                "{} files, {} added, {} removed",
-                d.files.len(),
+                "{}, {} added, {} removed",
+                ui::count_label(d.files.len(), "file", "files"),
                 d.total_additions,
                 d.total_deletions
             )

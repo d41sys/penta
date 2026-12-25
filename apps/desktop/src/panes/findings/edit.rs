@@ -1,13 +1,12 @@
 //! The finding form: a new finding or an edit, as a part with Cancel and Save in its strip.
 
 use domain::FindingRecord;
+use domain::triage_label;
 use weft::kit::Tone;
 use weft::{Cx, El, col, row};
 
 use super::host::SaveOutcome;
-use super::model::{
-    POE_LEVELS, SEVERITIES, TRIAGE_STATES, severity_bucket, triage_bucket, triage_label,
-};
+use super::model::{POE_LEVELS, SEVERITIES, TRIAGE_STATES, severity_bucket, triage_bucket};
 use super::{FindingsTab, IssueRow, OpenMenu, reload};
 use crate::App;
 use crate::host::now_ms;

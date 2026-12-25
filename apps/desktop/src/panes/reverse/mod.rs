@@ -28,7 +28,7 @@ use domain::static_re::PagedReQuery;
 use plugins::{ReEdit, save_re_edit};
 use policy::WorkspaceRoot;
 use weft::kit::Tone;
-use weft::{Act, Cx, El, FileChoice};
+use weft::{Act, Cx, FileChoice};
 
 use crate::App;
 use crate::host::now_ms;
@@ -989,29 +989,39 @@ fn edit_saved(app: &mut App, bin: &Arc<Binary>, saved: Result<Project, String>) 
     refresh_xrefs(app);
 }
 
-/// The island header's actions (`panes::header_actions`): open a binary, Back and Forward.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools: back and forward through the listing, and Open binary.
+pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.reverse;
-    vec![
-        ui::chrome_button("reverse-open", "Open binary", weft::Builtin::Folder)
-            .disabled(app.host.is_none())
-            .on_press(|app: &mut App, _| {
-                let on = app.reverse.panel != Panel::Open;
-                toggle_open_panel(app, on);
-            })
-            .build(cx)
-            .tooltip("Open binary"),
-        ui::chrome_button("reverse-back", "Back", weft::Builtin::ArrowLeft)
-            .disabled(s.back.is_empty())
-            .on_press(|app: &mut App, _| go_back(app))
-            .build(cx)
-            .tooltip("Back"),
-        ui::chrome_button("reverse-forward", "Forward", weft::Builtin::ArrowRight)
-            .disabled(s.forward.is_empty())
-            .on_press(|app: &mut App, _| go_forward(app))
-            .build(cx)
-            .tooltip("Forward"),
-    ]
+    let tools = ui::header_tools("reverse-tools").primary(
+        "reverse-open",
+        "Open binary",
+        Some(weft::Builtin::Folder),
+        app.host.is_none(),
+        |app: &mut App, _| {
+            let on = app.reverse.panel != Panel::Open;
+            toggle_open_panel(app, on);
+        },
+    );
+    // Back and forward walk a listing: with no binary open there is none.
+    if s.doc.is_none() {
+        return tools;
+    }
+    tools
+        .tool(
+            "reverse-back",
+            "Back",
+            weft::Builtin::ArrowLeft,
+            s.back.is_empty(),
+            |app, _| go_back(app),
+        )
+        .tool(
+            "reverse-forward",
+            "Forward",
+            weft::Builtin::ArrowRight,
+            s.forward.is_empty(),
+            |app, _| go_forward(app),
+        )
+
 }
 
 #[cfg(test)]

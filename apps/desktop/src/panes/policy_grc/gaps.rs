@@ -4,15 +4,15 @@
 use std::rc::Rc;
 
 use domain::grc::posture::{Counts, GapKind, ImplStatus};
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Cx, El, col, el};
+use weft::kit::Tone;
+use weft::{Act, Builtin, Cx, El, col, el};
 
 use super::controls::status_tone;
 use super::model::{self, Tab};
 use crate::App;
 use ui::listing::{self, Grid};
-use ui::tool::{select_w, tone_ink};
-use ui::{self, Item, Kind, Tokens, grid, space, text as role, text_w};
+use ui::tool::tone_ink;
+use ui::{self, Kind, form, grid, text as role};
 
 const GRID_KEY: &str = "policy-grc-gaps-grid";
 
@@ -31,9 +31,105 @@ fn counts_words(c: &Counts) -> String {
     format!("{} controls: {}", c.total, parts.join(", "))
 }
 
+/// The header's tools: the gap filter, the search, the count and Open in Controls.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.policy_grc;
+    let Some(listing) = st.gaps_listing() else {
+        return tools;
+    };
+    tools
+        .count(ui::count_label(listing.len(), "gap", "gaps"))
+        .search(
+            "policy-grc-gap-search",
+            "Search gaps",
+            &st.gap_query,
+            |s: &mut App, v| s.policy_grc.gap_query = v,
+        )
+        .filter(
+            "policy-grc-gap-filter",
+            usize::from(st.gap_family.is_some()) + usize::from(st.gap_kind.is_some()),
+            set_filters_open,
+            st.filters_open.then(|| filter_panel(app, cx)),
+        )
+        .tool(
+            "policy-grc-gap-open",
+            "Open in Controls",
+            Builtin::ChevronRight,
+            st.selected.is_none(),
+            |s: &mut App, _| model::select_tab(s, Tab::Controls),
+        )
+}
+
+fn set_filters_open(app: &mut App, on: bool) {
+    let st = &mut app.policy_grc;
+    st.filters_open = on;
+    st.gap_family_open = false;
+    st.gap_kind_open = false;
+}
+
+fn filter_panel(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.policy_grc;
+    let mut family_labels = vec!["All families"];
+    if let Some(open) = &st.open {
+        family_labels.extend(open.cat.families.iter().map(String::as_str));
+    }
+    let family = ui::select("policy-grc-gap-family", "Family")
+        .options(family_labels.iter().copied())
+        .selected(Some(st.gap_family.map_or(0, |f| f + 1)))
+        .open(st.gap_family_open)
+        .on_open(|s: &mut App, o| s.policy_grc.gap_family_open = o)
+        .on_choose(|s: &mut App, i| s.policy_grc.gap_family = i.checked_sub(1))
+        .build(cx);
+    let mut kind_labels = vec!["All gaps"];
+    kind_labels.extend(GapKind::ALL.map(GapKind::label));
+    let kind = ui::select("policy-grc-gap-kind", "Gap")
+        .options(kind_labels.iter().copied())
+        .selected(Some(
+            st.gap_kind
+                .and_then(|k| GapKind::ALL.iter().position(|x| *x == k))
+                .map_or(0, |p| p + 1),
+        ))
+        .open(st.gap_kind_open)
+        .on_open(|s: &mut App, o| s.policy_grc.gap_kind_open = o)
+        .on_choose(|s: &mut App, i| {
+            s.policy_grc.gap_kind = i.checked_sub(1).and_then(|p| GapKind::ALL.get(p).copied());
+        })
+        .build(cx);
+    ui::popover_panel(
+        "policy-grc-gap-filter-panel",
+        "policy-grc-gap-filter",
+        "Filter",
+    )
+    .width(320.0)
+    .child(form::field(
+        cx,
+        "policy-grc-gap-family-field",
+        "Family",
+        family.w_full(),
+    ))
+    .child(form::field(
+        cx,
+        "policy-grc-gap-kind-field",
+        "Gap",
+        kind.w_full(),
+    ))
+    .on_reset(
+        st.gap_family.is_some() || st.gap_kind.is_some(),
+        |s: &mut App, _| {
+            s.policy_grc.gap_family = None;
+            s.policy_grc.gap_kind = None;
+        },
+    )
+    .on_close(|s: &mut App, _| set_filters_open(s, false))
+    .build(cx)
+}
+
 pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let st = &app.policy_grc;
     let (Some(open), Some(listing)) = (st.open.as_ref(), st.gaps_listing()) else {
         return ui::empty_state(
@@ -54,83 +150,6 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .build(cx),
             ),
         );
-    };
-    let mut family_labels = vec!["All families"];
-    family_labels.extend(open.cat.families.iter().map(String::as_str));
-    let family = ui::select("policy-grc-gap-family", "Family")
-        .options(family_labels.iter().copied())
-        .selected(Some(st.gap_family.map_or(0, |f| f + 1)))
-        .open(st.gap_family_open)
-        .on_open(|s: &mut App, o| s.policy_grc.gap_family_open = o)
-        .on_choose(|s: &mut App, i| s.policy_grc.gap_family = i.checked_sub(1))
-        .max_w(240.0)
-        .build(cx);
-    let mut kind_labels = vec!["All gaps"];
-    kind_labels.extend(GapKind::ALL.map(GapKind::label));
-    let kind = ui::select("policy-grc-gap-kind", "Gap")
-        .options(kind_labels.iter().copied())
-        .selected(Some(
-            st.gap_kind
-                .and_then(|k| GapKind::ALL.iter().position(|x| *x == k))
-                .map_or(0, |p| p + 1),
-        ))
-        .open(st.gap_kind_open)
-        .on_open(|s: &mut App, o| s.policy_grc.gap_kind_open = o)
-        .on_choose(|s: &mut App, i| {
-            s.policy_grc.gap_kind = i.checked_sub(1).and_then(|p| GapKind::ALL.get(p).copied());
-        })
-        .max_w(200.0)
-        .build(cx);
-    let search = ui::field(
-        cx,
-        "policy-grc-gap-search",
-        "Search gaps",
-        st.gap_query.clone(),
-    )
-    .placeholder("Search id or title…")
-    .on_change(|s: &mut App, _, v| s.policy_grc.gap_query = v)
-    .build(cx);
-    let count = ui::count_label(listing.len(), "gap", "gaps");
-    let count_w = text_w(tk.text.label.size, &count) + space::XS;
-    let go = ui::button(cx, "policy-grc-gap-open", "Open in Controls", Kind::Quiet)
-        .disabled(st.selected.is_none())
-        .on_press(|s: &mut App, _| model::select_tab(s, Tab::Controls))
-        .build(cx);
-    let go_w = text_w(tk.text.label.size, "Open in Controls") + 2.0 * space::MD + space::XS;
-    let family = Item::new(family, select_w(t, &family_labels, 240.0));
-    let kind = Item::new(kind, select_w(t, &kind_labels, 200.0));
-    let count = Item::new(
-        role::label(t, count.clone())
-            .key("policy-grc-gap-count")
-            .tabular_nums(),
-        count_w,
-    )
-    .fold_info(1, count);
-    let go = Item::new(go, go_w).fold(
-        2,
-        MenuOption::new("Open in Controls")
-            .disabled(st.selected.is_none())
-            .on_press(|s: &mut App, _| model::select_tab(s, Tab::Controls)),
-    );
-    let bar = if super::two_rows(width) {
-        let filters = ui::toolbar("policy-grc-gaps-filter-bar", width)
-            .start(family)
-            .start(kind)
-            .end(count)
-            .build(app, cx);
-        let find = ui::toolbar("policy-grc-gaps-bar", width)
-            .start(Item::fill(search, 120.0))
-            .end(go)
-            .build(app, cx);
-        col().w_full().child(filters).child(find)
-    } else {
-        ui::toolbar("policy-grc-gaps-bar", width)
-            .start(family)
-            .start(kind)
-            .start(Item::fill(search, 160.0))
-            .end(count)
-            .end(go)
-            .build(app, cx)
     };
     let counts = counts_words(&Counts::of(&open.cat, &open.posture));
     let summary = ui::strip(cx, "policy-grc-gaps-summary").child(
@@ -230,7 +249,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             },
         )
     };
-    col().w_full().h_full().child(bar).child(summary).child(
+    col().w_full().h_full().child(summary).child(
         ui::part("policy-grc-gaps-list")
             .body([body])
             .build(t)

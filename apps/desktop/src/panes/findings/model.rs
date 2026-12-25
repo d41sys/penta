@@ -76,16 +76,6 @@ pub const TRIAGE_STATES: [&str; 5] = [
     "duplicate",
 ];
 
-pub fn triage_label(state: &str) -> &'static str {
-    match state.trim().to_ascii_lowercase().as_str() {
-        "confirmed" => "Confirmed",
-        "false_positive" => "False positive",
-        "fixed" => "Fixed",
-        "duplicate" => "Duplicate",
-        _ => "New",
-    }
-}
-
 /// Which of [`TRIAGE_STATES`] `state` is: an empty or unknown state is new (`pending`).
 pub fn triage_bucket(state: &str) -> usize {
     let s = state.trim().to_ascii_lowercase();
@@ -518,15 +508,6 @@ pub const fn queue_moves(lane: FindingLane) -> &'static [QueueMove] {
     match lane {
         FindingLane::Candidate => &[QueueMove::MarkExploited, QueueMove::MarkNotExploitable],
         FindingLane::Exploited | FindingLane::Refuted => &[QueueMove::Reopen],
-    }
-}
-
-/// The queue's states in words: a lane as the queue and the issue list name it.
-pub const fn lane_label(lane: FindingLane) -> &'static str {
-    match lane {
-        FindingLane::Candidate => "Candidate",
-        FindingLane::Exploited => "Exploited",
-        FindingLane::Refuted => "Not exploitable",
     }
 }
 

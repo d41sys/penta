@@ -1,6 +1,7 @@
 //! Abuse-control tool.
 
 use super::*;
+use weft::row;
 
 pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let ink = grid::Ink::of(cx.theme());
@@ -16,172 +17,185 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         .on_choose(apply_ace_scenario_preset)
         .max_w(200.0)
         .build(cx);
-    let bar = ui::toolbar("policy-grc-ace-bar", st.splits.input_w(width))
-        .start(Item::new(
-            scenario_select,
-            select_w(t, &ACE_SCENARIO_LABELS, 200.0),
-        ))
-        .end(run_item(
-            cx,
-            "policy-grc-ace-run",
-            if st.ace_running {
-                "Probing…"
-            } else {
-                "Probe"
-            },
-            st.ace_running,
-            run_ace_test_action,
-        ))
-        .build(app, cx);
-
+    let bar = ui::part::title_strip(
+        t,
+        "policy-grc-ace-bar",
+        Some("Probe"),
+        None,
+        None,
+        [scenario_select],
+    );
     let method_select = ui::select("policy-grc-ace-method", "HTTP method")
         .options(ACE_METHODS)
         .selected(Some(st.ace_method_idx))
         .open(st.ace_method_open)
         .on_open(|s: &mut App, open| s.policy_grc.checks.ace_method_open = open)
         .on_choose(|s, idx| s.policy_grc.checks.ace_method_idx = idx)
-        .max_w(120.0)
         .build(cx);
+    // The part's inset, then the group's, on both sides.
+    let cell_w = (st.splits.input_w(width).min(ui::form::COLUMN_W) - 4.0 * tk.inset).max(96.0);
+    let cells = vec![
+        (
+            ui::form::Width::Short,
+            ui::form::field(
+                cx,
+                "policy-grc-ace-method-row",
+                "Method",
+                method_select.w_full(),
+            ),
+        ),
+        (
+            ui::form::Width::Full,
+            ui::form::field(
+                cx,
+                "policy-grc-ace-url-row",
+                "Target URL",
+                ui::field(
+                    cx,
+                    "policy-grc-ace-url",
+                    "Scoped target URL",
+                    st.ace_target_url.clone(),
+                )
+                .placeholder("http:// or https:// inside the scope")
+                .on_change(|s: &mut App, a, v| {
+                    s.policy_grc.checks.ace_target_url = v;
+                    // Only an action reads the text: the view has nothing to redraw.
+                    a.view_unchanged();
+                })
+                .build(cx),
+            ),
+        ),
+        (
+            ui::form::Width::Short,
+            ui::form::field(
+                cx,
+                "policy-grc-ace-max-req-row",
+                "Requests",
+                ui::field(
+                    cx,
+                    "policy-grc-ace-max-req",
+                    "Most requests to send",
+                    st.ace_max_requests.clone(),
+                )
+                .placeholder(format!("1 to {MAX_ACE_REQUESTS}"))
+                .on_change(|s: &mut App, a, v| {
+                    s.policy_grc.checks.ace_max_requests = v;
+                    // Only an action reads the text: the view has nothing to redraw.
+                    a.view_unchanged();
+                })
+                .build(cx),
+            ),
+        ),
+        (
+            ui::form::Width::Short,
+            ui::form::field(
+                cx,
+                "policy-grc-ace-delay-row",
+                "Delay ms",
+                ui::field(
+                    cx,
+                    "policy-grc-ace-delay",
+                    "Delay between requests in ms",
+                    st.ace_min_delay_ms.clone(),
+                )
+                .placeholder(format!("0 to {MAX_ACE_DELAY_MS}"))
+                .on_change(|s: &mut App, a, v| {
+                    s.policy_grc.checks.ace_min_delay_ms = v;
+                    // Only an action reads the text: the view has nothing to redraw.
+                    a.view_unchanged();
+                })
+                .build(cx),
+            ),
+        ),
+        (
+            ui::form::Width::Medium,
+            ui::form::field(
+                cx,
+                "policy-grc-ace-statuses-row",
+                "Block status",
+                ui::field(
+                    cx,
+                    "policy-grc-ace-statuses",
+                    "HTTP statuses that mean blocked",
+                    st.ace_block_statuses.clone(),
+                )
+                .placeholder("429, 403, 423")
+                .on_change(|s: &mut App, a, v| {
+                    s.policy_grc.checks.ace_block_statuses = v;
+                    // Only an action reads the text: the view has nothing to redraw.
+                    a.view_unchanged();
+                })
+                .build(cx),
+            ),
+        ),
+        (
+            ui::form::Width::Full,
+            ui::form::field(
+                cx,
+                "policy-grc-ace-markers-row",
+                "Block words",
+                ui::field(
+                    cx,
+                    "policy-grc-ace-markers",
+                    "Response words that mean blocked",
+                    st.ace_block_markers.clone(),
+                )
+                .placeholder("rate limit, locked, too many requests")
+                .on_change(|s: &mut App, a, v| {
+                    s.policy_grc.checks.ace_block_markers = v;
+                    // Only an action reads the text: the view has nothing to redraw.
+                    a.view_unchanged();
+                })
+                .build(cx),
+            ),
+        ),
+        (
+            ui::form::Width::Full,
+            ui::form::field(
+                cx,
+                "policy-grc-ace-body-row",
+                "Request body template",
+                ui::text_area(
+                    "policy-grc-ace-body-tpl",
+                    "Request body template",
+                    st.ace_body_template.clone(),
+                )
+                .placeholder("Optional JSON body; {{seq}} becomes the probe number")
+                .mono()
+                .min_height(96.0)
+                .on_change(|s: &mut App, a, v| {
+                    s.policy_grc.checks.ace_body_template = v;
+                    // Only an action reads the text: the view has nothing to redraw.
+                    a.view_unchanged();
+                })
+                .build(cx),
+            ),
+        ),
+    ];
+    let stop_on_first = ui::chip_toggle(
+        cx,
+        "policy-grc-ace-stop-first",
+        "Stop on first block",
+        st.ace_stop_on_first_block,
+    )
+    .on_change(|s: &mut App, _, on| s.policy_grc.checks.ace_stop_on_first_block = on)
+    .build(cx);
     let form = col()
         .w_full()
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "policy-grc-ace-left-scroll", ui::Surface::Island)
-        .pad_xy(0.0, tk.gap)
-        .child(option_row(
+        .pad_xy(tk.inset, tk.gap)
+        .child(ui::form::group(
             cx,
-            "policy-grc-ace-method-row",
-            "Method",
-            row().child(method_select),
-        ))
-        .child(option_row(
-            cx,
-            "policy-grc-ace-url-row",
-            "Target URL",
-            ui::field(
-                cx,
-                "policy-grc-ace-url",
-                "Scoped target URL",
-                st.ace_target_url.clone(),
-            )
-            .placeholder("http:// or https:// inside the scope")
-            .on_change(|s: &mut App, a, v| {
-                s.policy_grc.checks.ace_target_url = v;
-                // Only an action reads the text: the view has nothing to redraw.
-                a.view_unchanged();
-            })
-            .build(cx),
-        ))
-        .child(option_row(
-            cx,
-            "policy-grc-ace-max-req-row",
-            "Requests",
-            ui::field(
-                cx,
-                "policy-grc-ace-max-req",
-                "Most requests to send",
-                st.ace_max_requests.clone(),
-            )
-            .placeholder(format!("1 to {MAX_ACE_REQUESTS}"))
-            .on_change(|s: &mut App, a, v| {
-                s.policy_grc.checks.ace_max_requests = v;
-                // Only an action reads the text: the view has nothing to redraw.
-                a.view_unchanged();
-            })
-            .build(cx),
-        ))
-        .child(option_row(
-            cx,
-            "policy-grc-ace-delay-row",
-            "Delay ms",
-            ui::field(
-                cx,
-                "policy-grc-ace-delay",
-                "Delay between requests in ms",
-                st.ace_min_delay_ms.clone(),
-            )
-            .placeholder(format!("0 to {MAX_ACE_DELAY_MS}"))
-            .on_change(|s: &mut App, a, v| {
-                s.policy_grc.checks.ace_min_delay_ms = v;
-                // Only an action reads the text: the view has nothing to redraw.
-                a.view_unchanged();
-            })
-            .build(cx),
-        ))
-        .child(option_row(
-            cx,
-            "policy-grc-ace-statuses-row",
-            "Block status",
-            ui::field(
-                cx,
-                "policy-grc-ace-statuses",
-                "HTTP statuses that mean blocked",
-                st.ace_block_statuses.clone(),
-            )
-            .placeholder("429, 403, 423")
-            .on_change(|s: &mut App, a, v| {
-                s.policy_grc.checks.ace_block_statuses = v;
-                // Only an action reads the text: the view has nothing to redraw.
-                a.view_unchanged();
-            })
-            .build(cx),
-        ))
-        .child(option_row(
-            cx,
-            "policy-grc-ace-markers-row",
-            "Block words",
-            ui::field(
-                cx,
-                "policy-grc-ace-markers",
-                "Response words that mean blocked",
-                st.ace_block_markers.clone(),
-            )
-            .placeholder("rate limit, locked, too many requests")
-            .on_change(|s: &mut App, a, v| {
-                s.policy_grc.checks.ace_block_markers = v;
-                // Only an action reads the text: the view has nothing to redraw.
-                a.view_unchanged();
-            })
-            .build(cx),
-        ))
-        .child(option_row(
-            cx,
-            "policy-grc-ace-options-row",
-            "Options",
-            row().child(
-                ui::chip_toggle(
-                    cx,
-                    "policy-grc-ace-stop-first",
-                    "Stop on first block",
-                    st.ace_stop_on_first_block,
-                )
-                .on_change(|s: &mut App, _, on| s.policy_grc.checks.ace_stop_on_first_block = on)
-                .build(cx),
-            ),
-        ))
-        .child(
-            col()
-                .key("policy-grc-ace-body-row")
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, tk.gap)
-                .child(
-                    ui::text_area(
-                        "policy-grc-ace-body-tpl",
-                        "Request body template",
-                        st.ace_body_template.clone(),
-                    )
-                    .placeholder("Optional JSON body; {{seq}} becomes the probe number")
-                    .mono()
-                    .min_height(96.0)
-                    .on_change(|s: &mut App, a, v| {
-                        s.policy_grc.checks.ace_body_template = v;
-                        // Only an action reads the text: the view has nothing to redraw.
-                        a.view_unchanged();
-                    })
-                    .build(cx),
-                ),
-        );
+            "policy-grc-ace-form",
+            "",
+            None,
+            [
+                ui::form::grid(cx, cell_w, cells),
+                row().w_full().child(stop_on_first),
+            ],
+        ));
     let input = region("policy-grc-ace-left", t, bar, [form]);
 
     let rw = st.splits.result_w(width);

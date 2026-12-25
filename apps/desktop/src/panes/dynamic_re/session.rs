@@ -7,8 +7,8 @@ use weft::{Act, Builtin, Cx, El, col, row};
 use super::build::{self, Form, Kind as Session};
 use super::caps::{self, CAPABILITIES};
 use crate::App;
-use crate::panes::{Pane, terminal};
-use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, part, space, text as role};
+use crate::panes::terminal;
+use ui::{self, FadeScroll, Kind, Tokens, form, grid, part, space, text as role};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {
@@ -113,7 +113,6 @@ fn caps_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 #[allow(clippy::too_many_arguments)]
 fn text_row(
     cx: &Cx,
-    size: Size,
     key: &str,
     label: &str,
     help: &str,
@@ -124,19 +123,9 @@ fn text_row(
     let input = ui::field(cx, &format!("{key}-input"), label, value)
         .placeholder(placeholder)
         .on_change(move |s: &mut App, _, v| set(&mut s.dynamic_re.session.form, v))
-        .build(cx);
-    form::row(
-        cx,
-        key,
-        size,
-        label,
-        help,
-        if size == Size::Compact {
-            input.w_full()
-        } else {
-            input.w(260.0)
-        },
-    )
+        .build(cx)
+        .w_full();
+    form::stacked(cx, key, label, help, input)
 }
 
 fn list_row(
@@ -194,7 +183,7 @@ fn choice_row(
     at: usize,
     set: fn(&mut Form, usize),
 ) -> El<App> {
-    form::inline(
+    form::stacked(
         cx,
         key,
         label,
@@ -210,13 +199,13 @@ fn choice_row(
                 set(&mut s.dynamic_re.session.form, i);
                 s.dynamic_re.session.open = None;
             })
-            .max_w(240.0)
+            .max_w(320.0)
             .build(cx),
     )
 }
 
 /// The rows of the options of the chosen session.
-fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
+fn option_rows(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.dynamic_re.session;
     let f = &st.form;
     let mut rows = Vec::new();
@@ -234,12 +223,11 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             |f, i| f.reach = i,
         ));
         if f.reach == 0 {
-            rows.push(program_row(cx, size, f));
+            rows.push(program_row(cx, f));
             rows.push(args_row(cx, f));
         } else {
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-process",
                 "Process",
                 process_help,
@@ -251,11 +239,10 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
     };
     match f.kind {
         Session::LldbLaunch => {
-            rows.push(program_row(cx, size, f));
+            rows.push(program_row(cx, f));
             rows.push(args_row(cx, f));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-symbol",
                 "Stop at symbol",
                 "A function to break at before the program runs.",
@@ -268,7 +255,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
         Session::LldbAttach => {
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-process",
                 "Process",
                 process_help,
@@ -303,7 +289,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             reach(&mut rows);
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-script",
                 "Script",
                 "A JavaScript file. Observer writes one for you.",
@@ -332,7 +317,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             ));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-syscall",
                 "Only this call",
                 "One system call name; blank traces them all.",
@@ -344,7 +328,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
         Session::Dtrace => {
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-probe",
                 "Probe",
                 "A DTrace probe and action, as dtrace -n takes it.",
@@ -354,7 +337,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             ));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-pid",
                 "Process id",
                 "Blank watches every process the probe matches.",
@@ -366,7 +348,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
         Session::Sample => {
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-process",
                 "Process",
                 process_help,
@@ -376,7 +357,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             ));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-seconds",
                 "Seconds",
                 "How long to sample, 1 to 300. Blank is 10.",
@@ -386,7 +366,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             ));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-report",
                 "Report file",
                 "Where sample writes its report.",
@@ -417,7 +396,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             ));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-seconds",
                 "Seconds",
                 "Blank runs until you stop it.",
@@ -460,7 +438,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             ));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-process",
                 "Process",
                 "A process id or a name; blank shows every process.",
@@ -470,7 +447,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             ));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-predicate",
                 "Predicate",
                 "A log predicate.",
@@ -480,7 +456,6 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
             ));
             rows.push(text_row(
                 cx,
-                size,
                 "dynamic-re-opt-minutes",
                 "Minutes",
                 "Blank runs until you stop it.",
@@ -493,10 +468,9 @@ fn option_rows(app: &App, cx: &Cx, size: Size) -> Vec<El<App>> {
     rows
 }
 
-fn program_row(cx: &Cx, size: Size, f: &Form) -> El<App> {
+fn program_row(cx: &Cx, f: &Form) -> El<App> {
     text_row(
         cx,
-        size,
         "dynamic-re-opt-program",
         "Program",
         "The file to start. A program you built or one that is not hardened.",
@@ -539,7 +513,7 @@ fn debugger_switches(cx: &Cx, f: &Form) -> Vec<El<App>> {
     ]
 }
 
-fn builder_part(app: &App, cx: &Cx, size: Size) -> El<App> {
+fn builder_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.dynamic_re.session;
@@ -575,7 +549,6 @@ fn builder_part(app: &App, cx: &Cx, size: Size) -> El<App> {
     };
     let save = text_row(
         cx,
-        size,
         "dynamic-re-opt-save",
         "Save a copy to",
         &save_help,
@@ -602,7 +575,7 @@ fn builder_part(app: &App, cx: &Cx, size: Size) -> El<App> {
             "dynamic-re-options",
             "Options",
             None,
-            option_rows(app, cx, size),
+            option_rows(app, cx),
         ))
         .child(form::section(
             cx,
@@ -662,19 +635,15 @@ fn run_bar(app: &App, cx: &Cx) -> El<App> {
                 .w_full(),
         );
     }
-    let shown = if cmd.is_empty() {
-        "Fill in the options".to_string()
-    } else {
-        cmd.clone()
-    };
-    let copy = cmd.clone();
-    bar.child(
-        role::data(t, shown)
+    let preview = (!cmd.is_empty()).then(|| {
+        role::data(t, cmd.clone())
             .key("dynamic-re-cmd-preview")
             .max_lines(6)
             .w_full()
-            .min_w(0.0),
-    )
+            .min_w(0.0)
+    });
+    let copy = cmd.clone();
+    bar.children(preview)
     .child(
         row()
             .w_full()
@@ -704,7 +673,6 @@ fn run_bar(app: &App, cx: &Cx) -> El<App> {
 const SIDE_BY_SIDE_W: f32 = 520.0 + super::FORM_MIN_W + 48.0;
 
 pub(super) fn view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
-    let size = app.pane_size(cx, Pane::DynamicRe);
     let split = super::place(app, cx, "dynamic-re-sessions-split", span);
     // Side by side while both fit, else the table over the builder, a third of the height.
     let split = if span.0 < SIDE_BY_SIDE_W {
@@ -714,7 +682,7 @@ pub(super) fn view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
     };
     let layout = split.layout();
     let caps = caps_part(app, cx, layout.first.0);
-    let builder = builder_part(app, cx, size);
+    let builder = builder_part(app, cx);
     split
         .build(cx, caps, builder, |s| {
             s.dynamic_re.splits.at("dynamic-re-sessions-split")

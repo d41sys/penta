@@ -448,19 +448,23 @@ pub(super) fn view_static_re(app: &App, cx: &Cx, size: Size) -> El<App> {
         .body([saved_body])
         .build(t);
 
-    let left_split = ui::split(
-        "protect-re-left-split",
-        "Drag to resize",
-        &st.splits.get("protect-re-left-split"),
-        split.layout().first,
-    )
-    .axis(ui::Axis::Vertical)
-    .initial(0.55);
-    let left = left_split
+    // With nothing saved yet the paste box has the column to itself.
+    let left = if st.re_saved_reports.is_empty() && st.re_error.is_none() {
+        input
+    } else {
+        ui::split(
+            "protect-re-left-split",
+            "Drag to resize",
+            &st.splits.get("protect-re-left-split"),
+            split.layout().first,
+        )
+        .axis(ui::Axis::Vertical)
+        .initial(0.55)
         .build(cx, input, saved, |s| {
             s.protect.splits.at("protect-re-left-split")
         })
-        .key("protect-re-left");
+        .key("protect-re-left")
+    };
 
     let right = match &st.re_report {
         Some(report) => view_static_re_report(app, cx, Size::of(right_w), report, right_w),

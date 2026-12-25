@@ -50,6 +50,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
+        .child(super::page::source_form(app, cx))
         .child(filters(app, cx))
         .child(list_body(app, cx));
     ui::region(cx, "code-review-files-pane", &count, vec![which], body)

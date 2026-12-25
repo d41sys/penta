@@ -109,7 +109,6 @@ type plaid
 type plaid
 tick 100
 settle
-expect settings-search-none w > 100
 expect settings-search-empty w > 100
 select-all
 key Backspace

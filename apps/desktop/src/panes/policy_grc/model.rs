@@ -157,6 +157,8 @@ pub struct State {
     // Controls.
     pub framework_open: bool,
     pub family_open: bool,
+    /// The header's filter panel of Controls and Gaps.
+    pub filters_open: bool,
     pub status_open: bool,
     pub source_open: bool,
     pub family: Option<usize>,
@@ -219,6 +221,7 @@ impl Default for State {
             save_again: false,
             framework_open: false,
             family_open: false,
+            filters_open: false,
             status_open: false,
             source_open: false,
             family: None,
@@ -652,6 +655,7 @@ pub fn select_control(app: &mut App, id: String) {
 }
 
 pub fn select_tab(app: &mut App, tab: Tab) {
+    app.policy_grc.filters_open = false;
     app.policy_grc.tab = tab;
     match tab {
         Tab::Evidence => {

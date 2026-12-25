@@ -7,19 +7,19 @@
 
 use std::rc::Rc;
 
+use domain::triage_label;
 use weft::kit::MenuOption;
 use weft::{Align, Builtin, Cx, El, col};
 
 use super::detail::{can_retest, fact, owasp_words, poc_section, retests_section, section};
 use super::issues::group_control;
 use super::model::{
-    QueueMove, SEVERITIES, class_cell, class_choices, queue_moves, severity_bucket, triage_label,
+    QueueMove, SEVERITIES, class_cell, class_choices, queue_moves, severity_bucket,
 };
 use super::rail::{self, GroupBy};
 use super::{
-    IssueRow, OpenMenu, Panel, evidence, issues_placeholder, lane_label, lane_tone,
-    move_queue_item, retest, select_queue_item, set_panel, set_queue_class, set_queue_lane,
-    show_issue, sla,
+    IssueRow, OpenMenu, Panel, evidence, issues_placeholder, lane_tone, move_queue_item, retest,
+    select_queue_item, set_panel, set_queue_class, set_queue_lane, show_issue, sla,
 };
 use crate::App;
 use crate::panes::Pane;
@@ -226,9 +226,9 @@ fn queue_row(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
         issue.location_label()
     );
     let tag = match f.group_by {
-        GroupBy::Severity => ui::tag(cx, lane_label(issue.lane), lane_tone(issue.lane))
+        GroupBy::Severity => ui::tag(cx, issue.lane.label(), lane_tone(issue.lane))
             .key(format!("findings-queue-state-{id}"))
-            .label(lane_label(issue.lane)),
+            .label(issue.lane.label()),
         GroupBy::State => ui::tag(
             cx,
             SEVERITIES[severity_bucket(&issue.finding.severity)],
@@ -276,7 +276,7 @@ fn plan(app: &App, cx: &Cx, width: f32, chosen: Option<&IssueRow>) -> El<App> {
             weft::row()
                 .gap(space::SM)
                 .align(Align::Center)
-                .child(ui::tag(cx, lane_label(issue.lane), lane_tone(issue.lane))),
+                .child(ui::tag(cx, issue.lane.label(), lane_tone(issue.lane))),
         );
     let bound = evidence::part(app, cx, width, issue, false).map(|part| {
         col()
@@ -346,7 +346,7 @@ fn target(cx: &Cx, issue: &IssueRow) -> El<App> {
 /// How to tell the finding is real, from the class's remediation entry.
 fn verify(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
-    let rem = domain::lookup_living_remediation(&issue.finding.vuln_class);
+    let rem = domain::lookup_living_remediation(&issue.finding.vuln_class).plain();
     let words = if rem.verification_step.trim().is_empty() {
         role::body(t, "No verification step is on record for this class.")
             .color(t.colors.text_muted)

@@ -103,6 +103,8 @@ enum OpenMenu {
     EditIncidentSeverity,
     EditIncidentStatus,
     ReDetailTab,
+    PostureFilter,
+    IncidentFilter,
 }
 
 pub struct State {
@@ -126,6 +128,8 @@ pub struct State {
     ht_oast_url: String,
     ht_rows: Vec<HoneytokenRow>,
     ht_busy: bool,
+    /// The New canary dialog is open.
+    ht_new: bool,
     /// The honeytokens whose decoy value is shown; every other value is masked.
     ht_revealed: BTreeSet<String>,
     // Living Remediation
@@ -196,6 +200,7 @@ impl Default for State {
             ht_oast_url: "http://127.0.0.1:49999".to_string(),
             ht_rows: Vec::new(),
             ht_busy: false,
+            ht_new: false,
             ht_revealed: BTreeSet::new(),
             rem_query,
             rem_result,
@@ -412,96 +417,108 @@ pub fn subtabs(app: &App) -> Vec<ui::SubTab> {
 pub fn select_section(app: &mut App, index: usize) {
     app.protect.tab = ProtectTab::from_index(index);
     app.protect.open = None;
+    app.protect.ht_new = false;
     if app.protect.tab != ProtectTab::Vault {
         vault::leave(app);
     }
 }
 
-/// The island header's actions (`panes::header_actions`): the section's primary actions.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`): each section's search, filter and
+/// actions, and its one primary.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let st = &app.protect;
-    let action = |key: &str, label: &'static str, glyph: Builtin| {
-        (ui::chrome_button(key, label, glyph), label)
+    let tools = ui::header_tools("protect-tools");
+    // A running vault step says so where the header's words are.
+    let tools = if st.tab == ProtectTab::Vault
+        && st.vault.busy
+        && st.vault.phase != vault::Phase::Checking
+    {
+        tools.count("Working")
+    } else {
+        tools
     };
-    let done = |(b, _): (ui::IconBtn<App>, &'static str)| b.build(cx);
     match st.tab {
-        ProtectTab::Secrets | ProtectTab::Posture => Vec::new(),
-        ProtectTab::Vault => {
-            let (add, label) = action("protect-vault-add", "Add secret", Builtin::Plus);
-            vec![done((
-                add.disabled(st.vault.phase != vault::Phase::Unlocked)
-                    .on_press(|s: &mut App, _| s.protect.vault.dialog = Some(vault::Dialog::Add)),
-                label,
-            ))]
-        }
+        ProtectTab::Vault => match st.vault.phase {
+            vault::Phase::Unlocked => tools
+                .tool("protect-vault-lock", "Lock", Builtin::Lock, false, |s, _| {
+                    vault::lock(s)
+                })
+                .primary(
+                    "protect-vault-add",
+                    "Add secret",
+                    Some(Builtin::Plus),
+                    false,
+                    |s, _| s.protect.vault.dialog = Some(vault::Dialog::Add),
+                ),
+            _ => tools,
+        },
+        ProtectTab::Secrets => secrets::header_tools(app, cx, tools),
         ProtectTab::Honeytokens => {
-            let (refresh, l1) = action(
+            let tools = tools.tool(
                 "protect-ht-refresh",
                 "Refresh honeytokens",
                 Builtin::Refresh,
+                false,
+                |s, _| load_honeytokens(s),
             );
-            let (mint, l2) = action("protect-ht-mint", "Mint canary", Builtin::Plus);
-            vec![
-                done((refresh.on_press(|s: &mut App, _| load_honeytokens(s)), l1)),
-                done((
-                    mint.disabled(st.ht_busy)
-                        .on_press(|s: &mut App, _| mint_and_persist_honeytoken(s)),
-                    l2,
-                )),
-            ]
+            let tools = if st.ht_rows.is_empty() {
+                tools
+            } else {
+                tools.count(ui::count_label(st.ht_rows.len(), "canary", "canaries"))
+            };
+            tools.primary(
+                "protect-ht-mint",
+                "New canary",
+                Some(Builtin::Plus),
+                false,
+                |s, _| s.protect.ht_new = true,
+            )
         }
         ProtectTab::Remediation => {
             let bundle = remediation_bundle(&st.rem_result);
-            let (copy, l) = action("protect-rem-copy", "Copy guidance", Builtin::Copy);
-            vec![done((
-                copy.on_press(move |s: &mut App, act: &mut Act| {
-                    act.copy(bundle.clone());
-                    s.toast(Tone::Success, "Copied the remediation guidance.");
-                }),
-                l,
-            ))]
+            tools
+                .search(
+                    "protect-rem-query",
+                    "Class or CWE",
+                    &st.rem_query,
+                    |s: &mut App, v| {
+                        s.protect.rem_result = lookup_living_remediation(&v);
+                        s.protect.rem_query = v;
+                    },
+                )
+                .tool(
+                    "protect-rem-copy",
+                    "Copy guidance",
+                    Builtin::Copy,
+                    false,
+                    move |s, act| {
+                        act.copy(bundle.clone());
+                        s.toast(Tone::Success, "Copied the remediation guidance.");
+                    },
+                )
         }
-        ProtectTab::BlueIncidents => {
-            let (new, l1) = action("protect-blue-new", "New incident", Builtin::Plus);
-            let (import, l2) = action(
-                "protect-blue-import",
-                "Import incidents JSON",
-                Builtin::Upload,
-            );
-            vec![
-                done((
-                    new.selected(st.inc_creating)
-                        .on_press(|s: &mut App, _| s.protect.inc_creating = true),
-                    l1,
-                )),
-                done((
-                    import.on_press(|_s: &mut App, act: &mut Act| open_incidents_panel(act)),
-                    l2,
-                )),
-            ]
-        }
-        ProtectTab::StaticRe => {
-            let (sample, l1) = action("protect-re-load-elf", "Load sample ELF", Builtin::File);
-            let (pick, l2) = action("protect-re-pick", "Open binary", Builtin::Folder);
-            vec![
-                done((
-                    sample
-                        .disabled(st.re_busy)
-                        .on_press(|s: &mut App, _| load_sample_elf(s)),
-                    l1,
-                )),
-                done((
-                    pick.disabled(st.re_busy)
-                        .on_press(|_s: &mut App, act: &mut Act| {
-                            act.open_panel(
-                                "protect-re-binary",
-                                OpenOptions::new().title("Select binary for static triage"),
-                            );
-                        }),
-                    l2,
-                )),
-            ]
-        }
+        ProtectTab::Posture => posture::header_tools(app, cx, tools),
+        ProtectTab::BlueIncidents => incidents::header_tools(app, cx, tools),
+        ProtectTab::StaticRe => tools
+            .tool(
+                "protect-re-load-elf",
+                "Load sample ELF",
+                Builtin::File,
+                st.re_busy,
+                |s, _| load_sample_elf(s),
+            )
+            .primary(
+                "protect-re-pick",
+                "Open binary",
+                Some(Builtin::Folder),
+                st.re_busy,
+                |_s, act| {
+                    act.open_panel(
+                        "protect-re-binary",
+                        OpenOptions::new().title("Select binary for static triage"),
+                    );
+                },
+            ),
     }
 }
 
@@ -522,15 +539,14 @@ fn note_line(cx: &Cx, key: &str, words: impl Into<String>, danger: bool) -> El<A
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let pane_w = app.pane_width(cx, Pane::Protect);
     let size = app.pane_size(cx, Pane::Protect);
     let body = match app.protect.tab {
-        ProtectTab::Vault => vault::view(app, cx, size, pane_w),
-        ProtectTab::Secrets => view_secrets(app, cx, size, pane_w),
-        ProtectTab::Honeytokens => view_honeytokens(app, cx, size, pane_w),
-        ProtectTab::Remediation => view_remediation(app, cx, size, pane_w),
-        ProtectTab::Posture => view_posture(app, cx, size, pane_w),
-        ProtectTab::BlueIncidents => view_blue_incidents(app, cx, size, pane_w),
+        ProtectTab::Vault => vault::view(app, cx),
+        ProtectTab::Secrets => view_secrets(app, cx, size),
+        ProtectTab::Honeytokens => view_honeytokens(app, cx),
+        ProtectTab::Remediation => view_remediation(app, cx),
+        ProtectTab::Posture => view_posture(app, cx),
+        ProtectTab::BlueIncidents => view_blue_incidents(app, cx),
         ProtectTab::StaticRe => view_static_re(app, cx, size),
     };
     col()
@@ -539,6 +555,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .h_full()
         .child(body)
         .children(vault::dialogs(app, cx))
+        .children(honeytoken_dialog(app, cx))
 }
 
 #[cfg(test)]

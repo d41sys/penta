@@ -694,6 +694,9 @@ fn skill_editor_part(cx: &Cx, st: &State, mode: Option<El<App>>) -> El<App> {
             .build(cx),
         )
         .build(cx.theme())
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
 }
 
 fn skill_preview_part(cx: &Cx, st: &State, note: Option<String>, mode: Option<El<App>>) -> El<App> {
@@ -708,6 +711,9 @@ fn skill_preview_part(cx: &Cx, st: &State, note: Option<String>, mode: Option<El
         ))
         .body([preview_region(cx, "notes-skill-preview-col", &st.skill_md)])
         .build(cx.theme())
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
 }
 
 /// The chosen playbook in the box `size`: why it is blocked, then its text.

@@ -14,7 +14,7 @@ use super::{lineage, saved_changed};
 use crate::App;
 use crate::panes::Pane;
 use ui::grid::{self as cells, Col, Ink, Table};
-use ui::{self, FadeScroll, Held, Item, Kind};
+use ui::{self, FadeScroll, Held, Kind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum View {
@@ -309,24 +309,48 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
         .build(t)
 }
 
-/// The Records / Lineage switch.
-fn switch(cx: &Cx, current: View) -> Item<App> {
-    let labels = ["Records", "Lineage"];
-    let w =
-        ui::control_w(cx.theme(), labels[0], false) + ui::control_w(cx.theme(), labels[1], false);
-    let seg = ui::segmented("privacy-inv-view", "What to show", labels)
-        .selected(Some(usize::from(current == View::Lineage)))
-        .on_select(|app: &mut App, _, i| {
-            app.privacy.inventory.view = if i == 1 { View::Lineage } else { View::Records };
-        })
-        .build(cx);
-    Item::new(seg, w + 8.0)
+/// The header's tools: the Records / Lineage switch, then the chosen view's own.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let view = app.privacy.inventory.view;
+    let (switch, w) = super::view_switch(
+        cx,
+        "privacy-inv-view",
+        ["Records", "Lineage"],
+        view == View::Lineage,
+        |app, lineage| {
+            app.privacy.inventory.view = if lineage {
+                View::Lineage
+            } else {
+                View::Records
+            };
+        },
+    );
+    let tools = tools.control(switch, w);
+    match view {
+        View::Records => {
+            let n = rows(app).len();
+            let tools = tools.more(
+                MenuOption::new("Scan traffic for more")
+                    .on_press(|app: &mut App, _| app.privacy.tab = super::Tab::Traffic),
+            );
+            if n > 0 {
+                tools.count(ui::count_label(n, "record", "records"))
+            } else {
+                tools
+            }
+        }
+        View::Lineage => lineage::header_tools(app, tools),
+    }
 }
 
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     match app.privacy.inventory.view {
         View::Records => records(app, cx),
-        View::Lineage => lineage::view(app, cx, switch(cx, View::Lineage)),
+        View::Lineage => lineage::view(app, cx),
     }
 }
 
@@ -334,18 +358,9 @@ fn records(app: &App, cx: &Cx) -> El<App> {
     let st = &app.privacy;
     let width = app.pane_width(cx, Pane::Privacy);
     let held = rows(app);
-    let mut bar = ui::toolbar("privacy-inv-bar", width).start(switch(cx, View::Records));
-    bar = bar.more(
-        MenuOption::new("Scan traffic for more")
-            .on_press(|app: &mut App, _| app.privacy.tab = super::Tab::Traffic),
-    );
-    let mut out = col()
-        .key("privacy-inv-root")
-        .w_full()
-        .h_full()
-        .child(bar.build(app, cx));
+    let mut out = col().key("privacy-inv-root").w_full().h_full();
     if st.demo {
-        out = out.child(super::demo_banner(cx));
+        out = out.child(super::demo_line(cx));
     }
     if held.is_empty() {
         let action = ui::button_row("privacy-inv-actions")
@@ -374,7 +389,7 @@ fn records(app: &App, cx: &Cx) -> El<App> {
             "privacy-inv-split",
             "Resize the records and the form",
             &st.inventory.split,
-            (width, app.below_toolbar(cx, Pane::Privacy)),
+            (width, app.body_box(cx, Pane::Privacy).1),
         )
         .over(0.5)
         .build(cx, table, annotate(app, cx, width, r), |s| {

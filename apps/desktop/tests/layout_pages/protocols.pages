@@ -104,10 +104,10 @@ expect protocols-error w > 100
 key Escape
 tick 100
 settle
-press protocols-toolbar-more
+press dynamic-re-tools-more
 tick 100
 settle
-press protocols-toolbar-more:menu:0
+press dynamic-re-tools-more:menu:0
 tick 100
 settle
 expect protocols-limits-dialog w > 100

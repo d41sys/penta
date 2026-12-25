@@ -112,25 +112,11 @@ pub(super) fn honeytoken_kind_label(stored: &str) -> String {
         .map_or_else(|| stored.replace('_', " "), |(l, _)| (*l).to_string())
 }
 
-pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> El<App> {
+pub(super) fn view_honeytokens(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.protect;
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let is_oast = HONEYTOKEN_KINDS
-        .get(st.ht_kind_idx)
-        .is_some_and(|(_, k)| *k == HoneytokenKind::OastCallbackUrl);
-
-    let split = ui::split(
-        "protect-ht-split",
-        "Drag to resize",
-        &st.splits.get("protect-ht-split"),
-        crate::shell::pane_body_size(app, cx, Pane::Protect).unwrap_or((0.0, 0.0)),
-    )
-    .axis(ui::Axis::Vertical)
-    .initial(0.3);
-    let table_w = split.layout().first.0;
-
     let act_w = 2.0 * tk.control_h + 3.0 * tk.gap;
     let cols = [
         Col::fill("Label", 120.0),
@@ -140,7 +126,7 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
         Col::text("Value", 160.0),
         Col::text("", act_w),
     ];
-    let table = grid::Table::new(&ink, &cols).fit(table_w);
+    let table = grid::Table::new(&ink, &cols).fit(app.pane_width(cx, Pane::Protect));
     let rows: Vec<El<App>> = st
         .ht_rows
         .iter()
@@ -202,46 +188,61 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
                 .key(format!("protect-ht-row-{}", ht.id))
         })
         .collect();
-    let list = if rows.is_empty() {
-        ui::empty_state(
+    if rows.is_empty() {
+        return ui::empty_state(
             cx,
             "protect-ht-empty",
             "No honeytokens yet",
-            Some("Mint a canary below, plant it, and any use of it proves a leak."),
-            None,
+            Some("Mint a canary, plant it, and any use of it proves a leak."),
+            Some(
+                ui::button(cx, "protect-ht-new-empty", "New canary", Kind::Quiet)
+                    .icon(Builtin::Plus)
+                    .on_press(|s: &mut App, _| s.protect.ht_new = true)
+                    .build(cx),
+            ),
         )
-    } else {
-        table.body(
-            cx,
-            "protect-ht-table",
-            "protect-ht-scroll",
-            rows,
-            Some(ui::count_label(st.ht_rows.len(), "canary", "canaries")),
-        )
-    };
-    let list_part = ui::part("protect-ht-list")
+        .grow(1.0)
+        .h(0.0);
+    }
+    let list = table.body(
+        cx,
+        "protect-ht-table",
+        "protect-ht-scroll",
+        rows,
+        Some(ui::count_label(st.ht_rows.len(), "canary", "canaries")),
+    );
+    ui::part("protect-ht-list")
         .bar(table.strip(t, "protect-ht-list-strip"))
         .body([list])
-        .build(t);
+        .build(t)
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+}
 
-    let mut form_rows = vec![
-        form::row(
+/// The New canary dialog: what the decoy is called, its shape and where it goes.
+pub(super) fn honeytoken_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.protect;
+    if !st.ht_new || st.tab != ProtectTab::Honeytokens {
+        return Vec::new();
+    }
+    let is_oast = HONEYTOKEN_KINDS
+        .get(st.ht_kind_idx)
+        .is_some_and(|(_, k)| *k == HoneytokenKind::OastCallbackUrl);
+    let dialog = ui::dialog("protect-ht-new", "New canary")
+        .field(form::field(
             cx,
             "protect-ht-label-row",
-            size,
             "Label",
-            "How you will recognise it.",
             ui::field(cx, "protect-ht-label", "Canary label", st.ht_label.clone())
                 .on_change(|s: &mut App, _, v| s.protect.ht_label = v)
                 .build(cx)
-                .w(240.0),
-        ),
-        form::row(
+                .w_full(),
+        ))
+        .field(form::field(
             cx,
             "protect-ht-kind-row",
-            size,
             "Kind",
-            "The shape of the decoy value.",
             ui::select("protect-ht-kind", "Honeytoken kind")
                 .options(HONEYTOKEN_KINDS.iter().map(|(l, _)| *l))
                 .selected(Some(st.ht_kind_idx))
@@ -251,14 +252,13 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
                     s.protect.ht_kind_idx = idx;
                     s.protect.open = None;
                 })
-                .build(cx),
-        ),
-        form::row(
+                .build(cx)
+                .w_full(),
+        ))
+        .field(form::field(
             cx,
             "protect-ht-placement-row",
-            size,
-            "Placement",
-            "Where you plant it, for your records.",
+            "Placement (for your records)",
             ui::field(
                 cx,
                 "protect-ht-placement",
@@ -268,16 +268,13 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
             .placeholder("staging/.env")
             .on_change(|s: &mut App, _, v| s.protect.ht_placement = v)
             .build(cx)
-            .w(240.0),
-        ),
-    ];
-    if is_oast {
-        form_rows.push(form::row(
+            .w_full(),
+        ));
+    let dialog = if is_oast {
+        dialog.field(form::field(
             cx,
             "protect-ht-oast-row",
-            size,
-            "Callback URL",
-            "The local OAST catcher the decoy calls.",
+            "Local OAST catcher URL",
             ui::field(
                 cx,
                 "protect-ht-oast",
@@ -286,60 +283,20 @@ pub(super) fn view_honeytokens(app: &App, cx: &Cx, size: Size, _pane_w: f32) -> 
             )
             .on_change(|s: &mut App, _, v| s.protect.ht_oast_url = v)
             .build(cx)
-            .w(240.0),
-        ));
-    }
-    let mint = row()
-        .key("protect-ht-mint-row")
-        .w_full()
-        .pad_xy(0.0, tk.block)
-        .child(el().grow(1.0))
-        .child(
-            ui::button(
-                cx,
-                "protect-ht-mint-btn",
-                if st.ht_busy {
-                    "Minting…"
-                } else {
-                    "Mint canary"
-                },
-                Kind::Primary,
-            )
-            .disabled(st.ht_busy)
-            .on_press(|s: &mut App, _| mint_and_persist_honeytoken(s))
-            .build(cx),
-        );
-    let editor = col()
-        .key("protect-ht-editor")
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, "protect-ht-editor-scroll", ui::Surface::Island)
-        .child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, tk.block)
-                .child(
-                    ui::text::body(
-                        t,
-                        "Values are masked in the table; show one only to plant it.",
-                    )
-                    .color(t.colors.text_muted)
-                    .w_full(),
-                )
-                .child(form::rows(cx, "protect-ht-new", form_rows))
-                .child(mint),
-        );
-    let new_part = ui::part("protect-ht-new-part")
-        .title("New canary")
-        .body([editor])
-        .build(t);
-
-    split
-        .build(cx, list_part, new_part, |s| {
-            s.protect.splits.at("protect-ht-split")
+            .w_full(),
+        ))
+    } else {
+        dialog
+    };
+    dialog
+        .primary_enabled(!st.ht_busy)
+        .primary("Mint canary", |s: &mut App, _| {
+            s.protect.ht_new = false;
+            mint_and_persist_honeytoken(s);
         })
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
+        .on_dismiss(|s: &mut App, _| {
+            s.protect.ht_new = false;
+            s.protect.open = None;
+        })
+        .build(cx)
 }
