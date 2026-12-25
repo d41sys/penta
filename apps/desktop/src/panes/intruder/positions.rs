@@ -1,7 +1,7 @@
 //! The request template of Intruder: the raw HTTP request with its `§markers§`.
 
 use proxy::IntruderMode;
-use weft::kit::{CodeEditor, Tone};
+use weft::kit::Tone;
 use weft::{Cx, El};
 
 use super::{auto_markers, clear_markers, insert_marker_in_template, recompute_preview};
@@ -61,7 +61,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     let strip = ui::part::title_strip(
         t,
         "intruder-template-strip",
-        Some("Request template"),
+        Some("Request"),
         None,
         status,
         [
@@ -80,21 +80,21 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             ),
         ],
     );
-    let editor = ui::code_editor(
-        cx,
-        "intruder-template",
-        CodeEditor::new(
-            "intruder-template-code",
-            "HTTP request template",
-            s.raw.clone(),
-        )
-        .language("http")
-        .on_change(|app: &mut App, _, next| {
-            app.intruder.raw = next;
-            app.intruder.marker_note = None;
-            recompute_preview(app);
-        }),
-    );
+    // The request panel every tool shows: one strip over plain monospace text (`editor::pair`).
+    let editor = ui::bounded_text_area(
+        "intruder-template-code".to_string(),
+        "HTTP request template".to_string(),
+        "intruder",
+        &s.raw,
+    )
+    .mono()
+    .fill()
+    .on_change(|app: &mut App, _, next| {
+        app.intruder.raw = next;
+        app.intruder.marker_note = None;
+        recompute_preview(app);
+    })
+    .build(cx);
     ui::part("intruder-template")
         .bar(strip)
         .body([editor])

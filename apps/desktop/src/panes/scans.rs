@@ -361,6 +361,17 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                 panel,
             );
     }
+    bar = bar.primary(
+        "scans-new",
+        "New scan",
+        Some(Builtin::Plus),
+        s.wizard_open,
+        |app: &mut App, _| open_wizard(app),
+    );
+    // With no scan there is nothing to refresh, pause or stop.
+    if s.tasks.is_empty() {
+        return bar;
+    }
     bar.tool(
         "scans-refresh",
         "Refresh",
@@ -370,13 +381,6 @@ pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
             refresh_tasks(app);
             wizard::refresh_oast_status(app);
         },
-    )
-    .primary(
-        "scans-new",
-        "New scan",
-        Some(Builtin::Plus),
-        s.wizard_open,
-        |app: &mut App, _| open_wizard(app),
     )
     .more(
         MenuOption::new("Pause all")

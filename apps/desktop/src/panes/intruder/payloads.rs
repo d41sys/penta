@@ -318,6 +318,7 @@ pub(super) fn column(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full()
         .tooltip("Origin every request of the attack goes to");
     let mode = ui::select("intruder-mode", "Attack mode")
+        .max_w(TREE_W * 2.0)
         .options(MODES.iter().map(|(_, l)| *l))
         .selected(MODES.iter().position(|(m, _)| *m == s.mode))
         .open(s.mode_open)
@@ -390,7 +391,7 @@ pub(super) fn column(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full()
         .shrink(0.0)
         .pad_xy(0.0, space::SM)
-        .child(node_settings(app, cx, width, active, sets));
+        .child(node_settings(app, cx, width, active, sets).fill(ui::color::rail(t)));
 
     let column = col()
         .w_full()
@@ -435,6 +436,7 @@ fn type_group(app: &App, cx: &Cx, set: Option<&EditablePayloadSet>, set_count: u
     let s = &app.intruder;
     let kind = set.map_or(PayloadKind::List, |x| x.kind);
     let type_select = ui::select("intruder-payload-type", "Payload type")
+        .max_w(TREE_W * 2.0)
         .options(
             KINDS
                 .iter()
@@ -501,6 +503,7 @@ fn list_group(app: &App, cx: &Cx, active: usize) -> El<App> {
         .map(|(name, vals)| format!("{} ({})", preset_name(name), vals.len()))
         .collect::<Vec<_>>();
     let preset_select = ui::select("intruder-preset", "Preset")
+        .max_w(TREE_W * 2.0)
         .options(presets)
         .selected((!s.presets.is_empty()).then_some(s.selected_preset))
         .open(s.preset_open)
@@ -519,7 +522,7 @@ fn list_group(app: &App, cx: &Cx, active: usize) -> El<App> {
                     .disabled(s.presets.is_empty())
                     .on_press(|app: &mut App, _| load_preset(app, false))
                     .build(cx),
-                ui::button(cx, "intruder-preset-append", "Append", Kind::Ghost)
+                ui::button(cx, "intruder-preset-append", "Append", Kind::Quiet)
                     .disabled(s.presets.is_empty())
                     .on_press(|app: &mut App, _| load_preset(app, true))
                     .build(cx),

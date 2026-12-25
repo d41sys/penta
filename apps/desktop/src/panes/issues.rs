@@ -477,7 +477,25 @@ fn show_definition(app: &mut App, id: &'static str) {
 /// The island header's tools: search, how many, the definitions' sort and reading again.
 pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let s = &app.issues;
-    let mut out = ui::header_tools(TOOLBAR);
+    let tk = Tokens::of(cx.theme());
+    let mode = ui::segmented("issues-mode", "Show", MODES)
+        .chrome()
+        .selected(Some(s.mode as usize))
+        .on_select(|app: &mut App, _, i| {
+            app.issues.mode = if i == 1 {
+                Mode::Definitions
+            } else {
+                Mode::Found
+            };
+            app.issues.sort_open = false;
+        })
+        .build(cx);
+    let mode_w = MODES
+        .iter()
+        .map(|m| ui::text_w(tk.text.label.size, m) + 2.0 * space::MD + space::XXS)
+        .sum::<f32>()
+        + 2.0 * space::XXS;
+    let mut out = ui::header_tools(TOOLBAR).control(mode, mode_w);
     match s.mode {
         Mode::Found if !s.raised.is_empty() => {
             let groups = s.groups();
@@ -504,6 +522,11 @@ pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
                     &s.def_query,
                     |app: &mut App, v| app.issues.def_query = v,
                 )
+                .count(ui::count_label(
+                    definitions(&s.def_query, s.sort, s.reversed, &highest_raised(&s.raised)).len(),
+                    "definition",
+                    "definitions",
+                ))
                 .table_settings(
                     "issues-sort",
                     |app: &mut App, on| app.issues.sort_open = on,
@@ -608,49 +631,31 @@ fn severity_group(
     }
 }
 
-/// The two columns: the rail, under its switch between what was found and the catalogue, and
-/// the chosen one. `head` sits at the end of the switch's row.
+/// The two columns: the rail, under `head` when there is one, and the chosen one.
 fn master(
     app: &App,
     cx: &Cx,
     head: Option<El<App>>,
-    list: Option<El<App>>,
+    list: El<App>,
     detail: impl FnOnce((f32, f32)) -> El<App>,
 ) -> El<App> {
     let tk = Tokens::of(cx.theme());
-    let mode = ui::segmented("issues-mode", "Show", MODES)
-        .selected(Some(app.issues.mode as usize))
-        .on_select(|app: &mut App, _, i| {
-            app.issues.mode = if i == 1 {
-                Mode::Definitions
-            } else {
-                Mode::Found
-            };
-            app.issues.sort_open = false;
-        })
-        .build(cx);
-    let rail = col()
-        .w_full()
-        .h_full()
-        .child(
-            row()
-                .key("issues-rail-head")
-                .w_full()
-                .shrink(0.0)
-                .h(tk.bar_h)
-                .pad_edges(weft::Edges {
-                    top: 0.0,
-                    right: space::SM,
-                    bottom: 0.0,
-                    left: tk.inset,
-                })
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(mode)
-                .child(el().grow(1.0))
-                .children(head),
-        )
-        .children(list);
+    let head = head.map(|head| {
+        row()
+            .key("issues-rail-head")
+            .w_full()
+            .shrink(0.0)
+            .h(tk.bar_h)
+            .pad_edges(weft::Edges {
+                top: 0.0,
+                right: space::SM,
+                bottom: 0.0,
+                left: tk.inset,
+            })
+            .align(Align::Center)
+            .child(head)
+    });
+    let rail = col().w_full().h_full().children(head).child(list);
     let split = ui::master_detail(
         "issues-master",
         "Resize the issues and the chosen one",
@@ -665,17 +670,13 @@ fn found(app: &App, cx: &Cx) -> El<App> {
     let s = &app.issues;
     let groups = s.groups();
     if s.raised.is_empty() {
-        return master(app, cx, None, None, |_| {
-            ui::empty_state(
-                cx,
-                "issues-found-empty",
-                "No issues found yet",
-                Some(
-                    "Findings and passive alerts appear here, grouped by the issue that raised them.",
-                ),
-                None,
-            )
-        });
+        return ui::empty_state(
+            cx,
+            "issues-found-empty",
+            "No issues found yet",
+            Some("Findings and passive alerts appear here, grouped by the issue that raised them."),
+            None,
+        );
     }
     let host = s.host.as_ref().map(|h| {
         let words = format!("Host: {h}");
@@ -689,7 +690,7 @@ fn found(app: &App, cx: &Cx) -> El<App> {
             .tooltip("Show every host")
     });
     if groups.is_empty() {
-        return master(app, cx, host, None, |_| {
+        return master(app, cx, host, el(), |_| {
             ui::empty_scene(
                 cx,
                 "issues-found-none",
@@ -742,7 +743,7 @@ fn found(app: &App, cx: &Cx) -> El<App> {
         );
     }
     let list = ui::rail_list(cx, "issues-groups", "Issues by severity", rows);
-    master(app, cx, host, Some(list), |size| {
+    master(app, cx, host, list, |size| {
         group_detail(app, cx, &groups, chosen, size)
     })
 }
@@ -1099,20 +1100,18 @@ fn definitions_view(app: &App, cx: &Cx) -> El<App> {
     let highest = highest_raised(&s.raised);
     let defs = definitions(&s.def_query, s.sort, s.reversed, &highest);
     if defs.is_empty() {
-        return master(app, cx, None, None, |_| {
-            ui::empty_scene(
-                cx,
-                "issues-defs-none",
-                ui::Art::NoResults,
-                "No definitions match",
-                Some("Search by name, ID, type or description."),
-                Some(
-                    ui::button(cx, "issues-defs-clear", "Clear search", Kind::Quiet)
-                        .on_press(|app: &mut App, _| app.issues.def_query.clear())
-                        .build(cx),
-                ),
-            )
-        });
+        return ui::empty_scene(
+            cx,
+            "issues-defs-none",
+            ui::Art::NoResults,
+            "No definitions match",
+            Some("Search by name, ID, type or description."),
+            Some(
+                ui::button(cx, "issues-defs-clear", "Clear search", Kind::Quiet)
+                    .on_press(|app: &mut App, _| app.issues.def_query.clear())
+                    .build(cx),
+            ),
+        );
     }
     let chosen = s
         .chosen_def
@@ -1157,13 +1156,8 @@ fn definitions_view(app: &App, cx: &Cx) -> El<App> {
     } else {
         rows.extend(defs.iter().map(|d| row_of(d, true)));
     }
-    let count = ui::text::label(
-        cx.theme(),
-        ui::count_label(defs.len(), "definition", "definitions"),
-    )
-    .key("issues-defs-count");
     let list = ui::rail_list(cx, "issues-defs", "Issue definitions", rows);
-    master(app, cx, Some(count), Some(list), |_| {
+    master(app, cx, None, list, |_| {
         definition_detail(cx, chosen, typical(chosen, &highest))
     })
 }

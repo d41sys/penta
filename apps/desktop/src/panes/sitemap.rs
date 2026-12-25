@@ -1649,13 +1649,15 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
 
 // ---- Requests table ----------------------------------------------------------------------
 
-const REQUEST_COLS: [grid::Col<'static>; 6] = [
+const REQUEST_COLS: [grid::Col<'static>; 7] = [
     grid::Col::num("#", 64.0).drops(3),
     grid::Col::text("Method", 72.0).drops(2),
     grid::Col::fill("Path", 120.0),
     grid::Col::num("Status", 68.0).drops(4),
     grid::Col::text("Tool", 84.0).drops(5),
     grid::Col::num("Issues", 60.0).drops(6),
+    // Room at the end, so the last figures stop on the inset every strip keeps.
+    grid::Col::text("", 0.0),
 ];
 
 /// The requests of the chosen branch, newest first, in a part of their own.
@@ -1726,6 +1728,7 @@ fn requests_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                             grid::data(&ink, r.findings.to_string(), t.colors.danger)
                                 .text_align(TextAlign::End)
                         }),
+                        None,
                     ],
                 )
                 .key(format!("sitemap-req-{id}"))

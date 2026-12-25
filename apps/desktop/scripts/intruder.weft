@@ -16,7 +16,7 @@ settle
 focus intruder-target:input
 select-all
 type http://127.0.0.1:{lab}
-focus intruder-template-code:input
+focus intruder-template-code:area
 select-all
 type GET /search?q=a&x=b HTTP/1.1
 key Enter

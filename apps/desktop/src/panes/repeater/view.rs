@@ -18,7 +18,7 @@ use super::{
 use crate::App;
 use crate::http_text::response_text;
 use crate::panes::Pane;
-use crate::panes::editor::pair::{Half, Pair, Status, Which};
+use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 use crate::panes::editor::view::{DetailView, Mode, SideView};
 use crate::panes::message::{self, MenuKind, Message};
 use ui::{self, Kind, Tokens, space};
@@ -219,18 +219,6 @@ fn words(shown: &Shown) -> String {
     }
 }
 
-/// A failed send in one line: a name that does not resolve is told as that, not as the
-/// resolver's record of its query.
-fn failed_words(error: &str) -> String {
-    match error
-        .split_once("DNS resolution failed for '")
-        .and_then(|(_, rest)| rest.split_once('\''))
-    {
-        Some((host, _)) => format!("Request failed: could not resolve {host}."),
-        None => format!("Request failed: {error}"),
-    }
-}
-
 fn response_half<'a>(
     app: &'a App,
     cx: &Cx,
@@ -272,7 +260,8 @@ fn response_half<'a>(
         }
         _ => Half::empty(words),
     };
-    half.status(status)
+    half.failed(matches!(shown, Shown::Failed(_)))
+        .status(status)
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
