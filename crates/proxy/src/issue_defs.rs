@@ -307,7 +307,7 @@ const CATALOG: &[IssueDef] = &[
         "Weak Content-Security-Policy directive",
         Severity::Medium,
         Some(693),
-        "The response's Content-Security-Policy lets injected script run anyway: it allows it (with 'unsafe-inline', 'unsafe-eval' or a source such as * or https:) or has no directive that limits scripts.",
+        "The response's Content-Security-Policy lets injected script run anyway: it allows 'unsafe-inline', 'unsafe-eval' or a source such as * or https:, or it has no directive that limits scripts.",
         "Set script-src, or default-src, without the weak sources the alert lists; use nonces or hashes for inline script instead of 'unsafe-inline'.",
         &[MDN_CSP],
     ),
