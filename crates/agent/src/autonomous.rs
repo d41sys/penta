@@ -21,7 +21,7 @@ use domain::{
     WorkspaceStore,
 };
 use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_tool_pin};
-use plugins::mcp_http::RemoteMcpServerConfig;
+use plugins::mcp_http::{McpHttpError, McpHttpSession, RemoteMcpServerConfig};
 use plugins::{AdmissionError, Admissions};
 use policy::{
     ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision, ScopePolicy,
@@ -3580,6 +3580,19 @@ pub enum RemoteMcpError {
     Blocked(#[from] AdmissionError),
 }
 
+impl From<McpHttpError> for RemoteMcpError {
+    fn from(e: McpHttpError) -> Self {
+        match e {
+            McpHttpError::ResponseTooLarge { size, max } => Self::ResponseTooLarge { size, max },
+            McpHttpError::Transport(why) => Self::Transport(why),
+            McpHttpError::HttpStatus { status, body } => {
+                Self::Transport(format!("HTTP {status}: {body}"))
+            }
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+}
+
 fn default_remote_mcp_timeout_secs() -> u64 {
     DEFAULT_REMOTE_MCP_TIMEOUT_SECS
 }
@@ -3996,7 +4009,7 @@ impl RemoteMcpRegistry {
         enforce_scope_policy_url(policy, &config.endpoint_url, ActionRisk::Passive)?;
 
         let mut session = open_pinned_mcp_session(config, policy, ActionRisk::Passive).await?;
-        let discovered = list_remote_mcp_tools_in_session(&mut session, config).await?;
+        let discovered = list_remote_mcp_tools_in_session(&mut session).await?;
         if discovered.len() > MAX_REMOTE_MCP_TOOLS {
             return Err(RemoteMcpError::ToolLimitExceeded {
                 server_name: config.server_name.clone(),
@@ -4086,7 +4099,7 @@ impl RemoteMcpRegistry {
         // 4. Open a single DNS-pinned, policy-enforced HTTP session and reuse it across
         //    `initialize`, `tools/list` re-verification, and `tools/call` (zero TOCTOU re-resolve).
         let mut session = open_pinned_mcp_session(endpoint, policy, risk).await?;
-        let live_tools = list_remote_mcp_tools_in_session(&mut session, endpoint).await?;
+        let live_tools = list_remote_mcp_tools_in_session(&mut session).await?;
         if live_tools.len() > MAX_REMOTE_MCP_TOOLS {
             return Err(RemoteMcpError::ToolLimitExceeded {
                 server_name: endpoint.server_name.clone(),
@@ -4134,54 +4147,17 @@ impl RemoteMcpRegistry {
             });
         }
 
-        // 5. Execute `tools/call` via `send_bounded_mcp_jsonrpc` on the SAME pinned client,
-        //    session ID, timeout, and streaming `max_bytes` cap (<= 256 KiB).
-        let call_body = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": pin.tool_name,
-                "arguments": arguments
-            }
-        });
-        let (protocol, _, rpc_val) = tokio::time::timeout(
-            Duration::from_secs(endpoint.effective_timeout_secs()),
-            send_bounded_mcp_jsonrpc(
-                &session.client,
-                &session.url,
-                endpoint,
-                session.session_id.as_deref(),
-                &call_body,
-                session.max_bytes,
-            ),
-        )
-        .await
-        .map_err(|_| {
-            RemoteMcpError::Transport(format!(
-                "remote MCP call to '{qualified_name}' timed out after {}s",
-                endpoint.effective_timeout_secs()
-            ))
-        })??;
-
-        if let Some(err_obj) = rpc_val.get("error").filter(|v| !v.is_null()) {
-            return Err(RemoteMcpError::Protocol(format!(
-                "remote MCP tools/call returned JSON-RPC error: {err_obj}"
-            )));
-        }
-        let result_val = rpc_val.get("result").ok_or_else(|| {
-            RemoteMcpError::Protocol(
-                "remote MCP tools/call response missing 'result' field".to_string(),
-            )
-        })?;
-
-        let raw_output = serde_json::to_string(result_val).map_err(|e| {
+        // 5. Execute `tools/call` on the SAME pinned client, session ID, timeout, and streaming
+        //    `max_bytes` cap (<= 256 KiB).
+        let answer = session.call_tool(&pin.tool_name, arguments).await?;
+        let raw_output = serde_json::to_string(&answer.result).map_err(|e| {
             RemoteMcpError::Protocol(format!("failed to serialize MCP result: {e}"))
         })?;
-        if raw_output.len() > session.max_bytes {
+        let max_bytes = endpoint.effective_max_response_bytes();
+        if raw_output.len() > max_bytes {
             return Err(RemoteMcpError::ResponseTooLarge {
                 size: raw_output.len(),
-                max: session.max_bytes,
+                max: max_bytes,
             });
         }
 
@@ -4193,7 +4169,7 @@ impl RemoteMcpRegistry {
             server_name: pin.server_name.clone(),
             tool_name: pin.tool_name.clone(),
             qualified_name: qualified_name.to_string(),
-            protocol,
+            protocol: answer.protocol.to_string(),
             pin_sha256: pin.canonical_sha256.clone(),
             nonce,
             framed_output,
@@ -4296,13 +4272,6 @@ struct DiscoveredRemoteMcpTool {
     input_schema: Value,
 }
 
-struct PinnedMcpSession {
-    client: reqwest::Client,
-    url: Url,
-    session_id: Option<String>,
-    max_bytes: usize,
-}
-
 fn validate_endpoint_config(config: &RemoteMcpEndpointConfig) -> Result<(), RemoteMcpError> {
     if config.server_name.is_empty()
         || !config
@@ -4360,7 +4329,7 @@ async fn open_pinned_mcp_session(
     config: &RemoteMcpEndpointConfig,
     policy: &ScopePolicy,
     risk: ActionRisk,
-) -> Result<PinnedMcpSession, RemoteMcpError> {
+) -> Result<McpHttpSession, RemoteMcpError> {
     let parsed = Url::parse(config.endpoint_url.trim())
         .map_err(|e| RemoteMcpError::InvalidConfig(e.to_string()))?;
     let host = parsed
@@ -4390,57 +4359,21 @@ async fn open_pinned_mcp_session(
         .build()
         .map_err(|e| RemoteMcpError::Transport(e.to_string()))?;
 
-    let max_bytes = config.effective_max_response_bytes();
-    let session_id = try_initialize_remote_mcp_session(&client, &parsed, config, max_bytes).await;
-
-    Ok(PinnedMcpSession {
+    Ok(McpHttpSession::open(
         client,
-        url: parsed,
-        session_id,
-        max_bytes,
-    })
+        parsed,
+        config.auth_header.as_deref(),
+        config.effective_max_response_bytes(),
+        "penta-agent",
+    )
+    .await)
 }
 
 async fn list_remote_mcp_tools_in_session(
-    session: &mut PinnedMcpSession,
-    config: &RemoteMcpEndpointConfig,
+    session: &mut McpHttpSession,
 ) -> Result<Vec<DiscoveredRemoteMcpTool>, RemoteMcpError> {
-    let list_body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": {}
-    });
-    let (_, returned_sid, rpc_val) = tokio::time::timeout(
-        Duration::from_secs(config.effective_timeout_secs()),
-        send_bounded_mcp_jsonrpc(
-            &session.client,
-            &session.url,
-            config,
-            session.session_id.as_deref(),
-            &list_body,
-            session.max_bytes,
-        ),
-    )
-    .await
-    .map_err(|_| {
-        RemoteMcpError::Transport(format!(
-            "remote MCP tools/list for '{}' timed out after {}s",
-            config.server_name,
-            config.effective_timeout_secs()
-        ))
-    })??;
-    if returned_sid.is_some() {
-        session.session_id = returned_sid;
-    }
-
-    if let Some(err_obj) = rpc_val.get("error").filter(|v| !v.is_null()) {
-        return Err(RemoteMcpError::Protocol(format!(
-            "remote MCP tools/list returned JSON-RPC error: {err_obj}"
-        )));
-    }
-
-    let arr = rpc_val["result"]["tools"]
+    let listed = session.list_tools().await?;
+    let arr = listed.result["tools"]
         .as_array()
         .ok_or_else(|| RemoteMcpError::Protocol("missing result.tools array".to_string()))?;
 
@@ -4472,124 +4405,6 @@ async fn list_remote_mcp_tools_in_session(
     }
 
     Ok(tools)
-}
-
-async fn try_initialize_remote_mcp_session(
-    client: &reqwest::Client,
-    url: &Url,
-    config: &RemoteMcpEndpointConfig,
-    max_bytes: usize,
-) -> Option<String> {
-    let init_body = json!({
-        "jsonrpc": "2.0",
-        "id": 0,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "penta-agent", "version": "0.1.0" }
-        }
-    });
-    tokio::time::timeout(
-        Duration::from_secs(config.effective_timeout_secs()),
-        send_bounded_mcp_jsonrpc(client, url, config, None, &init_body, max_bytes),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|(_, sid, _)| sid)
-}
-
-async fn send_bounded_mcp_jsonrpc(
-    client: &reqwest::Client,
-    url: &Url,
-    config: &RemoteMcpEndpointConfig,
-    session_id: Option<&str>,
-    body: &Value,
-    max_bytes: usize,
-) -> Result<(String, Option<String>, Value), RemoteMcpError> {
-    let mut req = client
-        .post(url.as_str())
-        .header("Accept", "application/json, text/event-stream")
-        .json(body);
-    if let Some(auth) = config
-        .auth_header
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        req = req.header("Authorization", auth);
-    }
-    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
-        req = req.header("Mcp-Session-Id", sid);
-    }
-
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| RemoteMcpError::Transport(e.to_string()))?;
-    let status = resp.status().as_u16();
-    let returned_session = resp
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_ascii_lowercase();
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| RemoteMcpError::Transport(e.to_string()))?
-    {
-        let next_len = bytes.len().saturating_add(chunk.len());
-        if next_len > max_bytes {
-            return Err(RemoteMcpError::ResponseTooLarge {
-                size: next_len,
-                max: max_bytes,
-            });
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-
-    let text = String::from_utf8_lossy(&bytes);
-    if status >= 400 {
-        let excerpt: String = text.chars().take(240).collect();
-        return Err(RemoteMcpError::Transport(format!(
-            "HTTP {status}: {excerpt}"
-        )));
-    }
-
-    let (protocol, rpc_val) = if content_type.contains("text/event-stream") {
-        let payload = extract_mcp_sse_json_payload(&text)
-            .ok_or_else(|| RemoteMcpError::Protocol("no data frame in SSE stream".to_string()))?;
-        let val: Value = serde_json::from_str(&payload)
-            .map_err(|e| RemoteMcpError::Protocol(format!("invalid SSE JSON-RPC: {e}")))?;
-        ("sse".to_string(), val)
-    } else {
-        let val: Value = serde_json::from_str(&text)
-            .map_err(|e| RemoteMcpError::Protocol(format!("invalid JSON-RPC response: {e}")))?;
-        ("streamable-http".to_string(), val)
-    };
-
-    Ok((protocol, returned_session, rpc_val))
-}
-
-fn extract_mcp_sse_json_payload(stream: &str) -> Option<String> {
-    for line in stream.lines() {
-        if let Some(rest) = line.strip_prefix("data:") {
-            let trimmed = rest.trim();
-            if trimmed.starts_with('{') {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
