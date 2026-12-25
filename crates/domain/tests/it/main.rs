@@ -25,4 +25,5 @@ mod static_re_adversarial;
 mod store_integrity_hardening;
 mod traffic_import;
 mod triage_and_stride;
+mod trust;
 mod wasm_re_security;

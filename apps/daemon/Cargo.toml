@@ -19,6 +19,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 policy = { path = "../../crates/policy" }
+os = { path = "../../crates/os", features = ["test-home"] }
 
 [lints]
 workspace = true

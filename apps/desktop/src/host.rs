@@ -488,6 +488,15 @@ impl Host {
         }
     }
 
+    /// Put the saved listener settings back to the defaults, for when they cannot be read.
+    pub fn reset_listener(&self) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let store = self.store.clone();
+        let task = self
+            .runtime
+            .spawn_blocking(move || ListenerSettings::reset(&store));
+        async move { task.await.map_err(|e| e.to_string())? }
+    }
+
     /// Change the saved listener settings with `edit` and hand them to the running proxy and
     /// SOCKS5 proxy at once; resolves to what is saved. A refused change saves and applies
     /// nothing. `edit` runs off the async threads, so it may read files.
@@ -1464,7 +1473,13 @@ mod upstream_tests {
                 .await
                 .unwrap_err();
             assert!(refused.contains("unreadable"), "{refused}");
+            assert!(direct.lock().unwrap().is_empty());
+            // The way out: back to the defaults, and requests go again.
+            host.reset_listener().await.unwrap();
+            host.replay(request(origin), None, SendSettings::default())
+                .await
+                .unwrap();
         });
-        assert!(direct.lock().unwrap().is_empty());
+        assert!(!direct.lock().unwrap().is_empty());
     }
 }

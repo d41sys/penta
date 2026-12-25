@@ -2983,6 +2983,8 @@ mod tests {
                 "PENTA_STOP_TEST",
                 format!("{}|{held_addr}|{dead_addr}", dir.display()),
             )
+            // The shells it runs write their history here, not in the developer's home.
+            .env("HOME", &dir)
             .kill_on_drop(true)
             .spawn()
             .unwrap();

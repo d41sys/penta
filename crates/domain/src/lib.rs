@@ -240,6 +240,7 @@ pub use store::{
     PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
     restore_backup, salvage_workspace, workspace_database,
 };
+pub use store::{InactiveGrant, adopt_used_workspaces, trust_problem};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,

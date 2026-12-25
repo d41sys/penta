@@ -331,12 +331,10 @@ impl AdmissionRecords {
         Self { dir: dir.into() }
     }
 
-    /// The user's records, in `~/.penta`.
+    /// The user's records, in Penta's own folder.
     pub fn for_user() -> Result<Self, AdmissionStoreError> {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .filter(|h| !h.is_empty())
-            .map(|h| Self::at(PathBuf::from(h).join(".penta")))
+        os::penta_home()
+            .map(Self::at)
             .ok_or(AdmissionStoreError::NoHome)
     }
 

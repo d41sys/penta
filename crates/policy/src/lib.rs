@@ -2,8 +2,10 @@
 
 pub mod approval_rules;
 pub mod approval_scope;
+mod body;
 pub mod burp_scope;
 pub mod dns_pin;
+pub mod effect;
 pub mod fs_root;
 pub mod host_policy;
 pub mod identity;
@@ -29,6 +31,9 @@ pub use approval_scope::{
 };
 pub use burp_scope::{BurpScope, BurpScopeError, MAX_BURP_SCOPE_BYTES, parse_burp_scope};
 pub use dns_pin::{DnsPinError, PinnedResolver};
+pub use effect::{
+    AgentGrants, Effect, request_doubt, request_effect, rule_grants_write, tool_rule_note,
+};
 pub use fs_root::{
     DirEntry, EntryKind, FsConfinementError, PickedFileError, WorkspaceLock, WorkspaceRoot,
     read_picked_file,

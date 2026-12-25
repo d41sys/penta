@@ -501,6 +501,15 @@ pub(crate) async fn replay_once(
             return Err(ReplayError::PolicyDenied(reason));
         }
     }
+    // An agent's send that changes or deletes data needs a person's permission.
+    policy
+        .check_agent_send(
+            &working_method,
+            &working_url,
+            wire_headers.iter(),
+            wire_body,
+        )
+        .map_err(ReplayError::PolicyDenied)?;
 
     let upstream =
         Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;

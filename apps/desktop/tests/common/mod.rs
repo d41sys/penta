@@ -159,11 +159,36 @@ pub fn app(folder: &Path) -> Command {
     // give each test its own home beside its workspace, so none touches the developer's.
     let home = folder.parent().unwrap().join("home");
     std::fs::create_dir_all(&home).unwrap();
+    share_trust(&home.join(".penta"));
     cmd.env("PENTA_HOME", home.join(".penta"));
     cmd.env("HOME", home);
     // Which tools the Tools pane lists as installed: a fixed table, not this machine's PATH.
     cmd.env("PENTA_TOOLS_ON_PATH", "httpx,nmap,lldb,sample,log");
     cmd
+}
+
+/// What the test saved in the workspace was recorded under the test process's own home: give
+/// the app's home the same record, or it opens the fixture as one from another machine.
+fn share_trust(home: &Path) {
+    let own = os::penta_home();
+    let Some(seeded) = own.and_then(|dir| read_json(&dir.join("trust.json"))) else {
+        return;
+    };
+    let target = home.join("trust.json");
+    let mut merged = read_json(&target).unwrap_or_else(|| serde_json::json!({}));
+    if let Some(added) = seeded["workspaces"].as_object() {
+        for (db, grants) in added {
+            for (id, digest) in grants.as_object().into_iter().flatten() {
+                merged["workspaces"][db][id] = digest.clone();
+            }
+        }
+    }
+    std::fs::create_dir_all(home).unwrap();
+    std::fs::write(target, merged.to_string()).unwrap();
+}
+
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 /// [`seed`] plus 42 exchanges (#7-#48) with every look History has: each method, the status

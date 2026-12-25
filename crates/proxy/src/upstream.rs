@@ -158,8 +158,13 @@ impl ListenerSettings {
             .get_kv(LISTENER_SETTINGS_KEY)
             .map_err(|e| format!("cannot read the saved proxy listener settings: {e}"))?;
         match raw {
-            Some(raw) => serde_json::from_str(&raw)
-                .map_err(|e| format!("saved proxy listener settings are unreadable: {e}")),
+            Some(raw) => serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "saved proxy listener settings are unreadable: {e}. Nothing is sent until \
+                     they are reset: Settings > Proxy and TLS > Reset, or `penta proxy \
+                     --workspace <dir> --reset-settings`"
+                )
+            }),
             None => Ok(Self::default()),
         }
     }
@@ -185,6 +190,17 @@ impl ListenerSettings {
             .filter(|cert| cert.enabled && !root.join(cert_file(&cert.id)).is_file())
             .map(|cert| format!("the client certificate for {}", cert.destination));
         passwords.chain(certificates).collect()
+    }
+
+    /// Put the saved settings back to the defaults: no upstream proxy, no client certificate.
+    /// The way out when they cannot be read.
+    ///
+    /// # Errors
+    /// The store cannot be written.
+    pub fn reset(store: &WorkspaceStore) -> Result<(), String> {
+        store
+            .delete_kv(LISTENER_SETTINGS_KEY)
+            .map_err(|e| format!("cannot reset the proxy settings: {e}"))
     }
 
     /// Where the listener binds.
@@ -236,6 +252,12 @@ impl ListenerSettings {
             HostPattern::parse(&cert.destination)?;
         }
 
+        // Refused before any secret is touched. Rules and certificates that are off are not in
+        // `self`, so their secrets are not taken for leftovers while any part is off.
+        let json = self.merged_json(store)?;
+        let some_off = store
+            .check_kv_write(LISTENER_SETTINGS_KEY, &json)
+            .map_err(save_failed)?;
         // What is saved now; unreadable settings make every item a new one.
         let before = Self::load(store).unwrap_or_default();
         let retyped: HashSet<String> = secrets.passwords.keys().cloned().collect();
@@ -254,11 +276,12 @@ impl ListenerSettings {
             }
         }
         let listed = passwords.len();
-        passwords.retain(|id, _| {
-            self.upstream_rules
-                .iter()
-                .any(|r| &r.id == id && !r.username.is_empty())
-        });
+        passwords.retain(
+            |id, _| match self.upstream_rules.iter().find(|r| &r.id == id) {
+                Some(rule) => !rule.username.is_empty(),
+                None => some_off,
+            },
+        );
         let changed_passwords = changed_passwords || listed != passwords.len();
         // A password does not follow its rule to another proxy, switched on or not.
         if let Some(moved) = self.upstream_rules.iter().find(|r| {
@@ -294,7 +317,7 @@ impl ListenerSettings {
             if !passwords.is_empty() || !imported.is_empty() {
                 return Err("this workspace has no folder to keep secrets in".to_string());
             }
-            self.write_kv(store)?;
+            write_kv(store, &json)?;
             return Ok(upstream);
         };
         // The order keeps a save cut short from sending anything to the wrong place. A password
@@ -312,11 +335,13 @@ impl ListenerSettings {
                 write_secret(&root, PASSWORDS_FILE, &json)?;
             }
         }
-        self.write_kv(store)?;
+        write_kv(store, &json)?;
         for (id, identity) in &imported {
             write_secret(&root, &cert_file(id), identity.to_combined_pem().as_bytes())?;
         }
-        self.remove_unlisted_secrets(&root);
+        if !some_off {
+            self.remove_unlisted_secrets(&root);
+        }
         Ok(upstream)
     }
 
@@ -345,11 +370,9 @@ impl ListenerSettings {
         }
     }
 
-    fn write_kv(&self, store: &WorkspaceStore) -> Result<(), String> {
-        let failed = |e: String| format!("cannot save the proxy listener settings: {e}");
-        let saved = store
-            .get_kv(LISTENER_SETTINGS_KEY)
-            .map_err(|e| failed(e.to_string()))?;
+    /// These settings over what is stored, so that fields of a newer version are kept.
+    fn merged_json(&self, store: &WorkspaceStore) -> Result<String, String> {
+        let saved = store.get_kv(LISTENER_SETTINGS_KEY).map_err(save_failed)?;
         let mut merged = saved
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|value| match value {
@@ -357,15 +380,10 @@ impl ListenerSettings {
                 _ => None,
             })
             .unwrap_or_default();
-        if let serde_json::Value::Object(map) =
-            serde_json::to_value(self).map_err(|e| failed(e.to_string()))?
-        {
+        if let serde_json::Value::Object(map) = serde_json::to_value(self).map_err(save_failed)? {
             merged.extend(map);
         }
-        let json = serde_json::Value::Object(merged).to_string();
-        store
-            .set_kv(LISTENER_SETTINGS_KEY, &json, crate::now_ms())
-            .map_err(|e| failed(e.to_string()))
+        Ok(serde_json::Value::Object(merged).to_string())
     }
 
     /// What the settings make. An enabled rule or certificate without its secret is an error
@@ -637,6 +655,16 @@ fn check_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Result<(), String> {
 
 fn cert_file(id: &str) -> String {
     format!("{CERT_PREFIX}{id}.pem")
+}
+
+fn save_failed(e: impl std::fmt::Display) -> String {
+    format!("cannot save the proxy listener settings: {e}")
+}
+
+fn write_kv(store: &WorkspaceStore, json: &str) -> Result<(), String> {
+    store
+        .set_kv(LISTENER_SETTINGS_KEY, json, crate::now_ms())
+        .map_err(save_failed)
 }
 
 /// The folder beside the database; `None` for a workspace held in memory.

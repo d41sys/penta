@@ -1110,6 +1110,70 @@ fn spaces_around_the_listener_address_do_not_hide_it() {
     }
 }
 
+/// The proxy password and client certificate files in `dir`.
+fn secret_files(dir: &std::path::Path) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(name, _)| name.starts_with(".penta-vault-"))
+        .map(|(name, path)| Ok((name, std::fs::read(path)?)))
+        .collect()
+}
+
+/// A workspace moved to another folder has its proxy settings off until they are allowed.
+#[test]
+fn a_save_keeps_the_secrets_of_settings_that_are_off() -> TestResult {
+    let key = rcgen::KeyPair::generate()?;
+    let cert = rcgen::CertificateParams::new(vec!["client".to_string()])?.self_signed(&key)?;
+    let identity =
+        proxy::ClientIdentity::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes())?;
+    let (old, store, mut settings) = with_saved_password()?;
+    settings.client_certs = vec![proxy::ClientCertSetting {
+        id: "lab".to_string(),
+        enabled: true,
+        destination: "*".to_string(),
+        subject: "client".to_string(),
+    }];
+    settings.save(
+        &store,
+        SecretChanges {
+            passwords: BTreeMap::new(),
+            client_certs: BTreeMap::from([("lab".to_string(), identity)]),
+        },
+    )?;
+    drop(store);
+    let elsewhere = tempfile::tempdir()?;
+    let dir = elsewhere.path().join("moved");
+    std::fs::rename(&old, &dir)?;
+    let secrets = secret_files(&dir)?;
+    assert_eq!(secrets.len(), 2, "{:?}", secrets.keys());
+
+    let store = WorkspaceStore::open(dir.join("workspace.db"))?;
+    let mut shown = ListenerSettings::load(&store)?;
+    assert!(shown.upstream_rules.is_empty() && shown.client_certs.is_empty());
+    shown.invisible_tls_port = 8443;
+    shown.save(&store, SecretChanges::default())?;
+    assert!(secret_files(&dir)? == secrets, "after another port");
+
+    let mut added = shown.clone();
+    let mut rule = rule(UpstreamKind::Http, "proxy.two.invalid", 8080);
+    rule.id = "new".to_string();
+    rule.username = "operator".to_string();
+    added.upstream_rules.push(rule);
+    let refused = added.save(&store, password("new")).err().ok_or("saved")?;
+    assert!(refused.contains("allow it first"), "{refused}");
+    assert!(secret_files(&dir)? == secrets, "after a refused save");
+
+    for grant in store.inactive_grants()? {
+        assert!(store.accept_grant(&grant.digest)?);
+    }
+    settings.invisible_tls_port = 8443;
+    assert_eq!(ListenerSettings::load(&store)?, settings);
+    settings.save(&store, SecretChanges::default())?;
+    assert!(secret_files(&dir)? == secrets, "after they were allowed");
+    Ok(())
+}
+
 #[test]
 fn a_leftover_that_cannot_be_removed_does_not_fail_a_saved_change() -> TestResult {
     let (dir, store, mut settings) = with_saved_password()?;

@@ -563,6 +563,12 @@ async fn submit_finding_in(
         Ok(GateOutcome::Open { finding, note })
     };
 
+    // The gate sends the attack twice. A second deletion finds nothing and would refute a
+    // finding that is true, so none is sent.
+    if proof.destroys() {
+        return hold_open(DESTRUCTIVE_PROOF_NOTE);
+    }
+
     let needed = NeededProof::of(&draft.cwe);
     // With no proxy named, the proof leaves as the workspace saved.
     let saved;
@@ -623,6 +629,10 @@ async fn submit_finding_in(
     )?;
     Ok(GateOutcome::Verified { finding, report })
 }
+
+const DESTRUCTIVE_PROOF_NOTE: &str = "Not verified: proving this would send a request that \
+    deletes data more than once, so nothing was sent. Send it once yourself and cite the \
+    recorded exchange.";
 
 /// Fingerprint of a finding: class, host and attack URL, so the same bug found twice shares one.
 fn fingerprint(draft: &FindingDraft, proof: &PocProof) -> String {

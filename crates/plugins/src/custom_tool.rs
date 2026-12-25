@@ -629,6 +629,13 @@ async fn execute_http_custom_tool(
         }
     }
 
+    policy.check_agent_send(
+        &template.method,
+        &dry.rendered_target,
+        [],
+        dry.rendered_body.as_bytes(),
+    )?;
+
     let method = reqwest::Method::from_bytes(template.method.as_bytes())
         .map_err(|e| format!("invalid HTTP method '{}': {e}", template.method))?;
 

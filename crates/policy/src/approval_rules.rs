@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use crate::shell_ast::parse_shell_commands;
 
-const REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
+pub(crate) const REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
 
 const TRUSTED_SYSTEM_BIN_DIRS: &[&str] =
     &["/usr/bin", "/usr/local/bin", "/bin", "/opt/homebrew/bin"];

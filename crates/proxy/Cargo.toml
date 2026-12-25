@@ -51,6 +51,7 @@ proptest = { workspace = true }
 rusqlite = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+os = { path = "../os", features = ["test-home"] }
 
 [lints]
 workspace = true

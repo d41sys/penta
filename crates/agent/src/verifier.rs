@@ -131,6 +131,15 @@ pub struct PocRequest {
 }
 
 impl PocRequest {
+    /// Whether sending it deletes data ([`policy::Effect::Destroy`]).
+    fn destroys(&self) -> bool {
+        policy::request_effect(
+            &self.method,
+            &self.url,
+            self.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            self.body.as_deref().unwrap_or_default().as_bytes(),
+        ) == policy::Effect::Destroy
+    }
     /// Render a standalone, shell-safe, secret-redacted `curl` command reproducing this request.
     #[must_use]
     pub fn to_curl_command(&self) -> String {
@@ -311,6 +320,13 @@ impl CompiledOracle {
             Self::Script => obs.script_ran == Some(true),
             Self::All(all) => all.iter().all(|o| o.holds(obs)),
         }
+    }
+}
+
+impl PocProof {
+    /// Whether proving it would delete data: a proof sends its requests more than once.
+    pub(crate) fn destroys(&self) -> bool {
+        self.attack.destroys() || self.control.destroys()
     }
 }
 
@@ -560,6 +576,14 @@ async fn send_limited_now(
             return Err(VerifyError::PolicyDenied(reason));
         }
     }
+    policy
+        .check_agent_send(
+            &method_str,
+            &req.url,
+            req.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            req.body.as_deref().unwrap_or_default().as_bytes(),
+        )
+        .map_err(VerifyError::PolicyDenied)?;
 
     let resolver =
         PinnedResolver::from_system().map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;

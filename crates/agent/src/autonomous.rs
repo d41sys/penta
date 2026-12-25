@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::effect_gate;
 use domain::{
     Actor, BlobStore, CoverageEntryRecord, EventBus, EventKind, FindingRecord, HeaderList,
     HiddenTurns, HypothesisRecord, LlmTurnRecord, RunHistoryHit, RunHistoryKind, TrafficSearchHit,
@@ -24,8 +25,8 @@ use plugins::mcp::{McpError, McpServerIdentity, McpToolDescriptor, compute_mcp_t
 use plugins::mcp_http::{McpHttpError, McpHttpSession, RemoteMcpServerConfig};
 use plugins::{AdmissionError, Admissions};
 use policy::{
-    ActionRisk, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision, ScopePolicy,
-    StreamedOutcome, frame_untrusted_output, generate_run_nonce,
+    ActionRisk, AgentGrants, EgressPacer, NoiseProfile, PinnedResolver, PolicyDecision,
+    ScopePolicy, StreamedOutcome, frame_untrusted_output, generate_run_nonce,
 };
 use protect::{AgentVaultBroker, AuthRole, ModelVisibleScrubber};
 use proxy::api_map::{
@@ -633,6 +634,9 @@ pub struct AutonomousRunOptions {
     pub remote_mcp: Option<Arc<RemoteMcpRegistry>>,
     /// Asked before every tool call; a rejection is returned to the model as the tool result.
     pub approver: Option<ToolApprover>,
+    /// The hosts a person allowed this run to change or delete data on. Without one, and
+    /// without an approver's yes, only reads are sent.
+    pub grants: AgentGrants,
     /// Set to stop the run at the next model reply or tool call.
     pub cancel: Option<Arc<AtomicBool>>,
     /// Earlier conversation (system messages are ignored); the objective continues it.
@@ -705,11 +709,12 @@ impl RunMode {
 /// The operator's answer to a pending tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolDecision {
+    /// Run it. A request that deletes data is still not sent.
     Allow,
+    /// Run it, deletion included: a person allowed this call to delete.
+    AllowDestroy,
     /// `message` is passed to the model as the operator's redirect.
-    Reject {
-        message: Option<String>,
-    },
+    Reject { message: Option<String> },
 }
 
 pub type ToolApprover =
@@ -796,6 +801,7 @@ impl fmt::Debug for AutonomousRunOptions {
             )
             .field("remote_mcp", &self.remote_mcp)
             .field("approver", &self.approver.as_ref().map(|_| "<approver>"))
+            .field("grants", &self.grants)
             .field("cancel", &self.cancel)
             .field("history", &self.history.len())
             .field("context_documents", &self.context_documents.len())
@@ -1787,6 +1793,7 @@ pub async fn run_autonomous_loop_with_options(
                 });
                 continue;
             }
+            let mut approved = None;
             if let Some(approver) = &options.approver {
                 let decision = tokio::select! {
                     decision = approver(call.clone()) => decision,
@@ -1806,7 +1813,25 @@ pub async fn run_autonomous_loop_with_options(
                     skip(&mut messages, &scrubber, result);
                     continue;
                 }
+                approved = Some(decision);
             }
+            let call_policy = match effect_gate::call_policy(
+                ctx.policy,
+                &options.grants,
+                ctx.store,
+                call,
+                approved.as_ref(),
+            ) {
+                Ok(policy) => policy,
+                Err(refused) => {
+                    skip(&mut messages, &scrubber, refused);
+                    continue;
+                }
+            };
+            let call_ctx = AutonomousContext {
+                policy: &call_policy,
+                ..*ctx
+            };
             tool_calls_executed += 1;
             ctx.bus.publish_with_payload(
                 Actor::Agent,
@@ -1820,7 +1845,7 @@ pub async fn run_autonomous_loop_with_options(
                 outcome = execute_agent_tool(
                     call,
                     pacer.as_ref(),
-                    ctx,
+                    &call_ctx,
                     options,
                     &run,
                     &mut store_fault,

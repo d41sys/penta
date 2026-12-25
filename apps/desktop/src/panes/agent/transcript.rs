@@ -186,6 +186,18 @@ fn turns(app: &App, cx: &Cx, width: f32, view: &ChatView) -> Vec<El<App>> {
                     },
                 ));
                 if *status == ToolStatus::PendingApproval {
+                    let asked = agent::ToolCall {
+                        id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                    };
+                    if agent::tool_call_doubt(&asked).is_some() {
+                        out.push(chat::notice(
+                            cx,
+                            &format!("agent-doubt-{idx}-{at_ms}"),
+                            &app.text("agent.unreadable_body"),
+                        ));
+                    }
                     let offer = view.offers.get(call_id);
                     out.push(approval_row(app, cx, id, idx, call_id, offer));
                 }

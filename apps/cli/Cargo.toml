@@ -38,6 +38,7 @@ tar.workspace = true
 url.workspace = true
 proptest.workspace = true
 tempfile = "3"
+os = { path = "../../crates/os", features = ["test-home"] }
 
 [lints]
 workspace = true

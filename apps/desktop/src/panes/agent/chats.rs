@@ -410,13 +410,17 @@ impl TaskRegistry {
                 grants: t.grants.clone(),
                 acp_session: t.acp_session.clone(),
             });
-        if let Some(saved) = saved {
-            let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
-            store
-                .set_kv(&chat_key(id), &json, now_ms())
-                .map_err(|e| e.to_string())?;
-        }
-        self.save_index(store)
+        let chat = match saved {
+            Some(saved) => {
+                let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+                store
+                    .set_kv(&chat_key(id), &json, now_ms())
+                    .map_err(|e| e.to_string())
+            }
+            None => Ok(()),
+        };
+        // The index too when only part of the chat was taken.
+        self.save_index(store).and(chat)
     }
 
     /// Forgets chat `id` in the workspace.

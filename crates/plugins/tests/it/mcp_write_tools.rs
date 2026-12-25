@@ -11,7 +11,7 @@ use plugins::{
     JsonRpcRequest, McpWriteContext, PocFuture, PocSubmission, PocVerifier,
     handle_mcp_server_request_with_ctx, is_write_tool,
 };
-use policy::ScopePolicy;
+use policy::{AgentGrants, ScopePolicy};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -111,6 +111,7 @@ impl Harness {
             workspace: self.workspace.clone(),
             proxy_url: None,
             verifier,
+            grants: Default::default(),
             docker: None,
         })
     }
@@ -1623,5 +1624,80 @@ async fn a_scan_reopens_what_only_the_gate_dismissed() -> TestResult {
     let stored = h.store.get_finding("F-gate")?.ok_or("finding")?;
     assert_eq!(stored.status, "candidate");
     assert!(stored.title.contains("item[name]"), "{}", stored.title);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deletion_needs_its_own_grant_and_a_grant_is_enough_for_writes() -> TestResult {
+    let h = Harness::new("effects")?;
+    let (port, seen) = target().await?;
+    let host = format!("127.0.0.1:{port}");
+    let url = format!("http://{host}/users/1");
+    let delete = json!({ "method": "DELETE", "url": url });
+    let disguised = json!({ "url": url, "headers": { "X-HTTP-Method-Override": "DELETE" } });
+    let post = json!({ "method": "POST", "url": url, "body": "a=1" });
+    let sent = |ctx_grants: AgentGrants| -> Result<McpWriteContext<'_>, Box<dyn Error>> {
+        Ok(McpWriteContext {
+            grants: ctx_grants,
+            ..h.ctx(lab_scope(), None)?
+        })
+    };
+
+    // An allow rule written for every send is no leave to delete.
+    h.allow("send_http")?;
+    let ctx = sent(AgentGrants::default())?;
+    for call_args in [&delete, &disguised] {
+        let (err, out) = call(&ctx, "send_http", call_args.clone()).await;
+        assert!(err, "{out}");
+        assert!(
+            reason(&out).contains(&format!("--allow-destroy {host}")),
+            "{out}"
+        );
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+
+    let writer = sent(AgentGrants::new(
+        std::slice::from_ref(&host),
+        &[],
+        &lab_scope(),
+    )?)?;
+    let (err, out) = call(&writer, "send_http", delete.clone()).await;
+    assert!(err, "{out}");
+    let (err, out) = call(&writer, "send_http", post.clone()).await;
+    assert!(!err, "{out}");
+
+    let destroyer = sent(AgentGrants::new(
+        &[],
+        std::slice::from_ref(&host),
+        &lab_scope(),
+    )?)?;
+    let (err, out) = call(&destroyer, "send_http", delete.clone()).await;
+    assert!(!err, "{out}");
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+
+    // A deny rule wins over the grant.
+    h.rule("DELETE", "deny")?;
+    let (err, out) = call(&destroyer, "send_http", delete).await;
+    assert!(err, "{out}");
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_grant_alone_lets_a_login_post_through() -> TestResult {
+    let h = Harness::new("grant")?;
+    let (port, seen) = target().await?;
+    let ctx = McpWriteContext {
+        grants: AgentGrants::new(&[format!("127.0.0.1:{port}")], &[], &lab_scope())?,
+        ..h.ctx(lab_scope(), None)?
+    };
+    let (err, out) = call(
+        &ctx,
+        "send_http",
+        json!({ "method": "POST", "url": format!("http://127.0.0.1:{port}/login"), "body": "u=a" }),
+    )
+    .await;
+    assert!(!err, "{out}");
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
     Ok(())
 }

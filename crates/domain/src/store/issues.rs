@@ -7,6 +7,7 @@ use std::fmt;
 use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use super::trust::JsonRule;
 use super::{StoreError, WorkspaceStore, current_epoch_ms};
 use crate::{SlaPolicy, TrafficTool};
 
@@ -370,8 +371,15 @@ impl WorkspaceStore {
         Ok(deleted)
     }
 
-    /// Session handling rules as stored JSON documents, in evaluation order.
+    /// Session handling rules as stored JSON documents, in evaluation order; one not given on
+    /// this machine reads as switched off.
     pub fn session_rules_json(&self) -> Result<Vec<String>, StoreError> {
+        let mut rules = self.stored_session_rules()?;
+        self.filter_json_rules(JsonRule::Session, &mut rules);
+        Ok(rules)
+    }
+
+    pub(super) fn stored_session_rules(&self) -> Result<Vec<String>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -398,7 +406,8 @@ impl WorkspaceStore {
             }
         }
         tx.commit()?;
-        Ok(())
+        drop(conn);
+        self.record_json_rules(JsonRule::Session, rules)
     }
 
     /// Raw `Set-Cookie` values recorded on responses from `hostname` (any port), oldest first,

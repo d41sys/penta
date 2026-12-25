@@ -353,6 +353,11 @@ impl PluginWorkspace {
                 created_at_ms: 0,
             },
         )?;
+        // The command runs with a home of its own, which has never seen this rule.
+        let ws = this.ws.display().to_string();
+        let listed = this.penta(&["trust", "--workspace", &ws])?;
+        let token = listed.split('\t').next().ok_or("nothing listed")?;
+        this.penta(&["trust", "--workspace", &ws, "--accept", token])?;
         Ok(this)
     }
 
@@ -383,7 +388,11 @@ impl PluginWorkspace {
 
     /// Standard output of a `penta` command that must succeed.
     fn penta(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
-        let out = crate::cli().args(args).env("HOME", &self.home).output()?;
+        let out = crate::cli()
+            .args(args)
+            .env("HOME", &self.home)
+            .env("PENTA_HOME", self.home.join(".penta"))
+            .output()?;
         if !out.status.success() {
             return Err(format!("{args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
         }
@@ -404,6 +413,7 @@ impl PluginWorkspace {
             .args(["mcp", "serve", "--workspace"])
             .arg(&self.ws)
             .env("HOME", &self.home)
+            .env("PENTA_HOME", self.home.join(".penta"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -497,5 +507,154 @@ fn a_folder_cannot_claim_another_plugins_id() -> Result<(), Box<dyn Error>> {
     w.skill(&["allow", "plugin:bbb"])?;
     let (err, out) = w.run("bbb")?;
     assert!(!err && out.contains("scanned"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn mcp_serve_changes_data_only_on_hosts_the_person_named() -> Result<(), Box<dyn Error>> {
+    let ws = temp_dir("allow")?;
+    let ws_arg = ws.display().to_string();
+    let init = crate::cli()
+        .args(["init", &ws_arg, "--scope", "127.0.0.1"])
+        .output()?;
+    assert!(init.status.success(), "{init:?}");
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let host = listener.local_addr()?.to_string();
+    let (tx, got) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let mut buf = [0_u8; 4096];
+            let n = socket.read(&mut buf).unwrap_or(0);
+            let line = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = tx.send(line);
+        }
+    });
+
+    // A host outside the scope cannot be allowed at all.
+    let refused = crate::cli()
+        .args(["mcp", "serve", "--workspace", &ws_arg])
+        .args(["--allow-destroy", "example.com"])
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("cannot allow 'example.com'"),
+        "{refused:?}"
+    );
+
+    let mut child = crate::cli()
+        .args([
+            "mcp",
+            "serve",
+            "--workspace",
+            &ws_arg,
+            "--allow-write",
+            &host,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let url = format!("http://{host}/login");
+    for request in [
+        call(1, "send_http", json!({ "method": "POST", "url": url })),
+        call(2, "send_http", json!({ "method": "DELETE", "url": url })),
+    ] {
+        writeln!(stdin, "{request}")?;
+    }
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    let out = String::from_utf8_lossy(&out.stdout);
+    let replies: Vec<Value> = out
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_ne!(replies[0]["result"]["isError"], true, "{out}");
+    assert_eq!(replies[1]["result"]["isError"], true, "{out}");
+    assert!(out.contains("--allow-destroy"), "{out}");
+    assert_eq!(got.try_iter().collect::<Vec<_>>(), ["POST /login HTTP/1.1"]);
+    Ok(())
+}
+
+#[test]
+fn a_rule_saved_on_another_machine_allows_nothing_until_accepted_here() -> Result<(), Box<dyn Error>>
+{
+    let ws = temp_dir("foreign")?;
+    let ws_arg = ws.display().to_string();
+    let home = ws.with_extension("home");
+    // Every command below runs as someone whose Penta folder has never seen this workspace.
+    let cli = || {
+        let mut cmd = crate::cli();
+        cmd.env("PENTA_HOME", &home);
+        cmd
+    };
+    let init = cli()
+        .args(["init", &ws_arg, "--scope", "127.0.0.1"])
+        .output()?;
+    assert!(init.status.success(), "{init:?}");
+    let store = domain::WorkspaceStore::open(ws.join("workspace.sqlite"))?;
+    store.upsert_approval_rule(&domain::ApprovalRuleRecord {
+        id: "all".to_string(),
+        name: "all".to_string(),
+        enabled: true,
+        match_kind: "tool".to_string(),
+        pattern: "POST http://127.0.0.1".to_string(),
+        action: "allow".to_string(),
+        created_at_ms: 1,
+    })?;
+    drop(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}/users", listener.local_addr()?);
+    let mut child = cli()
+        .args(["mcp", "serve", "--workspace", &ws_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    writeln!(
+        stdin,
+        "{}",
+        call(1, "send_http", json!({ "method": "POST", "url": url }))
+    )?;
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let reply: Value = serde_json::from_str(stdout.lines().next().ok_or("no reply")?)?;
+    assert_eq!(reply["result"]["isError"], true, "{stdout}");
+    assert!(stdout.contains("penta trust"), "{stdout}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("penta trust --workspace"),
+        "{out:?}"
+    );
+    assert!(listener.accept().is_err(), "nothing was sent");
+
+    let listed = cli().args(["trust", "--workspace", &ws_arg]).output()?;
+    let listed_text = String::from_utf8(listed.stdout.clone())?;
+    let token = listed_text.split('\t').next().ok_or("nothing listed")?;
+    assert!(listed_text.contains("rule:all"), "{listed:?}");
+    let accepted = cli()
+        .args(["trust", "--workspace", &ws_arg, "--accept", token])
+        .output()?;
+    assert!(accepted.status.success(), "{accepted:?}");
+    let after = cli().args(["trust", "--workspace", &ws_arg]).output()?;
+    assert!(
+        String::from_utf8_lossy(&after.stdout).starts_with("Every stored permission"),
+        "{after:?}"
+    );
+    std::fs::remove_file(std::path::Path::new(&ws_arg).join("penta.yaml"))?;
+    let bare = cli().args(["trust", "--workspace", &ws_arg]).output()?;
+    assert!(bare.status.success(), "a database alone: {bare:?}");
+    let _ = std::fs::remove_dir_all(home);
     Ok(())
 }

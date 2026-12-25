@@ -1,5 +1,6 @@
 //! SQLite WAL persistence ledger with versioned, checksum-verified migrations.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,7 @@ pub use ws_history::{
 };
 mod traffic_filter;
 mod traffic_query;
+mod trust;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
     CUT_BODY_REASON, MimeClass, SiteExchange, TrafficPage, TrafficQueryFilter, TrafficQueryResult,
@@ -39,6 +41,7 @@ pub use backup::{
     PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
     restore_backup, salvage_workspace, workspace_database,
 };
+pub use trust::{InactiveGrant, adopt_used_workspaces, trust_problem};
 mod organizer;
 mod recording;
 pub use organizer::{
@@ -1435,15 +1438,19 @@ impl WorkspaceStore {
     /// One value of the workspace's key-value table, read without checking or changing the
     /// database: for a glance at a workspace that is not being opened.
     pub fn peek_kv(path: impl AsRef<Path>, key: &str) -> Result<Option<String>, StoreError> {
-        Self {
+        Self::open_to_read(path)?.get_kv(key)
+    }
+
+    /// The database as it is, without migrating it; only reads work.
+    fn open_to_read(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Ok(Self {
             conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
             body_reader: None,
             body_verdicts: BodyVerdicts::default(),
             health: Arc::default(),
             purge_notice: Arc::default(),
             damage: Arc::default(),
-        }
-        .get_kv(key)
+        })
     }
 
     fn read_only_connection(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
@@ -2063,10 +2070,17 @@ impl WorkspaceStore {
                 rule.updated_at_ms,
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_rewrite_rule(rule)
     }
 
     pub fn list_rewrite_rules(&self) -> Result<Vec<PersistedRewriteRule>, StoreError> {
+        let mut rows = self.stored_rewrite_rules()?;
+        self.filter_rewrite_rules(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_rewrite_rules(&self) -> Result<Vec<PersistedRewriteRule>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -2685,10 +2699,17 @@ impl WorkspaceStore {
                 rule.created_at_ms
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_row(rule)
     }
 
     pub fn list_approval_rules(&self) -> Result<Vec<ApprovalRuleRecord>, StoreError> {
+        let mut rows = self.stored_approval_rules()?;
+        self.filter_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_approval_rules(&self) -> Result<Vec<ApprovalRuleRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -2829,6 +2850,12 @@ impl WorkspaceStore {
     }
 
     pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
+        let (value, refused) = match self.refuse_over_inactive(key, value)? {
+            Some((rest, refusal)) => (Cow::Owned(rest), Err(refusal)),
+            None => (Cow::Borrowed(value), Ok(())),
+        };
+        self.record_kv(key, &value)?;
+        let value = self.keep_inactive(key, &value)?;
         let conn = self
             .conn
             .lock()
@@ -2841,6 +2868,20 @@ impl WorkspaceStore {
                updated_at_ms = excluded.updated_at_ms",
             params![key, value, updated_at_ms],
         )?;
+        refused
+    }
+
+    /// Forget `key` and whatever it holds, so its default applies. Only for a person who asks
+    /// for a setting to be reset.
+    ///
+    /// # Errors
+    /// When the settings cannot be written.
+    pub fn delete_kv(&self, key: &str) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute("DELETE FROM workspace_kv WHERE key = ?1", params![key])?;
         Ok(())
     }
 
@@ -2863,7 +2904,14 @@ impl WorkspaceStore {
         Ok(true)
     }
 
+    /// The value of `key`; what it grants that was not given on this machine is switched off.
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .stored_kv(key)?
+            .and_then(|value| self.filter_kv(key, value)))
+    }
+
+    pub(super) fn stored_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -3011,10 +3059,17 @@ impl WorkspaceStore {
                 hook.updated_at_ms,
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_row(hook)
     }
 
     pub fn list_luau_hooks(&self) -> Result<Vec<LuauHookRecord>, StoreError> {
+        let mut rows = self.stored_luau_hooks()?;
+        self.filter_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_luau_hooks(&self) -> Result<Vec<LuauHookRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -4085,10 +4140,17 @@ impl WorkspaceStore {
                 m.updated_at_ms
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_row(m)
     }
 
     pub fn list_auth_macros(&self) -> Result<Vec<AuthMacroRecord>, StoreError> {
+        let mut rows = self.stored_auth_macros()?;
+        self.filter_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_auth_macros(&self) -> Result<Vec<AuthMacroRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -4154,10 +4216,17 @@ impl WorkspaceStore {
                 t.updated_at_ms
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_row(t)
     }
 
     pub fn list_custom_tools(&self) -> Result<Vec<CustomToolRecord>, StoreError> {
+        let mut rows = self.stored_custom_tools()?;
+        self.filter_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_custom_tools(&self) -> Result<Vec<CustomToolRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
