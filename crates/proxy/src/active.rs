@@ -5,11 +5,14 @@
 //! confirmed differential evidence into findings. Every probe is recorded as Scanner traffic, so
 //! each issue links to the exact request and response that prove it.
 
+mod tries;
+use tries::{RequestTries, Watch};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use domain::{
-    FindingEvidenceRecord, FindingRecord, HeaderList, StoreError, WorkspaceStore,
+    FindingEvidenceRecord, FindingRecord, HeaderList, Role, StoreError, TryReason, WorkspaceStore,
     compute_finding_fingerprint,
 };
 use policy::{ActionRisk, PolicyDecision};
@@ -22,6 +25,7 @@ use url::Url;
 use crate::audit_config::{
     AuditExecutionConfig, AuditRoute, AuditStrategy, FrequentInsertionPointTracker,
 };
+use crate::authz::{SavedIdentities, request_role};
 use crate::intruder::{AttackContext, AttackControl};
 use crate::replay::{
     ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
@@ -30,6 +34,7 @@ use crate::scan_report::{ScanEnding, Untested, UntestedReason};
 use crate::sql_error::{self, SqlErrorKind};
 use crate::suite::ToolSource;
 use crate::templates::{ActiveScope, AuditTemplate, evaluate_yaml_template};
+use crate::traffic_schema::{baseline_refusal, unanswered};
 
 /// Hard ceiling on probes one audit may send.
 pub const MAX_AUDIT_REQUESTS: usize = 50_000;
@@ -839,6 +844,8 @@ pub(crate) struct Scan<'a, 'c> {
     pub(crate) missed: Option<UntestedReason>,
     /// Why the last request that did not go out was refused.
     refused: Option<String>,
+    /// What the check that is running sees, when its answer is to be recorded.
+    watch: Option<tries::Watch>,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -857,6 +864,7 @@ impl<'a, 'c> Scan<'a, 'c> {
             halted: None,
             missed: None,
             refused: None,
+            watch: None,
         }
     }
 }
@@ -901,10 +909,23 @@ impl Scan<'_, '_> {
         match self.answer(req).await {
             Ok(probe) => {
                 self.answered += 1;
+                if let Some(watch) = &mut self.watch {
+                    watch.attacks.push(probe.traffic_id);
+                    if let Some(reason) = unanswered(
+                        &req.url,
+                        probe.status,
+                        probe.header("location").unwrap_or_default(),
+                    ) {
+                        watch.unheard = Some(reason);
+                    }
+                }
                 Some(probe)
             }
             Err(reason) => {
                 self.missed = Some(reason);
+                if let Some(watch) = &mut self.watch {
+                    watch.missed = Some(reason);
+                }
                 None
             }
         }
@@ -1114,6 +1135,9 @@ async fn run_check(
         CheckId::SqlError => sql_error_check(scan, req, point, base).await,
         CheckId::SqlBoolean => {
             if !base.stable {
+                if let Some(watch) = &mut scan.watch {
+                    watch.unstable = true;
+                }
                 return None;
             }
             let pairs: [(&str, &str); 4] = [
@@ -1760,7 +1784,7 @@ fn emit_issue(
     on_event: &mut impl FnMut(AuditEvent),
     report: &mut AuditReport,
     mut issue: AuditIssue,
-) {
+) -> Option<String> {
     let stored = persist(ctx, &issue);
     issue.finding_id = stored.as_ref().map(|(id, _)| id.clone());
     on_event(AuditEvent::Issue {
@@ -1772,7 +1796,9 @@ fn emit_issue(
             reason: err.to_string(),
         });
     }
+    let finding = issue.finding_id.clone();
     report.issues.push(issue);
+    finding
 }
 
 fn scope_of(tpl: &AuditTemplate) -> ActiveScope {
@@ -2141,6 +2167,25 @@ struct Audited {
     done: bool,
 }
 
+/// An out-of-band check whose answer waits for callbacks.
+struct Waiting {
+    request: usize,
+    point: InsertionPoint,
+    base: i64,
+    refusal: Option<TryReason>,
+    role: Role,
+    watch: Watch,
+    /// A callback came for it: what it found is recorded already.
+    answered: bool,
+}
+
+/// Write the tries of a request, keeping the first reason one could not be.
+fn write(ledger: &mut RequestTries, store: &WorkspaceStore, unwritten: &mut Option<String>) {
+    if let Err(why) = ledger.write(store) {
+        unwritten.get_or_insert(why);
+    }
+}
+
 /// Audit every base request. Issues are stored as findings (deduplicated) and streamed through
 /// `on_event` as they are confirmed. An input that is not tested, whatever the ending, is in
 /// [`AuditReport::untested`].
@@ -2186,6 +2231,11 @@ where
         .partition(|t| scope_of(t) == ActiveScope::Request);
     let mut audited: BTreeMap<(&str, &str, &str), Audited> = BTreeMap::new();
     let unsent = Refusals::default();
+    let run = format!("scan-{}", oast.run);
+    let mut unwritten: Option<String> = None;
+    let identities = SavedIdentities::load(ctx.store);
+    // Out-of-band checks say nothing until their callbacks had time to come.
+    let mut waiting: Vec<Waiting> = Vec::new();
 
     // Once the scan is over, the requests left are still gone through, to list their inputs.
     for (index, req) in requests.iter().enumerate() {
@@ -2217,12 +2267,15 @@ where
         earlier.seen = true;
         earlier.done = false;
         earlier.points.extend(points.iter().map(identity));
+        let mut ledger = RequestTries::new(req, &run, &identities);
+        ledger.not_run(&over_limit, UntestedReason::OverRequestLimit);
 
         let inputs = points.len();
         let kept = inputs.min(exec.max_insertion_points_per_request);
         report
             .untested
             .add(req, &points[kept..], UntestedReason::OverRequestLimit);
+        ledger.not_run(&points[kept..], UntestedReason::OverRequestLimit);
         points.truncate(kept);
         let route = Url::parse(&req.url)
             .ok()
@@ -2231,6 +2284,7 @@ where
             points.retain(|p| match frequent.skip(route, p) {
                 Some(reason) => {
                     report.untested.add(req, std::slice::from_ref(p), reason);
+                    ledger.not_run(std::slice::from_ref(p), reason);
                     false
                 }
                 None => true,
@@ -2242,13 +2296,17 @@ where
         if points.is_empty() && inputs > 0 && !whole_request {
             earlier.done = done;
             report.items_done += usize::from(done);
+            write(&mut ledger, ctx.store, &mut unwritten);
             continue;
         }
         if let Some(reason) = scan.over() {
             if points.is_empty() {
                 report.untested.add_request(req, reason);
+                ledger.request_not_run(reason);
             }
             report.untested.add(req, &points, reason);
+            ledger.not_run(&points, reason);
+            write(&mut ledger, ctx.store, &mut unwritten);
             continue;
         }
 
@@ -2268,8 +2326,11 @@ where
             let reason = scan.missed.take().unwrap_or(UntestedReason::NoAnswer);
             if points.is_empty() {
                 report.untested.add_request(req, reason);
+                ledger.request_not_run(reason);
             }
             report.untested.add(req, &points, reason);
+            ledger.not_run(&points, reason);
+            write(&mut ledger, ctx.store, &mut unwritten);
             for point in &points {
                 if let Some(route) = &route {
                     frequent.not_tested(route, point);
@@ -2277,26 +2338,57 @@ where
             }
             continue;
         };
-        if checks.contains(&CheckId::CachePoisoning)
-            && let Some((found, point)) = cache_poisoning(&mut scan, req).await
+        ledger.base = Some(base.probe.traffic_id);
+        // What went out, with what session rules and the vault put on it.
+        if let Ok(Some(sent)) = ctx.store.get_traffic_by_id(base.probe.traffic_id)
+            && let Ok(headers) = HeaderList::from_json(&sent.request_headers_json)
         {
-            emit_issue(
-                ctx,
-                &mut on_event,
-                &mut report,
-                AuditIssue::new(CheckId::CachePoisoning, req, point, found),
+            ledger.role = request_role(
+                &req.method,
+                &req.url,
+                &headers,
+                req.body.as_bytes(),
+                &identities,
             );
         }
+        ledger.refusal = baseline_refusal(
+            &req.url,
+            base.probe.status,
+            base.probe.header("location").unwrap_or_default(),
+        );
+        if checks.contains(&CheckId::CachePoisoning) {
+            scan.watch = Some(Watch::default());
+            let found = cache_poisoning(&mut scan, req).await;
+            let watch = scan.watch.take().unwrap_or_default();
+            let name = CheckId::CachePoisoning.slug();
+            match found {
+                Some((found, point)) => {
+                    ledger.issue(None, name, false, &found.exchanges);
+                    ledger.found(emit_issue(
+                        ctx,
+                        &mut on_event,
+                        &mut report,
+                        AuditIssue::new(CheckId::CachePoisoning, req, point, found),
+                    ));
+                }
+                None => ledger.clean(None, name, &watch),
+            }
+        }
         for tpl in &request_checks {
-            if let Some((found, point)) =
-                custom_check(&mut scan, tpl, req, None, &base, &mut Vec::new()).await
-            {
-                emit_issue(
-                    ctx,
-                    &mut on_event,
-                    &mut report,
-                    AuditIssue::custom(tpl, req, point, found),
-                );
+            scan.watch = Some(Watch::default());
+            let found = custom_check(&mut scan, tpl, req, None, &base, &mut Vec::new()).await;
+            let watch = scan.watch.take().unwrap_or_default();
+            match found {
+                Some((found, point)) => {
+                    ledger.issue(None, &tpl.id, false, &found.exchanges);
+                    ledger.found(emit_issue(
+                        ctx,
+                        &mut on_event,
+                        &mut report,
+                        AuditIssue::custom(tpl, req, point, found),
+                    ));
+                }
+                None => ledger.clean(None, &tpl.id, &watch),
             }
         }
         if let Some(reason) = scan.missed.take() {
@@ -2307,15 +2399,38 @@ where
             if let Some(reason) = scan.over() {
                 done = false;
                 report.untested.add(req, &points[at..], reason);
+                ledger.not_run(&points[at..], reason);
                 break;
             }
             let answered = scan.answered;
             // A lead waits for the checks that may prove it.
             let mut lead = None;
             for &check in &checks {
-                if let Some(found) =
-                    run_check(&mut scan, check, cfg, req, point, &base, &mut oast).await
-                {
+                scan.watch = Some(Watch::default());
+                let found = run_check(&mut scan, check, cfg, req, point, &base, &mut oast).await;
+                let watch = scan.watch.take().unwrap_or_default();
+                if found.is_none() {
+                    if check == CheckId::OutOfBand && !watch.attacks.is_empty() {
+                        waiting.push(Waiting {
+                            request: index,
+                            point: point.clone(),
+                            base: base.probe.traffic_id,
+                            refusal: ledger.refusal.clone(),
+                            role: ledger.role.clone(),
+                            watch,
+                            answered: false,
+                        });
+                    } else {
+                        ledger.clean(Some(point), check.slug(), &watch);
+                    }
+                }
+                if let Some(found) = found {
+                    ledger.issue(
+                        Some(point),
+                        check.slug(),
+                        is_sql_lead(check, found.confidence),
+                        &found.exchanges,
+                    );
                     let issue = AuditIssue::new(check, req, point.clone(), found);
                     if issue.is_sql_lead() {
                         lead = Some(issue);
@@ -2324,22 +2439,28 @@ where
                     if matches!(check, CheckId::SqlBoolean | CheckId::SqlTime) {
                         lead = None;
                     }
-                    emit_issue(ctx, &mut on_event, &mut report, issue);
+                    ledger.found(emit_issue(ctx, &mut on_event, &mut report, issue));
                 }
             }
             if let Some(lead) = lead {
                 emit_issue(ctx, &mut on_event, &mut report, lead);
             }
             for tpl in &point_checks {
-                if let Some((found, point)) =
-                    custom_check(&mut scan, tpl, req, Some(point), &base, &mut Vec::new()).await
-                {
-                    emit_issue(
-                        ctx,
-                        &mut on_event,
-                        &mut report,
-                        AuditIssue::custom(tpl, req, point, found),
-                    );
+                scan.watch = Some(Watch::default());
+                let found =
+                    custom_check(&mut scan, tpl, req, Some(point), &base, &mut Vec::new()).await;
+                let watch = scan.watch.take().unwrap_or_default();
+                match found {
+                    Some((found, at)) => {
+                        ledger.issue(Some(point), &tpl.id, false, &found.exchanges);
+                        ledger.found(emit_issue(
+                            ctx,
+                            &mut on_event,
+                            &mut report,
+                            AuditIssue::custom(tpl, req, at, found),
+                        ));
+                    }
+                    None => ledger.clean(Some(point), &tpl.id, &watch),
                 }
             }
             if let Some(reason) = scan.missed.take() {
@@ -2361,6 +2482,7 @@ where
         }
         earlier.done = done;
         report.items_done += usize::from(done);
+        write(&mut ledger, ctx.store, &mut unwritten);
     }
 
     // Out-of-band callbacks arrive asynchronously; give late ones a moment, then match tokens.
@@ -2368,7 +2490,14 @@ where
         if !control.is_stopped() {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-        if let Ok(callbacks) = ctx.store.list_oast_callbacks(1_000) {
+        let callbacks = ctx.store.list_oast_callbacks(1_000);
+        if callbacks.is_err() {
+            // Nobody knows who called, so none of those waiting is clean.
+            for waited in &mut waiting {
+                waited.watch.missed = Some(UntestedReason::NoAnswer);
+            }
+        }
+        if let Ok(callbacks) = callbacks {
             // A command that ran in more than one form is one issue.
             let mut called: Vec<(CheckId, usize, InsertionPoint)> = Vec::new();
             for expected in oast.tokens {
@@ -2384,6 +2513,21 @@ where
                     continue;
                 };
                 called.push(of);
+                let mut late = RequestTries::new(&requests[expected.request], &run, &identities);
+                if let Some(waited) = waiting
+                    .iter_mut()
+                    .find(|w| w.request == expected.request && w.point == expected.point)
+                {
+                    late.base = Some(waited.base);
+                    late.role = waited.role.clone();
+                    waited.answered |= expected.check == CheckId::OutOfBand;
+                }
+                late.issue(
+                    Some(&expected.point),
+                    expected.check.slug(),
+                    false,
+                    &[ProofExchange::attack(expected.traffic_id)],
+                );
                 let detail = if hit.label == "dns" {
                     format!(
                         "The server looked up {} ({}) at the DNS callback catcher from {}.",
@@ -2395,7 +2539,7 @@ where
                         hit.method, hit.path, hit.remote_addr
                     )
                 };
-                emit_issue(
+                late.found(emit_issue(
                     ctx,
                     &mut on_event,
                     &mut report,
@@ -2411,14 +2555,35 @@ where
                             exchanges: vec![ProofExchange::attack(expected.traffic_id)],
                         },
                     ),
-                );
+                ));
+                write(&mut late, ctx.store, &mut unwritten);
             }
         }
     }
 
+    // No callback came for what is still waiting.
+    for waited in waiting.into_iter().filter(|waited| !waited.answered) {
+        let mut late = RequestTries::new(&requests[waited.request], &run, &identities);
+        late.base = Some(waited.base);
+        late.role = waited.role;
+        late.refusal = waited.refusal;
+        let mut watch = waited.watch;
+        if control.is_stopped() {
+            watch.missed = Some(UntestedReason::Stopped);
+        }
+        late.clean(Some(&waited.point), CheckId::OutOfBand.slug(), &watch);
+        write(&mut late, ctx.store, &mut unwritten);
+    }
+
     report.requests_sent = scan.sent;
     report.ending = scan.ending();
-    report.warning = unsent.warning();
+    report.warning = match (unsent.warning(), unwritten) {
+        (warning, None) => warning,
+        (warning, Some(why)) => {
+            let lost = format!("What was tried could not be recorded: {why}");
+            Some(warning.map_or_else(|| lost.clone(), |w| format!("{w} {lost}")))
+        }
+    };
     on_event(AuditEvent::Progress {
         requests_sent: scan.sent,
     });

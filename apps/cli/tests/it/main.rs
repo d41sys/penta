@@ -19,6 +19,7 @@ mod operator_controls_cli;
 mod plugin_install_cli;
 mod protect_adversarial;
 mod smoke;
+mod tries_cli;
 mod upstream_rules;
 mod workbench_cli_parity;
 mod workflow_and_suites_integration;
