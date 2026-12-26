@@ -1245,12 +1245,17 @@ pub fn render_redacted_export(
                 .map_err(|e| format!("list passive alerts: {e}"))?;
             let (name, in_name) = redactor.redact(workspace_name);
             secrets_redacted += in_name;
-            ReportContent::Linked(export_executive_report_html_linked(
-                &name, &masked, &coverage, &passive,
-            ))
+            let ledger = store.ledger(None).map_err(|e| e.to_string())?;
+            ReportContent::Linked(
+                export_executive_report_html_linked(&name, &masked, &coverage, &passive)
+                    .with_untried(&ledger, |text| redactor.redact(text).0),
+            )
         }
         ExportFormat::Markdown => {
-            ReportContent::Linked(export_findings_markdown_linked(&masked).map_text(|text| {
+            let ledger = store.ledger(None).map_err(|e| e.to_string())?;
+            let report =
+                export_findings_markdown_linked(&masked).with_untried(&ledger, str::to_string);
+            ReportContent::Linked(report.map_text(|text| {
                 let (content, found) = redactor.redact(text);
                 secrets_redacted += found;
                 content

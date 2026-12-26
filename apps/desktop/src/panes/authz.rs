@@ -1159,6 +1159,9 @@ impl Host {
                         if let Some(ref proxy) = ui {
                             let snap = summary.clone();
                             proxy.send(move |app: &mut App, _| {
+                                if let Some(why) = &result.unrecorded {
+                                    app.toast(Tone::Danger, why.clone());
+                                }
                                 app.authz.upsert_result(result);
                                 app.authz.latest_run = Some(snap);
                             });
@@ -1900,6 +1903,7 @@ mod tests {
                 original_status: 200,
                 original_length: 100,
                 checked_at_ms: 2_000,
+                unrecorded: None,
                 variants: vec![
                     AuthzVariant {
                         identity: "user_b".to_string(),
@@ -1928,6 +1932,7 @@ mod tests {
                 original_status: 200,
                 original_length: 80,
                 checked_at_ms: 3_000,
+                unrecorded: None,
                 variants: vec![
                     AuthzVariant {
                         identity: "user_b".to_string(),
@@ -3200,6 +3205,7 @@ mod tests {
             original_status: 200,
             original_length: 1,
             checked_at_ms: 1,
+            unrecorded: None,
             variants: vec![AuthzVariant {
                 identity: "bob".to_string(),
                 status: 0,
@@ -3236,6 +3242,7 @@ mod tests {
             original_status: 200,
             original_length: 1,
             checked_at_ms: 1,
+            unrecorded: None,
             variants: vec![variant],
         }];
         let rows = build_matrix_rows(&results, &[]);

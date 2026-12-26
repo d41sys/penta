@@ -43,11 +43,12 @@ use url::Url;
 
 use crate::budget::{self, BudgetLedger, Usage};
 use crate::compaction::{self, CompactionError, CompactionJob, CompactionReport};
-use crate::coverage_claim::{AGENT_ENTRY, CoverageClaim, check_coverage};
+use crate::coverage_claim::{AGENT_ENTRY, CoverageClaim, check_coverage, record_claim};
 use crate::guardrails::{
     AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector, Verdict,
 };
 use crate::knowledge::search_knowledge;
+use crate::ledger;
 use crate::llm::{
     LlmError, LlmProviderKind, MAX_LLM_JSON_RESPONSE_BYTES, ModelLimits, ModelProfile,
     ReasoningEffort, build_llm_http_client, read_bounded_json_response,
@@ -2494,9 +2495,13 @@ async fn execute_agent_tool(
                 vault: Some(&applied.vault),
                 now_ms: now_ms(),
             };
-            let mut out = match submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence)
-                .await
-            {
+            let outcome =
+                submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+            // The verdict of the gate stands whether or not the ledger takes it.
+            let unrecorded =
+                ledger::record_proof(store, blobs, &parsed.draft, &outcome, &applied.tried_as)
+                    .err();
+            let (mut output, finding) = match outcome {
                 Ok(GateOutcome::Verified { finding, report }) => {
                     bus.publish(Actor::Agent, EventKind::FindingVerified, &finding.title);
                     (
@@ -2534,9 +2539,12 @@ async fn execute_agent_tool(
             };
             // History names each role by its handle; the answer says it too.
             if !applied.note.is_empty() {
-                out.0.head = format!("{} ({})", out.0.head, applied.note);
+                output.head = format!("{} ({})", output.head, applied.note);
             }
-            out
+            if let Some(why) = unrecorded {
+                output.head.push_str(&ledger::not_recorded(&why));
+            }
+            (output, finding)
         }
         "knowledge_lookup" => {
             let query = call.arguments["query"].as_str().unwrap_or("");
@@ -2727,7 +2735,7 @@ async fn execute_agent_tool(
             );
             let rec = CoverageEntryRecord {
                 id: id.clone(),
-                surface,
+                surface: surface.clone(),
                 risk_area,
                 outcome: canonical_outcome.as_str().to_string(),
                 evidence,
@@ -2735,13 +2743,20 @@ async fn execute_agent_tool(
                 updated_at_ms: now_ms(),
             };
             match store.upsert_coverage_entry(&rec) {
-                Ok(()) => (
-                    ToolOutput::plain(format!(
+                Ok(()) => {
+                    let mut said = format!(
                         "Recorded coverage '{id}' with outcome '{}'",
                         canonical_outcome.as_str()
-                    )),
-                    None,
-                ),
+                    );
+                    match record_claim(store, blobs, &claim, &rec.risk_area, vault) {
+                        Ok(None) => {}
+                        Ok(Some(why)) => said.push_str(&format!(
+                            ". Nothing was added to the endpoint's record of tries: {why}"
+                        )),
+                        Err(why) => said.push_str(&ledger::not_recorded(&why)),
+                    }
+                    (ToolOutput::plain(said), None)
+                }
                 Err(e) => (
                     ToolOutput::plain(store_failed(store_fault, "the coverage entry", &e)),
                     None,

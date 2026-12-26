@@ -810,6 +810,24 @@ impl AgentVaultBroker {
         Ok(handle_for(&key))
     }
 
+    /// The role whose handle `value` holds, among those this vault has handed out.
+    #[must_use]
+    pub fn role_of(&self, value: &str) -> Option<String> {
+        let bindings = self.lock_bindings();
+        bindings
+            .named
+            .iter()
+            .map(|((name, _), key)| (name.as_str(), key))
+            .chain(
+                bindings
+                    .roles
+                    .iter()
+                    .map(|(role, key)| (role.as_str(), key)),
+            )
+            .find(|(_, key)| value.contains(&handle_for(key)))
+            .map(|(name, _)| name.to_string())
+    }
+
     /// A copy of the vault that fills in `handles` of role credentials. Every other copy
     /// refuses them, so a call that did not name the role cannot send them.
     #[must_use]
