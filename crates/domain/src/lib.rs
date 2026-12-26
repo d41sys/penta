@@ -12,6 +12,7 @@ pub mod cve_patch_check;
 pub mod cvss4;
 pub mod disk;
 pub mod dsl;
+pub mod endpoint;
 pub mod events;
 pub mod export;
 pub mod fingerprint;
@@ -26,6 +27,7 @@ pub mod import;
 pub mod js_deobf;
 pub mod monitor;
 pub mod notify;
+pub mod path_fold;
 pub mod privacy_export;
 mod private_key;
 pub mod project_search;
@@ -37,6 +39,7 @@ pub mod screenshot;
 pub mod session;
 pub mod static_re;
 pub mod store;
+mod text_enum;
 pub mod triage;
 pub mod wasm_re;
 pub mod workspace;
@@ -98,6 +101,10 @@ pub use cvss4::{
 };
 pub use dsl::{
     DslError, SearchableAsset, SiteMapEndpoint, SiteMapHost, build_site_map, filter_assets_dsl,
+};
+pub use endpoint::{
+    EndpointKey, KEY_VERSION, Operation, RouteRule, RouteSource, Scheme, Server, SourceKind,
+    SubjectId,
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
@@ -168,6 +175,7 @@ pub use notify::{
     AlertChannelConfig, AlertChannelKind, AlertSnapshot, mask_alert_endpoint, render_alert_payload,
     severity_rank, should_dispatch_alert,
 };
+pub use path_fold::{FoldedPath, FoldedPathParam, fold_path_template};
 pub use privacy_export::{
     DpiaRiskItem, DsarSummary, LinddunCategory, MAX_AI_GOVERNANCE_NOTES, MAX_FIELD_LEN,
     MAX_LIST_ITEMS_PER_FIELD, MAX_PRIVACY_ACTIVITIES, MAX_PRIVACY_RISKS,
@@ -240,6 +248,10 @@ pub use store::{
     BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
     PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
     restore_backup, salvage_workspace, workspace_database,
+};
+pub use store::{
+    Cell, Check, Declared, EndpointLedger, Evidence, EvidenceRole, LinkId, NewTry, ParamLocation,
+    ParamRef, Role, SubjectKind, SubjectRecord, TryActor, TryId, TryReason, TryRecord, Verdict,
 };
 pub use store::{InactiveGrant, adopt_used_workspaces, trust_problem};
 pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
@@ -357,6 +369,7 @@ mod tests {
                 "0032_finding_attachments",
                 "0033_retest_oracle",
                 "0034_ws_frame_compressed_len",
+                "0035_subjects_tries_links",
             ]
         );
 

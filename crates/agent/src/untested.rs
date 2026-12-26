@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::coverage_claim::{Tested, tested_by};
+use crate::ledger::exchange_subjects;
 
 const UNTESTED: &str = "untested";
 
@@ -49,7 +50,8 @@ pub(crate) fn api_map_call(
 }
 
 /// The page of the API map that `query` asks for, of the endpoints in the declared scope that no
-/// coverage entry shows a test of. An endpoint is tested when one of its exchanges is.
+/// coverage entry shows a test of. An endpoint is tested when a coverage entry counts for one of
+/// its exchanges, or when the ledger of tries concluded on each of them.
 pub(crate) fn untested_endpoints(
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
@@ -68,6 +70,15 @@ pub(crate) fn untested_endpoints(
             Tested::Named(surfaces) => named.extend(surfaces),
         }
     }
+    let concluded = store.tested_subjects().map_err(|e| e.to_string())?;
+    let in_ledger = |exchange: &TrafficRecord| {
+        if concluded.is_empty() {
+            return false;
+        }
+        // Each operation a batch asks for.
+        let subjects = exchange_subjects(blobs, exchange);
+        !subjects.is_empty() && subjects.iter().all(|s| concluded.contains(&s.key.id()))
+    };
     let judge = |exchange: &TrafficRecord| {
         let Some(line) =
             request_line(exchange).filter(|(_, url)| policy.url_in_declared_scope(url))
@@ -81,6 +92,8 @@ pub(crate) fn untested_endpoints(
             Sighting::Ignored
         } else if named.iter().any(|surface| surface.names(exchange)) {
             Sighting::Tested
+        } else if in_ledger(exchange) {
+            Sighting::TestedSubject
         } else {
             Sighting::Untested
         }
@@ -110,7 +123,9 @@ mod tests {
     use super::*;
     use crate::autonomous::CoverageOutcome;
     use crate::coverage_claim::CoverageClaim;
+    use crate::ledger::{Claimed, record_on};
     use domain::{CoverageEntryRecord, FindingRecord, TrafficScheme};
+    use domain::{TryActor, TryReason, Verdict};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -220,6 +235,30 @@ mod tests {
             &cite(&[user], ""),
         )?;
         assert_eq!(left(&store)?, [all[0], all[1], all[3]]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_ledger_counts_when_it_concluded_on_every_exchange_of_an_endpoint() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        // One row of the map, two endpoints of the ledger: one for each server.
+        let a = capture(&store, "GET", "a.example/api/users/7", 200)?;
+        let b = capture(&store, "GET", "b.example/api/users/8", 200)?;
+        let tried = |id, verdict: Verdict| -> Result<(), domain::StoreError> {
+            let exchange = store.get_traffic_by_id(id)?;
+            let claimed = Claimed {
+                check: "IDOR",
+                actor: TryActor::Agent,
+                verdict,
+                finding: None,
+            };
+            record_on(&store, None, exchange.as_slice(), &[], &claimed)
+        };
+        tried(a, Verdict::NoIssue)?;
+        tried(b, Verdict::NotRun(TryReason::NoAnswer))?;
+        assert_eq!(left(&store)?.len(), 1);
+        tried(b, Verdict::Issue)?;
+        assert!(left(&store)?.is_empty());
         Ok(())
     }
 

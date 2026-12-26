@@ -7,6 +7,7 @@ use std::str::FromStr;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::tries::{TryActor, end_fixed_finding, finding_stand, follow_finding};
 use super::{StoreError, WorkspaceStore};
 use crate::events::{Actor, EventBus, EventKind};
 
@@ -323,6 +324,7 @@ impl WorkspaceStore {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::FindingNotFound(input.finding_id.to_string()))?;
+            let before = finding_stand(&tx, input.finding_id)?;
 
             tx.execute(
                 "INSERT INTO finding_retests
@@ -403,6 +405,15 @@ impl WorkspaceStore {
                 | RetestVerdict::ExecutionFailed => previous_status.clone(),
             };
 
+            let actor = match input.given_by {
+                VerdictBy::Person => TryActor::Person,
+                VerdictBy::Run => TryActor::Retest,
+            };
+            follow_finding(&tx, input.finding_id, &actor, before)?;
+            // A fix that was shown ends what was found again since the finding was closed.
+            if verdict == RetestVerdict::Fixed {
+                end_fixed_finding(&tx, input.finding_id, &actor)?;
+            }
             tx.commit()?;
             RetestTransitionOutcome {
                 retest_id,

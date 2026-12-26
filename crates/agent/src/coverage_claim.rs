@@ -3,15 +3,16 @@
 //! surface, and "reported" on a finding. This shows that the surface was reached, not that the
 //! test was a good one.
 
+use domain::blobs::BlobStore;
+use domain::path_fold::Segment;
 use domain::{
     CoverageEntryRecord, FindingLane, FindingRecord, StoreError, TrafficRecord, TrafficState,
-    WorkspaceStore,
+    TrafficTool, TryActor, TryReason, Verdict, WorkspaceStore,
 };
-
-use proxy::fold_path_template;
 
 use crate::autonomous::CoverageOutcome;
 use crate::evidence::{EvidenceClaim, bare_host, check_evidence};
+use crate::ledger;
 
 /// What a `record_coverage` call rests its outcome on.
 pub(crate) struct CoverageClaim<'a> {
@@ -174,6 +175,117 @@ pub(crate) fn check_coverage(
     Ok(())
 }
 
+/// The outcome of a try that a claim of `outcome` amounts to. Only a proven finding makes an
+/// issue: one that was merely reported is a lead.
+fn verdict(outcome: CoverageOutcome, proven: bool) -> Verdict {
+    match outcome {
+        CoverageOutcome::Reported if proven => Verdict::Issue,
+        CoverageOutcome::Reported => Verdict::Unclear(TryReason::LeadOnly),
+        CoverageOutcome::NoIssueFound | CoverageOutcome::RuledOut => Verdict::NoIssue,
+        CoverageOutcome::NotApplicable => Verdict::NotRun(TryReason::NotApplicable),
+        CoverageOutcome::NeedsFollowup => Verdict::Unclear(TryReason::NeedsFollowup),
+    }
+}
+
+/// Record a claim that [`check_coverage`] took, on the endpoints of the exchanges behind it that
+/// the surface it names is at. A claim that names no path says of no endpoint what was tried.
+///
+/// The other exchanges with the surface, such as a probe whose payload is in the path, are its
+/// attacks. So is one a tool may have changed that names an operation, or a method the surface
+/// does not name, that nothing referred to before: only what a browser or the crawler sent is a
+/// request as it was. Returns why nothing was recorded, when nothing was.
+pub(crate) fn record_claim(
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    claim: &CoverageClaim<'_>,
+    risk_area: &str,
+) -> Result<Option<&'static str>, StoreError> {
+    let surfaces = targets(claim.surface);
+    if !surfaces.iter().any(|s| s.has_path) {
+        return Ok(Some("the surface names no path"));
+    }
+    let reported = claim.outcome == CoverageOutcome::Reported;
+    let ids = if reported {
+        match store.get_finding(claim.finding_id)? {
+            Some(finding) => exchanges_of(store, &finding)?,
+            None => Vec::new(),
+        }
+    } else {
+        claim.traffic_ids.clone()
+    };
+    let clean = matches!(
+        claim.outcome,
+        CoverageOutcome::NoIssueFound | CoverageOutcome::RuledOut
+    );
+    let (mut bases, mut attacks) = (Vec::new(), Vec::new());
+    for id in ids {
+        let Some(exchange) = store.get_traffic_by_id(id)?.filter(|exchange| {
+            exchange.state == TrafficState::Complete
+                && !(clean && exchange.response_body_cut())
+                && surfaces.iter().any(|s| s.was_reached_by(exchange))
+        }) else {
+            continue;
+        };
+        if surfaces.iter().any(|s| s.has_path && s.is_at(&exchange))
+            && is_as_sent(store, blobs, &surfaces, &exchange)?
+        {
+            bases.push(exchange);
+        } else {
+            attacks.push(exchange);
+        }
+    }
+    if bases.is_empty() {
+        return Ok(Some(
+            "none of the cited exchanges is a completed request to the named path as it was \
+             sent: name the method (such as `POST /path`), or cite the unchanged request too",
+        ));
+    }
+    let proven = reported
+        && store
+            .list_finding_lifecycles()?
+            .iter()
+            .any(|f| f.finding_id == claim.finding_id && f.lane == FindingLane::Exploited);
+    ledger::record_on(
+        store,
+        blobs,
+        &bases,
+        &attacks,
+        &ledger::Claimed {
+            check: risk_area,
+            actor: TryActor::Agent,
+            verdict: verdict(claim.outcome, proven),
+            finding: reported.then_some(claim.finding_id),
+        },
+    )?;
+    Ok(None)
+}
+
+/// Whether `exchange` is one no tool has changed, or names no operation and no method that
+/// is new: `GET`, or one the surface names with this path, or an endpoint referred to before.
+fn is_as_sent(
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    surfaces: &[Target<'_>],
+    exchange: &TrafficRecord,
+) -> Result<bool, StoreError> {
+    if matches!(exchange.tool, TrafficTool::Proxy | TrafficTool::Crawler) {
+        return Ok(true);
+    }
+    let method_named = exchange.method.eq_ignore_ascii_case("GET")
+        || surfaces.iter().any(|s| {
+            s.method
+                .is_some_and(|m| m.eq_ignore_ascii_case(&exchange.method))
+                && s.is_at(exchange)
+        });
+    for subject in ledger::exchange_subjects(blobs, exchange) {
+        let new = subject.key.operation().is_some() || !method_named;
+        if new && !store.has_subject(&subject.key)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The exchanges of the finding `id`, which must exist and not be refuted.
 fn reported_in(store: &WorkspaceStore, id: &str) -> Result<Vec<i64>, String> {
     if id.is_empty() {
@@ -213,6 +325,8 @@ pub(crate) struct Target<'a> {
     method: Option<&'a str>,
     host: Option<String>,
     segments: Vec<&'a str>,
+    /// Whether the text names a path, not only a host.
+    has_path: bool,
 }
 
 impl Target<'_> {
@@ -220,23 +334,29 @@ impl Target<'_> {
     /// it, unless it ends in `*`. Without a method it is about `GET`, and `/users/{id}` is not
     /// about `/users/settings`.
     pub(crate) fn names(&self, exchange: &TrafficRecord) -> bool {
+        self.is_at(exchange)
+            && (self.method.is_some() || exchange.method.eq_ignore_ascii_case("GET"))
+    }
+
+    /// Whether `exchange` is a request to this very path, whatever its method: as many
+    /// segments, each the named one or an identifier where an identifier is named.
+    fn is_at(&self, exchange: &TrafficRecord) -> bool {
         let below = self
             .segments
             .last()
             .is_some_and(|last| last.starts_with('*'));
-        let path = exchange.path.split(['?', '#']).next().unwrap_or_default();
-        let folded = fold_path_template(path).template;
         let ids_only = self
             .segments
             .iter()
-            .zip(segments(path).into_iter().zip(segments(&folded)))
-            .all(|(named, (seen, folded))| {
-                *named == seen || named.starts_with('*') || folded != seen
+            .zip(segments(&exchange.path))
+            .all(|(named, seen)| {
+                *named == seen
+                    || named.starts_with('*')
+                    || Segment::classify(seen).literal().is_none()
             });
         self.was_reached_by(exchange)
             && ids_only
             && (below || self.segments.len() == segments(&exchange.path).len())
-            && (self.method.is_some() || exchange.method.eq_ignore_ascii_case("GET"))
     }
 
     fn was_reached_by(&self, exchange: &TrafficRecord) -> bool {
@@ -261,6 +381,8 @@ fn segments(path: &str) -> Vec<&str> {
         .next()
         .unwrap_or_default()
         .split('/')
+        // Matrix parameters are a session's, not part of the path.
+        .map(|segment| segment.split(';').next().unwrap_or_default())
         .filter(|segment| !segment.is_empty())
         .collect()
 }
@@ -305,15 +427,17 @@ fn targets(surface: &str) -> Vec<Target<'_>> {
             method = Some(text);
             continue;
         }
-        let (host, path) = if let Some((_, rest)) = text.split_once("://") {
-            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-            (Some(bare_host(host)), path)
+        let (host, path, has_path) = if let Some((_, rest)) = text.split_once("://") {
+            let path = rest.split_once('/');
+            let (host, path, has_path) = path.map_or((rest, "", false), |(h, p)| (h, p, true));
+            (Some(bare_host(host)), path, has_path)
         } else if let Some(path) = text.strip_prefix('/') {
-            (None, path)
+            (None, path, true)
         } else {
-            let (host, path) = text.split_once('/').unwrap_or((text, ""));
+            let slashed = text.split_once('/');
+            let (host, path, has_path) = slashed.map_or((text, "", false), |(h, p)| (h, p, true));
             match host_name(host) {
-                Some(host) => (Some(host), path),
+                Some(host) => (Some(host), path, has_path),
                 // `and/or`, `text/html`, `Login`
                 None => continue,
             }
@@ -323,6 +447,7 @@ fn targets(surface: &str) -> Vec<Target<'_>> {
             method: method.take(),
             host,
             segments: segments(path),
+            has_path,
         });
     }
     found
@@ -493,6 +618,161 @@ mod tests {
             ..excluded
         };
         assert_eq!(check_coverage(&store, &excluded), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn each_outcome_of_a_claim_is_an_outcome_of_a_try() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let id =
+            store.record_traffic(&exchange("GET", "a.test", "/api", TrafficState::Complete))?;
+        for (at, (outcome, expected)) in [
+            (CoverageOutcome::NoIssueFound, "no_issue"),
+            (CoverageOutcome::RuledOut, "no_issue"),
+            (CoverageOutcome::NotApplicable, "not_run"),
+            (CoverageOutcome::NeedsFollowup, "unclear"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            record_claim(&store, None, &claim("/api", outcome, vec![id]), "XSS")?;
+            let tries = store.tries()?;
+            assert_eq!(tries.len(), at + 1, "{outcome:?}");
+            assert_eq!(tries[at].verdict.outcome(), expected, "{outcome:?}");
+        }
+        assert_eq!(verdict(CoverageOutcome::Reported, true).outcome(), "issue");
+        // What is not with the surface the claim names is not tried by it.
+        record_claim(
+            &store,
+            None,
+            &claim("/other", CoverageOutcome::NoIssueFound, vec![id]),
+            "XSS",
+        )?;
+        assert_eq!(store.tries()?.len(), 4);
+        Ok(())
+    }
+
+    /// The `METHOD path outcome reason` of each endpoint, with the number of attacks cited.
+    fn on_ledger(store: &WorkspaceStore) -> Result<Vec<String>, StoreError> {
+        let mut lines = Vec::new();
+        for entry in store.ledger(None)? {
+            let Some(endpoint) = entry.subject.endpoint else {
+                continue;
+            };
+            for cell in entry.cells {
+                let verdict = cell.standing.verdict;
+                let reason = verdict.reason();
+                let attacks = cell
+                    .standing
+                    .exchanges
+                    .iter()
+                    .filter(|e| e.role == domain::EvidenceRole::Attack)
+                    .count();
+                lines.push(format!(
+                    "{} {} {} {} {attacks}",
+                    endpoint.method(),
+                    endpoint.template(),
+                    verdict.outcome(),
+                    reason.as_ref().map_or("-", TryReason::as_str),
+                ));
+            }
+        }
+        Ok(lines)
+    }
+
+    fn sent(store: &WorkspaceStore, path: &str, tool: TrafficTool) -> Result<i64, StoreError> {
+        store.record_traffic(&TrafficRecord {
+            tool,
+            ..exchange("GET", "a.example", path, TrafficState::Complete)
+        })
+    }
+
+    #[test]
+    fn a_probe_is_an_attack_on_the_endpoint_and_never_an_endpoint() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let ids = [
+            "/orders/7",
+            "/orders/1%27",
+            "/orders/..%2fetc%2fpasswd",
+            "/orders/7/items",
+        ]
+        .map(|path| sent(&store, path, TrafficTool::Agent));
+        let ids = ids.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let clean = CoverageOutcome::NoIssueFound;
+        for surface in ["the order form", "a.example", "/nothing"] {
+            let why = record_claim(&store, None, &claim(surface, clean, ids.clone()), "SQLi")?;
+            // A surface without a path is told apart from one no exchange is at.
+            let pathless = why.is_some_and(|why| why.contains("names no path"));
+            assert_eq!(pathless, surface != "/nothing", "{surface}");
+        }
+        assert!(on_ledger(&store)?.is_empty());
+        let surface = claim("/orders/{id}", clean, ids);
+        record_claim(&store, None, &surface, "SQLi")?;
+        assert_eq!(on_ledger(&store)?, ["GET /orders/{id} no_issue - 3"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_operation_a_tool_may_have_changed_is_recorded_only_once_it_was_seen() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let query = "/graphql?query=%7Bsecrets%7D";
+        let by_agent = sent(&store, query, TrafficTool::Agent)?;
+        let cited = |id| claim("/graphql", CoverageOutcome::NoIssueFound, vec![id]);
+        record_claim(&store, None, &cited(by_agent), "IDOR")?;
+        assert!(on_ledger(&store)?.is_empty());
+        let captured = sent(&store, query, TrafficTool::Proxy)?;
+        record_claim(&store, None, &cited(captured), "IDOR")?;
+        record_claim(&store, None, &cited(by_agent), "IDOR")?;
+        assert_eq!(store.tries()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_method_a_tool_may_have_changed_makes_no_endpoint_and_the_claim_says_so() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let delete = store.record_traffic(&TrafficRecord {
+            tool: TrafficTool::Agent,
+            ..exchange("DELETE", "a.example", "/orders/7", TrafficState::Complete)
+        })?;
+        let cited = |surface| claim(surface, CoverageOutcome::NoIssueFound, vec![delete]);
+        assert!(record_claim(&store, None, &cited("/orders/{id}"), "IDOR")?.is_some());
+        assert!(on_ledger(&store)?.is_empty());
+        // A method the claim names is what it says was tested.
+        assert_eq!(
+            record_claim(&store, None, &cited("DELETE /orders/{id}"), "IDOR")?,
+            None
+        );
+        assert_eq!(on_ledger(&store)?, ["DELETE /orders/{id} no_issue - 0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_reported_finding_is_an_issue_only_once_proven_and_a_verdict_ends_it() -> TestResult {
+        let store = WorkspaceStore::open_in_memory()?;
+        let id = sent(&store, "/search", TrafficTool::Agent)?;
+        store.upsert_finding(&FindingRecord {
+            id: "F-1".into(),
+            title: "XSS".into(),
+            severity: "high".into(),
+            vuln_class: "CWE-79".into(),
+            status: "candidate".into(),
+            asset_id: None,
+            traffic_id: Some(id),
+            summary: String::new(),
+            poc_script: None,
+            created_at_ms: 1,
+        })?;
+        let reported = CoverageClaim {
+            finding_id: "F-1",
+            ..claim("/search", CoverageOutcome::Reported, Vec::new())
+        };
+        record_claim(&store, None, &reported, "XSS")?;
+        assert_eq!(on_ledger(&store)?, ["GET /search unclear lead_only 0"]);
+        store.set_findings_lane(&["F-1".to_string()], FindingLane::Exploited)?;
+        record_claim(&store, None, &reported, "XSS")?;
+        assert_eq!(on_ledger(&store)?, ["GET /search issue - 0"]);
+        store.set_findings_triage_state(&["F-1".to_string()], "fixed")?;
+        assert_eq!(on_ledger(&store)?, ["GET /search no_issue - 0"]);
         Ok(())
     }
 }

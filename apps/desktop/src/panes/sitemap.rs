@@ -1312,7 +1312,7 @@ fn delete_dialog(app: &App, cx: &Cx, key: &str) -> Vec<El<App>> {
     };
     let words = if deletes_whole_host(node, &s.filter) {
         format!(
-            "Delete every request recorded to {}, with their bodies, notes and tags? This cannot be undone.",
+            "Delete every request recorded to {}, with their bodies, notes, tags and the record of what was tried there? This cannot be undone.",
             node.label
         )
     } else {

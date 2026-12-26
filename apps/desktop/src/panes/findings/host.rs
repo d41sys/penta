@@ -192,7 +192,9 @@ impl Host {
         let store = self.store.clone();
         async move {
             tokio::task::spawn_blocking(move || {
-                store.upsert_finding(&finding).map_err(|e| e.to_string())?;
+                store
+                    .upsert_finding_by_hand(&finding)
+                    .map_err(|e| e.to_string())?;
                 Ok(
                     match upsert_finding_triage_preserving_fingerprint(
                         &store,
