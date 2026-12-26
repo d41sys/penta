@@ -419,6 +419,11 @@ const TABLES: &[(&str, Result<&str, &str>)] = &[
         Err("files to delete inside the workspace's blob store"),
     ),
     ("schema_migrations", Err("the schema's own record")),
+    ("subjects", Err("which endpoints were referred to")),
+    ("tries", Err("what was tried; records")),
+    ("try_exchanges", Err("which exchanges a try cites")),
+    ("links", Err("which things belong together")),
+    ("ledger_purge", Err("empty outside a purge")),
 ];
 
 /// Each key-value entry: a value of it that would grant something, or why none can. A key

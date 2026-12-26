@@ -630,6 +630,11 @@ async fn submit_finding_in(
     Ok(GateOutcome::Verified { finding, report })
 }
 
+/// Whether a finding held open with `note` had its proof sent.
+pub(crate) fn proof_ran(note: &str) -> bool {
+    note != DESTRUCTIVE_PROOF_NOTE && note != NO_BROWSER_NOTE
+}
+
 const DESTRUCTIVE_PROOF_NOTE: &str = "Not verified: proving this would send a request that \
     deletes data more than once, so nothing was sent. Send it once yourself and cite the \
     recorded exchange.";
@@ -1059,6 +1064,53 @@ mod tests {
                 "note": "A benign q value is not reflected as markup."
             }
         })
+    }
+
+    #[tokio::test]
+    async fn a_proof_records_its_try_and_stands_when_the_ledger_refuses_it() -> TestResult {
+        let (_, server) = reflecting_server();
+        let addr = server.await?;
+        let dir = scratch_dir()?;
+        let db = dir.join("workspace.sqlite");
+        let store = WorkspaceStore::open(&db)?;
+        let blobs = BlobStore::open(dir.join("blobs"))?;
+        let traffic_id = store.record_traffic(&traffic())?;
+        let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+        let ctx = GateContext {
+            policy: &policy,
+            store: &store,
+            blobs: Some(&blobs),
+            repo_root: None,
+            proxy: None,
+            vault: None,
+            now_ms: 5,
+        };
+        let good = args(&store, addr, traffic_id);
+        let mut unmatched = good.clone();
+        unmatched["finding_id"] = json!("F-ECHO-2");
+        unmatched["oracle"]["pattern"] = json!("never there");
+        for (submitted, expected) in [(&good, "issue"), (&unmatched, "unclear")] {
+            let parsed = parse_submission(submitted)?;
+            let outcome =
+                submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+            crate::ledger::record_proof(&store, Some(&blobs), &parsed.draft, &outcome)?;
+            let tried = store.tries()?.pop().ok_or("no try")?;
+            assert_eq!(tried.verdict.outcome(), expected);
+            assert_eq!(tried.actor, domain::TryActor::Proof);
+        }
+
+        rusqlite::Connection::open(&db)?.execute_batch(
+            "CREATE TRIGGER no_tries BEFORE INSERT ON tries
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        let parsed = parse_submission(&good)?;
+        let outcome = submit_finding(&ctx, &parsed.draft, &parsed.proof, &parsed.evidence).await;
+        let why = crate::ledger::record_proof(&store, Some(&blobs), &parsed.draft, &outcome);
+        assert!(matches!(outcome, Ok(GateOutcome::Verified { .. })));
+        let said = why.err().map(|e| crate::ledger::not_recorded(&e));
+        assert!(said.is_some_and(|said| said.contains("could not be recorded")));
+        assert_eq!(store.tries()?.len(), 2);
+        Ok(())
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ mod asked_host;
 mod audit_cache_ssti;
 mod audit_proof;
 mod audit_strategy_and_macros;
+mod audit_tries;
 mod audit_untested;
 mod authz;
 mod blob_write_failures;

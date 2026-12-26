@@ -15,6 +15,7 @@ pub mod fingerprint;
 pub mod guardrails;
 pub mod ingest;
 pub mod knowledge;
+mod ledger;
 pub mod lesson_gate;
 pub mod llm;
 pub mod mentor;
