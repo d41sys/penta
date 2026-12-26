@@ -453,3 +453,93 @@ fn backwards_compatibility_without_path_rules_and_linear_large_path_bound() {
         "expected O(N) linear normalization on 60 KiB path, took {elapsed:?}"
     );
 }
+
+fn rule(kind: ScopeRuleKind, path: &str) -> Result<ScopeRule, policy::ScopeRuleError> {
+    ScopeRule::try_from(ScopeRuleSpec {
+        kind,
+        enabled: true,
+        protocol: ScopeProtocol::Any,
+        host: "shop.test".to_string(),
+        host_regex: false,
+        port: None,
+        path: path.to_string(),
+    })
+}
+
+/// Paths that a server may read as `/admin`, or as something outside `/public`.
+const DISAGREEING: [&str; 10] = [
+    "/public/../admin",
+    "/public/%2e%2e/admin",
+    "/public/%2E%2e/admin",
+    "/public/%2e%2e%2fadmin",
+    "/public/..;/admin",
+    "/public\\..\\admin",
+    "/public/%5c..%5cadmin",
+    "//admin",
+    "/%61dmin",
+    "/public/.%2e/admin",
+];
+
+#[test]
+fn advanced_path_rules_refuse_a_path_its_readings_disagree_on() -> Result<(), policy::ScopeRuleError>
+{
+    let include_public = ScopePolicy::new(vec![], vec![], false)
+        .with_rules(vec![rule(ScopeRuleKind::Include, "/public")?]);
+    let exclude_admin = ScopePolicy::new(vec!["shop.test".to_string()], vec![], false)
+        .with_rules(vec![rule(ScopeRuleKind::Exclude, "/admin")?]);
+    let prefix_public = ScopePolicy::new(vec!["shop.test".to_string()], vec![], false)
+        .with_allow_paths(vec!["/public".to_string()]);
+    let prefix_admin = ScopePolicy::new(vec!["shop.test".to_string()], vec![], false)
+        .with_deny_paths(vec!["/admin".to_string()]);
+    for path in DISAGREEING {
+        let url = format!("https://shop.test{path}");
+        for (name, policy) in [
+            ("include", &include_public),
+            ("exclude", &exclude_admin),
+            ("allow_paths", &prefix_public),
+            ("deny_paths", &prefix_admin),
+        ] {
+            assert!(!policy.url_in_scope(&url), "{name} let {url} through");
+            assert!(
+                matches!(
+                    policy.evaluate_url(&url, ActionRisk::Passive),
+                    PolicyDecision::Deny { .. }
+                ),
+                "{name} let {url} through"
+            );
+        }
+    }
+    // The dot segments kept are judged too: a server that does not resolve them is under /admin.
+    for policy in [&exclude_admin, &prefix_admin] {
+        assert!(!policy.url_in_scope("https://shop.test/admin/../public"));
+    }
+    Ok(())
+}
+
+#[test]
+fn advanced_path_rules_answer_ordinary_paths_as_before() -> Result<(), policy::ScopeRuleError> {
+    let policy = ScopePolicy::new(vec![], vec![], false).with_rules(vec![
+        rule(ScopeRuleKind::Include, "/public")?,
+        rule(ScopeRuleKind::Include, "/caf%C3%A9")?,
+        rule(ScopeRuleKind::Exclude, "/public/private$")?,
+    ]);
+    for inside in [
+        "https://shop.test/public",
+        "https://shop.test/public/",
+        "https://shop.test/public/a%20b?next=../admin",
+        "https://shop.test/public/a b",
+        "https://shop.test/public/private/",
+        "https://shop.test/caf%C3%A9",
+        "https://shop.test/café",
+    ] {
+        assert!(policy.url_in_scope(inside), "{inside}");
+    }
+    for outside in [
+        "https://shop.test/",
+        "https://shop.test/admin",
+        "https://shop.test/public/private",
+    ] {
+        assert!(!policy.url_in_scope(outside), "{outside}");
+    }
+    Ok(())
+}

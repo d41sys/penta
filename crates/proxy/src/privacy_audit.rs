@@ -19,7 +19,10 @@
 //!     blocks the active erasure request fail-closed).
 //!   - Optionally pre-checks verification surfaces for a synthetic canary marker, executes the
 //!     scoped erasure request (`ActionRisk::Active`), re-queries every verification surface,
-//!     and produces a deterministic domain-separated BLAKE3 [`DsarVerificationReport`] receipt
+//!     and says "erased" only of a surface where the marker was seen before and that then
+//!     answered 404 or 410, or a 2xx read whole without the marker. A login or error page served
+//!     with status 200 looks like such an answer, so a reader checks the recorded exchange.
+//!     It produces a deterministic domain-separated BLAKE3 [`DsarVerificationReport`] receipt
 //!     without ever storing raw canary values in the receipt.
 
 use std::collections::BTreeSet;
@@ -233,7 +236,7 @@ const fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DsarVerdict {
-    /// Erasure succeeded and no canary marker remained on any verified surface.
+    /// Every surface the marker was seen on before was seen without it, and none still holds it.
     Erased,
     /// Erasure request returned 2xx, but one or more surfaces still returned canary PII.
     RetainedPii,
@@ -241,6 +244,9 @@ pub enum DsarVerdict {
     ErasureRequestFailed,
     /// Pre-check enabled and canary was not found on any surface prior to erasure (erasure skipped).
     PreCheckNotFound,
+    /// No surface still shows the marker, but one could not be read, or none was seen to hold it
+    /// before, so nothing was seen to be erased.
+    Unconfirmed,
 }
 
 impl DsarVerdict {
@@ -251,8 +257,23 @@ impl DsarVerdict {
             Self::RetainedPii => "retained_pii",
             Self::ErasureRequestFailed => "erasure_request_failed",
             Self::PreCheckNotFound => "pre_check_not_found",
+            Self::Unconfirmed => "unconfirmed",
         }
     }
+}
+
+/// What one surface says about the erasure, after the erasure request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsarSurfaceResult {
+    /// It still shows the marker.
+    Kept,
+    /// It showed the marker before and now does not.
+    Gone,
+    /// It gave no answer that shows whether the marker is gone.
+    Unconfirmed,
+    /// The marker was not seen here before, so its absence proves nothing.
+    Unproven,
 }
 
 /// Per-endpoint observation recorded during [`verify_dsar_erasure`].
@@ -264,6 +285,12 @@ pub struct DsarSurfaceStatus {
     pub post_erasure_status: Option<u16>,
     pub post_erasure_canary_found: bool,
     pub traffic_ids: Vec<i64>,
+    /// `None` when the surface was not read after the erasure request.
+    #[serde(default)]
+    pub result: Option<DsarSurfaceResult>,
+    /// Why, in a few words. Not covered by the receipt.
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// Exact verification surface where residual canary PII was still observed post-erasure.
@@ -641,8 +668,24 @@ pub fn compute_dsar_verification_receipt(
 }
 
 /// Execute an end-to-end Right-to-Erasure (DSAR) verification workflow strictly gated by
-/// `ScopePolicy` and `PinnedResolver` dial-time DNS pinning via [`replay_request`].
+/// `ScopePolicy` and `PinnedResolver` dial-time DNS pinning via [`replay_request`]. A Global Stop
+/// ends the whole check, not only the request in flight.
 pub async fn verify_dsar_erasure(
+    config: &DsarVerifyConfig,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<DsarVerificationReport, PrivacyAuditError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Scan,
+        check_erasure(config, policy, store, blobs, bus),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(PrivacyAuditError::Transport(stopped.to_string())))
+}
+
+async fn check_erasure(
     config: &DsarVerifyConfig,
     policy: &ScopePolicy,
     store: &WorkspaceStore,
@@ -691,13 +734,17 @@ pub async fn verify_dsar_erasure(
             post_erasure_status: None,
             post_erasure_canary_found: false,
             traffic_ids: Vec::new(),
+            result: None,
+            reason: String::new(),
         })
         .collect();
 
     // Step 1: Optional pre-erasure canary confirmation
     let mut pre_erasure_found = false;
+    // Why the first look at a surface may have missed the marker.
+    let mut first_look_missed = vec![None; endpoint_statuses.len()];
     if config.run_pre_check {
-        for status in &mut endpoint_statuses {
+        for (status, missed) in endpoint_statuses.iter_mut().zip(&mut first_look_missed) {
             let probe = ReplayRequest {
                 method: "GET".to_string(),
                 url: status.url.clone(),
@@ -707,14 +754,26 @@ pub async fn verify_dsar_erasure(
             let resp = replay_request(&probe, policy, store, blobs, bus)
                 .await
                 .map_err(map_replay_error)?;
+            let body = SearchedBody::of(&resp);
             let found = detect_canary_in_response(
                 &resp,
+                &body,
                 &normalized_canaries,
                 config.case_insensitive_match,
             )
             .is_some();
             status.pre_erasure_status = Some(resp.status_code);
             status.pre_erasure_canary_found = Some(found);
+            if !found {
+                *missed = match resp.status_code {
+                    200..=299 | 404 | 410 => body
+                        .unread
+                        .map(|_| "not read whole before the erasure".to_string()),
+                    code => Some(format!(
+                        "answered {code} before the erasure, so not known to be clean"
+                    )),
+                };
+            }
             status.traffic_ids.push(resp.traffic_id);
             if found {
                 pre_erasure_found = true;
@@ -785,18 +844,39 @@ pub async fn verify_dsar_erasure(
 
     // Step 3: Re-query every verification surface post-erasure
     let mut retained_locations = Vec::new();
-    for status in &mut endpoint_statuses {
+    for (status, missed) in endpoint_statuses.iter_mut().zip(first_look_missed) {
         let probe = ReplayRequest {
             method: "GET".to_string(),
             url: status.url.clone(),
             headers: config.verify_headers.clone(),
             body: Vec::new(),
         };
-        let resp = replay_request(&probe, policy, store, blobs, bus)
-            .await
-            .map_err(map_replay_error)?;
-        let retained_where =
-            detect_canary_in_response(&resp, &normalized_canaries, config.case_insensitive_match);
+        let resp = match replay_request(&probe, policy, store, blobs, bus).await {
+            Ok(resp) => resp,
+            // The erasure request is out: what the other surfaces say must not be lost.
+            Err(ReplayError::Transport(reason)) => {
+                status.result = Some(DsarSurfaceResult::Unconfirmed);
+                status.reason = format!("no whole answer: {reason}");
+                continue;
+            }
+            Err(err) => return Err(map_replay_error(err)),
+        };
+        let body = SearchedBody::of(&resp);
+        let retained_where = detect_canary_in_response(
+            &resp,
+            &body,
+            &normalized_canaries,
+            config.case_insensitive_match,
+        );
+        let (result, reason) = judge_surface(
+            status.pre_erasure_canary_found,
+            missed,
+            resp.status_code,
+            retained_where,
+            body.unread,
+        );
+        status.result = Some(result);
+        status.reason = reason;
         status.post_erasure_status = Some(resp.status_code);
         status.post_erasure_canary_found = retained_where.is_some();
         status.traffic_ids.push(resp.traffic_id);
@@ -810,10 +890,13 @@ pub async fn verify_dsar_erasure(
         }
     }
 
-    let verdict = if retained_locations.is_empty() {
-        DsarVerdict::Erased
-    } else {
+    let any = |result| endpoint_statuses.iter().any(|s| s.result == Some(result));
+    let verdict = if any(DsarSurfaceResult::Kept) {
         DsarVerdict::RetainedPii
+    } else if any(DsarSurfaceResult::Unconfirmed) || !any(DsarSurfaceResult::Gone) {
+        DsarVerdict::Unconfirmed
+    } else {
+        DsarVerdict::Erased
     };
     let verification_receipt = compute_dsar_verification_receipt(
         &config.subject_id,
@@ -899,11 +982,105 @@ fn map_replay_error(err: ReplayError) -> PrivacyAuditError {
         ReplayError::Dns(reason) => PrivacyAuditError::DnsBlocked(reason),
         ReplayError::Transport(reason) => PrivacyAuditError::Transport(reason),
         ReplayError::Store(reason) => PrivacyAuditError::Store(reason),
+        err @ ReplayError::Unrecorded { .. } => PrivacyAuditError::Store(err.to_string()),
+        err @ (ReplayError::Vault(_) | ReplayError::Upstream(_)) => {
+            PrivacyAuditError::PolicyDenied(err.to_string())
+        }
+    }
+}
+
+/// What a surface that answered after the erasure request says about it, and why.
+fn judge_surface(
+    seen_before: Option<bool>,
+    first_look_missed: Option<String>,
+    status: u16,
+    found: Option<&str>,
+    unread: Option<String>,
+) -> (DsarSurfaceResult, String) {
+    use DsarSurfaceResult::{Gone, Kept, Unconfirmed, Unproven};
+    if let Some(location) = found {
+        let location = location.replace('+', " and ");
+        return (Kept, format!("the marker is still in the {location}"));
+    }
+    match (seen_before, first_look_missed) {
+        (None, _) => return (Unproven, "not read before the erasure".to_string()),
+        // It may have held the marker unseen, and may hold it still.
+        (Some(false), Some(missed)) if !matches!(status, 404 | 410) => {
+            return (Unconfirmed, missed);
+        }
+        (Some(false), _) => return (Unproven, "the marker was not here before".to_string()),
+        (Some(true), _) => {}
+    }
+    match (status, unread) {
+        (404 | 410, _) => (Gone, format!("answered {status}")),
+        (200..=299, None) => (Gone, format!("answered {status} without the marker")),
+        (200..=299, Some(unread)) => (Unconfirmed, unread),
+        (401 | 403, _) => (
+            Unconfirmed,
+            format!("answered {status}; read it with another account"),
+        ),
+        (429 | 500..=599, _) => (
+            Unconfirmed,
+            format!("answered {status}; run the check again later"),
+        ),
+        (300..=399, _) => (Unconfirmed, format!("answered {status}, a redirect")),
+        _ => (Unconfirmed, format!("answered {status}")),
+    }
+}
+
+/// The body of a response as it is searched for a marker.
+struct SearchedBody {
+    text: String,
+    /// Why part of the body was not searched.
+    unread: Option<String>,
+}
+
+impl SearchedBody {
+    fn of(resp: &ReplayResponse) -> Self {
+        // Every coding the body is under, in the order applied; chunking is already undone.
+        let codings: Vec<String> = ["content-encoding", "transfer-encoding"]
+            .iter()
+            .filter_map(|name| resp.headers.get_joined(name))
+            .collect();
+        let codings = codings.join(",");
+        let codings: Vec<&str> = codings
+            .split(',')
+            .filter(|coding| !coding.trim().eq_ignore_ascii_case("chunked"))
+            .collect();
+        // `body_utf8` is empty for bytes that are not text and for a body over its limit, so the
+        // bytes themselves are unpacked and searched.
+        let unpacked = crate::encoding::unpack_for_export(&codings.join(","), &resp.body);
+        let limit = MAX_PRIVACY_AUDIT_BODY_BYTES;
+        let unread = if let Some(reason) = &resp.withheld {
+            Some(format!("the body was withheld: {reason}"))
+        } else if resp.status_code == 206 {
+            Some("answered with a part of the page".to_string())
+        } else if crate::egress::is_sse_response(&resp.headers) {
+            Some("answered with a stream, which has no end".to_string())
+        } else {
+            match &unpacked {
+                None => Some("the body could not be unpacked".to_string()),
+                Some(bytes) if bytes.len() > limit => Some(format!(
+                    "the page is over {} KiB, the most that is searched",
+                    limit / 1024
+                )),
+                Some(_) => None,
+            }
+        };
+        let text = match unpacked {
+            Some(mut bytes) => {
+                bytes.truncate(limit);
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            None => truncate_utf8(&resp.body_utf8, limit).to_string(),
+        };
+        Self { text, unread }
     }
 }
 
 fn detect_canary_in_response(
     resp: &ReplayResponse,
+    body: &SearchedBody,
     normalized_canaries: &[String],
     case_insensitive: bool,
 ) -> Option<&'static str> {
@@ -924,15 +1101,11 @@ fn detect_canary_in_response(
         }
     }
 
-    let bounded_body = truncate_utf8(&resp.body_utf8, MAX_PRIVACY_AUDIT_BODY_BYTES);
-    let body_haystack = if case_insensitive {
-        bounded_body.to_ascii_lowercase()
-    } else {
-        bounded_body.to_string()
-    };
+    let lowered = case_insensitive.then(|| body.text.to_ascii_lowercase());
+    let haystack = lowered.as_deref().unwrap_or(&body.text);
     let in_body = normalized_canaries
         .iter()
-        .any(|needle| body_haystack.contains(needle.as_str()));
+        .any(|needle| haystack.contains(needle.as_str()));
 
     match (in_headers, in_body) {
         (true, true) => Some("headers+body"),
@@ -2014,6 +2187,8 @@ mod tests {
             pre_erasure_canary_found: Some(true),
             post_erasure_status: Some(404),
             post_erasure_canary_found: false,
+            result: Some(DsarSurfaceResult::Gone),
+            reason: String::new(),
             traffic_ids: vec![1, 3],
         }];
 
@@ -2024,5 +2199,24 @@ mod tests {
         assert_eq!(r1, r2);
         assert_eq!(r1.len(), 64);
         assert_ne!(r1, r_tampered);
+    }
+
+    #[test]
+    fn a_withheld_body_does_not_show_that_the_marker_is_gone() {
+        let resp = ReplayResponse {
+            traffic_id: 1,
+            status_code: 200,
+            headers: HeaderList::new(),
+            body: b"placeholder".to_vec(),
+            body_utf8: "placeholder".to_string(),
+            duration_ms: 1,
+            http_version: crate::replay::HttpVersion::Http11,
+            connection_reused: false,
+            withheld: Some("response body withheld: made up".to_string()),
+        };
+        let body = SearchedBody::of(&resp);
+        let (result, reason) = judge_surface(Some(true), None, 200, None, body.unread);
+        assert_eq!(result, DsarSurfaceResult::Unconfirmed);
+        assert!(reason.contains("withheld"));
     }
 }

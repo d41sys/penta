@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use ui::form::Width;
 
 use weft::kit::MenuOption;
 use weft::{Cursor, Cx, El, col};
@@ -14,7 +15,7 @@ use super::{lineage, saved_changed};
 use crate::App;
 use crate::panes::Pane;
 use ui::grid::{self as cells, Col, Ink, Table};
-use ui::{self, FadeScroll, Held, Item, Kind};
+use ui::{self, FadeScroll, Held, Kind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum View {
@@ -49,7 +50,7 @@ const COLS: [Col<'static>; 9] = [
     Col::text("Data", 148.0),
     Col::text("Seen in", 176.0).drops(3),
     Col::num("Matches", 72.0),
-    Col::text("Last seen", 128.0).drops(1),
+    Col::text("Last seen", 148.0).drops(1),
     Col::text("Purpose", 150.0).drops(4),
     Col::text("Lawful basis", 140.0).drops(2),
     Col::text("Retention", 100.0).drops(5),
@@ -187,7 +188,6 @@ fn edit(app: &mut App, key: &str, f: impl FnOnce(&mut Annotation)) {
 
 fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
     let t = cx.theme();
-    let size = ui::Size::of(width);
     let note = note_of(app, r).cloned().unwrap_or_default();
     let key = r.note_key();
     let text_field =
@@ -197,7 +197,6 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                 .on_change(move |app: &mut App, _, v| edit(app, &key, |n| set(n, v)))
                 .build(cx)
                 .w_full()
-                .max_w(360.0)
         };
     let bases: Vec<&str> = Basis::ALL.iter().map(|b| b.label()).collect();
     let basis_key = key.clone();
@@ -232,16 +231,14 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                 ui::utc_stamp(r.last_ms)
             ),
         ));
-    let form = ui::form::section(
-        cx,
-        "privacy-inv-form",
-        "Record of processing",
-        Some("What the scan cannot know. It goes into the records export."),
-        [
-            ui::form::row(
-                cx,
+    let cell = |key: &str, label: &str, help: &str, control: El<App>| {
+        ui::form::helped(cx, key, label, help, control)
+    };
+    let cells = vec![
+        (
+            Width::Full,
+            cell(
                 "privacy-inv-purpose-row",
-                size,
                 "Purpose",
                 "Why this data is processed.",
                 text_field(
@@ -251,17 +248,20 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                     |n, v| n.purpose = v,
                 ),
             ),
-            ui::form::inline(
-                cx,
+        ),
+        (
+            Width::Medium,
+            cell(
                 "privacy-inv-basis-row",
                 "Lawful basis",
                 "GDPR Article 6.",
                 basis,
             ),
-            ui::form::row(
-                cx,
+        ),
+        (
+            Width::Medium,
+            cell(
                 "privacy-inv-retention-row",
-                size,
                 "Retention",
                 "How long it is kept.",
                 text_field(
@@ -271,10 +271,11 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                     |n, v| n.retention = v,
                 ),
             ),
-            ui::form::row(
-                cx,
+        ),
+        (
+            Width::Full,
+            cell(
                 "privacy-inv-recipient-row",
-                size,
                 "Recipient",
                 "Who receives it.",
                 text_field(
@@ -284,7 +285,23 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
                     |n, v| n.recipient = v,
                 ),
             ),
-        ],
+        ),
+    ];
+    let inset = ui::Tokens::of(t).inset;
+    let form = ui::form::group(
+        cx,
+        "privacy-inv-form",
+        "Record of processing",
+        Some(ui::info(
+            cx,
+            "privacy-inv-form-help",
+            "What the scan cannot know. It goes into the records export.",
+        )),
+        [ui::form::grid(
+            cx,
+            (width - 2.0 * inset).min(ui::form::COLUMN_W) - 2.0 * inset,
+            cells,
+        )],
     );
     let body = col()
         .w_full()
@@ -310,24 +327,49 @@ fn annotate(app: &App, cx: &Cx, width: f32, r: &InvRow) -> El<App> {
         .build(t)
 }
 
-/// The Records / Lineage switch.
-fn switch(cx: &Cx, current: View) -> Item<App> {
-    let labels = ["Records", "Lineage"];
-    let w =
-        ui::control_w(cx.theme(), labels[0], false) + ui::control_w(cx.theme(), labels[1], false);
-    let seg = ui::segmented("privacy-inv-view", "What to show", labels)
-        .selected(Some(usize::from(current == View::Lineage)))
-        .on_select(|app: &mut App, _, i| {
-            app.privacy.inventory.view = if i == 1 { View::Lineage } else { View::Records };
-        })
-        .build(cx);
-    Item::new(seg, w + 8.0)
+/// The header's tools: the Records / Lineage switch, then the chosen view's own.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let view = app.privacy.inventory.view;
+    let (switch, w) = super::view_switch(
+        app,
+        cx,
+        "privacy-inv-view",
+        ["Records", "Lineage"],
+        view == View::Lineage,
+        |app, lineage| {
+            app.privacy.inventory.view = if lineage {
+                View::Lineage
+            } else {
+                View::Records
+            };
+        },
+    );
+    let tools = tools.control(switch, w);
+    match view {
+        View::Records => {
+            let n = rows(app).len();
+            let tools = tools.more(
+                MenuOption::new("Scan traffic for more")
+                    .on_press(|app: &mut App, _| app.privacy.tab = super::Tab::Traffic),
+            );
+            if n > 0 {
+                tools.count(ui::count_label(n, "record", "records"))
+            } else {
+                tools
+            }
+        }
+        View::Lineage => lineage::header_tools(app, tools),
+    }
 }
 
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     match app.privacy.inventory.view {
         View::Records => records(app, cx),
-        View::Lineage => lineage::view(app, cx, switch(cx, View::Lineage)),
+        View::Lineage => lineage::view(app, cx),
     }
 }
 
@@ -335,18 +377,9 @@ fn records(app: &App, cx: &Cx) -> El<App> {
     let st = &app.privacy;
     let width = app.pane_width(cx, Pane::Privacy);
     let held = rows(app);
-    let mut bar = ui::toolbar("privacy-inv-bar", width).start(switch(cx, View::Records));
-    bar = bar.more(
-        MenuOption::new("Scan traffic for more")
-            .on_press(|app: &mut App, _| app.privacy.tab = super::Tab::Traffic),
-    );
-    let mut out = col()
-        .key("privacy-inv-root")
-        .w_full()
-        .h_full()
-        .child(bar.build(app, cx));
+    let mut out = col().key("privacy-inv-root").w_full().h_full();
     if st.demo {
-        out = out.child(super::demo_banner(cx));
+        out = out.child(super::demo_line(cx));
     }
     if held.is_empty() {
         let action = ui::button_row("privacy-inv-actions")
@@ -375,7 +408,7 @@ fn records(app: &App, cx: &Cx) -> El<App> {
             "privacy-inv-split",
             "Resize the records and the form",
             &st.inventory.split,
-            (width, app.below_toolbar(cx, Pane::Privacy)),
+            (width, app.body_box(cx, Pane::Privacy).1),
         )
         .over(0.5)
         .build(cx, table, annotate(app, cx, width, r), |s| {

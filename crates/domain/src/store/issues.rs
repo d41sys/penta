@@ -7,8 +7,9 @@ use std::fmt;
 use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use super::trust::JsonRule;
 use super::{StoreError, WorkspaceStore, current_epoch_ms};
-use crate::SlaPolicy;
+use crate::{SlaPolicy, TrafficTool};
 
 pub(super) const MIGRATION_0016_NAME: &str = "0016_session_rules";
 pub(super) const MIGRATION_0016_SQL: &str = r#"
@@ -166,6 +167,21 @@ pub enum FindingLane {
     Refuted,
 }
 
+/// A finding's triage status in the words the app and the human-readable reports use; an empty
+/// or unknown status is new. Machine formats keep the stored value.
+#[must_use]
+pub fn triage_label(status: &str) -> &'static str {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "confirmed" => "Confirmed",
+        "false_positive" => "False positive",
+        "fixed" => "Fixed",
+        "duplicate" => "Duplicate",
+        "ignored" => "Ignored",
+        "wont_fix" => "Won't fix",
+        _ => "New",
+    }
+}
+
 impl FindingLane {
     pub const ALL: [FindingLane; 3] = [
         FindingLane::Candidate,
@@ -187,7 +203,7 @@ impl FindingLane {
         match self {
             Self::Candidate => "Candidate",
             Self::Exploited => "Exploited",
-            Self::Refuted => "Refuted",
+            Self::Refuted => "Not exploitable",
         }
     }
 
@@ -370,8 +386,15 @@ impl WorkspaceStore {
         Ok(deleted)
     }
 
-    /// Session handling rules as stored JSON documents, in evaluation order.
+    /// Session handling rules as stored JSON documents, in evaluation order; one not given on
+    /// this machine reads as switched off.
     pub fn session_rules_json(&self) -> Result<Vec<String>, StoreError> {
+        let mut rules = self.stored_session_rules()?;
+        self.filter_json_rules(JsonRule::Session, &mut rules);
+        Ok(rules)
+    }
+
+    pub(super) fn stored_session_rules(&self) -> Result<Vec<String>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -398,11 +421,13 @@ impl WorkspaceStore {
             }
         }
         tx.commit()?;
-        Ok(())
+        drop(conn);
+        self.record_json_rules(JsonRule::Session, rules)
     }
 
     /// Raw `Set-Cookie` values recorded on responses from `hostname` (any port), oldest first,
-    /// so that applying them in order leaves the latest value of each cookie.
+    /// so that applying them in order leaves the latest value of each cookie. Authz replays are
+    /// left out: what a server sets for one test identity is never another's cookie.
     pub fn recorded_set_cookies_for_host(&self, hostname: &str) -> Result<Vec<String>, StoreError> {
         let conn = self
             .conn
@@ -412,6 +437,7 @@ impl WorkspaceStore {
             "SELECT response_headers_json FROM traffic_exchanges
              WHERE (host = ?1 OR host LIKE ?2 ESCAPE '\\')
                AND response_headers_json LIKE '%set-cookie%'
+               AND tool != ?4
              ORDER BY id DESC LIMIT ?3",
         )?;
         let escaped = hostname
@@ -419,7 +445,12 @@ impl WorkspaceStore {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let rows = stmt.query_map(
-            params![hostname, format!("{escaped}:%"), COOKIE_JAR_SCAN_LIMIT],
+            params![
+                hostname,
+                format!("{escaped}:%"),
+                COOKIE_JAR_SCAN_LIMIT,
+                TrafficTool::Authz.as_db_str()
+            ],
             |row| row.get::<_, String>(0),
         )?;
         let mut newest_first = Vec::new();
@@ -624,7 +655,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
         store.upsert_finding(&finding("a"))?;
-        store.record_finding_retest("a", 1_000, "reproduced", Some(200), "still 200", None)?;
+        store.record_finding_retest(
+            "a",
+            1_000,
+            "still_vulnerable",
+            Some(200),
+            "still 200",
+            None,
+        )?;
         assert_eq!(lane_of(&store, "a")?, (FindingLane::Exploited, None));
 
         store.record_finding_retest("a", 2_000, "fixed", Some(403), "now 403", Some("blob"))?;
@@ -638,7 +676,7 @@ mod tests {
         assert_eq!(store.get_finding("a")?.ok_or("a")?.status, "fixed");
 
         // A regression reopens it.
-        store.record_finding_retest("a", 3_000, "reproduced", Some(200), "back", None)?;
+        store.record_finding_retest("a", 3_000, "still_vulnerable", Some(200), "back", None)?;
         assert_eq!(lane_of(&store, "a")?.1, None);
         let triage = store
             .list_finding_triages()?
@@ -756,6 +794,11 @@ mod tests {
         store.record_traffic(&record("app.test:443", "sid=old; Path=/\nlang=en"))?;
         store.record_traffic(&record("other.test", "sid=foreign"))?;
         store.record_traffic(&record("app.test", "sid=new"))?;
+        // What an Authz replay was told to keep belongs to the identity it went out as.
+        store.record_traffic(&TrafficRecord {
+            tool: crate::TrafficTool::Authz,
+            ..record("app.test", "sid=low-privilege")
+        })?;
         assert_eq!(
             store.recorded_set_cookies_for_host("app.test")?,
             vec!["sid=old; Path=/", "lang=en", "sid=new"]

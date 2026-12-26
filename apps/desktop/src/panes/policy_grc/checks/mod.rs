@@ -36,7 +36,7 @@ use proxy::abuse_control::{
 };
 use serde::{Deserialize, Serialize};
 use weft::kit::{CodeEditor, MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col, row};
+use weft::{Act, Builtin, Cx, El, col};
 use workflow::policy_sspm::{
     AuditDomain, DeviceTrustPosture, MAX_POLICY_FINDINGS, PolicyArtifact, PolicyArtifactKind,
     PolicySeverity, PolicySspmFinding, PolicySspmReport, SspmProvider, SspmSnapshot,
@@ -49,10 +49,8 @@ use self::labels::*;
 use self::samples::*;
 use crate::App;
 use crate::panes::Pane;
-use ui::tool::{
-    detail, note, option_row, preview, region, result_scroll, select_w, summary, tone_ink,
-};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::tool::{detail, note, preview, region, result_scroll, summary, tone_ink};
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space};
 
 pub(super) const TOOL_LABELS: [&str; 4] = [
     "Policy and SSPM",
@@ -430,38 +428,18 @@ fn export_board_report_action(s: &mut App) {
     render_active_export(s, true);
 }
 
-/// The island header's actions: the compliance tool's evaluate, demo data and board report.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    if app.policy_grc.checks.tool != CheckTool::ComplianceMaturity {
-        return Vec::new();
-    }
-    vec![
-        ui::chrome_button("policy-grc-cm-run", "Evaluate", Builtin::Play)
-            .on_press(|s: &mut App, _| run_compliance_maturity_action(s, true))
-            .build(cx)
-            .tooltip("Evaluate the drift, questionnaire and maturity inputs"),
-        ui::chrome_button(
-            "policy-grc-cm-export",
-            "Export board report",
-            Builtin::Download,
-        )
-        .on_press(|s: &mut App, _| export_board_report_action(s))
-        .build(cx)
-        .tooltip("Show the board report as HTML in the attestation tool"),
-    ]
-}
-
-/// The Checks tab: a strip to pick the tool, then the tool.
-pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::PolicyGrc);
+/// The header's tools: which check, then what it runs, loads and filters.
+pub fn header_tools(app: &App, cx: &Cx, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
     let st = &app.policy_grc.checks;
     let t = cx.theme();
-    let tk = Tokens::of(t);
-    let full_w = crate::panes::intercept::table::segmented_w(t, &TOOL_LABELS);
-    let folded = Size::of(width) != Size::Wide;
+    let folded = app.pane_width(cx, Pane::PolicyGrc) < VIEWS_FOLD_UNDER;
     let picker = ui::segmented("policy-grc-check-tool", "Check", TOOL_LABELS)
+        .chrome()
         .selected(Some(st.tool.index()))
-        .on_select(|s: &mut App, _, i| s.policy_grc.checks.tool = CheckTool::from_index(i))
+        .on_select(|s: &mut App, _, i| {
+            s.policy_grc.checks.tool = CheckTool::from_index(i);
+            s.policy_grc.filters_open = false;
+        })
         .fold(
             if folded { Size::Compact } else { Size::Wide },
             st.tool_open,
@@ -469,31 +447,79 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         )
         .build(cx);
     let picker_w = if folded {
-        TOOL_LABELS
-            .iter()
-            .map(|l| ui::text_w(tk.text.label.size, l))
-            .fold(0.0, f32::max)
-            + 2.0 * space::MD
-            + tk.icon
-            + 2.0 * space::XS
+        ui::tool::select_w(t, &TOOL_LABELS, 220.0)
     } else {
-        full_w
+        crate::panes::intercept::table::segmented_w(t, &TOOL_LABELS)
     };
-    let bar = ui::toolbar("policy-grc-check-bar", width)
-        .start(Item::new(picker, picker_w))
-        .build(app, cx);
-    let body = match st.tool {
+    let tools = tools.control(picker, picker_w);
+    match st.tool {
+        CheckTool::PolicySspm => policy::header_tools(app, cx, tools),
+        CheckTool::AbuseControl => tools.primary(
+            "policy-grc-ace-run",
+            if st.ace_running {
+                "Probing…"
+            } else {
+                "Probe"
+            },
+            Some(Builtin::Play),
+            st.ace_running,
+            |s: &mut App, _| run_ace_test_action(s),
+        ),
+        CheckTool::ComplianceMaturity => tools
+            .more(
+                MenuOption::new("Fill from workspace")
+                    .on_press(|s: &mut App, _| fill_drift_from_workspace(s)),
+            )
+            .tool(
+                "policy-grc-cm-export",
+                "Export board report",
+                Builtin::Download,
+                false,
+                |s: &mut App, _| export_board_report_action(s),
+            )
+            .primary(
+                "policy-grc-cm-run",
+                "Evaluate",
+                Some(Builtin::Play),
+                false,
+                |s: &mut App, _| run_compliance_maturity_action(s, true),
+            ),
+        CheckTool::AttestationExport => tools
+            .more(
+                MenuOption::new("Load sample with secrets to redact").on_press(|s: &mut App, _| {
+                    s.policy_grc.checks.attestation_input = sample_attestation_input_json(true);
+                    run_attestation_export_action(s, true);
+                }),
+            )
+            .more(
+                MenuOption::new("Load clean sample").on_press(|s: &mut App, _| {
+                    s.policy_grc.checks.attestation_input = sample_attestation_input_json(false);
+                    run_attestation_export_action(s, true);
+                }),
+            )
+            .primary(
+                "policy-grc-attest-run",
+                "Generate",
+                Some(Builtin::Play),
+                false,
+                |s: &mut App, _| run_attestation_export_action(s, true),
+            ),
+    }
+}
+
+/// Under this pane width the four checks are a menu in the header.
+const VIEWS_FOLD_UNDER: f32 = 1450.0;
+
+/// The Checks tab: the chosen check.
+pub fn view(app: &App, cx: &Cx) -> El<App> {
+    let width = app.pane_width(cx, Pane::PolicyGrc);
+    let body = match app.policy_grc.checks.tool {
         CheckTool::PolicySspm => policy::view(app, cx, width),
         CheckTool::AbuseControl => ace::view(app, cx, width),
         CheckTool::ComplianceMaturity => compliance::view(app, cx, width),
         CheckTool::AttestationExport => attestation::view(app, cx, width),
     };
-    col()
-        .key("policy-grc-checks")
-        .w_full()
-        .h_full()
-        .child(bar)
-        .child(body)
+    col().key("policy-grc-checks").w_full().h_full().child(body)
 }
 
 /// Says what a tool reads, in a note above its input.
@@ -522,43 +548,13 @@ pub(super) fn tool(
     input: El<App>,
     result: El<App>,
 ) -> El<App> {
-    // The tool picker's bar is above the tool.
-    let tk = Tokens::of(cx.theme());
-    let h = (app.below_toolbar(cx, Pane::PolicyGrc) - tk.control_h - 2.0 * space::SM).max(0.0);
+    let h = app.body_box(cx, Pane::PolicyGrc).1;
     app.policy_grc
         .checks
         .splits
         .build(cx, key, (width, h), input, result, |s| {
             &mut s.policy_grc.checks.splits
         })
-}
-
-/// The primary action on a tool's input bar, as a toolbar item.
-pub(super) fn run_item(
-    cx: &Cx,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut App) + 'static,
-) -> Item<App> {
-    let t = cx.theme();
-    Item::new(
-        ui::button(cx, key, label, Kind::Primary)
-            .icon(Builtin::Play)
-            .disabled(disabled)
-            .on_press(move |s: &mut App, _| f(s))
-            .build(cx),
-        ui::control_w(t, label, true),
-    )
-}
-
-/// The name of what a tool's input holds, at the start of its bar.
-pub(super) fn bar_title(cx: &Cx, words: &str) -> Item<App> {
-    let t = cx.theme();
-    Item::new(
-        ui::text::body_strong(t, words),
-        ui::text_w(Tokens::of(t).text.body.size, words) + space::XXS,
-    )
 }
 
 /// A result region: a part with its title and trailing controls, then its scroll.

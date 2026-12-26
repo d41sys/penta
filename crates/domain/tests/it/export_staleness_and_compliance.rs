@@ -51,6 +51,7 @@ fn mk_retest(id: i64, finding_id: &str, timestamp_ms: i64, verdict: &str) -> Fin
         status_code: Some(200),
         summary: format!("Retest verdict: {verdict}"),
         evidence_blob_hash: None,
+        given_by: String::new(),
     }
 }
 
@@ -100,8 +101,8 @@ fn staleness_classification_covers_fresh_aging_stale_unverified_and_retest_prece
         "Verified SQLi",
     );
     let retests = vec![
-        mk_retest(1, "F-FRESH", BASE_NOW_MS - 45 * DAY_MS, "reproduced"),
-        mk_retest(2, "F-FRESH", BASE_NOW_MS - 5 * DAY_MS, "reproduced"),
+        mk_retest(1, "F-FRESH", BASE_NOW_MS - 45 * DAY_MS, "still_vulnerable"),
+        mk_retest(2, "F-FRESH", BASE_NOW_MS - 5 * DAY_MS, "still_vulnerable"),
         mk_retest(3, "F-FRESH", BASE_NOW_MS - DAY_MS, "inconclusive"),
         mk_retest(4, "F-OTHER", BASE_NOW_MS, "verified"),
     ];
@@ -193,7 +194,12 @@ fn staleness_classification_covers_fresh_aging_stale_unverified_and_retest_prece
     assert_eq!(s_now_aging.age_days, Some(20));
 
     // 5. Clock skew (retest timestamp slightly in the future) clamps safely to 0d Fresh.
-    let future_retests = vec![mk_retest(11, "F-UNV", BASE_NOW_MS + 5_000, "reproduced")];
+    let future_retests = vec![mk_retest(
+        11,
+        "F-UNV",
+        BASE_NOW_MS + 5_000,
+        "still_vulnerable",
+    )];
     let s_future = compute_finding_staleness(&f_unverified, &future_retests, BASE_NOW_MS, 30);
     assert_eq!(s_future.status, StalenessStatus::Fresh);
     assert_eq!(s_future.age_days, Some(0));
@@ -203,6 +209,7 @@ fn staleness_classification_covers_fresh_aging_stale_unverified_and_retest_prece
 fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> TestResult {
     let items = vec![
         EnrichedFinding {
+            screenshots: Vec::new(),
             finding: mk_finding(
                 "F-FRESH",
                 "Fresh SQL Injection",
@@ -219,10 +226,11 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
                 1,
                 "F-FRESH",
                 BASE_NOW_MS - 5 * DAY_MS,
-                "reproduced",
+                "still_vulnerable",
             )],
         },
         EnrichedFinding {
+            screenshots: Vec::new(),
             finding: mk_finding(
                 "F-AGING",
                 "Aging IDOR",
@@ -238,6 +246,7 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
             retests: Vec::new(),
         },
         EnrichedFinding {
+            screenshots: Vec::new(),
             finding: mk_finding(
                 "F-STALE",
                 "Stale SSRF",
@@ -254,10 +263,11 @@ fn staleness_renders_consistently_across_markdown_json_sarif21_and_html() -> Tes
                 2,
                 "F-STALE",
                 BASE_NOW_MS - 45 * DAY_MS,
-                "reproduced",
+                "still_vulnerable",
             )],
         },
         EnrichedFinding {
+            screenshots: Vec::new(),
             finding: mk_finding(
                 "F-UNV",
                 "Unverified XSS Candidate",
@@ -779,4 +789,61 @@ fn compliance_matrix_html_enforces_strict_escaping_offline_zero_external_urls_an
     assert!(html_out.contains("[REDACTED:PII-IBAN]"));
 
     Ok(())
+}
+
+#[test]
+fn a_redacted_har_holds_no_session_header_value() {
+    // The redactor finds nothing by pattern: the header's name alone has to do it.
+    let keep = |text: &str| text.to_string();
+    let record = domain::TrafficRecord {
+        request_body_missing: false,
+        id: 1,
+        timestamp_ms: 1,
+        method: "GET".into(),
+        host: "shop.test".into(),
+        path: "/".into(),
+        status_code: 200,
+        request_blob_hash: None,
+        response_blob_hash: None,
+        request_headers_json: r#"{"Cookie":"sid=plain-req-7Qm2","Accept":"text/html"}"#.into(),
+        response_headers_json: r#"{"Set-Cookie":"sid=plain-resp-7Qm2; Path=/"}"#.into(),
+        scheme: domain::TrafficScheme::Https,
+        tool: domain::TrafficTool::Proxy,
+        http_version: String::new(),
+        state: domain::TrafficState::Complete,
+        state_reason: String::new(),
+    };
+    let (har, _) = domain::export_traffic_har_redacted(&[record], None, &keep, |_, _| None);
+    let text = har.to_string();
+    assert!(!text.contains("plain-req-7Qm2"), "{text}");
+    assert!(!text.contains("plain-resp-7Qm2"), "{text}");
+    assert!(text.contains("text/html"), "{text}");
+}
+
+#[test]
+fn a_redacted_har_masks_every_header_that_carries_a_credential() {
+    let keep = |text: &str| text.to_string();
+    let record = domain::TrafficRecord {
+        request_body_missing: false,
+        id: 1,
+        timestamp_ms: 1,
+        method: "GET".into(),
+        host: "shop.test".into(),
+        path: "/".into(),
+        status_code: 200,
+        request_blob_hash: None,
+        response_blob_hash: None,
+        request_headers_json: r#"{"apikey":"opaque-a-7Qm2","X-Access-Token":"opaque-b-7Qm2"}"#
+            .into(),
+        response_headers_json: "{}".into(),
+        scheme: domain::TrafficScheme::Https,
+        tool: domain::TrafficTool::Proxy,
+        http_version: String::new(),
+        state: domain::TrafficState::Complete,
+        state_reason: String::new(),
+    };
+    let (har, _) = domain::export_traffic_har_redacted(&[record], None, &keep, |_, _| None);
+    let text = har.to_string();
+    assert!(!text.contains("opaque-a-7Qm2"), "{text}");
+    assert!(!text.contains("opaque-b-7Qm2"), "{text}");
 }

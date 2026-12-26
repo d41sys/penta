@@ -5,11 +5,13 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::workspace::{WorkspaceLayout, load_manifest};
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -157,8 +159,9 @@ pub struct BlobGcReport {
     pub bytes_retained: u64,
 }
 
-/// Maximum default blob size (16 MiB) to bound local disk usage per exchange.
-pub const DEFAULT_MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+/// The largest body Penta takes in: a request or response it sends, captures or imports. The
+/// blob store takes that much, so an accepted body can be stored.
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BlobError {
@@ -168,6 +171,11 @@ pub enum BlobError {
     InvalidHash(String),
     #[error("blob integrity mismatch for '{hash}'")]
     IntegrityMismatch { hash: String },
+    #[error(
+        "blob store is full: {size} more bytes would pass the workspace limit of {limit} \
+         (storage.max_blob_bytes in penta.yaml); delete traffic or raise the limit"
+    )]
+    StoreFull { size: usize, limit: u64 },
     #[error("blob I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -177,16 +185,65 @@ pub enum BlobError {
 pub struct BlobStore {
     root: PathBuf,
     max_bytes: usize,
+    quota: Option<Arc<Quota>>,
+}
+
+/// The bound on the bytes all blobs take, shared by every clone of a store.
+#[derive(Debug)]
+struct Quota {
+    limit: u64,
+    /// What the blobs take, as this process knows it: counted from disk on the first write and
+    /// again before a body is refused.
+    used: Mutex<Option<u64>>,
 }
 
 impl BlobStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, BlobError> {
-        let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(&root)?;
-        Ok(Self {
-            root,
-            max_bytes: DEFAULT_MAX_BLOB_BYTES,
-        })
+        let store = Self::at(root);
+        fs::create_dir_all(&store.root)?;
+        Ok(store)
+    }
+
+    /// The store in `root`, which need not exist, for reading.
+    pub(crate) fn at(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+            max_bytes: MAX_BODY_BYTES,
+            quota: None,
+        }
+    }
+
+    /// The blob store of the workspace, bounded as its `penta.yaml` says
+    /// (`storage.max_blob_bytes`).
+    pub fn for_workspace(layout: &WorkspaceLayout) -> Result<Self, BlobError> {
+        let store = Self::open(&layout.blobs_dir)?;
+        match load_manifest(layout) {
+            Ok(manifest) => Ok(match manifest.storage.max_blob_bytes {
+                Some(limit) => store.with_quota(limit),
+                None => store,
+            }),
+            // A legacy desktop workspace has no manifest.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(store),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Refuse new blobs once all of them would take more than `limit` bytes.
+    #[must_use]
+    pub fn with_quota(mut self, limit: u64) -> Self {
+        self.quota = Some(Arc::new(Quota {
+            limit,
+            used: Mutex::new(None),
+        }));
+        self
+    }
+
+    /// Give back `size` bytes of the quota.
+    fn release(&self, size: u64) {
+        if let Some(quota) = &self.quota {
+            let mut used = quota.used.lock().unwrap_or_else(PoisonError::into_inner);
+            *used = used.map(|now| now.saturating_sub(size));
+        }
     }
 
     #[must_use]
@@ -220,6 +277,47 @@ impl BlobStore {
                 "blob target path missing parent directory",
             )
         })?;
+        let Some(quota) = &self.quota else {
+            self.write_new(data, parent, &hash, &target)?;
+            return Ok(hash);
+        };
+        // New bodies are admitted and written one at a time, so each stored file is counted
+        // once however many writers bring it.
+        let mut used = quota.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if refresh(&target) && is_regular_file(&target) {
+            return Ok(hash);
+        }
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let (mut now, counted) = match *used {
+            Some(now) => (now, false),
+            None => (bytes_on_disk(&self.root)?, true),
+        };
+        if now.saturating_add(size) > quota.limit {
+            // Another process may have removed blobs since the count.
+            if !counted {
+                now = bytes_on_disk(&self.root)?;
+            }
+            if now.saturating_add(size) > quota.limit {
+                *used = Some(now);
+                return Err(BlobError::StoreFull {
+                    size: data.len(),
+                    limit: quota.limit,
+                });
+            }
+        }
+        self.write_new(data, parent, &hash, &target)?;
+        *used = Some(now.saturating_add(size));
+        Ok(hash)
+    }
+
+    /// Stage `data` beside `target` and move it into place.
+    fn write_new(
+        &self,
+        data: &[u8],
+        parent: &Path,
+        hash: &str,
+        target: &Path,
+    ) -> Result<(), BlobError> {
         fs::create_dir_all(parent)?;
 
         let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -229,14 +327,14 @@ impl BlobStore {
             let _ = fs::remove_file(&tmp);
             return Err(BlobError::Io(err));
         }
-        if let Err(err) = fs::rename(&tmp, &target) {
+        if let Err(err) = fs::rename(&tmp, target) {
             let _ = fs::remove_file(&tmp);
             if target.exists() {
-                return Ok(hash);
+                return Ok(());
             }
             return Err(BlobError::Io(err));
         }
-        Ok(hash)
+        Ok(())
     }
 
     /// Read raw bytes by BLAKE3 digest and verify integrity on read.
@@ -320,7 +418,10 @@ impl BlobStore {
             return Ok(BlobRemoval::KeptFresh);
         }
         match fs::remove_file(&tomb) {
-            Ok(()) => Ok(BlobRemoval::Removed),
+            Ok(()) => {
+                self.release(meta.len());
+                Ok(BlobRemoval::Removed)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BlobRemoval::Absent),
             Err(err) => Err(err.into()),
         }
@@ -415,6 +516,25 @@ impl BlobStore {
         }
         Ok(self.root.join(&hash[..2]).join(hash))
     }
+}
+
+/// The bytes the files in the store's prefix folders take; links are not followed.
+fn bytes_on_disk(root: &Path) -> io::Result<u64> {
+    let mut total = 0_u64;
+    for prefix in fs::read_dir(root)?.flatten() {
+        if !prefix.file_type()?.is_dir() {
+            continue;
+        }
+        for blob in fs::read_dir(prefix.path())?.flatten() {
+            // A file gone between the listing and the look takes nothing.
+            if let Ok(meta) = fs::symlink_metadata(blob.path())
+                && meta.is_file()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn is_staging_temp_name(name: &str) -> bool {

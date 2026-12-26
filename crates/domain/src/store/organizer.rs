@@ -471,6 +471,7 @@ mod tests {
             std::env::temp_dir().join(format!("penta-organizer-purge-{}", std::process::id()));
         let blobs = crate::blobs::BlobStore::open(&blob_dir)?;
         let traffic_id = store.record_traffic(&TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "POST".into(),
@@ -504,7 +505,7 @@ mod tests {
 
         let kept = found(store.organizer_item(item.id)?)?;
         assert_eq!(kept, item);
-        let referenced = store.referenced_blob_hashes()?;
+        let referenced = store.referenced_blob_hashes(&blobs)?;
         assert!(referenced.contains("req-hash") && referenced.contains("resp-hash"));
         let _ = std::fs::remove_dir_all(&blob_dir);
         Ok(())

@@ -835,6 +835,21 @@ fn persist_import(
     load_blocking(root, range, store, false, &AtomicBool::new(false), now)
 }
 
+/// The SARIF report as it is written. A finding's words can quote a request, so they are
+/// masked before the report escapes them; findings that cannot be masked are not written.
+fn sarif_report(findings: &[ReviewFinding], triage: &HashMap<String, Triage>) -> String {
+    let scanner = protect::SecretScanner::new();
+    let findings = scanner
+        .redact_safe_strings(&findings.to_vec())
+        .map_or_else(|_| Vec::new(), |(safe, _)| safe);
+    let triage = scanner
+        .redact_safe_strings(triage)
+        .map_or_else(|_| HashMap::new(), |(safe, _)| safe);
+    scanner
+        .redact_safe(&engine::export_sarif(&findings, &triage))
+        .0
+}
+
 /// Writes the report of the findings that are still reported to the path in the dialog.
 pub(super) fn export_action(app: &mut App) {
     let Some(root) = root_of(&app.code_review) else {
@@ -861,7 +876,7 @@ pub(super) fn export_action(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let text = engine::export_sarif(&findings, &triage);
+                let text = sarif_report(&findings, &triage);
                 let jail = WorkspaceRoot::open(&root).map_err(|e| e.to_string())?;
                 jail.write_bytes_atomic(&rel, text.as_bytes())
                     .map_err(|e| format!("{rel}: {e}"))?;
@@ -1015,6 +1030,33 @@ pub(super) fn save_source(app: &mut App, source_key: &'static str, findings: Vec
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn the_sarif_report_masks_a_credential_header_quoted_by_a_finding() {
+        let text = sarif("t", "a.js", "r").replace(
+            r#""text":"m""#,
+            r#""text":"sent Authorization: Bearer opaquecredentialvalue""#,
+        );
+        let findings = engine::parse_sarif(&text, None).unwrap().findings;
+        let report = sarif_report(&findings, &HashMap::new());
+        assert!(
+            report.contains("sent Authorization: Bearer [REDACTED]"),
+            "{report}"
+        );
+        assert!(!report.contains("opaquecredential"), "{report}");
+    }
+
+    #[test]
+    fn the_sarif_report_masks_a_quoted_member_the_file_would_escape() {
+        let text = sarif("t", "a.js", "r").replace(
+            r#""text":"m""#,
+            r#""text":"body {\"password\": \"Zq7Lm2Xa4Kp9\"} returned""#,
+        );
+        let findings = engine::parse_sarif(&text, None).unwrap().findings;
+        let report = sarif_report(&findings, &HashMap::new());
+        serde_json::from_str::<serde_json::Value>(&report).unwrap();
+        assert!(!report.contains("Zq7Lm2Xa4Kp9"), "{report}");
+    }
 
     fn sarif(tool: &str, file: &str, rule: &str) -> String {
         format!(

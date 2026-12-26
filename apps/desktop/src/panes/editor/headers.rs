@@ -48,8 +48,8 @@ impl Look {
             name: theme::syntax_color(t, Syntax::Key),
             value: t.colors.text_body,
             muted: t.colors.text_muted,
-            // A table in a well starts clear of the well's own inset and line.
-            inset: tk.inset + space::SM,
+            // Its words start where every other view's do.
+            inset: tk.inset,
             gap: tk.gap,
             row_h: tk.row_h,
         }
@@ -71,7 +71,7 @@ impl Look {
 
     /// The room above and below the words of a read-only row: lines of a text, closer than
     /// controls.
-    const READ_LEAD: f32 = space::XS;
+    const READ_LEAD: f32 = space::XXS;
 
     fn mono(&self, e: El<App>) -> El<App> {
         e.family(Family::Mono)
@@ -99,7 +99,15 @@ enum Height {
     Grown,
 }
 
-fn frame(look: &Look, name_w: f32, height: Height, name: El<App>, value: El<App>) -> El<App> {
+/// `lead` is the name cell's own room before its words: the row sets itself back by it, so
+/// the words of a read-only row and of an editable one both start on `look.inset`.
+fn frame(
+    look: &Look,
+    (name_w, lead): (f32, f32),
+    height: Height,
+    name: El<App>,
+    value: El<App>,
+) -> El<App> {
     let base = match height {
         Height::Fixed => row().h(look.line_h + 2.0 * Look::READ_LEAD),
         Height::Wrapped => row().min_h(look.line_h + 2.0 * Look::READ_LEAD),
@@ -116,7 +124,7 @@ fn frame(look: &Look, name_w: f32, height: Height, name: El<App>, value: El<App>
         // A wrapped row keeps a line's lead over and under its words: one line sits in the
         // middle as in a fixed row, and more lines keep the same room from the next row.
         .pad_xy(
-            look.inset - CELL_X,
+            look.inset - lead,
             if height == Height::Wrapped {
                 Look::READ_LEAD
             } else {
@@ -124,7 +132,7 @@ fn frame(look: &Look, name_w: f32, height: Height, name: El<App>, value: El<App>
             },
         )
         .gap(look.gap)
-        .child(name.w(name_w).shrink(0.0))
+        .child(name.w(name_w - CELL_X + lead).shrink(0.0))
         .child(value.w(0.0).grow(1.0))
 }
 
@@ -145,7 +153,12 @@ pub fn read_row(
     let name = look
         .mono(text(name.to_string()))
         .color(name_color)
-        .pad_xy(CELL_X, 0.0)
+        .pad_edges(weft::Edges {
+            top: 0.0,
+            right: CELL_X,
+            bottom: 0.0,
+            left: 0.0,
+        })
         .key(format!("{key}-n"));
     let value_el = look
         .mono(text(value.to_string()))
@@ -158,7 +171,7 @@ pub fn read_row(
     } else {
         value_el.max_lines(1).tooltip(value.to_string())
     };
-    frame(look, name_w, height_of(wrap), name, value_el)
+    frame(look, (name_w, 0.0), height_of(wrap), name, value_el)
 }
 
 /// An editable cell: the words of a read-only cell, in a field that shows its frame and fill
@@ -250,7 +263,7 @@ pub fn edit_row(
     value: El<App>,
     end: Option<El<App>>,
 ) -> El<App> {
-    let r = frame(look, name_w, Height::Grown, name, value);
+    let r = frame(look, (name_w, CELL_X), Height::Grown, name, value);
     match end {
         Some(end) => r.child(end.shrink(0.0)),
         None => r,

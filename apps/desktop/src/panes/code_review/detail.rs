@@ -10,7 +10,7 @@ use super::viewer::{level_tone, level_word};
 use super::*;
 
 const TRACE_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::num("Step", 48.0),
+    grid::Col::num("Step", 56.0),
     grid::Col::text("Role", 72.0),
     grid::Col::fill("Where", 160.0),
 ];
@@ -147,7 +147,7 @@ fn finding(app: &App, cx: &Cx, item: &Item) -> El<App> {
     let decide = decision_row(app, cx, &fp, status);
     let mut out = ui::strip(cx, "code-review-finding-detail")
         .child(head)
-        .child(ui::text::body(t, f.message.clone()))
+        .child(ui::text::body(t, f.message.replace('`', "")))
         .child(decide);
     if let Some(note) = decision_words(app, &fp) {
         out = out.child(ui::text::caption(t, note).max_lines(4));

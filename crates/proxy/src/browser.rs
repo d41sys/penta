@@ -4,9 +4,10 @@
 //!
 //! The CDP connection is a plain WebSocket on loopback, framed with [`crate::websocket`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,12 +28,50 @@ use crate::websocket::{WsFrameDecoder, encode_ws_frame};
 
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CDP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+/// The DevTools events the crawler and the renderer act on; the others, like console messages,
+/// are not kept.
+const FOLLOWED_EVENTS: [&str; 8] = [
+    "Fetch.requestPaused",
+    "Network.loadingFailed",
+    "Network.loadingFinished",
+    "Network.requestWillBeSent",
+    "Page.javascriptDialogOpening",
+    "Page.loadEventFired",
+    "Runtime.bindingCalled",
+    "Runtime.executionContextCreated",
+];
+/// The events a page's load hangs on, kept whatever the queue holds. Neither can flood: a tab
+/// shows one dialog at a time and loads one page at a time.
+const NEVER_DROPPED: [&str; 2] = ["Page.javascriptDialogOpening", "Page.loadEventFired"];
+/// How many events, and how many bytes of them, wait to be handled; past either, events are
+/// dropped and counted, so a page cannot grow the queue without bound.
+const MAX_QUEUED_EVENTS: usize = 8192;
+const MAX_QUEUED_EVENT_BYTES: usize = 2 * MAX_CDP_MESSAGE_BYTES;
 /// Quiet period after which a page counts as settled.
 const NETWORK_IDLE: Duration = Duration::from_millis(500);
 const MAX_SETTLE: Duration = Duration::from_secs(4);
+/// Quiet period after which a page that was left sends nothing more.
+const LEFT_PAGE_IDLE: Duration = Duration::from_millis(100);
+/// Pages a second visit may go through, server redirects included.
+const MAX_TAINTED_LOADS: usize = 10;
+/// What every request of a second visit waits, so that a page which goes round in a circle does
+/// so slowly even when the crawl is late to stop it.
+const TAINTED_LATENCY: Duration = Duration::from_millis(100);
 const MAX_CLICKS_PER_PAGE: usize = 15;
-const SINK_BINDING: &str = "__pentaSink";
 const CANARY_PARAM: &str = "penta_canary";
+
+/// Every page source a canary is planted in: the tag written after the canary, and the name a
+/// hit is reported with. [`DOM_HOOKS_JS`] plants under the same tags.
+const SOURCES: [(char, &str); 8] = [
+    ('q', "URL query"),
+    ('h', "URL fragment"),
+    ('n', "window.name"),
+    ('m', "postMessage"),
+    ('r', "referrer"),
+    ('l', "localStorage"),
+    ('s', "sessionStorage"),
+    ('c', "cookie"),
+];
 
 #[derive(Debug, Error)]
 pub enum BrowserError {
@@ -99,6 +138,26 @@ struct CdpEvent {
     method: String,
     params: Value,
     session_id: Option<String>,
+    /// Size of the message it came in.
+    bytes: usize,
+    /// When it arrived.
+    at: Instant,
+}
+
+/// How full the event queue is, and how much it could not hold.
+#[derive(Debug, Default)]
+struct Backlog {
+    events: AtomicUsize,
+    bytes: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+impl Backlog {
+    /// `event` left the queue.
+    fn taken(&self, event: &CdpEvent) {
+        self.events.fetch_sub(1, Ordering::Relaxed);
+        self.bytes.fetch_sub(event.bytes, Ordering::Relaxed);
+    }
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -109,6 +168,7 @@ struct Cdp {
     pending: Pending,
     next_id: AtomicU64,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<CdpEvent>>,
+    backlog: Arc<Backlog>,
 }
 
 impl Cdp {
@@ -151,6 +211,8 @@ impl Cdp {
         let (mut reader, mut writer) = tcp.into_split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let backlog = Arc::<Backlog>::default();
+        let reader_backlog = Arc::clone(&backlog);
         let pending: Pending = Arc::default();
         tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
@@ -168,7 +230,9 @@ impl Cdp {
             'read: while let Ok(frames) = decoder.push_and_drain(&bytes) {
                 for frame in frames {
                     match frame.opcode {
-                        0x1 => dispatch(&frame.payload, &reader_pending, &event_tx),
+                        0x1 => {
+                            dispatch(&frame.payload, &reader_pending, &event_tx, &reader_backlog);
+                        }
                         0x8 => break 'read,
                         _ => {}
                     }
@@ -187,6 +251,7 @@ impl Cdp {
             pending,
             next_id: AtomicU64::new(1),
             events: tokio::sync::Mutex::new(event_rx),
+            backlog,
         })
     }
 
@@ -225,20 +290,44 @@ impl Cdp {
         }
     }
 
-    /// Next event before `deadline`; `None` on timeout or a closed connection.
+    /// Next event, waiting until `deadline` for one; one already queued is returned even after
+    /// it. `None` on timeout or a closed connection.
     async fn next_event(&self, deadline: Instant) -> Option<CdpEvent> {
         let mut rx = self.events.lock().await;
-        tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            rx.recv(),
-        )
-        .await
-        .ok()
-        .flatten()
+        let event = match rx.try_recv() {
+            Ok(event) => event,
+            Err(_) => tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                rx.recv(),
+            )
+            .await
+            .ok()
+            .flatten()?,
+        };
+        self.backlog.taken(&event);
+        Some(event)
+    }
+
+    /// Discard the events still waiting.
+    async fn discard_events(&self) {
+        let mut rx = self.events.lock().await;
+        while let Ok(event) = rx.try_recv() {
+            self.backlog.taken(&event);
+        }
+    }
+
+    /// How many followed events have been dropped for want of room.
+    fn dropped_events(&self) -> usize {
+        self.backlog.dropped.load(Ordering::Relaxed)
     }
 }
 
-fn dispatch(payload: &[u8], pending: &Pending, events: &mpsc::UnboundedSender<CdpEvent>) {
+fn dispatch(
+    payload: &[u8],
+    pending: &Pending,
+    events: &mpsc::UnboundedSender<CdpEvent>,
+    backlog: &Backlog,
+) {
     let Ok(msg) = serde_json::from_slice::<Value>(payload) else {
         return;
     };
@@ -251,7 +340,20 @@ fn dispatch(payload: &[u8], pending: &Pending, events: &mpsc::UnboundedSender<Cd
             );
             let _ = tx.send(result);
         }
-    } else if let Some(method) = msg.get("method").and_then(Value::as_str) {
+    } else if let Some(method) = msg.get("method").and_then(Value::as_str)
+        && FOLLOWED_EVENTS.contains(&method)
+    {
+        let bytes = payload.len();
+        // Only this task adds to the queue, so what is read here can only have shrunk since.
+        let full = backlog.events.load(Ordering::Relaxed) >= MAX_QUEUED_EVENTS
+            || backlog.bytes.load(Ordering::Relaxed) + bytes > MAX_QUEUED_EVENT_BYTES;
+        if full && !NEVER_DROPPED.contains(&method) {
+            backlog.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        backlog.events.fetch_add(1, Ordering::Relaxed);
+        backlog.bytes.fetch_add(bytes, Ordering::Relaxed);
+        // Fails only once the connection's owner is gone, and nothing reads the counts then.
         let _ = events.send(CdpEvent {
             method: method.to_string(),
             params: msg.get("params").cloned().unwrap_or(Value::Null),
@@ -259,8 +361,16 @@ fn dispatch(payload: &[u8], pending: &Pending, events: &mpsc::UnboundedSender<Cd
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            bytes,
+            at: Instant::now(),
         });
     }
+}
+
+/// A value a page cannot guess.
+fn secret() -> String {
+    let random = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", random(), random())
 }
 
 fn nonce() -> u128 {
@@ -273,9 +383,60 @@ fn nonce() -> u128 {
         ^ u128::from(std::process::id())
 }
 
+/// The processes of a browser and the profile folder they write to, which end together.
+struct Running {
+    watch: policy::stop::GroupWatch,
+    child: tokio::process::Child,
+    /// Empty once its removal has begun.
+    profile: PathBuf,
+}
+
+impl Running {
+    /// Kill what is left of the browser, and return what removes its profile; that blocks.
+    fn end(&mut self) -> impl FnOnce() + Send + use<> {
+        // Kept until the profile is gone, in case this process ends before that.
+        let guard = self.watch.take_guard();
+        self.watch.end();
+        let profile = std::mem::take(&mut self.profile);
+        move || {
+            if !profile.as_os_str().is_empty() {
+                remove_profile(&profile);
+            }
+            drop(guard);
+        }
+    }
+
+    /// Kill what is left of the browser, and wait for it to exit and its profile to be removed.
+    async fn kill(&mut self) {
+        let removed = tokio::task::spawn_blocking(self.end());
+        let _ = self.child.kill().await;
+        let _ = removed.await;
+    }
+}
+
+impl Drop for Running {
+    /// The fallback when [`Browser::close`] was not awaited: nothing here waits.
+    fn drop(&mut self) {
+        if !self.profile.as_os_str().is_empty() {
+            std::thread::spawn(self.end());
+        }
+    }
+}
+
+/// Remove a profile directory a browser used, retrying while its helper processes, which outlive
+/// the main one briefly, may still write into it.
+fn remove_profile(profile: &Path) {
+    for _ in 0..10 {
+        match std::fs::remove_dir_all(profile) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
+
 /// A running headless browser; killed when dropped.
 pub struct Browser {
-    _child: tokio::process::Child,
+    running: Running,
     cdp: Cdp,
     via_penta_proxy: bool,
 }
@@ -287,17 +448,30 @@ impl std::fmt::Debug for Browser {
 }
 
 impl Browser {
-    /// Start `executable` headless with a fresh profile in `profile_dir` (which must be empty or
-    /// absent) plus `extra_args` (e.g. proxy flags).
+    /// Start `executable` headless with a fresh profile in `profile_dir` plus `extra_args` (e.g.
+    /// proxy flags). `profile_dir` must be empty or absent, and is removed when the browser ends,
+    /// also when this process is killed. Downloads are denied before any page loads.
     pub async fn launch(
         executable: &Path,
         profile_dir: &Path,
         extra_args: &[String],
     ) -> Result<Self, BrowserError> {
-        std::fs::create_dir_all(profile_dir).map_err(|e| BrowserError::Launch(e.to_string()))?;
+        let launch_error = |e: std::io::Error| BrowserError::Launch(e.to_string());
+        std::fs::create_dir_all(profile_dir).map_err(launch_error)?;
+        // It is removed later, so it must hold nothing of anybody else's.
+        if std::fs::read_dir(profile_dir)
+            .map_err(launch_error)?
+            .next()
+            .is_some()
+        {
+            return Err(BrowserError::Launch(format!(
+                "the profile folder {} is not empty",
+                profile_dir.display()
+            )));
+        }
         let port_file = profile_dir.join("DevToolsActivePort");
-        let _ = std::fs::remove_file(&port_file);
-        let child = tokio::process::Command::new(executable)
+        let mut command = tokio::process::Command::new(executable);
+        command
             .arg("--headless=new")
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -309,15 +483,33 @@ impl Browser {
                 "--disable-sync",
                 "--disable-gpu",
                 "--mute-audio",
+                // A response that sets cookies must not reach the operator's login keychain.
+                "--use-mock-keychain",
+                "--password-store=basic",
+                // Chrome on macOS copies its app bundle at each start and leaves the copy behind
+                // when killed. Only the last `--disable-features` counts: `extra_args` with one
+                // must name this too.
+                "--disable-features=MacAppCodeSignClone",
             ])
             .args(extra_args)
             .arg("about:blank")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| BrowserError::Launch(format!("{}: {e}", executable.display())))?;
+            .stderr(std::process::Stdio::null());
+        policy::stop::own_group(&mut command);
+        let child = command.spawn().map_err(|e| {
+            let _ = std::fs::remove_dir(profile_dir);
+            BrowserError::Launch(format!("{}: {e}", executable.display()))
+        })?;
+        let running = Running {
+            watch: policy::stop::watch_group_and_folder(
+                child.id(),
+                policy::stop::WorkKind::Browser,
+                Some(profile_dir),
+            ),
+            child,
+            profile: profile_dir.to_path_buf(),
+        };
         let deadline = Instant::now() + Duration::from_secs(20);
         let (port, path) = loop {
             if let Ok(text) = std::fs::read_to_string(&port_file) {
@@ -329,6 +521,9 @@ impl Browser {
                     break (port, path.trim().to_string());
                 }
             }
+            if running.watch.is_stopped() {
+                return Err(BrowserError::Launch(policy::stop::Stopped.to_string()));
+            }
             if Instant::now() > deadline {
                 return Err(BrowserError::Launch(
                     "the browser did not open its DevTools port".into(),
@@ -337,8 +532,15 @@ impl Browser {
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
         let cdp = Cdp::connect(port, &path).await?;
+        // For every tab and window of the browser: a page chooses a download's name and content.
+        cdp.call(
+            None,
+            "Browser.setDownloadBehavior",
+            json!({ "behavior": "deny" }),
+        )
+        .await?;
         Ok(Self {
-            _child: child,
+            running,
             cdp,
             via_penta_proxy: false,
         })
@@ -350,6 +552,412 @@ impl Browser {
     pub const fn via_penta_proxy(mut self) -> Self {
         self.via_penta_proxy = true;
         self
+    }
+
+    /// Close the browser, wait for it to exit and remove its profile.
+    pub async fn close(mut self) {
+        let exited = async {
+            tokio::select! {
+                _ = self.cdp.call(None, "Browser.close", json!({})) => {}
+                _ = self.running.child.wait() => {}
+            }
+            self.running.child.wait().await
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), exited).await;
+        self.running.kill().await;
+    }
+}
+
+/// A response already received, to load as a page.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordedPage<'a> {
+    /// The address the page is shown at; it decides the page's origin.
+    pub url: &'a str,
+    pub status: u16,
+    pub headers: &'a [(String, String)],
+    /// The body as received, not compressed.
+    pub body: &'a [u8],
+}
+
+/// A script the target sent before, to run as part of a [`RecordedPage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedScript {
+    pub headers: Vec<(String, String)>,
+    /// The body, not compressed.
+    pub body: Vec<u8>,
+}
+
+/// Where [`OfflineRenderer`] gets the scripts a page loads. It is asked for the exact address,
+/// for a GET of a script only; `None` refuses the request, and an error ends the load.
+pub trait ScriptSource: Sync {
+    fn script(&self, url: &str) -> Result<Option<RecordedScript>, String>;
+}
+
+/// How long a loaded page may keep running scripts after its load event.
+const OFFLINE_SETTLE: Duration = Duration::from_secs(1);
+
+/// A headless browser that reaches no network: it loads a [`RecordedPage`] from memory and says
+/// whether the page's scripts called a function the caller named.
+///
+/// Every request the page makes is refused at the DevTools layer, except a script its
+/// [`ScriptSource`] has, which is answered from there. Under it the browser has a dead proxy, no
+/// DNS and no UDP outside a proxy, so a WebSocket or WebRTC peer reaches nothing either.
+pub struct OfflineRenderer {
+    browser: Browser,
+    /// The browser was killed for running past a deadline.
+    stopped: bool,
+}
+
+impl std::fmt::Debug for OfflineRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OfflineRenderer").finish_non_exhaustive()
+    }
+}
+
+/// Whether a browser shown `page` might run its HTML. Only answers known to run nothing are
+/// skipped: a redirect, an empty answer, a download, and a few inert types. Anything unsure is
+/// loaded, so a skip can never hide script that runs.
+fn may_run_script(page: &RecordedPage<'_>) -> bool {
+    // The last of repeated headers is the one a browser keeps.
+    let header = |name: &str| {
+        page.headers
+            .iter()
+            .rfind(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+    };
+    let redirects = (300..=399).contains(&page.status) && header("location").is_some();
+    if redirects || matches!(page.status, 100..=199 | 204 | 205 | 304) {
+        return false;
+    }
+    if header("content-disposition").is_some_and(|v| v.starts_with("attachment")) {
+        return false;
+    }
+    let Some(kind) = header("content-type") else {
+        return true;
+    };
+    if kind.contains(',') {
+        return true;
+    }
+    let essence = kind.split(';').next().unwrap_or_default().trim();
+    let inert = matches!(
+        essence,
+        "application/json"
+            | "text/json"
+            | "text/plain"
+            | "text/css"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/octet-stream"
+            | "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+    ) || essence.ends_with("+json")
+        || ["audio/", "video/", "font/"]
+            .iter()
+            .any(|p| essence.starts_with(p));
+    !inert
+}
+
+/// `headers` for a body handed over whole and not compressed.
+fn fulfilled_headers(headers: &[(String, String)]) -> Vec<Value> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "content-length" | "content-encoding" | "transfer-encoding" | "connection"
+            )
+        })
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect()
+}
+
+/// What `scripts` has for the request a `Fetch.requestPaused` event tells of, if that is a GET
+/// of a script.
+fn recorded_script(
+    paused: &Value,
+    scripts: Option<&dyn ScriptSource>,
+) -> Result<Option<RecordedScript>, BrowserError> {
+    let request = &paused["request"];
+    let (Some(scripts), Some(url)) = (scripts, request["url"].as_str()) else {
+        return Ok(None);
+    };
+    if paused["resourceType"] != "Script" || request["method"] != "GET" {
+        return Ok(None);
+    }
+    scripts.script(url).map_err(BrowserError::Protocol)
+}
+
+impl OfflineRenderer {
+    /// Start `executable` headless with a fresh profile and no network.
+    pub async fn launch(executable: &Path) -> Result<Self, BrowserError> {
+        let profile = std::env::temp_dir().join(format!("penta-render-{:032x}", nonce()));
+        let args = [
+            "--proxy-server=http://127.0.0.1:9",
+            "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            // No DNS over HTTPS; and no upgrade of an `http` address, which would take the
+            // page out of the origin the attack was sent to.
+            "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MacAppCodeSignClone",
+        ]
+        .map(str::to_string);
+        Ok(Self {
+            browser: Browser::launch(executable, &profile, &args).await?,
+            stopped: false,
+        })
+    }
+
+    /// Whether the browser was killed for running past a deadline; it loads nothing more.
+    #[must_use]
+    pub const fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Kill the browser and wait for it to exit.
+    async fn stop(&mut self) {
+        self.stopped = true;
+        self.browser.running.kill().await;
+    }
+
+    /// Close the browser, wait for it to exit and remove its profile.
+    pub async fn close(self) {
+        self.browser.close().await;
+    }
+
+    /// Load `page` in a new tab and report whether script running in the page's own origin
+    /// called the global function `function` (a JavaScript identifier) with no arguments. A
+    /// call with arguments is how a page hands data to a callback it was told the name of, not
+    /// injected script. `false` needs the page to have loaded and run for a second after; a page
+    /// that has not before `timeout` is an error, not a `false`. A response known to run nothing
+    /// (a redirect, 204, download or inert type) is `false` without loading. Dialogs are
+    /// accepted so they do not hold the page. A browser still busy at `timeout` is killed.
+    /// Scripts the page loads come from `scripts`; without it none does.
+    pub async fn page_calls(
+        &mut self,
+        page: RecordedPage<'_>,
+        scripts: Option<&dyn ScriptSource>,
+        function: &str,
+        timeout: Duration,
+    ) -> Result<bool, BrowserError> {
+        let identifier = function
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && function
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !identifier {
+            return Err(BrowserError::Protocol(format!(
+                "'{function}' is not a function name"
+            )));
+        }
+        if !may_run_script(&page) {
+            return Ok(false);
+        }
+        if self.stopped {
+            return Err(BrowserError::Protocol("the browser was stopped".into()));
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let run = async {
+            let target = self
+                .browser
+                .cdp
+                .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+                .await?;
+            let target_id = target["targetId"].as_str().unwrap_or_default().to_string();
+            let answer = self.load(&target_id, page, scripts, function).await;
+            Ok::<_, BrowserError>((target_id, answer))
+        };
+        // One clock over everything the page can slow down, however many events it sends.
+        let Ok(run) = tokio::time::timeout_at(deadline, run).await else {
+            self.stop().await;
+            return Err(BrowserError::Protocol(format!(
+                "the page did not finish loading and running in {}s",
+                timeout.as_secs()
+            )));
+        };
+        let (target_id, answer) = run?;
+        let close =
+            self.browser
+                .cdp
+                .call(None, "Target.closeTarget", json!({ "targetId": target_id }));
+        if tokio::time::timeout_at(deadline, close).await.is_err() {
+            self.stop().await;
+        }
+        answer
+    }
+
+    async fn load(
+        &self,
+        target_id: &str,
+        page: RecordedPage<'_>,
+        scripts: Option<&dyn ScriptSource>,
+        function: &str,
+    ) -> Result<bool, BrowserError> {
+        let cdp = &self.browser.cdp;
+        cdp.discard_events().await;
+        let dropped = cdp.dropped_events();
+        let attached = cdp
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let session = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| BrowserError::Protocol("no session id".into()))?;
+        let origin = Url::parse(page.url)
+            .map_err(|e| BrowserError::Protocol(format!("bad page address: {e}")))?
+            .origin()
+            .ascii_serialization();
+        // Script in an opaque origin (a data: frame, a sandboxed response) is not script in the
+        // site. Which origin called is asked of the browser, per script context: anything the
+        // page passes to the binding is only its own word.
+        let mut own_contexts = HashSet::new();
+        // A DevTools binding throws unless called with exactly one string, so the page gets
+        // `function` as a wrapper around it. The binding is captured before any page script
+        // runs, so the page cannot change it.
+        let binding = format!("{function}_seen");
+        let wrapper = format!(
+            "(() => {{ const seen = window.{binding}; \
+             window.{function} = function () {{ if (arguments.length === 0) seen(''); }}; }})();"
+        );
+        for (method, params) in [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            ("Runtime.addBinding", json!({ "name": binding })),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": wrapper }),
+            ),
+            (
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*" }] }),
+            ),
+        ] {
+            cdp.call(Some(session), method, params).await?;
+        }
+        let headers = fulfilled_headers(page.headers);
+        let body = base64::engine::general_purpose::STANDARD.encode(page.body);
+        // The navigation's answer and the page's events are awaited together: the browser
+        // pauses the document request until it is fulfilled below.
+        let navigate = cdp.call(Some(session), "Page.navigate", json!({ "url": page.url }));
+        tokio::pin!(navigate);
+        let mut navigated = false;
+        let mut served = false;
+        let mut loaded_at: Option<Instant> = None;
+        loop {
+            // Before the load event only the caller's deadline ends the wait.
+            let until =
+                loaded_at.map_or_else(|| Instant::now() + CDP_CALL_TIMEOUT, |t| t + OFFLINE_SETTLE);
+            let event = tokio::select! {
+                answer = &mut navigate, if !navigated => {
+                    navigated = true;
+                    if let Some(err) = answer?["errorText"].as_str().filter(|e| !e.is_empty()) {
+                        return Err(BrowserError::Protocol(format!("the page did not load: {err}")));
+                    }
+                    continue;
+                }
+                event = cdp.next_event(until) => event,
+            };
+            let Some(event) = event else {
+                if Instant::now() < until {
+                    return Err(BrowserError::Protocol("the browser went away".into()));
+                }
+                if loaded_at.is_some() {
+                    break;
+                }
+                continue;
+            };
+            // What arrived within the settling time is still handled after it; what arrived
+            // later ends the wait, so events that keep coming cannot put it off.
+            if loaded_at.is_some_and(|t| event.at > t + OFFLINE_SETTLE) {
+                break;
+            }
+            if event.session_id.as_deref() != Some(session) {
+                continue;
+            }
+            let p = &event.params;
+            match event.method.as_str() {
+                "Fetch.requestPaused" => {
+                    let id = p["requestId"].as_str().unwrap_or_default();
+                    if !served && p["resourceType"] == "Document" {
+                        served = true;
+                        cdp.call(
+                            Some(session),
+                            "Fetch.fulfillRequest",
+                            json!({
+                                "requestId": id,
+                                "responseCode": page.status,
+                                "responseHeaders": headers,
+                                "body": body,
+                            }),
+                        )
+                        .await?;
+                    } else if let Some(script) = recorded_script(p, scripts)? {
+                        let mut headers = fulfilled_headers(&script.headers);
+                        // Kept out of the browser's cache, so that every page asks for it and
+                        // every run says what it was given.
+                        headers.push(json!({ "name": "cache-control", "value": "no-store" }));
+                        cdp.call(
+                            Some(session),
+                            "Fetch.fulfillRequest",
+                            json!({
+                                "requestId": id,
+                                "responseCode": 200,
+                                "responseHeaders": headers,
+                                "body": base64::engine::general_purpose::STANDARD.encode(script.body),
+                            }),
+                        )
+                        .await?;
+                    } else {
+                        cdp.call(
+                            Some(session),
+                            "Fetch.failRequest",
+                            json!({ "requestId": id, "errorReason": "BlockedByClient" }),
+                        )
+                        .await?;
+                    }
+                }
+                "Runtime.executionContextCreated" => {
+                    let context = &p["context"];
+                    let id = context["id"].as_i64();
+                    if context["origin"] == origin.as_str() {
+                        own_contexts.insert(id);
+                    } else {
+                        own_contexts.remove(&id);
+                    }
+                }
+                "Runtime.bindingCalled"
+                    if p["name"] == binding.as_str()
+                        && own_contexts.contains(&p["executionContextId"].as_i64()) =>
+                {
+                    return Ok(true);
+                }
+                "Page.javascriptDialogOpening" => {
+                    cdp.call(
+                        Some(session),
+                        "Page.handleJavaScriptDialog",
+                        json!({ "accept": true }),
+                    )
+                    .await?;
+                }
+                "Page.loadEventFired" => {
+                    loaded_at.get_or_insert_with(Instant::now);
+                }
+                _ => {}
+            }
+        }
+        if cdp.dropped_events() != dropped {
+            return Err(BrowserError::Protocol(
+                "the page sent more events than can be followed".into(),
+            ));
+        }
+        Ok(false)
     }
 }
 
@@ -414,7 +1022,7 @@ pub struct PageForm {
 #[serde(rename_all = "camelCase")]
 pub struct DomSinkHit {
     pub sink: String,
-    /// `URL query`, `URL fragment`, `window.name` or `postMessage`.
+    /// One of the names in [`SOURCES`].
     pub source: String,
     pub page_url: String,
     /// Text around the canary as the sink received it.
@@ -454,6 +1062,7 @@ pub async fn browser_crawl(
     control: &AttackControl,
     mut on_event: impl FnMut(BrowserCrawlEvent),
 ) -> Result<BrowserCrawlReport, BrowserError> {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Crawl);
     let cdp = &browser.cdp;
     let target = cdp
         .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
@@ -474,13 +1083,25 @@ pub async fn browser_crawl(
     let mut crawl = Crawl {
         cdp,
         session: &session,
+        policy: ctx.policy,
         canary: canary.clone(),
+        binding: format!("b{}", secret()),
+        key: secret(),
+        hooks: None,
+        main_frame: target_id.clone(),
+        origins: BTreeMap::new(),
+        page_origin: None,
+        reads: BTreeSet::new(),
+        tainted: false,
+        tainted_loads: 0,
+        destinations: Vec::new(),
         report: BrowserCrawlReport::default(),
         seen_requests: BTreeSet::new(),
         seen_hits: BTreeSet::new(),
         current_page: String::new(),
         loaded: false,
         last_network: Instant::now(),
+        dropped: cdp.dropped_events(),
     };
     for method in ["Page.enable", "Network.enable", "Runtime.enable"] {
         cdp.call(Some(&session), method, json!({})).await?;
@@ -497,15 +1118,10 @@ pub async fn browser_crawl(
         cdp.call(
             Some(&session),
             "Runtime.addBinding",
-            json!({ "name": SINK_BINDING }),
+            json!({ "name": crawl.binding }),
         )
         .await?;
-        cdp.call(
-            Some(&session),
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": DOM_HOOKS_JS.replace("__CANARY__", &canary) }),
-        )
-        .await?;
+        crawl.install_hooks(&Value::Null).await?;
     }
 
     let page_timeout = Duration::from_millis(config.page_timeout_ms.max(1_000));
@@ -530,12 +1146,16 @@ pub async fn browser_crawl(
             crawl.report.skipped_out_of_scope += 1;
             continue;
         };
-        ctx.pacer.acquire(&host).await;
+        if !control.paced(ctx.pacer, &host).await {
+            break;
+        }
         let target_url = if config.dom_hooks {
             with_canary(&url, &canary)
         } else {
             url.clone()
         };
+        crawl.reads.clear();
+        crawl.destinations.clear();
         if let Err(message) = crawl
             .navigate(&target_url, page_timeout, &mut on_event)
             .await
@@ -581,6 +1201,7 @@ pub async fn browser_crawl(
                     .await,
             );
         }
+        links.append(&mut crawl.destinations);
         let page = CrawledPage {
             url: url.clone(),
             title: extracted["title"].as_str().unwrap_or_default().to_string(),
@@ -596,11 +1217,32 @@ pub async fn browser_crawl(
                 }
             }
         }
+        if let Some(taint) = crawl.taint() {
+            if !control.proceed().await || !control.paced(ctx.pacer, &host).await {
+                break;
+            }
+            if let Err(message) = crawl
+                .visit_tainted(&target_url, &taint, page_timeout, &mut on_event)
+                .await
+            {
+                on_event(BrowserCrawlEvent::Error {
+                    url,
+                    message: format!(
+                        "the crawl ended here: the browser could not be reset after a second \
+                         visit: {message}"
+                    ),
+                });
+                // The page may still be open and tainted: what it sends is not the crawl's.
+                crawl.tainted = true;
+                break;
+            }
+        }
     }
     // Late events (calls fired just before leaving the last page).
     crawl
         .pump(Instant::now() + Duration::from_millis(200), &mut on_event)
         .await;
+    crawl.report_dropped(&mut on_event);
     let _ = cdp
         .call(None, "Target.closeTarget", json!({ "targetId": target_id }))
         .await;
@@ -626,13 +1268,37 @@ pub async fn browser_crawl(
 struct Crawl<'a> {
     cdp: &'a Cdp,
     session: &'a str,
+    policy: &'a ScopePolicy,
     canary: String,
+    /// The name the hooks report through, new for every crawl. They take it off the window
+    /// before the page's own script runs.
+    binding: String,
+    /// Sent with every report. A frame that may not run script has the name on its window but
+    /// not the hooks, so the name alone proves nothing.
+    key: String,
+    /// The hooks script now installed.
+    hooks: Option<String>,
+    main_frame: String,
+    /// The origin of each script context.
+    origins: BTreeMap<i64, String>,
+    /// The origin of the page now open; `None` when it is out of scope.
+    page_origin: Option<String>,
+    /// Storage keys and cookies the page read, each with the tag of its source.
+    reads: BTreeSet<(String, String)>,
+    /// The page is being visited with those reads tainted.
+    tainted: bool,
+    /// Requests for a page in the main frame during that visit.
+    tainted_loads: usize,
+    /// Where cancelled navigations were going.
+    destinations: Vec<String>,
     report: BrowserCrawlReport,
     seen_requests: BTreeSet<(String, String, String)>,
     seen_hits: BTreeSet<(String, String, String)>,
     current_page: String,
     loaded: bool,
     last_network: Instant,
+    /// The connection's dropped events already reported.
+    dropped: usize,
 }
 
 impl Crawl<'_> {
@@ -650,6 +1316,136 @@ impl Crawl<'_> {
         Ok(out["result"]["value"].clone())
     }
 
+    /// Run the hooks in every new document. `taint` names the reads that return a canary.
+    async fn install_hooks(&mut self, taint: &Value) -> Result<(), BrowserError> {
+        if let Some(id) = &self.hooks {
+            self.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": id }),
+            )
+            .await?;
+            self.hooks = None;
+        }
+        let source = DOM_HOOKS_JS
+            .replace("__BINDING__", &self.binding)
+            .replace("__KEY__", &self.key)
+            .replace("__CANARY__", &self.canary)
+            .replace("__TAINT__", &taint.to_string());
+        let added = self
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": source }),
+            )
+            .await?;
+        self.hooks = added["identifier"].as_str().map(str::to_string);
+        Ok(())
+    }
+
+    /// What a second visit taints: the storage keys and cookies the page read, in its own
+    /// origin. `None` when it read none.
+    fn taint(&self) -> Option<Value> {
+        let origin = self.page_origin.as_ref()?;
+        if self.reads.is_empty() {
+            return None;
+        }
+        let mut taint = json!({ "origin": origin, "l": [], "s": [], "c": [] });
+        for (tag, name) in &self.reads {
+            if let Some(names) = taint[tag.as_str()].as_array_mut() {
+                names.push(json!(name));
+            }
+        }
+        Some(taint)
+    }
+
+    /// Visit the page again with its storage and cookie reads tainted, then put back the hooks
+    /// and the speed of an ordinary visit. An error means they could not be: a later page would be
+    /// tainted too, and what it sends recorded.
+    async fn visit_tainted(
+        &mut self,
+        url: &str,
+        taint: &Value,
+        timeout: Duration,
+        on_event: &mut impl FnMut(BrowserCrawlEvent),
+    ) -> Result<(), String> {
+        // One that timed out may still arrive, and be in every later page.
+        self.install_hooks(taint).await.map_err(|e| e.to_string())?;
+        if let Err(message) = self.load_tainted(url, timeout, on_event).await {
+            on_event(BrowserCrawlEvent::Error {
+                url: self.current_page.clone(),
+                message,
+            });
+        }
+        let paced = self.set_latency(Duration::ZERO).await;
+        let hooked = self
+            .install_hooks(&Value::Null)
+            .await
+            .map_err(|e| e.to_string());
+        paced.and(hooked)
+    }
+
+    async fn load_tainted(
+        &mut self,
+        url: &str,
+        timeout: Duration,
+        on_event: &mut impl FnMut(BrowserCrawlEvent),
+    ) -> Result<(), String> {
+        self.set_latency(TAINTED_LATENCY).await?;
+        // With the planted fragment again the browser would only scroll, not load the page.
+        let url = url.split('#').next().unwrap_or(url);
+        self.tainted = true;
+        self.tainted_loads = 0;
+        let visited = self.navigate(url, timeout, on_event).await;
+        // A page can loop for ever on a value it does not know. Stop it, or no later page of its
+        // site loads; and leave it, or it goes on sending the canary.
+        let _ = self.call("Runtime.terminateExecution", json!({})).await;
+        self.loaded = false;
+        let _ = self
+            .call("Page.navigate", json!({ "url": "about:blank" }))
+            .await;
+        // What it sent until then is part of this visit, and so is the blank page's load.
+        let end = Instant::now() + MAX_SETTLE;
+        loop {
+            let quiet = if self.loaded {
+                Instant::now() + LEFT_PAGE_IDLE
+            } else {
+                end
+            };
+            if !self.pump_one(quiet.min(end), on_event).await {
+                break;
+            }
+        }
+        self.tainted = false;
+        visited
+    }
+
+    /// Make every request of the page wait `latency` first.
+    async fn set_latency(&self, latency: Duration) -> Result<(), String> {
+        let conditions = json!({
+            "offline": false,
+            "latency": u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
+            "downloadThroughput": -1,
+            "uploadThroughput": -1,
+        });
+        self.call("Network.emulateNetworkConditions", conditions)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Say so when events of the current page were lost, so missing calls are not silent.
+    fn report_dropped(&mut self, on_event: &mut impl FnMut(BrowserCrawlEvent)) {
+        let dropped = self.cdp.dropped_events();
+        if dropped > self.dropped {
+            self.dropped = dropped;
+            on_event(BrowserCrawlEvent::Error {
+                url: self.current_page.clone(),
+                message: "the page sent more events than can be followed; some of its calls \
+                          may be missing"
+                    .into(),
+            });
+        }
+    }
+
     /// Navigate and wait for the load event, then for the network to go quiet.
     async fn navigate(
         &mut self,
@@ -657,10 +1453,19 @@ impl Crawl<'_> {
         timeout: Duration,
         on_event: &mut impl FnMut(BrowserCrawlEvent),
     ) -> Result<(), String> {
+        self.report_dropped(on_event);
         self.loaded = false;
         self.current_page = strip_canary(url, &self.canary);
+        let mut params = json!({ "url": url });
+        if let Some(referrer) = self
+            .hooks
+            .as_ref()
+            .and_then(|_| tainted_referrer(url, &self.canary))
+        {
+            params["referrer"] = json!(referrer);
+        }
         let nav = self
-            .call("Page.navigate", json!({ "url": url }))
+            .call("Page.navigate", params)
             .await
             .map_err(|e| e.to_string())?;
         if let Some(err) = nav["errorText"].as_str().filter(|e| !e.is_empty()) {
@@ -671,9 +1476,19 @@ impl Crawl<'_> {
             if Instant::now() >= deadline {
                 return Err("page load timed out".into());
             }
+            if self.loads_without_end() {
+                break;
+            }
             self.pump_one(deadline, on_event).await;
         }
         self.settle(on_event).await;
+        if self.loads_without_end() {
+            return Err(
+                "the page kept loading pages when its storage or cookies held a value it \
+                        does not know; that visit was ended"
+                    .into(),
+            );
+        }
         Ok(())
     }
 
@@ -683,15 +1498,20 @@ impl Crawl<'_> {
         loop {
             let quiet_at = self.last_network + NETWORK_IDLE;
             let now = Instant::now();
-            if now >= quiet_at || now >= hard_stop {
+            if now >= quiet_at || now >= hard_stop || self.loads_without_end() {
                 break;
             }
             self.pump(quiet_at.min(hard_stop), on_event).await;
         }
     }
 
+    /// Whether a tainted visit went from page to page more often than an app does to open one.
+    fn loads_without_end(&self) -> bool {
+        self.tainted && self.tainted_loads > MAX_TAINTED_LOADS
+    }
+
     async fn pump(&mut self, until: Instant, on_event: &mut impl FnMut(BrowserCrawlEvent)) {
-        while Instant::now() < until {
+        while Instant::now() < until && !self.loads_without_end() {
             if !self.pump_one(until, on_event).await {
                 break;
             }
@@ -721,7 +1541,11 @@ impl Crawl<'_> {
             "Network.requestWillBeSent" => {
                 self.last_network = Instant::now();
                 let kind = p["type"].as_str().unwrap_or_default();
-                if matches!(kind, "XHR" | "Fetch") {
+                if kind == "Document" && p["frameId"].as_str() == Some(&self.main_frame) {
+                    self.tainted_loads += usize::from(self.tainted);
+                }
+                // A tainted visit only repeats the page's calls, with canaries in them.
+                if matches!(kind, "XHR" | "Fetch") && !self.tainted {
                     let req = &p["request"];
                     let request = ScriptRequest {
                         method: req["method"].as_str().unwrap_or("GET").to_string(),
@@ -750,12 +1574,38 @@ impl Crawl<'_> {
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 self.last_network = Instant::now();
             }
-            "Runtime.bindingCalled" if p["name"] == SINK_BINDING => {
-                if let Some(hit) = p["payload"]
+            "Runtime.executionContextCreated" => {
+                let context = &p["context"];
+                let origin = context["origin"].as_str().unwrap_or_default().to_string();
+                let aux = &context["auxData"];
+                if aux["isDefault"] == true && aux["frameId"] == self.main_frame.as_str() {
+                    self.origins.clear();
+                    self.page_origin = in_scope_host(&origin, self.policy).map(|_| origin.clone());
+                }
+                if let Some(id) = context["id"].as_i64() {
+                    self.origins.insert(id, origin);
+                }
+            }
+            // Only script in the page's own origin is heard, not a frame of another site.
+            "Runtime.bindingCalled"
+                if p["name"] == self.binding.as_str()
+                    && self.page_origin.is_some()
+                    && p["executionContextId"]
+                        .as_i64()
+                        .and_then(|id| self.origins.get(&id))
+                        == self.page_origin.as_ref() =>
+            {
+                if let Some(said) = p["payload"]
                     .as_str()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(|said| said["key"] == self.key.as_str())
                 {
-                    self.record_hit(&hit);
+                    if let (Some(tag), Some(name)) = (said["read"].as_str(), said["name"].as_str())
+                    {
+                        self.reads.insert((tag.to_string(), name.to_string()));
+                    } else {
+                        self.record_hit(&said);
+                    }
                 }
             }
             _ => {}
@@ -764,13 +1614,19 @@ impl Crawl<'_> {
     }
 
     fn record_hit(&mut self, hit: &Value) {
-        let source = match hit["source"].as_str().unwrap_or_default() {
-            "q" => "URL query",
-            "h" => "URL fragment",
-            "n" => "window.name",
-            "m" => "postMessage",
-            _ => return,
+        let tag = hit["source"].as_str().unwrap_or_default();
+        let Some((_, source)) = SOURCES.iter().find(|(t, _)| tag.chars().eq([*t])) else {
+            return;
         };
+        let stack = hit["stack"].as_str().unwrap_or_default();
+        // The message line and the hooks' own two frames come first.
+        let frames: Vec<&str> = stack.lines().skip(3).take(6).collect();
+        if let Some(to) = hit["to"]
+            .as_str()
+            .and_then(|to| normalize(to, &self.canary))
+        {
+            self.destinations.push(to);
+        }
         let page_url = strip_canary(hit["url"].as_str().unwrap_or_default(), &self.canary);
         let sink = hit["sink"].as_str().unwrap_or_default().to_string();
         let path =
@@ -783,11 +1639,11 @@ impl Crawl<'_> {
         }
         self.report.dom_hits.push(DomSinkHit {
             sink,
-            source: source.into(),
+            source: (*source).into(),
             page_url,
             value: hit["value"].as_str().unwrap_or_default().to_string(),
             unencoded: hit["unencoded"].as_str().unwrap_or_default().to_string(),
-            stack: hit["stack"].as_str().unwrap_or_default().to_string(),
+            stack: frames.join("\n"),
         });
     }
 
@@ -851,21 +1707,35 @@ fn normalize(url: &str, canary: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+/// The canary, the tag of the source it is planted in, and the characters a sink may encode.
+fn planted(canary: &str, tag: char) -> String {
+    format!("{canary}{tag}<>\"'")
+}
+
+/// An address in the page's own origin that holds the canary, sent as the page's referrer.
+fn tainted_referrer(url: &str, canary: &str) -> Option<String> {
+    let mut referrer = Url::parse(url).ok()?.join("/").ok()?;
+    referrer
+        .query_pairs_mut()
+        .append_pair(CANARY_PARAM, &planted(canary, 'r'));
+    Some(referrer.to_string())
+}
+
 /// Plant the canary in every query value (or a dedicated parameter) and in an empty fragment.
 fn with_canary(url: &str, canary: &str) -> String {
     let Ok(mut parsed) = Url::parse(url) else {
         return url.to_string();
     };
-    let planted = format!("{canary}q<>\"'");
+    let value = planted(canary, 'q');
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
-        .map(|(k, v)| (k.into_owned(), format!("{v}{planted}")))
+        .map(|(k, v)| (k.into_owned(), format!("{v}{value}")))
         .collect();
     {
         let mut query = parsed.query_pairs_mut();
         query.clear();
         if pairs.is_empty() {
-            query.append_pair(CANARY_PARAM, &planted);
+            query.append_pair(CANARY_PARAM, &value);
         } else {
             for (k, v) in &pairs {
                 query.append_pair(k, v);
@@ -873,7 +1743,7 @@ fn with_canary(url: &str, canary: &str) -> String {
         }
     }
     if parsed.fragment().is_none_or(str::is_empty) {
-        parsed.set_fragment(Some(&format!("{canary}h<>\"'")));
+        parsed.set_fragment(Some(&planted(canary, 'h')));
     }
     parsed.to_string()
 }
@@ -888,7 +1758,10 @@ fn strip_canary(url: &str, canary: &str) -> String {
         const TAIL: [&str; 8] = ["<", ">", "\"", "'", "%3C", "%3E", "%22", "%27"];
         let mut out = v.to_string();
         while let Some(i) = out.find(canary) {
-            let mut end = (i + canary.len() + 1).min(out.len());
+            let mut end = i + canary.len();
+            if out[end..].starts_with(|c| SOURCES.iter().any(|(tag, _)| *tag == c)) {
+                end += 1;
+            }
             while let Some(t) = TAIL
                 .iter()
                 .find(|t| out[end..].to_ascii_uppercase().starts_with(*t))
@@ -908,6 +1781,10 @@ fn strip_canary(url: &str, canary: &str) -> String {
         parsed.set_query(None);
     } else {
         parsed.query_pairs_mut().clear().extend_pairs(&pairs);
+    }
+    if parsed.path().contains(canary) {
+        let path = clean(parsed.path());
+        parsed.set_path(&path);
     }
     if let Some(fragment) = parsed.fragment().map(clean) {
         parsed.set_fragment((!fragment.is_empty()).then_some(fragment.as_str()));
@@ -1013,27 +1890,74 @@ const CLICKABLES_JS: &str = r##"() => [...document.querySelectorAll(
     !/(delete|remove|log ?out|sign ?out|destroy|drop|revoke|deactivate|unsubscribe|cancel account)/.test(text);
 })"##;
 
-/// Wraps DOM sinks; a value holding the canary followed by a source tag is reported through the
-/// `__pentaSink` binding. Also plants the canary in `window.name` and sends it by `postMessage`.
+/// Wraps DOM sinks; a value holding the canary followed by a source tag is reported. A script
+/// navigation to an address the canary's source decides is reported too, and cancelled. Also
+/// plants the canary in `window.name` and sends it by `postMessage`.
+///
+/// Storage keys and cookies the page reads are reported as well. On a tainted visit those reads
+/// return a canary, and what the page writes stays in the page. On any visit a canary is taken
+/// out of what the page stores, so the browser's storage and cookies never hold one.
+///
+/// The page shares this script's globals and may replace them, so what a report passes through
+/// is taken before the page runs, and strict mode keeps these functions out of its reach.
 const DOM_HOOKS_JS: &str = r#"(() => {
-  if (window.__pentaHooked) return;
+  "use strict";
+  const binding = window["__BINDING__"];
+  delete window["__BINDING__"];
+  if (typeof binding !== "function" || window.__pentaHooked) return;
   Object.defineProperty(window, "__pentaHooked", { value: true });
   const C = "__CANARY__";
-  const report = (sink, value) => {
+  const TAINT = __TAINT__;
+  const KEY = "__KEY__";
+  const { String, Error, URL, URLSearchParams } = window;
+  const tainting = TAINT !== null && TAINT.origin === self.origin;
+  const uncurry = (f) => Function.prototype.call.bind(f);
+  const indexOf = uncurry(String.prototype.indexOf);
+  const slice = uncurry(String.prototype.slice);
+  const charAt = uncurry(String.prototype.charAt);
+  const { stringify } = JSON;
+  const planted = (tag) => C + tag + "<>\"'";
+  const send = (o) => binding(stringify({ __proto__: null, key: KEY, ...o }));
+  // The page may shorten or rewrite stack traces; not this one.
+  const swap = (name, value) => {
+    const had = Object.getOwnPropertyDescriptor(Error, name);
+    try { Error[name] = value; } catch (_) {}
+    return () => {
+      try {
+        if (had) Object.defineProperty(Error, name, had); else delete Error[name];
+      } catch (_) {}
+    };
+  };
+  const trace = () => {
+    const undo = [swap("stackTraceLimit", 12), swap("prepareStackTrace", undefined)];
+    const { stack } = new Error();
+    for (const f of undo) f();
+    return slice(String(stack || ""), 0, 4000);
+  };
+  const holds = (v) => indexOf(String(v), C) >= 0;
+  // Each planted character once, in order: a quote after them is the page's own.
+  const mark = new RegExp(C + `[a-z]?(?:<|%3C)?(?:>|%3E)?(?:\\\\?"|%22)?(?:'|%27)?`, "gi");
+  const strip = (v) => v.replace(mark, "");
+  const report = (sink, value, to) => {
     try {
       if (value === undefined || value === null) return;
       const s = String(value);
-      const i = s.indexOf(C);
-      if (i < 0) return;
-      const binding = window.__pentaSink;
-      if (typeof binding !== "function") return;
-      const after = s.slice(i + C.length + 1, i + C.length + 5);
-      const unencoded = [..."<>\"'"].filter((c) => after.includes(c)).join("");
-      binding(JSON.stringify({
-        sink, source: s.charAt(i + C.length), unencoded,
-        value: s.slice(Math.max(0, i - 120), i + 160), url: location.href,
-        stack: (new Error().stack || "").split("\n").slice(2, 8).join("\n"),
-      }));
+      let seen = "";
+      for (let i = indexOf(s, C); i >= 0; i = indexOf(s, C, i + C.length)) {
+        const source = charAt(s, i + C.length);
+        if (indexOf(seen, source) >= 0) continue;
+        seen += source;
+        const after = slice(s, i + C.length + 1, i + C.length + 5);
+        let unencoded = "";
+        for (let k = 0; k < 4; k++) {
+          const c = charAt("<>\"'", k);
+          if (indexOf(after, c) >= 0) unencoded += c;
+        }
+        send({
+          sink, source, unencoded, to, stack: trace(),
+          value: slice(s, i > 120 ? i - 120 : 0, i + 160), url: location.href,
+        });
+      }
     } catch (_) {}
   };
   const setter = (proto, prop, sink) => {
@@ -1069,12 +1993,185 @@ const DOM_HOOKS_JS: &str = r#"(() => {
     apply(t, self, args) { report("Function", args.join(",")); return Reflect.apply(t, self, args); },
     construct(t, args) { report("Function", args.join(",")); return Reflect.construct(t, args); },
   });
+  // Tainted values the page was given on this visit.
+  const given = new Set();
+  const getter = (type, name) =>
+    uncurry(Object.getOwnPropertyDescriptor(window[type].prototype, name).get);
+  if (window.navigation) {
+    const destination = getter("NavigateEvent", "destination");
+    const address = getter("NavigationDestination", "url");
+    const sameDocument = getter("NavigationDestination", "sameDocument");
+    const bare = (u) => { const { origin, pathname, search } = new URL(u); return origin + pathname + search; };
+    const place = (u) => { const { origin, pathname } = new URL(u); return origin + pathname; };
+    // The source decides where the page goes: it is in the host or path, or is the whole
+    // address. A query that only carries it along, as a login redirect does, is no redirect.
+    const decides = (to) => holds(place(to)) ||
+      [...new URLSearchParams(location.search).values(), document.referrer, ...given].some((v) => {
+        try { return holds(v) && new URL(v, document.baseURI).href === to; } catch (_) { return false; }
+      });
+    navigation.addEventListener("navigate", (e) => {
+      try {
+        // A link or form has an element, and its address was set through a hooked property.
+        if (!e.isTrusted || !e.cancelable || e.sourceElement) return;
+        const to = address(destination(e));
+        // A page may start over on a value it does not know, and would get the same one again.
+        if (tainting && !sameDocument(destination(e)) && bare(to) === bare(location.href)) {
+          e.preventDefault();
+          return;
+        }
+        if (sameDocument(destination(e)) || !holds(to) || place(to) === place(location.href)) return;
+        // Below this listener is the script that asked; a refresh the server sent has none.
+        const script = trace().split("\n").length > 3;
+        if (!script || !decides(to)) return;
+        report("location", to, to);
+        e.preventDefault();
+      } catch (_) {}
+    });
+  }
+  const reads = new Set();
+  const read = (tag, name, value) => {
+    if (tainting) {
+      if (!TAINT[tag].includes(name)) return value;
+      const v = (value ?? "") + planted(tag);
+      given.add(tag === "c" ? v.slice(v.indexOf("=") + 1) : v);
+      return v;
+    }
+    const id = tag + name;
+    if (TAINT === null && reads.size < 64 && !reads.has(id)) {
+      reads.add(id);
+      try { send({ read: tag, name }); } catch (_) {}
+    }
+    return value;
+  };
+  const jar = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+  // Cookies as the page wrote them, where the browser holds something else; null is removed.
+  const cookies = new Map();
+  const nameOf = (c) => c.split("=")[0].trim();
+  const getCookie = uncurry(jar.get), setCookie = uncurry(jar.set);
+  Object.defineProperty(Document.prototype, "cookie", {
+    ...jar,
+    get() {
+      const all = getCookie(this);
+      const kept = (all ? all.split("; ") : []).filter((c) => !cookies.has(nameOf(c)));
+      return [...kept.map((c) => read("c", nameOf(c), c)), ...cookies.values()]
+        .filter((c) => c !== null).join("; ");
+    },
+    set(v) {
+      v = `${v}`;
+      const [pair, ...rest] = v.split(";");
+      cookies.delete(nameOf(pair));
+      if (tainting || holds(v)) {
+        const gone = rest.map((a) => a.trim().split("=")).some(([k, at]) =>
+          /^max-age$/i.test(k) ? Number(at) <= 0 : /^expires$/i.test(k) && Date.parse(at) < Date.now());
+        cookies.set(nameOf(pair), gone ? null : pair.trim());
+      }
+      if (!tainting) setCookie(this, strip(v));
+    },
+  });
+  for (const name of ["set", "delete"]) {
+    const orig = window.CookieStore?.prototype[name];
+    if (orig) CookieStore.prototype[name] = function (...args) {
+      const kept = !tainting && !args.some((a) => holds(a?.value ?? a));
+      return kept ? Reflect.apply(orig, this, args) : Promise.resolve();
+    };
+  }
+  // The page gets a view of each storage area, so that `localStorage.key` is seen as well as
+  // `localStorage.getItem("key")`. From the first write the browser is not to hold as it is,
+  // the view shows a copy. `wrote` is what the page put or removed itself.
+  const areas = [];
+  const seenAs = (area) => areas.find((a) => a.area === area)?.view ?? area;
+  const methods = Storage.prototype;
+  const native = { ...Object.getOwnPropertyDescriptors(methods) };
+  const call = (name, area, ...args) => Reflect.apply(native[name].value, area, args);
+  const copy = (a) => {
+    a.copy ??= new Map(Object.keys(a.area).map((k) => [k, call("getItem", a.area, k)]));
+  };
+  const act = {
+    getItem(a, k) {
+      const v = a.copy ? a.copy.get(k) ?? null : call("getItem", a.area, k);
+      return tainting && (a.cleared || a.wrote.has(k)) ? v : read(a.tag, k, v);
+    },
+    setItem(a, k, v) {
+      if (!tainting) call("setItem", a.area, k, strip(v));
+      if (tainting || holds(v)) copy(a);
+      a.copy?.set(k, v);
+      a.wrote.add(k);
+    },
+    removeItem(a, k) {
+      if (tainting) copy(a); else call("removeItem", a.area, k);
+      a.copy?.delete(k);
+      a.wrote.add(k);
+    },
+    clear(a) {
+      if (tainting) copy(a); else call("clear", a.area);
+      a.copy?.clear();
+      a.cleared = true;
+    },
+    key: (a, i) => a.copy ? [...a.copy.keys()][i >>> 0] ?? null : call("key", a.area, i),
+  };
+  const arity = { getItem: 1, setItem: 2, removeItem: 1, clear: 0, key: 1 };
+  for (const name of Object.keys(arity)) {
+    methods[name] = function (...args) {
+      const a = areas.find((a) => a.view === this || a.area === this);
+      // The browser's own method says what is wrong with a call it would refuse.
+      if (!a || args.length < arity[name]) return call(name, a?.area ?? this, ...args);
+      return act[name](a, ...args.slice(0, arity[name]).map((v) => `${v}`));
+    };
+  }
+  for (const [tag, name] of [["l", "localStorage"], ["s", "sessionStorage"]]) {
+    try {
+      const a = { tag, area: window[name], copy: null, wrote: new Set(), cleared: false };
+      const own = (k) => typeof k === "string" && !(k in methods);
+      a.view = new Proxy(a.area, {
+        get(t, k) {
+          if (own(k)) return act.getItem(a, k) ?? undefined;
+          return k === "length" && a.copy ? a.copy.size : Reflect.get(t, k, t);
+        },
+        set(t, k, v) {
+          if (own(k)) act.setItem(a, k, `${v}`); else t[k] = v;
+          return true;
+        },
+        defineProperty(t, k, d) {
+          if (!own(k)) return Reflect.defineProperty(t, k, d);
+          act.setItem(a, k, `${d.value}`);
+          return true;
+        },
+        deleteProperty(t, k) {
+          if (!own(k)) return Reflect.deleteProperty(t, k);
+          act.removeItem(a, k);
+          return true;
+        },
+        has: (t, k) => own(k) && a.copy ? a.copy.has(k) : Reflect.has(t, k),
+        ownKeys: (t) => a.copy ? [...a.copy.keys()] : Reflect.ownKeys(t),
+        getOwnPropertyDescriptor(t, k) {
+          if (!own(k) || !a.copy) return Reflect.getOwnPropertyDescriptor(t, k);
+          return a.copy.has(k)
+            ? { value: a.copy.get(k), writable: true, enumerable: true, configurable: true }
+            : undefined;
+        },
+      });
+      areas.push(a);
+      Object.defineProperty(window, name, { get: () => a.view, enumerable: true, configurable: true });
+    } catch (_) {}
+  }
+  const area = Object.getOwnPropertyDescriptor(StorageEvent.prototype, "storageArea");
+  const getArea = uncurry(area.get);
+  Object.defineProperty(StorageEvent.prototype, "storageArea", {
+    ...area, get() { return seenAs(getArea(this)); },
+  });
+  window.StorageEvent = new Proxy(StorageEvent, {
+    construct(t, [type, init, ...rest], self) {
+      const viewed = areas.find((a) => a.view === init?.storageArea);
+      return Reflect.construct(t, [type, viewed ? { ...init, storageArea: viewed.area } : init, ...rest], self);
+    },
+  });
   if (window === window.top) {
-    try { if (!window.name) window.name = C + "n<>\"'"; } catch (_) {}
+    try { if (!window.name) window.name = planted("n"); } catch (_) {}
     addEventListener("load", () => setTimeout(() => {
       try {
-        postMessage(C + "m<>\"'", "*");
-        postMessage({ data: C + "m<>\"'", message: C + "m<>\"'", url: C + "m<>\"'" }, "*");
+        const m = planted("m");
+        postMessage(m, "*");
+        postMessage({ data: m, message: m, url: m }, "*");
       } catch (_) {}
     }, 50));
   }
@@ -1097,6 +2194,10 @@ mod tests {
         assert_eq!(
             normalize("https://a.test/p?x=1pnt0000abcdq%3C%3E%22%27#frag", canary).as_deref(),
             Some("https://a.test/p?x=1")
+        );
+        assert_eq!(
+            normalize("https://a.test/t/acmepnt0000abcdq%3C%3E%22'/home", canary).as_deref(),
+            Some("https://a.test/t/acme/home")
         );
         assert_eq!(normalize("javascript:alert(1)", canary), None);
     }

@@ -79,6 +79,7 @@ impl App {
         self.shell.layout_runtime.docks = ::workspace::Docks::default();
         self.shell.zoomed = None;
         self.shell.closed_tabs.clear();
+        self.load_profile();
         if !self.shell.appearance.restore_tabs || !self.restore_tabs() {
             let shell = &mut self.shell;
             shell.tabs.clear();

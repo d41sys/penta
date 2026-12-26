@@ -1,26 +1,19 @@
 //! Export: the posture as OSCAL assessment results, CSV or a Markdown report, previewed, copied
 //! or saved under the workspace's reports through the Findings report writer.
 
+use protect::SecretScanner;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 
 use domain::grc::{export, posture::Posture};
-use weft::kit::{MenuOption, Tone};
+use weft::kit::Tone;
 use weft::{Act, Builtin, Cx, El, col};
 
 use super::model::{self, Format, Preview, Tab};
 use crate::App;
 use crate::host::now_ms;
-use ui::{self, Item, Kind, Tokens, space, text as role, text_w};
-
-fn button_w(t: &weft::Theme, label: &str, icon: bool) -> f32 {
-    let tk = Tokens::of(t);
-    text_w(tk.text.label.size, label)
-        + 2.0 * space::MD
-        + space::XS
-        + if icon { tk.icon + space::XS } else { 0.0 }
-}
+use ui::{self, Kind, text as role};
 
 /// What a format is, in a sentence: why this model for OSCAL.
 const fn about(f: Format) -> &'static str {
@@ -116,6 +109,10 @@ pub(super) fn render_text(
     today: &str,
     dangling: &std::collections::HashSet<domain::grc::posture::EvidenceLink>,
 ) -> String {
+    // Notes and evidence are typed by a person. A posture that cannot be masked is exported empty.
+    let posture = &SecretScanner::new()
+        .redact_safe_strings(posture)
+        .map_or_else(|_| Posture::new(&posture.catalogue_id), |(safe, _)| safe);
     // OSCAL and CSV have no way to mark a reference unresolved, so a link to something gone is
     // left out of them rather than read back as live evidence; the Markdown report lists it.
     let live;
@@ -253,6 +250,48 @@ pub(super) fn overwrite_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
 }
 
+/// The header's tools: the format, Render and Save to reports.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.policy_grc;
+    if st.open.is_none() {
+        return tools;
+    }
+    let labels = Format::ALL.map(Format::label);
+    let select = ui::select("policy-grc-export-format", "Export format")
+        .options(labels)
+        .selected(Format::ALL.iter().position(|f| *f == st.format))
+        .open(st.format_open)
+        .on_open(|s: &mut App, o| s.policy_grc.format_open = o)
+        .on_choose(|s: &mut App, i| {
+            if let Some(&f) = Format::ALL.get(i) {
+                choose_format(s, f);
+            }
+        });
+    let w = ui::tool::select_w(cx.theme(), &labels, 280.0);
+    let select = select.max_w(w).chrome().build(cx);
+    let busy = st.preview_busy;
+    tools
+        .control(select, w)
+        .tool(
+            "policy-grc-export-render",
+            if busy { "Rendering…" } else { "Render" },
+            Builtin::Play,
+            busy,
+            |s: &mut App, _| render(s),
+        )
+        .primary(
+            "policy-grc-export-save",
+            "Save to reports",
+            Some(Builtin::Save),
+            st.preview.is_none() || filename(app).trim().is_empty(),
+            |s: &mut App, _| save(s),
+        )
+}
+
 pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.policy_grc;
@@ -276,19 +315,6 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         );
     }
-    let labels = Format::ALL.map(Format::label);
-    let select = ui::select("policy-grc-export-format", "Export format")
-        .options(labels)
-        .selected(Format::ALL.iter().position(|f| *f == st.format))
-        .open(st.format_open)
-        .on_open(|s: &mut App, o| s.policy_grc.format_open = o)
-        .on_choose(|s: &mut App, i| {
-            if let Some(&f) = Format::ALL.get(i) {
-                choose_format(s, f);
-            }
-        })
-        .build(cx);
-    let select_w = ui::tool::select_w(t, &labels, 280.0);
     let file = ui::field(
         cx,
         "policy-grc-export-filename",
@@ -300,58 +326,14 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
         s.policy_grc.filename = v;
         s.policy_grc.filename_edited = true;
     })
-    .build(cx);
-    let busy = st.preview_busy;
+    .build(cx)
+    .w((width * 0.3).clamp(160.0, 280.0));
     let has_preview = st.preview.is_some();
-    let save_off = !has_preview || filename(app).trim().is_empty();
-    let render_label = if busy { "Rendering…" } else { "Render" };
-    let render_btn = ui::button(cx, "policy-grc-export-render", render_label, Kind::Quiet)
-        .disabled(busy)
-        .on_press(|s: &mut App, _| render(s))
-        .build(cx);
-    let copy_btn = ui::button(cx, "policy-grc-export-copy", "Copy", Kind::Quiet)
-        .icon(Builtin::Copy)
+    let busy = st.preview_busy;
+    let copy_btn = ui::icon_button(cx, "policy-grc-export-copy", "Copy", Builtin::Copy)
         .disabled(!has_preview)
         .on_press(copy)
         .build(cx);
-    let save_btn = ui::button(
-        cx,
-        "policy-grc-export-save",
-        "Save to reports",
-        Kind::Primary,
-    )
-    .disabled(save_off)
-    .on_press(|s: &mut App, _| save(s))
-    .build(cx);
-    let bar = ui::toolbar("policy-grc-export-bar", width)
-        .start(Item::new(select, select_w))
-        .start(Item::fill(file, 120.0))
-        .end(
-            Item::new(render_btn, button_w(t, "Rendering…", false)).fold(
-                2,
-                MenuOption::new(render_label)
-                    .disabled(busy)
-                    .on_press(|s: &mut App, _| render(s)),
-            ),
-        )
-        .end(
-            Item::new(copy_btn, button_w(t, "Copy", true)).fold(
-                1,
-                MenuOption::new("Copy")
-                    .icon(Builtin::Copy)
-                    .disabled(!has_preview)
-                    .on_press(copy),
-            ),
-        )
-        .end(
-            Item::new(save_btn, button_w(t, "Save to reports", false)).fold(
-                3,
-                MenuOption::new("Save to reports")
-                    .disabled(save_off)
-                    .on_press(|s: &mut App, _| save(s)),
-            ),
-        )
-        .build(app, cx);
     let notice = ui::strip(cx, "policy-grc-export-notice").child(
         role::label(t, about(st.format))
             .color(t.colors.text_muted)
@@ -360,13 +342,17 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     );
 
     let mut actions: Vec<El<App>> = Vec::new();
-    if let Some(path) = &st.last_saved {
+    if let Some(path) = &st.last_saved
+        && width >= 700.0
+    {
         actions.push(
             role::data_muted(t, path.clone())
                 .tooltip(format!("Saved to {path}"))
                 .min_w(0.0),
         );
     }
+    actions.push(file);
+    actions.push(copy_btn);
     let count = st
         .preview
         .as_ref()
@@ -407,7 +393,6 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let mut root = col()
         .w_full()
         .h_full()
-        .child(bar)
         .child(notice)
         .child(part.w_full().grow(1.0).h(0.0));
     if st.overwrite.is_some() {

@@ -1,0 +1,22 @@
+name: penta-juice
+
+services:
+  shop:
+    build: .
+    image: penta-juice
+    # The lab runs commands and fetches addresses for whoever can reach it: loopback only.
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3443-3446:3443-3446"
+    # Lets the lab call back to a Collaborator on the host.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 2g
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3000/rest/admin/application-version').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 3s
+      retries: 40

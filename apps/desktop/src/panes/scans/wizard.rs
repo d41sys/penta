@@ -7,7 +7,7 @@ use proxy::audit_config::AuditStrategy;
 use proxy::browser::BrowserCrawlConfig;
 use proxy::desync::DesyncOptions;
 use proxy::param_miner::ParamMinerConfig;
-use weft::kit::{Banner, Tone};
+use weft::kit::Tone;
 use weft::{Align, Cx, El, col, row};
 
 use super::model::{
@@ -383,6 +383,16 @@ const fn active_kind(kind: ScanKind) -> ScanKind {
     }
 }
 
+/// What to know before a choice that can do harm.
+fn caution(cx: &Cx, key: &str, words: &str) -> El<App> {
+    let t = cx.theme();
+    role::label(t, words)
+        .key(key)
+        .color(t.colors.warning)
+        .w_full()
+        .max_lines(3)
+}
+
 /// A number field of the Limits section.
 fn num_field(
     cx: &Cx,
@@ -434,7 +444,10 @@ pub fn fill_from_scope(app: &mut App) {
         }
         app.toast(
             Tone::Success,
-            format!("Loaded {} seed URL(s) from scope.", urls.len()),
+            format!(
+                "Loaded {} from scope.",
+                ui::count_label(urls.len(), "seed URL", "seed URLs")
+            ),
         );
     });
 }
@@ -521,13 +534,14 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .pad_xy(tk.inset, 0.0)
                 .child(form::column(
                     "scans-wizard-footer-column",
-                    run_bar(cx, problem.is_some()),
+                    run_bar(cx, problem.as_deref()),
                 )),
         )
 }
 
-/// The run bar: Cancel and Start scan at the end of the column.
-fn run_bar(cx: &Cx, blocked: bool) -> El<App> {
+/// The run bar: why the scan cannot start, then Cancel and Start scan at the end of the column.
+fn run_bar(cx: &Cx, problem: Option<&str>) -> El<App> {
+    let blocked = problem.is_some();
     let tk = Tokens::of(cx.theme());
     row()
         .key("scans-wizard-footer")
@@ -535,7 +549,16 @@ fn run_bar(cx: &Cx, blocked: bool) -> El<App> {
         .h(tk.control_h + 2.0 * space::SM)
         .gap(tk.gap)
         .align(Align::Center)
-        .child(weft::el().grow(1.0))
+        .child(match problem {
+            Some(why) => role::label(cx.theme(), why)
+                .key("scans-wizard-blocked")
+                .color(cx.theme().colors.text_muted)
+                .max_lines(2)
+                .tooltip(why)
+                .w(0.0)
+                .grow(1.0),
+            None => weft::el().grow(1.0),
+        })
         .child(
             ui::button_row("scans-wizard-actions")
                 .button("scans-wizard-cancel", "Cancel", Kind::Ghost, |b| {
@@ -603,9 +626,6 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
         " {} parsed. Only in-scope hosts are requested.",
         parsed.len()
     ));
-    if !rejected.is_empty() {
-        seed_help.push_str(&format!(" Skipped: {}.", rejected.join(", ")));
-    }
     rows.push(form::stacked(
         cx,
         "scans-wizard-seeds-row",
@@ -626,6 +646,11 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                     .on_change(|app: &mut App, _, v| app.scans.wizard.seeds_text = v)
                     .build(cx),
             )
+            .children((!rejected.is_empty()).then(|| {
+                let skipped: Vec<String> = rejected.iter().map(|r| format!("\"{r}\"")).collect();
+                let why = format!("Skipped {}: not a URL.", skipped.join(", "));
+                form::error(t, "scans-wizard-seeds-skipped", &why).w_full()
+            }))
             .child(
                 row().child(
                     ui::button(cx, "scans-fill-scope", "Fill from scope", Kind::Quiet)
@@ -704,7 +729,7 @@ fn target_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                 .w_full()
                 .gap(tk.gap)
                 .child(headers)
-                .child(Banner::callout("scans-api-hdr-err", Tone::Danger, err).build(cx)),
+                .child(form::error(cx.theme(), "scans-api-hdr-err", &err).w_full()),
         };
         rows.push(form::stacked(
             cx,
@@ -732,7 +757,7 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
     let presets = w.presets();
     if !presets.is_empty() {
         let chosen = w.preset();
-        let help = chosen.map_or("Your own choice of checks.", Preset::help);
+        let help = chosen.map_or("Custom: checks picked one by one.", Preset::help);
         rows.push(form::row(
             cx,
             "scans-wizard-preset-row",
@@ -842,14 +867,11 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                 .build(cx),
         );
         if w.api_include_unsafe {
-            block = block.child(
-                Banner::callout(
-                    "scans-api-unsafe-warn",
-                    Tone::Warning,
-                    "State-changing endpoints get sample bodies and can change live data.",
-                )
-                .build(cx),
-            );
+            block = block.child(caution(
+                cx,
+                "scans-api-unsafe-warn",
+                "State-changing endpoints get sample bodies and can change live data.",
+            ));
         }
         rows.push(block.pad_xy(0.0, tk.block));
     }
@@ -890,14 +912,11 @@ fn checks_section(cx: &Cx, w: &WizardState, size: Size) -> El<App> {
                         })
                         .build(cx),
                 )
-                .child(
-                    Banner::callout(
-                        "scans-desync-warn",
-                        Tone::Warning,
-                        "Sends malformed HTTP/1.1 framing. Run it only against systems you may test.",
-                    )
-                    .build(cx),
-                ),
+                .child(caution(
+                    cx,
+                    "scans-desync-warn",
+                    "Sends malformed HTTP/1.1 framing. Run it only against systems you may test.",
+                )),
         );
     }
 
@@ -1276,22 +1295,24 @@ fn review_section(cx: &Cx, w: &WizardState, size: Size, problem: Option<&str>) -
             role::body(
                 t,
                 format!(
-                    "{} of {} at {}",
+                    "{} of {}, {} strategy",
                     w.audit_checks.len(),
                     CheckId::ALL.len(),
                     STRATEGIES
                         .iter()
                         .find(|(s, _)| *s == w.audit_strategy)
                         .map_or("Balanced", |(_, l)| *l)
-                        .to_ascii_lowercase()
                 ),
             ),
         ));
     }
     if let Some(err) = problem {
-        rows.push(col().w_full().pad_xy(0.0, tk.block).child(
-            Banner::callout("scans-wizard-problem", Tone::Warning, err.to_string()).build(cx),
-        ));
+        rows.push(
+            col()
+                .w_full()
+                .pad_xy(0.0, tk.block)
+                .child(form::error(cx.theme(), "scans-wizard-problem", err).w_full()),
+        );
     }
     form::section(cx, "scans-wizard-review", "Review", None, rows)
 }

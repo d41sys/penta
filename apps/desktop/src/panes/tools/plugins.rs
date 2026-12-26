@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use plugins::{DomainSuiteMeta, ParamKind};
 use policy::PolicyDecision;
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cursor, Cx, El, KeyEvent, col, row};
+use weft::{Align, Builtin, Cx, El, KeyEvent, col, row};
 
 use super::command;
 use super::registry::Tool;
@@ -17,12 +17,15 @@ use super::{OpenMenu, State};
 use crate::App;
 use crate::backend::approval_gate;
 use crate::panes::{Pane, terminal};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
 
 /// The list's keyboard focus target.
 const LIST_KEY: &str = "tools-plugin-list";
-/// The search field's input, where typing in the list goes.
+/// The header search's input, where typing in the list goes.
 const SEARCH_INPUT: &str = "tools-plugin-search:input";
+/// The rail's rows, and the scroll they sit in.
+const ROWS: &str = "tools-plugin-rows";
+const ROWS_SCROLL: &str = "tools-plugin-rows-scroll";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum PluginFilter {
@@ -174,7 +177,7 @@ fn on_list_key(app: &mut App, act: &mut weft::Act, ev: &KeyEvent) -> bool {
         .selected_plugin_id
         .as_deref()
         .and_then(|id| visible.iter().position(|t| t.plugin.id == id));
-    let page = grid::page_rows(LIST_KEY, 36.0, 36.0);
+    let page = grid::page_rows(ROWS_SCROLL, 44.0, 44.0);
     if let Some(to) = grid::nav_target(ev, at, visible.len(), page) {
         if Some(to) != at {
             choose_at(app, act, to);
@@ -208,20 +211,66 @@ fn on_list_key(app: &mut App, act: &mut weft::Act, ev: &KeyEvent) -> bool {
 
 // ---- The view ------------------------------------------------------------------------------
 
-pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+/// The list's part of the header: search, how many show, and the one Filter panel.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let st = &app.tools;
+    if st.catalog.is_empty() {
+        return tools;
+    }
+    let visible = st.filtered_tools().len();
+    let count = if visible == st.catalog.len() {
+        format!("{visible} tools")
+    } else {
+        format!("{visible} of {}", st.catalog.len())
+    };
+    tools
+        .search(
+            "tools-plugin-search",
+            "Search tools",
+            &st.plugin_query,
+            |app, v| app.tools.plugin_query = v,
+        )
+        .count(count)
+        .filter(
+            "tools-plugin-filter",
+            st.filters_on(),
+            |app, open| app.tools.open_menu = open.then_some(OpenMenu::Filter),
+            (st.open_menu == Some(OpenMenu::Filter)).then(|| filter_panel(app, cx)),
+        )
+}
+
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    if app.tools.catalog.is_empty() {
+        return ui::empty_state(
+            cx,
+            "tools-plugins-empty",
+            "No tools in the registry",
+            Some("Penta reads registry/registry.json; Refresh reads it again."),
+            Some(
+                ui::button(cx, "tools-plugins-reload", "Refresh", Kind::Quiet)
+                    .on_press(|app: &mut App, _| super::refresh_all(app))
+                    .build(cx),
+            ),
+        )
+        .grow(1.0)
+        .h(0.0);
+    }
     let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
-    let split = ui::split(
+    let split = ui::master_detail(
         "tools-plugins-split",
         "Drag to resize",
         &app.tools.splits.get("tools-plugins-split"),
         (width, body_h),
-    )
-    .master(size);
+    );
     let layout = split.layout();
-    let list = list_part(app, cx, layout.first.0);
-    let detail = detail(app, cx, layout.second.0, body_h);
+    let rail = list_part(app, cx);
+    let detail = detail(app, cx, layout.second.0, layout.second.1);
     split
-        .build(cx, list, detail, |s| {
+        .build(cx, rail, detail, |s| {
             s.tools.splits.at("tools-plugins-split")
         })
         .w_full()
@@ -256,58 +305,32 @@ fn detail(app: &App, cx: &Cx, width: f32, body_h: f32) -> El<App> {
 
 // ---- The list --------------------------------------------------------------------------------
 
-fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The tools, two lines each: the name, then its category and whether it is installed.
+fn list_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.tools;
-    let ink = grid::Ink::of(t);
     let visible = st.filtered_tools();
     let shown_id = st.shown_tool().map(|t| t.plugin.id.as_str());
 
-    let search_w = (width - 2.0 * tk.inset - tk.control_h - tk.gap).clamp(120.0, 260.0);
-    let search = ui::field(
-        cx,
-        "tools-plugin-search",
-        "Search tools",
-        st.plugin_query.as_str(),
-    )
-    .placeholder("Search tools")
-    .leading_icon(Builtin::Search)
-    .clearable(true)
-    .on_change(|app: &mut App, _, v| app.tools.plugin_query = v)
-    .build(cx)
-    .w_full();
-    let search = row().w(search_w).child(search);
-    let bar = ui::toolbar("tools-plugins-bar", width)
-        .start(Item::new(search, search_w))
-        .filter(
-            cx,
-            "tools-plugin-filter",
-            st.filters_on(),
-            |app: &mut App, open| app.tools.open_menu = open.then_some(OpenMenu::Filter),
-            (st.open_menu == Some(OpenMenu::Filter)).then(|| filter_panel(app, cx)),
-        )
-        .build(app, cx);
-
-    let cols = [
-        grid::Col::fill("Tool", 104.0),
-        grid::Col::text("Category", 112.0).drops(1),
-        grid::Col::text("Installed", 80.0),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
-    let body = if st.catalog.is_empty() {
-        ui::empty_state(
-            cx,
-            "tools-plugins-empty",
-            "No tools in the registry",
-            Some("Penta reads registry/registry.json; Refresh reads it again."),
-            Some(
-                ui::button(cx, "tools-plugins-reload", "Refresh", Kind::Quiet)
-                    .on_press(|app: &mut App, _| super::refresh_all(app))
-                    .build(cx),
-            ),
-        )
-    } else if visible.is_empty() {
+    // Entries the registry holds that were not trusted, said above the list.
+    let notes = (!st.registry_notes.is_empty()).then(|| {
+        let all = st.registry_notes.join("\n");
+        let first = st.registry_notes[0].clone();
+        let more = st.registry_notes.len() - 1;
+        let words = if more == 0 {
+            first
+        } else {
+            format!("{first} And {more} more.")
+        };
+        role::label(t, words)
+            .key("tools-registry-notes")
+            .color(t.colors.warning)
+            .max_lines(3)
+            .tooltip(all)
+            .pad_xy(tk.inset, tk.gap)
+    });
+    let body = if visible.is_empty() {
         ui::empty_state(
             cx,
             "tools-plugins-empty",
@@ -324,82 +347,41 @@ fn list_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         )
     } else {
-        let rows = visible
-            .iter()
-            .map(|tool| {
-                let p = &tool.plugin;
-                let id = p.id.clone();
-                let state = if p.installed_on_path {
-                    grid::words(&ink, "Installed", t.colors.success)
-                } else {
-                    grid::words(&ink, "Missing", ink.muted)
-                };
-                table
-                    .row(
-                        shown_id == Some(p.id.as_str()),
-                        [
-                            Some(
-                                grid::words(&ink, p.name.clone(), ink.strong)
-                                    .tooltip(format!("{}\n{}", p.id, p.summary)),
-                            ),
-                            Some(grid::words(&ink, tool.category(&st.suites), ink.body)),
-                            Some(state),
-                        ],
-                    )
-                    .key(format!("tools-plugin-row-{}", p.id))
-                    .label(p.name.clone())
-                    .cursor(Cursor::Pointer)
-                    .on_press_with(move |app: &mut App, act| {
-                        act.focus(LIST_KEY);
-                        let store = app.host.as_ref().map(|h| h.store.clone());
-                        app.tools.choose_tool(&id, store.as_ref());
-                    })
-            })
-            .collect();
-        table
-            .list(cx, LIST_KEY, "tools-plugins-scroll", rows, None)
+        let rows = visible.iter().map(|tool| {
+            let p = &tool.plugin;
+            let id = p.id.clone();
+            let installed = p.installed_on_path;
+            let state = if installed {
+                "Installed"
+            } else {
+                "Not installed"
+            };
+            ui::rail_row(format!("tools-plugin-row-{}", p.id), p.name.clone())
+                .detail(format!("{}, {state}", tool.category(&st.suites)))
+                .dim(!installed)
+                .selected(shown_id == Some(p.id.as_str()))
+                .on_press(move |app: &mut App, act| {
+                    act.focus(LIST_KEY);
+                    let store = app.host.as_ref().map(|h| h.store.clone());
+                    app.tools.choose_tool(&id, store.as_ref());
+                })
+        });
+        col()
+            .key(LIST_KEY)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
             .focusable()
             .focus_ring(t.colors.focus_ring)
             .on_key_with(on_list_key)
+            .child(ui::rail_list(cx, ROWS, "Tools", rows))
     };
-    let count = if visible.len() == st.catalog.len() {
-        st.catalog.len().to_string()
-    } else {
-        format!("{} of {}", visible.len(), st.catalog.len())
-    };
-    // Entries the registry holds that were not trusted, said above the list.
-    let notes = (!st.registry_notes.is_empty()).then(|| {
-        let all = st.registry_notes.join("\n");
-        let first = st.registry_notes[0].clone();
-        let more = st.registry_notes.len() - 1;
-        let words = if more == 0 {
-            first
-        } else {
-            format!("{first} And {more} more.")
-        };
-        role::label(t, words)
-            .key("tools-registry-notes")
-            .color(t.colors.warning)
-            .max_lines(2)
-            .tooltip(all)
-            .pad_xy(tk.inset, tk.gap)
-    });
-    ui::part("tools-plugins-list")
-        .bar(ui::part::title_strip(
-            t,
-            "tools-plugins-list-strip",
-            Some("Tools"),
-            Some(&count),
-            None,
-            [],
-        ))
-        .body(
-            std::iter::once(bar)
-                .chain(notes)
-                .chain([body])
-                .collect::<Vec<_>>(),
-        )
-        .build(t)
+    col()
+        .key("tools-plugins-list")
+        .w_full()
+        .h_full()
+        .children(notes)
+        .child(body)
 }
 
 /// The one Filter panel: the category, and which tools show.
@@ -592,8 +574,6 @@ fn guide_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         None => col()
             .key("tools-guide-md-section")
             .w_full()
-            .gap(tk.gap)
-            .child(ui::text::title(t, "Guide"))
             .child(st.guide_md.view(cx)),
         Some(why) => col()
             .key("tools-guide-missing")
@@ -866,11 +846,18 @@ fn install_section(cx: &Cx, size: Size, tool: &Tool) -> El<App> {
             cx,
             "tools-install-row",
             size,
-            "Not installed",
-            format!(
-                "{} is not on PATH. Paste its install command, run it, then Refresh.",
-                sel.id
-            ),
+            "Install",
+            if tool.install.starts_with("docker ") {
+                format!(
+                    "{} is not on PATH. Paste its install command, run it, then Refresh.",
+                    sel.id
+                )
+            } else {
+                format!(
+                    "{} is not on PATH. Penta cannot install it: install it yourself, then Refresh.",
+                    sel.id
+                )
+            },
             ui::button(cx, "tools-install", "Paste install command", Kind::Quiet)
                 .icon(Builtin::SquareTerminal)
                 .on_press(move |app: &mut App, act| terminal::paste_command(app, act, &cmd))
@@ -908,7 +895,7 @@ fn install_section(cx: &Cx, size: Size, tool: &Tool) -> El<App> {
             .build(cx),
         ));
     }
-    form::section(cx, "tools-install-section", "Install", None, rows)
+    form::section(cx, "tools-install-section", "Setup", None, rows)
 }
 
 /// The run form of `tool`: the options, then the run bar with the command they make.
@@ -923,6 +910,7 @@ fn run_part(app: &App, cx: &Cx, width: f32, tool: &Tool) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-run-body", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL);
     if !tool.plugin.installed_on_path {
@@ -951,6 +939,9 @@ fn run_bar(cx: &Cx, st: &State, tool: &Tool) -> El<App> {
     // A command with a character nobody can see is shown written out and not offered.
     let refused = command::refusal(&cmd);
     let problem = problem.or_else(|| refused.clone());
+    // A tool that is neither on PATH nor a container image has nothing to run; the
+    // install row above says so.
+    let missing = !tool.plugin.installed_on_path && !tool.install.starts_with("docker ");
     let ready = !cmd.trim().is_empty() && refused.is_none();
     let shown = command::visible(&cmd);
     let gate = st.run.gate.as_ref().filter(|_| ready).map(|d| {
@@ -1013,7 +1004,7 @@ fn run_bar(cx: &Cx, st: &State, tool: &Tool) -> El<App> {
             .child(
                 ui::button(cx, "tools-run-terminal", "Run in terminal", Kind::Primary)
                     .icon(Builtin::SquareTerminal)
-                    .disabled(!ready)
+                    .disabled(!ready || missing)
                     .on_press(move |app: &mut App, act| run_in_terminal(app, act, &run_cmd))
                     .build(cx),
             ),
@@ -1144,7 +1135,7 @@ mod tests {
         assert_eq!(
             command(&st),
             Ok(
-                "httpx -silent -json -title -tech-detect -status-code -u http://127.0.0.1:3000"
+                "httpx -silent -json -title -tech-detect -status-code -disable-update-check -no-fallback-scheme -u http://127.0.0.1:3000"
                     .to_string()
             )
         );
@@ -1153,7 +1144,7 @@ mod tests {
             .insert("target_url".into(), "http://127.0.0.1:3000/?a=1&b=2".into());
         assert_eq!(
             command(&st),
-            Ok("httpx -silent -json -title -tech-detect -status-code -u 'http://127.0.0.1:3000/?a=1&b=2'"
+            Ok("httpx -silent -json -title -tech-detect -status-code -disable-update-check -no-fallback-scheme -u 'http://127.0.0.1:3000/?a=1&b=2'"
                 .to_string())
         );
         // A command typed over the form is what Run pastes.

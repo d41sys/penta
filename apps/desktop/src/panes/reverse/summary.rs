@@ -90,7 +90,7 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
         |n| n.to_string_lossy().into(),
     );
     let mut facts = vec![
-        ui::tag(cx, format_words(sum.format), Tone::Accent),
+        ui::tag(cx, format_words(sum.format), Tone::Neutral),
         ui::tag(
             cx,
             format!("{} ({})", sum.machine, arch_words(sum.arch)),
@@ -128,8 +128,7 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
                         .tooltip(doc.path.display().to_string())
                         .min_w(0.0),
                 ),
-        )
-        .child(wrap_row().w_full().gap(space::XS).children(facts));
+        );
     if sum.fat_slices.len() > 1 {
         let names: Vec<String> = sum.fat_slices.iter().map(|s| s.arch.clone()).collect();
         body = body.child(
@@ -146,20 +145,20 @@ pub(super) fn part(cx: &Cx, doc: &Doc) -> El<App> {
                 ),
         );
     }
-    if !sum.protections.is_empty() {
-        body = body.child(
-            wrap_row()
-                .key("reverse-protections")
-                .w_full()
-                .gap(space::XS)
-                .children(sum.protections.iter().map(|p| protection_tag(cx, p))),
-        );
-    }
+    // The facts and the protections are one run of tags.
+    facts.extend(sum.protections.iter().map(|p| protection_tag(cx, p)));
+    body = body.child(
+        wrap_row()
+            .key("reverse-protections")
+            .w_full()
+            .gap(space::XS)
+            .children(facts),
+    );
     body = body.child(entropy_strip(cx, doc)).child(
         text::caption(
             t,
             format!(
-                "Mean entropy {:.2} of 8 bits per byte. BLAKE3 {}",
+                "Entropy strip, start to end of the file: mean {:.2} of 8 bits per byte. BLAKE3 {}",
                 mean_entropy(doc),
                 sum.binary_blake3
             ),
@@ -224,9 +223,9 @@ pub(super) fn headers(cx: &Cx, doc: &Doc) -> El<App> {
         .gap(space::XS)
         .children(sum.protections.iter().map(|p| {
             let state = match p.on {
-                Some(true) => "on",
-                Some(false) => "off",
-                None => "not checked",
+                Some(true) => "On",
+                Some(false) => "Off",
+                None => "Not checked",
             };
             row()
                 .w_full()
@@ -238,8 +237,8 @@ pub(super) fn headers(cx: &Cx, doc: &Doc) -> El<App> {
     page = page.child(section(cx, "Protections", protections));
     if let Some(sig) = doc.bin.signature() {
         let kind = match sig.kind {
-            SignatureKind::AdHoc => "ad hoc (no identity)",
-            SignatureKind::Signed => "signed with a certificate",
+            SignatureKind::AdHoc => "Ad-hoc (no identity)",
+            SignatureKind::Signed => "Signed with a certificate",
         };
         let mut c = col().w_full().gap(space::XS);
         for (label, value) in [

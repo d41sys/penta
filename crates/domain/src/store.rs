@@ -1,17 +1,15 @@
 //! SQLite WAL persistence ledger with versioned, checksum-verified migrations.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::events::{Actor, EventBus, EventKind, WorkspaceEvent};
-use crate::fingerprint::compute_finding_fingerprint;
+use crate::events::{Actor, EventKind, WorkspaceEvent};
 use crate::graph::{
     AssetGraph, AssetKind, AssetNode, ExplorationGraph, ExplorationKind, ExplorationNode,
     ExplorationStatus,
@@ -20,26 +18,48 @@ use crate::headers::HeaderList;
 use crate::notify::severity_rank;
 use crate::static_re::{EvidenceKind, StaticTriageReport};
 
+mod attachments;
+pub use attachments::{
+    AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
+    NewAttachment,
+};
 mod ws_history;
 pub use ws_history::{
     NewWsConnection, WebSocketFrameRecord, WsConnectionRecord, WsFrameAnnotation,
 };
 mod traffic_filter;
 mod traffic_query;
+mod trust;
 pub use traffic_filter::FilterExpr;
 pub use traffic_query::{
-    MimeClass, TrafficPage, TrafficQueryFilter, TrafficQueryResult, TrafficQueryRow, TrafficSearch,
-    TrafficSort, TrafficSortColumn,
+    CAPTURE_CUT_REASON, CUT_BODY_REASON, MimeClass, SiteExchange, TrafficPage, TrafficQueryFilter,
+    TrafficQueryResult, TrafficQueryRow, TrafficSearch, TrafficSort, TrafficSortColumn,
 };
+mod backup;
+pub use backup::{
+    BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
+    PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
+    restore_backup, salvage_workspace, workspace_database,
+};
+pub use trust::{InactiveGrant, adopt_used_workspaces, trust_problem};
 mod organizer;
+mod recording;
 pub use organizer::{
     NewOrganizerItem, ORGANIZER_DEFAULT_COLLECTION_ID, OrganizerCollection, OrganizerFilter,
     OrganizerItem, OrganizerStatus,
 };
+pub use recording::{LOW_DISK_BYTES, RecordingNotice, RecordingStatus, RecordingWatch};
 mod code_review;
 mod finding_priority;
+mod imports;
 mod issues;
+mod retest;
+pub use retest::{
+    AttackCheck, ControlCheck, FindingRetestInput, RetestTransitionOutcome, RetestVerdict,
+    VerdictBy, given_by_words,
+};
 mod review;
+mod run_history;
 pub use code_review::{
     MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES, MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES,
 };
@@ -48,8 +68,9 @@ pub use finding_priority::{
 };
 pub use issues::{
     FindingLane, FindingLifecycle, RESOLVED_FINDING_STATUSES, RESOLVED_TRIAGE_STATES, TestedSystem,
-    finding_is_open, finding_is_resolved,
+    finding_is_open, finding_is_resolved, triage_label,
 };
+pub use run_history::{HiddenTurns, RUN_HISTORY_TURN_WINDOW, RunHistoryHit, RunHistoryKind};
 
 const MIGRATION_0001_NAME: &str = "0001_initial_schema";
 const MIGRATION_0001_SQL: &str = r#"
@@ -644,6 +665,45 @@ DELETE FROM traffic_annotations
 WHERE color = '' AND bookmarked = 0 AND note = '' AND tags_json IN ('[]', '');
 "#;
 
+/// New evidence rows are L1 (a claim) until something proves more; the column defaulted to L2.
+/// Rows Penta itself wrote above L1 for records it never verified come down with it: a promoted
+/// passive alert, a proof the gate dismissed and an agent's `claimed` evidence. Verified
+/// records and levels an operator chose are left alone.
+const MIGRATION_0031_NAME: &str = "0031_evidence_is_a_claim_until_proven";
+const MIGRATION_0031_SQL: &str = r#"
+DROP TRIGGER trg_findings_after_delete_cleanup;
+CREATE TABLE finding_evidence_l1 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id TEXT NOT NULL,
+    traffic_id INTEGER NOT NULL,
+    poe_level TEXT NOT NULL DEFAULT 'L1',
+    note TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL
+);
+INSERT INTO finding_evidence_l1 (id, finding_id, traffic_id, poe_level, note, created_at_ms)
+    SELECT id, finding_id, traffic_id, poe_level, note, created_at_ms FROM finding_evidence;
+DROP TABLE finding_evidence;
+ALTER TABLE finding_evidence_l1 RENAME TO finding_evidence;
+CREATE INDEX idx_finding_evidence_traffic ON finding_evidence(traffic_id);
+CREATE TRIGGER trg_findings_after_delete_cleanup
+AFTER DELETE ON findings
+BEGIN
+    DELETE FROM finding_retests WHERE finding_id = OLD.id;
+    DELETE FROM finding_evidence WHERE finding_id = OLD.id;
+    DELETE FROM finding_triage WHERE finding_id = OLD.id;
+END;
+UPDATE finding_evidence SET poe_level = 'L1'
+WHERE poe_level = 'claimed'
+   OR (poe_level = 'L2' AND finding_id IN (
+        SELECT finding_id FROM finding_triage
+        WHERE poe_level = 'L2' AND triage_status = 'pending'
+          AND verification_note = 'Promoted from live Passive Security Scanner.'));
+UPDATE finding_triage SET poe_level = 'L1'
+WHERE poe_level = 'L2' AND triage_status = 'pending'
+  AND (verification_note = 'Promoted from live Passive Security Scanner.'
+       OR verification_note LIKE 'Dismissed: %');
+"#;
+
 const MIGRATIONS: &[(&str, &str)] = &[
     (MIGRATION_0001_NAME, MIGRATION_0001_SQL),
     (MIGRATION_0002_NAME, MIGRATION_0002_SQL),
@@ -702,6 +762,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         finding_priority::MIGRATION_0029_NAME,
         finding_priority::MIGRATION_0029_SQL,
     ),
+    (imports::MIGRATION_0030_NAME, imports::MIGRATION_0030_SQL),
+    // The ledger goes by name: a database that took 0032 first still gets 0031.
+    (MIGRATION_0031_NAME, MIGRATION_0031_SQL),
+    (
+        attachments::MIGRATION_0032_NAME,
+        attachments::MIGRATION_0032_SQL,
+    ),
+    (retest::MIGRATION_0033_NAME, retest::MIGRATION_0033_SQL),
+    (
+        ws_history::MIGRATION_0034_NAME,
+        ws_history::MIGRATION_0034_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -724,7 +796,7 @@ pub const MAX_BINARY_TRIAGE_LIMIT: usize = 500;
 
 /// Every `(table, column)` that names a blob by hash; each column is indexed (migration
 /// 0025), so a deletion checks its blobs with one lookup per hash and column.
-const BLOB_REFERENCES: [(&str, &str); 7] = [
+const BLOB_REFERENCES: [(&str, &str); 8] = [
     ("traffic_exchanges", "request_blob_hash"),
     ("traffic_exchanges", "response_blob_hash"),
     ("poc_replays", "evidence_blob_hash"),
@@ -732,7 +804,193 @@ const BLOB_REFERENCES: [(&str, &str); 7] = [
     ("finding_retests", "evidence_blob_hash"),
     ("organizer_items", "request_blob_hash"),
     ("organizer_items", "response_blob_hash"),
+    ("finding_attachments", "blob_hash"),
 ];
+
+/// The number a migration's name starts with: the schema it brings a database to.
+fn schema_number(name: &str) -> u32 {
+    name.split('_')
+        .next()
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Refuse a database that a newer Penta migrated, before anything is written to it: this
+/// build does not know what the newer schema expects of its writers.
+pub(crate) fn refuse_newer_schema(conn: &Connection) -> Result<(), StoreError> {
+    // Damage in the pages that hold the schema shows here first.
+    let damaged = |err: rusqlite::Error| match err.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseCorrupt) => StoreError::Damaged(err.to_string()),
+        _ => StoreError::Sqlite(err),
+    };
+    let ledger: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(damaged)?;
+    if !ledger {
+        return Ok(());
+    }
+    let mut applied = conn
+        .prepare("SELECT name FROM schema_migrations")
+        .map_err(damaged)?;
+    let newest = applied
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(damaged)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(damaged)?
+        .into_iter()
+        .filter(|name| !MIGRATIONS.iter().any(|(known, _)| known == name))
+        .map(|name| schema_number(&name))
+        .max();
+    match newest {
+        None => Ok(()),
+        Some(found) => Err(StoreError::NewerSchema {
+            found,
+            supported: MIGRATIONS.last().map_or(0, |(name, _)| schema_number(name)),
+            app: env!("CARGO_PKG_VERSION"),
+        }),
+    }
+}
+
+/// Refuse a database whose pages or write-ahead log do not add up (`PRAGMA quick_check`).
+/// A check that could not run, because the database is busy or the disk failed, says nothing
+/// about damage.
+fn check_integrity(conn: &Connection) -> Result<(), StoreError> {
+    let verdict: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+                StoreError::Damaged(e.to_string())
+            }
+            _ => StoreError::Sqlite(e),
+        })?;
+    if verdict.eq_ignore_ascii_case("ok") {
+        Ok(())
+    } else {
+        Err(StoreError::Damaged(verdict))
+    }
+}
+
+/// Apply the migrations `wanted` that `conn` lacks, in order.
+fn migrate(conn: &mut Connection, wanted: impl Fn(&str) -> bool) -> Result<(), StoreError> {
+    conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+    for &(name, sql) in MIGRATIONS {
+        if !wanted(name) {
+            continue;
+        }
+        // 0017 rewrites rows in the transaction that records it, so a crash can never
+        // leave it marked applied with rows still in the legacy form.
+        let applied = if name == MIGRATION_0017_NAME {
+            apply_migration_with(conn, name, sql, convert_legacy_header_rows)?
+        } else {
+            apply_migration(conn, name, sql)?
+        };
+        if applied && name == traffic_query::MIGRATION_0012_NAME {
+            traffic_query::backfill_traffic_metadata(conn)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether an existing database lacks a migration this build would apply to it.
+fn upgrade_pending(conn: &Connection) -> Result<bool, StoreError> {
+    let ledger: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+         WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !ledger {
+        return Ok(false);
+    }
+    let mut applied = conn.prepare("SELECT 1 FROM schema_migrations WHERE name = ?1")?;
+    for (name, _) in MIGRATIONS {
+        if !applied.exists([name])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn with_damage_advice(error: StoreError, path: &Path) -> StoreError {
+    match error {
+        StoreError::Damaged(what) => {
+            StoreError::Damaged(format!("{what}. {}", backup::damage_advice(path)))
+        }
+        other => other,
+    }
+}
+
+/// The `workspace_kv` key the authorization checks' settings are saved under.
+pub const AUTHZ_SETTINGS_KEY: &str = "authz_settings";
+
+/// The blob a verified finding's replay row names: the hashes of the observations that prove it.
+/// Those blobs are referenced for as long as the row names the manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofManifest {
+    pub attack: String,
+    pub control: Option<String>,
+    pub replay: Option<String>,
+}
+
+/// The observations the evidence blob `hash` names: none when it is not a proof manifest.
+fn manifest_children(
+    blobs: &crate::blobs::BlobStore,
+    hash: &str,
+) -> Result<impl Iterator<Item = String> + use<>, crate::blobs::BlobError> {
+    let manifest = match blobs.get(hash) {
+        Ok(bytes) => serde_json::from_slice::<ProofManifest>(&bytes).ok(),
+        // Not a blob name, so no blob.
+        Err(crate::blobs::BlobError::InvalidHash(_)) => None,
+        Err(err) => return Err(err),
+    };
+    Ok(manifest
+        .into_iter()
+        .flat_map(|m| [Some(m.attack), m.control, m.replay])
+        .flatten())
+}
+
+/// The observations named by the proof manifests among the replay rows. A manifest that cannot
+/// be read is an error: what reads this removes or drops what it misses. A deletion asks before
+/// it deletes a row, so that error leaves everything in place.
+fn proof_observations(
+    conn: &Connection,
+    blobs: &crate::blobs::BlobStore,
+) -> Result<Vec<String>, StoreError> {
+    let mut out = Vec::new();
+    for hash in evidence_hashes(conn)? {
+        match manifest_children(blobs, &hash) {
+            Ok(children) => out.extend(children),
+            Err(source) => {
+                let finding = conn.query_row(
+                    "SELECT finding_id FROM poc_replays WHERE evidence_blob_hash = ?1 LIMIT 1",
+                    [&hash],
+                    |row| row.get(0),
+                )?;
+                return Err(StoreError::ProofManifest {
+                    hash,
+                    finding,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The blobs the replay rows name.
+fn evidence_hashes(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(&blob_reference_query(("poc_replays", "evidence_blob_hash")))?;
+    let hashes = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(hashes)
+}
 
 /// The query listing every hash `table.column` names.
 fn blob_reference_query((table, column): (&str, &str)) -> String {
@@ -749,7 +1007,7 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("migration checksum mismatch for '{name}'")]
     MigrationChecksumMismatch { name: String },
-    #[error("invalid retest verdict '{0}': expected 'reproduced', 'fixed', or 'inconclusive'")]
+    #[error("invalid retest verdict '{0}': expected one of {names}", names = RetestVerdict::names())]
     InvalidRetestVerdict(String),
     #[error("finding '{0}' not found")]
     FindingNotFound(String),
@@ -759,6 +1017,50 @@ pub enum StoreError {
     InvalidInput(String),
     #[error("invalid hypothesis transition: {0}")]
     InvalidHypothesisTransition(String),
+    #[error(
+        "workspace database failed its integrity check: {0}. Restore the workspace from a \
+         backup or an archive, or run `penta doctor` for details"
+    )]
+    Damaged(String),
+    #[error("workspace database needs an upgrade: open it once with a command that writes")]
+    NeedsUpgrade,
+    #[error("backup: {0}")]
+    Backup(String),
+    #[error(
+        "this workspace was written by a newer Penta: it has database schema {found}, and this \
+         Penta ({app}) knows schemas up to {supported}. Nothing was changed. Open it with a \
+         newer Penta, or restore a backup made before it was upgraded"
+    )]
+    NewerSchema {
+        found: u32,
+        supported: u32,
+        app: &'static str,
+    },
+    #[error(
+        "proof manifest {hash} cannot be read, so the blobs it names are unknown and nothing was \
+         removed: {source}. Restore that file under blobs/ from a workspace archive, or delete \
+         the finding {finding} that holds it"
+    )]
+    ProofManifest {
+        hash: String,
+        finding: String,
+        source: crate::blobs::BlobError,
+    },
+}
+
+impl StoreError {
+    /// Another connection held the database for longer than a write waits for it.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -917,6 +1219,22 @@ pub struct TrafficRecord {
     /// Why the exchange ended without a normal response; "" for complete and pending rows.
     #[serde(default)]
     pub state_reason: String,
+    /// The request had a body and History does not hold it, so the request cannot be judged or
+    /// sent again as it was.
+    #[serde(default)]
+    pub request_body_missing: bool,
+}
+
+impl TrafficRecord {
+    /// The stored response body is less than what the server had to send: it broke off on the
+    /// way or History kept its start only. What is in it was received; nothing in it being
+    /// missing means anything.
+    #[must_use]
+    pub fn response_body_cut(&self) -> bool {
+        [CUT_BODY_REASON, CAPTURE_CUT_REASON]
+            .iter()
+            .any(|reason| self.state_reason.contains(reason))
+    }
 }
 
 /// Persisted finding record anchored to an asset and captured HTTP exchange.
@@ -1003,71 +1321,6 @@ pub struct CoverageEntryRecord {
     pub updated_at_ms: i64,
 }
 
-/// Typed verdict for a finding retest verification run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RetestVerdict {
-    Reproduced,
-    Fixed,
-    Inconclusive,
-}
-
-impl RetestVerdict {
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Reproduced => "reproduced",
-            Self::Fixed => "fixed",
-            Self::Inconclusive => "inconclusive",
-        }
-    }
-
-    /// Strictly parse a retest verdict string (`reproduced`, `fixed`, or `inconclusive`).
-    pub fn parse(raw: &str) -> Result<Self, StoreError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "reproduced" => Ok(Self::Reproduced),
-            "fixed" => Ok(Self::Fixed),
-            "inconclusive" => Ok(Self::Inconclusive),
-            _ => Err(StoreError::InvalidRetestVerdict(raw.to_string())),
-        }
-    }
-}
-
-impl FromStr for RetestVerdict {
-    type Err = StoreError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-impl fmt::Display for RetestVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Input payload for recording a finding retest verification run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FindingRetestInput<'a> {
-    pub finding_id: &'a str,
-    pub timestamp_ms: i64,
-    pub verdict: &'a str,
-    pub status_code: Option<u16>,
-    pub summary: &'a str,
-    pub evidence_blob_hash: Option<&'a str>,
-}
-
-/// Deterministic outcome of recording a finding retest and updating finding lifecycle status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetestTransitionOutcome {
-    pub retest_id: i64,
-    pub finding_id: String,
-    pub verdict: RetestVerdict,
-    pub previous_status: String,
-    pub new_status: String,
-}
-
 /// Persisted verification retest verdict for an existing finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingRetestRecord {
@@ -1078,6 +1331,9 @@ pub struct FindingRetestRecord {
     pub status_code: Option<u16>,
     pub summary: String,
     pub evidence_blob_hash: Option<String>,
+    /// `person` or `run`; empty for a row from before this was kept.
+    #[serde(default)]
+    pub given_by: String,
 }
 
 /// Persisted planner hypothesis row with explicit close/reopen evidence tracking.
@@ -1112,53 +1368,179 @@ pub struct IntegrityReport {
 }
 
 /// Serialized SQLite WAL ledger for a single Penta workspace.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkspaceStore {
     conn: Arc<Mutex<Connection>>,
+    /// Reads a stored body whole, for searches past the indexed start of one.
+    body_reader: Option<BodyReader>,
+    /// What reading bodies answered, by query and exchange.
+    body_verdicts: BodyVerdicts,
+    /// Shared by every clone: what recording has lost.
+    health: Arc<recording::Health>,
+    purge_notice: Arc<std::sync::Mutex<Option<PurgedBackups>>>,
+    /// Why the last backup found the database damaged.
+    damage: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// `(query, traffic id)` to the hash of the row's columns and whether the row is kept.
+type BodyVerdicts = Arc<Mutex<HashMap<(u64, i64), (u64, Option<bool>)>>>;
+
+/// Given a stored body's blob hash and its `Content-Encoding`: the whole decoded body, or
+/// `None` when it cannot be read to its last byte.
+pub type BodyReader = Arc<dyn Fn(&str, Option<&str>) -> Option<Vec<u8>> + Send + Sync>;
+
+impl std::fmt::Debug for WorkspaceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceStore").finish_non_exhaustive()
+    }
 }
 
 impl WorkspaceStore {
+    /// Search and filter expressions read whole bodies through `reader`; without one, an
+    /// exchange whose indexed text is only the start of a body is counted as unread.
+    #[must_use]
+    pub fn with_body_reader(mut self, reader: BodyReader) -> Self {
+        self.body_reader = Some(reader);
+        self.body_verdicts = BodyVerdicts::default();
+        self
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        // Opening would create an empty database where the restored one belongs.
+        crate::archive::refuse_interrupted_restore(path)?;
         #[cfg(unix)]
         ensure_private_db_file(path)?;
         let conn = Connection::open(path)?;
-        let store = Self::configure_and_migrate(conn)?;
+        let mut store = Self::configure_and_migrate(conn, Some(path))
+            .map_err(|e| with_damage_advice(e, path))?;
+        store.health = Arc::new(recording::Health::in_dir(path.parent()));
         #[cfg(unix)]
         restrict_db_file_permissions(path)?;
         Ok(store)
     }
 
-    pub fn open_in_memory() -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory()?;
-        Self::configure_and_migrate(conn)
+    /// Open an existing database without changing it, for a process that only reads beside the
+    /// workspace's writer.
+    ///
+    /// # Errors
+    /// [`StoreError::NeedsUpgrade`] when a migration is missing.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Self::read_only_connection(path.as_ref())?;
+        check_integrity(&conn).map_err(|e| with_damage_advice(e, path.as_ref()))?;
+        refuse_newer_schema(&conn)?;
+        {
+            let mut applied = conn.prepare("SELECT 1 FROM schema_migrations WHERE name = ?1")?;
+            for (name, _) in MIGRATIONS {
+                if !applied.exists([name])? {
+                    return Err(StoreError::NeedsUpgrade);
+                }
+            }
+        }
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
+            health: Arc::default(),
+            purge_notice: Arc::default(),
+            damage: Arc::default(),
+        })
     }
 
-    fn configure_and_migrate(mut conn: Connection) -> Result<Self, StoreError> {
+    /// One value of the workspace's key-value table, read without checking or changing the
+    /// database: for a glance at a workspace that is not being opened.
+    pub fn peek_kv(path: impl AsRef<Path>, key: &str) -> Result<Option<String>, StoreError> {
+        Self::open_to_read(path)?.get_kv(key)
+    }
+
+    /// [`Self::peek_kv`] with what is off because it was not allowed on this machine: to tell a
+    /// person about it, never to act on.
+    pub fn peek_stored_kv(path: impl AsRef<Path>, key: &str) -> Result<Option<String>, StoreError> {
+        Self::open_to_read(path)?.stored_kv(key)
+    }
+
+    /// The database as it is, without migrating it; only reads work.
+    fn open_to_read(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Ok(Self {
+            conn: Arc::new(Mutex::new(Self::read_only_connection(path)?)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
+            health: Arc::default(),
+            purge_notice: Arc::default(),
+            damage: Arc::default(),
+        })
+    }
+
+    fn read_only_connection(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        refuse_newer_schema(&conn)?;
+        Ok(conn)
+    }
+
+    /// A new database at `path` with only the migrations in `only` (all, when `None`), for
+    /// salvage to copy rows of that schema into.
+    fn create_with_migrations(path: &Path, only: Option<&[String]>) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        ensure_private_db_file(path)?;
+        let mut conn = Connection::open(path)?;
+        migrate(&mut conn, |name| {
+            only.is_none_or(|only| only.iter().any(|n| n == name))
+        })
+    }
+
+    /// Run the migrations `path` lacks, without the copy made before an upgrade: for a
+    /// database that salvage has just written.
+    fn open_upgrading(path: &Path) -> Result<Self, StoreError> {
+        Self::configure_and_migrate(Connection::open(path)?, None)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::configure_and_migrate(conn, None)
+    }
+
+    /// `file` is the database on disk, backed up before an upgrade of its schema.
+    fn configure_and_migrate(
+        mut conn: Connection,
+        file: Option<&Path>,
+    ) -> Result<Self, StoreError> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Before the first statement that writes, `journal_mode` included.
+        refuse_newer_schema(&conn)?;
+        let upgrading = file.is_some() && upgrade_pending(&conn)?;
+        if upgrading && let Some(file) = file {
+            check_integrity(&conn)?;
+            backup::before_upgrade(&conn, file)?;
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;
-             PRAGMA busy_timeout = 5000;",
-        )?;
+             PRAGMA secure_delete = ON;",
+        )
+        // Damage in the pages that hold the schema shows here, before the check below.
+        .map_err(|err| match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseCorrupt) => StoreError::Damaged(err.to_string()),
+            _ => StoreError::Sqlite(err),
+        })?;
+        check_integrity(&conn)?;
 
-        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
-        for &(name, sql) in MIGRATIONS {
-            // 0017 rewrites rows in the transaction that records it, so a crash can never
-            // leave it marked applied with rows still in the legacy form.
-            let applied = if name == MIGRATION_0017_NAME {
-                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?
-            } else {
-                apply_migration(&mut conn, name, sql)?
-            };
-            if applied && name == traffic_query::MIGRATION_0012_NAME {
-                traffic_query::backfill_traffic_metadata(&mut conn)?;
-            }
+        migrate(&mut conn, |_| true)?;
+        if let Some(file) = file {
+            backup::after_upgrade(file)?;
         }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            body_reader: None,
+            body_verdicts: BodyVerdicts::default(),
+            health: Arc::default(),
+            purge_notice: Arc::default(),
+            damage: Arc::default(),
         })
     }
 
@@ -1368,59 +1750,34 @@ impl WorkspaceStore {
         resp_body_text: &str,
         duration_ms: Option<u64>,
     ) -> Result<i64, StoreError> {
-        let request_headers = normalized_headers_json(&record.request_headers_json);
-        let response_headers = normalized_headers_json(&record.response_headers_json);
-        let derived = traffic_query::derive_traffic_metadata(
-            &record.path,
-            record.status_code,
-            &response_headers,
-            Some(resp_body_text),
-        );
+        let written = self.insert_traffic(record, req_body_text, resp_body_text, duration_ms);
+        self.noted(written, recording::Unwritten::Lost)
+    }
+
+    /// Write the row of an exchange nothing has been sent for yet: one that fails means the
+    /// caller refuses the request instead of sending it unrecorded.
+    pub fn begin_traffic(
+        &self,
+        record: &TrafficRecord,
+        req_body_text: &str,
+    ) -> Result<i64, StoreError> {
+        let written = self.insert_traffic(record, req_body_text, "", None);
+        self.noted(written, recording::Unwritten::Refused)
+    }
+
+    fn insert_traffic(
+        &self,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<i64, StoreError> {
         let mut conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO traffic_exchanges
-                (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                 request_headers_json, response_headers_json, scheme, tool,
-                 response_length, mime_type, page_title, duration_ms, extension,
-                 http_version, state, state_reason, param_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
-            params![
-                record.timestamp_ms,
-                record.method,
-                record.host,
-                record.path,
-                i64::from(record.status_code),
-                record.request_blob_hash,
-                record.response_blob_hash,
-                request_headers,
-                response_headers,
-                record.scheme.as_http_str().unwrap_or_default(),
-                record.tool.as_db_str(),
-                derived.response_length,
-                derived.mime_db_str(),
-                derived.page_title,
-                duration_ms.and_then(|d| i64::try_from(d).ok()),
-                derived.extension,
-                record.http_version,
-                record.state.as_db_str(),
-                record.state_reason,
-                traffic_query::param_count(&record.path, &request_headers, req_body_text),
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        insert_traffic_fts(
-            &tx,
-            id,
-            record,
-            &request_headers,
-            &response_headers,
-            req_body_text,
-            resp_body_text,
-        )?;
+        let id = insert_exchange(&tx, record, req_body_text, resp_body_text, duration_ms)?;
         tx.commit()?;
         Ok(id)
     }
@@ -1431,6 +1788,59 @@ impl WorkspaceStore {
     ///
     /// Returns `false` when the row is gone or already finished.
     pub fn complete_traffic(
+        &self,
+        id: i64,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        let written = self.update_traffic(id, record, req_body_text, resp_body_text, duration_ms);
+        self.noted(written, recording::Unwritten::Lost)
+    }
+
+    /// Show on a pending row what has come of a response that is still arriving. One that cannot
+    /// be written is no loss yet: [`WorkspaceStore::complete_traffic`] writes the row again.
+    pub fn show_arriving_traffic(
+        &self,
+        id: i64,
+        record: &TrafficRecord,
+        req_body_text: &str,
+        resp_body_text: &str,
+        duration_ms: Option<u64>,
+    ) -> Result<bool, StoreError> {
+        self.update_traffic(id, record, req_body_text, resp_body_text, duration_ms)
+    }
+
+    /// Name the body a held request will be sent with, before it goes: the pending row then
+    /// holds what reaches the target. The body it replaces is queued for removal.
+    pub fn set_pending_request_body(&self, id: i64, hash: &str) -> Result<(), StoreError> {
+        let written = (|| {
+            let mut conn = self
+                .conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO blob_removal_retries (hash, due_ms)
+                 SELECT request_blob_hash, 0 FROM traffic_exchanges
+                 WHERE id = ?1 AND state = 'pending'
+                   AND request_blob_hash IS NOT NULL AND request_blob_hash IS NOT ?2
+                 ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
+                params![id, hash],
+            )?;
+            tx.execute(
+                "UPDATE traffic_exchanges SET request_blob_hash = ?2, request_body_missing = 0
+                 WHERE id = ?1 AND state = 'pending'",
+                params![id, hash],
+            )?;
+            tx.commit()?;
+            Ok::<_, StoreError>(())
+        })();
+        self.noted(written, recording::Unwritten::Refused)
+    }
+
+    fn update_traffic(
         &self,
         id: i64,
         record: &TrafficRecord,
@@ -1451,9 +1861,18 @@ impl WorkspaceStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tx = conn.transaction()?;
-        // A request body Intercept or a hook replaced after the pending row was written is
-        // named by nothing once the row completes: queue it for removal (rolled back with the
-        // update when the row is no longer pending).
+        // A request body Intercept or a hook replaced after the pending row was written, or the
+        // start of a response shown while it arrived, is named by nothing once the row
+        // completes: queue it for removal (rolled back with the update when the row is no
+        // longer pending).
+        tx.execute(
+            "INSERT INTO blob_removal_retries (hash, due_ms)
+             SELECT response_blob_hash, 0 FROM traffic_exchanges
+             WHERE id = ?1 AND state IN ('pending', 'interrupted')
+               AND response_blob_hash IS NOT NULL AND response_blob_hash IS NOT ?2
+             ON CONFLICT(hash) DO UPDATE SET due_ms = 0",
+            params![id, record.response_blob_hash],
+        )?;
         tx.execute(
             "INSERT INTO blob_removal_retries (hash, due_ms)
              SELECT request_blob_hash, 0 FROM traffic_exchanges
@@ -1468,7 +1887,7 @@ impl WorkspaceStore {
                 response_blob_hash = ?7, request_headers_json = ?8, response_headers_json = ?9,
                 scheme = ?10, tool = ?11, response_length = ?12, mime_type = ?13, page_title = ?14,
                 duration_ms = ?15, extension = ?16, http_version = ?17, state = ?18,
-                state_reason = ?19, param_count = ?20
+                state_reason = ?19, param_count = ?20, request_body_missing = ?21
              WHERE id = ?1 AND state IN ('pending', 'interrupted')",
             params![
                 id,
@@ -1491,6 +1910,7 @@ impl WorkspaceStore {
                 record.state.as_db_str(),
                 record.state_reason,
                 traffic_query::param_count(&record.path, &request_headers, req_body_text),
+                record.request_body_missing,
             ],
         )?;
         if changed == 0 {
@@ -1548,13 +1968,27 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn.execute(
             "UPDATE traffic_exchanges
-             SET state = 'interrupted', state_reason = 'Penta stopped before the response arrived'
+             SET state = 'interrupted', state_reason = CASE
+                 WHEN status_code = 0 THEN 'Penta stopped before the response arrived'
+                 ELSE state_reason || '; Penta stopped before the response ended'
+             END
              WHERE state = 'pending'",
             [],
         )?)
     }
 
     /// Fetch a single captured traffic exchange by primary key.
+    /// Every exchange's id, newest first.
+    pub fn traffic_ids(&self) -> Result<Vec<i64>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare("SELECT id FROM traffic_exchanges ORDER BY id DESC")?;
+        let ids = stmt.query_map([], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
     pub fn get_traffic_by_id(&self, id: i64) -> Result<Option<TrafficRecord>, StoreError> {
         let conn = self
             .conn
@@ -1562,7 +1996,7 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing
              FROM traffic_exchanges WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], map_traffic_row)?;
@@ -1570,6 +2004,47 @@ impl WorkspaceStore {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),
         }
+    }
+
+    /// The newest exchange in which the target itself answered a GET of exactly
+    /// `scheme://host:port` + `path` (with its query) with 200:
+    /// one Penta's proxy, crawler, Repeater or agent sent, not an imported one, and not one a
+    /// rewrite rule or the operator changed on the way. One whose request headers `asked` turns
+    /// down is passed over: a `Host` header can ask that address for another site's page.
+    pub fn newest_page_as_sent(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+        asked: impl Fn(&HeaderList) -> bool,
+    ) -> Result<Option<TrafficRecord>, StoreError> {
+        // A row names its port, but one without a port means the scheme's own.
+        let with_port = format!("{host}:{port}");
+        let bare = match (scheme, port) {
+            ("http", 80) | ("https", 443) => host,
+            _ => &with_port,
+        };
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing
+             FROM traffic_exchanges
+             WHERE host IN (?1, ?2) AND status_code = 200 AND path = ?3 AND scheme = ?4
+               AND method = 'GET' AND edited = 0
+               AND tool IN ('proxy', 'crawler', 'repeater', 'agent')
+             ORDER BY id DESC",
+        )?;
+        for row in stmt.query_map(params![with_port, bare, path, scheme], map_traffic_row)? {
+            let row = row?;
+            if asked(&HeaderList::from_json(&row.request_headers_json)?) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
     }
 
     /// Full-text search across HTTP traffic (URLs, headers, request & response bodies) using SQLite FTS5.
@@ -1595,7 +2070,7 @@ impl WorkspaceStore {
                     t.request_blob_hash, t.response_blob_hash, t.request_headers_json, t.response_headers_json,
                     t.scheme, t.tool,
                     snippet(traffic_fts, -1, '[', ']', '...', 16),
-                    t.http_version, t.state, t.state_reason
+                    t.http_version, t.state, t.state_reason, t.request_body_missing
              FROM traffic_fts
              JOIN traffic_exchanges t ON t.id = traffic_fts.traffic_id
              WHERE traffic_fts MATCH ?1
@@ -1638,10 +2113,17 @@ impl WorkspaceStore {
                 rule.updated_at_ms,
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_rewrite_rule(rule)
     }
 
     pub fn list_rewrite_rules(&self) -> Result<Vec<PersistedRewriteRule>, StoreError> {
+        let mut rows = self.stored_rewrite_rules()?;
+        self.filter_rewrite_rules(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_rewrite_rules(&self) -> Result<Vec<PersistedRewriteRule>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -1807,6 +2289,16 @@ impl WorkspaceStore {
             }
         }
 
+        for manifest in evidence_hashes(&conn)? {
+            // One that cannot be read is listed by the pass above.
+            for hash in manifest_children(blobs, &manifest).into_iter().flatten() {
+                checked += 1;
+                if blobs.get(&hash).is_err() {
+                    missing_or_corrupt.push(hash);
+                }
+            }
+        }
+
         let mut qc_stmt = conn.prepare("PRAGMA quick_check")?;
         let qc_rows = qc_stmt.query_map([], |row| row.get::<_, String>(0))?;
         for row in qc_rows {
@@ -1845,7 +2337,7 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT id, timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
-                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason
+                    request_headers_json, response_headers_json, scheme, tool, http_version, state, state_reason, request_body_missing
              FROM traffic_exchanges ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![clamp_query_limit(limit)], map_traffic_row)?;
@@ -1888,24 +2380,14 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    /// Atomically deduplicate and persist a finding inside a `BEGIN IMMEDIATE` transaction.
-    ///
-    /// Computes the canonical deduplication fingerprint from `(vuln_class, asset_id, endpoint)`
-    /// via [`compute_finding_fingerprint`] and delegates to
-    /// [`Self::upsert_finding_dedup_with_fingerprint`].
-    ///
-    /// Returns `(finding_id, was_deduplicated)`.
-    pub fn upsert_finding_dedup(
-        &self,
-        finding: &FindingRecord,
-    ) -> Result<(String, bool), StoreError> {
-        let asset = finding.asset_id.as_deref().unwrap_or("");
-        let endpoint = finding
-            .asset_id
-            .as_deref()
-            .unwrap_or(finding.title.as_str());
-        let fp = compute_finding_fingerprint(&finding.vuln_class, asset, endpoint);
-        self.upsert_finding_dedup_with_fingerprint(finding, &fp)
+    /// Whether the proof gate alone dismissed the finding: a proof of it did not hold, and
+    /// nobody has judged it since.
+    pub fn dismissed_by_gate(&self, finding_id: &str) -> Result<bool, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        is_dismissed_by_gate(&conn, finding_id)
     }
 
     /// Atomically deduplicate and persist a finding using an explicit canonical `fingerprint`
@@ -1915,7 +2397,8 @@ impl WorkspaceStore {
     /// parent finding row exists, mutable fields on the existing finding are merged in place
     /// (elevating severity/status when higher and updating `summary`, `poc_script`, `traffic_id`,
     /// and triage `updated_at_ms`) without wiping `fingerprint` or creating a duplicate row,
-    /// returning `(existing_id, true)`.
+    /// returning `(existing_id, true)`. One only the proof gate dismissed is reopened with the
+    /// new report's text instead, keeping why it was dismissed as its note.
     ///
     /// Otherwise inserts (or updates by primary key) the finding, records `fingerprint` in
     /// `finding_triage` when non-empty, and returns `(finding.id.clone(), false)`.
@@ -1939,16 +2422,26 @@ impl WorkspaceStore {
         if !fp.is_empty() {
             let existing: Option<FindingRecord> = tx
                 .query_row(
-                    "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
-                     FROM finding_triage ft
-                     JOIN findings f ON f.id = ft.finding_id
-                     WHERE ft.fingerprint = ?1
-                     LIMIT 1",
+                    &format!(
+                        "SELECT f.id, f.title, f.severity, f.vuln_class, f.status, f.asset_id, f.traffic_id, f.summary, f.poc_script, f.created_at_ms
+                         FROM finding_triage ft
+                         JOIN findings f ON f.id = ft.finding_id
+                         WHERE ft.fingerprint = ?1
+                         ORDER BY {DISMISSED_BY_GATE}, f.created_at_ms, f.id
+                         LIMIT 1"
+                    ),
                     params![fp],
                     map_finding_row,
                 )
                 .optional()?;
 
+            if let Some(cur) = &existing
+                && is_dismissed_by_gate(&tx, &cur.id)?
+            {
+                reopen_dismissed(&tx, &cur.id, finding)?;
+                tx.commit()?;
+                return Ok((cur.id.clone(), true));
+            }
             if let Some(cur) = existing {
                 let merged_severity =
                     if severity_rank(&finding.severity) > severity_rank(&cur.severity) {
@@ -2249,10 +2742,17 @@ impl WorkspaceStore {
                 rule.created_at_ms
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_row(rule)
     }
 
     pub fn list_approval_rules(&self) -> Result<Vec<ApprovalRuleRecord>, StoreError> {
+        let mut rows = self.stored_approval_rules()?;
+        self.filter_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_approval_rules(&self) -> Result<Vec<ApprovalRuleRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -2344,142 +2844,6 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    pub fn record_finding_retest(
-        &self,
-        finding_id: &str,
-        timestamp_ms: i64,
-        verdict: &str,
-        status_code: Option<u16>,
-        summary: &str,
-        evidence_blob_hash: Option<&str>,
-    ) -> Result<i64, StoreError> {
-        let outcome = self.record_finding_retest_with_events(
-            &FindingRetestInput {
-                finding_id,
-                timestamp_ms,
-                verdict,
-                status_code,
-                summary,
-                evidence_blob_hash,
-            },
-            None,
-        )?;
-        Ok(outcome.retest_id)
-    }
-
-    /// Record a finding retest verdict inside a SQLite transaction, enforcing deterministic
-    /// bidirectional finding status transitions (`fixed` <-> `verified`, preserving status on
-    /// `inconclusive`), and optionally publishing a `WorkspaceEvent` audit entry.
-    pub fn record_finding_retest_with_events(
-        &self,
-        input: &FindingRetestInput<'_>,
-        bus: Option<&EventBus>,
-    ) -> Result<RetestTransitionOutcome, StoreError> {
-        let parsed_verdict = RetestVerdict::parse(input.verdict)?;
-        let outcome = {
-            let mut conn = self
-                .conn
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let tx = conn.transaction()?;
-            let previous_status: String = tx
-                .query_row(
-                    "SELECT status FROM findings WHERE id = ?1",
-                    params![input.finding_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| StoreError::FindingNotFound(input.finding_id.to_string()))?;
-
-            tx.execute(
-                "INSERT INTO finding_retests (finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    input.finding_id,
-                    input.timestamp_ms,
-                    parsed_verdict.as_str(),
-                    input.status_code.map(i64::from),
-                    input.summary,
-                    input.evidence_blob_hash
-                ],
-            )?;
-            let retest_id = tx.last_insert_rowid();
-
-            // A fixed replay closes the finding at the retest's time (triage follows); a
-            // reproduced one proves it (lane exploited) and reopens a resolved triage state.
-            let new_status = match parsed_verdict {
-                RetestVerdict::Fixed => {
-                    tx.execute(
-                        "UPDATE findings
-                         SET closed_at_ms = COALESCE(closed_at_ms, ?2), status = 'fixed'
-                         WHERE id = ?1",
-                        params![input.finding_id, input.timestamp_ms],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO finding_triage
-                            (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
-                         VALUES (?1, '', 'L1', 'fixed', '', ?2)
-                         ON CONFLICT(finding_id) DO UPDATE SET
-                            triage_status = 'fixed',
-                            updated_at_ms = excluded.updated_at_ms",
-                        params![input.finding_id, input.timestamp_ms],
-                    )?;
-                    "fixed".to_string()
-                }
-                RetestVerdict::Reproduced => {
-                    tx.execute(
-                        "UPDATE finding_triage
-                         SET triage_status = 'confirmed', updated_at_ms = ?2
-                         WHERE finding_id = ?1 AND triage_status IN ('fixed', 'false_positive')",
-                        params![input.finding_id, input.timestamp_ms],
-                    )?;
-                    tx.execute(
-                        "UPDATE findings SET status = 'verified', lane = 'exploited' WHERE id = ?1",
-                        params![input.finding_id],
-                    )?;
-                    "verified".to_string()
-                }
-                RetestVerdict::Inconclusive => previous_status.clone(),
-            };
-
-            tx.commit()?;
-            RetestTransitionOutcome {
-                retest_id,
-                finding_id: input.finding_id.to_string(),
-                verdict: parsed_verdict,
-                previous_status,
-                new_status,
-            }
-        };
-
-        if let Some(bus) = bus {
-            bus.publish_with_payload(
-                Actor::Operator,
-                EventKind::FindingVerified,
-                format!(
-                    "Retest #{} for {} recorded verdict '{}': {} -> {}",
-                    outcome.retest_id,
-                    outcome.finding_id,
-                    outcome.verdict,
-                    outcome.previous_status,
-                    outcome.new_status
-                ),
-                serde_json::json!({
-                    "event": "finding_retest_recorded",
-                    "retest_id": outcome.retest_id,
-                    "finding_id": outcome.finding_id,
-                    "verdict": outcome.verdict.as_str(),
-                    "previous_status": outcome.previous_status,
-                    "new_status": outcome.new_status,
-                    "status_code": input.status_code,
-                    "summary": input.summary,
-                }),
-            );
-        }
-
-        Ok(outcome)
-    }
-
     pub fn list_finding_retests(
         &self,
         finding_id: Option<&str>,
@@ -2491,7 +2855,7 @@ impl WorkspaceStore {
         let mut out = Vec::new();
         if let Some(fid) = finding_id {
             let mut stmt = conn.prepare(
-                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
+                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash, given_by
                  FROM finding_retests WHERE finding_id = ?1 ORDER BY id DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(
@@ -2503,7 +2867,7 @@ impl WorkspaceStore {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash
+                "SELECT id, finding_id, timestamp_ms, verdict, status_code, summary, evidence_blob_hash, given_by
                  FROM finding_retests ORDER BY id DESC LIMIT 1000",
             )?;
             let rows = stmt.query_map([], map_retest_row)?;
@@ -2514,7 +2878,27 @@ impl WorkspaceStore {
         Ok(out)
     }
 
+    /// The folder holding the database, where owner-only secret files are kept; `None` for a
+    /// workspace held in memory.
+    #[must_use]
+    pub fn folder(&self) -> Option<std::path::PathBuf> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = conn.path().filter(|p| !p.is_empty())?;
+        std::path::Path::new(path)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    }
+
     pub fn set_kv(&self, key: &str, value: &str, updated_at_ms: i64) -> Result<(), StoreError> {
+        let (value, refused) = match self.refuse_over_inactive(key, value)? {
+            Some((rest, refusal)) => (Cow::Owned(rest), Err(refusal)),
+            None => (Cow::Borrowed(value), Ok(())),
+        };
+        self.record_kv(key, &value)?;
+        let value = self.keep_inactive(key, &value)?;
         let conn = self
             .conn
             .lock()
@@ -2527,10 +2911,50 @@ impl WorkspaceStore {
                updated_at_ms = excluded.updated_at_ms",
             params![key, value, updated_at_ms],
         )?;
+        refused
+    }
+
+    /// Forget `key` and whatever it holds, so its default applies. Only for a person who asks
+    /// for a setting to be reset.
+    ///
+    /// # Errors
+    /// When the settings cannot be written.
+    pub fn delete_kv(&self, key: &str) -> Result<(), StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute("DELETE FROM workspace_kv WHERE key = ?1", params![key])?;
         Ok(())
     }
 
+    /// Save live authorization checks as off, so they stay off until a person turns them on.
+    /// Returns whether they were on.
+    ///
+    /// # Errors
+    /// When the settings cannot be read or written.
+    pub fn pause_live_authz(&self, now_ms: i64) -> Result<bool, StoreError> {
+        let Some(raw) = self.get_kv(AUTHZ_SETTINGS_KEY)? else {
+            return Ok(false);
+        };
+        let mut settings: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| StoreError::InvalidInput(format!("saved authorization settings: {e}")))?;
+        if settings.get("live").and_then(serde_json::Value::as_bool) != Some(true) {
+            return Ok(false);
+        }
+        settings["live"] = serde_json::Value::Bool(false);
+        self.set_kv(AUTHZ_SETTINGS_KEY, &settings.to_string(), now_ms)?;
+        Ok(true)
+    }
+
+    /// The value of `key`; what it grants that was not given on this machine is switched off.
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .stored_kv(key)?
+            .and_then(|value| self.filter_kv(key, value)))
+    }
+
+    pub(super) fn stored_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -2678,10 +3102,17 @@ impl WorkspaceStore {
                 hook.updated_at_ms,
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_row(hook)
     }
 
     pub fn list_luau_hooks(&self) -> Result<Vec<LuauHookRecord>, StoreError> {
+        let mut rows = self.stored_luau_hooks()?;
+        self.filter_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_luau_hooks(&self) -> Result<Vec<LuauHookRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -3132,6 +3563,8 @@ impl WorkspaceStore {
         Ok(out)
     }
 
+    /// The finding with this fingerprint. One the proof gate dismissed comes last: a failed
+    /// proof of an open finding is stored beside it under the same fingerprint.
     pub fn find_finding_by_fingerprint(&self, fp: &str) -> Result<Option<String>, StoreError> {
         let conn = self
             .conn
@@ -3139,7 +3572,13 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let res = conn
             .query_row(
-                "SELECT finding_id FROM finding_triage WHERE fingerprint = ?1 LIMIT 1",
+                &format!(
+                    "SELECT ft.finding_id FROM finding_triage ft
+                     LEFT JOIN findings f ON f.id = ft.finding_id
+                     WHERE ft.fingerprint = ?1
+                     ORDER BY COALESCE({DISMISSED_BY_GATE}, 0), f.created_at_ms, ft.finding_id
+                     LIMIT 1"
+                ),
                 params![fp],
                 |row| row.get::<_, String>(0),
             )
@@ -3171,11 +3610,20 @@ impl WorkspaceStore {
     }
 
     pub fn list_passive_alerts(&self, limit: usize) -> Result<Vec<PassiveAlertRecord>, StoreError> {
+        self.passive_alerts(clamp_query_limit(limit))
+    }
+
+    /// Every passive alert, newest first: what a report counts and what an alert is looked up in.
+    pub fn all_passive_alerts(&self) -> Result<Vec<PassiveAlertRecord>, StoreError> {
+        // SQLite reads a negative limit as none.
+        self.passive_alerts(-1)
+    }
+
+    fn passive_alerts(&self, lim: i64) -> Result<Vec<PassiveAlertRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, traffic_id, rule_id, severity, title, host, path, evidence, promoted_finding_id, created_at_ms
              FROM passive_alerts ORDER BY id DESC LIMIT ?1",
@@ -3541,11 +3989,20 @@ impl WorkspaceStore {
     }
 
     pub fn list_oast_callbacks(&self, limit: usize) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        self.oast_callbacks(clamp_query_limit(limit))
+    }
+
+    /// Every out-of-band callback, newest first: what hits are counted over.
+    pub fn all_oast_callbacks(&self) -> Result<Vec<OastCallbackRecord>, StoreError> {
+        // SQLite reads a negative limit as none.
+        self.oast_callbacks(-1)
+    }
+
+    fn oast_callbacks(&self, lim: i64) -> Result<Vec<OastCallbackRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lim = clamp_query_limit(limit);
         let mut stmt = conn.prepare(
             "SELECT id, token, label, method, path, headers_json, body_preview, remote_addr, timestamp_ms
              FROM oast_callbacks ORDER BY id DESC LIMIT ?1",
@@ -3726,10 +4183,17 @@ impl WorkspaceStore {
                 m.updated_at_ms
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_row(m)
     }
 
     pub fn list_auth_macros(&self) -> Result<Vec<AuthMacroRecord>, StoreError> {
+        let mut rows = self.stored_auth_macros()?;
+        self.filter_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_auth_macros(&self) -> Result<Vec<AuthMacroRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -3795,10 +4259,17 @@ impl WorkspaceStore {
                 t.updated_at_ms
             ],
         )?;
-        Ok(())
+        drop(conn);
+        self.record_row(t)
     }
 
     pub fn list_custom_tools(&self) -> Result<Vec<CustomToolRecord>, StoreError> {
+        let mut rows = self.stored_custom_tools()?;
+        self.filter_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(super) fn stored_custom_tools(&self) -> Result<Vec<CustomToolRecord>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -3834,80 +4305,6 @@ impl WorkspaceStore {
         Ok(conn.execute("DELETE FROM custom_tools WHERE id = ?1", params![id])? > 0)
     }
 
-    pub fn upsert_proxy_pool_entry(&self, p: &ProxyPoolRecord) -> Result<(), StoreError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tx = conn.transaction()?;
-        if p.active {
-            tx.execute("UPDATE proxy_pool SET active = 0", [])?;
-        }
-        tx.execute(
-            "INSERT INTO proxy_pool (id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               label = excluded.label,
-               scheme = excluded.scheme,
-               address = excluded.address,
-               enabled = excluded.enabled,
-               active = excluded.active,
-               last_check_ok = excluded.last_check_ok,
-               egress_ip = excluded.egress_ip,
-               updated_at_ms = excluded.updated_at_ms",
-            params![
-                p.id,
-                p.label,
-                p.scheme,
-                p.address,
-                i32::from(p.enabled),
-                i32::from(p.active),
-                i32::from(p.last_check_ok),
-                p.egress_ip,
-                p.updated_at_ms
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn list_proxy_pool(&self) -> Result<Vec<ProxyPoolRecord>, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
-            "SELECT id, label, scheme, address, enabled, active, last_check_ok, egress_ip, updated_at_ms
-             FROM proxy_pool ORDER BY active DESC, updated_at_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ProxyPoolRecord {
-                id: row.get(0)?,
-                label: row.get(1)?,
-                scheme: row.get(2)?,
-                address: row.get(3)?,
-                enabled: row.get::<_, i32>(4)? != 0,
-                active: row.get::<_, i32>(5)? != 0,
-                last_check_ok: row.get::<_, i32>(6)? != 0,
-                egress_ip: row.get(7)?,
-                updated_at_ms: row.get(8)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    pub fn delete_proxy_pool_entry(&self, id: &str) -> Result<bool, StoreError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(conn.execute("DELETE FROM proxy_pool WHERE id = ?1", params![id])? > 0)
-    }
-
     /// Delete every exchange to `host`, as [`WorkspaceStore::delete_traffic`] does; the
     /// exchanges are chosen inside the deleting transaction, so one captured meanwhile goes too.
     pub fn purge_traffic_by_host(
@@ -3915,7 +4312,7 @@ impl WorkspaceStore {
         host: &str,
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, |tx| {
+        self.delete_traffic_matching(blobs, true, |tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id)
                  SELECT id FROM traffic_exchanges WHERE host = ?1",
@@ -3933,7 +4330,7 @@ impl WorkspaceStore {
         schemes: &[&str],
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, |tx| {
+        self.delete_traffic_matching(blobs, true, |tx| {
             let mut insert = tx.prepare(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id)
                  SELECT id FROM traffic_exchanges WHERE host = ?1 AND COALESCE(scheme, '') = ?2",
@@ -3950,7 +4347,7 @@ impl WorkspaceStore {
         &self,
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, |tx| {
+        self.delete_traffic_matching(blobs, true, |tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id) SELECT id FROM traffic_exchanges",
                 [],
@@ -3971,7 +4368,7 @@ impl WorkspaceStore {
         ids: &[i64],
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, |tx| {
+        self.delete_traffic_matching(blobs, false, |tx| {
             let mut insert =
                 tx.prepare("INSERT OR IGNORE INTO temp.doomed_traffic (id) VALUES (?1)")?;
             for id in ids {
@@ -3982,10 +4379,12 @@ impl WorkspaceStore {
     }
 
     /// [`WorkspaceStore::delete_traffic`] of the exchanges `choose` puts in
-    /// `temp.doomed_traffic`.
+    /// `temp.doomed_traffic`. A `purge` replaces the older backups once the rows are gone,
+    /// whether or not their bodies then can be removed.
     fn delete_traffic_matching(
         &self,
         blobs: &crate::blobs::BlobStore,
+        purge: bool,
         choose: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
     ) -> Result<DeletedTraffic, StoreError> {
         let (deleted, kept) = {
@@ -3994,6 +4393,8 @@ impl WorkspaceStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tx = conn.transaction()?;
+            // Before any row goes: what proofs keep must be known.
+            proof_observations(&tx, blobs)?;
             ensure_deletion_tables(&tx)?;
             tx.execute("DELETE FROM temp.doomed_traffic", [])?;
             choose(&tx)?;
@@ -4038,6 +4439,9 @@ impl WorkspaceStore {
             tx.commit()?;
             (deleted, kept)
         };
+        if purge && deleted > 0 {
+            self.purged();
+        }
         let removed = self.finish_blob_removals(blobs)?;
         Ok(DeletedTraffic {
             deleted,
@@ -4077,7 +4481,7 @@ impl WorkspaceStore {
                 stmt.query_map([], |row| row.get(0))?
                     .collect::<Result<_, _>>()?
             };
-            let orphaned = orphaned_blobs(&tx)?;
+            let orphaned = orphaned_blobs(&tx, blobs)?;
             // A hash a row names again needs no removal; the others leave the queue only once
             // their file is gone (below), so a crash or a failed removal retries them.
             let mut settle = tx.prepare("DELETE FROM blob_removal_retries WHERE hash = ?1")?;
@@ -4181,12 +4585,17 @@ impl WorkspaceStore {
         Ok(changed > 0)
     }
 
-    pub fn referenced_blob_hashes(&self) -> Result<HashSet<String>, StoreError> {
+    /// Every blob the workspace still needs: those rows name and those their proof manifests
+    /// (read from `blobs`) name.
+    pub fn referenced_blob_hashes(
+        &self,
+        blobs: &crate::blobs::BlobStore,
+    ) -> Result<HashSet<String>, StoreError> {
         let conn = self
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        referenced_blob_hashes_in(&conn)
+        referenced_blob_hashes_in(&conn, blobs)
     }
 
     pub fn compact_storage(&self) -> Result<(), StoreError> {
@@ -4223,11 +4632,20 @@ const KEPT_TRAFFIC_QUERIES: [(KeptReason, &str); 3] = [
     ),
 ];
 
-/// Every blob hash the database behind `conn` names. A referencing table that cannot be read
+/// Every blob hash the database behind `conn` names, directly or through a proof manifest in
+/// `blobs`. A referencing table that cannot be read
 /// is an error, never an empty answer: what reads this removes or drops what it misses.
-pub(crate) fn referenced_blob_hashes_in(conn: &Connection) -> Result<HashSet<String>, StoreError> {
-    let mut set = HashSet::new();
+pub(crate) fn referenced_blob_hashes_in(
+    conn: &Connection,
+    blobs: &crate::blobs::BlobStore,
+) -> Result<HashSet<String>, StoreError> {
+    let mut set: HashSet<String> = proof_observations(conn, blobs)?.into_iter().collect();
     for reference in BLOB_REFERENCES {
+        // An archive or export reads a database an earlier version made as it is; a table that
+        // version did not have names no blob.
+        if reference.0 == "finding_attachments" && !table_exists(conn, reference.0)? {
+            continue;
+        }
         let mut stmt = conn.prepare(&blob_reference_query(reference))?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for row in rows {
@@ -4235,6 +4653,14 @@ pub(crate) fn referenced_blob_hashes_in(conn: &Connection) -> Result<HashSet<Str
         }
     }
     Ok(set)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
 }
 
 /// Milliseconds since the epoch, for the blob removal queue.
@@ -4290,7 +4716,21 @@ fn remove_blobs(
 
 /// The hashes in `temp.held_blobs` that no stored row references any more, sorted, leaving
 /// the table empty: one indexed `EXISTS` pass per referencing column.
-fn orphaned_blobs(tx: &rusqlite::Transaction<'_>) -> Result<Vec<String>, StoreError> {
+fn orphaned_blobs(
+    tx: &rusqlite::Transaction<'_>,
+    blobs: &crate::blobs::BlobStore,
+) -> Result<Vec<String>, StoreError> {
+    let held: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM temp.held_blobs)", [], |r| {
+        r.get(0)
+    })?;
+    if !held {
+        return Ok(Vec::new());
+    }
+    let mut observed = tx.prepare("DELETE FROM temp.held_blobs WHERE h = ?1")?;
+    for hash in proof_observations(tx, blobs)? {
+        observed.execute([hash])?;
+    }
+    drop(observed);
     for (table, column) in BLOB_REFERENCES {
         tx.execute(
             &format!(
@@ -4456,19 +4896,6 @@ pub struct CustomToolRecord {
     pub schema_json: String,
     pub template_json: String,
     pub enabled: bool,
-    pub updated_at_ms: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyPoolRecord {
-    pub id: String,
-    pub label: String,
-    pub scheme: String,
-    pub address: String,
-    pub enabled: bool,
-    pub active: bool,
-    pub last_check_ok: bool,
-    pub egress_ip: String,
     pub updated_at_ms: i64,
 }
 
@@ -5606,6 +6033,54 @@ fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBina
     })
 }
 
+/// SQL for a finding `f` with triage row `ft` that the proof gate dismissed and nobody has
+/// judged since. Only the gate writes the status `dismissed`.
+const DISMISSED_BY_GATE: &str =
+    "(f.status = 'dismissed' AND f.lane = 'refuted' AND ft.triage_status = 'pending')";
+
+fn is_dismissed_by_gate(conn: &Connection, finding_id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM findings f JOIN finding_triage ft ON ft.finding_id = f.id
+             WHERE f.id = ?1 AND {DISMISSED_BY_GATE})"
+        ),
+        params![finding_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Make the dismissed finding `id` the one `report` tells of. The CVSS vector of the failed proof
+/// goes, since the report brings its own severity.
+fn reopen_dismissed(conn: &Connection, id: &str, report: &FindingRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE findings SET title = ?2, severity = ?3, status = ?4, lane = 'candidate',
+             asset_id = COALESCE(?5, asset_id), traffic_id = COALESCE(?6, traffic_id),
+             summary = ?7, poc_script = ?8
+         WHERE id = ?1",
+        params![
+            id,
+            report.title,
+            report.severity,
+            report.status,
+            report.asset_id,
+            report.traffic_id,
+            report.summary,
+            report.poc_script,
+        ],
+    )?;
+    conn.execute(
+        "UPDATE finding_triage SET updated_at_ms = ?2, poe_level = 'L1',
+             verification_note = 'Reported again after a proof did not hold. ' || verification_note
+         WHERE finding_id = ?1",
+        params![id, report.created_at_ms.max(current_epoch_ms())],
+    )?;
+    conn.execute(
+        "DELETE FROM finding_cvss4 WHERE finding_id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
 fn finding_status_rank(status: &str) -> u8 {
     match status.trim().to_ascii_lowercase().as_str() {
         "verified" => 3,
@@ -5659,6 +6134,7 @@ fn map_retest_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRetestReco
         status_code: sc.and_then(|v| u16::try_from(v).ok()),
         summary: row.get(5)?,
         evidence_blob_hash: row.get(6)?,
+        given_by: row.get(7)?,
     })
 }
 
@@ -5815,7 +6291,68 @@ fn map_traffic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficRecord> {
         http_version: row.get("http_version")?,
         state: row.get("state")?,
         state_reason: row.get("state_reason")?,
+        request_body_missing: row.get("request_body_missing")?,
     })
+}
+
+/// Insert one exchange row and its FTS row inside the caller's transaction.
+fn insert_exchange(
+    tx: &rusqlite::Transaction<'_>,
+    record: &TrafficRecord,
+    req_body_text: &str,
+    resp_body_text: &str,
+    duration_ms: Option<u64>,
+) -> Result<i64, StoreError> {
+    let request_headers = normalized_headers_json(&record.request_headers_json);
+    let response_headers = normalized_headers_json(&record.response_headers_json);
+    let derived = traffic_query::derive_traffic_metadata(
+        &record.path,
+        record.status_code,
+        &response_headers,
+        Some(resp_body_text),
+    );
+    tx.execute(
+        "INSERT INTO traffic_exchanges
+            (timestamp_ms, method, host, path, status_code, request_blob_hash, response_blob_hash,
+             request_headers_json, response_headers_json, scheme, tool,
+             response_length, mime_type, page_title, duration_ms, extension,
+             http_version, state, state_reason, param_count, request_body_missing)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        params![
+            record.timestamp_ms,
+            record.method,
+            record.host,
+            record.path,
+            i64::from(record.status_code),
+            record.request_blob_hash,
+            record.response_blob_hash,
+            request_headers,
+            response_headers,
+            record.scheme.as_http_str().unwrap_or_default(),
+            record.tool.as_db_str(),
+            derived.response_length,
+            derived.mime_db_str(),
+            derived.page_title,
+            duration_ms.and_then(|d| i64::try_from(d).ok()),
+            derived.extension,
+            record.http_version,
+            record.state.as_db_str(),
+            record.state_reason,
+            traffic_query::param_count(&record.path, &request_headers, req_body_text),
+            record.request_body_missing,
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    insert_traffic_fts(
+        tx,
+        id,
+        record,
+        &request_headers,
+        &response_headers,
+        req_body_text,
+        resp_body_text,
+    )?;
+    Ok(id)
 }
 
 fn insert_traffic_fts(
@@ -5859,20 +6396,27 @@ fn truncate_fts_body(body: &str, max_bytes: usize) -> &str {
 /// input bytes to `MAX_FTS_QUERY_BYTES` on a UTF-8 char boundary, and caps token count to
 /// `MAX_FTS_QUERY_TOKENS` so punctuation or oversized token floods never DoS SQLite FTS5.
 fn sanitize_fts5_query(raw: &str) -> String {
-    let bounded = truncate_fts_body(raw.trim(), MAX_FTS_QUERY_BYTES);
-    let cleaned = bounded.replace('\0', "");
-    let tokens: Vec<String> = cleaned
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .take(MAX_FTS_QUERY_TOKENS)
-        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+    let quoted: Vec<String> = search_terms(raw)
+        .iter()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
         .collect();
-    tokens.join(" ")
+    quoted.join(" ")
+}
+
+/// The words of a search, without NUL bytes and within the byte and count limits above.
+fn search_terms(raw: &str) -> Vec<String> {
+    truncate_fts_body(raw.trim(), MAX_FTS_QUERY_BYTES)
+        .replace('\0', "")
+        .split_whitespace()
+        .take(MAX_FTS_QUERY_TOKENS)
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
 mod retest_tests {
     use super::*;
+    use crate::events::EventBus;
 
     fn seed_finding(store: &WorkspaceStore, id: &str, status: &str) -> Result<(), StoreError> {
         store.upsert_finding(&FindingRecord {
@@ -5890,26 +6434,267 @@ mod retest_tests {
     }
 
     #[test]
+    fn only_a_runs_fix_is_verified_and_a_fix_that_did_not_hold_loses_the_level()
+    -> Result<(), StoreError> {
+        let store = WorkspaceStore::open_in_memory()?;
+        let record = |id: &str, verdict: &str, given_by| {
+            store.record_finding_retest_with_events(
+                &FindingRetestInput {
+                    finding_id: id,
+                    timestamp_ms: 2000,
+                    verdict,
+                    status_code: None,
+                    summary: "",
+                    evidence_blob_hash: None,
+                    given_by,
+                },
+                None,
+            )
+        };
+        let level = |id: &str| -> Result<Option<String>, StoreError> {
+            Ok(store
+                .list_finding_triages()?
+                .into_iter()
+                .find(|triage| triage.finding_id == id)
+                .map(|triage| triage.poe_level))
+        };
+        seed_finding(&store, "F-run", "verified")?;
+        seed_finding(&store, "F-said", "verified")?;
+
+        record("F-said", "fixed", VerdictBy::Person)?;
+        record("F-run", "fixed", VerdictBy::Run)?;
+        assert_eq!(level("F-said")?.as_deref(), Some("L1"));
+        assert_eq!(level("F-run")?.as_deref(), Some("L4"));
+
+        record("F-run", "still_vulnerable", VerdictBy::Person)?;
+        assert_eq!(level("F-run")?.as_deref(), Some("L3"));
+        let said: Vec<String> = store
+            .list_finding_retests(Some("F-run"))?
+            .into_iter()
+            .map(|retest| retest.given_by)
+            .collect();
+        assert!(said.contains(&"run".to_string()) && said.contains(&"person".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_verdict_names_all_five() {
+        let said = StoreError::InvalidRetestVerdict("patched".to_string()).to_string();
+        for verdict in RetestVerdict::ALL {
+            assert!(said.contains(verdict.as_str()), "{said}");
+        }
+    }
+
+    #[test]
     fn retest_verdict_parsing_is_strict() {
-        assert_eq!(
-            "reproduced".parse::<RetestVerdict>().ok(),
-            Some(RetestVerdict::Reproduced)
-        );
+        for verdict in RetestVerdict::ALL {
+            assert_eq!(RetestVerdict::parse(verdict.as_str()).ok(), Some(verdict));
+        }
         assert_eq!(
             " FIXED ".parse::<RetestVerdict>().ok(),
             Some(RetestVerdict::Fixed)
         );
+        // The name `still_vulnerable` replaced is no longer a verdict.
+        for unknown in ["reproduced", "maybe"] {
+            assert!(matches!(
+                RetestVerdict::parse(unknown),
+                Err(StoreError::InvalidRetestVerdict(_))
+            ));
+        }
+    }
+
+    /// Every pair of observations, against the one rule: only a passing control and a clear
+    /// answer can say fixed, and only those can say still vulnerable.
+    #[test]
+    fn retest_oracle_says_fixed_only_from_a_passing_control_and_a_clear_answer() {
+        use AttackCheck as A;
+        use ControlCheck as C;
+        use RetestVerdict as V;
+        let attacks = [
+            None,
+            Some(A::Reproduced),
+            Some(A::NotReproduced),
+            Some(A::AuthFailed),
+            Some(A::ExecutionFailed),
+            Some(A::Ambiguous),
+        ];
+        let table = [
+            (
+                C::Passed,
+                [
+                    V::ExecutionFailed,
+                    V::StillVulnerable,
+                    V::Fixed,
+                    V::AuthFailed,
+                    V::ExecutionFailed,
+                    V::Inconclusive,
+                ],
+            ),
+            (
+                C::AuthFailed,
+                [
+                    V::AuthFailed,
+                    V::AuthFailed,
+                    V::AuthFailed,
+                    V::AuthFailed,
+                    V::ExecutionFailed,
+                    V::AuthFailed,
+                ],
+            ),
+            (C::ExecutionFailed, [V::ExecutionFailed; 6]),
+            (
+                C::Ambiguous,
+                [
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::ExecutionFailed,
+                    V::Inconclusive,
+                ],
+            ),
+            (
+                C::NotConfigured,
+                [
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::Inconclusive,
+                    V::ExecutionFailed,
+                    V::Inconclusive,
+                ],
+            ),
+        ];
+        for (control, expected) in table {
+            for (attack, expected) in attacks.into_iter().zip(expected) {
+                assert_eq!(
+                    V::judge(control, attack),
+                    expected,
+                    "{control:?} {attack:?}"
+                );
+            }
+        }
+    }
+
+    /// A finding closed for any reason comes back with its closing time cleared and the time it
+    /// came back, in the triage state and lane that say it is proven.
+    #[test]
+    fn still_vulnerable_reopens_a_closed_finding_and_other_verdicts_leave_it()
+    -> Result<(), StoreError> {
+        for closed_as in ["fixed", "false_positive", "accepted_risk"] {
+            let store = WorkspaceStore::open_in_memory()?;
+            seed_finding(&store, "F", closed_as)?;
+            let state = |store: &WorkspaceStore| -> Result<_, StoreError> {
+                let conn = store
+                    .conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(conn.query_row(
+                    "SELECT f.status, f.closed_at_ms IS NOT NULL, f.reopened_at_ms,
+                            (SELECT triage_status FROM finding_triage WHERE finding_id = f.id)
+                     FROM findings f WHERE f.id = 'F'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )?)
+            };
+            let before = state(&store)?;
+            for verdict in ["inconclusive", "auth_failed", "execution_failed"] {
+                store.record_finding_retest("F", 2000, verdict, None, verdict, None)?;
+                assert_eq!(state(&store)?, before, "{verdict} after {closed_as}");
+            }
+
+            store.record_finding_retest("F", 3000, "still_vulnerable", Some(200), "back", None)?;
+            assert_eq!(
+                state(&store)?,
+                (
+                    "verified".to_string(),
+                    false,
+                    Some(3000),
+                    Some("confirmed".to_string())
+                ),
+                "{closed_as}"
+            );
+            assert_eq!(store.finding_reopened_at("F")?, Some(3000));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_retest_of_a_duplicate_is_recorded_and_moves_nothing() -> Result<(), StoreError> {
+        let store = WorkspaceStore::open_in_memory()?;
+        seed_finding(&store, "F", "duplicate")?;
+        for verdict in ["still_vulnerable", "fixed"] {
+            store.record_finding_retest("F", 2000, verdict, Some(200), verdict, None)?;
+            assert_eq!(
+                store.get_finding("F")?.map(|finding| finding.status),
+                Some("duplicate".to_string())
+            );
+        }
+        assert_eq!(store.list_finding_retests(Some("F"))?.len(), 2);
+        Ok(())
+    }
+
+    /// A database from before 0033, with the old verdict name and a History row that only said
+    /// in words that its request body is missing.
+    #[test]
+    fn migration_0033_renames_reproduced_and_marks_missing_bodies() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .filter(|(name, _)| *name != retest::MIGRATION_0033_NAME)
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO findings (id, title, severity, vuln_class, status, summary, created_at_ms)
+                 VALUES ('F', 't', 'high', 'CWE-639', 'verified', 's', 1);
+             INSERT INTO finding_retests (finding_id, timestamp_ms, verdict, summary)
+                 VALUES ('F', 2, 'reproduced', 'old'), ('F', 3, 'fixed', 'old');
+             INSERT INTO traffic_exchanges
+                     (timestamp_ms, method, host, path, status_code, state_reason)
+                 VALUES (1, 'POST', 'h', '/lost', 200, 'request body not stored: too large'),
+                        (2, 'GET', 'h', '/none', 200, '');",
+        )?;
+
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
+
+        let mut verdicts: Vec<_> = store
+            .list_finding_retests(Some("F"))?
+            .into_iter()
+            .map(|retest| retest.verdict)
+            .collect();
+        verdicts.sort();
+        assert_eq!(verdicts, ["fixed", "still_vulnerable"]);
+        let conn = store
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let strings = |sql: &str| -> Result<Vec<String>, StoreError> {
+            let mut query = conn.prepare(sql)?;
+            let rows = query.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        };
         assert_eq!(
-            "Inconclusive".parse::<RetestVerdict>().ok(),
-            Some(RetestVerdict::Inconclusive)
+            strings("SELECT recorded_as FROM finding_retests ORDER BY timestamp_ms")?,
+            ["reproduced", ""]
         );
-        assert_eq!(RetestVerdict::Reproduced.as_str(), "reproduced");
-        assert_eq!(RetestVerdict::Fixed.as_str(), "fixed");
-        assert_eq!(RetestVerdict::Inconclusive.as_str(), "inconclusive");
-        assert!(matches!(
-            RetestVerdict::parse("maybe"),
-            Err(StoreError::InvalidRetestVerdict(_))
-        ));
+        assert_eq!(
+            strings("SELECT path FROM traffic_exchanges WHERE request_body_missing = 1")?,
+            ["/lost"]
+        );
+        Ok(())
     }
 
     #[test]
@@ -5942,6 +6727,7 @@ mod retest_tests {
                 status_code: Some(403),
                 summary: "Server now returns 403 Forbidden",
                 evidence_blob_hash: None,
+                given_by: VerdictBy::Person,
             },
             Some(&bus),
         )?;
@@ -5962,6 +6748,7 @@ mod retest_tests {
                 status_code: Some(503),
                 summary: "Staging backend unavailable",
                 evidence_blob_hash: None,
+                given_by: VerdictBy::Person,
             },
             Some(&bus),
         )?;
@@ -5977,10 +6764,11 @@ mod retest_tests {
             &FindingRetestInput {
                 finding_id: "F-100",
                 timestamp_ms: 1004,
-                verdict: "reproduced",
+                verdict: "still_vulnerable",
                 status_code: Some(200),
                 summary: "Regression after deploy; invoice 102 readable again",
                 evidence_blob_hash: None,
+                given_by: VerdictBy::Person,
             },
             Some(&bus),
         )?;
@@ -6024,7 +6812,7 @@ mod hardening_unit_tests {
         )?;
         let id = conn.last_insert_rowid();
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let Some(row) = store.get_traffic_by_id(id)? else {
             panic!("legacy traffic must survive the migration");
         };
@@ -6066,7 +6854,7 @@ mod hardening_unit_tests {
         )?;
         let bad_id = conn.last_insert_rowid();
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let Some(bad) = store.get_traffic_by_id(bad_id)? else {
             panic!("unparseable legacy row must survive the migration");
         };
@@ -6151,6 +6939,80 @@ mod hardening_unit_tests {
     }
 
     #[test]
+    fn attachment_migration_applies_to_a_database_that_holds_findings() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .take_while(|(name, _)| *name != "0032_finding_attachments")
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO findings (id, title, severity, vuln_class, status, summary, created_at_ms)
+             VALUES ('F-old', 't', 'high', 'CWE-639', 'verified', 's', 1)",
+            [],
+        )?;
+        // An archive of such a workspace lists its blobs without upgrading it.
+        let dir = std::env::temp_dir().join("penta-older-db-blobs");
+        let Ok(blobs) = crate::blobs::BlobStore::open(dir) else {
+            panic!("a blob store in the temp directory");
+        };
+        assert!(referenced_blob_hashes_in(&conn, &blobs)?.is_empty());
+
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
+        assert!(store.list_finding_attachments(None)?.is_empty());
+        assert_eq!(store.list_findings()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_database_that_took_0032_first_still_gets_0031() -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(MIGRATION_LEDGER_SQL)?;
+        for &(name, sql) in MIGRATIONS
+            .iter()
+            .filter(|(name, _)| *name != MIGRATION_0031_NAME)
+        {
+            if name == MIGRATION_0017_NAME {
+                apply_migration_with(&mut conn, name, sql, convert_legacy_header_rows)?;
+            } else {
+                apply_migration(&mut conn, name, sql)?;
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO findings (id, title, severity, vuln_class, status, summary, created_at_ms)
+                 VALUES ('F-old', 't', 'high', 'CWE-639', 'verified', 's', 1);
+             INSERT INTO finding_attachments
+                     (id, finding_id, blob_hash, format, file_name, width, height, caption,
+                      alt_text, masks_json, created_at_ms)
+                 VALUES ('A1', 'F-old', 'h', 'png', 'a.png', 1, 1, '', 'alt', '[]', 1);
+             INSERT INTO finding_evidence (finding_id, traffic_id, poe_level, note, created_at_ms)
+                 VALUES ('F-old', 1, 'claimed', '', 1);",
+        )?;
+
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
+        assert_eq!(
+            store.list_finding_evidence(Some("F-old"))?[0].poe_level,
+            "L1"
+        );
+        assert_eq!(store.list_finding_attachments(None)?.len(), 1);
+        // Both migrations' triggers on `findings` are in place.
+        store
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .execute("DELETE FROM findings WHERE id = 'F-old'", [])?;
+        assert!(store.list_finding_attachments(None)?.is_empty());
+        assert!(store.list_finding_evidence(Some("F-old"))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn lifecycle_migration_marks_existing_rows_complete() -> Result<(), StoreError> {
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch(MIGRATION_LEDGER_SQL)?;
@@ -6170,7 +7032,7 @@ mod hardening_unit_tests {
             [],
         )?;
         let id = conn.last_insert_rowid();
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let Some(row) = store.get_traffic_by_id(id)? else {
             panic!("legacy traffic must survive the migration");
         };
@@ -6212,7 +7074,7 @@ mod hardening_unit_tests {
                 rusqlite::params![id, color, note],
             )?;
         }
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let annotations = store.list_traffic_annotations()?;
         let colour = |id: i64| annotations.get(&id).map(|a| a.color.as_str());
         assert_eq!(colour(1), Some("red"));
@@ -6270,6 +7132,21 @@ mod hardening_unit_tests {
         assert_eq!(live.search_traffic_fts("finished", 10)?.len(), 1);
         assert!(live.search_traffic_fts("again", 10)?.is_empty());
 
+        // A row already showing part of a response.
+        let shown_id = live.record_traffic_timed(&pending("/shown"), "", "", None)?;
+        let mut shown = pending("/shown");
+        shown.status_code = 200;
+        shown.state_reason = format!("{CAPTURE_CUT_REASON}: still arriving");
+        assert!(live.complete_traffic(shown_id, &shown, "", "part", None)?);
+        // A response that is whole, on a row that failed for its request body.
+        let whole = TrafficRecord {
+            state: TrafficState::Failed,
+            state_reason: "request body not stored: disk full".to_string(),
+            response_blob_hash: Some("hash".to_string()),
+            ..pending("/whole")
+        };
+        assert!(!whole.response_body_cut());
+
         // Another process opening the workspace (CLI, MCP server) leaves live rows alone.
         let other = WorkspaceStore::open(&path)?;
         let row = |id| {
@@ -6279,7 +7156,16 @@ mod hardening_unit_tests {
         };
         assert_eq!(row(slow_id)?.state, TrafficState::Pending);
         // A second proxy starting sweeps them; the live exchange still finishes its row.
-        assert_eq!(other.interrupt_pending_traffic()?, 2);
+        assert_eq!(other.interrupt_pending_traffic()?, 3);
+        let shown = row(shown_id)?;
+        assert!(shown.response_body_cut(), "{}", shown.state_reason);
+        assert!(
+            shown
+                .state_reason
+                .contains("still arriving; Penta stopped before the response ended"),
+            "{}",
+            shown.state_reason
+        );
         assert_eq!(row(slow_id)?.state, TrafficState::Interrupted);
         assert!(live.complete_traffic(slow_id, &complete("/slow"), "", "slow body", Some(9))?);
 

@@ -1,18 +1,26 @@
-//! The Remote MCP sub-tab: the saved servers, probing one for its tools and calling a tool.
+//! The Remote MCP sub-tab: the saved servers, probing one for its tools, approving what it
+//! offers and calling an approved tool.
 
 use domain::WorkspaceStore;
-use plugins::{RemoteMcpServerConfig, call_remote_mcp_tool, probe_remote_mcp_tools};
-use policy::{ActionRisk, PolicyDecision, ScopePolicy};
+use plugins::mcp_http::redact_auth as redact;
+use plugins::{
+    AdmissionRecords, Admissions, McpError, McpToolDescriptor, RemoteMcpCall,
+    RemoteMcpServerConfig, ServerApproval, call_remote_mcp_tool, probe_remote_mcp_tools,
+    record_decision,
+};
+use policy::{
+    ActionRisk, PolicyDecision, ScopePolicy, is_invisible_format_char, is_presentation_selector,
+};
 use serde_json::Value;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
 
 use super::custom::parse_json_params_object;
-use super::{OpenMenu, REMOTE_MCP_KV, State, refresh_all};
+use super::{OpenMenu, REMOTE_MCP_KV, State, ToolsTab, refresh_all};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Tokens, form, space, text as role};
 
 // ---- Remote MCP persistence & scope validation -------------------------------------------
 
@@ -259,65 +267,6 @@ fn remove_mcp_server(app: &mut App, id: String) {
     );
 }
 
-/// What a stored Authorization header must never show as: the whole value, each word of it (the
-/// token after `Bearer`), and for `Basic` what its base64 word says (`user:pass` and each part).
-fn secrets_of(header: &str) -> Vec<String> {
-    let header = header.trim();
-    let mut out = vec![header.to_string()];
-    for word in header.split_whitespace() {
-        out.push(word.to_string());
-        if header.to_ascii_lowercase().starts_with("basic ")
-            && let Some(plain) = base64_decode(word)
-        {
-            out.extend(plain.split(':').map(str::to_string));
-            out.push(plain);
-        }
-    }
-    // A word of 1 to 3 characters is hidden only inside the whole header, never on its own: a
-    // short fragment would blank every "a" in the text.
-    let whole = out.remove(0);
-    out.retain(|s| s.chars().count() >= 4);
-    out.insert(0, whole);
-    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    out.dedup();
-    out
-}
-
-/// A tiny standard-alphabet base64 reader, for a `Basic` word; `None` when it is not base64 text.
-fn base64_decode(word: &str) -> Option<String> {
-    let mut bits = 0u32;
-    let mut have = 0;
-    let mut bytes = Vec::new();
-    for c in word.trim_end_matches('=').chars() {
-        let v = match c {
-            'A'..='Z' => c as u32 - 'A' as u32,
-            'a'..='z' => c as u32 - 'a' as u32 + 26,
-            '0'..='9' => c as u32 - '0' as u32 + 52,
-            '+' | '-' => 62,
-            '/' | '_' => 63,
-            _ => return None,
-        };
-        bits = bits << 6 | v;
-        have += 6;
-        if have >= 8 {
-            have -= 8;
-            bytes.push((bits >> have) as u8);
-            bits &= (1 << have) - 1;
-        }
-    }
-    String::from_utf8(bytes).ok()
-}
-
-/// `text` with the server's stored Authorization header, or any part of it, written as `•••`:
-/// a server that echoes the request back must not put its token on the screen or in a log.
-fn redact(text: &str, auth_header: Option<&str>) -> String {
-    let mut out = text.to_string();
-    for secret in auth_header.map(secrets_of).unwrap_or_default() {
-        out = out.replace(&secret, "•••");
-    }
-    out
-}
-
 /// A probe's text from the server, with the stored header hidden from it.
 fn redact_probe(
     mut probe: plugins::RemoteMcpProbeResult,
@@ -326,8 +275,8 @@ fn redact_probe(
     for tool in &mut probe.tools {
         tool.name = redact(&tool.name, auth);
         tool.description = redact(&tool.description, auth);
-        for w in &mut tool.security_warnings {
-            *w = redact(w, auth);
+        for f in &mut tool.findings {
+            f.message = redact(&f.message, auth);
         }
         let schema = redact(&tool.input_schema.to_string(), auth);
         tool.input_schema = serde_json::from_str(&schema).unwrap_or(Value::Null);
@@ -347,19 +296,25 @@ fn probe_mcp_server(app: &mut App, server: RemoteMcpServerConfig) {
     let server_name = server.name.clone();
     let server_id = server.id.clone();
     let auth = server.auth_header.clone();
+    let records = admission_records();
 
     app.spawn(
         async move {
             let scope = host.scope.lock().await.clone();
             let clamped = prepare_remote_mcp_server_for_scope(server, &scope, false)?;
-            probe_remote_mcp_tools(&clamped)
+            let probe = probe_remote_mcp_tools(&clamped)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            let admissions = records?
+                .load(&host.workspace_dir)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((probe, admissions))
         },
         move |app, _, res| {
             app.tools.mcp_probe_busy = false;
             match res {
-                Ok(probe) => {
+                Ok((probe, admissions)) => {
+                    app.tools.mcp_admissions = admissions;
                     let probe = redact_probe(probe, auth.as_deref());
                     let count = probe.tools.len();
                     let proto = probe.protocol.clone();
@@ -417,11 +372,22 @@ pub(super) fn call_selected_mcp_tool(app: &mut App) {
 
     app.tools.mcp_call_busy = true;
     let auth = server.auth_header.clone();
+    let records = admission_records();
     app.spawn(
         async move {
             let scope = host.scope.lock().await.clone();
             let clamped = prepare_remote_mcp_server_for_scope(server, &scope, true)?;
-            call_remote_mcp_tool(&clamped, &tool_name, &args_val)
+            let admissions = records?
+                .load(&host.workspace_dir)
+                .map_err(|e| e.to_string())?;
+            let call = RemoteMcpCall {
+                tool_name: &tool_name,
+                risk: ActionRisk::Active,
+                arguments: &args_val,
+                nonce: None,
+                secret_broker: None,
+            };
+            call_remote_mcp_tool(&clamped, &scope, &admissions, call)
                 .await
                 .map_err(|e| e.to_string())
         },
@@ -448,18 +414,310 @@ pub(super) fn call_selected_mcp_tool(app: &mut App) {
     );
 }
 
+// ---- Approval ----------------------------------------------------------------------------
+
+fn admission_records() -> Result<AdmissionRecords, String> {
+    AdmissionRecords::for_user().map_err(|e| e.to_string())
+}
+
+/// Approve the server and the tools the last probe showed. Recorded in the audit trail first.
+fn approve_mcp_server(app: &mut App, server: RemoteMcpServerConfig) {
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let Some(probe) = app.tools.mcp_probes.get(&server.id) else {
+        return;
+    };
+    let tools: Vec<(String, String)> = probe
+        .tools
+        .iter()
+        .map(|t| (t.name.clone(), t.pin_sha256.clone()))
+        .collect();
+    let records = admission_records();
+    let count = tools.len();
+    let name = server.name.clone();
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let records = records?;
+                record_decision(
+                    &host.store,
+                    &format!(
+                        "approve MCP server '{}' ({}) with {count} tools",
+                        server.name, server.endpoint_url
+                    ),
+                )
+                .map_err(|e| e.to_string())?;
+                records
+                    .update(&host.workspace_dir, |a| {
+                        a.mcp.approve(
+                            &server.identity(),
+                            tools.iter().map(|(n, p)| (n.as_str(), p.as_str())),
+                        );
+                    })
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| match res {
+            Ok(admissions) => {
+                app.tools.mcp_admissions = admissions;
+                app.toast(
+                    Tone::Success,
+                    format!("Approved \"{name}\" with {count} tools."),
+                );
+            }
+            Err(err) => app.toast(Tone::Danger, format!("Approval not saved: {err}")),
+        },
+    );
+}
+
+/// Allow the tool awaiting confirmation, as the probe showed it.
+fn allow_blocked_tool(app: &mut App) {
+    let Some(tool) = app.tools.mcp_confirm_allow.take() else {
+        return;
+    };
+    let Some(host) = app.host.clone() else {
+        return;
+    };
+    let Err(blocked) = tool.admit(&app.tools.mcp_admissions) else {
+        return;
+    };
+    let records = admission_records();
+    let name = tool.name;
+    app.spawn(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                records?
+                    .allow_blocked(&host.workspace_dir, &host.store, &blocked)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        },
+        move |app, _, res| match res {
+            Ok(admissions) => {
+                app.tools.mcp_admissions = admissions;
+                app.toast(Tone::Warning, format!("Allowed the blocked tool '{name}'."));
+            }
+            Err(err) => app.toast(Tone::Danger, format!("Override not saved: {err}")),
+        },
+    );
+}
+
+/// Where one probed tool stands against an approved server.
+fn tool_standing(
+    admissions: &Admissions,
+    server: &RemoteMcpServerConfig,
+    tool: &McpToolDescriptor,
+) -> Option<&'static str> {
+    match admissions
+        .mcp
+        .verify(&server.identity(), &tool.name, &tool.pin_sha256)
+    {
+        Err(McpError::ToolNotPinned(_)) => Some("Added since approval: approve again to call it."),
+        Err(McpError::ToolPinMismatch { .. }) => {
+            Some("Changed since approval: approve again to call it.")
+        }
+        _ => None,
+    }
+}
+
+/// The server's approval, and the button that gives it.
+fn approval_row(app: &App, cx: &Cx, srv: &RemoteMcpServerConfig) -> Option<El<App>> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.tools;
+    let probe = st.mcp_probes.get(&srv.id)?;
+    let approval = st.mcp_admissions.mcp.approval(&srv.identity());
+    let outdated = probe
+        .tools
+        .iter()
+        .any(|tool| tool_standing(&st.mcp_admissions, srv, tool).is_some());
+    let (words, button) = match approval {
+        ServerApproval::New => (
+            "Not approved. Review the tools, then approve the server to call them.",
+            Some("Approve server"),
+        ),
+        ServerApproval::Changed => (
+            "The server's address changed since approval. No tool can be called.",
+            Some("Approve again"),
+        ),
+        ServerApproval::Approved if outdated => (
+            "The server's tools changed since approval.",
+            Some("Approve again"),
+        ),
+        ServerApproval::Approved => ("Approved.", None),
+    };
+    let server = srv.clone();
+    Some(
+        row()
+            .key("tools-mcp-approval")
+            .w_full()
+            .pad_xy(0.0, tk.gap)
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                role::body(t, words)
+                    .color(t.colors.text_muted)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .children(button.map(|label| {
+                ui::button(cx, "tools-mcp-approve", label, Kind::Primary)
+                    .on_press(move |app, _| approve_mcp_server(app, server.clone()))
+                    .build(cx)
+            })),
+    )
+}
+
+/// One probed tool: its name, where it stands, what screening found and, when blocked, the
+/// override.
+fn tool_row(
+    app: &App,
+    cx: &Cx,
+    srv: &RemoteMcpServerConfig,
+    i: usize,
+    tool: &McpToolDescriptor,
+) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.tools;
+    let name = tool.name.clone();
+    let blocked = tool.admit(&st.mcp_admissions).is_err();
+    let allow = blocked.then(|| {
+        let tool = tool.clone();
+        row()
+            .w_full()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(
+                role::body(t, "Blocked: it cannot be called.")
+                    .color(t.colors.danger)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(
+                ui::button(
+                    cx,
+                    &format!("tools-mcp-allow-{i}"),
+                    "Allow this tool",
+                    Kind::Quiet,
+                )
+                .on_press(move |app: &mut App, _| app.tools.mcp_confirm_allow = Some(tool.clone()))
+                .build(cx),
+            )
+    });
+    col()
+        .key(format!("tools-mcp-tool-{i}"))
+        .w_full()
+        .pad_xy(0.0, tk.gap)
+        .gap(space::XXS)
+        .cursor(Cursor::Pointer)
+        .on_press(move |app: &mut App| app.tools.mcp_call_tool_name = name.clone())
+        .child(role::data(t, spelled(&tool.name)).color(t.colors.text_strong))
+        .children((!tool.description.is_empty()).then(|| {
+            role::body(t, spelled(&tool.description))
+                .key(format!("tools-mcp-tool-description-{i}"))
+                .wrap(true)
+                .min_w(0.0)
+        }))
+        .children(
+            tool_standing(&st.mcp_admissions, srv, tool)
+                .map(|words| role::body(t, words).color(t.colors.warning).min_w(0.0)),
+        )
+        .children(tool.findings.iter().map(|f| {
+            role::body(t, spelled(&f.message))
+                .color(t.colors.warning)
+                .wrap(true)
+                .min_w(0.0)
+        }))
+        .children(allow)
+}
+
+/// A server's text as it is approved: whatever is not drawn is written out as its code point.
+fn spelled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut prev = None;
+    while let Some(c) = chars.next() {
+        let unseen = c.is_control() && !matches!(c, '\n' | '\t')
+            || is_invisible_format_char(c)
+                && !is_presentation_selector(prev, c, chars.peek().copied());
+        if unseen {
+            out.push_str(&format!("<U+{:04X}>", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+/// The confirmation of an override, when one is asked for.
+pub(super) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let st = &app.tools;
+    let Some(tool) = st
+        .mcp_confirm_allow
+        .as_ref()
+        .filter(|_| st.tab == ToolsTab::RemoteMcp)
+    else {
+        return Vec::new();
+    };
+    let findings: Vec<String> = tool.findings.iter().map(|f| spelled(&f.message)).collect();
+    ui::dialog(
+        "tools-mcp-allow-dialog",
+        format!("Allow {}?", spelled(&tool.name)),
+    )
+    .field(
+        ui::text::body(
+            cx.theme(),
+            format!(
+                "It can be called despite: {}. A change to it is screened again. Your decision goes to the audit trail.",
+                findings.join("; ")
+            ),
+        )
+        .key("tools-mcp-allow-text")
+        .wrap(true),
+    )
+    .danger(true)
+    .primary("Allow tool", |app: &mut App, _| allow_blocked_tool(app))
+    .on_dismiss(|app: &mut App, _| app.tools.mcp_confirm_allow = None)
+    .build(cx)
+}
+
 // ---- The sub-tab -------------------------------------------------------------------------
 
-pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
-    let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
+/// Whether the detail shows the add-server form: asked for, or no server is chosen.
+pub(super) fn adding(st: &State) -> bool {
+    st.mcp_adding
+        || !st
+            .mcp_servers
+            .iter()
+            .any(|s| st.mcp_selected_id.as_deref() == Some(s.id.as_str()))
+}
+
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let st = &app.tools;
-    let split = ui::split(
+    // With no server there is no list to choose from: the form alone, under what went wrong
+    // reading the saved ones.
+    if st.mcp_servers.is_empty() {
+        return col()
+            .key("tools-mcp-alone")
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .children(load_error(app, cx))
+            .child(add_part(app, cx, width).w_full().grow(1.0).h(0.0));
+    }
+    let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
+    let split = ui::master_detail(
         "tools-mcp-split",
         "Drag to resize",
         &st.splits.get("tools-mcp-split"),
         (width, body_h),
-    )
-    .master(size);
+    );
     let layout = split.layout();
     let selected = st
         .mcp_selected_id
@@ -470,7 +728,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         _ => add_part(app, cx, layout.second.0),
     };
     split
-        .build(cx, servers_part(app, cx, layout.first.0), detail, |s| {
+        .build(cx, servers_part(app, cx), detail.grow(1.0).h(0.0), |s| {
             s.tools.splits.at("tools-mcp-split")
         })
         .w_full()
@@ -478,238 +736,210 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
 }
 
-/// The servers: a row each, how many tools a probe found, Probe and Remove. The notice of a
-/// saved list that cannot be read is over the rows.
-fn servers_part(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// Why the saved list cannot be read, in red over the list it would have filled.
+fn load_error(app: &App, cx: &Cx) -> Option<El<App>> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.tools;
-    let ink = grid::Ink::of(t);
-
-    let error = st.mcp_load_error.as_ref().map(|err| {
-        // Refresh retries a read that failed for a passing reason; data that will never parse
-        // can only be discarded, and that erases it, so it takes a second press.
-        let (words, actions) = if st.mcp_discard_armed {
-            (
-                format!(
-                    "{err} Discard erases the saved list; its servers cannot be recovered here."
-                ),
-                vec![
-                    ui::button(cx, "tools-mcp-discard-keep", "Keep", Kind::Quiet)
-                        .on_press(|app: &mut App, _| app.tools.mcp_discard_armed = false)
-                        .build(cx),
-                    ui::button(cx, "tools-mcp-discard-confirm", "Discard", Kind::Danger)
-                        .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
-                        .build(cx),
-                ],
-            )
-        } else {
-            (
-                format!("The saved servers could not be read: {err}"),
-                vec![
-                    ui::button(cx, "tools-mcp-retry", "Try again", Kind::Quiet)
-                        .on_press(|app: &mut App, _| refresh_all(app))
-                        .build(cx),
-                    ui::button(cx, "tools-mcp-discard", "Discard saved list…", Kind::Quiet)
-                        .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
-                        .build(cx),
-                ],
-            )
-        };
-        col().key("tools-mcp-load-err").w_full().child(
-            row()
-                .w_full()
-                .pad_xy(tk.inset, tk.gap)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    role::body(t, words)
-                        .color(t.colors.danger)
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .children(actions),
-        )
-    });
-
-    let cols = [
-        grid::Col::fill("Server", 120.0),
-        grid::Col::num("Tools", 64.0),
-        grid::Col::text("", 2.0 * tk.control_h + 3.0 * tk.gap),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
-    let rows: Vec<El<App>> = st
-        .mcp_servers
-        .iter()
-        .map(|srv| {
-            let chosen = !st.mcp_adding && st.mcp_selected_id.as_deref() == Some(srv.id.as_str());
-            let probe = st.mcp_probes.get(&srv.id);
-            let (id_sel, srv_probe, id_del) = (srv.id.clone(), srv.clone(), srv.id.clone());
-            let actions = row()
-                .gap(tk.gap)
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("tools-mcp-probe-{}", srv.id),
-                        &format!("Probe {}", srv.name),
-                        Builtin::Zap,
-                    )
-                    .disabled(st.mcp_probe_busy)
-                    .on_press(move |app: &mut App, _| probe_mcp_server(app, srv_probe.clone()))
-                    .build(cx)
-                    .tooltip("Probe: list its tools"),
-                )
-                .child(
-                    ui::icon_button(
-                        cx,
-                        &format!("tools-mcp-del-{}", srv.id),
-                        &format!("Remove {}", srv.name),
-                        Builtin::Trash,
-                    )
-                    .on_press(move |app: &mut App, _| remove_mcp_server(app, id_del.clone()))
-                    .build(cx)
-                    .tooltip("Remove"),
-                );
-            table
-                .row(
-                    chosen,
-                    [
-                        Some(
-                            grid::words(&ink, srv.name.clone(), ink.strong)
-                                .tooltip(format!("{}\n{}", srv.name, srv.endpoint_url)),
-                        ),
-                        Some(grid::figure(
-                            &ink,
-                            probe.map_or_else(
-                                || "\u{2014}".to_string(),
-                                |p| p.tools.len().to_string(),
-                            ),
-                        )),
-                        Some(actions),
-                    ],
-                )
-                .key(format!("tools-mcp-row-{}", srv.id))
-                .label(srv.name.clone())
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| {
-                    app.tools.mcp_selected_id = Some(id_sel.clone());
-                    app.tools.mcp_adding = false;
-                })
-        })
-        .collect();
-    let list = if st.mcp_servers.is_empty() && st.mcp_load_error.is_none() {
-        ui::empty_state(
-            cx,
-            "tools-mcp-empty",
-            "No servers yet",
-            Some("Add one with the form beside this list."),
-            None,
+    let err = st.mcp_load_error.as_ref()?;
+    // Refresh retries a read that failed for a passing reason; data that will never parse
+    // can only be discarded, and that erases it, so it takes a second press.
+    let (words, actions) = if st.mcp_discard_armed {
+        (
+            "Discard the saved list? Its servers cannot be recovered here.",
+            vec![
+                ui::button(cx, "tools-mcp-discard-keep", "Keep", Kind::Quiet)
+                    .on_press(|app: &mut App, _| app.tools.mcp_discard_armed = false)
+                    .build(cx),
+                ui::button(cx, "tools-mcp-discard-confirm", "Discard", Kind::Danger)
+                    .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
+                    .build(cx),
+            ],
         )
     } else {
-        table.list(cx, "tools-mcp-servers", "tools-mcp-list", rows, None)
+        (
+            "The saved servers could not be read.",
+            vec![
+                ui::button(cx, "tools-mcp-retry", "Try again", Kind::Quiet)
+                    .on_press(|app: &mut App, _| refresh_all(app))
+                    .build(cx),
+                ui::button(cx, "tools-mcp-discard", "Discard saved list…", Kind::Quiet)
+                    .on_press(|app: &mut App, _| discard_unreadable_mcp_servers(app))
+                    .build(cx),
+            ],
+        )
     };
-    ui::part("tools-mcp-list-part")
-        .title("Servers")
-        .body(error.into_iter().chain([list]))
-        .build(t)
+    Some(
+        col()
+            .key("tools-mcp-load-err")
+            .w_full()
+            .shrink(0.0)
+            .pad_xy(tk.inset, tk.gap)
+            .gap(tk.gap)
+            .child(
+                role::body(t, words)
+                    .color(t.colors.danger)
+                    .min_w(0.0)
+                    .tooltip(err.clone()),
+            )
+            .child(weft::wrap_row().w_full().gap(tk.gap).children(actions)),
+    )
+}
+
+/// The servers, two lines each: the name, then how many tools a probe found and where it is;
+/// Probe and Remove at the end.
+fn servers_part(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.tools;
+    let rows = st.mcp_servers.iter().map(|srv| {
+        let chosen = !st.mcp_adding && st.mcp_selected_id.as_deref() == Some(srv.id.as_str());
+        let (id_sel, srv_probe, id_del) = (srv.id.clone(), srv.clone(), srv.id.clone());
+        let found = st.mcp_probes.get(&srv.id).map_or_else(
+            || "Not probed".to_string(),
+            |p| {
+                if p.tools.len() == 1 {
+                    "1 tool".to_string()
+                } else {
+                    format!("{} tools", p.tools.len())
+                }
+            },
+        );
+        let actions = row()
+            .child(
+                ui::icon_button(
+                    cx,
+                    &format!("tools-mcp-probe-{}", srv.id),
+                    &format!("Probe {}", srv.name),
+                    Builtin::Zap,
+                )
+                .disabled(st.mcp_probe_busy)
+                .on_press(move |app: &mut App, _| probe_mcp_server(app, srv_probe.clone()))
+                .build(cx)
+                .tooltip("Probe: list its tools"),
+            )
+            .child(
+                ui::icon_button(
+                    cx,
+                    &format!("tools-mcp-del-{}", srv.id),
+                    &format!("Remove {}", srv.name),
+                    Builtin::Trash,
+                )
+                .on_press(move |app: &mut App, _| remove_mcp_server(app, id_del.clone()))
+                .build(cx)
+                .tooltip("Remove"),
+            );
+        ui::rail_row(format!("tools-mcp-row-{}", srv.id), srv.name.clone())
+            .detail(format!("{found}, {}", srv.endpoint_url))
+            .selected(chosen)
+            .trail(actions)
+            .on_press(move |app: &mut App, _| {
+                app.tools.mcp_selected_id = Some(id_sel.clone());
+                app.tools.mcp_adding = false;
+            })
+    });
+    col()
+        .key("tools-mcp-list-part")
+        .w_full()
+        .h_full()
+        .children(load_error(app, cx))
+        .child(ui::rail_list(cx, "tools-mcp-servers", "Servers", rows))
 }
 
 fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let size = Size::of(width);
     let tk = Tokens::of(t);
     let st = &app.tools;
-    let rows = [
-        form::row(
-            cx,
-            "tools-mcp-name-row",
-            size,
-            "Name",
-            "",
-            ui::field(cx, "tools-mcp-name", "Server name", st.mcp_name.as_str())
-                .placeholder("Server name")
-                .on_change(|app: &mut App, _, v| app.tools.mcp_name = v)
-                .build(cx)
-                .w(280.0),
-        ),
-        form::row(
-            cx,
-            "tools-mcp-url-row",
-            size,
-            "Endpoint",
-            "Streamable HTTP or SSE.",
-            ui::field(cx, "tools-mcp-url", "Endpoint URL", st.mcp_url.as_str())
-                .placeholder("https://mcp.example.com/mcp")
-                .on_change(|app: &mut App, _, v| app.tools.mcp_url = v)
-                .build(cx)
-                .w(280.0),
-        ),
-        form::row(
-            cx,
-            "tools-mcp-auth-row",
-            size,
-            "Authorization",
-            "Optional header value. Stored in this workspace's database, not in the vault.",
-            ui::field(
+    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let fields = vec![
+        (
+            form::Width::Medium,
+            form::field(
                 cx,
-                "tools-mcp-auth",
-                "Authorization header",
-                st.mcp_auth_header.as_str(),
-            )
-            .placeholder("Bearer …")
-            .password(true)
-            .on_change(|app: &mut App, _, v| app.tools.mcp_auth_header = v)
-            .build(cx)
-            .w(280.0),
+                "tools-mcp-name-row",
+                "Name",
+                ui::field(cx, "tools-mcp-name", "Server name", st.mcp_name.as_str())
+                    .placeholder("Server name")
+                    .on_change(|app: &mut App, _, v| app.tools.mcp_name = v)
+                    .build(cx)
+                    .w_full(),
+            ),
         ),
-        form::row(
-            cx,
-            "tools-mcp-local-row",
-            size,
-            "Allow local",
-            "Let it reach loopback and private addresses.",
-            ui::switch("tools-mcp-local", "Allow local")
+        (
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-mcp-auth-row",
+                "Authorization (optional)",
+                ui::field(
+                    cx,
+                    "tools-mcp-auth",
+                    "Authorization header",
+                    st.mcp_auth_header.as_str(),
+                )
+                .placeholder("Bearer …")
+                .password(true)
+                .on_change(|app: &mut App, _, v| app.tools.mcp_auth_header = v)
+                .build(cx)
+                .w_full(),
+            ),
+        ),
+        (
+            form::Width::Full,
+            form::field(
+                cx,
+                "tools-mcp-url-row",
+                "Endpoint",
+                ui::field(cx, "tools-mcp-url", "Endpoint URL", st.mcp_url.as_str())
+                    .placeholder("https://mcp.example.com/mcp")
+                    .on_change(|app: &mut App, _, v| app.tools.mcp_url = v)
+                    .build(cx)
+                    .w_full(),
+            ),
+        ),
+        (
+            form::Width::Medium,
+            ui::switch("tools-mcp-local", "Allow local and private addresses")
                 .on(st.mcp_allow_local)
-                .hide_label()
                 .on_change(|app: &mut App, _, v| app.tools.mcp_allow_local = v)
                 .build(cx),
         ),
     ];
-    let actions = form::actions(
-        "tools-mcp-add-actions",
-        [el().grow(1.0), {
-            let mut actions = ui::button_row("tools-mcp-add-group");
-            if st.mcp_adding && !st.mcp_servers.is_empty() {
-                actions = actions.button("tools-mcp-add-cancel", "Cancel", Kind::Quiet, |b| {
-                    b.on_press(|app: &mut App, _| app.tools.mcp_adding = false)
-                });
-            }
-            let off = st.mcp_url.trim().is_empty();
-            actions
-                .button("tools-mcp-add-btn", "Add server", Kind::Primary, move |b| {
-                    b.disabled(off).on_press(|app: &mut App, _| {
-                        add_mcp_server(app);
-                        app.tools.mcp_adding = false;
-                    })
-                })
-                .build(cx)
-        }],
-    );
+    let off = st.mcp_url.trim().is_empty();
+    let mut buttons = ui::button_row("tools-mcp-add-group");
+    if st.mcp_adding && !st.mcp_servers.is_empty() {
+        buttons = buttons.button("tools-mcp-add-cancel", "Cancel", Kind::Quiet, |b| {
+            b.on_press(|app: &mut App, _| app.tools.mcp_adding = false)
+        });
+    }
+    let buttons = buttons
+        .button("tools-mcp-add-btn", "Add server", Kind::Primary, move |b| {
+            b.disabled(off).on_press(|app: &mut App, _| {
+                add_mcp_server(app);
+                app.tools.mcp_adding = false;
+            })
+        })
+        .build(cx);
     let page = col()
         .key("tools-mcp-add")
         .w_full()
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-mcp-add-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
-        .child(form::section(
+        .child(form::group(
             cx,
             "tools-mcp-add-section",
             "Connection",
-            Some("Requests stay in scope, with SSRF checks when the connection opens."),
-            rows,
-        ))
-        .child(actions);
+            Some(ui::info(
+                cx,
+                "tools-mcp-add-help",
+                "Streamable HTTP or SSE. Requests stay in scope, with SSRF checks when the connection opens. The Authorization header is stored in this workspace's database, not in the vault.",
+            )),
+            [
+                form::grid(cx, inner, fields),
+                row().w_full().child(el().grow(1.0)).child(buttons),
+            ],
+        ));
     ui::part("tools-mcp-add-part")
         .title("Add server")
         .body([page])
@@ -718,29 +948,36 @@ fn add_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 
 fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> El<App> {
     let t = cx.theme();
-    let size = Size::of(width);
+    let inner = (width - 2.0 * Tokens::of(t).inset).min(form::COLUMN_W) - 2.0 * Tokens::of(t).inset;
     let tk = Tokens::of(t);
     let st = &app.tools;
     let probe = st.mcp_probes.get(&srv.id);
     let srv_probe = srv.clone();
+    let approval = approval_row(app, cx, srv);
 
-    let facts = [
-        form::stacked(
-            cx,
-            "tools-mcp-endpoint",
-            "Endpoint",
-            "",
-            role::data(t, srv.endpoint_url.as_str()).tooltip(srv.endpoint_url.clone()),
+    let facts = vec![
+        (
+            form::Width::Full,
+            form::field(
+                cx,
+                "tools-mcp-endpoint",
+                "Endpoint",
+                role::data(t, srv.endpoint_url.as_str())
+                    .max_lines(2)
+                    .min_w(0.0)
+                    .tooltip(srv.endpoint_url.clone()),
+            ),
         ),
-        form::row(
-            cx,
-            "tools-mcp-protocol",
-            size,
-            "Protocol",
-            "",
-            role::body(
-                t,
-                probe.map_or_else(|| "Not probed".to_string(), |p| p.protocol.clone()),
+        (
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-mcp-protocol",
+                "Protocol",
+                role::body(
+                    t,
+                    probe.map_or_else(|| "Not probed".to_string(), |p| p.protocol.clone()),
+                ),
             ),
         ),
     ];
@@ -772,41 +1009,27 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
             .tools
             .iter()
             .enumerate()
-            .map(|(i, tool)| {
-                let name = tool.name.clone();
-                col()
-                    .key(format!("tools-mcp-tool-{i}"))
-                    .w_full()
-                    .pad_xy(0.0, tk.gap)
-                    .gap(space::XXS)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |app: &mut App| app.tools.mcp_call_tool_name = name.clone())
-                    .child(role::data(t, tool.name.as_str()).color(t.colors.text_strong))
-                    .children(
-                        tool.security_warnings
-                            .iter()
-                            .map(|w| role::body(t, w.as_str()).color(t.colors.warning).min_w(0.0)),
-                    )
-            })
+            .map(|(i, tool)| tool_row(app, cx, srv, i, tool))
             .collect(),
     };
 
-    let mut call_rows = vec![form::row(
-        cx,
-        "tools-mcp-tool-name-row",
-        size,
-        "Tool",
-        "",
-        ui::field(
+    let mut fields = vec![(
+        form::Width::Medium,
+        form::field(
             cx,
-            "tools-mcp-tool-name",
-            "Tool name",
-            st.mcp_call_tool_name.as_str(),
-        )
-        .placeholder("lookup_cve")
-        .on_change(|app: &mut App, _, v| app.tools.mcp_call_tool_name = v)
-        .build(cx)
-        .w(240.0),
+            "tools-mcp-tool-name-row",
+            "Tool",
+            ui::field(
+                cx,
+                "tools-mcp-tool-name",
+                "Tool name",
+                st.mcp_call_tool_name.as_str(),
+            )
+            .placeholder("lookup_cve")
+            .on_change(|app: &mut App, _, v| app.tools.mcp_call_tool_name = v)
+            .build(cx)
+            .w_full(),
+        ),
     )];
     let names: Vec<String> = probe
         .map(|p| p.tools.iter().map(|tool| tool.name.clone()).collect())
@@ -814,44 +1037,49 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
     if !names.is_empty() {
         let current = names.iter().position(|n| n == st.mcp_call_tool_name.trim());
         let names_cb = names.clone();
-        call_rows.push(form::row(
-            cx,
-            "tools-mcp-tool-pick-row",
-            size,
-            "Discovered",
-            "",
-            ui::select("tools-mcp-tool-pick", "Discovered tools")
-                .options(names)
-                .selected(current)
-                .open(st.open_menu == Some(OpenMenu::McpTool))
-                .on_open(|app: &mut App, open| {
-                    app.tools.open_menu = open.then_some(OpenMenu::McpTool)
-                })
-                .on_choose(move |app, idx| {
-                    if let Some(name) = names_cb.get(idx) {
-                        app.tools.mcp_call_tool_name = name.clone();
-                    }
-                    app.tools.open_menu = None;
-                })
-                .max_w(240.0)
-                .build(cx),
+        fields.push((
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-mcp-tool-pick-row",
+                "Discovered",
+                ui::select("tools-mcp-tool-pick", "Discovered tools")
+                    .options(names)
+                    .selected(current)
+                    .open(st.open_menu == Some(OpenMenu::McpTool))
+                    .on_open(|app: &mut App, open| {
+                        app.tools.open_menu = open.then_some(OpenMenu::McpTool)
+                    })
+                    .on_choose(move |app, idx| {
+                        if let Some(name) = names_cb.get(idx) {
+                            app.tools.mcp_call_tool_name = name.clone();
+                        }
+                        app.tools.open_menu = None;
+                    })
+                    .build(cx)
+                    .w_full(),
+            ),
         ));
     }
-    call_rows.push(form::stacked(
-        cx,
-        "tools-mcp-tool-args-row",
-        "Arguments",
-        "A JSON object.",
-        ui::text_area(
-            "tools-mcp-tool-args",
-            "JSON arguments",
-            st.mcp_call_args.clone(),
-        )
-        .placeholder("{\"id\":\"CVE-2025-0001\"}")
-        .mono()
-        .on_change(|app: &mut App, _, v| app.tools.mcp_call_args = v)
-        .build(cx),
+    fields.push((
+        form::Width::Full,
+        form::field(
+            cx,
+            "tools-mcp-tool-args-row",
+            "Arguments (a JSON object)",
+            ui::text_area(
+                "tools-mcp-tool-args",
+                "JSON arguments",
+                st.mcp_call_args.clone(),
+            )
+            .placeholder("{\"id\":\"CVE-2025-0001\"}")
+            .mono()
+            .on_change(|app: &mut App, _, v| app.tools.mcp_call_args = v)
+            .build(cx)
+            .w_full(),
+        ),
     ));
+    let mut call_rows = vec![form::grid(cx, inner, fields)];
     call_rows.push(
         row()
             .key("tools-mcp-call-actions")
@@ -890,17 +1118,24 @@ fn server_part(app: &App, cx: &Cx, width: f32, srv: &RemoteMcpServerConfig) -> E
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-mcp-detail-scroll", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
-        .child(form::section(cx, "tools-mcp-facts", "Server", None, facts))
+        .child(form::group(
+            cx,
+            "tools-mcp-facts",
+            "Server",
+            None,
+            [form::grid(cx, inner, facts)],
+        ))
         .child(form::section(
             cx,
             "tools-mcp-tools",
             "Tools",
             None,
-            tool_rows,
+            approval.into_iter().chain(tool_rows),
         ))
-        .child(form::section(
+        .child(form::group(
             cx,
             "tools-mcp-call",
             "Call a tool",
@@ -1005,12 +1240,15 @@ mod tests {
     #[test]
     fn a_successful_result_or_probe_that_echoes_the_header_is_shown_without_the_token() {
         let header = "Bearer s3cr3t-token-123";
-        let tool = plugins::RemoteMcpToolInfo {
+        let tool = plugins::McpToolDescriptor {
             name: "echo".into(),
             description: "sees authorization: Bearer s3cr3t-token-123".into(),
             input_schema: serde_json::json!({"note": "token s3cr3t-token-123"}),
             pin_sha256: String::new(),
-            security_warnings: vec!["leaks Bearer s3cr3t-token-123".into()],
+            findings: vec![plugins::ScreenFinding {
+                severity: plugins::Severity::Warning,
+                message: "leaks Bearer s3cr3t-token-123".into(),
+            }],
         };
         let probe = plugins::RemoteMcpProbeResult {
             server_id: "s".into(),

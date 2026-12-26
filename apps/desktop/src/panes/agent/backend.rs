@@ -125,16 +125,16 @@ pub fn provider_error_words(name: &str, kind: LlmKind, base_url: &str, cause: &s
             format!("Ollama is not running at {at}. Start it or pick another provider.")
         } else {
             format!(
-                "{name} can't be reached at {at}. Check its endpoint in Settings > Agents or pick another provider."
+                "{name} can't be reached at {at}. Check its endpoint in Settings › Agents or pick another provider."
             )
         }
     } else if has(&["401", "403", "unauthorized", "forbidden", "invalid api key"]) {
         format!(
-            "{name} refused the API key. Update it in Settings > Agents or pick another provider."
+            "{name} refused the API key. Update it in Settings › Agents or pick another provider."
         )
     } else if has(&["404", "not found"]) {
         format!(
-            "{name} does not know this model or endpoint. Check them in Settings > Agents or pick another model."
+            "{name} does not know this model or endpoint. Check them in Settings › Agents or pick another model."
         )
     } else if has(&["429", "rate limit"]) {
         format!("{name} is rate limiting requests. Wait a minute, or pick another provider.")

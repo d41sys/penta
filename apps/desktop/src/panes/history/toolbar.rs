@@ -1,8 +1,7 @@
-//! The one row above the grid (Open Suite's HTTP history): the search, the count of matching
+//! HTTP history's tools in the island header: the search, the count of matching
 //! exchanges, then Filter (status, methods, MIME, tools, colours, extensions, HTTPQL and the
 //! saved filters in a panel), Table settings (the columns) and "More" (HAR, purges). What
-//! acts on one exchange is in its message menu; Send to Repeater is also in the island's
-//! header.
+//! acts on one exchange is in its message menu; Send to Repeater is also in the header.
 
 use weft::kit::MenuOption;
 use weft::{
@@ -10,21 +9,13 @@ use weft::{
 };
 
 use super::actions::{self as a, set_filter};
-use super::{Log, Open, Panel, Paused, grid};
+use super::{Log, Open, Panel, Paused, grid, import};
 use crate::App;
-use ui::{self, Item, Kind, Tokens};
+use ui::{self, Kind, Size, Tokens};
 
 const HTTPQL_EXAMPLE: &str =
     "method == \"POST\" and status >= 500 and resp.body matches /exception/i";
-const SEARCH_PLACEHOLDER: &str = "Search URL, headers and bodies";
-/// The placeholder in a field too narrow for the whole one.
-const SEARCH_SHORT: &str = "Search";
 const PURGE_PLACEHOLDER: &str = "Host to purge (e.g. 127.0.0.1:3000)";
-/// The search field's least width.
-const SEARCH_MIN_W: f32 = 120.0;
-const SEARCH_NARROWEST_W: f32 = 56.0;
-/// The least search width that holds its short placeholder.
-const SEARCH_SHORT_MIN_W: f32 = 112.0;
 /// The Filter panel's width.
 pub(super) const FILTER_W: f32 = 640.0;
 /// The HTTPQL reference's width.
@@ -75,56 +66,7 @@ pub(super) fn set_panel(s: &mut App, log: Log, panel: Panel, on: bool) {
         (log.of_mut(s).panel == Panel::Filter).then(|| log.of_mut(s).filter.clone());
 }
 
-/// The search field, `w` wide, the long placeholder where it fits; Escape clears it.
-fn search_field(app: &App, cx: &Cx, log: Log, w: f32, wide: bool) -> El<App> {
-    row()
-        .w(w)
-        .on_key(move |s: &mut App, ev| {
-            if ev.key == "Escape" && !log.of_mut(s).filter.search.is_empty() {
-                set_filter(s, log, |f| f.search.clear());
-                return true;
-            }
-            false
-        })
-        .child(
-            ui::field(
-                cx,
-                &log.key("search"),
-                "Search traffic text",
-                log.of(app).filter.search.clone(),
-            )
-            .placeholder(if wide {
-                SEARCH_PLACEHOLDER
-            } else if w >= SEARCH_SHORT_MIN_W {
-                SEARCH_SHORT
-            } else {
-                ""
-            })
-            .leading_icon(Builtin::Search)
-            .clearable(true)
-            .on_change(move |s: &mut App, _, v| set_filter(s, log, |f| f.search = v))
-            .build(cx)
-            .w_full(),
-        )
-}
-
-/// How many exchanges match, and its width.
-fn count(app: &App, cx: &Cx, log: Log) -> (El<App>, f32, String) {
-    let t = cx.theme();
-    let total = log.of(app).total;
-    let words = ui::count_label(
-        usize::try_from(total).unwrap_or(usize::MAX),
-        "exchange",
-        "exchanges",
-    );
-    let w = ui::data_w(Tokens::of(t).text.label.size, &words);
-    let el = ui::text::figure(t, words.clone())
-        .key(log.key("count"))
-        .color(t.colors.text_muted);
-    (el, w, words)
-}
-
-/// The "More" entries: export HAR and the purges. Copy as code and the rest of what acts on
+/// The "More" entries: HAR export, the import of a file, and the purges. Copy as code and the rest of what acts on
 /// one exchange are in the message menu.
 fn more_entries(app: &App, log: Log) -> Vec<MenuOption<App>> {
     let total = log.of(app).total > 0;
@@ -133,6 +75,10 @@ fn more_entries(app: &App, log: Log) -> Vec<MenuOption<App>> {
             .icon(Builtin::Download)
             .disabled(!total)
             .on_press(move |s: &mut App, _| a::export_har(s, log)),
+        MenuOption::new("Import HAR or Burp XML…")
+            .icon(Builtin::Plus)
+            .disabled(app.host.is_none() || log.of(app).importing)
+            .on_press(move |_: &mut App, act: &mut Act| import::choose(act, log)),
     ];
     if log == Log::Logger {
         entries.push(
@@ -158,8 +104,8 @@ fn more_entries(app: &App, log: Log) -> Vec<MenuOption<App>> {
 }
 
 /// The Logger's Live switch: new traffic appears as it is stored, or the table is frozen and
-/// counts what is stored meanwhile.
-fn live_item(app: &App, cx: &Cx, log: Log) -> (Item<App>, f32) {
+/// counts what is stored meanwhile. With its width.
+fn live_switch(app: &App, cx: &Cx, log: Log) -> (El<App>, f32) {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let paused = log.of(app).paused;
@@ -196,68 +142,93 @@ fn live_item(app: &App, cx: &Cx, log: Log) -> (Item<App>, f32) {
                 }),
         )
         .tooltip(tip);
-    let item = Item::new(switch, w).fold(
-        1,
-        MenuOption::new("Live tail")
-            .checked(paused.is_none())
-            .on_press(move |s: &mut App, _| super::toggle_live(s, log)),
-    );
-    (item, w)
+    (switch, w)
 }
 
-/// The row: search, the count, Filter, Table settings, More.
-pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The island header's tools: Live (the Logger's), search, the count of matching exchanges,
+/// Filter, Table settings, Send to Repeater and More (HAR, purges).
+pub(super) fn header_tools(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App> {
     let h = log.of(app);
-    let width = app.pane_width(cx, log.pane());
-    let room = width - 2.0 * tk.inset;
-    let (count, count_w, count_words) = count(app, cx, log);
-    // The search takes what the ends leave, up to the width of its long placeholder.
-    let live = (log == Log::Logger).then(|| live_item(app, cx, log));
-    let live_w = live.as_ref().map_or(0.0, |(_, w)| w + tk.gap);
-    let buttons_w = 3.0 * (tk.control_h + tk.gap);
-    let ends_w = count_w + live_w + buttons_w + tk.gap;
-    let wanted = control_w(t, SEARCH_PLACEHOLDER, true) + tk.gap;
-    // The count and Live fold into More before the search gives up its least width; in an
-    // island too narrow for even that, the search takes what the buttons leave.
-    let least_w = SEARCH_MIN_W.min(room - buttons_w).max(SEARCH_NARROWEST_W);
-    let search_w = (room - ends_w).clamp(least_w, wanted.max(least_w));
-    let filter_open = h.panel == Panel::Filter;
-    let columns_open = h.panel == Panel::Columns;
-    let filter = filter_open.then(|| super::filter_panel::build(app, cx, log));
-    let columns = columns_open.then(|| columns_panel(app, cx, log));
-    let mut bar = ui::toolbar(&log.key("search-row"), width)
-        .start(Item::new(
-            search_field(app, cx, log, search_w, search_w >= wanted),
-            search_w,
-        ))
-        .end(Item::new(count, count_w).fold_info(0, count_words))
+    let filtering = !h.filter.describe().is_empty()
+        || !h.filter.expression.is_empty()
+        || !h.filter.search.is_empty();
+    let mut out = ui::header_tools(&log.key("search-row"));
+    if log == Log::Logger {
+        let (switch, w) = live_switch(app, cx, log);
+        out = out.control(switch, w);
+    }
+    let filter = (h.panel == Panel::Filter).then(|| super::filter_panel::build(app, cx, log));
+    let columns = (h.panel == Panel::Columns).then(|| columns_panel(app, cx, log));
+    // An empty log keeps only what says how it will be read; with rows, or a filter that
+    // hides them all, the search, the count and Send to Repeater join.
+    let some = !h.rows.is_empty() || filtering || h.unread > 0;
+    if some {
+        let total = usize::try_from(h.total).unwrap_or(usize::MAX);
+        let mut count = ui::count_label(total, "exchange", "exchanges");
+        if h.unread > 0 {
+            count.push_str(" · ");
+            count.push_str(&app.format("history.unread", &[("count", &h.unread)]));
+        }
+        out = out
+            .search(
+                &log.key("search"),
+                "Search traffic",
+                &h.filter.search,
+                move |s: &mut App, v| set_filter(s, log, |f| f.search = v),
+            )
+            .count(count);
+    }
+    out = out
         .filter(
-            cx,
             &log.key("chip-filter"),
-            h.filter.describe().len() + usize::from(!h.filter.expression.is_empty()),
+            (h.filter.describe().len() + usize::from(!h.filter.expression.is_empty()))
+                .saturating_sub(usize::from(!h.filter.search.is_empty())),
             move |s, on| set_panel(s, log, Panel::Filter, on),
             filter,
         )
         .table_settings(
-            cx,
             &log.key("chip-columns"),
             move |s, on| set_panel(s, log, Panel::Columns, on),
             columns,
         );
-    if let Some((live, _)) = live {
-        bar = bar.start(live);
+    if some {
+        let none = h.selected().is_none();
+        let send = move |s: &mut App, act: &mut Act| {
+            let selected = log.of(s).selected();
+            a::send_to_repeater(s, act, log, selected);
+        };
+        // A narrow header keeps it in More (and the row menu).
+        if Size::of(app.pane_width(cx, log.pane())) == Size::Compact {
+            out = out.more(
+                MenuOption::new("Send to Repeater")
+                    .icon(Builtin::Send)
+                    .disabled(none)
+                    .on_press(send),
+            );
+        } else {
+            out = out.tool(
+                &log.key("to-repeater"),
+                "Send to Repeater",
+                Builtin::Send,
+                none,
+                send,
+            );
+        }
     }
     for e in more_entries(app, log) {
-        bar = bar.more(e);
+        out = out.more(e);
     }
+    out
+}
+
+/// What opens under the header: the report of an import and the purge question.
+pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let mut out = col()
         .key(log.key("toolbar"))
         .w_full()
         .shrink(0.0)
-        .child(bar.build(app, cx));
-    if h.panel == Panel::Purge {
+        .children(import::report_dialog(app, cx, log));
+    if log.of(app).panel == Panel::Purge {
         out = out.child(purge_panel(app, cx, log));
     }
     out
@@ -507,7 +478,10 @@ fn purge_panel(app: &App, cx: &Cx, log: Log) -> El<App> {
     .child(
         ui::text::body(
             t,
-            "Deletes every recorded exchange of the host. It cannot be undone.",
+            format!(
+                "Deletes every recorded exchange of the host. It cannot be undone. {}",
+                cx.text("settings.backups.purge_note")
+            ),
         )
         .color(t.colors.text_muted),
     )
@@ -603,11 +577,12 @@ pub fn overlays(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
     if log.of(app).confirm_delete.len() > 1 {
         let n = log.of(app).confirm_delete.len();
         out.extend(
-            ui::dialog(log.key("delete-confirm"), format!("Delete {n} items?"))
+            ui::dialog(log.key("delete-confirm"), format!("Delete {n} exchanges?"))
                 .field(ui::text::body(
                     cx.theme(),
                     format!(
-                        "This deletes {n} recorded exchanges from this workspace. It cannot be undone."
+                        "This deletes {n} recorded exchanges from this workspace. It cannot be undone. {}",
+                        cx.text("settings.backups.keep_note")
                     ),
                 ))
                 .primary("Delete", move |s: &mut App, _| {
@@ -625,8 +600,9 @@ pub fn overlays(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
                 .field(ui::text::body(
                     cx.theme(),
                     format!(
-                        "This deletes all {} recorded exchanges of this workspace. It cannot be undone.",
-                        log.of(app).total
+                        "This deletes all {} recorded exchanges of this workspace. It cannot be undone. {}",
+                        log.of(app).total,
+                        cx.text("settings.backups.purge_note")
                     ),
                 ))
                 .primary("Purge All", move |s: &mut App, _| {

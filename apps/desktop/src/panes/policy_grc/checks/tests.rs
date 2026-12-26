@@ -256,3 +256,34 @@ fn failed_drift_input_drops_the_snapshot_the_board_report_reads() {
     assert!(st.drift_error.is_some());
     assert!(st.tprm_report.is_some());
 }
+
+#[test]
+fn attestation_exports_go_through_safe_mode() -> Result<(), Box<dyn std::error::Error>> {
+    let secret = "Zq7Lm2Xa4Kp9";
+    let mut input: RetestAttestationInput =
+        serde_json::from_str(&sample_attestation_input_json(true))?;
+    input.scope_summary = format!("Set-Cookie: sid={secret}");
+    let checked = engine::safe_input(&serde_json::to_string(&input)?, "Invalid")?;
+    let att = build_retest_attestation(&checked)?;
+    for out in [
+        render_retest_attestation_markdown(&att)?,
+        render_retest_attestation_html(&att)?,
+    ] {
+        assert!(!out.contains(secret), "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn scorecard_inputs_of_the_board_report_go_through_safe_mode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let secret = "Zq7Lm2Xa4Kp9";
+    let mut input: MaturityScorecardInput = serde_json::from_str(&sample_maturity_input_json())?;
+    input.organization = format!("Set-Cookie: sid={secret}");
+    let run = compute_compliance("", "", &serde_json::to_string(&input)?);
+    let mut st = Checks::default();
+    assert_eq!(st.apply_compliance(run), 0);
+    let card = st.maturity_scorecard.ok_or("no scorecard")?;
+    assert!(!format!("{card:?}").contains(secret), "{card:?}");
+    Ok(())
+}

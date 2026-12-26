@@ -356,8 +356,8 @@ fn all_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn std::er
     }
     assert_eq!(
         loaded_ids.len(),
-        36,
-        "expected all 36 shipped plugins to validate"
+        35,
+        "expected all 35 shipped plugins to validate"
     );
     for required in [
         "kraftwerk",
@@ -366,7 +366,6 @@ fn all_shipped_example_plugins_load_and_validate() -> Result<(), Box<dyn std::er
         "playwright",
         "promptfoo",
         "garak",
-        "pyrit",
         "inspect-ai",
         "frida",
         "ghidra",

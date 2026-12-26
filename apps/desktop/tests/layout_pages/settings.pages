@@ -18,6 +18,26 @@ settle
 press settings-nav-proxy
 tick 100
 settle
+== proxy-upstream
+scroll settings-scroll 900
+tick 100
+settle
+== proxy-rule
+press settings-upstream-rule-1-edit
+tick 300
+settle
+== proxy-certificate
+key Escape
+tick 300
+press settings-upstream-cert-add
+tick 300
+settle
+== proxy-end
+key Escape
+tick 300
+scroll-to-end settings-scroll
+tick 100
+settle
 == scope
 press settings-nav-scope
 tick 100

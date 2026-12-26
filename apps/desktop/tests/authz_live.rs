@@ -55,17 +55,9 @@ fn record(
         .unwrap();
 }
 
-/// One test of this file at a time. On the CI runner the three apps running at once all stalled
-/// about 600 s in the batch (idle, a DNS lookup in flight) and then passed; one at a time they
-/// take 4 s together. Locally both ways pass in seconds. The cause is not found yet.
-static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// The lab, and a workspace holding the two requests Alice made, in scope. The test runs alone
-/// while it holds the second value.
+/// The lab, and a workspace holding the two requests Alice made, in scope. The lab
+/// serves while the second value is held.
 fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::PathBuf) {
-    let alone = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let lab = runtime
         .block_on(lab::start_practice_lab(0))
@@ -78,10 +70,12 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
     store
         .set_kv(
             "desktop_scope",
-            r#"{"allow":[],"deny":[],"allow_loopback_lab":true,"rules":[]}"#,
+            r#"{"allow":["127.0.0.1"],"deny":[],"allow_loopback_lab":true,"rules":[]}"#,
             T0,
         )
         .unwrap();
+    // Only the lab is in scope: the seeded history also holds requests to `.example` hosts, and
+    // a run would replay those too, each one a DNS lookup that takes seconds on a CI runner.
     // The lab is on this machine: replays are not paced (Balanced allows 10 a second, and the
     // wide check sends 400).
     store.set_kv("noise_profile", "off", T0).unwrap();
@@ -104,20 +98,32 @@ fn prepare(name: &str) -> (tokio::runtime::Runtime, impl Sized, u16, std::path::
         r#"{"flag":"PENTA{jwt_alg_none_verified}","role":"admin"}"#,
     );
     drop((store, blobs));
-    (runtime, (lab, alone), port, folder)
+    (runtime, lab, port, folder)
+}
+
+/// The node keyed `key` in a tree dump.
+fn find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+        return Some(v);
+    }
+    v.get("children")?
+        .as_array()?
+        .iter()
+        .find_map(|c| find(c, key))
+}
+
+/// Whether `node` or anything under it shows exactly `words`.
+fn says(node: &serde_json::Value, words: &str) -> bool {
+    match node {
+        serde_json::Value::String(s) => s == words,
+        serde_json::Value::Array(items) => items.iter().any(|item| says(item, words)),
+        serde_json::Value::Object(map) => map.values().any(|value| says(value, words)),
+        _ => false,
+    }
 }
 
 /// The box `(x, y, w, h)` of the element with `key` in a tree the script wrote (`tree <file>`).
 fn bounds(folder: &std::path::Path, tree: &str, key: &str) -> (f64, f64, f64, f64) {
-    fn find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-        if v.get("key").and_then(|k| k.as_str()) == Some(key) {
-            return Some(v);
-        }
-        v.get("children")?
-            .as_array()?
-            .iter()
-            .find_map(|c| find(c, key))
-    }
     let raw = std::fs::read_to_string(folder.join(tree)).unwrap();
     let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let node = find(&json, key).unwrap_or_else(|| panic!("{key} is in {tree}"));
@@ -144,7 +150,8 @@ fn two_identities_one_bypassed_and_one_enforced() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Each replay went out with its own identity's token and is in History.
+    // Each replay went out with its own identity's token (the lab's answer shows which) and is
+    // in History with the handle of that token, not the token.
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     let replays: Vec<TrafficRecord> = store
         .list_traffic(500)
@@ -152,35 +159,98 @@ fn two_identities_one_bypassed_and_one_enforced() {
         .into_iter()
         .filter(|r| r.tool != TrafficTool::Proxy && r.host == format!("127.0.0.1:{port}"))
         .collect();
-    let sent = |path: &str, token: &str| {
-        replays.iter().filter(|r| r.path == path).any(|r| {
-            HeaderList::from_json(&r.request_headers_json)
-                .unwrap()
-                .get_joined("authorization")
-                .as_deref()
-                == Some(token)
-        })
+    let token_of = |r: &TrafficRecord| {
+        HeaderList::from_json(&r.request_headers_json)
+            .unwrap()
+            .get_joined("authorization")
     };
-    for (path, token, status) in [
-        ("/api/invoices/101", "Bearer demo-token-bob", 200),
-        ("/api/invoices/101", "Bearer revoked", 401),
-        ("/api/admin/flag", "Bearer demo-token-bob", 401),
-        ("/api/admin/flag", "Bearer revoked", 401),
-    ] {
-        assert!(sent(path, token), "{path} was replayed with {token}");
-        let got = replays
+    let answered = |path: &str, status: u16| {
+        replays
             .iter()
-            .find(|r| {
-                r.path == path
-                    && HeaderList::from_json(&r.request_headers_json)
-                        .unwrap()
-                        .get_joined("authorization")
-                        .as_deref()
-                        == Some(token)
-            })
-            .unwrap();
-        assert_eq!(got.status_code, status, "{path} as {token}");
+            .find(|r| r.path == path && r.status_code == status)
+            .and_then(token_of)
+            .unwrap_or_else(|| panic!("a replay of {path} answered {status}"))
+    };
+    // The lab lets Bob at the invoice and refuses Mallory, so the answers name the handles.
+    let bob = answered("/api/invoices/101", 200);
+    let mallory = answered("/api/invoices/101", 401);
+    assert_ne!(bob, mallory);
+    for token in [bob, mallory] {
+        assert!(token.starts_with("{{vault:identity/"), "{token}");
+        assert!(
+            replays.iter().any(|r| r.path == "/api/admin/flag"
+                && r.status_code == 401
+                && token_of(r).as_deref() == Some(&token)),
+            "the admin flag refused {token}"
+        );
     }
+    drop(runtime);
+}
+
+/// An identity whose token has run out is not sent, and its cells say so.
+#[test]
+fn an_expired_identity_reads_as_expired_in_the_matrix() {
+    let (runtime, _lab, _port, folder) = prepare("authz_expired");
+    let file = folder.join("expired.weft");
+    // `{"alg":"none"}` over `{"exp":1}`.
+    std::fs::write(
+        &file,
+        "size 1280 800\na11y on\nsettle\nkey k cmd\ntick 100\nsettle\ntype Authorization\n\
+         tick 100\nkey Enter\ntick 200\nsettle\npress authz-add-identity\n\
+         focus authz-id-0-name:input\ntype Contractor\nfocus authz-id-0-token:input\n\
+         type Bearer eyJhbGciOiJub25lIn0.eyJleHAiOjF9.\npress authz-save-settings\ntick 200\n\
+         settle\npress authz-run-batch\ntick 1000\nsettle\npress authz-tab:0\ntick 200\n\
+         settle\nexpect authz-cell-0-0-words text = Expired\n\
+         press authz-cell-0-0\ntick 300\nsettle\n\
+         expect authz-chosen w > 100\n",
+    )
+    .unwrap();
+    let out = app(&folder)
+        .args(["--script"])
+        .arg(&file)
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "expired.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(runtime);
+}
+
+/// A workspace saved with live checks on says so in the status bar as soon as it opens, without
+/// the pane, and Stop there switches them off for good.
+#[test]
+fn live_checks_show_in_the_status_bar_and_stop_there() {
+    let (runtime, _lab, _port, folder) = prepare("authz_status");
+    let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    store
+        .set_kv("authz_settings", r#"{"live":true}"#, T0)
+        .unwrap();
+    drop(store);
+    let file = folder.join("status.weft");
+    std::fs::write(
+        &file,
+        "size 1280 800\na11y on\nsettle\nexpect-missing shell-island-authz\n\
+         expect shell-footer-authz w > 40\npress shell-footer-authz-stop\ntick 200\nsettle\n\
+         expect-missing shell-footer-authz\n",
+    )
+    .unwrap();
+    let out = app(&folder)
+        .args(["--script"])
+        .arg(&file)
+        .output()
+        .expect("the app starts");
+    assert!(
+        out.status.success(),
+        "status.weft failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = WorkspaceStore::open(&layout.db_file).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&store.get_kv("authz_settings").unwrap().unwrap()).unwrap();
+    assert_eq!(saved["live"], false);
     drop(runtime);
 }
 
@@ -225,7 +295,8 @@ fn the_tenth_identity_column_can_be_scrolled_to_and_chosen() {
          scroll authz-matrix-rows -100000\ntick 200\nsettle\n\
          press authz-cell-5-9\ntick 300\nsettle\n\
          expect authz-chosen w > 100\n\
-         expect authz-request-t2 text = Authorization: Bearer t9\n"
+         tree {dir}/chosen.json\n\
+         expect authz-request-t2 text contains Authorization: {{{{vault:identity/\n"
     ));
     let file = folder.join("wide.weft");
     std::fs::write(&file, script).unwrap();
@@ -239,6 +310,12 @@ fn the_tenth_identity_column_can_be_scrolled_to_and_chosen() {
         "wide.weft failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // The strip under the matrix names the identity of the chosen cell: the tenth.
+    let raw = std::fs::read_to_string(folder.join("chosen.json")).unwrap();
+    let chosen: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let strip = find(&chosen, "authz-chosen").expect("the chosen cell's strip");
+    assert!(says(strip, "User 9"), "{strip:#}");
 
     // At rest the tenth identity is beyond the scroll area, the first inside it.
     let cols = bounds(&folder, "rest.json", "authz-matrix-cols");
@@ -307,7 +384,7 @@ fn with_one_identity_the_url_column_takes_the_free_width() {
 
     // The request takes all that the identity column leaves: its right edge meets that column,
     // and the column ends at the table's right edge.
-    let request = bounds(&folder, "one.json", "authz-matrix-row-5");
+    let request = bounds(&folder, "one.json", "authz-matrix-row-0");
     let head = bounds(&folder, "one.json", "authz-head-0");
     let table = bounds(&folder, "one.json", "authz-matrix-table");
     assert!(same(request.0 + request.2, head.0), "{request:?} {head:?}");

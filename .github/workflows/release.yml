@@ -43,14 +43,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release CLI binary
         run: cargo build --release --locked -p cli
+      # Every archive carries Penta's licence and those of the fonts built into its binary.
+      - name: Gather licence files
+        shell: bash
+        run: |
+          mkdir -p dist/licenses
+          cp LICENSE dist/licenses/LICENSE
+          cp crates/domain/fonts/OFL.txt dist/licenses/Noto-OFL.txt
       - name: Package CLI (Unix tar.gz)
         if: matrix.archive_format == 'tar.gz'
         env:
           ARCHIVE_NAME: ${{ matrix.archive }}
           BIN_NAME: ${{ matrix.bin }}
         run: |
-          mkdir -p dist
-          tar -czf "dist/${ARCHIVE_NAME}" -C target/release "${BIN_NAME}"
+          tar -czf "dist/${ARCHIVE_NAME}" -C target/release "${BIN_NAME}" -C "${PWD}/dist" licenses
       - name: Package CLI (Windows zip)
         if: matrix.archive_format == 'zip'
         shell: pwsh
@@ -58,8 +64,7 @@ jobs:
           ARCHIVE_NAME: ${{ matrix.archive }}
           BIN_NAME: ${{ matrix.bin }}
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Force -Path "target\release\$env:BIN_NAME" -DestinationPath "dist\$env:ARCHIVE_NAME"
+          Compress-Archive -Force -Path "target\release\$env:BIN_NAME", "dist\licenses" -DestinationPath "dist\$env:ARCHIVE_NAME"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
@@ -101,6 +106,14 @@ jobs:
       - name: Build release desktop binary
         run: cargo build --release --locked -p penta
 
+      - name: Gather licence files
+        shell: bash
+        run: |
+          mkdir -p dist/licenses
+          cp LICENSE dist/licenses/LICENSE
+          cp crates/domain/fonts/OFL.txt dist/licenses/Noto-OFL.txt
+          cp apps/desktop/licenses/Inter-OFL.txt dist/licenses/Inter-OFL.txt
+
       - name: Stage macOS tarball, .app bundle, optional Apple codesign, and .dmg
         if: matrix.platform == 'macos'
         env:
@@ -116,12 +129,13 @@ jobs:
             VERSION="0.1.0"
           fi
 
-          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C target/release penta
+          tar -czf dist/penta-desktop-macos-arm64.tar.gz -C target/release penta -C "${PWD}/dist" licenses
 
           APP_DIR="dist/dmg-root/Penta.app"
           mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
           cp target/release/penta "${APP_DIR}/Contents/MacOS/penta"
           chmod 0755 "${APP_DIR}/Contents/MacOS/penta"
+          cp -R dist/licenses "${APP_DIR}/Contents/Resources/licenses"
 
           cat > "${APP_DIR}/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
@@ -207,11 +221,13 @@ jobs:
             VERSION="0.1.0"
           fi
 
-          tar -czf dist/penta-desktop-linux-x86_64.tar.gz -C target/release penta
+          tar -czf dist/penta-desktop-linux-x86_64.tar.gz -C target/release penta -C "${PWD}/dist" licenses
 
           DEB_ROOT="dist/deb-root"
           mkdir -p "${DEB_ROOT}/DEBIAN" "${DEB_ROOT}/usr/bin" "${DEB_ROOT}/usr/share/applications"
           install -m 0755 target/release/penta "${DEB_ROOT}/usr/bin/penta"
+          install -d "${DEB_ROOT}/usr/share/doc/penta-desktop"
+          install -m 0644 dist/licenses/* "${DEB_ROOT}/usr/share/doc/penta-desktop/"
 
           cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
           Package: penta-desktop
@@ -262,7 +278,7 @@ jobs:
             Write-Host "WINDOWS_CERT_BASE64 not set; packaging unsigned Windows desktop binary."
           }
 
-          Compress-Archive -Force -Path $binPath -DestinationPath "dist\penta-desktop-windows-x86_64.zip"
+          Compress-Archive -Force -Path $binPath, "dist\licenses" -DestinationPath "dist\penta-desktop-windows-x86_64.zip"
 
       - uses: actions/upload-artifact@v7
         with:

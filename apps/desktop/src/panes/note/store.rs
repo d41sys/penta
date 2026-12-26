@@ -3,6 +3,7 @@
 //! workspace note with nothing to move); every other note is `notes/<id>.md`, and
 //! `notes/index.json` lists them with their titles and what each is attached to.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,11 @@ impl Meta {
     pub(super) fn path(&self) -> String {
         path_of(&self.id)
     }
+
+    /// When the note was made, read back from its id ([`fresh_id`]).
+    pub(super) fn made_ms(&self) -> Option<i64> {
+        i64::from_str_radix(self.id.strip_prefix('n')?, 16).ok()
+    }
 }
 
 pub(super) fn path_of(id: &str) -> String {
@@ -74,6 +80,14 @@ pub(super) fn fresh_id(taken: &[Meta], now_ms: u64) -> String {
 pub(super) struct Loaded {
     pub(super) index: Vec<Meta>,
     pub(super) texts: Vec<(String, Option<String>)>,
+    /// When each file was last written, Unix milliseconds, by path.
+    pub(super) dates: HashMap<String, i64>,
+}
+
+fn modified_ms(path: &Path) -> Option<i64> {
+    let at = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
+    let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
 }
 
 pub(super) fn load_all(workspace: &Path) -> Result<Loaded, String> {
@@ -91,7 +105,16 @@ pub(super) fn load_all(workspace: &Path) -> Result<Loaded, String> {
         let text = read_confined_workspace_file(workspace, &path)?;
         texts.push((path, text));
     }
-    Ok(Loaded { index, texts })
+    let dates = texts
+        .iter()
+        .filter(|(_, text)| text.is_some())
+        .filter_map(|(path, _)| Some((path.clone(), modified_ms(&workspace.join(path))?)))
+        .collect();
+    Ok(Loaded {
+        index,
+        texts,
+        dates,
+    })
 }
 
 pub(super) fn save_index(workspace: &Path, index: &[Meta]) -> Result<(), String> {

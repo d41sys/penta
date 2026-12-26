@@ -9,6 +9,7 @@ description = "Zero-bloat JIT plugin host: plugin.yaml, SHA-256 verification, MC
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+ed25519-dalek.workspace = true
 flate2.workspace = true
 hex.workspace = true
 mlua.workspace = true
@@ -28,9 +29,12 @@ thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 zip.workspace = true
+os = { path = "../os" }
 
 [dev-dependencies]
+proptest.workspace = true
 protect = { path = "../protect", default-features = false }
+os = { path = "../os", features = ["test-home"] }
 
 [lints]
 workspace = true

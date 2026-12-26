@@ -35,6 +35,25 @@ pub struct WorkspaceManifest {
     pub scope: WorkspaceScopeConfig,
     #[serde(default)]
     pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "WorkspaceStorageConfig::is_unbounded")]
+    pub storage: WorkspaceStorageConfig,
+}
+
+/// Bounds on what the workspace keeps on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStorageConfig {
+    /// Most bytes all stored bodies and proofs may take; unbounded when absent. A write that
+    /// would pass it fails, and nothing already stored is removed. Each process counts what it
+    /// writes itself: a helper (`penta mcp serve`, which an agent session starts) does not see
+    /// the app's writes made since its count, so the limit can be overshot while one runs.
+    #[serde(default)]
+    pub max_blob_bytes: Option<u64>,
+}
+
+impl WorkspaceStorageConfig {
+    fn is_unbounded(&self) -> bool {
+        self.max_blob_bytes.is_none()
+    }
 }
 
 /// Portable engagement folder layout (`penta.yaml`, `workspace.sqlite`, `blobs/`, `findings/`, `plugins/`, `notes.md`).
@@ -103,6 +122,7 @@ pub fn init_workspace_with_passive_lock(
                 passive_only_lock,
             },
             plugins: Vec::new(),
+            storage: WorkspaceStorageConfig::default(),
         };
         let yaml = serde_yaml_ng::to_string(&manifest).map_err(io::Error::other)?;
         fs::write(&layout.config_file, yaml)?;

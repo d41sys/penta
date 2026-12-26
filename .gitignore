@@ -8,6 +8,9 @@ Thumbs.db
 .idea/
 .vscode/
 
+# Python
+__pycache__/
+
 # Local docs & plans (kept locally, not tracked in git)
 docs/
 

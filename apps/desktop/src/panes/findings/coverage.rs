@@ -1,14 +1,13 @@
-//! Coverage: what was tested and found clean, a form to record it over the ledger.
+//! Coverage: what was tested and found clean, a grouped form to record it over the ledger.
 
 use agent::CANONICAL_COVERAGE_OUTCOMES;
 use weft::kit::Tone;
-use weft::{Align, Cx, El, col, row};
+use weft::{Cx, El, col, row};
 
 use super::model::validate_coverage_entry;
 use super::{OpenMenu, issues_placeholder, outcome_label, reload};
 use crate::App;
-use crate::panes::Pane;
-use ui::{self, Kind, Size, Tokens, grid, space};
+use ui::{self, Kind, Tokens, grid, space};
 
 pub(super) fn add_coverage(app: &mut App) {
     let Some(host) = app.host.clone() else {
@@ -21,11 +20,7 @@ pub(super) fn add_coverage(app: &mut App) {
         app.findings.cov_risk.clone(),
         &app.findings.cov_outcome,
         String::new(),
-        if app.findings.cov_reason.trim().is_empty() {
-            "Verified manually".to_string()
-        } else {
-            app.findings.cov_reason.clone()
-        },
+        app.findings.cov_reason.clone(),
     ) {
         Ok(rec) => rec,
         Err(err) => {
@@ -69,7 +64,7 @@ fn coverage_tone(outcome: &str) -> Tone {
     }
 }
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let f = &app.findings;
@@ -83,11 +78,11 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         "Tested surface",
         f.cov_surface.clone(),
     )
-    .placeholder("Tested surface")
+    .placeholder("e.g. GET /api/invoices/{id}")
     .on_change(|app: &mut App, _, v| app.findings.cov_surface = v)
     .build(cx);
     let risk = ui::field(cx, "findings-cov-risk", "Risk area", f.cov_risk.clone())
-        .placeholder("Risk area")
+        .placeholder("e.g. Authorization (IDOR)")
         .on_change(|app: &mut App, _, v| app.findings.cov_risk = v)
         .build(cx);
     let outcome_idx = CANONICAL_COVERAGE_OUTCOMES
@@ -113,74 +108,61 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .on_submit(|app: &mut App, _| add_coverage(app))
         .build(cx);
     let record = ui::button(cx, "findings-cov-record", "Record", Kind::Primary)
-        .disabled(f.cov_surface.trim().is_empty())
+        .disabled(f.cov_surface.trim().is_empty() || f.cov_reason.trim().is_empty())
         .on_press(|app: &mut App, _| add_coverage(app))
         .build(cx);
 
-    let form = if size == Size::Wide {
-        row()
-            .key("findings-cov-form")
-            .w_full()
-            .shrink(0.0)
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(surface.min_w(0.0).grow(2.0))
-            .child(risk.w(184.0).shrink(0.0))
-            .child(outcome)
-            .child(reason.min_w(0.0).grow(1.0))
-            .child(record)
-    } else {
-        col()
-            .key("findings-cov-form")
-            .w_full()
-            .shrink(0.0)
-            .gap(space::SM)
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(surface.min_w(0.0).grow(2.0))
-                    .child(risk.min_w(0.0).grow(1.0)),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::SM)
-                    .align(Align::Center)
-                    .child(outcome)
-                    .child(reason.min_w(0.0).grow(1.0))
-                    .child(record),
-            )
-    };
-
-    // The form keeps exactly its height: the divider only names the two parts.
-    let lines = if size == Size::Wide { 1.0 } else { 2.0 };
-    let form_h = tk.control_h
-        + 2.0 * space::XS
-        + 2.0 * tk.block
-        + lines * tk.control_h
-        + (lines - 1.0) * space::SM;
-    let body_h = app.below_toolbar(cx, Pane::Findings) + tk.control_h + 2.0 * space::SM;
-    let split = ui::split(
-        "findings-cov-split",
-        "Resize the form and the ledger",
-        &f.cov_split,
-        (width, body_h),
-    )
-    .axis(ui::Axis::Vertical)
-    .initial_px(form_h)
-    .min(form_h, 120.0);
-    let form_part = ui::part("findings-cov-form-region")
-        .title("Record coverage")
-        .body([col().w_full().pad_xy(tk.inset, tk.block).child(form)])
-        .build(t);
-    let ledger = ledger(app, cx, width);
+    let inner = (width.min(ui::form::COLUMN_W) - 2.0 * tk.inset - 2.0 * space::LG).max(0.0);
+    let grid = ui::form::grid(
+        cx,
+        inner,
+        vec![
+            (
+                ui::form::Width::Medium,
+                ui::form::field(cx, "findings-cov-surface-field", "Tested surface", surface),
+            ),
+            (
+                ui::form::Width::Medium,
+                ui::form::field(cx, "findings-cov-risk-field", "Risk area", risk),
+            ),
+            (
+                ui::form::Width::Medium,
+                ui::form::field(cx, "findings-cov-outcome-field", "Outcome", outcome),
+            ),
+            (
+                ui::form::Width::Full,
+                ui::form::field(cx, "findings-cov-reason-field", "Note", reason),
+            ),
+        ],
+    );
+    let body = col()
+        .w_full()
+        .gap(tk.block)
+        .child(grid)
+        .child(row().w_full().child(weft::el().grow(1.0)).child(record));
+    let form = ui::form::group(
+        cx,
+        "findings-cov-form",
+        "Record coverage",
+        Some(ui::info(
+            cx,
+            "findings-cov-help",
+            "What you tested and found clean stays visible in the report, so untested gaps do too.",
+        )),
+        [body],
+    );
     col()
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(split.build(cx, form_part, ledger, |s| &mut s.findings.cov_split))
+        .child(
+            col()
+                .w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, tk.block)
+                .child(ui::form::column("findings-cov-column", form)),
+        )
+        .child(ledger(app, cx, width).w_full().grow(1.0).h(0.0))
 }
 
 /// The ledger part: a row per recorded surface.
@@ -200,9 +182,7 @@ fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
             cx,
             "findings-cov-empty",
             "Nothing recorded yet",
-            Some(
-                "Record what you tested and found clean, so untested gaps stay visible in the report.",
-            ),
+            Some("Record a surface you tested above."),
             None,
         )
     } else {
@@ -212,6 +192,12 @@ fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
             .coverage
             .iter()
             .map(|c| {
+                // An imported row without a reason tells what the tool reported.
+                let note = if c.reason.trim().is_empty() {
+                    &c.evidence
+                } else {
+                    &c.reason
+                };
                 table
                     .row(
                         false,
@@ -226,7 +212,7 @@ fn ledger(app: &App, cx: &Cx, width: f32) -> El<App> {
                                     .tooltip(c.surface.clone()),
                             ),
                             Some(grid::words(&ink, c.risk_area.clone(), ink.body)),
-                            Some(grid::words(&ink, c.reason.clone(), ink.body)),
+                            Some(grid::words(&ink, note.clone(), ink.body)),
                             Some(grid::figure(&ink, ui::utc_stamp(c.updated_at_ms))),
                         ],
                     )

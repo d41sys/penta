@@ -37,6 +37,8 @@ pub enum Surface {
     Raised,
     /// The window behind the islands.
     Page,
+    /// The list column of a master and detail.
+    Rail,
 }
 
 impl Surface {
@@ -52,6 +54,7 @@ impl Surface {
             Surface::Well => over(color::well(t), canvas),
             Surface::Raised => t.colors.raised,
             Surface::Page => t.colors.page,
+            Surface::Rail => color::rail(t),
         }
     }
 }

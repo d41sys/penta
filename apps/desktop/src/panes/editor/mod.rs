@@ -38,7 +38,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use weft::kit::{Banner, MenuOption, Tone};
+use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, ImageFit, Picture, col};
 
 use crate::App;
@@ -553,7 +553,7 @@ fn table(
     let table = form::section(cx, &key, &format!("{title} ({count})"), None, [table]);
     Some(match refused {
         Some((_, why)) => {
-            table.child(Banner::callout(format!("{key}-refused"), Tone::Danger, why).build(cx))
+            table.child(form::error(cx.theme(), &format!("{key}-refused"), why).w_full())
         }
         None => table,
     })
@@ -833,19 +833,17 @@ pub fn render_view(cx: &Cx, key: &str, rendered: &Rendered) -> El<App> {
                         .grow(1.0)
                         .h(0.0),
                 ),
-        Rendered::PictureMissing => ui::empty_state(
+        Rendered::PictureMissing => ui::empty_words(
             cx,
             key,
             "The picture is not stored here",
-            Some("Only the text of this response was kept. Open the exchange in History, or Open response in browser, to see the picture."),
-            None,
+            "Only the text of this response was kept. Open the exchange in History, or Open response in browser, to see the picture.",
         ),
-        Rendered::Outline(text, _) if text.is_empty() => ui::empty_state(
+        Rendered::Outline(text, _) if text.is_empty() => ui::empty_words(
             cx,
             key,
             "The page has no visible content",
-            Some("Raw shows its markup."),
-            None,
+            "Raw shows its markup.",
         ),
         Rendered::Outline(text, version) => {
             col()
@@ -864,12 +862,11 @@ pub fn render_view(cx: &Cx, key: &str, rendered: &Rendered) -> El<App> {
                 )
                 .child(ui::code_view(format!("{key}-outline"), text.clone(), *version).build(cx))
         }
-        Rendered::None => ui::empty_state(
+        Rendered::None => ui::empty_words(
             cx,
             key,
             "No render for this response",
-            Some("Pictures and HTML pages render here; Raw shows everything else."),
-            None,
+            "Pictures and HTML pages render here; Raw shows everything else.",
         ),
     }
 }

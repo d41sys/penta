@@ -427,13 +427,13 @@ async fn fake_tool_runs_end_to_end_with_declared_env_and_ingestable_outputs() ->
 
     // A missing vault secret stops the run; undeclared secrets are never passed.
     assert!(matches!(
-        resolve_plugin_env(&manifest, &BTreeMap::new()),
+        resolve_plugin_env(&manifest, "scan", &BTreeMap::new()),
         Err(RunnerError::MissingSecret(_))
     ));
     let mut secrets = BTreeMap::new();
     secrets.insert("FAKE_TOKEN".to_string(), "s3cret-value".to_string());
     secrets.insert("OTHER_SECRET".to_string(), "never".to_string());
-    let env = resolve_plugin_env(&manifest, &secrets)?;
+    let env = resolve_plugin_env(&manifest, "scan", &secrets)?;
     assert_eq!(env.keys().collect::<Vec<_>>(), ["FAKE_MODE", "FAKE_TOKEN"]);
 
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -596,7 +596,16 @@ fn bare_skill_repositories_get_a_synthesised_manifest_and_install() -> TestResul
     assert_eq!(manifest.runtime.tier, 3);
     let skill = manifest.runtime.skill.as_ref().ok_or("no skill")?;
     assert_eq!(skill.dir, "skills/security-audit");
-    let dir = installer::finalize_install(&ws, &incoming, &manifest, false)?;
+    let dir = installer::finalize_install(
+        &ws,
+        &incoming,
+        &manifest,
+        false,
+        plugins::ProvenanceCheck {
+            trust: &plugins::TrustRoots::default(),
+            unsigned: plugins::Unsigned::Allow,
+        },
+    )?;
     assert_eq!(dir, ws.join("plugins/security-audit"));
     assert!(dir.join("src/skills/security-audit/SKILL.md").is_file());
     let installed = installer::list_installed_plugins(&ws);
@@ -640,5 +649,223 @@ fn a_repository_without_manifest_or_skill_is_refused() -> TestResult {
     installer::discard_incoming(&ws, &incoming);
     assert!(!incoming.dir.exists());
     let _ = std::fs::remove_dir_all(&ws);
+    Ok(())
+}
+
+const JSON_RUNTIME: &str = r#"
+runtime:
+  tier: 3
+  network: proxy_required
+  filesystem: workspace_ro
+  host:
+    command: ["{{plugin_dir}}/fake-tool"]
+actions:
+  - name: send
+    description: Send to an endpoint.
+    risk: passive
+    args_template: ["--json", "{\"uri\": \"{{url}}\"}"]
+    params:
+      url: { type: string, required: true, scope_checked: true }
+"#;
+
+#[test]
+fn a_value_written_into_a_json_option_cannot_carry_a_quote_or_backslash() -> TestResult {
+    let m = parse(&tier3(JSON_RUNTIME))?;
+    let render = |u: &str| {
+        render_action_argv(
+            &m,
+            "send",
+            &values(&[("url", ParamValue::Text(u.into()))]),
+            &BTreeMap::new(),
+            &policy(),
+            false,
+        )
+    };
+    assert_eq!(
+        render("https://app.test/v1")?,
+        ["--json", "{\"uri\": \"https://app.test/v1\"}"]
+    );
+    // The guard follows the quote, wherever the template puts it.
+    let mut embedded = parse(&tier3(JSON_RUNTIME))?;
+    for action in &mut embedded.actions {
+        for tpl in &mut action.args_template {
+            *tpl = tpl.replacen('{', "--cfg= {", 1);
+        }
+    }
+    assert!(matches!(
+        render_action_argv(
+            &embedded,
+            "send",
+            &values(&[(
+                "url",
+                ParamValue::Text("https://app.test/\", \"x\": \"1".into())
+            )]),
+            &BTreeMap::new(),
+            &policy(),
+            false,
+        ),
+        Err(RunnerError::Invalid(_))
+    ));
+    for evil in [
+        "https://app.test/\", \"extra\": \"1",
+        "https://app.test/\\u0022",
+    ] {
+        assert!(
+            matches!(render(evil), Err(RunnerError::Invalid(_))),
+            "accepted {evil}"
+        );
+    }
+    Ok(())
+}
+
+const SETUP_RUNTIME: &str = r#"
+runtime:
+  tier: 3
+  network: proxy_required
+  filesystem: workspace_ro
+  host:
+    command: ["{{plugin_dir}}/fake-tool"]
+    cwd: run
+source:
+  git: https://example.com/tool.git
+  commit: 0123456789abcdef0123456789abcdef01234567
+env:
+  API_KEY:
+    from: vault
+    required: true
+  BUILD_VERSION:
+    from: literal
+    value: "1.0"
+actions:
+  - name: install
+    description: Install the tool's packages.
+    risk: passive
+    setup: true
+    args_template: ["{{backend}}"]
+    params:
+      backend: { type: enum, values: [splunk, loki], required: true }
+  - name: scan
+    description: Scan.
+    risk: passive
+    args_template: ["--go"]
+"#;
+
+/// A setup step writes to the source folder and downloads directly, so no secret may reach it.
+/// Every other action keeps to its run folder and the proxy.
+#[cfg(unix)]
+#[test]
+fn a_setup_step_runs_in_the_source_folder_without_the_vault() -> TestResult {
+    let ws = temp_workspace("setup")?;
+    install_fake_tool(&ws)?;
+    let dir = ws.join("plugins/fake");
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(dir.join("plugin.yaml"), tier3(SETUP_RUNTIME))?;
+    let m = PluginManifest::load_from_dir(&dir)?.0;
+    let dirs = RunDirs::prepare(&ws, &m, "setup-1")?;
+
+    let backend = values(&[("backend", ParamValue::Text("splunk".into()))]);
+    let setup = plan_host_action(&m, "install", &backend, &dirs, &policy(), true)?;
+    assert_eq!(setup.network, "direct");
+    assert_eq!(setup.cwd, dir.join("src"));
+    assert!(!setup.proxy_enforced);
+    assert!(setup.read_denied.contains(&ws), "{:?}", setup.read_denied);
+    assert_eq!(setup.env_names, ["BUILD_VERSION"]);
+    let scan = plan_host_action(&m, "scan", &BTreeMap::new(), &dirs, &policy(), true)?;
+    assert_eq!(scan.network, "proxy_required");
+    assert_eq!(scan.cwd, dirs.run_dir);
+    assert!(scan.read_allowed.contains(&ws));
+    // Neither the agent nor an MCP client may start one.
+    let refused = plugins::actions::start_action(plugins::actions::ActionRequest {
+        caller: "test",
+        workspace: &ws,
+        manifest: &m,
+        action: "install",
+        args: None,
+        policy: &policy(),
+        proxy_url: None,
+        docker: None,
+    });
+    assert!(refused.err().is_some_and(|e| e.contains("setup step")));
+
+    let secrets = BTreeMap::from([("API_KEY".to_string(), "k".to_string())]);
+    let env = resolve_plugin_env(&m, "install", &secrets)?;
+    assert_eq!(env.keys().collect::<Vec<_>>(), ["BUILD_VERSION"]);
+    let env = resolve_plugin_env(&m, "scan", &secrets)?;
+    assert_eq!(env.keys().collect::<Vec<_>>(), ["API_KEY", "BUILD_VERSION"]);
+    std::fs::remove_dir_all(&ws)?;
+    Ok(())
+}
+
+#[test]
+fn a_setup_step_takes_only_fixed_choices_and_needs_a_source() {
+    assert!(parse(&tier3(SETUP_RUNTIME)).is_ok());
+    let free_text = SETUP_RUNTIME.replace("type: enum, values: [splunk, loki]", "type: string");
+    assert!(parse(&tier3(&free_text)).is_err());
+    let no_source = SETUP_RUNTIME.replace(
+        "source:\n  git: https://example.com/tool.git\n  commit: 0123456789abcdef0123456789abcdef01234567\n",
+        "",
+    );
+    assert_ne!(no_source, SETUP_RUNTIME);
+    assert!(parse(&tier3(&no_source)).is_err());
+    // Two actions of one name would mix the parameters of one with the network of the other.
+    let twice = SETUP_RUNTIME.replace("name: scan", "name: install");
+    assert!(parse(&tier3(&twice)).is_err());
+}
+
+const PROXIED_BINARY: &str = r#"
+runtime:
+  tier: 1
+  network: proxy_required
+  filesystem: workspace_ro
+  binary:
+    entrypoint: fake
+actions:
+  - name: probe
+    description: Probe a URL.
+    risk: passive
+    args_template: ["-proxy={{proxy_url}}", "-u", "{{url}}"]
+    params:
+      url: { type: string, required: true, scope_checked: true }
+"#;
+
+/// Go tools skip HTTP_PROXY for a loopback target, so a manifest names the proxy itself.
+#[test]
+fn only_a_proxied_tier_one_plugin_may_name_the_proxy() -> TestResult {
+    let m = parse(&tier3(PROXIED_BINARY))?;
+    let vals = values(&[("url", ParamValue::Text("https://app.test/".into()))]);
+    // The proxy's own address is not in the scope, and must not need to be.
+    let args = plugins::render_tier1_argv(
+        &m,
+        "probe",
+        &vals,
+        Some("http://127.0.0.1:8788"),
+        &policy(),
+        true,
+    )?;
+    assert_eq!(
+        args,
+        ["-proxy=http://127.0.0.1:8788", "-u", "https://app.test/"]
+    );
+    assert!(plugins::render_tier1_argv(&m, "probe", &vals, None, &policy(), true).is_err());
+    // httpx and nuclei read a comma as a second target, which no scope check saw.
+    let two = values(&[(
+        "url",
+        ParamValue::Text("https://app.test/,https://victim.example".into()),
+    )]);
+    let proxy = Some("http://127.0.0.1:8788");
+    assert!(matches!(
+        plugins::render_tier1_argv(&m, "probe", &two, proxy, &policy(), true),
+        Err(RunnerError::Invalid(_))
+    ));
+
+    let offline = PROXIED_BINARY.replace("network: proxy_required", "network: none");
+    assert!(parse(&tier3(&offline)).is_err());
+    let as_param = PROXIED_BINARY.replace("      url:", "      proxy_url:");
+    assert!(parse(&tier3(&as_param)).is_err());
+    let host = PROXIED_BINARY.replace("tier: 1", "tier: 3").replace(
+        "binary:\n    entrypoint: fake",
+        "host:\n    command: [\"fake\"]",
+    );
+    assert!(parse(&tier3(&host)).is_err());
     Ok(())
 }

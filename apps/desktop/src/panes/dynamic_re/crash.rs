@@ -11,7 +11,7 @@ use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Item, Kind, Tokens, form, grid, part};
+use ui::{self, FadeScroll, Kind, Tokens, form, grid, part};
 
 /// The most crashes kept; the oldest leaves when a new one comes.
 const MAX_CRASHES: usize = 200;
@@ -102,8 +102,7 @@ pub(super) fn parse(app: &mut App) {
                     );
                 }
                 Err(why) => {
-                    st.error = Some(why.clone());
-                    app.toast(Tone::Danger, format!("Crash parse error: {why}"));
+                    st.error = Some(why);
                 }
             }
         },
@@ -171,15 +170,18 @@ fn promote(app: &mut App) {
                     );
                 }
                 Err(why) => {
-                    st.error = Some(why.clone());
-                    app.toast(Tone::Danger, format!("Promote to finding failed: {why}"));
+                    st.error = Some(why);
                 }
             }
         },
     );
 }
 
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.dynamic_re.crash;
     let example = ui::select("dynamic-re-crash-example", "Load an example trace")
         .options(EXAMPLE_LABELS)
@@ -194,17 +196,16 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
                 st.error = None;
             }
         })
+        .max_w(240.0)
+        .chrome()
         .build(cx);
-    let w = ui::control_w(cx.theme(), "Parse", true);
-    let run = ui::button(cx, "dynamic-re-crash-parse", "Parse", Kind::Primary)
-        .icon(Builtin::Play)
-        .disabled(st.working)
-        .on_press(|s: &mut App, _| parse(s))
-        .build(cx);
-    ui::toolbar("dynamic-re-toolbar", pane_w)
-        .start(Item::new(example, 280.0))
-        .end(Item::new(run, w))
-        .build(app, cx)
+    tools.control(example, 240.0).primary(
+        "dynamic-re-crash-parse",
+        "Parse",
+        Some(Builtin::Play),
+        st.working,
+        |s, _| parse(s),
+    )
 }
 
 const LIST_COLS: [grid::Col<'static>; 4] = [
@@ -217,7 +218,7 @@ const LIST_COLS: [grid::Col<'static>; 4] = [
 const FRAME_COLS: [grid::Col<'static>; 3] = [
     grid::Col::num("#", 48.0),
     grid::Col::fill("Function", 140.0),
-    grid::Col::text("Location", 200.0).drops(1),
+    grid::Col::fill("Location", 200.0).drops(1),
 ];
 
 fn trace_part(app: &App, cx: &Cx) -> El<App> {
@@ -262,12 +263,20 @@ fn trace_part(app: &App, cx: &Cx) -> El<App> {
         );
     }
     body = body.child(
-        ui::text_area("dynamic-re-crash-input", "Crash trace", st.input.clone())
-            .placeholder("Paste an ASan, UBSan, Frida, GDB or lldb crash trace…")
-            .mono()
-            .fill()
-            .on_change(|s: &mut App, _, v| s.dynamic_re.crash.set_input(v))
-            .build(cx),
+        // Inset, so the editor's edge is seen.
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .pad_xy(tk.inset, tk.gap)
+            .child(
+                ui::text_area("dynamic-re-crash-input", "Crash trace", st.input.clone())
+                    .placeholder("Paste an ASan, UBSan, Frida, GDB or lldb crash trace…")
+                    .mono()
+                    .fill()
+                    .on_change(|s: &mut App, _, v| s.dynamic_re.crash.set_input(v))
+                    .build(cx),
+            ),
     );
     part("dynamic-re-crash-left")
         .title("Trace")

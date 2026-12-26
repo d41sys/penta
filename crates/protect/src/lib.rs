@@ -26,17 +26,20 @@ pub mod audit;
 pub mod honeytokens;
 pub mod keychain;
 pub mod kms;
+mod mask;
+pub mod model_visible;
 pub mod pam;
 pub mod pki;
 pub mod privacy_lineage;
 pub mod scanner;
+pub mod screenshot;
 pub mod sweeper;
 pub mod topology;
 pub mod vault;
 
 pub use agent_vault::{
-    AgentVaultBroker, AgentVaultError, InjectedHttpRequest, McpBrokerDecision, ResponseRedactor,
-    extract_vault_handles,
+    AgentVaultBroker, AgentVaultError, AuthRole, InjectedHttpRequest, McpBrokerDecision,
+    REDACTED_MARKER, ResponseRedactor, extract_vault_handles, secret_parts,
 };
 pub use audit::{
     AuditDecision, ProtectionAuditEntry, ProtectionAuditLog, verify_audit_entries,
@@ -45,6 +48,7 @@ pub use audit::{
 pub use honeytokens::{HoneytokenKind, HoneytokenRecord, HoneytokenRegistry, HoneytokenTrigger};
 pub use keychain::{InMemoryKeySealer, KeychainError, MasterKeySealer, OsKeychainSealer};
 pub use kms::{EnvelopeCiphertext, KmsError, KmsKeyMetadata, LocalKms};
+pub use model_visible::ModelVisibleScrubber;
 pub use pam::{
     DynamicLeaseKind, DynamicLeaseRecord, IssuedDynamicLease, MachineIdentitySummary,
     PamAndLeaseBroker, PamDecisionStatus, PamElevationRecord, PamError, ScopedSessionToken,

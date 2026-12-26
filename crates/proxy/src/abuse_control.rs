@@ -326,6 +326,22 @@ pub async fn run_abuse_control_test_with_pacer(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<AceReport, AceError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Scan,
+        run_abuse_control_test_with_pacer_now(config, policy, pacer, store, blobs, bus),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(AceError::Transport(stopped.to_string())))
+}
+
+async fn run_abuse_control_test_with_pacer_now(
+    config: &AceConfig,
+    policy: &ScopePolicy,
+    pacer: &EgressPacer,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<AceReport, AceError> {
     let validated = validate_ace_config(config)?;
     enforce_ace_policy(config, &validated, policy)?;
 
@@ -366,6 +382,11 @@ pub async fn run_abuse_control_test_with_pacer(
             }
         };
         pacer.record_outcome(&validated.host_port, resp.status_code, resp.duration_ms);
+        pacer.honor_retry_after(
+            &validated.host_port,
+            resp.status_code,
+            resp.headers.get("retry-after"),
+        );
 
         let block_indicator =
             detect_block_indicator(&resp, &config.block_statuses, &validated.normalized_markers);
@@ -630,6 +651,10 @@ fn map_replay_error(err: ReplayError) -> AceError {
         ReplayError::Dns(reason) => AceError::DnsBlocked(reason),
         ReplayError::Transport(reason) => AceError::Transport(reason),
         ReplayError::Store(reason) => AceError::Store(reason),
+        err @ ReplayError::Unrecorded { .. } => AceError::Store(err.to_string()),
+        err @ (ReplayError::Vault(_) | ReplayError::Upstream(_)) => {
+            AceError::PolicyDenied(err.to_string())
+        }
     }
 }
 

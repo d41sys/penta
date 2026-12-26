@@ -344,6 +344,9 @@ fn log_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
         .tooltip("Show this frame in the tables")
 }
 
+/// The least composer width the opcode segments fit in.
+const OPCODES_W: f32 = 400.0;
+
 /// The composer width that keeps the opcode and the encoding on one line.
 const COMPOSER_ONE_LINE: f32 = 420.0;
 
@@ -374,9 +377,18 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
             app.websockets.repeater.opcode = *op;
         }
     })
-    .fold(size, s.opcode_open, |app: &mut App, open| {
-        app.websockets.repeater.opcode_open = open;
-    })
+    .fold(
+        // Its five words do not fit beside "Type" in a narrow composer.
+        if room < OPCODES_W {
+            Size::Compact
+        } else {
+            size
+        },
+        s.opcode_open,
+        |app: &mut App, open| {
+            app.websockets.repeater.opcode_open = open;
+        },
+    )
     .build(cx);
 
     let mode_idx = usize::from(s.payload_mode == PayloadViewMode::Hex);
@@ -403,27 +415,16 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
         None => "Handshake headers".to_string(),
     };
 
-    let mut out = col()
-        .w_full()
-        .pad_xy(tk.inset, tk.block)
-        .gap(tk.block)
-        .child(form::field(
-            cx,
-            "websockets-rep-headers-field",
-            &headers_label,
-            ui::text_area(
-                "websockets-rep-headers",
-                "Handshake headers",
-                s.headers.clone(),
-            )
-            .placeholder("Origin: https://app.example\nCookie: sid=...")
-            .min_height(tk.control_h * 3.0)
-            .on_change(|app: &mut App, _, v| app.websockets.repeater.headers = v)
-            .build(cx),
-        ));
-    if let Some(err) = header_err {
-        out = out.child(note(cx, "websockets-rep-hdr-err", err, t.colors.danger));
-    }
+    let mut out = col().w_full().pad_xy(tk.inset, tk.block).gap(tk.block);
+    let labelled = |words: &'static str, control: El<App>| {
+        row()
+            .gap(tk.gap)
+            .align(Align::Center)
+            .child(ui::text::label(t, words).color(t.colors.text_muted))
+            .child(control)
+    };
+    let opcode_seg = labelled("Type", opcode_seg);
+    let mode_seg = labelled("Encoding", mode_seg);
     out = out
         .child(if size != Size::Compact && room < COMPOSER_ONE_LINE {
             col()
@@ -461,6 +462,23 @@ fn composer_panel(app: &App, cx: &Cx, size: Size, room: f32) -> El<App> {
             err.clone(),
             t.colors.danger,
         ));
+    }
+    out = out.child(form::field(
+        cx,
+        "websockets-rep-headers-field",
+        &headers_label,
+        ui::text_area(
+            "websockets-rep-headers",
+            "Handshake headers",
+            s.headers.clone(),
+        )
+        .placeholder("Origin: https://app.example\nCookie: sid=...")
+        .min_height(tk.control_h * 3.0)
+        .on_change(|app: &mut App, _, v| app.websockets.repeater.headers = v)
+        .build(cx),
+    ));
+    if let Some(err) = header_err {
+        out = out.child(note(cx, "websockets-rep-hdr-err", err, t.colors.danger));
     }
     out = out.child(
         row().w_full().align(Align::Center).child(
@@ -608,7 +626,7 @@ pub fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     // The composer beside the session's frames (over them in a compact pane), the divider
     // moving the share.
     let compact = size == Size::Compact;
-    let height = (app.below_toolbar(cx, Pane::WebSockets) - tk.control_h - 2.0 * tk.gap).max(0.0);
+    let height = (app.body_box(cx, Pane::WebSockets).1 - tk.control_h - 2.0 * tk.gap).max(0.0);
     let split = ui::split(
         "websockets-rep-split",
         "Resize the composer and the frames",

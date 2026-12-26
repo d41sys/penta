@@ -1,15 +1,14 @@
 //! The files panel: the folder's name with its switcher, pin, menu and collapse; a filter; the
 //! tree; and under it the card of the file last chosen.
 
-use weft::kit::Banner;
-use weft::kit::Tone;
-use weft::{Align, Builtin, Cx, El, Role, col, el, row};
+use weft::kit::{MenuOption, Tone};
+use weft::{Align, Builtin, Cross, Cx, Edges, El, Role, Side, col, el, row};
 
 use super::doc::{head_lines, size_words};
 use super::tree::{self, Row, View};
 use super::{Menu, PREVIEW_BYTES, PREVIEW_LINES, Preview, State};
 use crate::App;
-use ui::{self, FadeScroll, Kind, Tokens, form, space};
+use ui::{self, FadeScroll, Tokens, form, space};
 
 /// The panel's content; the shell gives it its column.
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
@@ -90,19 +89,55 @@ fn head(app: &App, cx: &Cx) -> El<App> {
             .on_press(|s: &mut App, _| s.files.pinned = !s.files.pinned)
             .build(cx),
         )
-        .child(
-            ui::chrome_button("files-options", "File options", Builtin::Dots)
-                .expanded(st.menu == Some(Menu::Options))
-                .on_press(|s: &mut App, _| {
-                    s.files.menu = (s.files.menu != Some(Menu::Options)).then_some(Menu::Options)
-                })
-                .build(cx),
-        )
+        .child(options_menu(st, cx))
         .child(
             ui::chrome_button("files-collapse", "Hide files", Builtin::Sidebar)
                 .on_press(|s: &mut App, a| s.toggle_files_panel(a))
                 .build(cx),
         )
+}
+
+/// What can be done to the whole tree, and whether hidden files are in it.
+fn options_menu(st: &State, cx: &Cx) -> El<App> {
+    let mut entries = vec![
+        MenuOption::new("New file…")
+            .icon(Builtin::Plus)
+            .on_press(|s: &mut App, _| s.files.creating = Some(String::new())),
+        MenuOption::new("Refresh")
+            .icon(Builtin::Refresh)
+            .on_press(|s: &mut App, _| super::refresh(s)),
+        MenuOption::new("Fold all folders").on_press(|s: &mut App, _| {
+            let dirs: Vec<String> = s
+                .files
+                .entries
+                .iter()
+                .filter(|e| e.dir)
+                .map(|e| e.path.clone())
+                .collect();
+            s.files.folded.extend(dirs);
+        }),
+        MenuOption::separator(),
+        MenuOption::new("Show hidden files")
+            .checked(st.hidden)
+            .on_press(|s: &mut App, _| s.files.hidden = !s.files.hidden),
+    ];
+    if !st.git_on && st.git_off.is_none() {
+        entries.push(MenuOption::new("Not a Git repository, so no change marks.").disabled(true));
+    }
+    let trigger = ui::chrome_button("files-options", "File options", Builtin::Dots)
+        .build(cx)
+        .shrink(0.0);
+    ui::dropdown(
+        cx,
+        "files-options",
+        "File options",
+        trigger,
+        st.menu == Some(Menu::Options),
+    )
+    .items(entries)
+    .placement(Side::Bottom, Cross::End)
+    .on_open(|s: &mut App, open| s.files.menu = open.then_some(Menu::Options))
+    .build(cx)
 }
 
 fn filter(st: &State, cx: &Cx) -> El<App> {
@@ -175,7 +210,11 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
         };
         return ui::empty_state(cx, "files-empty", title, Some(help), None);
     }
-    let mut list = col().key("files-tree").w_full();
+    let mut list = col()
+        .key("files-tree")
+        .w_full()
+        .gap(space::XXS)
+        .pad_xy(space::SM, space::XS);
     for r in &rows {
         list = list.child(tree_row(app, cx, r));
     }
@@ -185,6 +224,17 @@ fn tree_region(app: &App, cx: &Cx) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "files-tree-scroll", ui::Surface::Page)
         .child(list)
+}
+
+fn mark_words(mark: char) -> &'static str {
+    match mark {
+        'M' => "Changed",
+        'A' => "Added",
+        'D' => "Deleted",
+        '?' => "Untracked",
+        'U' => "Unmerged",
+        _ => "Changed since the last commit",
+    }
 }
 
 fn mark_tone(mark: char) -> Tone {
@@ -200,15 +250,6 @@ fn tree_row(app: &App, cx: &Cx, r: &Row) -> El<App> {
     let tk = Tokens::of(t);
     let st = &app.files;
     let chosen = !r.dir && st.selected.as_deref() == Some(r.path.as_str());
-    let glyph = if r.dir {
-        if r.open {
-            Builtin::ChevronDown
-        } else {
-            Builtin::ChevronRight
-        }
-    } else {
-        Builtin::File
-    };
     let path = r.path.clone();
     let dbl = r.path.clone();
     let dir = r.dir;
@@ -220,9 +261,17 @@ fn tree_row(app: &App, cx: &Cx, r: &Row) -> El<App> {
         .focusable()
         .focus_ring(t.colors.focus_ring)
         .w_full()
-        .h(tk.row_h)
-        .pad_xy(space::SM, 0.0)
-        .gap(space::SM)
+        .shrink(0.0)
+        .h(tk.control_h)
+        // The rail's row: words 8 px in from the rounded box, 16 px a level.
+        .pad_edges(Edges {
+            top: 0.0,
+            right: space::SM,
+            bottom: 0.0,
+            left: space::SM + space::LG * r.depth as f32,
+        })
+        .gap(tk.gap)
+        .radius(tk.radius.control)
         .align(Align::Center)
         .fill(if chosen {
             ui::color::selection(t)
@@ -238,23 +287,25 @@ fn tree_row(app: &App, cx: &Cx, r: &Row) -> El<App> {
     if !r.dir {
         line = line.on_double_click_with(move |s: &mut App, a| super::open_in_tab(s, a, &dbl));
     }
-    line = line.children((r.depth > 0).then(|| el().w(r.depth as f32 * space::LG).shrink(0.0)));
-    line = line.child(
-        weft::icon(glyph)
+    let glyph_el = |g: Builtin| {
+        weft::icon(g)
             .size(tk.icon)
             .color(t.colors.text_muted)
             .el()
-            .shrink(0.0),
-    );
-    if r.dir {
-        line = line.child(
-            weft::icon(Builtin::Folder)
-                .size(tk.icon)
-                .color(t.colors.text_muted)
-                .el()
-                .shrink(0.0),
-        );
-    }
+            .shrink(0.0)
+    };
+    // A file keeps the chevron's column, so names at one depth line up.
+    line = if r.dir {
+        line.child(glyph_el(if r.open {
+            Builtin::ChevronDown
+        } else {
+            Builtin::ChevronRight
+        }))
+        .child(glyph_el(Builtin::Folder))
+    } else {
+        line.child(el().w(tk.icon).shrink(0.0))
+            .child(glyph_el(Builtin::File))
+    };
     line = line.child(
         {
             let name = ui::text::body(t, r.name.clone());
@@ -273,7 +324,8 @@ fn tree_row(app: &App, cx: &Cx, r: &Row) -> El<App> {
         line = line.child(
             ui::text::label(t, m.to_string())
                 .color(ui::tool::tone_ink(t, mark_tone(m)))
-                .shrink(0.0),
+                .shrink(0.0)
+                .tooltip(mark_words(m)),
         );
     }
     line
@@ -346,7 +398,7 @@ fn card(app: &App, cx: &Cx) -> El<App> {
             ),
         },
         Preview::Failed { path: p, error } if *p == path => {
-            Banner::callout("files-preview-err", Tone::Danger, error.clone()).build(cx)
+            form::error(t, "files-preview-err", error).pad_xy(Tokens::of(t).inset, space::SM)
         }
         _ => note_text(t, "Reading…".to_string()),
     };
@@ -368,59 +420,6 @@ fn note_text(t: &weft::Theme, words: String) -> El<App> {
 fn overlays(app: &App, cx: &Cx) -> Vec<El<App>> {
     let st = &app.files;
     let mut out = Vec::new();
-    if st.menu == Some(Menu::Options) {
-        let t = cx.theme();
-        let hidden = ui::checkbox("files-hidden", "Show hidden files")
-            .state(st.hidden)
-            .on_change(|s: &mut App, _, c| s.files.hidden = c.is_on())
-            .build(cx);
-        let new_file = ui::button(cx, "files-new", "New file…", Kind::Quiet)
-            .icon(Builtin::Plus)
-            .on_press(|s: &mut App, _| {
-                s.files.menu = None;
-                s.files.creating = Some(String::new());
-            })
-            .build(cx);
-        let refresh = ui::button(cx, "files-refresh", "Refresh", Kind::Quiet)
-            .icon(Builtin::Refresh)
-            .on_press(|s: &mut App, _| super::refresh(s))
-            .build(cx);
-        let fold = ui::button(cx, "files-fold-all", "Fold all folders", Kind::Quiet)
-            .on_press(|s: &mut App, _| {
-                let dirs: Vec<String> = s
-                    .files
-                    .entries
-                    .iter()
-                    .filter(|e| e.dir)
-                    .map(|e| e.path.clone())
-                    .collect();
-                s.files.folded.extend(dirs);
-            })
-            .build(cx);
-        let git = ui::text::caption(
-            t,
-            if st.git_on {
-                "Git marks: M changed, A added, D deleted, ? untracked. Ignored files are dimmed."
-            } else {
-                "Not a git work tree: no marks."
-            },
-        );
-        out.push(
-            ui::popover_panel("files-options-panel", "files-options", "Files")
-                .width(260.0)
-                .child(
-                    col()
-                        .gap(space::SM)
-                        .child(hidden)
-                        .child(new_file)
-                        .child(refresh)
-                        .child(fold)
-                        .child(git),
-                )
-                .on_close(|s: &mut App, _| s.files.menu = None)
-                .build(cx),
-        );
-    }
     if let Some(name) = &st.creating {
         let at = if st.root.is_empty() {
             "the workspace".to_string()

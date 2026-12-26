@@ -41,6 +41,14 @@ pub fn sync(cx: &Cx) {
     });
 }
 
+/// Make this thread's window speak `language`.
+#[cfg(test)]
+pub(crate) fn speak(language: &str) {
+    if let Some(catalogs) = PARSED.as_ref() {
+        WORDS.with(|words| *words.borrow_mut() = catalogs.strings_for(&[language]));
+    }
+}
+
 impl App {
     /// What `key` says in the window's language.
     pub fn text(&self, key: &str) -> String {

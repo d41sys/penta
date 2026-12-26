@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use domain::{BlobStore, WorkspaceLayout, WorkspaceStore};
+use domain::{BlobStore, WorkspaceLayout};
 use proxy::traffic_schema::synthesize_from_workspace_store;
 use serde_json::json;
 
@@ -52,7 +52,7 @@ fn run_export_openapi_inner(
     let layout = WorkspaceLayout::from_root(workspace_dir);
     validate_workspace_db_path(&layout.db_file)?;
 
-    let store = WorkspaceStore::open(&layout.db_file)?;
+    let store = crate::open_reader(&layout)?;
     let blobs = open_blobs_if_present(&layout.blobs_dir)?;
 
     let bundle = synthesize_from_workspace_store(&store, blobs.as_ref(), limit)?;

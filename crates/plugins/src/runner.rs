@@ -7,20 +7,23 @@ use std::net::Ipv6Addr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use policy::dns_pin::PinnedResolver;
+use policy::dns_pin::{DnsPinError, PinnedResolver};
 use policy::{
-    ActionRisk, OutputCallback, PolicyDecision, SandboxBackend, SandboxError, SandboxProfile,
-    ScopePolicy, StreamedOutcome, WorkspaceRoot, detect_sandbox_backend, evaluate_argv_with_policy,
-    evaluate_shell_command_with_policy, proxy_only_enforced, run_sandboxed_command,
-    run_sandboxed_command_streaming, validate_upstream_proxy_url,
+    ActionRisk, ConfinementCapability, OutputCallback, PolicyDecision, SandboxBackend,
+    SandboxError, SandboxProfile, ScopePolicy, StreamedOutcome, WorkspaceRoot,
+    detect_sandbox_backend, evaluate_argv_with_policy, evaluate_shell_command_with_policy,
+    proxy_only_enforced, run_sandboxed_command, run_sandboxed_command_streaming,
+    validate_upstream_proxy_url,
 };
+use proxy::Upstream;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
 use url::Url;
 
 use crate::manifest::{
-    ActionParam, EnvSource, OutputFormat, ParamKind, PluginManifest, RequiredTool, Requirement,
+    ActionParam, EnvSource, OutputFormat, PROXY_PLACEHOLDER, ParamKind, PluginManifest,
+    RequiredTool, Requirement,
 };
 
 /// Hard upper bound on response body bytes read by Tier-0 HTTP probes (256 KiB).
@@ -126,9 +129,25 @@ pub struct Tier0ProbeResult {
     pub detected_tech: Vec<String>,
 }
 
-/// Run a Tier-0 native Rust HTTP probe strictly gated by `ScopePolicy` and optional `penta-proxy`.
+/// Run a Tier-0 native Rust HTTP probe strictly gated by `ScopePolicy`. With `proxy_url` it goes
+/// through that proxy (Penta's listener); without one, to the target as `upstream` says.
 pub async fn run_tier0_http_probe(
     policy: &ScopePolicy,
+    upstream: &Upstream,
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<Tier0ProbeResult, RunnerError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        run_tier0_http_probe_now(policy, upstream, url, proxy_url),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(RunnerError::Invalid(stopped.to_string())))
+}
+
+async fn run_tier0_http_probe_now(
+    policy: &ScopePolicy,
+    upstream: &Upstream,
     url: &str,
     proxy_url: Option<&str>,
 ) -> Result<Tier0ProbeResult, RunnerError> {
@@ -154,22 +173,54 @@ pub async fn run_tier0_http_probe(
         .port_or_known_default()
         .ok_or_else(|| RunnerError::Invalid("probe URL missing port".to_string()))?;
 
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent("Penta/0.1 (Authorized Security Testing)");
-    if let Some(proxy) = proxy_url {
-        let validated_proxy = validate_proxy_url(proxy)?;
-        builder = builder.proxy(reqwest::Proxy::all(validated_proxy)?);
-    } else {
-        let resolver =
-            PinnedResolver::from_system().map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
-        let pinned = resolver
+    let resolver =
+        PinnedResolver::from_system().map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
+    let builder = if let Some(proxy) = proxy_url {
+        // The target is resolved and checked even though the proxy carries the request.
+        match resolver
             .resolve_and_pin(policy, host, port, ActionRisk::Passive)
             .await
+        {
+            Ok(_) => {}
+            // The proxy decides again, and may hand the name to an upstream proxy that knows it.
+            Err(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
+                if proxy::proxy_may_resolve(host) => {}
+            Err(e) => return Err(RunnerError::PolicyDenied(e.to_string())),
+        }
+        let validated_proxy = validate_proxy_url(proxy)?;
+        let endpoint = Url::parse(validated_proxy)
+            .map_err(|e| RunnerError::Invalid(format!("invalid proxy URL: {e}")))?;
+        let (Some(proxy_host), Some(proxy_port)) = (endpoint.host_str(), endpoint.port()) else {
+            return Err(RunnerError::Invalid(
+                "the proxy URL needs a host and a port".to_string(),
+            ));
+        };
+        let addrs = resolver
+            .resolve_and_pin_client_proxy(policy, proxy_host, proxy_port)
+            .await
             .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?;
-        builder = builder.no_proxy().resolve_to_addrs(host, &pinned);
-    }
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(reqwest::Proxy::all(validated_proxy)?)
+            .resolve_to_addrs(proxy_host, &addrs)
+    } else {
+        proxy::route(
+            policy,
+            &resolver,
+            None,
+            upstream,
+            host,
+            port,
+            ActionRisk::Passive,
+        )
+        .await
+        .map_err(|e| RunnerError::PolicyDenied(e.to_string()))?
+        .http_client()
+        .map_err(RunnerError::Invalid)?
+    };
+    let builder = builder
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("Penta/0.1 (Authorized Security Testing)");
     let client = builder.build()?;
     let mut resp = client.get(url).send().await?;
     let status_code = resp.status().as_u16();
@@ -415,6 +466,22 @@ pub fn render_and_gate_action_args(
     )
 }
 
+/// [`render_action_argv`] for a tier 1 program that sends its traffic through `proxy_url`.
+pub fn render_tier1_argv(
+    manifest: &PluginManifest,
+    action_name: &str,
+    values: &BTreeMap<String, ParamValue>,
+    proxy_url: Option<&str>,
+    policy: &ScopePolicy,
+    approved: bool,
+) -> Result<Vec<String>, RunnerError> {
+    let builtins = proxy_url
+        .map(|proxy| (PROXY_PLACEHOLDER, proxy.to_string()))
+        .into_iter()
+        .collect();
+    render_action_argv(manifest, action_name, values, &builtins, policy, approved)
+}
+
 /// Render and policy-check an action's argv from typed values.
 ///
 /// - Each value is checked against its parameter's type (`integer`, `url`, `host`, `enum`, …).
@@ -422,7 +489,7 @@ pub fn render_and_gate_action_args(
 ///   flag and the value, or the flag and every item of a `list`. A false `bool` or an empty
 ///   optional parameter is left out.
 /// - An argument with an optional parameter inside other text is left out when it is empty.
-/// - `builtins` fills `{{run_dir}}`-style placeholders (tier 3).
+/// - `builtins` fills `{{run_dir}}`-style placeholders (tier 3) and `{{proxy_url}}` (tier 1).
 /// - Tier 3 rejects values starting with `-`, so a value can never become an option.
 /// - The shell policy checks the whole argv as it will run, argument by argument: the plugin
 ///   id and the rendered arguments for tiers 0–2, and for tier 3 the host command (its fixed
@@ -541,6 +608,19 @@ fn render_action_args(
             continue;
         };
         if spec.scope_checked {
+            // httpx, nuclei and nmap read `a,b` as two targets, while the scope check reads the
+            // rest as part of the first one's path.
+            let several = match &value {
+                Normalized::Scalar(target) => target.contains(','),
+                Normalized::Items(items) => items.iter().any(|t| t.contains(',')),
+                Normalized::Switch(_) => false,
+            };
+            if several {
+                return Err(invalid_param(
+                    name,
+                    "must be one target without ','; write a comma in a path as %2C",
+                ));
+            }
             match &value {
                 Normalized::Scalar(target) => {
                     gate_target(policy, target, effective_risk, approved)?;
@@ -579,8 +659,16 @@ fn render_action_args(
             continue;
         }
         let mut dropped = false;
+        // A template with a quote anywhere (`'{"uri": "{{url}}"}'`, `--cfg={"a":"{{x}}"}`)
+        // takes its values as string contents: a quote or backslash would end the string and
+        // let a value add keys of its own.
+        let json_template = tpl.contains('"');
+        let mut breaks_json = None;
         let arg = render_template_single_pass(tpl, |key| {
             if let Some(Normalized::Scalar(v)) = normalized.get(key) {
+                if json_template && v.contains(['"', '\\']) {
+                    breaks_json = Some(key.to_string());
+                }
                 return Some(v.clone());
             }
             if let Some(spec) = action.params.get(key) {
@@ -596,6 +684,11 @@ fn render_action_args(
             TemplateRenderError::UnresolvedPlaceholder(k) => RunnerError::MissingParam(k),
             other => RunnerError::Invalid(other.to_string()),
         })?;
+        if let Some(key) = breaks_json {
+            return Err(RunnerError::Invalid(format!(
+                "parameter '{key}' cannot contain a quote or backslash: it is written into a JSON option"
+            )));
+        }
         if !dropped {
             rendered.push(arg);
         }
@@ -829,7 +922,25 @@ fn container_argv(
         }
     }
 
-    argv.push(container.image.clone());
+    if let Some(user) = &container.user {
+        argv.push("--user".to_string());
+        argv.push(user.clone());
+    }
+    if let Some(workdir) = &container.workdir {
+        argv.push("--workdir".to_string());
+        argv.push(workdir.clone());
+    }
+    // The manifest's entrypoint replaces the image's own: an image that ships no entrypoint
+    // (a shell image) or a different one (a wrapper script) would otherwise take the first
+    // action argument as the program to start.
+    if let Some((program, fixed_args)) = container.entrypoint.split_first() {
+        argv.push("--entrypoint".to_string());
+        argv.push(program.clone());
+        argv.push(container.image.clone());
+        argv.extend(fixed_args.iter().cloned());
+    } else {
+        argv.push(container.image.clone());
+    }
     argv.extend(action_args.iter().cloned());
     Ok(argv)
 }
@@ -1400,11 +1511,12 @@ pub struct HostPlan {
 
 /// What an OS-sandboxed tool may not read besides the credential stores: `~/.penta` (Penta's
 /// own settings, the recent-workspace list, the docker client folder) always, and this
-/// workspace's data unless the manifest says `filesystem: workspace_ro` or `workspace_rw`.
-/// The plugin's own folder and skill folder stay readable, as does the working folder.
+/// workspace's data unless [`workspace_readable`]. The plugin's own folder and skill folder stay
+/// readable, as does the working folder.
 #[must_use]
 pub fn sandbox_read_rules(
     manifest: &PluginManifest,
+    action: &str,
     dirs: &RunDirs,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut deny = Vec::new();
@@ -1413,7 +1525,13 @@ pub fn sandbox_read_rules(
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         deny.push(PathBuf::from(home).join(".penta"));
     }
-    if workspace_readable(manifest) {
+    // `PENTA_HOME` moves Penta's own folder; no run reads that one either.
+    if let Some(dir) = os::penta_home()
+        && !deny.contains(&dir)
+    {
+        deny.push(dir);
+    }
+    if workspace_readable(manifest, action) {
         allow.push(dirs.workspace.clone());
     } else {
         deny.push(dirs.workspace.clone());
@@ -1421,13 +1539,16 @@ pub fn sandbox_read_rules(
     (deny, allow)
 }
 
-/// Whether the manifest lets a sandboxed tool read the workspace data.
+/// Whether a sandboxed action may read the workspace data: the manifest says `filesystem:
+/// workspace_ro` or `workspace_rw`, and it is no setup step, which runs code it just downloaded
+/// with the network open.
 #[must_use]
-pub fn workspace_readable(manifest: &PluginManifest) -> bool {
-    matches!(
-        manifest.runtime.filesystem.as_str(),
-        "workspace_ro" | "workspace_rw"
-    )
+pub fn workspace_readable(manifest: &PluginManifest, action: &str) -> bool {
+    !manifest.is_setup(action)
+        && matches!(
+            manifest.runtime.filesystem.as_str(),
+            "workspace_ro" | "workspace_rw"
+        )
 }
 
 impl HostPlan {
@@ -1439,9 +1560,11 @@ impl HostPlan {
     }
 }
 
-/// `program` and `args` as one line for display, each argument quoted the way a POSIX shell
-/// reads it, so argument boundaries are visible. Control, bidi and zero-width characters are
-/// shown as `\u{…}` so they cannot reorder or hide text.
+/// `program` and `args` as one line, each argument quoted the way a POSIX shell reads it, so
+/// argument boundaries are visible. An emoji's presentation selector is part of its word and is
+/// kept. Other control, bidi and zero-width characters are shown as `\u{…}` so they cannot
+/// reorder or hide text: such a line names something else than `args`, so a caller whose line
+/// is run must refuse those arguments first.
 #[must_use]
 pub fn quote_command(program: &str, args: &[String]) -> String {
     std::iter::once(program)
@@ -1469,14 +1592,19 @@ fn display_quote(arg: &str) -> String {
     }
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('\'');
-    for c in arg.chars() {
+    let mut chars = arg.chars().peekable();
+    let mut prev = None;
+    while let Some(c) = chars.next() {
+        let hides = policy::is_invisible_format_char(c)
+            && !policy::is_presentation_selector(prev, c, chars.peek().copied());
         match c {
             '\'' => out.push_str(r"'\''"),
-            c if c.is_control() || policy::is_invisible_format_char(c) => {
+            c if c.is_control() || hides => {
                 out.push_str(&format!("\\u{{{:04x}}}", u32::from(c)));
             }
             c => out.push(c),
         }
+        prev = Some(c);
     }
     out.push('\'');
     out
@@ -1538,8 +1666,8 @@ pub fn plan_host_action(
 
     let host = manifest.runtime.host.as_ref();
     let cwd = match host.map(|h| h.cwd).unwrap_or_default() {
-        crate::manifest::HostCwd::Run => dirs.run_dir.clone(),
-        crate::manifest::HostCwd::Source => dirs
+        crate::manifest::HostCwd::Run if !action.setup => dirs.run_dir.clone(),
+        _ => dirs
             .source_dir
             .clone()
             .ok_or_else(|| RunnerError::Invalid("the plugin's source is missing".to_string()))?,
@@ -1561,12 +1689,13 @@ pub fn plan_host_action(
         needs_docker,
     )?;
     plan.program_target = program_target;
-    (plan.read_denied, plan.read_allowed) = sandbox_read_rules(manifest, dirs);
+    (plan.read_denied, plan.read_allowed) = sandbox_read_rules(manifest, action_name, dirs);
     Ok(plan)
 }
 
-/// The sandbox-dependent half of [`plan_host_action`]: `network: none` is refused when no OS
-/// sandbox can enforce it, instead of being promised.
+/// The sandbox-dependent half of [`plan_host_action`]: a host tool needs an OS sandbox, except
+/// one that declares it needs Docker and so runs unsandboxed with the operator told; and
+/// `network: none` is refused when nothing can enforce it, instead of being promised.
 fn finish_host_plan(
     manifest: &PluginManifest,
     action_name: &str,
@@ -1576,8 +1705,9 @@ fn finish_host_plan(
     sandbox: SandboxBackend,
     needs_docker: bool,
 ) -> Result<HostPlan, RunnerError> {
-    let os_sandbox = sandbox != SandboxBackend::RestrictedSubprocess;
-    if manifest.runtime.network == "none" && !os_sandbox {
+    let os_sandbox = sandbox.enforces(ConfinementCapability::WriteConfinement);
+    let network = manifest.network_for(action_name);
+    if network == "none" && !sandbox.enforces(ConfinementCapability::NetworkDeny) {
         return Err(RunnerError::PolicyDenied(if needs_docker {
             "network 'none' cannot be enforced for a tool that needs Docker (no OS sandbox)"
                 .to_string()
@@ -1586,18 +1716,26 @@ fn finish_host_plan(
                 .to_string()
         }));
     }
+    if !os_sandbox && !needs_docker {
+        return Err(RunnerError::PolicyDenied(
+            "this tool must be confined and this machine has no OS sandbox (sandbox-exec or bwrap); use its container (tier 2) form"
+                .to_string(),
+        ));
+    }
     Ok(HostPlan {
         plugin_id: manifest.id.clone(),
         action: action_name.to_string(),
         program,
         args,
         cwd,
-        network: manifest.runtime.network.clone(),
+        network: network.to_string(),
         sandbox,
         os_sandbox,
-        proxy_enforced: manifest.runtime.network == "proxy_required"
-            && proxy_only_enforced(sandbox),
-        env_names: manifest.env.keys().cloned().collect(),
+        proxy_enforced: network == "proxy_required" && proxy_only_enforced(sandbox),
+        env_names: manifest
+            .env_for(action_name)
+            .map(|(name, _)| name.clone())
+            .collect(),
         program_target: None,
         read_denied: Vec::new(),
         read_allowed: Vec::new(),
@@ -1663,12 +1801,14 @@ pub fn check_proxy_enforceable(
 
 /// The environment a plugin gets: its literal values and the vault secrets it declares. A
 /// secret it does not declare is never passed; a required one that is missing stops the run.
+/// [`PluginManifest::env_for`] says which variables an action gets.
 pub fn resolve_plugin_env(
     manifest: &PluginManifest,
+    action_name: &str,
     secrets: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, RunnerError> {
     let mut env = BTreeMap::new();
-    for (name, var) in &manifest.env {
+    for (name, var) in manifest.env_for(action_name) {
         let value = match var.from {
             crate::manifest::EnvSource::Literal => var.value.clone(),
             crate::manifest::EnvSource::Vault => {
@@ -1744,6 +1884,7 @@ pub async fn run_host_plan(
         proxy_only: plan.network == "proxy_required",
         deny_read: plan.read_denied.clone(),
         allow_read: plan.read_allowed.clone(),
+        sysv_semaphores: false,
     };
     run_sandboxed_command_streaming(&plan.program, &plan.args, &profile, on_output, cancel)
         .await
@@ -1776,10 +1917,9 @@ impl DockerClient {
     /// The client for `docker` on `PATH`, with its folder at `~/.penta/docker-client`
     /// (created owner-only) and the daemon address taken from the user's docker setup.
     pub async fn prepare() -> Result<Self, RunnerError> {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| RunnerError::Invalid("HOME is not set".to_string()))?;
-        let client_dir = PathBuf::from(home).join(".penta").join("docker-client");
+        let client_dir = os::penta_home()
+            .ok_or_else(|| RunnerError::Invalid("HOME is not set".to_string()))?
+            .join("docker-client");
         let io = |e: std::io::Error| {
             RunnerError::Invalid(format!("cannot prepare the docker client folder: {e}"))
         };
@@ -1828,6 +1968,7 @@ impl DockerClient {
             proxy_only: false,
             deny_read: Vec::new(),
             allow_read: Vec::new(),
+            sysv_semaphores: false,
         }
     }
 }
@@ -1856,6 +1997,7 @@ async fn user_docker_host(program: &str, client_dir: &Path) -> Option<String> {
         proxy_only: false,
         deny_read: Vec::new(),
         allow_read: Vec::new(),
+        sysv_semaphores: false,
     };
     let args = [
         "context".to_string(),
@@ -2026,6 +2168,7 @@ pub async fn probe_requirements(reqs: &[Requirement], cwd: &Path) -> Vec<Require
             proxy_only: false,
             deny_read: Vec::new(),
             allow_read: Vec::new(),
+            sysv_semaphores: false,
         };
         let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let check = match run_sandboxed_command(program, &args, &profile).await {
@@ -2512,9 +2655,11 @@ actions:
         );
         let mut direct = m.clone();
         direct.runtime.network = "proxy_required".to_string();
-        let open = plan(&direct, SandboxBackend::RestrictedSubprocess)?;
-        assert!(!open.os_sandbox);
-        assert!(!open.proxy_enforced);
+        let open = plan(&direct, SandboxBackend::RestrictedSubprocess);
+        assert!(
+            matches!(&open, Err(RunnerError::PolicyDenied(r)) if r.contains("must be confined")),
+            "{open:?}"
+        );
         let bwrap = plan(&direct, SandboxBackend::LinuxBubblewrap)?;
         assert!(bwrap.os_sandbox && !bwrap.proxy_enforced);
         let seatbelt = plan(&direct, SandboxBackend::MacOsSeatbelt)?;

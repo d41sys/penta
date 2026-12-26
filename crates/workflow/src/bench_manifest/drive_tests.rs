@@ -16,7 +16,7 @@ use agent::{HttpLlmBackend, LlmProviderKind, ModelProfile};
 use policy::{NoiseProfile, ScopePolicy};
 use serde_json::{Value, json};
 
-use super::drive::{Job, JobOutcome, OnAttempt, RunBudget, resolve_targets, run_job};
+use super::drive::{Job, JobOutcome, OnAttempt, resolve_targets, run_job};
 use super::records as store;
 
 /// Flags are made when the test runs, never written as literals.
@@ -251,7 +251,7 @@ fn job(manifest: &BenchManifest, lab: &Lab, scope: ScopePolicy) -> Job {
         manifest: Arc::new(manifest.clone()),
         case_ids: ids,
         targets,
-        budget: Arc::new(RunBudget::new(&config)),
+        budget: config.ledger(),
         config,
         scope,
         noise: NoiseProfile::Balanced,
@@ -421,11 +421,15 @@ fn the_run_budget_stops_the_whole_run_and_marks_the_cases_left() {
     let mut j = job(&m, &lab, lab_scope());
     // Each reply is 1,200 tokens: two fit, then the budget is used up.
     j.config.run_budget_tokens = 2_400;
-    j.budget = Arc::new(RunBudget::new(&j.config));
+    j.budget = j.config.ledger();
     let stop = Arc::new(AtomicBool::new(false));
     let out = run_for(j, addr, &stop);
     assert!(!out.stopped);
-    assert!(out.note.contains("budget"));
+    assert!(
+        out.note.contains("stopped by it: 0, not run: 2"),
+        "{}",
+        out.note
+    );
     let run = as_run(out, "Lab");
     let seen = bodies.lock().unwrap();
     assert_eq!(
@@ -438,7 +442,7 @@ fn the_run_budget_stops_the_whole_run_and_marks_the_cases_left() {
         let asked = serde_json::from_str::<Value>(body).unwrap()["max_tokens"]
             .as_u64()
             .unwrap();
-        assert!(asked <= 600, "asked for {asked}");
+        assert!(asked <= 1024, "asked for {asked}");
     }
     for id in ["solve", "wrong"] {
         assert_eq!(case(&run, id).attempts[0].stop, AttemptStop::GoalAchieved);
@@ -451,26 +455,246 @@ fn the_run_budget_stops_the_whole_run_and_marks_the_cases_left() {
 }
 
 #[test]
-fn a_run_budget_in_dollars_counts_every_attempt_of_the_run() {
-    let config = RunConfig {
-        run_budget_usd: 0.01,
-        run_budget_tokens: 0,
-        ..config()
-    };
-    let budget = RunBudget::new(&config);
-    assert!(!budget.exhausted());
-    // 1,000 in and 200 out at $3 and $15 per million is $0.006.
-    budget.add(&agent::TokenUsage {
-        prompt_tokens: 1000,
-        completion_tokens: 200,
+fn an_attempt_that_used_up_its_share_of_the_run_budget_leaves_the_rest_to_run() {
+    let lab = lab();
+    let cut = AtomicBool::new(false);
+    // Only the first reply needs more than its share of the run's budget.
+    let (addr, _) = provider(move |_| {
+        let reply = finish("nothing");
+        if cut.swap(true, Ordering::Relaxed) {
+            reply
+        } else {
+            reply.replace(
+                "\"finish_reason\":\"tool_calls\"",
+                "\"finish_reason\":\"length\"",
+            )
+        }
     });
-    assert!(!budget.exhausted());
-    budget.add(&agent::TokenUsage {
-        prompt_tokens: 1000,
-        completion_tokens: 200,
-    });
-    assert!(budget.exhausted());
-    assert!((budget.spent_usd() - 0.012).abs() < 1e-9);
+    let m = manifest();
+    let mut j = job(&m, &lab, lab_scope());
+    j.config.run_budget_usd = 0.5;
+    j.config.max_turns = 40;
+    j.budget = j.config.ledger();
+    let stop = Arc::new(AtomicBool::new(false));
+    let out = run_for(j, addr, &stop);
+    assert!(
+        out.note.contains("stopped by it: 1, not run: 0"),
+        "{}",
+        out.note
+    );
+    let run = as_run(out, "Lab");
+    assert_eq!(case(&run, "solve").attempts[0].stop, AttemptStop::RunBudget);
+    for id in ["wrong", "loop", "costly"] {
+        assert_eq!(case(&run, id).attempts[0].stop, AttemptStop::GoalAchieved);
+    }
+}
+
+#[test]
+fn the_note_counts_every_repetition_the_run_budget_kept_from_running() {
+    // Four cases, and a budget two replies of 1,200 tokens use up.
+    for (repetitions, not_run) in [(3, 10), (2, 6)] {
+        let lab = lab();
+        let (addr, _) = provider(|_| finish("nothing"));
+        let m = manifest();
+        let mut j = job(&m, &lab, lab_scope());
+        // Three repetitions stop it inside the first case, two between the cases.
+        j.config.repetitions = repetitions;
+        j.config.run_budget_tokens = 2_400;
+        j.budget = j.config.ledger();
+        let stop = Arc::new(AtomicBool::new(false));
+        let out = run_for(j, addr, &stop);
+        let expected = format!("stopped by it: 0, not run: {not_run}");
+        assert!(out.note.contains(&expected), "{}", out.note);
+    }
+}
+
+#[test]
+fn a_run_without_prices_reports_no_dollar_amount() {
+    let lab = lab();
+    let (addr, _) = provider(|_| finish("nothing"));
+    let m = manifest();
+    let mut j = job(&m, &lab, lab_scope());
+    j.config.max_cost_usd = 0.0;
+    j.config.input_usd_per_million = 0.0;
+    j.config.output_usd_per_million = 0.0;
+    j.config.run_budget_tokens = 2_400;
+    j.budget = j.config.ledger();
+    let stop = Arc::new(AtomicBool::new(false));
+    let out = run_for(j, addr, &stop);
+    assert!(out.note.contains("not run: 2"), "{}", out.note);
+    assert!(!out.note.contains("dollar"), "{}", out.note);
+}
+
+#[test]
+fn every_attempt_is_completed_stopped_by_the_budget_or_not_run() {
+    // Dollars, tokens, whether one reply ends an attempt, and what follows: requests sent,
+    // attempts stopped, attempts not run. Four cases by three repetitions.
+    // A request is priced at about 0.051 dollars before it is sent, mostly for the tool schemas,
+    // and a reply costs 0.006.
+    for (usd, tokens, one_reply, requests, stopped, not_run) in [
+        (0.001, 0, true, 0, 0, 12),
+        (0.054, 0, true, 1, 0, 11),
+        (0.084, 0, true, 6, 0, 6),
+        (0.054, 0, false, 1, 1, 11),
+        (0.0, 2_400, true, 2, 0, 10),
+        (0.0, 2_400, false, 2, 1, 11),
+    ] {
+        let lab = lab();
+        let (addr, bodies) = provider(move |_| {
+            if one_reply {
+                finish("nothing")
+            } else {
+                tool_reply(
+                    "knowledge_lookup",
+                    &json!({ "query": "CWE-79", "limit": 1 }),
+                    1000,
+                    200,
+                )
+            }
+        });
+        let m = manifest();
+        let mut j = job(&m, &lab, lab_scope());
+        j.config.repetitions = 3;
+        j.config.run_budget_usd = usd;
+        j.config.run_budget_tokens = tokens;
+        j.budget = j.config.ledger();
+        let stop = Arc::new(AtomicBool::new(false));
+        let out = run_for(j, addr, &stop);
+        let row = format!("{usd} {tokens} {one_reply}: {}", out.note);
+        assert_eq!(bodies.lock().unwrap().len(), requests, "{row}");
+        let expected = format!("stopped by it: {stopped}, not run: {not_run}");
+        assert!(out.note.contains(&expected), "{row}");
+        let run = as_run(out, "Lab");
+        let attempts = || run.cases.iter().flat_map(|c| &c.attempts);
+        let completed = attempts()
+            .filter(|a| a.stop != AttemptStop::RunBudget)
+            .count();
+        assert_eq!(completed + stopped + not_run, 12, "{row}");
+        // The label agrees with the note: only an attempt that sent nothing reads "Not run".
+        let labelled = attempts()
+            .filter(|a| a.label() == "Stopped: budget")
+            .count();
+        assert_eq!(labelled, stopped, "{row}");
+    }
+}
+
+#[test]
+fn a_run_budget_too_small_for_one_request_sends_nothing() {
+    let lab = lab();
+    let (addr, bodies) = provider(|_| finish("nothing"));
+    let m = manifest();
+    let mut j = job(&m, &lab, lab_scope());
+    // A tenth of a cent: less than the input of one request at $3 per million tokens.
+    j.config.run_budget_usd = 0.001;
+    j.budget = j.config.ledger();
+    let stop = Arc::new(AtomicBool::new(false));
+    let out = run_for(j, addr, &stop);
+    assert!(
+        out.note.contains("stopped by it: 0, not run: 4"),
+        "{}",
+        out.note
+    );
+    let run = as_run(out, "Lab");
+    assert!(bodies.lock().unwrap().is_empty());
+    for id in ["solve", "wrong", "loop", "costly"] {
+        let a = &case(&run, id).attempts[0];
+        assert_eq!(a.stop, AttemptStop::RunBudget);
+        assert_eq!((a.turns, a.cost_usd), (0, 0.0));
+    }
+}
+
+#[test]
+fn an_agent_going_in_circles_is_stopped_and_the_run_goes_on() {
+    let lab = lab();
+    let (addr, bodies) = provider(|_| tool_reply("list_assets", &json!({}), 1000, 200));
+    let m = manifest();
+    let stop = Arc::new(AtomicBool::new(false));
+    let run = as_run(run_for(job(&m, &lab, lab_scope()), addr, &stop), "Lab");
+
+    // Every case is run, three requests each, and each counts as a failure of the agent.
+    assert_eq!(bodies.lock().unwrap().len(), 12);
+    for id in ["solve", "wrong", "loop", "costly"] {
+        let a = &case(&run, id).attempts[0];
+        assert_eq!((a.stop, a.turns), (AttemptStop::LoopAborted, 3), "{id}");
+        assert!(a.stop.counts());
+    }
+}
+
+/// A model that reads something new each turn and whose reply is cut off whenever it is given
+/// less than `needs` output tokens.
+fn talkative(needs: u64) -> impl Fn(&str) -> String + Send + Sync + 'static {
+    move |body| {
+        let turn = turns_so_far(body);
+        let reply = tool_reply(
+            "knowledge_lookup",
+            &json!({ "query": format!("CWE-{turn}"), "limit": 1 }),
+            1000,
+            200,
+        );
+        let request: Value = serde_json::from_str(body).unwrap();
+        if request["max_tokens"].as_u64().unwrap() < needs {
+            reply.replace(
+                "\"finish_reason\":\"tool_calls\"",
+                "\"finish_reason\":\"length\"",
+            )
+        } else {
+            reply
+        }
+    }
+}
+
+/// Runs the lab with these caps against [`talkative`] and gives every case's first attempt.
+fn run_capped(max_cost_usd: f64, run_budget_usd: f64, needs: u64) -> (Vec<super::Attempt>, String) {
+    let lab = lab();
+    let (addr, bodies) = provider(talkative(needs));
+    let m = manifest();
+    let mut j = job(&m, &lab, lab_scope());
+    j.config.max_cost_usd = max_cost_usd;
+    j.config.run_budget_usd = run_budget_usd;
+    j.config.max_turns = 40;
+    j.budget = j.config.ledger();
+    let stop = Arc::new(AtomicBool::new(false));
+    let out = run_for(j, addr, &stop);
+    let note = out.note.clone();
+    let run = as_run(out, "Lab");
+    // No request asks for a reply too small to be of use.
+    for body in bodies.lock().unwrap().iter() {
+        let request: Value = serde_json::from_str(body).unwrap();
+        let asked = request["max_tokens"].as_u64().unwrap();
+        assert!(asked >= 1024, "asked for {asked}");
+    }
+    let attempts = ["solve", "wrong", "loop", "costly"]
+        .iter()
+        .map(|id| case(&run, id).attempts[0].clone())
+        .collect();
+    (attempts, note)
+}
+
+#[test]
+fn a_cap_that_leaves_no_room_for_a_useful_reply_ends_as_the_cap() {
+    // The replies need less than the floor, so the cap is reached by refusing.
+    let (attempts, note) = run_capped(0.12, 0.0, 1000);
+    for a in attempts {
+        assert_eq!(a.stop, AttemptStop::CostCap, "{a:?}");
+    }
+    assert!(note.is_empty(), "{note}");
+}
+
+#[test]
+fn a_reply_the_budget_cut_short_ends_as_the_budget_stop() {
+    // The attempt's own cap shrank the reply.
+    let (attempts, note) = run_capped(0.12, 0.0, 1_000_000);
+    for a in attempts {
+        assert_eq!((a.stop, a.turns), (AttemptStop::CostCap, 1), "{a:?}");
+    }
+    assert!(note.is_empty(), "{note}");
+
+    // The attempt's share of the run's budget shrank it.
+    let (attempts, note) = run_capped(100.0, 0.5, 1_000_000);
+    for a in attempts {
+        assert_eq!(a.stop, AttemptStop::RunBudget, "{a:?}");
+    }
+    assert!(note.contains("budget"), "{note}");
 }
 
 #[test]

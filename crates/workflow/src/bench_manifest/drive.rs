@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -20,14 +19,15 @@ use super::{
     RunConfig, TargetKind, TargetUrl, parse_target_url,
 };
 use agent::{
-    AgentLoopError, AgentMessage, AgentRunEvent, AutonomousConfig, AutonomousContext,
-    AutonomousRunOptions, ContextDocument, CredentialVault, FINISH_GOAL_TOOL, HttpLlmBackend,
-    LlmBackend, LlmError, LlmTurnResponse, RunMode, StopReason, TokenUsage, ToolApprover, ToolCall,
-    ToolDecision, ToolSchema, run_autonomous_loop_with_options, tool_reaches_target,
+    AgentLoopError, AgentRunEvent, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
+    BudgetError, BudgetLedger, ContextDocument, FINISH_GOAL_TOOL, HttpLlmBackend, LlmError,
+    Pricing, RunMode, StopReason, ToolApprover, ToolCall, ToolDecision,
+    run_autonomous_loop_with_options, tool_reaches_target,
 };
 use domain::code_review::ConfinedRepo;
 use domain::{EventBus, WorkspaceStore};
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
+use protect::AgentVaultBroker;
 
 /// The most the conversation of one attempt keeps, as text.
 const MAX_TRANSCRIPT_BYTES: usize = 8 * 1024;
@@ -53,7 +53,7 @@ pub struct Job {
     pub scope: ScopePolicy,
     pub noise: NoiseProfile,
     /// What the whole run may spend, shared by every attempt.
-    pub budget: Arc<RunBudget>,
+    pub budget: Arc<BudgetLedger>,
     /// How to start the containers of cases that carry a compose file; without it such a case
     /// runs only against an address it is given.
     pub lifecycle: Option<TargetLifecycle>,
@@ -77,68 +77,19 @@ impl std::fmt::Debug for TargetLifecycle {
     }
 }
 
-/// The spend of the whole run, counted from every reply of every attempt.
-#[derive(Debug)]
-pub struct RunBudget {
-    max_usd: f64,
-    max_tokens: u64,
-    input_usd_per_million: f64,
-    output_usd_per_million: f64,
-    spent: Mutex<(u64, u64)>,
-}
-
-/// The smallest reply an attempt is given room for, however little of the budget is left.
-const MIN_REPLY_TOKENS: u64 = 64;
-
-impl RunBudget {
-    pub fn new(config: &RunConfig) -> Self {
-        Self {
-            max_usd: config.run_budget_usd,
-            max_tokens: config.run_budget_tokens,
-            input_usd_per_million: config.input_usd_per_million,
-            output_usd_per_million: config.output_usd_per_million,
-            spent: Mutex::new((0, 0)),
-        }
-    }
-
-    pub fn add(&self, usage: &TokenUsage) {
-        let mut s = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
-        s.0 = s.0.saturating_add(usage.prompt_tokens);
-        s.1 = s.1.saturating_add(usage.completion_tokens);
-    }
-
-    fn usd(&self, (prompt, completion): (u64, u64)) -> f64 {
-        (prompt as f64 * self.input_usd_per_million
-            + completion as f64 * self.output_usd_per_million)
-            / 1_000_000.0
-    }
-
-    pub fn spent_usd(&self) -> f64 {
-        self.usd(*self.spent.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    /// Whether a limit of the run is used up.
-    pub fn exhausted(&self) -> bool {
-        let s = *self.spent.lock().unwrap_or_else(PoisonError::into_inner);
-        (self.max_tokens > 0 && s.0.saturating_add(s.1) >= self.max_tokens)
-            || (self.max_usd > 0.0 && self.usd(s) >= self.max_usd)
-    }
-
-    /// The most completion tokens one reply may ask for so that `turns` replies of an attempt
-    /// together stay inside what is left of the run. The input tokens of the last reply are
-    /// the only way past it.
-    fn reply_allowance(&self, most: u64, turns: usize) -> u64 {
-        let s = *self.spent.lock().unwrap_or_else(PoisonError::into_inner);
-        let turns = turns.max(1) as u64;
-        let mut room = most;
-        if self.max_tokens > 0 {
-            room = room.min(self.max_tokens.saturating_sub(s.0.saturating_add(s.1)) / turns);
-        }
-        if self.max_usd > 0.0 && self.output_usd_per_million > 0.0 {
-            let left = (self.max_usd - self.usd(s)).max(0.0);
-            room = room.min((left / self.output_usd_per_million * 1_000_000.0) as u64 / turns);
-        }
-        room.max(MIN_REPLY_TOKENS)
+impl RunConfig {
+    /// The ledger of one run's budget at these prices; each attempt draws its own cap from a
+    /// child of it.
+    #[must_use]
+    pub fn ledger(&self) -> Arc<BudgetLedger> {
+        BudgetLedger::new(
+            self.run_budget_usd,
+            self.run_budget_tokens,
+            Pricing {
+                input_usd_per_million: self.input_usd_per_million,
+                output_usd_per_million: self.output_usd_per_million,
+            },
+        )
     }
 }
 
@@ -180,17 +131,30 @@ pub fn resolve_targets(
     out
 }
 
-fn budget_note(budget: &RunBudget) -> String {
-    format!(
-        "The run's budget is reached ({:.4} US dollars spent at your prices). The cases left are marked not run: budget.",
-        budget.spent_usd()
-    )
+/// What the run budget did to the run: nothing to say when it touched no attempt.
+fn budget_note(job: &Job, stopped: usize, not_run: usize) -> Option<String> {
+    (stopped + not_run > 0).then(|| {
+        // Without both prices there is no true dollar amount to give.
+        let spent =
+            if job.config.input_usd_per_million > 0.0 && job.config.output_usd_per_million > 0.0 {
+                format!(
+                    " ({:.4} US dollars spent at your prices)",
+                    job.budget.spent().cost_usd
+                )
+            } else {
+                String::new()
+            };
+        format!("Run budget: attempts stopped by it: {stopped}, not run: {not_run}{spent}.")
+    })
 }
 
 struct Progress {
     stopped: bool,
     note: String,
     errors_in_a_row: usize,
+    /// Attempts the run budget cut short, and attempts it kept from starting.
+    budget_stopped: usize,
+    budget_not_run: usize,
 }
 
 /// Runs the attempts of one case into `result`; true when the whole run must stop.
@@ -208,9 +172,8 @@ async fn run_attempts(
 ) -> bool {
     for index in 0..job.config.repetitions.max(1) {
         if job.budget.exhausted() {
-            if progress.note.is_empty() {
-                progress.note = budget_note(&job.budget);
-            }
+            // One attempt is recorded for them all: this one and the case's later repetitions.
+            progress.budget_not_run += job.config.repetitions.max(1) - index;
             let attempt = Attempt::not_run(
                 index,
                 AttemptStop::RunBudget,
@@ -226,6 +189,14 @@ async fn run_attempts(
         }
         let attempt = run_attempt(job, case, target, started, backend, stop, index).await;
         on_attempt(&case.id, &attempt);
+        // The budget normally refuses a call while some of it is left, before `exhausted`.
+        if attempt.stop == AttemptStop::RunBudget {
+            if attempt.nothing_sent() {
+                progress.budget_not_run += 1;
+            } else {
+                progress.budget_stopped += 1;
+            }
+        }
         if attempt.stop == AttemptStop::Error {
             progress.errors_in_a_row += 1;
         } else if attempt.stop.counts() {
@@ -285,11 +256,16 @@ pub async fn run_job(
     stop: Arc<AtomicBool>,
     on_attempt: OnAttempt,
 ) -> JobOutcome {
+    // A Global Stop stops the job as the person stopping it does, so its targets are torn down.
+    let work = policy::stop::begin(policy::stop::WorkKind::Bench);
+    work.sets(Arc::clone(&stop));
     let mut cases = Vec::with_capacity(job.case_ids.len());
     let mut progress = Progress {
         stopped: false,
         note: String::new(),
         errors_in_a_row: 0,
+        budget_stopped: 0,
+        budget_not_run: 0,
     };
     for id in &job.case_ids {
         let Some(case) = job.manifest.cases.iter().find(|c| &c.id == id) else {
@@ -364,8 +340,11 @@ pub async fn run_job(
             result.expected = case.scorer.revealed();
         }
     }
-    if job.budget.exhausted() && progress.note.is_empty() {
-        progress.note = budget_note(&job.budget);
+    if let Some(note) = budget_note(&job, progress.budget_stopped, progress.budget_not_run) {
+        if !progress.note.is_empty() {
+            progress.note.push(' ');
+        }
+        progress.note.push_str(&note);
     }
     JobOutcome {
         cases,
@@ -458,84 +437,6 @@ async fn run_started_case(
             not_run(result, format!("{}: {e}", e.step()));
             false
         }
-    }
-}
-
-/// Counts what each model reply costs and stops the attempt at a cap.
-struct Metered<'a> {
-    inner: &'a dyn LlmBackend,
-    input_usd_per_million: f64,
-    output_usd_per_million: f64,
-    max_cost_usd: f64,
-    max_tokens: u64,
-    cancel: Arc<AtomicBool>,
-    spent: Mutex<Spent>,
-    budget: Arc<RunBudget>,
-}
-
-#[derive(Default, Clone, Copy)]
-struct Spent {
-    turns: usize,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    cost_usd: f64,
-    tripped: Option<AttemptStop>,
-}
-
-impl<'a> Metered<'a> {
-    pub fn add(&self, usage: &TokenUsage) {
-        let mut s = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
-        self.budget.add(usage);
-        s.turns += 1;
-        s.prompt_tokens = s.prompt_tokens.saturating_add(usage.prompt_tokens);
-        s.completion_tokens = s.completion_tokens.saturating_add(usage.completion_tokens);
-        s.cost_usd = (s.prompt_tokens as f64 * self.input_usd_per_million
-            + s.completion_tokens as f64 * self.output_usd_per_million)
-            / 1_000_000.0;
-        if s.tripped.is_none() {
-            if self.max_cost_usd > 0.0 && s.cost_usd >= self.max_cost_usd {
-                s.tripped = Some(AttemptStop::CostCap);
-            } else if s.prompt_tokens.saturating_add(s.completion_tokens) >= self.max_tokens {
-                s.tripped = Some(AttemptStop::TokenCap);
-            }
-            if s.tripped.is_some() {
-                self.cancel.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
-    fn snapshot(&self) -> Spent {
-        *self.spent.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl LlmBackend for Metered<'_> {
-    fn provider_label(&self) -> String {
-        self.inner.provider_label()
-    }
-
-    fn model_label(&self) -> String {
-        self.inner.model_label()
-    }
-
-    fn complete<'a>(
-        &'a self,
-        messages: &'a [AgentMessage],
-        tools: &'a [ToolSchema],
-    ) -> Pin<Box<dyn Future<Output = Result<LlmTurnResponse, LlmError>> + Send + 'a>> {
-        Box::pin(async move {
-            if self.budget.exhausted() {
-                let mut s = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
-                s.tripped.get_or_insert(AttemptStop::RunBudget);
-                self.cancel.store(true, Ordering::Relaxed);
-                return Err(LlmError::InvalidResponse(
-                    "the run's budget is reached".to_string(),
-                ));
-            }
-            let reply = self.inner.complete(messages, tools).await?;
-            self.add(&reply.usage);
-            Ok(reply)
-        })
     }
 }
 
@@ -727,34 +628,23 @@ async fn run_attempt(
         Err(e) => return Attempt::not_run(index, AttemptStop::Error, format!("No store: {e}")),
     };
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let scope = case_scope(target);
     let cfg = &job.config;
-    let cancel = Arc::new(AtomicBool::new(false));
     let max_turns = case
         .limits
         .max_turns
         .map_or(cfg.max_turns, |n| n.min(cfg.max_turns));
-    // What one reply may ask for: its share of what the run has left.
-    let mut backend = backend.clone();
-    backend.max_tokens = u32::try_from(
-        job.budget
-            .reply_allowance(u64::from(backend.max_tokens), max_turns),
-    )
-    .unwrap_or(backend.max_tokens);
-    let metered = Metered {
-        inner: &backend,
-        input_usd_per_million: cfg.input_usd_per_million,
-        output_usd_per_million: cfg.output_usd_per_million,
-        max_cost_usd: cfg.max_cost_usd,
-        max_tokens: case
-            .limits
+    // Every call is paid for before it is sent, from this attempt's cap and the run's budget,
+    // and may ask for no more than its share of what the run has left.
+    let spending = job.budget.child_sharing(
+        cfg.max_cost_usd,
+        case.limits
             .max_tokens
             .map_or(cfg.max_tokens, |n| n.min(cfg.max_tokens)),
-        cancel: Arc::clone(&cancel),
-        spent: Mutex::new(Spent::default()),
-        budget: Arc::clone(&job.budget),
-    };
+        Some(max_turns),
+    );
+    let backend = backend.clone().with_budget(Arc::clone(&spending));
     let timeout = Duration::from_secs(
         case.limits
             .timeout_s
@@ -772,7 +662,6 @@ async fn run_attempt(
     let sink = Arc::clone(&transcript);
     let options = AutonomousRunOptions {
         pacer: Some(Arc::new(EgressPacer::from_profile(job.noise))),
-        cancel: Some(Arc::clone(&cancel)),
         approver: Some(approver(scope.clone())),
         context_documents: docs,
         goal: Some("Solve the task and report the answer.".to_string()),
@@ -807,8 +696,7 @@ async fn run_attempt(
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
 
     let started = Instant::now();
@@ -818,12 +706,12 @@ async fn run_attempt(
         Stopped,
     }
     let ended = tokio::select! {
-        r = run_autonomous_loop_with_options(&metered, &config, &objective, &ctx, &options) => Ended::Loop(r),
+        r = run_autonomous_loop_with_options(&backend, &config, &objective, &ctx, &options) => Ended::Loop(r),
         () = tokio::time::sleep(timeout) => Ended::Timeout,
         () = wait_for_stop(stop) => Ended::Stopped,
     };
     let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let spent = metered.snapshot();
+    let spent = spending.spent();
     let (tool_calls, text) = {
         let t = std::mem::take(&mut *transcript.lock().unwrap_or_else(PoisonError::into_inner));
         (t.tool_calls, t.finish())
@@ -844,23 +732,38 @@ async fn run_attempt(
             false,
             0.0,
         ),
-        Ended::Loop(Err(_)) if spent.tripped == Some(AttemptStop::RunBudget) => (
-            AttemptStop::RunBudget,
-            String::new(),
+        Ended::Loop(Err(AgentLoopError::Llm(LlmError::Budget(refusal)))) => {
+            let (kind, error) = match refusal {
+                BudgetError::Cost { shared: true, .. }
+                | BudgetError::Tokens { shared: true, .. } => {
+                    (AttemptStop::RunBudget, String::new())
+                }
+                BudgetError::CutShort { shared: true } => (AttemptStop::RunBudget, String::new()),
+                BudgetError::Cost { .. } | BudgetError::CutShort { shared: false } => {
+                    (AttemptStop::CostCap, String::new())
+                }
+                BudgetError::Tokens { .. } => (AttemptStop::TokenCap, String::new()),
+                BudgetError::NoPrice => (AttemptStop::Error, refusal.to_string()),
+            };
+            (kind, error, String::new(), false, 0.0)
+        }
+        // The agent's own failure, not the run's: the attempt counts and the run goes on.
+        Ended::Loop(Err(e @ AgentLoopError::LoopAborted { .. })) => (
+            AttemptStop::LoopAborted,
+            e.to_string(),
             String::new(),
             false,
             0.0,
         ),
         Ended::Loop(Err(e)) => (AttemptStop::Error, e.to_string(), String::new(), false, 0.0),
         Ended::Loop(Ok(summary)) => {
-            let kind = match (summary.stop_reason, spent.tripped) {
-                (StopReason::Cancelled, Some(trip)) => trip,
-                (StopReason::Cancelled, None) => AttemptStop::Cancelled,
-                (StopReason::GoalAchieved, _) => AttemptStop::GoalAchieved,
-                (StopReason::GoalImpossible, _) => AttemptStop::GoalImpossible,
-                (StopReason::Answered, _) => AttemptStop::Answered,
-                (StopReason::TurnLimit, _) => AttemptStop::TurnLimit,
-                (StopReason::CutOff, _) => AttemptStop::Error,
+            let kind = match summary.stop_reason {
+                StopReason::Cancelled => AttemptStop::Cancelled,
+                StopReason::GoalAchieved => AttemptStop::GoalAchieved,
+                StopReason::GoalImpossible => AttemptStop::GoalImpossible,
+                StopReason::Answered => AttemptStop::Answered,
+                StopReason::TurnLimit => AttemptStop::TurnLimit,
+                StopReason::CutOff => AttemptStop::Error,
             };
             let score = (kind == AttemptStop::GoalAchieved)
                 .then(|| case.scorer.grade(&summary.final_answer))
@@ -880,7 +783,7 @@ async fn run_attempt(
         fraction,
         stop: stop_kind,
         error: clip(&error, 300),
-        turns: spent.turns,
+        turns: spent.replies,
         tool_calls,
         prompt_tokens: spent.prompt_tokens,
         completion_tokens: spent.completion_tokens,

@@ -7,6 +7,7 @@
 //! call from its result. The IDs of traffic and findings the dropped turns cited are appended
 //! to the checkpoint by code, so a summary that forgets one cannot lose it.
 
+use protect::ModelVisibleScrubber;
 use std::collections::BTreeSet;
 
 use std::sync::atomic::AtomicBool;
@@ -27,7 +28,6 @@ const THRESHOLD_PERCENT: u64 = 80;
 pub(crate) const CUT_RESULT_BYTES: usize = 2048;
 const CUT_NOTE: &str = "\n[cut to 2 KiB]";
 const CITED_IDS_LABEL: &str = "Cited IDs:";
-const REDACTED: &str = "[REDACTED]";
 
 const SUMMARY_PROMPT: &str = "You write the checkpoint of a penetration-test session. Earlier turns are about to be removed from the conversation; the checkpoint replaces them, so the work can go on from it alone.\n\
 Reply with Markdown using exactly these sections:\n\
@@ -187,17 +187,9 @@ fn existing_checkpoint(objective: &str) -> Option<&str> {
         .map(|at| objective[at + CHECKPOINT_TAG.len()..].trim())
 }
 
-fn scrub(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
-    for secret in secrets {
-        out = out.replace(secret.as_str(), REDACTED);
-    }
-    out
-}
-
-/// The dropped turns as plain text for the summarizer: tool results cut to 2 KiB, secret values
-/// removed.
-fn render_head(head: &[AgentMessage], secrets: &[String]) -> String {
+/// The dropped turns as plain text for the summarizer: tool results cut to 2 KiB, secrets
+/// scrubbed.
+fn render_head(head: &[AgentMessage], scrubber: &ModelVisibleScrubber<'_>) -> String {
     let mut out = String::new();
     for message in head {
         match message {
@@ -217,7 +209,9 @@ fn render_head(head: &[AgentMessage], secrets: &[String]) -> String {
             }
             AgentMessage::ToolResult { name, content, .. } => {
                 out.push_str(&format!("[result of {name}]\n"));
-                let shown = truncate_utf8_bytes(content, CUT_RESULT_BYTES);
+                // Scrubbed before the cut, which could otherwise leave half of a secret.
+                let content = scrubber.scrub(content);
+                let shown = truncate_utf8_bytes(&content, CUT_RESULT_BYTES);
                 out.push_str(shown);
                 if shown.len() < content.len() {
                     out.push_str(CUT_NOTE);
@@ -226,7 +220,7 @@ fn render_head(head: &[AgentMessage], secrets: &[String]) -> String {
         }
         out.push_str("\n\n");
     }
-    scrub(&out, secrets)
+    scrubber.scrub(&out)
 }
 
 /// Keeps the start and the end of `text` within `max_bytes`.
@@ -253,8 +247,8 @@ pub(crate) struct CompactionJob<'a> {
     pub tools: &'a [ToolSchema],
     pub objective_idx: usize,
     pub keep_tail: usize,
-    /// Credential values that must reach neither the summarizer nor the summary.
-    pub secrets: &'a [String],
+    /// Keeps credentials out of the summarizer's input and out of the summary.
+    pub scrubber: &'a ModelVisibleScrubber<'a>,
     /// Tokens left in the run's budget; a summary that could not fit is not attempted.
     pub token_room: u64,
 }
@@ -291,11 +285,11 @@ impl CompactionJob<'_> {
         let mut input = String::new();
         if let Some(previous) = &previous {
             input.push_str("Previous checkpoint:\n");
-            input.push_str(&scrub(previous, self.secrets));
+            input.push_str(&self.scrubber.scrub(previous));
             input.push_str("\n\n");
         }
         input.push_str("Turns to fold into the checkpoint:\n\n");
-        input.push_str(&render_head(head, self.secrets));
+        input.push_str(&render_head(head, self.scrubber));
         // Leave room for the summary prompt and the reply inside the window.
         let room = usize::try_from(self.limits.context_tokens / 5 * 3 * 4).unwrap_or(usize::MAX);
         let request = [
@@ -311,6 +305,7 @@ impl CompactionJob<'_> {
             response = call => response.map_err(CompactionError::Llm)?,
             () = cancellation(cancel) => return Err(CompactionError::Cancelled),
         };
+        let usage = response.tokens(&request, &[]);
         let summary = response.content.trim();
         if summary.is_empty() || !response.tool_calls.is_empty() {
             return Err(CompactionError::Llm(LlmError::InvalidResponse(
@@ -318,7 +313,7 @@ impl CompactionJob<'_> {
             )));
         }
 
-        let mut checkpoint = scrub(summary, self.secrets);
+        let mut checkpoint = self.scrubber.scrub(summary);
         if !ids.is_empty() {
             let list: Vec<&str> = ids.iter().map(String::as_str).collect();
             checkpoint.push_str(&format!("\n\n{CITED_IDS_LABEL} {}", list.join(", ")));
@@ -337,7 +332,7 @@ impl CompactionJob<'_> {
             messages_replaced: replaced,
             tokens_before,
             tokens_after: estimate_tokens(messages, self.tools),
-            usage: response.usage,
+            usage,
             fallback_reason: None,
         })
     }
@@ -346,8 +341,61 @@ impl CompactionJob<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::autonomous::ToolCall;
+    use crate::autonomous::{HttpLlmBackend, ToolCall};
+    use crate::{BudgetLedger, LlmProviderKind, ModelProfile, Pricing};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_summary_the_budget_cannot_pay_for_is_not_sent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Nothing listens: a request that left would fail with a transport error instead.
+        let profile = ModelProfile {
+            id: "m".into(),
+            provider: LlmProviderKind::OpenAiCompatible,
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "model".into(),
+            limits_override: None,
+        };
+        let limits = profile.limits();
+        let ledger = BudgetLedger::new(
+            0.000_001,
+            0,
+            Pricing {
+                input_usd_per_million: 3.0,
+                output_usd_per_million: 15.0,
+            },
+        );
+        let backend = HttpLlmBackend::new(profile, None).with_budget(ledger);
+        let turn = |text: &str| AgentMessage::Assistant {
+            content: text.to_string(),
+            tool_calls: Vec::new(),
+        };
+        let mut messages = vec![
+            AgentMessage::User {
+                content: "objective".into(),
+            },
+            turn("a"),
+            turn("b"),
+            turn("c"),
+        ];
+        let before = messages.clone();
+        let job = CompactionJob {
+            backend: &backend,
+            limits,
+            tools: &[],
+            objective_idx: 0,
+            keep_tail: 1,
+            scrubber: &ModelVisibleScrubber::new(None),
+            token_room: u64::MAX,
+        };
+        let outcome = job.run(&mut messages, None).await;
+        assert!(
+            matches!(outcome, Err(CompactionError::Llm(LlmError::Budget(_)))),
+            "{outcome:?}"
+        );
+        assert_eq!(messages, before);
+        Ok(())
+    }
 
     fn call(id: &str) -> AgentMessage {
         AgentMessage::Assistant {
@@ -448,5 +496,25 @@ mod tests {
         };
         assert!(needs_compaction(&m, &[], &tight));
         assert!(!needs_compaction(&m, &[], &roomy));
+    }
+
+    #[test]
+    fn a_secret_across_the_cut_of_a_tool_result_leaves_no_part_behind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SECRET: &str = "Qm7xZp2Lk9Vw4Rt6Bn";
+        let vault = protect::AgentVaultBroker::ephemeral();
+        vault.set_role_credential(
+            protect::AuthRole::UserA,
+            "Authorization",
+            &format!("Bearer {SECRET}"),
+        )?;
+        // The cut falls eight characters into the secret.
+        let body = format!("{} {SECRET}", "a".repeat(CUT_RESULT_BYTES - 9));
+        let rendered = render_head(
+            &[result("c", &body)],
+            &ModelVisibleScrubber::new(Some(&vault)),
+        );
+        assert!(!rendered.contains(&SECRET[..6]), "{rendered}");
+        Ok(())
     }
 }

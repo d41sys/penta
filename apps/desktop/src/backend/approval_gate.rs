@@ -6,9 +6,10 @@ use agent::redact_acp_payload;
 use domain::{ApprovalRuleRecord, CommandAuditRecord, WorkspaceStore};
 use policy::{
     ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, ApprovalRuleMatch, PolicyDecision,
-    evaluate_approval_rules, evaluate_shell_command, evaluate_tool_call_rules, parse_approval_rule,
-    score_command_risk,
+    command_risk_decision, evaluate_approval_rules, evaluate_shell_command,
+    evaluate_tool_call_rules, parse_approval_rule, score_command_risk,
 };
+use protect::{AgentVaultBroker, SecretScanner};
 use serde_json::Value;
 
 use crate::host::now_ms;
@@ -85,7 +86,7 @@ pub fn audit(
     decision: Option<&PolicyDecision>,
     actor: &str,
 ) {
-    let command = super::redact_stream_credentials(&command);
+    let (command, _) = SecretScanner::new().redact_readable(&command);
     let risk = score_command_risk(&command);
     let _ = store.record_command_audit(&CommandAuditRecord {
         id: 0,
@@ -98,6 +99,8 @@ pub fn audit(
     });
 }
 
+/// The saved rules' answer on a shell command, never weaker than its risk; `None` when no rule
+/// matched and the command is not high-risk.
 fn command_rule_decision(
     store: &WorkspaceStore,
     command: &str,
@@ -106,13 +109,19 @@ fn command_rule_decision(
     if matches!(base, PolicyDecision::Deny { .. }) {
         return Some(base.clone());
     }
-    match load_rules(store) {
+    let ruled = match load_rules(store) {
         Ok(rules) => evaluate_approval_rules(command, &rules).map(rule_decision),
         Err(e) => Some(rules_unreadable(&e)),
+    };
+    let risk = command_risk_decision(command);
+    match ruled {
+        Some(ruled) => Some(ruled.strictest(risk)),
+        None => (risk != PolicyDecision::Allow).then_some(risk),
     }
 }
 
 /// Decide a shell command: built-in shell policy denies first, then saved rules, else built-in.
+/// `Deny` > `Ask` > `Allow`: a high-risk command asks even where a rule allows it.
 pub fn decide_command(store: &WorkspaceStore, command: &str) -> PolicyDecision {
     let base = evaluate_shell_command(command);
     command_rule_decision(store, command, &base).unwrap_or(base)
@@ -125,14 +134,21 @@ pub fn gate_command(store: &WorkspaceStore, command: &str, actor: &str) -> Polic
     decision
 }
 
-/// Decide an ACP `execute` shell command without the built-in fallback.
+/// Decide an ACP `execute` shell command without the built-in fallback. The rules see the
+/// command as it is; the audit gets it with the secrets of `vault` masked.
 pub fn gate_agent_command(
     store: &WorkspaceStore,
+    vault: &AgentVaultBroker,
     command: &str,
     actor: &str,
 ) -> Option<PolicyDecision> {
     let decision = command_rule_decision(store, command, &evaluate_shell_command(command));
-    audit(store, command.to_string(), decision.as_ref(), actor);
+    audit(
+        store,
+        vault.redact_tracked(command),
+        decision.as_ref(),
+        actor,
+    );
     decision
 }
 
@@ -156,6 +172,7 @@ pub fn decide_tool_call(
 /// [`decide_tool_call`], recorded in the command audit with credential fields redacted.
 pub fn gate_tool_call(
     store: &WorkspaceStore,
+    vault: &AgentVaultBroker,
     tool_name: &str,
     arguments: &Value,
     actor: &str,
@@ -163,7 +180,10 @@ pub fn gate_tool_call(
     let decision = decide_tool_call(store, tool_name, &arguments.to_string());
     audit(
         store,
-        tool_call_subject(tool_name, &redact_acp_payload(arguments).to_string()),
+        vault.redact_tracked(&tool_call_subject(
+            tool_name,
+            &redact_acp_payload(arguments).to_string(),
+        )),
         decision.as_ref(),
         actor,
     );
@@ -177,7 +197,7 @@ mod tests {
     use policy::PolicyDecision;
     use serde_json::json;
 
-    use super::{gate_command, gate_tool_call, save_rule as save_validated};
+    use super::{AgentVaultBroker, gate_command, gate_tool_call, save_rule as save_validated};
 
     fn save_rule(store: &WorkspaceStore, id: &str, kind: &str, pattern: &str, action: &str) {
         store
@@ -196,17 +216,27 @@ mod tests {
     #[test]
     fn saved_rules_decide_agent_tool_calls_and_terminal_commands_and_fill_the_audit() {
         let store = WorkspaceStore::open_in_memory().expect("store");
+        let vault = AgentVaultBroker::ephemeral();
         let args = json!({ "method": "DELETE", "url": "http://127.0.0.1:3000/api/users/1" });
-        assert_eq!(gate_tool_call(&store, "http_request", &args, "agent"), None);
+        assert_eq!(
+            gate_tool_call(&store, &vault, "http_request", &args, "agent"),
+            None
+        );
 
         save_rule(&store, "no-delete", "string", "\"DELETE\"", "deny");
         save_rule(&store, "ask-http", "string", "http_request", "ask");
         assert!(matches!(
-            gate_tool_call(&store, "http_request", &args, "agent"),
+            gate_tool_call(&store, &vault, "http_request", &args, "agent"),
             Some(PolicyDecision::Deny { .. })
         ));
         assert!(matches!(
-            gate_tool_call(&store, "http_request", &json!({ "method": "GET" }), "agent"),
+            gate_tool_call(
+                &store,
+                &vault,
+                "http_request",
+                &json!({ "method": "GET" }),
+                "agent"
+            ),
             Some(PolicyDecision::RequireApproval { .. })
         ));
 
@@ -236,6 +266,38 @@ mod tests {
                 ("agent", "no rule"),
             ]
         );
+    }
+
+    #[test]
+    fn a_high_risk_command_asks_whatever_a_saved_allow_rule_says() {
+        let store = WorkspaceStore::open_in_memory().expect("store");
+        let vault = AgentVaultBroker::ephemeral();
+        save_rule(
+            &store,
+            "allow-systemctl",
+            "argv_prefix",
+            "systemctl",
+            "allow",
+        );
+        let risky = "systemctl disable --root=/etc/ sshd";
+        assert!(matches!(
+            gate_command(&store, "systemctl status sshd", "operator"),
+            PolicyDecision::Allow
+        ));
+        for decision in [
+            gate_command(&store, risky, "operator"),
+            super::gate_agent_command(&store, &vault, risky, "acp").expect("decided"),
+        ] {
+            assert!(
+                matches!(&decision, PolicyDecision::RequireApproval { reason } if reason.contains("risk")),
+                "{decision:?}"
+            );
+        }
+        save_rule(&store, "no-systemctl", "string", "systemctl", "deny");
+        assert!(matches!(
+            gate_command(&store, risky, "operator"),
+            PolicyDecision::Deny { .. }
+        ));
     }
 
     #[test]

@@ -664,7 +664,8 @@ fn a_catalogue_of_twelve_hundred_builds_the_rows_in_sight_and_a_tab_switch_shape
         let r = w.rt.rect_of("policy-grc-control-SYN-0000").unwrap();
         w.sink.take();
         for i in 0..30 {
-            w.rt.pointer_move(r.x + 40.0, r.y + 4.0 + (i % 8) as f32 * r.h);
+            // In the row's left inset: over its words, a cut name's tooltip would draw.
+            w.rt.pointer_move(r.x + 4.0, r.y + 4.0 + (i % 8) as f32 * r.h);
             w.rt.advance(1.0 / 60.0);
             w.rt.frame();
         }
@@ -716,5 +717,26 @@ fn a_catalogue_of_twelve_hundred_builds_the_rows_in_sight_and_a_tab_switch_shape
             "sub-tab switch {i}: 1 200 controls cost {big:?}, 200 cost {small:?}"
         );
         assert!(big.texts_shaped < 1500, "switch {i} shaped {big:?}");
+    }
+}
+
+#[test]
+fn posture_exports_go_through_safe_mode() {
+    let cat = synthetic(1);
+    let mut posture = domain::grc::posture::Posture::new("synthetic");
+    let state = posture.states.entry("SYN-0000".to_string()).or_default();
+    state.note = "Set-Cookie: sid=Zq7Lm2Xa4Kp9".to_string();
+    state.status = domain::grc::posture::ImplStatus::Implemented;
+    for format in [Format::Oscal, Format::Csv, Format::Markdown] {
+        let out = super::export::render_text(
+            format,
+            &cat,
+            &posture,
+            "W",
+            0,
+            "2026-01-01",
+            &Default::default(),
+        );
+        assert!(!out.contains("Zq7Lm2Xa4Kp9"), "{out}");
     }
 }

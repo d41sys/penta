@@ -4,14 +4,12 @@
 
 use proxy::{WsMatchKind, WsRewriteRule, WsRuleDirection};
 use weft::kit::{SwitchSize, Tone};
-use weft::{Align, Builtin, Cx, El, Role, col, el, row};
+use weft::{Align, Builtin, Cx, El, col};
 
 use super::http;
 use crate::App;
-use crate::panes::intercept::table::{
-    W, cell, data, empty, fit, note, row_of, strip as strip_of, words,
-};
-use ui::{self, FadeScroll, Kind, Size, grid};
+use ui::form::Width;
+use ui::{self, Kind, space};
 
 const DIRECTIONS: &[(WsRuleDirection, &str)] = &[
     (WsRuleDirection::ClientToServer, "Client → server"),
@@ -37,6 +35,8 @@ pub struct RuleForm {
     pub comment: String,
     /// Only connections whose URL is in the workspace scope.
     pub in_scope_only: bool,
+    /// The form is shown: a rule is being edited or a new one written.
+    pub open: bool,
     pub dir_open: bool,
     pub kind_open: bool,
     pub error: Option<String>,
@@ -53,6 +53,7 @@ impl Default for RuleForm {
             replacement: String::new(),
             comment: String::new(),
             in_scope_only: false,
+            open: false,
             dir_open: false,
             kind_open: false,
             error: None,
@@ -186,6 +187,7 @@ fn edit_rule(app: &mut App, index: usize) {
         replacement: rule.replacement,
         comment: rule.comment,
         in_scope_only: rule.in_scope_only,
+        open: true,
         dir_open: false,
         kind_open: false,
         error: None,
@@ -236,33 +238,9 @@ fn matches(rule: &WsRewriteRule, query: &str) -> bool {
         .any(|s| s.to_lowercase().contains(&q))
 }
 
-fn rule_cols(ink: &grid::Ink, size: Size) -> Vec<(&'static str, W)> {
-    if size == Size::Compact {
-        return vec![
-            ("On", fit(ink, 0, "Switch")),
-            ("Match", W::Share(1.0)),
-            ("Replace", W::Share(1.0)),
-        ];
-    }
-    vec![
-        ("On", fit(ink, 0, "Switch")),
-        ("Type", fit(ink, 1, "Literal")),
-        ("Match", W::Share(1.0)),
-        ("Replace", W::Share(1.0)),
-        ("Scope", fit(ink, 4, "Client → server")),
-        ("Note", W::Share(0.7)),
-    ]
-}
-
-fn rule_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::of(t);
-    let Some(rule) = app.match_replace.ws.rules.get(i) else {
-        return el();
-    };
+fn rule_row(app: &App, cx: &Cx, i: usize, rule: &WsRewriteRule) -> ui::RailRow<App> {
     let selected = app.match_replace.ws.form.editing.as_ref() == Some(&rule.id);
-    let cols = rule_cols(&ink, size);
-    let sw = ui::switch(
+    let on = ui::switch(
         format!("websockets-rule-on-{i}"),
         format!("Enable rule {}", rule.pattern),
     )
@@ -271,161 +249,117 @@ fn rule_row(app: &App, cx: &Cx, i: usize, size: Size) -> El<App> {
     .hide_label()
     .on_change(move |s: &mut App, _, next| toggle_rule(s, i, next))
     .build(cx);
-    let pattern =
-        data(&ink, rule.pattern.clone(), ink.body).key(format!("websockets-rule-{i}-match"));
-    let replacement = data(&ink, rule.replacement.clone(), ink.body);
-    let cells = if size == Size::Compact {
-        vec![
-            cell(&ink, 0, cols[0].1, sw),
-            cell(&ink, 1, cols[1].1, pattern),
-            cell(&ink, 2, cols[2].1, replacement),
-        ]
+    let change = format!("{} → {}", rule.pattern, rule.replacement);
+    let (name, detail) = if rule.comment.is_empty() {
+        (
+            change,
+            format!("{}, {}", kind_label(rule.kind), dir_label(rule.direction)),
+        )
     } else {
-        vec![
-            cell(&ink, 0, cols[0].1, sw),
-            cell(
-                &ink,
-                1,
-                cols[1].1,
-                words(&ink, kind_label(rule.kind), ink.muted),
-            ),
-            cell(&ink, 2, cols[2].1, pattern),
-            cell(&ink, 3, cols[3].1, replacement),
-            cell(
-                &ink,
-                4,
-                cols[4].1,
-                words(&ink, dir_label(rule.direction), ink.muted),
-            ),
-            cell(
-                &ink,
-                5,
-                cols[5].1,
-                words(&ink, rule.comment.clone(), ink.muted),
-            ),
-        ]
+        (rule.comment.clone(), change)
     };
-    row_of(format!("websockets-rule-row-{i}"), &ink, selected, cells)
-        .opacity(if rule.enabled { 1.0 } else { 0.55 })
-        .on_press(move |s: &mut App| edit_rule(s, i))
+    ui::rail_row(format!("websockets-rule-row-{i}"), name)
+        .detail(detail)
+        .lead(on)
+        .selected(selected)
+        .dim(!rule.enabled)
+        .on_press(move |s: &mut App, _| edit_rule(s, i))
 }
 
-/// The rules table, filtered by `query`.
-pub fn table(app: &App, cx: &Cx, size: Size, query: &str) -> El<App> {
-    let t = cx.theme();
-    let s = &app.match_replace.ws;
-    let mut region = col().key("websockets-rules").w_full().h_full();
-    if let Some(err) = &s.save_error {
-        region = region.child(
-            row()
-                .key("websockets-rules-save-err")
-                .w_full()
-                .role(Role::Alert)
-                .align(Align::Center)
-                .child(note(
-                    cx,
-                    "websockets-rules-save-err-text",
-                    err.clone(),
-                    t.colors.danger,
-                ))
-                .child(
-                    ui::button(cx, "websockets-rules-save", "Save again", Kind::Quiet)
-                        .disabled(s.saving)
-                        .on_press(|app: &mut App, _| save_all(app))
-                        .build(cx)
-                        .shrink(0.0),
-                ),
-        );
-    }
-    if s.rules.is_empty() {
-        return region.child(empty(
-            "websockets-rules-empty",
-            "No WebSocket rules yet",
-            "Add a rule with the form to rewrite WebSocket payloads live through the proxy.",
-            cx,
-            None,
-        ));
-    }
-    let shown: Vec<usize> = s
+/// The rows of the rail for the rules that read as matching `query`.
+pub fn rows(app: &App, cx: &Cx, query: &str) -> Vec<ui::RailRow<App>> {
+    app.match_replace
+        .ws
         .rules
         .iter()
         .enumerate()
         .filter(|(_, r)| matches(r, query))
-        .map(|(i, _)| i)
-        .collect();
-    if shown.is_empty() {
-        return region.child(empty(
-            "websockets-rules-none",
-            "No rule matches the search",
-            "Clear the search to see every rule.",
-            cx,
-            None,
-        ));
-    }
-    region.child(
+        .map(|(i, r)| rule_row(app, cx, i, r))
+        .collect()
+}
+
+/// The words of a save that failed, with Save again.
+pub fn problems(app: &App, cx: &Cx) -> Option<El<App>> {
+    let s = &app.match_replace.ws;
+    let err = s.save_error.as_ref()?;
+    Some(
         col()
+            .key("websockets-rules-save-err")
             .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "websockets-rules-scroll", ui::Surface::Island)
+            .gap(space::XS)
+            .align(Align::Start)
+            .child(ui::form::error(
+                cx.theme(),
+                "websockets-rules-save-err-text",
+                err,
+            ))
             .child(
-                col()
-                    .key("websockets-rules-rows")
-                    .w_full()
-                    .children(shown.iter().map(|&at| rule_row(app, cx, at, size))),
+                ui::button(cx, "websockets-rules-save", "Save again", Kind::Quiet)
+                    .disabled(s.saving)
+                    .on_press(|app: &mut App, _| save_all(app))
+                    .build(cx),
             ),
     )
 }
 
-/// The rules table's column names, the strip of the rules part.
-pub fn strip(cx: &Cx, size: Size) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    strip_of(t, "websockets-rules-head", &ink, &rule_cols(&ink, size))
+/// Whether there is nothing to list and nothing being written.
+pub fn nothing(app: &App) -> bool {
+    let s = &app.match_replace.ws;
+    s.rules.is_empty() && !s.form.open
 }
 
 /// A new rule in the editor.
 pub fn add_rule(app: &mut App) {
-    app.match_replace.ws.form = RuleForm::default();
+    app.match_replace.ws.form = RuleForm {
+        open: true,
+        ..RuleForm::default()
+    };
 }
 
 fn input(
     cx: &Cx,
-    rows: http::Rows,
     key: &str,
     label: &str,
     value: &str,
     placeholder: &str,
     set: fn(&mut RuleForm, String),
+    error: Option<&str>,
 ) -> El<App> {
-    rows.text(
+    let control = ui::field(cx, key, label, value.to_string())
+        .placeholder(placeholder.to_string())
+        .on_change(move |s: &mut App, _, v| set(&mut s.match_replace.ws.form, v))
+        .on_submit(|s: &mut App, _| submit_form(s))
+        .build(cx)
+        .w_full();
+    http::labelled(
         cx,
         key,
         label,
         "",
-        ui::field(cx, key, label, value.to_string())
-            .placeholder(placeholder.to_string())
-            .on_change(move |s: &mut App, _, v| set(&mut s.match_replace.ws.form, v))
-            .on_submit(|s: &mut App, _| submit_form(s))
-            .build(cx),
+        control,
+        error.map(|e| ("websockets-rule-form-err", e)),
     )
 }
 
-/// The editor's title: a new rule or the saved one being changed.
-pub fn editor_title(app: &App) -> &'static str {
-    if app.match_replace.ws.form.editing.is_some() {
-        "Edit rule"
-    } else {
-        "New rule"
-    }
-}
-
-/// The editor of the selected rule (a new one when none is): its fields, then Move up, Move
-/// down, Delete, Cancel and Save.
+/// The editor of the selected or new rule: its fields, then Move up, Move down, Delete, Cancel
+/// and Save.
 pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let rows = http::Rows::of(cx, width);
     let s = &app.match_replace.ws;
     let f = &s.form;
+    if !f.open {
+        let add = ui::button(cx, "websockets-rule-editor-add", "Add rule", Kind::Quiet)
+            .icon(Builtin::Plus)
+            .on_press(|s: &mut App, _| add_rule(s))
+            .build(cx);
+        return ui::empty_state(
+            cx,
+            "websockets-rule-editor-empty",
+            "No rule selected",
+            Some("Select a rule to edit it, or add one."),
+            Some(add),
+        );
+    }
+    let inner = http::form_w(cx, width);
     let dir_idx = DIRECTIONS
         .iter()
         .position(|(d, _)| *d == f.direction)
@@ -434,6 +368,7 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
     let dir_select = ui::select("websockets-rule-dir", "Scope")
         .options(DIRECTIONS.iter().map(|(_, l)| *l))
         .selected(Some(dir_idx))
+        .max_w(f32::MAX)
         .open(f.dir_open)
         .on_open(|s: &mut App, open| s.match_replace.ws.form.dir_open = open)
         .on_choose(|s: &mut App, i| {
@@ -441,10 +376,12 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 s.match_replace.ws.form.direction = *dir;
             }
         })
-        .build(cx);
+        .build(cx)
+        .w_full();
     let kind_select = ui::select("websockets-rule-kind", "Type")
         .options(KINDS.iter().map(|(_, l)| *l))
         .selected(Some(kind_idx))
+        .max_w(f32::MAX)
         .open(f.kind_open)
         .on_open(|s: &mut App, open| s.match_replace.ws.form.kind_open = open)
         .on_choose(|s: &mut App, i| {
@@ -452,45 +389,65 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 s.match_replace.ws.form.kind = *kind;
             }
         })
-        .build(cx);
+        .build(cx)
+        .w_full();
     let repl_placeholder = if f.kind == WsMatchKind::Regex {
         "$1 inserts group 1"
     } else {
         "Replacement"
     };
     let rule = vec![
-        ui::form::inline(cx, "websockets-rule-kind-row", "Type", "", kind_select),
-        input(
-            cx,
-            rows,
-            "websockets-rule-pattern",
-            "Match",
-            &f.pattern,
-            "Text or regex to match",
-            |f, v| f.pattern = v,
+        (
+            Width::Short,
+            http::labelled(cx, "websockets-rule-kind", "Type", "", kind_select, None),
         ),
-        input(
-            cx,
-            rows,
-            "websockets-rule-replacement",
-            "Replace with",
-            &f.replacement,
-            repl_placeholder,
-            |f, v| f.replacement = v,
+        (
+            Width::Full,
+            input(
+                cx,
+                "websockets-rule-pattern",
+                "Match",
+                &f.pattern,
+                "Text or regex to match",
+                |f, v| f.pattern = v,
+                f.error.as_deref(),
+            ),
         ),
-        input(
-            cx,
-            rows,
-            "websockets-rule-comment",
-            "Note",
-            &f.comment,
-            "Optional note",
-            |f, v| f.comment = v,
+        (
+            Width::Full,
+            input(
+                cx,
+                "websockets-rule-replacement",
+                "Replace with",
+                &f.replacement,
+                repl_placeholder,
+                |f, v| f.replacement = v,
+                None,
+            ),
+        ),
+        (
+            Width::Full,
+            input(
+                cx,
+                "websockets-rule-comment",
+                "Note",
+                &f.comment,
+                "Optional note",
+                |f, v| f.comment = v,
+                None,
+            ),
         ),
     ];
     let applies = vec![
-        ui::form::inline(cx, "websockets-rule-dir-row", "Scope", "", dir_select),
-        http::switch_row(
+        ui::form::grid(
+            cx,
+            inner,
+            vec![(
+                Width::Medium,
+                http::labelled(cx, "websockets-rule-dir", "Scope", "", dir_select, None),
+            )],
+        ),
+        http::switch_line(
             cx,
             "websockets-rule-in-scope",
             "Only in-scope items",
@@ -524,19 +481,16 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .build(cx),
         ]);
     }
-    let mut actions = ui::button_row("websockets-rule-actions");
-    if at.is_some() {
-        actions = actions.button("websockets-rule-cancel", "Cancel", Kind::Ghost, |b| {
-            b.on_press(|s: &mut App, _| add_rule(s))
-        });
-    }
     let saving = s.saving;
     let submit_label = if at.is_some() {
         "Save rule"
     } else {
         "Add rule"
     };
-    let actions = actions
+    let actions = ui::button_row("websockets-rule-actions")
+        .button("websockets-rule-cancel", "Cancel", Kind::Ghost, |b| {
+            b.on_press(|s: &mut App, _| s.match_replace.ws.form = RuleForm::default())
+        })
         .button(
             "websockets-rule-submit",
             submit_label,
@@ -544,15 +498,25 @@ pub fn editor(app: &App, cx: &Cx, width: f32) -> El<App> {
             move |b| b.disabled(saving).on_press(|s: &mut App, _| submit_form(s)),
         )
         .build(cx);
+    let title = if at.is_some() {
+        "Edit rule"
+    } else {
+        "New rule"
+    };
     http::editor_frame(
         cx,
         "websockets-rule-editor",
         vec![
-            ui::form::section(cx, "websockets-rule-rule", "Rule", None, rule),
-            ui::form::section(cx, "websockets-rule-applies", "Applies to", None, applies),
+            ui::form::group(
+                cx,
+                "websockets-rule-rule",
+                title,
+                None,
+                [ui::form::grid(cx, inner, rule)],
+            ),
+            ui::form::group(cx, "websockets-rule-applies", "Applies to", None, applies),
         ],
-        f.error.as_deref().map(|e| ("websockets-rule-form-err", e)),
-        http::editor_bar(cx, "websockets-rule-bar", start, actions),
+        ui::action_bar(cx, "websockets-rule-bar", start, [actions]),
     )
 }
 

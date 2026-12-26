@@ -15,8 +15,6 @@ use ui::{self, FadeScroll, Kind, Tokens, space, text};
 const DIALOG_W: f32 = 640.0;
 /// The list's tallest before it scrolls.
 const LIST_MAX_H: f32 = 264.0;
-/// The name field's width in the create row.
-const NAME_W: f32 = 168.0;
 
 /// Where a workspace lives. Only a folder on this computer opens today.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,14 +31,6 @@ impl WorkspaceKind {
         WorkspaceKind::Remote,
         WorkspaceKind::Cloud,
     ];
-
-    fn id(self) -> &'static str {
-        match self {
-            WorkspaceKind::Local => "local",
-            WorkspaceKind::Remote => "remote",
-            WorkspaceKind::Cloud => "cloud",
-        }
-    }
 
     fn label(self) -> &'static str {
         match self {
@@ -79,8 +69,9 @@ pub(super) fn saved_tab_count(folder: &std::path::Path) -> Option<usize> {
     .into_iter()
     .find(|d| domain::WorkspaceLayout::from_root(d).db_file.is_file())?;
     let layout = domain::WorkspaceLayout::from_root(data);
-    let store = domain::WorkspaceStore::open(&layout.db_file).ok()?;
-    let raw = store.get_kv(super::host::TABS_KV).ok().flatten()?;
+    let raw = domain::WorkspaceStore::peek_kv(&layout.db_file, super::host::TABS_KV)
+        .ok()
+        .flatten()?;
     let saved: serde_json::Value = serde_json::from_str(&raw).ok()?;
     Some(saved.get("tabs")?.as_array()?.len()).filter(|n| *n > 0)
 }
@@ -305,29 +296,19 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
             .align(Align::Center)
             .child(text::label(t, cx.text("shell.workspace.workspaces")).color(t.colors.text_body))
             .child(el().grow(1.0));
-        // The three kinds are one choice: they stand in one track, the chosen one raised.
-        let mut kinds = row()
-            .key("shell-gate-kinds")
-            .role(weft::Role::RadioGroup)
-            .label(cx.text("shell.workspace.kind_of_workspace"))
-            .pad(space::XXS)
-            .gap(space::XXS)
-            .radius(Tokens::of(t).radius.control + space::XXS)
-            .fill(ui::color::well(t))
-            .border(1.0, ui::color::well_line(t));
-        for k in WorkspaceKind::ALL {
-            kinds = kinds.child(
-                ui::icon_button(
-                    cx,
-                    &format!("shell-gate-kind-{}", k.id()),
-                    cx.text(k.label()),
-                    k.icon(),
-                )
-                .selected(k == kind)
-                .on_press(move |s: &mut App, _| s.shell.chrome.gate_kind = k)
-                .build(cx),
-            );
-        }
+        // The three kinds are one choice.
+        let kinds = ui::segmented(
+            "shell-gate-kind",
+            cx.text("shell.workspace.kind_of_workspace"),
+            WorkspaceKind::ALL.map(|k| cx.text(k.label())),
+        )
+        .selected(WorkspaceKind::ALL.iter().position(|k| *k == kind))
+        .on_select(|s: &mut App, _, i| {
+            if let Some(k) = WorkspaceKind::ALL.get(i) {
+                s.shell.chrome.gate_kind = *k;
+            }
+        })
+        .build(cx);
         heading = heading
             .child(kinds)
             .child(el().w(space::SM).shrink(0.0))
@@ -375,9 +356,12 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
     let can_create = !app.shell.workspace_create_path.trim().is_empty()
         && !app.shell.workspace_create_name.trim().is_empty();
     let path_col = col()
-        .grow(1.0)
-        .min_w(0.0)
+        .w_full()
         .gap(space::XS)
+        .child(text::label(
+            t,
+            cx.text("shell.workspace.new_workspace_folder"),
+        ))
         .child(
             row()
                 .w_full()
@@ -424,9 +408,12 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
             GateField::Path,
         ));
     let name_col = col()
-        .w(NAME_W)
-        .shrink(0.0)
+        .w_full()
         .gap(space::XS)
+        .child(text::label(
+            t,
+            cx.text("shell.workspace.new_workspace_name"),
+        ))
         .child(
             ui::field(
                 cx,
@@ -454,23 +441,24 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
         .gap(space::SM)
         .child(text::label(t, cx.text("shell.workspace.new_workspace")).color(t.colors.text_body))
         .child(
-            row()
+            col()
                 .key("shell-gate-create")
                 .w_full()
                 .gap(space::SM)
-                .align(Align::Start)
                 .child(path_col)
                 .child(name_col)
                 .child(
-                    ui::button(
-                        cx,
-                        "shell-gate-create-submit",
-                        cx.text("shell.workspace.create_and_open"),
-                        Kind::Primary,
-                    )
-                    .disabled(!can_create)
-                    .on_press(|s: &mut App, act| s.create_and_open_workspace(act))
-                    .build(cx),
+                    row().w_full().justify(weft::Justify::End).child(
+                        ui::button(
+                            cx,
+                            "shell-gate-create-submit",
+                            cx.text("shell.workspace.create_and_open"),
+                            Kind::Primary,
+                        )
+                        .disabled(!can_create)
+                        .on_press(|s: &mut App, act| s.create_and_open_workspace(act))
+                        .build(cx),
+                    ),
                 ),
         );
 
@@ -492,4 +480,39 @@ pub fn workspace_gate(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::{Seek, SeekFrom, Write};
+
+    use super::saved_tab_count;
+
+    #[test]
+    fn counting_a_recent_workspaces_tabs_checks_no_integrity() {
+        let folder = tempfile::tempdir().unwrap();
+        let db = domain::WorkspaceLayout::from_root(folder.path()).db_file;
+        let store = domain::WorkspaceStore::open(&db).unwrap();
+        store
+            .set_kv(super::super::host::TABS_KV, r#"{"tabs":[1,2]}"#, 1)
+            .unwrap();
+        for n in 0..400 {
+            store
+                .set_kv(&format!("filler-{n}"), &"x".repeat(400), n)
+                .unwrap();
+        }
+        drop(store);
+        // Damage pages the tab row is not on: a full check sees them, one lookup does not.
+        let len = std::fs::metadata(&db).unwrap().len();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.seek(SeekFrom::Start(len / 2)).unwrap();
+        file.write_all(&vec![0x5a; 16 * 1024]).unwrap();
+        drop(file);
+        assert!(
+            domain::WorkspaceStore::open_read_only(&db).is_err(),
+            "opening still checks"
+        );
+        assert_eq!(saved_tab_count(folder.path()), Some(2));
+    }
 }

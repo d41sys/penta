@@ -1,0 +1,17 @@
+[
+  {
+    "file": "kev.json",
+    "tool": "cti",
+    "expect": "Two known-exploited entries, one tied to ransomware."
+  },
+  {
+    "file": "epss.json",
+    "tool": "cti",
+    "expect": "Scores for both CVEs."
+  },
+  {
+    "file": "stix.json",
+    "tool": "cti",
+    "expect": "Two IOCs and one CVE that correlate with lab findings."
+  }
+]

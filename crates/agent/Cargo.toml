@@ -30,10 +30,12 @@ tokio.workspace = true
 url.workspace = true
 zeroize.workspace = true
 zip.workspace = true
+os = { path = "../os" }
 
 [dev-dependencies]
 lab = { path = "../lab" }
 rusqlite.workspace = true
+os = { path = "../os", features = ["test-home"] }
 
 [lints]
 workspace = true

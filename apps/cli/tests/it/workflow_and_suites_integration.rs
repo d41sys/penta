@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent::{AuthRole, CredentialVault, evaluate_acp_permission};
+use agent::evaluate_acp_permission;
 use domain::{
     AssetKind, BlobStore, EventBus, EventKind, FindingRecord, HeaderList, WorkspaceLayout,
     WorkspaceStore, init_workspace, lookup_living_remediation,
 };
 use lab::start_practice_lab;
 use plugins::mcp::evaluate_mcp_tool_policy;
-use plugins::mcp_http::{McpHttpError, RemoteMcpServerConfig, call_remote_mcp_tool_with_policy};
+use plugins::mcp_http::{McpHttpError, RemoteMcpServerConfig, call_remote_mcp_tool};
 use plugins::{
     CustomToolTemplate, PluginManifest, PluginRegistry, RunnerError, dry_run_custom_tool,
     render_and_gate_action_args,
@@ -26,6 +26,7 @@ use policy::{
     ActionRisk, EgressPacer, NoiseProfile, PolicyDecision, ScopePolicy,
     evaluate_shell_command_with_policy,
 };
+use protect::{AgentVaultBroker, AuthRole};
 use proxy::{IntruderConfig, IntruderMode, run_intruder_batch};
 use serde_json::json;
 use workflow::{
@@ -77,19 +78,14 @@ async fn whitebox_plus_blackbox_workflow_runs_end_to_end_against_live_lab()
             status: status.to_string(),
             asset_id: None,
             traffic_id: None,
-            summary: String::new(),
+            summary: "Replayed with Authorization: Bearer opaquecredentialvalue".to_string(),
             poc_script: None,
             created_at_ms: 0,
         })?;
     }
 
-    let mut vault = CredentialVault::generate_ephemeral();
-    vault.store_role_secret(
-        "lab-user-a",
-        AuthRole::UserA,
-        "Authorization",
-        "Bearer demo-token-alice",
-    )?;
+    let vault = AgentVaultBroker::ephemeral();
+    vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
 
     let spec = find_builtin_workflow("web-full-audit").ok_or("web-full-audit missing")?;
     let ctx = WorkflowRunContext {
@@ -145,6 +141,8 @@ async fn whitebox_plus_blackbox_workflow_runs_end_to_end_against_live_lab()
         .as_deref()
         .ok_or("missing report")?;
     assert!(!md.contains(&leaked_gh));
+    assert!(md.contains("Bearer [REDACTED]"), "{md}");
+    assert!(!md.contains("opaquecredential"), "{md}");
     assert!(md.contains("OWASP WSTG v4.2"));
 
     // Confirm Living Findings library provides standards-grounded remediation
@@ -172,7 +170,7 @@ fn six_suite_registry_and_data_packs_load_cleanly() -> Result<(), Box<dyn std::e
     assert_eq!(reg.plugins_in_suite("appsec-supply-chain").len(), 2);
     assert_eq!(reg.plugins_in_suite("infra-ad-cloud").len(), 5);
     assert_eq!(reg.plugins_in_suite("client-binary").len(), 10);
-    assert_eq!(reg.plugins_in_suite("frontier-specialists").len(), 4);
+    assert_eq!(reg.plugins_in_suite("frontier-specialists").len(), 3);
     assert_eq!(reg.plugins_in_suite("dfir-purple").len(), 7);
     let dfir = reg
         .suites
@@ -193,7 +191,7 @@ async fn nist_sp_800_82_ot_ics_passive_only_lock_fails_closed_across_all_surface
 
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let locked_policy =
         ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true).with_passive_only_lock(true);
 
@@ -340,12 +338,17 @@ async fn nist_sp_800_82_ot_ics_passive_only_lock_fails_closed_across_all_surface
         enabled: true,
     };
     assert!(matches!(
-        call_remote_mcp_tool_with_policy(
+        call_remote_mcp_tool(
             &remote_cfg,
             &locked_policy,
-            "run_active_probe",
-            ActionRisk::Active,
-            &json!({})
+            &plugins::Admissions::default(),
+            plugins::RemoteMcpCall {
+                tool_name: "run_active_probe",
+                risk: ActionRisk::Active,
+                arguments: &json!({}),
+                nonce: None,
+                secret_broker: None,
+            },
         )
         .await,
         Err(McpHttpError::BlockedByPolicy(_))
@@ -378,7 +381,7 @@ async fn sqlite_checkpoint_resume_skips_completed_nodes_and_rejects_mismatch()
     let layout = WorkspaceLayout::from_root(&ws_dir);
     let store = WorkspaceStore::open(&layout.db_file)?;
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
     let spec = WorkflowSpec {
@@ -504,7 +507,7 @@ async fn sqlite_checkpoint_resume_skips_completed_nodes_and_rejects_mismatch()
 async fn mandatory_cleanup_hook_runs_on_node_failure_and_future_cancellation()
 -> Result<(), Box<dyn std::error::Error>> {
     let store = WorkspaceStore::open_in_memory()?;
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let policy = ScopePolicy::new(vec!["127.0.0.1".to_string()], vec![], true);
 
     // Case A: Node failure (Tier0Probe against closed loopback port)
@@ -554,7 +557,6 @@ async fn mandatory_cleanup_hook_runs_on_node_failure_and_future_cancellation()
         bus: &bus_fail,
         vault: &vault,
         llm_backend: None,
-        vault_broker: None,
         registry: None,
         cleanup_hook: Some(WorkflowCleanupHook::new(move |_| {
             fail_counter.fetch_add(1, Ordering::SeqCst);
@@ -598,7 +600,6 @@ async fn mandatory_cleanup_hook_runs_on_node_failure_and_future_cancellation()
         bus: &bus_cancel,
         vault: &vault,
         llm_backend: None,
-        vault_broker: None,
         registry: None,
         cleanup_hook: Some(WorkflowCleanupHook::new(move |_| {
             cancel_counter.fetch_add(1, Ordering::SeqCst);
@@ -634,7 +635,7 @@ async fn baseline_diff_and_tool_output_distiller_end_to_end()
     let blobs = BlobStore::open(&blobs_dir)?;
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let policy = ScopePolicy::new(vec!["*.example.com".to_string()], vec![], false);
 
     let js_v1 = hash_js_bundle(b"window.API='/api/v1';");

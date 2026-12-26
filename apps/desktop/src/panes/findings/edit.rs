@@ -1,18 +1,17 @@
 //! The finding form: a new finding or an edit, as a part with Cancel and Save in its strip.
 
 use domain::FindingRecord;
+use domain::triage_label;
 use weft::kit::Tone;
-use weft::{Align, Cx, El, col, el, row};
+use weft::{Cx, El, col, row};
 
 use super::host::SaveOutcome;
-use super::model::{
-    POE_LEVELS, SEVERITIES, TRIAGE_STATES, severity_bucket, triage_bucket, triage_label,
-};
+use super::model::{POE_LEVELS, SEVERITIES, TRIAGE_STATES, severity_bucket, triage_bucket};
 use super::{FindingsTab, IssueRow, OpenMenu, reload};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::message::Message;
-use ui::{self, FadeScroll, Kind, Size, Tokens, form, text as role};
+use ui::{self, FadeScroll, Kind, Tokens, form, text as role};
 
 /// A finding being written (`id` `None`) or edited, as the form holds it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -115,7 +114,7 @@ impl Draft {
 }
 
 /// The form's part: Cancel and Save in its strip, the fields under it.
-pub(super) fn part(app: &App, cx: &Cx, size: Size, draft: &Draft) -> El<App> {
+pub(super) fn part(app: &App, cx: &Cx, width: f32, draft: &Draft) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let f = &app.findings;
@@ -142,7 +141,9 @@ pub(super) fn part(app: &App, cx: &Cx, size: Size, draft: &Draft) -> El<App> {
                     app.findings.open_menu = None;
                     edit_draft(app, |d| choose(d, i));
                 })
-                .build(cx),
+                .build(cx)
+                .w_full()
+                .min_w(0.0),
         )
     };
     let severity = pick(
@@ -212,60 +213,32 @@ pub(super) fn part(app: &App, cx: &Cx, size: Size, draft: &Draft) -> El<App> {
             app.findings.open_menu = None;
         })
         .build(cx);
-    let pickers = if size == Size::Compact {
-        col()
-            .w_full()
-            .gap(tk.block)
-            .child(severity)
-            .child(status)
-            .child(poe)
-    } else {
-        row()
-            .w_full()
-            .gap(tk.inset)
-            .align(Align::Start)
-            .child(severity)
-            .child(status)
-            .child(poe)
-    };
-    let ids = if size == Size::Compact {
-        col()
-            .w_full()
-            .gap(tk.block)
-            .child(line(
-                "findings-edit-cwe",
-                "CWE",
-                &draft.cwe,
-                "CWE-639",
-                |d, v| d.cwe = v,
-            ))
-            .child(line(
-                "findings-edit-host",
-                "Host or asset",
-                &draft.host,
-                "origin:shop.example",
-                |d, v| d.host = v,
-            ))
-    } else {
-        row()
-            .w_full()
-            .gap(tk.inset)
-            .align(Align::Start)
-            .child(el().w(0.0).grow(1.0).child(line(
-                "findings-edit-cwe",
-                "CWE",
-                &draft.cwe,
-                "CWE-639",
-                |d, v| d.cwe = v,
-            )))
-            .child(el().w(0.0).grow(2.0).child(line(
-                "findings-edit-host",
-                "Host or asset",
-                &draft.host,
-                "origin:shop.example",
-                |d, v| d.host = v,
-            )))
-    };
+    let inner = (width - 2.0 * tk.inset).max(0.0);
+    let fields = form::grid(
+        cx,
+        inner,
+        vec![
+            (form::Width::Short, severity),
+            (form::Width::Short, status),
+            (form::Width::Short, poe),
+            (
+                form::Width::Short,
+                line("findings-edit-cwe", "CWE", &draft.cwe, "CWE-639", |d, v| {
+                    d.cwe = v;
+                }),
+            ),
+            (
+                form::Width::Full,
+                line(
+                    "findings-edit-host",
+                    "Host or asset",
+                    &draft.host,
+                    "origin:shop.example",
+                    |d, v| d.host = v,
+                ),
+            ),
+        ],
+    );
 
     let body = col()
         .key("findings-edit-form")
@@ -285,8 +258,7 @@ pub(super) fn part(app: &App, cx: &Cx, size: Size, draft: &Draft) -> El<App> {
             "IDOR on /api/invoices/{id}",
             |d, v| d.title = v,
         ))
-        .child(pickers)
-        .child(ids)
+        .child(fields)
         .child(well(
             "findings-edit-summary",
             "Description",
@@ -318,15 +290,31 @@ pub(super) fn part(app: &App, cx: &Cx, size: Size, draft: &Draft) -> El<App> {
         .h(0.0)
         .fade_scroll_y(cx, "findings-edit-scroll", ui::Surface::Island)
         .child(body);
-    ui::part("findings-edit")
-        .title(if creating {
-            "New finding"
-        } else {
-            "Edit finding"
-        })
-        .actions([cancel, save])
-        .body([scroll])
-        .build(t)
+    let head = row()
+        .key("findings-edit-head")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, tk.block)
+        .child(role::title(
+            t,
+            if creating {
+                "New finding"
+            } else {
+                "Edit finding"
+            },
+        ));
+    col()
+        .key("findings-edit")
+        .w_full()
+        .h_full()
+        .child(head)
+        .child(scroll)
+        .child(ui::action_bar(
+            cx,
+            "findings-edit-actions",
+            [],
+            [cancel, save],
+        ))
 }
 
 pub(super) fn new_finding(app: &mut App) {

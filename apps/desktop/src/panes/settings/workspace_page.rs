@@ -2,12 +2,11 @@
 //! (Advanced), the credential vault, noise governor and approval rules (Agents), and the
 //! loopback SOCKS5 proxy and the Assessment identity (Proxy and TLS).
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use agent::AuthRole;
 use domain::{ApprovalRuleRecord, export_workspace_archive};
 use policy::{AssessmentIdentity, EgressPacer, NoiseProfile};
+use protect::AuthRole;
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, col, row};
 
@@ -47,6 +46,11 @@ pub(super) struct WorkspacePageState {
     pub gc_summary: Option<(Tone, String)>,
     pub archive_summary: Option<(Tone, String)>,
     pub storage_busy: bool,
+
+    // Database backups
+    pub backup: Option<domain::BackupSettings>,
+
+    pub trust: super::trust::State,
 
     // Noise Governor
     pub noise_profile: NoiseProfile,
@@ -148,6 +152,7 @@ pub(super) fn load(app: &mut App) {
 fn read(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     app.scope.workspace_page.loaded = true;
+    super::trust::load(app);
     app.spawn(
         async move {
             let vault_roles = host.vault_roles.lock().await.clone();
@@ -324,12 +329,9 @@ fn store_vault_secret(app: &mut App) {
     app.scope.workspace_page.vault_busy = true;
     app.spawn(
         async move {
-            {
-                let mut vault = host.vault.lock().await;
-                vault
-                    .store_role_secret(id.clone(), role, header.clone(), &secret)
-                    .map_err(|e| e.to_string())?;
-            }
+            host.vault
+                .set_role_credential(role, &header, &secret)
+                .map_err(|e| e.to_string())?;
             let summary = VaultRoleSummary {
                 id,
                 role: role.as_str().to_string(),
@@ -433,7 +435,7 @@ fn compact_and_gc(app: &mut App) {
                 let gate = domain::blobs::removal_gate();
                 let referenced = host
                     .store
-                    .referenced_blob_hashes()
+                    .referenced_blob_hashes(&host.blobs)
                     .map_err(|e| e.to_string())?;
                 let gc = host
                     .blobs
@@ -738,45 +740,29 @@ fn toggle_socks5(app: &mut App) {
         return;
     }
     app.scope.workspace_page.socks5_busy = true;
-    app.spawn(
-        async move {
-            let scope = Arc::new(host.scope.lock().await.for_operator());
-            let listen = format!("127.0.0.1:{port}");
-            let running = proxy::start_socks5_proxy(&listen, scope, host.bus.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let addr = running.listen_addr.to_string();
-            let mut guard = host.active_socks5.lock().await;
-            if let Some(mut prev) = guard.take() {
-                prev.shutdown();
-            }
-            *guard = Some(running);
-            Ok::<_, String>(addr)
-        },
-        |app, _, res| {
-            app.scope.workspace_page.socks5_busy = false;
-            match res {
-                Ok(addr) => {
-                    app.scope.workspace_page.socks5_addr = Some(addr.clone());
-                    app.scope.workspace_page.socks5_conns = 0;
-                    app.toast(
-                        Tone::Success,
-                        app.format(
-                            "settings.workspace_page.loopback_socks5_listening_on",
-                            &[("addr", &addr)],
-                        ),
-                    );
-                }
-                Err(e) => app.toast(
-                    Tone::Danger,
+    app.spawn(host.start_socks5(port), |app, _, res| {
+        app.scope.workspace_page.socks5_busy = false;
+        match res {
+            Ok(addr) => {
+                app.scope.workspace_page.socks5_addr = Some(addr.clone());
+                app.scope.workspace_page.socks5_conns = 0;
+                app.toast(
+                    Tone::Success,
                     app.format(
-                        "settings.workspace_page.socks5_failed_to_start",
-                        &[("e", &e)],
+                        "settings.workspace_page.loopback_socks5_listening_on",
+                        &[("addr", &addr)],
                     ),
-                ),
+                );
             }
-        },
-    );
+            Err(e) => app.toast(
+                Tone::Danger,
+                app.format(
+                    "settings.workspace_page.socks5_failed_to_start",
+                    &[("e", &e)],
+                ),
+            ),
+        }
+    });
 }
 
 // ---- Sections -----------------------------------------------------------------------------
@@ -1327,8 +1313,8 @@ pub(super) fn approval_rules_row(app: &App, cx: &Cx) -> Row<App> {
     )
 }
 
-/// The Assessment User-Agent. This app does not send it: while it is on, the proxy will not
-/// start here (`host::unapplied_settings`), so the switch is what turns that back off.
+/// The Assessment User-Agent. The proxy does not send it: while it is on, the proxy will not
+/// start (`host::unapplied_settings`), so the switch is what turns that back off.
 pub(super) fn identity_row(app: &App, cx: &Cx) -> Row<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -1482,7 +1468,7 @@ pub(super) fn socks5_row(app: &App, cx: &Cx) -> Row<App> {
     Row::stacked(
         cx,
         "settings-row-workspace-socks5",
-        cx.text("settings.workspace_page.socks5_proxy"),
+        cx.text("settings.workspace_page.socks5_listener"),
         cx.text("settings.workspace_page.socks5_proxy_on_127_0"),
         body,
     )

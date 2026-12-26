@@ -14,7 +14,9 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use url::Url;
 
+use crate::dial;
 use crate::replay::{ReplayError, ReplayRequest, replay_request};
+use crate::upstream::Upstream;
 
 /// Default TTL (seconds) before a previously enriched host is eligible for re-enrichment.
 pub const DEFAULT_AUTO_ENRICH_TTL_SECS: u64 = 300;
@@ -355,11 +357,20 @@ pub async fn enrich_asset_target(
     let port = parsed.port_or_known_default().unwrap_or(80);
 
     let resolver = PinnedResolver::from_system().map_err(|e| e.to_string())?;
-    let addrs = resolver
-        .resolve_and_pin(policy, &host, port, ActionRisk::Passive)
-        .await
-        .map_err(|e| format!("scope/DNS check blocked enrichment: {e}"))?;
-    let resolved_ips: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
+    let upstream = Upstream::load(store)?;
+    let route = dial::route(
+        policy,
+        &resolver,
+        None,
+        &upstream,
+        &host,
+        port,
+        ActionRisk::Passive,
+    )
+    .await
+    .map_err(|e| format!("scope/DNS check blocked enrichment: {e}"))?;
+    // Empty when only an upstream proxy resolves the name.
+    let resolved_ips: Vec<String> = route.addrs().iter().map(|a| a.ip().to_string()).collect();
 
     let req = ReplayRequest {
         method: "GET".to_string(),
@@ -386,6 +397,9 @@ pub async fn enrich_asset_target(
             }
             Err(ReplayError::PolicyDenied(reason)) => {
                 return Err(format!("policy denied enrichment probe: {reason}"));
+            }
+            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+                return Err(err.to_string());
             }
             Err(_) => (None, None, None, Vec::new()),
         };

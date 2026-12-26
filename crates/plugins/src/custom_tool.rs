@@ -12,6 +12,7 @@ use policy::{
     ActionRisk, PinnedResolver, PolicyDecision, ScopePolicy, evaluate_shell_command_with_policy,
     parse_shell_commands,
 };
+use proxy::Upstream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
@@ -528,12 +529,13 @@ fn json_value_type_name(value: &Value) -> &'static str {
 
 /// Execute a persisted workspace custom tool (`http` or `command`) with JSON Schema parameter
 /// validation, Wave-5 `dry_run_custom_tool` hardening, `ScopePolicy` + `passive_only_lock`,
-/// dial-time `PinnedResolver` (for HTTP), direct argv execution without `sh -c` (for commands),
+/// dial-time `PinnedResolver` and the workspace's `upstream` (for HTTP), direct argv execution without `sh -c` (for commands),
 /// clean minimal environment, bounded timeout, and 256 KiB output caps.
 pub async fn execute_custom_tool(
     tool: &CustomToolRecord,
     params: &BTreeMap<String, Value>,
     policy: &ScopePolicy,
+    upstream: &Upstream,
     workspace_dir: &Path,
     timeout_ms: u64,
 ) -> Result<CustomToolExecResult, String> {
@@ -567,8 +569,16 @@ pub async fn execute_custom_tool(
 
     match tool.kind.to_ascii_lowercase().as_str() {
         "http" => {
-            execute_http_custom_tool(tool, &template, &dry, policy, timeout, effective_timeout_ms)
-                .await
+            execute_http_custom_tool(
+                tool,
+                &template,
+                &dry,
+                policy,
+                upstream,
+                timeout,
+                effective_timeout_ms,
+            )
+            .await
         }
         "command" => {
             execute_command_custom_tool(
@@ -592,6 +602,7 @@ async fn execute_http_custom_tool(
     template: &CustomToolTemplate,
     dry: &CustomToolDryRunResult,
     policy: &ScopePolicy,
+    upstream: &Upstream,
     timeout: Duration,
     timeout_ms: u64,
 ) -> Result<CustomToolExecResult, String> {
@@ -618,21 +629,23 @@ async fn execute_http_custom_tool(
         }
     }
 
+    policy.check_agent_send(
+        &template.method,
+        &dry.rendered_target,
+        [],
+        dry.rendered_body.as_bytes(),
+    )?;
+
     let method = reqwest::Method::from_bytes(template.method.as_bytes())
         .map_err(|e| format!("invalid HTTP method '{}': {e}", template.method))?;
 
     let resolver = PinnedResolver::from_system()
         .map_err(|e| format!("DNS resolver initialization failed: {e}"))?;
-    let pinned = resolver
-        .resolve_and_pin(policy, host, port, risk)
+    let client = proxy::route(policy, &resolver, None, upstream, host, port, risk)
         .await
-        .map_err(|e| format!("DNS pinning/scope check denied target: {e}"))?;
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+        .map_err(|e| format!("DNS pinning/scope check denied target: {e}"))?
+        .http_client()?
         .timeout(timeout)
-        .no_proxy()
-        .resolve_to_addrs(host, &pinned)
         .user_agent("Penta/0.1 (Authorized Custom Tool)")
         .build()
         .map_err(|e| format!("HTTP client build failed: {e}"))?;
@@ -758,8 +771,8 @@ async fn execute_command_custom_tool(
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    policy::stop::own_group(&mut cmd);
 
     for safe_key in minimal_safe_env_keys() {
         if let Ok(val) = std::env::var(safe_key) {
@@ -773,6 +786,7 @@ async fn execute_command_custom_tool(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn custom tool binary '{program}': {e}"))?;
+    let mut watch = policy::stop::watch_group(child.id(), policy::stop::WorkKind::Command);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -790,6 +804,7 @@ async fn execute_command_custom_tool(
         Ok(Ok(tuple)) => tuple,
         Ok(Err(e)) => return Err(format!("custom tool command I/O error: {e}")),
         Err(_) => {
+            watch.end();
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(format!(
@@ -798,6 +813,10 @@ async fn execute_command_custom_tool(
         }
     };
 
+    watch.end();
+    if watch.is_stopped() {
+        return Err(policy::stop::Stopped.to_string());
+    }
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     Ok(CustomToolExecResult {
         tool_id: tool.id.clone(),
@@ -1263,9 +1282,16 @@ mod tests {
         params.insert("item".to_string(), json!("alpha"));
 
         // 1. Allowed loopback succeeds
-        let res = execute_custom_tool(&tool, &params, &allowed_policy, ws.path(), 5_000)
-            .await
-            .map_err(std::io::Error::other)?;
+        let res = execute_custom_tool(
+            &tool,
+            &params,
+            &allowed_policy,
+            &Upstream::direct(),
+            ws.path(),
+            5_000,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
         assert_eq!(res.status_code, Some(200));
         assert!(res.stdout.contains("GET /api/alpha"));
         assert_eq!(
@@ -1278,17 +1304,31 @@ mod tests {
         let mut bad_params = BTreeMap::new();
         bad_params.insert("item".to_string(), json!(""));
         assert!(
-            execute_custom_tool(&tool, &bad_params, &allowed_policy, ws.path(), 5_000)
-                .await
-                .is_err()
+            execute_custom_tool(
+                &tool,
+                &bad_params,
+                &allowed_policy,
+                &Upstream::direct(),
+                ws.path(),
+                5_000
+            )
+            .await
+            .is_err()
         );
 
         // 3. Disallowed / private IP (allow_loopback_lab = false) fails closed via PinnedResolver
         let no_lab_policy = ScopePolicy::new(vec![addr.to_string()], vec![], false);
         assert!(
-            execute_custom_tool(&tool, &params, &no_lab_policy, ws.path(), 5_000)
-                .await
-                .is_err()
+            execute_custom_tool(
+                &tool,
+                &params,
+                &no_lab_policy,
+                &Upstream::direct(),
+                ws.path(),
+                5_000
+            )
+            .await
+            .is_err()
         );
 
         // 4. Out-of-scope metadata IP fails closed
@@ -1306,6 +1346,7 @@ mod tests {
                 &meta_tool,
                 &BTreeMap::new(),
                 &allowed_policy,
+                &Upstream::direct(),
                 ws.path(),
                 5_000
             )
@@ -1316,18 +1357,31 @@ mod tests {
         // 5. Redirects are NOT followed (Policy::none)
         let mut redir_params = BTreeMap::new();
         redir_params.insert("item".to_string(), json!("redirect"));
-        let redir_res =
-            execute_custom_tool(&tool, &redir_params, &allowed_policy, ws.path(), 5_000)
-                .await
-                .map_err(std::io::Error::other)?;
+        let redir_res = execute_custom_tool(
+            &tool,
+            &redir_params,
+            &allowed_policy,
+            &Upstream::direct(),
+            ws.path(),
+            5_000,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
         assert_eq!(redir_res.status_code, Some(302));
 
         // 6. Response body capped at 256 KiB
         let mut big_params = BTreeMap::new();
         big_params.insert("item".to_string(), json!("big"));
-        let big_res = execute_custom_tool(&tool, &big_params, &allowed_policy, ws.path(), 5_000)
-            .await
-            .map_err(std::io::Error::other)?;
+        let big_res = execute_custom_tool(
+            &tool,
+            &big_params,
+            &allowed_policy,
+            &Upstream::direct(),
+            ws.path(),
+            5_000,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
         assert_eq!(big_res.stdout.len(), MAX_CUSTOM_TOOL_OUTPUT_BYTES);
         assert!(big_res.truncated);
 
@@ -1341,8 +1395,15 @@ mod tests {
             ..tool
         };
         let locked_policy = allowed_policy.with_passive_only_lock(true);
-        let locked_err =
-            execute_custom_tool(&post_tool, &params, &locked_policy, ws.path(), 5_000).await;
+        let locked_err = execute_custom_tool(
+            &post_tool,
+            &params,
+            &locked_policy,
+            &Upstream::direct(),
+            ws.path(),
+            5_000,
+        )
+        .await;
         assert!(locked_err.is_err());
 
         server.abort();
@@ -1373,9 +1434,16 @@ mod tests {
         };
         let mut params = BTreeMap::new();
         params.insert("msg".to_string(), json!("hello-penta"));
-        let res = execute_custom_tool(&echo_tool, &params, &policy, ws.path(), 5_000)
-            .await
-            .map_err(std::io::Error::other)?;
+        let res = execute_custom_tool(
+            &echo_tool,
+            &params,
+            &policy,
+            &Upstream::direct(),
+            ws.path(),
+            5_000,
+        )
+        .await
+        .map_err(std::io::Error::other)?;
         assert_eq!(res.exit_code, Some(0));
         assert_eq!(res.stdout.trim(), "hello-penta");
         assert!(!res.truncated);
@@ -1392,9 +1460,16 @@ mod tests {
             ..echo_tool.clone()
         };
         assert!(
-            execute_custom_tool(&rm_tool, &BTreeMap::new(), &policy, ws.path(), 5_000)
-                .await
-                .is_err()
+            execute_custom_tool(
+                &rm_tool,
+                &BTreeMap::new(),
+                &policy,
+                &Upstream::direct(),
+                ws.path(),
+                5_000
+            )
+            .await
+            .is_err()
         );
 
         // 3. Shell wrapper (`sh -c`) explicitly forbidden (direct argv only)
@@ -1409,9 +1484,16 @@ mod tests {
             ..echo_tool.clone()
         };
         assert!(
-            execute_custom_tool(&sh_tool, &BTreeMap::new(), &policy, ws.path(), 5_000)
-                .await
-                .is_err()
+            execute_custom_tool(
+                &sh_tool,
+                &BTreeMap::new(),
+                &policy,
+                &Upstream::direct(),
+                ws.path(),
+                5_000
+            )
+            .await
+            .is_err()
         );
 
         // 4. Compound shell metacharacters rejected
@@ -1426,9 +1508,16 @@ mod tests {
             ..echo_tool.clone()
         };
         assert!(
-            execute_custom_tool(&compound_tool, &BTreeMap::new(), &policy, ws.path(), 5_000)
-                .await
-                .is_err()
+            execute_custom_tool(
+                &compound_tool,
+                &BTreeMap::new(),
+                &policy,
+                &Upstream::direct(),
+                ws.path(),
+                5_000
+            )
+            .await
+            .is_err()
         );
 
         // 5. Active/mutating command blocked under passive_only_lock
@@ -1447,6 +1536,7 @@ mod tests {
                 &active_curl_tool,
                 &BTreeMap::new(),
                 &locked_policy,
+                &Upstream::direct(),
                 ws.path(),
                 5_000
             )
@@ -1469,6 +1559,7 @@ mod tests {
                 &sqlmap_tool,
                 &BTreeMap::new(),
                 &locked_policy,
+                &Upstream::direct(),
                 ws.path(),
                 5_000
             )

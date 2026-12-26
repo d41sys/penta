@@ -1,14 +1,18 @@
 //! Persistent session daemon (`penta-daemon`) serving `penta-host` over `penta-os` IPC.
 //!
 //! Keeps workspace sessions, registered blocks, and control-plane endpoints alive across
-//! desktop window restarts. Binds strictly to loopback with constant-time token auth,
+//! desktop window restarts. It only reads the workspace, so it takes no writer lock. A Global
+//! Stop sent to it is passed on to every Penta process; what each then saves is that process's
+//! write. Binds strictly to loopback with constant-time token auth,
 //! bounded connection concurrency, read timeouts, and capped NDJSON frame reads.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use host::{HostController, IpcError, MAX_IPC_FRAME_BYTES, decode_request, encode_response};
+use protocol::{HostCommand, HostEvent};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
@@ -18,6 +22,7 @@ const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    host::diag::init("daemon");
     let workspace = std::env::args()
         .nth(1)
         .map(PathBuf::from)
@@ -42,7 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(0);
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let local_addr = listener.local_addr()?;
-    println!(
+    // Not `println!`, which panics if whoever started the daemon stopped reading.
+    let _ = writeln!(
+        std::io::stdout(),
         "{}",
         serde_json::json!({
             "event": "daemon_ready",
@@ -58,7 +65,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (stream, _) = match listener.accept().await {
             Ok(conn) => conn,
             Err(err) => {
-                eprintln!("penta-daemon transient accept error: {err}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "penta-daemon transient accept error: {err}"
+                );
+                host::diag::log(
+                    host::diag::AppLogLevel::Warn,
+                    "daemon",
+                    &format!("accept failed: {err}"),
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
@@ -68,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let ctrl = Arc::clone(&controller);
+        let runtime_dir = dirs.runtime_dir.clone();
         let expected_token = Arc::clone(&expected);
         tokio::spawn(async move {
             let _permit = permit;
@@ -103,6 +119,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let trimmed = line.trim();
                 let (resp, fatal) = match decode_request(trimmed, &expected_token) {
+                    Ok(req) if req.command == HostCommand::GlobalStop => {
+                        // Not under the controller's lock: it waits for work to end.
+                        let processes = host::stop::stop_processes(&runtime_dir).await;
+                        let resp = host::DaemonResponse {
+                            api_version: protocol::PROTOCOL_API_VERSION,
+                            id: req.id,
+                            ok: true,
+                            event: Some(HostEvent::Stopped { processes }),
+                            error: None,
+                        };
+                        (resp, false)
+                    }
                     Ok(req) => (ctrl.lock().await.handle_command(req.id, req.command), false),
                     Err(err) => {
                         let fatal = matches!(err, IpcError::Unauthorized | IpcError::FrameTooLarge);

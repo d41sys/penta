@@ -421,7 +421,9 @@ pub struct State {
     next_shell_num: usize,
     /// A command the shell's hook is waiting on the operator's answer for.
     pending_approval: Option<Approval>,
-    blocked_banner: Option<String>,
+    /// Why the last command sent to the terminal was refused, said in its foot until the next
+    /// command or Escape.
+    paste_blocked: Option<String>,
 }
 
 impl State {
@@ -613,12 +615,11 @@ pub fn sync(app: &mut App) {
 /// and not be denied by policy. It is pasted, not typed: Enter makes the shell's hook check
 /// it, and ask the operator when the rules say to.
 pub fn paste_command(app: &mut App, _act: &mut Act, cmd: &str) {
+    app.terminal.paste_blocked = None;
     let safe_cmd = match validate_command_for_review(cmd) {
         Ok(valid) => valid.trim().to_string(),
         Err(err) => {
-            let msg = format!("Refused unsafe command paste: {err}");
-            app.terminal.blocked_banner = Some(msg.clone());
-            app.toast(Tone::Danger, msg);
+            refuse(app, format!("Refused unsafe command paste: {err}"));
             return;
         }
     };
@@ -642,6 +643,12 @@ pub fn paste_command(app: &mut App, _act: &mut Act, cmd: &str) {
     );
 }
 
+/// Says why a command did not reach the prompt: a toast now, and a line that stays.
+fn refuse(app: &mut App, why: String) {
+    app.toast(Tone::Danger, why.clone());
+    app.terminal.paste_blocked = Some(why);
+}
+
 /// The rest of [`paste_command`] once the policy has decided on `safe_cmd`.
 fn paste_decided(
     app: &mut App,
@@ -651,9 +658,7 @@ fn paste_decided(
     decision: PolicyDecision,
 ) {
     if let PolicyDecision::Deny { reason } = &decision {
-        let msg = format!("Blocked by policy: {reason}");
-        app.terminal.blocked_banner = Some(msg.clone());
-        app.toast(Tone::Danger, msg);
+        refuse(app, format!("Blocked by policy: {reason}"));
         return;
     }
 
@@ -670,7 +675,6 @@ fn paste_decided(
         Some(tab) if tab.pty.is_none() => tab.pending_paste = Some(safe_cmd.clone()),
         _ => paste_to_pty(app, &sid, safe_cmd.clone(), Input::Keys),
     }
-    app.terminal.blocked_banner = None;
     // The activity feed and the Mentor Lens hear that a suggested command is waiting to be read.
     host.bus().publish_with_payload(
         Actor::Agent,
@@ -788,16 +792,6 @@ fn spawned(app: &mut App, host: &Arc<Host>, sid: &str, res: Result<Started, Stri
     }
 }
 
-fn stricter(a: PolicyDecision, b: PolicyDecision) -> PolicyDecision {
-    match (&a, &b) {
-        (PolicyDecision::Deny { .. }, _) => a,
-        (_, PolicyDecision::Deny { .. }) => b,
-        (PolicyDecision::RequireApproval { .. }, _) => a,
-        (_, PolicyDecision::RequireApproval { .. }) => b,
-        _ => a,
-    }
-}
-
 /// The decision on the command line `cmd`: the scope's passive-only lock (as agents' commands
 /// get it) and the saved rules with the built-in policy (`approval_gate::decide_command`), the
 /// stricter of the two, so the lock is never loosened by a saved allow rule. The decision lands
@@ -810,7 +804,7 @@ fn decide_command(
 ) -> PolicyDecision {
     let gate = approval_gate::decide_command(store, cmd);
     let decision = if scope.passive_only_lock() {
-        stricter(evaluate_shell_command_with_policy(cmd, scope), gate)
+        evaluate_shell_command_with_policy(cmd, scope).strictest(gate)
     } else {
         gate
     };
@@ -924,9 +918,10 @@ pub fn select_section(app: &mut App, pane: u32, index: usize) {
     app.terminal.show(index);
 }
 
-/// The island header's actions (`panes::header_actions`): the previous and next prompt, New
-/// session, Clear and Close.
-pub fn header_actions(app: &App, cx: &Cx, pane: u32) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`): the previous and next prompt, New
+/// session, Clear and Close. A tool acts on its own pane's session, whichever pane had the
+/// keys.
+pub fn header_tools(app: &App, pane: u32) -> ui::HeaderTools<App> {
     let st = &app.terminal;
     let of = Of(pane);
     let can_add = st.tabs.len() < MAX_PTY_SESSIONS && app.host.is_some();
@@ -936,61 +931,57 @@ pub fn header_actions(app: &App, cx: &Cx, pane: u32) -> Vec<El<App>> {
     // a full screen there is no scrollback to clear.
     let can_clear = active.is_some_and(|t| !(raw_mode(t) && t.screen.alternate()));
     let jumps = active.is_some_and(|t| !t.screen.alternate() && t.screen.blocks().list().len() > 1);
-    // A header's button acts on its own pane's session, whichever pane had the keys.
-    vec![
-        ui::chrome_button(
+    ui::header_tools(&of.key("terminal-toolbar"))
+        .tool(
             &of.key("terminal-prompt-previous"),
-            "Previous prompt",
-            Builtin::ArrowUp,
+            &app.text("terminal.previous_prompt"),
+            Builtin::ChevronUp,
+            !jumps,
+            move |app: &mut App, act: &mut Act| {
+                app.terminal.make_current(pane);
+                actions::jump_prompt(app, act, false);
+            },
         )
-        .disabled(!jumps)
-        .on_press(move |app: &mut App, act: &mut Act| {
-            app.terminal.make_current(pane);
-            actions::jump_prompt(app, act, false);
-        })
-        .build(cx)
-        .tooltip("Previous prompt (Cmd+Up)"),
-        ui::chrome_button(
+        .tool(
             &of.key("terminal-prompt-next"),
-            "Next prompt",
-            Builtin::ArrowDown,
+            &app.text("terminal.next_prompt"),
+            Builtin::ChevronDown,
+            !jumps,
+            move |app: &mut App, act: &mut Act| {
+                app.terminal.make_current(pane);
+                actions::jump_prompt(app, act, true);
+            },
         )
-        .disabled(!jumps)
-        .on_press(move |app: &mut App, act: &mut Act| {
-            app.terminal.make_current(pane);
-            actions::jump_prompt(app, act, true);
-        })
-        .build(cx)
-        .tooltip("Next prompt (Cmd+Down)"),
-        ui::chrome_button(&of.key("terminal-new-shell"), "New session", Builtin::Plus)
-            .disabled(!can_add)
-            .on_press(move |app: &mut App, _| {
+        .tool(
+            &of.key("terminal-new-shell"),
+            &app.text("terminal.new_shell"),
+            Builtin::Plus,
+            !can_add,
+            move |app: &mut App, _| {
                 app.terminal.make_current(pane);
                 spawn_new_shell(app);
-            })
-            .build(cx)
-            .tooltip("New session"),
-        ui::chrome_button(&of.key("terminal-clear"), "Clear", Builtin::CircleMinus)
-            .disabled(!can_clear)
-            .on_press(move |app: &mut App, _| {
+            },
+        )
+        .tool(
+            &of.key("terminal-clear"),
+            &app.text("terminal.clear"),
+            Builtin::CircleMinus,
+            !can_clear,
+            move |app: &mut App, _| {
                 app.terminal.make_current(pane);
                 clear_active_tab(app);
-            })
-            .build(cx)
-            .tooltip("Clear the screen and its scrollback"),
-        ui::chrome_button(
-            &of.key("terminal-close-tab"),
-            "Close session",
-            Builtin::Close,
+            },
         )
-        .disabled(!has_tab)
-        .on_press(move |app: &mut App, _| {
-            app.terminal.make_current(pane);
-            close_tab(app, app.terminal.active_idx);
-        })
-        .build(cx)
-        .tooltip("Close this session"),
-    ]
+        .tool(
+            &of.key("terminal-close-tab"),
+            &app.text("terminal.close_shell"),
+            Builtin::Close,
+            !has_tab,
+            move |app: &mut App, _| {
+                app.terminal.make_current(pane);
+                close_tab(app, app.terminal.active_idx);
+            },
+        )
 }
 
 pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
@@ -1006,7 +997,7 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
             ui::button(
                 cx,
                 &of.key("terminal-empty-new"),
-                "New session",
+                &app.text("terminal.new_shell"),
                 Kind::Primary,
             )
             .icon(Builtin::Plus)
@@ -1019,12 +1010,12 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
         return root.child(ui::empty_state(
             cx,
             &of.key("terminal-empty"),
-            "No shell running",
-            Some(if app.host.is_some() {
-                "A session opens in the workspace folder with the proxy set."
+            &app.text("terminal.no_shell"),
+            Some(&app.text(if app.host.is_some() {
+                "terminal.shell_opens"
             } else {
-                "Open a workspace to start a shell in its folder."
-            }),
+                "terminal.open_workspace"
+            })),
             action,
         ));
     };
@@ -1032,30 +1023,6 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
     let mut root = root;
     if let Some((check, words)) = tab.check_status() {
         root = root.child(check_strip(cx, of, check, words));
-    }
-    if let Some(msg) = app
-        .terminal
-        .blocked_banner
-        .as_ref()
-        .filter(|_| pane == app.terminal.current)
-    {
-        root = root.child(notice(
-            cx,
-            &of.key("terminal-blocked-banner"),
-            Tone::Danger,
-            "Command blocked by policy",
-            msg,
-            vec![
-                ui::button(
-                    cx,
-                    &of.key("terminal-blocked-dismiss"),
-                    "Dismiss",
-                    Kind::Ghost,
-                )
-                .on_press(|app: &mut App, _| app.terminal.blocked_banner = None)
-                .build(cx),
-            ],
-        ));
     }
     if let Some(pending) = app
         .terminal
@@ -1074,13 +1041,12 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
                 .w_full()
                 .shrink(0.0)
                 .selectable();
-        root = root.child(notice(
+        root = root.child(question(
             cx,
-            &of.key("terminal-approval-banner"),
-            Tone::Warning,
-            "This command needs your approval",
+            of,
             &pending.reason,
-            vec![
+            command,
+            [
                 ui::button(
                     cx,
                     &of.key("terminal-approval-cancel"),
@@ -1105,14 +1071,13 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
                 .build(cx),
             ],
         ));
-        root = root.child(
-            row()
-                .w_full()
-                .shrink(0.0)
-                .pad_xy(tk.inset, 0.0)
-                .child(command),
-        );
     }
+    let blocked = app
+        .terminal
+        .paste_blocked
+        .as_ref()
+        .filter(|_| pane == app.terminal.current)
+        .map(|why| blocked_line(cx, of, why));
     let sid = tab.id.clone();
     let delta = app.shell.appearance.terminal_text;
     match &tab.life {
@@ -1129,9 +1094,13 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
         )),
         Life::Running => root
             .child(view::build_console(cx, app, of, tab, delta))
-            .children(active_lens_panel(app, cx, of, tab)),
+            .children(active_lens_panel(app, cx, of, tab))
+            .children(blocked),
         Life::Exited => root
             .on_key_with(move |app, act, ev: &weft::KeyEvent| {
+                if ev.key.eq_ignore_ascii_case("escape") {
+                    return app.terminal.paste_blocked.take().is_some();
+                }
                 let copy = ev.mods.cmd
                     && ev.mods.shift
                     && !ev.mods.ctrl
@@ -1145,6 +1114,7 @@ pub fn view(app: &App, cx: &Cx, pane: u32) -> El<App> {
             })
             .child(view::build_console(cx, app, of, tab, delta))
             .children(active_lens_panel(app, cx, of, tab))
+            .children(blocked)
             .child(exited_strip(cx, of, tab)),
     }
 }
@@ -1206,53 +1176,59 @@ fn check_strip(cx: &Cx, of: Of, check: Check, words: String) -> El<App> {
         .child(role::caption(t, words).color(color).min_w(0.0))
 }
 
-/// A policy notice over the console: a tinted strip of the tone, as wide as the pane, with its
-/// actions at the end and a hairline under it. Not a box.
-fn notice(
-    cx: &Cx,
-    key: &str,
-    tone: Tone,
-    title: &str,
-    text: &str,
-    actions: Vec<El<App>>,
-) -> El<App> {
+/// Why the last command sent to the terminal did not reach its prompt.
+fn blocked_line(cx: &Cx, of: Of, why: &str) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let (icon, color) = match tone {
-        Tone::Danger => (Builtin::CircleX, t.colors.danger),
-        _ => (Builtin::Warning, t.colors.warning),
-    };
-    col()
-        .key(key.to_string())
+    row()
+        .key(of.key("terminal-paste-blocked"))
         .role(Role::Alert)
-        .label(format!("{title}. {text}"))
+        .label(why)
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::XS)
+        .child(
+            role::caption(t, why)
+                .color(t.colors.danger)
+                .max_lines(3)
+                .min_w(0.0),
+        )
+}
+
+/// The policy's question over the console: why it asks, the whole command, and the two
+/// answers, with a line under it. Plain words on the pane, not a box.
+fn question(cx: &Cx, of: Of, reason: &str, command: El<App>, answers: [El<App>; 2]) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    col()
+        .key(of.key("terminal-approval"))
+        .role(Role::Alert)
+        .label(format!("This command needs your approval. {reason}"))
         .w_full()
         .shrink(0.0)
         .child(
-            row()
+            col()
                 .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .fill(color.with_alpha(0.1))
-                .radius(0.0)
-                .child(weft::icon(icon).size(tk.icon).color(color).el())
+                .pad_xy(tk.inset, tk.block)
+                .gap(space::SM)
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(role::body_strong(t, title))
-                        .child(role::caption(t, text)),
+                    row()
+                        .w_full()
+                        .gap(tk.gap)
+                        .align(Align::Center)
+                        .child(
+                            weft::icon(Builtin::Shield)
+                                .size(tk.icon)
+                                .color(t.colors.warning)
+                                .el(),
+                        )
+                        .child(role::body_strong(t, "This command needs your approval")),
                 )
-                .children(actions),
+                .child(role::caption(t, reason.to_string()))
+                .child(command)
+                .child(row().w_full().gap(tk.gap).children(answers)),
         )
-        .child(
-            row()
-                .w_full()
-                .h(1.0)
-                .fill(ui::color::hairline(t))
-                .radius(0.0),
-        )
+        .child(ui::divider(t))
 }
 
 /// Under the last screen of a shell that ended: what happened, with Restart right after the
@@ -2005,7 +1981,12 @@ mod tests {
     #[tokio::test]
     async fn real_pty_output_lands_on_the_screen_and_the_session_drops_cleanly() {
         let bus = EventBus::new();
-        let cfg = PtyConfig::for_workspace(std::env::temp_dir(), None);
+        // The shell starts on an empty home: it reads and writes nothing of the developer's.
+        let home = tempfile::tempdir().expect("scratch home");
+        let cfg = PtyConfig {
+            scratch_home: Some(home.path().to_path_buf()),
+            ..PtyConfig::for_workspace(std::env::temp_dir(), None)
+        };
         let (session, mut rx) = PtySession::spawn(&cfg, bus).expect("spawn pty");
 
         session.io().resize(100, 30).expect("resize");

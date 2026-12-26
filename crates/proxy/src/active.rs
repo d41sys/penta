@@ -5,9 +5,13 @@
 //! confirmed differential evidence into findings. Every probe is recorded as Scanner traffic, so
 //! each issue links to the exact request and response that prove it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-use domain::{FindingRecord, HeaderList, compute_finding_fingerprint};
+use domain::{
+    FindingEvidenceRecord, FindingRecord, HeaderList, StoreError, WorkspaceStore,
+    compute_finding_fingerprint,
+};
 use policy::{ActionRisk, PolicyDecision};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -16,11 +20,14 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::audit_config::{
-    AuditExecutionConfig, AuditStrategy, FrequentInsertionPointTracker, IssueNoiseReducer,
-    NoiseDecision,
+    AuditExecutionConfig, AuditRoute, AuditStrategy, FrequentInsertionPointTracker,
 };
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayOptions, ReplayRequest, replay_with_options};
+use crate::replay::{
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, replay_with_options,
+};
+use crate::scan_report::{ScanEnding, Untested, UntestedReason};
+use crate::sql_error::{self, SqlErrorKind};
 use crate::suite::ToolSource;
 use crate::templates::{ActiveScope, AuditTemplate, evaluate_yaml_template};
 
@@ -222,6 +229,62 @@ impl Default for ActiveAuditConfig {
     }
 }
 
+/// What an exchange shows in the proof of an issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeRole {
+    /// It carries the payload, or shows its effect.
+    Attack,
+    /// The same request with a payload that must not have the effect.
+    Control,
+    /// An attack or a control sent again, with the same outcome.
+    Repeat,
+}
+
+impl ExchangeRole {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Attack => "attack",
+            Self::Control => "control",
+            Self::Repeat => "repeat",
+        }
+    }
+}
+
+/// One exchange of an issue's proof. A check without a control has none with that role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofExchange {
+    pub role: ExchangeRole,
+    pub traffic_id: i64,
+}
+
+impl ProofExchange {
+    const fn attack(traffic_id: i64) -> Self {
+        Self {
+            role: ExchangeRole::Attack,
+            traffic_id,
+        }
+    }
+
+    const fn control(traffic_id: i64) -> Self {
+        Self {
+            role: ExchangeRole::Control,
+            traffic_id,
+        }
+    }
+
+    const fn repeat(traffic_id: i64) -> Self {
+        Self {
+            role: ExchangeRole::Repeat,
+            traffic_id,
+        }
+    }
+}
+
+/// The title of a database error that a quote causes and its control does too.
+const SQL_LEAD_TITLE: &str = "Database error caused by a quote, injection not confirmed";
+
 /// A confirmed problem with the proof needed to reproduce it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditIssue {
@@ -236,8 +299,8 @@ pub struct AuditIssue {
     /// Response substrings that prove the issue (for highlighting).
     pub evidence: Vec<String>,
     pub detail: String,
-    /// Proof exchanges (probe first, then confirmations).
-    pub traffic_ids: Vec<i64>,
+    /// The exchanges that prove it, an attack first.
+    pub exchanges: Vec<ProofExchange>,
     /// Finding id the issue was stored under, when persisted.
     pub finding_id: Option<String>,
     /// Template id of a custom check.
@@ -247,10 +310,15 @@ pub struct AuditIssue {
 
 impl AuditIssue {
     fn new(check: CheckId, req: &AuditRequest, point: InsertionPoint, found: Found) -> Self {
+        let (title, severity) = if is_sql_lead(check, found.confidence) {
+            (SQL_LEAD_TITLE, "medium")
+        } else {
+            (check.title(), check.severity())
+        };
         Self {
             check,
-            title: check.title().to_string(),
-            severity: check.severity().to_string(),
+            title: title.to_string(),
+            severity: severity.to_string(),
             confidence: found.confidence,
             method: req.method.clone(),
             url: req.url.clone(),
@@ -258,7 +326,7 @@ impl AuditIssue {
             payload: found.payload,
             evidence: found.evidence,
             detail: found.detail,
-            traffic_ids: found.traffic_ids,
+            exchanges: found.exchanges,
             finding_id: None,
             custom_id: None,
         }
@@ -278,13 +346,29 @@ impl AuditIssue {
         }
     }
 
-    /// Key for de-duplication, noise suppression and the stored finding's class.
+    /// A database error alone, which the other SQL checks may still prove.
+    const fn is_sql_lead(&self) -> bool {
+        is_sql_lead(self.check, self.confidence)
+    }
+
+    /// The exchange that shows the issue.
+    #[must_use]
+    pub fn proof(&self) -> Option<i64> {
+        self.exchanges.first().map(|exchange| exchange.traffic_id)
+    }
+
+    /// Key for de-duplication and the stored finding's class.
     fn class(&self) -> String {
         self.custom_id.as_ref().map_or_else(
             || self.check.slug().to_string(),
             |id| format!("custom:{id}"),
         )
     }
+}
+
+/// The error check is sure of an injection or it has a lead.
+const fn is_sql_lead(check: CheckId, confidence: Confidence) -> bool {
+    matches!(check, CheckId::SqlError) && matches!(confidence, Confidence::Tentative)
 }
 
 /// One probe a custom check sent, for the test bench.
@@ -327,20 +411,27 @@ pub enum AuditEvent {
     Issue {
         issue: Box<AuditIssue>,
     },
+    /// The finding is stored, its exchanges are not attached to it.
+    EvidenceNotStored {
+        finding_id: String,
+        reason: String,
+    },
     Progress {
         requests_sent: usize,
     },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditReport {
     pub items_total: usize,
+    /// Requests whose every input the scan meant to try was tried and answered.
     pub items_done: usize,
     pub requests_sent: usize,
     pub issues: Vec<AuditIssue>,
-    pub suppressed_issues: u64,
-    pub stopped: bool,
-    pub error: Option<String>,
+    pub untested: Untested,
+    pub ending: ScanEnding,
+    /// Requests left unscanned because they were refused; the scan itself finished.
+    pub warning: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -373,17 +464,32 @@ fn body_kind(req: &AuditRequest) -> Option<InsertionKind> {
     None
 }
 
-fn json_points(value: &Value, pointer: &str, out: &mut Vec<InsertionPoint>) {
+/// Items of one JSON array that are inputs of their own.
+const MAX_JSON_ARRAY_ITEMS: usize = 8;
+
+/// The scalars of `value`: those to test go to `out`, those past the array limit to `over`.
+fn json_points(
+    value: &Value,
+    pointer: &str,
+    out: &mut Vec<InsertionPoint>,
+    over: &mut Vec<InsertionPoint>,
+) {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
                 let escaped = k.replace('~', "~0").replace('/', "~1");
-                json_points(v, &format!("{pointer}/{escaped}"), out);
+                json_points(v, &format!("{pointer}/{escaped}"), out, over);
             }
         }
         Value::Array(items) => {
-            for (i, v) in items.iter().enumerate().take(8) {
-                json_points(v, &format!("{pointer}/{i}"), out);
+            let (tested, rest) = items.split_at(items.len().min(MAX_JSON_ARRAY_ITEMS));
+            for (i, v) in tested.iter().enumerate() {
+                json_points(v, &format!("{pointer}/{i}"), out, over);
+            }
+            for (i, v) in (tested.len()..).zip(rest) {
+                let mut past = Vec::new();
+                json_points(v, &format!("{pointer}/{i}"), &mut past, over);
+                over.append(&mut past);
             }
         }
         Value::String(s) => out.push(InsertionPoint {
@@ -415,9 +521,19 @@ pub fn insertion_points(
     test_headers: &[String],
     max: usize,
 ) -> Vec<InsertionPoint> {
-    let mut points = Vec::new();
+    let mut points = limited_points(req, test_headers).0;
+    points.truncate(max);
+    points
+}
+
+/// [`insertion_points`] without a cap, and the points a long JSON array leaves out.
+fn limited_points(
+    req: &AuditRequest,
+    test_headers: &[String],
+) -> (Vec<InsertionPoint>, Vec<InsertionPoint>) {
+    let (mut points, mut over) = (Vec::new(), Vec::new());
     let Ok(url) = Url::parse(&req.url) else {
-        return points;
+        return (points, over);
     };
     for (i, (name, value)) in url.query_pairs().enumerate() {
         points.push(InsertionPoint {
@@ -440,7 +556,7 @@ pub fn insertion_points(
         }
         Some(InsertionKind::Json) => {
             if let Ok(value) = serde_json::from_str::<Value>(&req.body) {
-                json_points(&value, "", &mut points);
+                json_points(&value, "", &mut points, &mut over);
             }
         }
         Some(InsertionKind::Xml) => {
@@ -486,8 +602,7 @@ pub fn insertion_points(
             });
         }
     }
-    points.truncate(max);
-    points
+    (points, over)
 }
 
 static XML_TEXT_NODE: LazyLock<Regex> =
@@ -622,7 +737,6 @@ pub fn inject(req: &AuditRequest, point: &InsertionPoint, value: &str) -> Option
 // ---------------------------------------------------------------------------
 
 struct Signatures {
-    sql_errors: Vec<Regex>,
     template_errors: Vec<Regex>,
     unix_passwd: Regex,
     win_ini: Regex,
@@ -636,30 +750,6 @@ static SIGNATURES: LazyLock<Signatures> = LazyLock::new(|| {
             .unwrap_or_else(|_| unreachable!())
     };
     Signatures {
-        sql_errors: [
-            r"you have an error in your sql syntax",
-            r"warning: mysqli?_",
-            r"mysql_fetch_(?:array|assoc|row)",
-            r"unterminated quoted string at or near",
-            r"syntax error at or near",
-            r"pg_query\(\)",
-            r"PSQLException",
-            r"unclosed quotation mark after the character string",
-            r"incorrect syntax near",
-            r"System\.Data\.SqlClient\.SqlException",
-            r"\bORA-\d{5}\b",
-            r"quoted string not properly terminated",
-            r"SQLITE_ERROR",
-            r"sqlite3\.OperationalError",
-            r"unrecognized token: ",
-            r"SQLSTATE\[\w+\]",
-            r"org\.hibernate\.(?:QueryException|exception\.SQLGrammarException)",
-            r"com\.mysql\.jdbc",
-            r"Npgsql\.PostgresException",
-        ]
-        .iter()
-        .map(|p| build(p))
-        .collect(),
         template_errors: [
             r"jinja2\.exceptions\.\w+",
             r"TemplateSyntaxError",
@@ -738,7 +828,17 @@ pub(crate) struct Scan<'a, 'c> {
     control: &'c AttackControl,
     budget: usize,
     pub(crate) sent: usize,
-    pub(crate) exhausted: bool,
+    /// Requests that got a response.
+    answered: usize,
+    /// A request was due and the budget had none left.
+    exhausted: bool,
+    /// What ended the scan early: History failed or a refusal. Nothing more is sent after it.
+    pub(crate) halted: Option<ScanEnding>,
+    /// Why the last request that got no response got none. Whoever works through the inputs
+    /// takes it after each one.
+    pub(crate) missed: Option<UntestedReason>,
+    /// Why the last request that did not go out was refused.
+    refused: Option<String>,
 }
 
 impl<'a, 'c> Scan<'a, 'c> {
@@ -752,31 +852,87 @@ impl<'a, 'c> Scan<'a, 'c> {
             control,
             budget,
             sent: 0,
+            answered: 0,
             exhausted: false,
+            halted: None,
+            missed: None,
+            refused: None,
         }
     }
 }
 
 impl Scan<'_, '_> {
+    /// Why no further request goes out, once none does.
+    pub(crate) fn over(&self) -> Option<UntestedReason> {
+        match &self.halted {
+            Some(ScanEnding::Refused { .. }) => Some(UntestedReason::NotSent),
+            Some(_) => Some(UntestedReason::Stopped),
+            None if self.exhausted => Some(UntestedReason::BudgetSpent),
+            None if self.control.is_stopped() => Some(UntestedReason::Stopped),
+            None => None,
+        }
+    }
+
+    pub(crate) fn ending(&self) -> ScanEnding {
+        match &self.halted {
+            Some(ending) => ending.clone(),
+            None if self.exhausted => ScanEnding::BudgetSpent,
+            None if self.control.is_stopped() => ScanEnding::Stopped,
+            None => ScanEnding::Completed,
+        }
+    }
+
+    /// What went wrong, when History failed or the run was refused.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.ending().error().map(str::to_string)
+    }
+
+    /// Why nothing could be compared: what stopped or refused the send.
+    pub(crate) fn no_baseline(&self) -> String {
+        match (self.failure(), &self.refused) {
+            (Some(failure), _) => failure,
+            (None, Some(refused)) => format!("The baseline request was not sent: {refused}"),
+            (None, None) => "The baseline request failed or is out of scope".to_string(),
+        }
+    }
+
+    /// Send `req`; without a response, `missed` says why.
     pub(crate) async fn send(&mut self, req: &AuditRequest) -> Option<Probe> {
+        match self.answer(req).await {
+            Ok(probe) => {
+                self.answered += 1;
+                Some(probe)
+            }
+            Err(reason) => {
+                self.missed = Some(reason);
+                None
+            }
+        }
+    }
+
+    async fn answer(&mut self, req: &AuditRequest) -> Result<Probe, UntestedReason> {
+        if let Some(reason) = self.over() {
+            return Err(reason);
+        }
         if self.sent >= self.budget {
             self.exhausted = true;
-            return None;
+            return Err(UntestedReason::BudgetSpent);
         }
         if !self.control.proceed().await {
-            return None;
+            return Err(UntestedReason::Stopped);
         }
-        if !matches!(
-            self.ctx.policy.evaluate_url(&req.url, ActionRisk::Active),
-            PolicyDecision::Allow
-        ) {
-            return None;
+        if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
+            self.ctx.policy.evaluate_url(&req.url, ActionRisk::Active)
+        {
+            self.refused = Some(reason);
+            return Err(UntestedReason::NotSent);
         }
         if let Some(host) = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
+            && !self.control.paced(self.ctx.pacer, &host).await
         {
-            self.ctx.pacer.acquire(&host).await;
+            return Err(UntestedReason::Stopped);
         }
         self.sent += 1;
         let replay = ReplayRequest {
@@ -789,16 +945,51 @@ impl Scan<'_, '_> {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
+            foreign_host: ForeignHost::IfInScope,
             ..ReplayOptions::default()
         };
-        let resp = replay_with_options(&replay, self.ctx.policy, self.ctx.store, options)
+        let resp = match self
+            .control
+            .in_flight(replay_with_options(
+                &replay,
+                self.ctx.policy,
+                self.ctx.store,
+                options,
+            ))
             .await
-            .ok()?;
+        {
+            Ok(resp) => resp,
+            Err(err @ ReplayError::Unrecorded { .. }) => {
+                self.halted = Some(ScanEnding::HistoryFailed {
+                    reason: err.to_string(),
+                });
+                return Err(UntestedReason::Stopped);
+            }
+            Err(err @ (ReplayError::Vault(_) | ReplayError::Upstream(_))) => {
+                self.halted = Some(ScanEnding::Refused {
+                    reason: err.to_string(),
+                });
+                return Err(UntestedReason::NotSent);
+            }
+            Err(_) if self.control.is_stopped() => return Err(UntestedReason::Stopped),
+            Err(ReplayError::PolicyDenied(reason)) => {
+                self.refused = Some(reason);
+                return Err(UntestedReason::NotSent);
+            }
+            Err(ReplayError::InvalidUrl(..) | ReplayError::Store(_)) => {
+                return Err(UntestedReason::NotSent);
+            }
+            Err(ReplayError::Dns(_) | ReplayError::Transport(_)) => {
+                return Err(UntestedReason::NoAnswer);
+            }
+        };
         if let Some(host) = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
         {
-            self.ctx.pacer.record_status(&host, resp.status_code);
+            self.ctx
+                .pacer
+                .record_status(&host, resp.status_code, resp.headers.get("retry-after"));
         }
         let mut body = resp.body_utf8;
         if body.len() > MAX_BODY_FOR_ANALYSIS {
@@ -808,7 +999,7 @@ impl Scan<'_, '_> {
             }
             body.truncate(cut);
         }
-        Some(Probe {
+        Ok(Probe {
             status: resp.status_code,
             headers: resp.headers,
             body,
@@ -843,12 +1034,68 @@ struct Found {
     payload: String,
     evidence: Vec<String>,
     detail: String,
-    traffic_ids: Vec<i64>,
+    exchanges: Vec<ProofExchange>,
 }
 
 pub(crate) fn canary(seed: &str) -> String {
     let digest = Sha256::digest(seed.as_bytes());
     format!("pnt{}", &hex::encode(digest)[..8])
+}
+
+/// Different for every run.
+fn run_id() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// A callback a probe may cause, and what to report when it comes.
+struct OastToken {
+    token: String,
+    check: CheckId,
+    /// Index of the request probed.
+    request: usize,
+    /// The exchange that carried the token.
+    traffic_id: i64,
+    point: InsertionPoint,
+    payload: String,
+}
+
+/// The callbacks an audit waits for.
+struct OastWatch {
+    /// Makes the tokens of this run its own: a callback an earlier run caused confirms nothing.
+    run: u128,
+    /// Index of the request being probed.
+    request: usize,
+    tokens: Vec<OastToken>,
+}
+
+impl OastWatch {
+    fn new() -> Self {
+        Self {
+            run: run_id(),
+            request: 0,
+            tokens: Vec::new(),
+        }
+    }
+
+    fn expect(
+        &mut self,
+        token: String,
+        check: CheckId,
+        traffic_id: i64,
+        point: &InsertionPoint,
+        payload: String,
+    ) {
+        self.tokens.push(OastToken {
+            token,
+            check,
+            request: self.request,
+            traffic_id,
+            point: point.clone(),
+            payload,
+        });
+    }
 }
 
 /// Run one check against one insertion point.
@@ -859,31 +1106,12 @@ async fn run_check(
     req: &AuditRequest,
     point: &InsertionPoint,
     base: &Baseline,
-    oast_tokens: &mut Vec<(String, CheckId, InsertionPoint, String)>,
+    oast: &mut OastWatch,
 ) -> Option<Found> {
     let sigs = &*SIGNATURES;
     let v = &point.base_value;
     match check {
-        CheckId::SqlError => {
-            for suffix in ["'", "\"", "')", "\\"] {
-                let payload = format!("{v}{suffix}");
-                let probe = scan.probe(req, point, &payload).await?;
-                for re in &sigs.sql_errors {
-                    if let Some(m) = re.find(&probe.body)
-                        && !re.is_match(&base.probe.body)
-                    {
-                        return Some(Found {
-                            confidence: Confidence::Firm,
-                            payload,
-                            evidence: vec![m.as_str().to_string()],
-                            detail: "A quote character produced a database error message that the unmodified request does not.".into(),
-                            traffic_ids: vec![probe.traffic_id],
-                        });
-                    }
-                }
-            }
-            None
-        }
+        CheckId::SqlError => sql_error_check(scan, req, point, base).await,
         CheckId::SqlBoolean => {
             if !base.stable {
                 return None;
@@ -919,11 +1147,11 @@ async fn run_check(
                             falsy.len_without(&fp),
                             falsy.status
                         ),
-                        traffic_ids: vec![
-                            truthy.traffic_id,
-                            falsy.traffic_id,
-                            truthy2.traffic_id,
-                            falsy2.traffic_id,
+                        exchanges: vec![
+                            ProofExchange::attack(falsy.traffic_id),
+                            ProofExchange::control(truthy.traffic_id),
+                            ProofExchange::repeat(falsy2.traffic_id),
+                            ProofExchange::repeat(truthy2.traffic_id),
                         ],
                     });
                 }
@@ -960,7 +1188,7 @@ async fn run_check(
                     payload,
                     evidence: vec![tag],
                     detail: "An arbitrary HTML tag sent in this parameter is returned unencoded in an HTML response.".into(),
-                    traffic_ids: vec![probe.traffic_id],
+                    exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                 });
             }
             let script_break = format!("'\"-{token}-\"'");
@@ -976,7 +1204,7 @@ async fn run_check(
                     evidence: vec![script_break],
                     detail: "Quote characters are reflected unescaped inside a <script> block."
                         .into(),
-                    traffic_ids: vec![probe.traffic_id],
+                    exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                 });
             }
             None
@@ -1012,7 +1240,7 @@ async fn run_check(
                             payload: payload.to_string(),
                             evidence: vec![m.as_str().to_string()],
                             detail: "The response contains the content of a well-known operating system file.".into(),
-                            traffic_ids: vec![probe.traffic_id],
+                            exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                         });
                     }
                 }
@@ -1029,6 +1257,10 @@ async fn run_check(
                     "`" => format!("{v}`{command}`"),
                     _ => format!("{v}{sep}{command}{sep}"),
                 };
+                // A header cannot hold a line break; the other payloads still can run in one.
+                if inject(req, point, &payload).is_none() {
+                    continue;
+                }
                 let probe = scan.probe(req, point, &payload).await?;
                 if probe.body.contains(expected) && !base.probe.body.contains(expected) {
                     return Some(Found {
@@ -1036,7 +1268,7 @@ async fn run_check(
                         payload,
                         evidence: vec![expected.to_string()],
                         detail: "A shell arithmetic expression sent in this parameter was evaluated and its result returned.".into(),
-                        traffic_ids: vec![probe.traffic_id],
+                        exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                     });
                 }
             }
@@ -1071,7 +1303,10 @@ async fn run_check(
                             "A {delay}s sleep command took {} ms; a 0s sleep took {} ms.",
                             probe.duration_ms, control.duration_ms
                         ),
-                        traffic_ids: vec![probe.traffic_id, control.traffic_id],
+                        exchanges: vec![
+                            ProofExchange::attack(probe.traffic_id),
+                            ProofExchange::control(control.traffic_id),
+                        ],
                     });
                 }
             }
@@ -1095,7 +1330,7 @@ async fn run_check(
                             payload,
                             evidence: vec![expected.to_string()],
                             detail: "A template expression sent in this parameter was evaluated by the server.".into(),
-                            traffic_ids: vec![probe.traffic_id],
+                            exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                         });
                     }
                 }
@@ -1114,7 +1349,7 @@ async fn run_check(
                     payload,
                     evidence: vec![m.as_str().to_string()],
                     detail: "Template syntax sent in this parameter made the server report a template engine parse error, so the value is compiled as a template.".into(),
-                    traffic_ids: vec![probe.traffic_id],
+                    exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                 });
             }
             if cfg.strategy == AuditStrategy::Fast {
@@ -1174,7 +1409,7 @@ async fn run_check(
                         payload: payload.to_string(),
                         evidence: vec![if meta { "penta-redirect.invalid".into() } else { location.to_string() }],
                         detail: "The application redirects to an arbitrary external host taken from this parameter.".into(),
-                        traffic_ids: vec![probe.traffic_id],
+                        exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                     });
                 }
             }
@@ -1203,7 +1438,7 @@ async fn run_check(
                     evidence: vec![format!("X-Penta-Probe: {token}")],
                     detail: "Line breaks sent in this parameter create a new response header."
                         .into(),
-                    traffic_ids: vec![probe.traffic_id],
+                    exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                 });
             }
             None
@@ -1225,7 +1460,7 @@ async fn run_check(
                     payload: "<!ENTITY pntx SYSTEM \"file:///etc/passwd\">".into(),
                     evidence: vec![m.as_str().to_string()],
                     detail: "An external entity declared in the XML body was resolved and its file content returned.".into(),
-                    traffic_ids: vec![probe.traffic_id],
+                    exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                 });
             }
             None
@@ -1238,10 +1473,11 @@ async fn run_check(
                 .map(|z| z.trim().trim_matches('.'))
                 .filter(|z| !z.is_empty());
             let token = canary(&format!(
-                "oob{}{}{}",
+                "oob{}{}{}{}",
+                oast.run,
                 req.url,
                 point.name,
-                oast_tokens.len()
+                oast.tokens.len()
             ));
             // A host under the DNS zone shows a fetch as a lookup even when HTTP egress is blocked.
             let url = match (zone, cfg.oast_callback_base.as_deref()) {
@@ -1252,38 +1488,112 @@ async fn run_check(
             if let Some(zone) = zone
                 && point.kind != InsertionKind::Xml
             {
-                let lookup_token = canary(&format!("{token}cmd"));
-                let host = format!("{lookup_token}.{zone}");
-                let v = &point.base_value;
-                for payload in [
-                    format!("{v}|nslookup {host}|"),
-                    format!("{v}$(nslookup {host})"),
-                    format!("{v}&nslookup {host}&"),
-                ] {
-                    scan.probe(req, point, &payload).await?;
+                for (at, (before, after)) in [("|", "|"), ("$(", ")"), ("&", "&")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let lookup = canary(&format!("{token}cmd{at}"));
+                    let payload = format!("{v}{before}nslookup {lookup}.{zone}{after}");
+                    let probe = scan.probe(req, point, &payload).await?;
+                    oast.expect(
+                        lookup,
+                        CheckId::CommandInjection,
+                        probe.traffic_id,
+                        point,
+                        payload,
+                    );
                 }
-                oast_tokens.push((
-                    lookup_token,
-                    CheckId::CommandInjection,
-                    point.clone(),
-                    format!("{v}|nslookup {host}|"),
-                ));
             }
             if point.kind == InsertionKind::Xml {
                 let body = with_external_entity(&req.body, point, &url)?;
-                scan.send(&AuditRequest {
-                    body,
-                    ..req.clone()
-                })
-                .await?;
-                oast_tokens.push((token, CheckId::XxeFile, point.clone(), url));
+                let probe = scan
+                    .send(&AuditRequest {
+                        body,
+                        ..req.clone()
+                    })
+                    .await?;
+                oast.expect(token, CheckId::XxeFile, probe.traffic_id, point, url);
             } else {
-                scan.probe(req, point, &url).await?;
-                oast_tokens.push((token, CheckId::OutOfBand, point.clone(), url));
+                let probe = scan.probe(req, point, &url).await?;
+                oast.expect(token, CheckId::OutOfBand, probe.traffic_id, point, url);
             }
             None
         }
     }
+}
+
+/// Break the query with a quote, then close it: an injection when only the first is an error and
+/// both repeat. A syntax error the closed quote causes too is a lead ([`is_sql_lead`]), and a
+/// value the database could not convert is nothing: a bound parameter does that.
+async fn sql_error_check(
+    scan: &mut Scan<'_, '_>,
+    req: &AuditRequest,
+    point: &InsertionPoint,
+    base: &Baseline,
+) -> Option<Found> {
+    let v = &point.base_value;
+    let error_in = |probe: &Probe| sql_error::find(&probe.body, &base.probe.body);
+    let mut lead = None;
+    for (open, closed) in [("'", "''"), ("\"", "\"\""), ("')", "'')"), ("\\", "\\\\")] {
+        let (open, closed) = (format!("{v}{open}"), format!("{v}{closed}"));
+        // Without an answer the point is listed as not tested; a lead already seen still counts.
+        let Some(attack) = scan.probe(req, point, &open).await else {
+            break;
+        };
+        let Some((kind, text)) = error_in(&attack) else {
+            continue;
+        };
+        if kind == SqlErrorKind::Conversion {
+            continue;
+        }
+        let Some(control) = scan.probe(req, point, &closed).await else {
+            break;
+        };
+        let control_failed = error_in(&control).is_some();
+        if control_failed && (kind != SqlErrorKind::Syntax || lead.is_some()) {
+            continue;
+        }
+        let Some(again) = scan.probe(req, point, &open).await else {
+            break;
+        };
+        if error_in(&again).is_none_or(|(again, _)| again != kind) {
+            continue;
+        }
+        let mut exchanges = vec![
+            ProofExchange::attack(attack.traffic_id),
+            ProofExchange::control(control.traffic_id),
+            ProofExchange::repeat(again.traffic_id),
+        ];
+        if control_failed {
+            lead = Some(Found {
+                confidence: Confidence::Tentative,
+                payload: open,
+                evidence: vec![text],
+                detail: format!(
+                    "A quote in this input makes the database report a syntax error, and so does `{closed}`, where the quote is closed."
+                ),
+                exchanges,
+            });
+            continue;
+        }
+        let Some(control_again) = scan.probe(req, point, &closed).await else {
+            break;
+        };
+        if error_in(&control_again).is_some() {
+            continue;
+        }
+        exchanges.push(ProofExchange::repeat(control_again.traffic_id));
+        return Some(Found {
+            confidence: Confidence::Firm,
+            payload: open,
+            evidence: vec![text],
+            detail: format!(
+                "A quote in this input makes the database report an error, and `{closed}`, where the quote is closed, does not. Both repeat."
+            ),
+            exchanges,
+        });
+    }
+    lead
 }
 
 /// Try each template (`{d}` = delay seconds) appended to the value; report the first whose delay
@@ -1319,7 +1629,11 @@ async fn confirmed_delay(
                     "{detail_prefix}A {delay}s delay instruction took {} ms and {} ms; the same instruction with 0s took {} ms (baseline up to {} ms).",
                     probe.duration_ms, again.duration_ms, control.duration_ms, base.slowest_ms
                 ),
-                traffic_ids: vec![probe.traffic_id, control.traffic_id, again.traffic_id],
+                exchanges: vec![
+                    ProofExchange::attack(probe.traffic_id),
+                    ProofExchange::control(control.traffic_id),
+                    ProofExchange::repeat(again.traffic_id),
+                ],
             });
         }
     }
@@ -1351,9 +1665,7 @@ async fn cache_poisoning(
     }
     // Fresh cache keys and tokens per run, so a response cached by an earlier run cannot
     // confirm this one.
-    let run = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+    let run = run_id();
     let busted = |tag: &str, extra: Option<(&str, &str)>| -> Option<String> {
         let mut url = Url::parse(&req.url).ok()?;
         {
@@ -1430,7 +1742,11 @@ async fn cache_poisoning(
                     "{name} is not part of the cache key: a response built with it was cached, and a later request for {} without it got the injected value back. An attacker can serve that response to every visitor of the URL.",
                     clean.url
                 ),
-                traffic_ids: vec![probe.traffic_id, hit.traffic_id],
+                // The visitor's request is the attack's effect; nothing here is a control.
+                exchanges: vec![
+                    ProofExchange::attack(probe.traffic_id),
+                    ProofExchange::attack(hit.traffic_id),
+                ],
             },
             point,
         ));
@@ -1438,22 +1754,24 @@ async fn cache_poisoning(
     None
 }
 
-/// Store and announce `issue` unless the noise reducer suppresses its class on this origin.
+/// Store and announce `issue`.
 fn emit_issue(
     ctx: AttackContext<'_>,
-    noise: &mut IssueNoiseReducer,
-    origin: &str,
     on_event: &mut impl FnMut(AuditEvent),
     report: &mut AuditReport,
     mut issue: AuditIssue,
 ) {
-    if let NoiseDecision::Suppress { .. } = noise.record_alert(origin, &issue.class()) {
-        return;
-    }
-    issue.finding_id = persist(ctx, &issue);
+    let stored = persist(ctx, &issue);
+    issue.finding_id = stored.as_ref().map(|(id, _)| id.clone());
     on_event(AuditEvent::Issue {
         issue: Box::new(issue.clone()),
     });
+    if let Some((finding_id, Err(err))) = stored {
+        on_event(AuditEvent::EvidenceNotStored {
+            finding_id,
+            reason: err.to_string(),
+        });
+    }
     report.issues.push(issue);
 }
 
@@ -1579,7 +1897,7 @@ async fn custom_check(
                     } else {
                         tpl.description.clone()
                     },
-                    traffic_ids: vec![probe.traffic_id],
+                    exchanges: vec![ProofExchange::attack(probe.traffic_id)],
                 },
                 point,
             ));
@@ -1597,6 +1915,7 @@ pub async fn test_custom_check(
     ctx: AttackContext<'_>,
     control: &AttackControl,
 ) -> CustomCheckTestReport {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut report = CustomCheckTestReport::default();
     if tpl.active.is_none() {
         report.error =
@@ -1612,7 +1931,7 @@ pub async fn test_custom_check(
     }
     let mut scan = Scan::new(ctx, control, 500);
     let Some(base) = scan.baseline(req).await else {
-        report.error = Some("The baseline request failed or is out of scope".into());
+        report.error = Some(scan.no_baseline());
         return report;
     };
     report.baseline_status = Some(base.probe.status);
@@ -1627,7 +1946,7 @@ pub async fn test_custom_check(
             .collect()
     };
     for point in points {
-        if control.is_stopped() || scan.exhausted {
+        if scan.over().is_some() {
             break;
         }
         if let Some((found, point)) = custom_check(
@@ -1646,6 +1965,7 @@ pub async fn test_custom_check(
         }
     }
     report.requests_sent = scan.sent;
+    report.error = scan.failure();
     report
 }
 
@@ -1674,22 +1994,64 @@ fn with_external_entity(body: &str, point: &InsertionPoint, system_id: &str) -> 
     })
 }
 
-fn origin_of(url: &str) -> String {
-    Url::parse(url).map_or_else(|_| url.to_string(), |u| u.origin().ascii_serialization())
+/// Fingerprint of a finding in one parameter of a page. The parameter rides in the query, so two
+/// vulnerable parameters on one path stay separate; the query the page was asked with does not
+/// count. `host` is without its port.
+#[must_use]
+pub fn parameter_fingerprint(class: &str, host: &str, path: &str, parameter: &str) -> String {
+    let path = path.split('?').next().unwrap_or(path);
+    let parameter: String = url::form_urlencoded::byte_serialize(parameter.as_bytes()).collect();
+    compute_finding_fingerprint(class, host, &format!("{path}?{parameter}="))
 }
 
-fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<String> {
+/// In the summary of every finding this scan writes, and of no other.
+const SCAN_SUMMARY: &str = "\nInsertion point: ";
+
+/// Store `issue` as a finding, or as one more sighting of the finding it repeats, and attach its
+/// exchanges. The finding's id, and whether its evidence could be stored.
+fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<(String, Result<(), StoreError>)> {
     let parsed = Url::parse(&issue.url).ok()?;
     let asset = parsed.host_str().unwrap_or_default().to_string();
-    // The parameter rides in the query so two vulnerable parameters on one path stay separate.
-    let param: String =
-        url::form_urlencoded::byte_serialize(issue.insertion_point.name.as_bytes()).collect();
-    let endpoint = format!("{}?{param}=", parsed.path());
     let class = issue.class();
-    let fingerprint = compute_finding_fingerprint(&class, &asset, &endpoint);
+    let fingerprint =
+        parameter_fingerprint(&class, &asset, parsed.path(), &issue.insertion_point.name);
     let id = format!("scan-{}", fingerprint.chars().take(16).collect::<String>());
+    let title = format!("{} in `{}`", issue.title, issue.insertion_point.name);
+    let lead_title = format!("{SQL_LEAD_TITLE} in `{}`", issue.insertion_point.name);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    // Every SQL check has the same class: a lead and the injection it turns out to be are one
+    // finding, which keeps the first title unless told.
+    let known = ctx
+        .store
+        .find_finding_by_fingerprint(&fingerprint)
+        .ok()
+        .flatten()
+        .and_then(|id| ctx.store.get_finding(&id).ok().flatten());
+    // What an agent or a proof wrote stays as it is, and so does a severity set on it: the scan
+    // only adds its evidence. An agent may have written over a scan's own finding, which keeps
+    // its id. One that nobody but the proof gate dismissed is reopened below.
+    if let Some(known) = &known
+        && (!known.id.starts_with("scan-")
+            || !known.summary.contains(SCAN_SUMMARY)
+            || known.status == "verified")
+        && !ctx.store.dismissed_by_gate(&known.id).ok()?
+    {
+        let stored = attach_evidence(ctx.store, &known.id, issue, now_ms);
+        return Some((known.id.clone(), stored));
+    }
+    let known_is_lead = known
+        .as_ref()
+        .is_some_and(|known| known.title == lead_title);
+    if issue.is_sql_lead()
+        && !known_is_lead
+        && let Some(proven) = known
+    {
+        return Some((proven.id, Ok(())));
+    }
     let summary = format!(
-        "{}\n\nURL: {} {}\nInsertion point: {:?} `{}`\nPayload: {}\nConfidence: {:?}\nEvidence: {}\nProof traffic: {}",
+        "{}\n\nURL: {} {}{SCAN_SUMMARY}{:?} `{}`\nPayload: {}\nConfidence: {:?}\nEvidence: {}\nProof traffic: {}",
         issue.detail,
         issue.method,
         issue.url,
@@ -1703,34 +2065,85 @@ fn persist(ctx: AttackContext<'_>, issue: &AuditIssue) -> Option<String> {
             issue.evidence.join(" | ")
         },
         issue
-            .traffic_ids
+            .exchanges
             .iter()
-            .map(|id| format!("#{id}"))
+            .map(|exchange| format!("#{} ({})", exchange.traffic_id, exchange.role.label()))
             .collect::<Vec<_>>()
             .join(", "),
     );
     let record = FindingRecord {
         id,
-        title: format!("{} in `{}`", issue.title, issue.insertion_point.name),
+        title,
         severity: issue.severity.clone(),
         vuln_class: class,
         status: "candidate".into(),
         asset_id: Some(asset),
-        traffic_id: issue.traffic_ids.first().copied(),
+        traffic_id: issue.proof(),
         summary,
         poc_script: None,
-        created_at_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+        created_at_ms: now_ms,
     };
-    ctx.store
+    let (id, _) = ctx
+        .store
         .upsert_finding_dedup_with_fingerprint(&record, &fingerprint)
-        .ok()
-        .map(|(id, _)| id)
+        .ok()?;
+    let retitled = if known_is_lead && !issue.is_sql_lead() {
+        ctx.store.get_finding(&id).and_then(|merged| {
+            merged.map_or(Ok(()), |merged| {
+                ctx.store.upsert_finding(&FindingRecord {
+                    title: record.title,
+                    ..merged
+                })
+            })
+        })
+    } else {
+        Ok(())
+    };
+    let stored = attach_evidence(ctx.store, &id, issue, now_ms).and(retitled);
+    Some((id, stored))
+}
+
+/// Attach the issue's exchanges to the finding as claims (L1), unless the same check did before.
+fn attach_evidence(
+    store: &WorkspaceStore,
+    finding_id: &str,
+    issue: &AuditIssue,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let check = format!("{}: ", issue.title);
+    if store
+        .list_finding_evidence(Some(finding_id))?
+        .iter()
+        .any(|row| row.note.starts_with(&check))
+    {
+        return Ok(());
+    }
+    for exchange in &issue.exchanges {
+        store.bind_finding_evidence(&FindingEvidenceRecord {
+            id: 0,
+            finding_id: finding_id.to_string(),
+            traffic_id: exchange.traffic_id,
+            poe_level: "L1".into(),
+            note: format!("{check}{}", exchange.role.label()),
+            created_at_ms: now_ms,
+        })?;
+    }
+    Ok(())
+}
+
+/// What an audit did with an exact request, for the next one like it.
+#[derive(Default)]
+struct Audited {
+    /// Its points by kind, name and position. A cookie has no position: the order they come in
+    /// says nothing.
+    points: BTreeSet<(InsertionKind, String, usize)>,
+    seen: bool,
+    done: bool,
 }
 
 /// Audit every base request. Issues are stored as findings (deduplicated) and streamed through
-/// `on_event` as they are confirmed.
+/// `on_event` as they are confirmed. An input that is not tested, whatever the ending, is in
+/// [`AuditReport::untested`].
 pub async fn run_active_audit<F>(
     requests: &[AuditRequest],
     cfg: &ActiveAuditConfig,
@@ -1741,61 +2154,127 @@ pub async fn run_active_audit<F>(
 where
     F: FnMut(AuditEvent),
 {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut report = AuditReport {
         items_total: requests.len(),
-        ..AuditReport::default()
+        items_done: 0,
+        requests_sent: 0,
+        issues: Vec::new(),
+        untested: Untested::default(),
+        ending: ScanEnding::Completed,
+        warning: None,
     };
-    if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
-        .policy
-        .evaluate_action_risk(ActionRisk::Active, "active_audit")
-    {
-        report.error = Some(reason);
-        return report;
-    }
     let exec = AuditExecutionConfig::for_strategy(cfg.strategy).clamped();
-    let mut frequent =
-        FrequentInsertionPointTracker::from_config(&exec).with_skip_common_defaults(true);
-    let mut noise = IssueNoiseReducer::from_config(&exec);
+    let mut frequent = FrequentInsertionPointTracker::new(exec.max_frequent_param_occurrences);
     let checks: Vec<CheckId> = CheckId::ALL
         .into_iter()
         .filter(|c| cfg.checks.is_empty() || cfg.checks.contains(c))
         .filter(|c| !(c.is_timing() && cfg.strategy == AuditStrategy::Fast))
         .collect();
     let mut scan = Scan::new(ctx, control, cfg.max_requests.clamp(1, MAX_AUDIT_REQUESTS));
-    let mut oast_tokens = Vec::new();
-    let custom: Vec<&AuditTemplate> = cfg
+    if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } = ctx
+        .policy
+        .evaluate_action_risk(ActionRisk::Active, "active_audit")
+    {
+        scan.halted = Some(ScanEnding::Refused { reason });
+    }
+    let mut oast = OastWatch::new();
+    let (request_checks, point_checks): (Vec<&AuditTemplate>, Vec<&AuditTemplate>) = cfg
         .custom_checks
         .iter()
         .filter(|t| t.active.is_some())
-        .collect();
-    let mut seen_requests = std::collections::BTreeSet::new();
+        .partition(|t| scope_of(t) == ActiveScope::Request);
+    let mut audited: BTreeMap<(&str, &str, &str), Audited> = BTreeMap::new();
+    let unsent = Refusals::default();
 
-    'items: for (index, req) in requests.iter().enumerate() {
-        if control.is_stopped() || scan.exhausted {
-            break;
-        }
-        // Identical method + URL + body is audited once.
-        if !seen_requests.insert((req.method.clone(), req.url.clone(), req.body.clone())) {
-            report.items_done += 1;
+    // Once the scan is over, the requests left are still gone through, to list their inputs.
+    for (index, req) in requests.iter().enumerate() {
+        let (mut points, mut over_limit) = limited_points(req, &cfg.test_headers);
+        // Identical method + URL + body is audited once: only an input the earlier request did
+        // not carry (another cookie) is left to test.
+        let earlier = audited
+            .entry((&req.method, &req.url, &req.body))
+            .or_default();
+        let identity = |p: &InsertionPoint| {
+            let position = match p.kind {
+                InsertionKind::Cookie => 0,
+                _ => p.position,
+            };
+            (p.kind, p.name.clone(), position)
+        };
+        points.retain(|p| !earlier.points.contains(&identity(p)));
+        over_limit.retain(|p| !earlier.points.contains(&identity(p)));
+        earlier.points.extend(over_limit.iter().map(identity));
+        report
+            .untested
+            .add(req, &over_limit, UntestedReason::OverRequestLimit);
+        if earlier.seen && points.is_empty() {
+            report.items_done += usize::from(earlier.done);
             continue;
         }
-        let origin = origin_of(&req.url);
-        let points: Vec<InsertionPoint> = insertion_points(
-            req,
-            &cfg.test_headers,
-            exec.max_insertion_points_per_request,
-        )
-        .into_iter()
-        .filter(|p| frequent.should_test(&origin, &format!("{:?}:{}", p.kind, p.name)))
-        .collect();
+        // What the earlier request did not finish leaves this one unfinished too.
+        let mut done = !earlier.seen || earlier.done;
+        earlier.seen = true;
+        earlier.done = false;
+        earlier.points.extend(points.iter().map(identity));
+
+        let inputs = points.len();
+        let kept = inputs.min(exec.max_insertion_points_per_request);
+        report
+            .untested
+            .add(req, &points[kept..], UntestedReason::OverRequestLimit);
+        points.truncate(kept);
+        let route = Url::parse(&req.url)
+            .ok()
+            .map(|url| AuditRoute::new(&req.method, &url));
+        if let Some(route) = &route {
+            points.retain(|p| match frequent.skip(route, p) {
+                Some(reason) => {
+                    report.untested.add(req, std::slice::from_ref(p), reason);
+                    false
+                }
+                None => true,
+            });
+        }
+        let whole_request = !request_checks.is_empty()
+            || (checks.contains(&CheckId::CachePoisoning)
+                && req.method.eq_ignore_ascii_case("GET"));
+        if points.is_empty() && inputs > 0 && !whole_request {
+            earlier.done = done;
+            report.items_done += usize::from(done);
+            continue;
+        }
+        if let Some(reason) = scan.over() {
+            if points.is_empty() {
+                report.untested.add_request(req, reason);
+            }
+            report.untested.add(req, &points, reason);
+            continue;
+        }
+
+        oast.request = index;
         on_event(AuditEvent::Item {
             index,
             total: requests.len(),
             url: req.url.clone(),
             insertion_points: points.len(),
         });
+        scan.missed = None;
+        scan.refused = None;
         let Some(base) = scan.baseline(req).await else {
-            report.items_done += 1;
+            if let Some(refused) = scan.refused.take() {
+                unsent.note(refused);
+            }
+            let reason = scan.missed.take().unwrap_or(UntestedReason::NoAnswer);
+            if points.is_empty() {
+                report.untested.add_request(req, reason);
+            }
+            report.untested.add(req, &points, reason);
+            for point in &points {
+                if let Some(route) = &route {
+                    frequent.not_tested(route, point);
+                }
+            }
             continue;
         };
         if checks.contains(&CheckId::CachePoisoning)
@@ -1803,125 +2282,143 @@ where
         {
             emit_issue(
                 ctx,
-                &mut noise,
-                &origin,
                 &mut on_event,
                 &mut report,
                 AuditIssue::new(CheckId::CachePoisoning, req, point, found),
             );
         }
-        for tpl in custom
-            .iter()
-            .filter(|t| scope_of(t) == ActiveScope::Request)
-        {
+        for tpl in &request_checks {
             if let Some((found, point)) =
                 custom_check(&mut scan, tpl, req, None, &base, &mut Vec::new()).await
             {
                 emit_issue(
                     ctx,
-                    &mut noise,
-                    &origin,
                     &mut on_event,
                     &mut report,
                     AuditIssue::custom(tpl, req, point, found),
                 );
             }
         }
-        for point in &points {
+        if let Some(reason) = scan.missed.take() {
+            done = false;
+            report.untested.add_request(req, reason);
+        }
+        for (at, point) in points.iter().enumerate() {
+            if let Some(reason) = scan.over() {
+                done = false;
+                report.untested.add(req, &points[at..], reason);
+                break;
+            }
+            let answered = scan.answered;
+            // A lead waits for the checks that may prove it.
+            let mut lead = None;
             for &check in &checks {
-                if control.is_stopped() || scan.exhausted {
-                    break 'items;
-                }
                 if let Some(found) =
-                    run_check(&mut scan, check, cfg, req, point, &base, &mut oast_tokens).await
+                    run_check(&mut scan, check, cfg, req, point, &base, &mut oast).await
                 {
-                    emit_issue(
-                        ctx,
-                        &mut noise,
-                        &origin,
-                        &mut on_event,
-                        &mut report,
-                        AuditIssue::new(check, req, point.clone(), found),
-                    );
+                    let issue = AuditIssue::new(check, req, point.clone(), found);
+                    if issue.is_sql_lead() {
+                        lead = Some(issue);
+                        continue;
+                    }
+                    if matches!(check, CheckId::SqlBoolean | CheckId::SqlTime) {
+                        lead = None;
+                    }
+                    emit_issue(ctx, &mut on_event, &mut report, issue);
                 }
             }
-            for tpl in custom
-                .iter()
-                .filter(|t| scope_of(t) == ActiveScope::InsertionPoint)
-            {
-                if control.is_stopped() || scan.exhausted {
-                    break 'items;
-                }
+            if let Some(lead) = lead {
+                emit_issue(ctx, &mut on_event, &mut report, lead);
+            }
+            for tpl in &point_checks {
                 if let Some((found, point)) =
                     custom_check(&mut scan, tpl, req, Some(point), &base, &mut Vec::new()).await
                 {
                     emit_issue(
                         ctx,
-                        &mut noise,
-                        &origin,
                         &mut on_event,
                         &mut report,
                         AuditIssue::custom(tpl, req, point, found),
                     );
                 }
             }
+            if let Some(reason) = scan.missed.take() {
+                done = false;
+                report
+                    .untested
+                    .add(req, std::slice::from_ref(point), reason);
+                // One answered in part was a try, or a target that drops some probes would lift
+                // the limit.
+                if scan.answered == answered
+                    && let Some(route) = &route
+                {
+                    frequent.not_tested(route, point);
+                }
+            }
             on_event(AuditEvent::Progress {
                 requests_sent: scan.sent,
             });
         }
-        report.items_done += 1;
+        earlier.done = done;
+        report.items_done += usize::from(done);
     }
 
     // Out-of-band callbacks arrive asynchronously; give late ones a moment, then match tokens.
-    if !oast_tokens.is_empty() && !control.is_stopped() {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    if !oast.tokens.is_empty() {
+        if !control.is_stopped() {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
         if let Ok(callbacks) = ctx.store.list_oast_callbacks(1_000) {
-            for (token, check, point, url) in oast_tokens {
+            // A command that ran in more than one form is one issue.
+            let mut called: Vec<(CheckId, usize, InsertionPoint)> = Vec::new();
+            for expected in oast.tokens {
+                let of = (expected.check, expected.request, expected.point.clone());
+                if called.contains(&of) {
+                    continue;
+                }
+                let token = expected.token;
                 let Some(hit) = callbacks
                     .iter()
                     .find(|cb| cb.token == token || cb.path.contains(&token))
                 else {
                     continue;
                 };
-                let req = requests
-                    .iter()
-                    .find(|r| insertion_points(r, &cfg.test_headers, usize::MAX).contains(&point))
-                    .cloned()
-                    .unwrap_or_else(|| requests[0].clone());
-                let mut issue = AuditIssue::new(
-                    check,
-                    &req,
-                    point,
-                    Found {
-                        confidence: Confidence::Certain,
-                        payload: url,
-                        evidence: vec![token],
-                        detail: if hit.label == "dns" {
-                            format!(
-                                "The server looked up {} ({}) at the DNS callback catcher from {}.",
-                                hit.path, hit.method, hit.remote_addr
-                            )
-                        } else {
-                            format!(
-                                "The server made a {} request for {} to the callback catcher from {}.",
-                                hit.method, hit.path, hit.remote_addr
-                            )
+                called.push(of);
+                let detail = if hit.label == "dns" {
+                    format!(
+                        "The server looked up {} ({}) at the DNS callback catcher from {}.",
+                        hit.path, hit.method, hit.remote_addr
+                    )
+                } else {
+                    format!(
+                        "The server made a {} request for {} to the callback catcher from {}.",
+                        hit.method, hit.path, hit.remote_addr
+                    )
+                };
+                emit_issue(
+                    ctx,
+                    &mut on_event,
+                    &mut report,
+                    AuditIssue::new(
+                        expected.check,
+                        &requests[expected.request],
+                        expected.point,
+                        Found {
+                            confidence: Confidence::Certain,
+                            payload: expected.payload,
+                            evidence: vec![token],
+                            detail,
+                            exchanges: vec![ProofExchange::attack(expected.traffic_id)],
                         },
-                        traffic_ids: Vec::new(),
-                    },
+                    ),
                 );
-                issue.finding_id = persist(ctx, &issue);
-                on_event(AuditEvent::Issue {
-                    issue: Box::new(issue.clone()),
-                });
-                report.issues.push(issue);
             }
         }
     }
 
     report.requests_sent = scan.sent;
-    report.suppressed_issues = noise.total_suppressed();
-    report.stopped = control.is_stopped();
+    report.ending = scan.ending();
+    report.warning = unsent.warning();
     on_event(AuditEvent::Progress {
         requests_sent: scan.sent,
     });

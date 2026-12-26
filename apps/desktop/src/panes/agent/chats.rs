@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
 use agent::{AgentMessage, ToolDecision};
 use domain::WorkspaceStore;
+use policy::ApprovalScope;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -49,7 +50,8 @@ pub struct ChatView {
     pub state: AgentTaskState,
     pub setup: Setup,
     pub entries: Vec<AgentEntry>,
-    pub always_allowed: Vec<String>,
+    /// What "Always allow" would cover, for each waiting tool call that offers it.
+    pub offers: BTreeMap<String, String>,
     pub stream_text: String,
 }
 
@@ -59,7 +61,26 @@ struct SavedChat {
     setup: Setup,
     entries: Vec<AgentEntry>,
     history: Vec<AgentMessage>,
-    always_allowed: BTreeSet<String>,
+    /// The "Always allow" answers. Chats saved before these scopes held bare tool names
+    /// (`always_allowed`), which are not read: they allowed any call of the tool.
+    #[serde(default)]
+    grants: Vec<ApprovalScope>,
+    #[serde(default)]
+    acp_session: Option<AcpResume>,
+}
+
+/// The external agent's session of a chat, to continue it after it stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpResume {
+    pub agent_id: String,
+    pub session_id: String,
+}
+
+/// A tool call of Penta's agent that waits for the operator.
+pub struct PendingCall {
+    pub tx: oneshot::Sender<ToolDecision>,
+    /// What "Always allow" saves, when the call may be allowed for good.
+    pub offer: Option<ApprovalScope>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -73,9 +94,10 @@ pub struct TaskRecord {
     pub meta: ChatMeta,
     pub setup: Setup,
     pub entries: Vec<AgentEntry>,
-    pub always_allowed: BTreeSet<String>,
+    pub grants: Vec<ApprovalScope>,
+    pub acp_session: Option<AcpResume>,
     pub history: Vec<AgentMessage>,
-    pub pending: HashMap<String, oneshot::Sender<ToolDecision>>,
+    pub pending: HashMap<String, PendingCall>,
     pub cancel: Arc<AtomicBool>,
     pub running: bool,
     pub stream_text: String,
@@ -120,8 +142,19 @@ impl TaskRecord {
     }
 
     pub fn release_pending(&mut self) {
-        for (_, tx) in self.pending.drain() {
-            let _ = tx.send(ToolDecision::Reject { message: None });
+        for (_, call) in self.pending.drain() {
+            let _ = call.tx.send(ToolDecision::Reject { message: None });
+        }
+    }
+
+    /// Whether an "Always allow" answer of this chat covers `request`.
+    pub fn granted(&self, request: &ApprovalScope) -> bool {
+        self.grants.iter().any(|g| g.covers(request))
+    }
+
+    pub fn grant(&mut self, scope: ApprovalScope) {
+        if !self.granted(&scope) {
+            self.grants.push(scope);
         }
     }
 
@@ -131,7 +164,11 @@ impl TaskRecord {
             state: self.state(),
             setup: self.setup.clone(),
             entries: self.entries.clone(),
-            always_allowed: self.always_allowed.iter().cloned().collect(),
+            offers: self
+                .pending
+                .iter()
+                .filter_map(|(id, call)| Some((id.clone(), call.offer.as_ref()?.to_string())))
+                .collect(),
             stream_text: self.stream_text.clone(),
         }
     }
@@ -150,7 +187,8 @@ impl TaskRecord {
             meta: saved.meta,
             setup: saved.setup,
             entries,
-            always_allowed: saved.always_allowed,
+            grants: saved.grants,
+            acp_session: saved.acp_session,
             history: saved.history,
             pending: HashMap::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -256,7 +294,8 @@ impl TaskRegistry {
             },
             setup,
             entries: Vec::new(),
-            always_allowed: BTreeSet::new(),
+            grants: Vec::new(),
+            acp_session: None,
             history: Vec::new(),
             pending: HashMap::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -323,16 +362,15 @@ impl TaskRegistry {
         let task = guard
             .get_mut(&id)
             .ok_or_else(|| "This chat no longer exists.".to_string())?;
-        let tx = task
+        let call = task
             .pending
             .remove(call_id)
             .ok_or_else(|| "This tool call is no longer waiting for approval.".to_string())?;
         let resolved = match decision {
             ToolCallDecision::Approve => ToolDecision::Allow,
             ToolCallDecision::ApproveAlways => {
-                if let Some(AgentEntry::Tool { name, .. }) = task.tool_entry_mut(call_id) {
-                    let name = name.clone();
-                    task.always_allowed.insert(name);
+                if let Some(scope) = call.offer {
+                    task.grant(scope);
                 }
                 ToolDecision::Allow
             }
@@ -340,7 +378,7 @@ impl TaskRegistry {
                 message: redirect.filter(|m| !m.trim().is_empty()),
             },
         };
-        let _ = tx.send(resolved);
+        let _ = call.tx.send(resolved);
         Ok(())
     }
 
@@ -369,15 +407,20 @@ impl TaskRegistry {
                 setup: t.setup.clone(),
                 entries: t.entries.clone(),
                 history: t.history.clone(),
-                always_allowed: t.always_allowed.clone(),
+                grants: t.grants.clone(),
+                acp_session: t.acp_session.clone(),
             });
-        if let Some(saved) = saved {
-            let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
-            store
-                .set_kv(&chat_key(id), &json, now_ms())
-                .map_err(|e| e.to_string())?;
-        }
-        self.save_index(store)
+        let chat = match saved {
+            Some(saved) => {
+                let json = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+                store
+                    .set_kv(&chat_key(id), &json, now_ms())
+                    .map_err(|e| e.to_string())
+            }
+            None => Ok(()),
+        };
+        // The index too when only part of the chat was taken.
+        self.save_index(store).and(chat)
     }
 
     /// Forgets chat `id` in the workspace.
@@ -437,7 +480,6 @@ impl TaskRegistry {
 mod tests {
     use serde_json::json;
 
-    use super::super::autonomous::ToolCallDecision;
     use super::*;
 
     fn said(text: &str) -> AgentEntry {
@@ -449,40 +491,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn registry_resolves_pending_tool_approval_and_records_always_allow() {
+    #[test]
+    fn an_always_allow_answer_is_still_there_when_the_chat_is_loaded_again() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
         let registry = TaskRegistry::default();
-        let id = registry
-            .create("Test IDOR", Setup::default())
-            .expect("create");
-        let (tx, rx) = oneshot::channel();
+        let id = registry.create("c", Setup::default()).unwrap();
+        let who = super::super::grants::grantee(std::path::Path::new("/ws"), id, None);
+        let scope = super::super::grants::tool_scope(
+            who,
+            "http_request",
+            &json!({ "url": "http://a.test/" }),
+        )
+        .unwrap();
         {
             let mut guard = registry.lock();
-            let task = guard.get_mut(&id).expect("task");
-            task.running = true;
-            task.entries.push(AgentEntry::Tool {
-                at_ms: 1,
-                call_id: "call-1".into(),
-                name: "http_request".into(),
-                target: String::new(),
-                arguments: json!({ "url": "http://127.0.0.1:3000" }),
-                status: ToolStatus::PendingApproval,
-                result: None,
-            });
-            task.pending.insert("call-1".into(), tx);
+            let task = guard.get_mut(&id).unwrap();
+            task.push(said("hello"));
+            task.grant(scope.clone());
         }
-        assert_eq!(registry.rows()[0].state, AgentTaskState::WaitingApproval);
-        registry
-            .resolve_tool(id, "call-1", ToolCallDecision::ApproveAlways, None)
-            .expect("resolve");
-        assert_eq!(rx.await.expect("decision"), ToolDecision::Allow);
-        assert!(
-            registry
-                .view(id)
-                .unwrap()
-                .always_allowed
-                .contains(&"http_request".to_string())
-        );
+        registry.save(&store, id).unwrap();
+        let fresh = TaskRegistry::default();
+        fresh.load(&store).unwrap();
+        assert!(fresh.lock()[&id].granted(&scope));
     }
 
     #[test]
@@ -532,6 +562,41 @@ mod tests {
         ));
         // A new chat does not take the id of one that was saved or deleted.
         assert!(fresh.create("Next", Setup::default()).unwrap() > empty);
+    }
+
+    #[test]
+    fn a_saved_blanket_tool_grant_is_dropped_when_the_chat_is_loaded() {
+        let store = WorkspaceStore::open_in_memory().unwrap();
+        let meta =
+            json!({ "id": 7, "title": "Old", "pinned": false, "created_ms": 1, "updated_ms": 1 });
+        let saved = json!({
+            "meta": meta,
+            "setup": Setup::default(),
+            "entries": [said("hello")],
+            "history": [],
+            "always_allowed": ["http_request"],
+        });
+        store.set_kv(&chat_key(7), &saved.to_string(), 1).unwrap();
+        store
+            .set_kv(
+                INDEX_KEY,
+                &json!({ "next_id": 8, "chats": [meta] }).to_string(),
+                1,
+            )
+            .unwrap();
+        let registry = TaskRegistry::default();
+        assert_eq!(registry.load(&store).unwrap(), 1);
+        let request = super::super::grants::tool_scope(
+            super::super::grants::grantee(std::path::Path::new("/ws"), 7, None),
+            "http_request",
+            &json!({ "url": "http://127.0.0.1:3000/" }),
+        )
+        .unwrap();
+        assert!(!registry.lock()[&7].granted(&request));
+        // Saved again, the old names are gone for good.
+        registry.save(&store, 7).unwrap();
+        let kept = store.get_kv(&chat_key(7)).unwrap().unwrap();
+        assert!(!kept.contains("always_allowed"), "{kept}");
     }
 
     #[test]

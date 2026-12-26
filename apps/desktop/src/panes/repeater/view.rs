@@ -13,13 +13,12 @@ use weft::{Act, Align, Cx, El, Shortcuts, col, el, wrap_row};
 
 use super::wire::content_length_mismatch;
 use super::{
-    Busy, Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop,
-    strip, toolbar,
+    Hop, Restored, SAVE_DELAY, Sent, Tab, dialog, flush, race, send, set_text, show_hop, strip,
 };
 use crate::App;
 use crate::http_text::response_text;
 use crate::panes::Pane;
-use crate::panes::editor::pair::{Half, Pair, Status, Which};
+use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 use crate::panes::editor::view::{DetailView, Mode, SideView};
 use crate::panes::message::{self, MenuKind, Message};
 use ui::{self, Kind, Tokens, space};
@@ -212,7 +211,7 @@ fn words(shown: &Shown) -> String {
     match shown {
         Shown::Empty(words) => (*words).to_string(),
         Shown::Reading => "Reading this response back from History…".into(),
-        Shown::Failed(error) => format!("Request failed: {error}"),
+        Shown::Failed(error) => failed_words(error),
         Shown::Missing(status, id) => {
             format!("HTTP {status}: this response is no longer in History (item #{id}).")
         }
@@ -261,7 +260,8 @@ fn response_half<'a>(
         }
         _ => Half::empty(words),
     };
-    half.status(status)
+    half.failed(matches!(shown, Shown::Failed(_)))
+        .status(status)
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -282,13 +282,8 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             .shown()
             .filter(|s| s.hops.len() > 1)
             .map(|s| hop_row(tab, s, cx));
-        // `below_toolbar` leaves the toolbar's row out; the tab strip and the chain are ours.
+        // The tab strip and the redirect chain come out of the split's height.
         let used = strip::strip_h(&tk)
-            + if toolbar::two_rows(&tk, width, r.busy == Some(Busy::Send)) {
-                toolbar::row_h(&tk)
-            } else {
-                0.0
-            }
             + if hops.is_some() {
                 tk.control_h + 2.0 * space::SM
             } else {
@@ -304,7 +299,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 "repeater-race-split",
                 "Resize race results and messages",
                 &r.race_split,
-                (width, app.below_toolbar(cx, Pane::Repeater) - used),
+                (width, app.body_box(cx, Pane::Repeater).1 - used),
             )
             .axis(ui::Axis::Vertical)
             .bounds(0.15, 0.8)
@@ -313,10 +308,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             }),
             None => pair,
         };
-        pane = pane
-            .child(toolbar::action_bar(app, tab, width, cx))
-            .children(hops)
-            .child(body.w_full().grow(1.0).h(0.0));
+        pane = pane.children(hops).child(body.w_full().grow(1.0).h(0.0));
     }
     if let Some(command) = &r.curl {
         pane = pane.children(dialog::curl_dialog(command, cx));
@@ -487,7 +479,9 @@ mod tests {
             "{underline:?} sits on {rule:?}"
         );
         // The row below keeps its own room: it starts under the rule.
-        let below = rt.rect_of("repeater-send").expect("the toolbar");
+        let below = rt
+            .rect_of("repeater-request-edit:area")
+            .expect("the request");
         assert!(below.y > rule.y + rule.h, "{below:?} under {rule:?}");
     }
 }

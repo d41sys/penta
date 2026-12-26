@@ -3,22 +3,24 @@
 
 use std::rc::Rc;
 
-use weft::kit::{MenuOption, Tone};
-use weft::{Builtin, Cx, El, col, row};
+use weft::kit::Tone;
+use weft::{Cx, El, col, row};
 use workflow::{BenchRun, CaseResult, RunComparison, compare_runs};
 
 use super::vgrid::{Cells, VGrid, vgrid_rows};
 use super::{duration, pct, stats, usd};
 use crate::App;
+use crate::panes::Pane;
 use crate::panes::comparer::{self, LineMark, SideBySideRow};
 use ui::tool::tone_ink;
-use ui::{self, Item, Size, Tokens, grid, space};
+use ui::{self, FadeScroll, Size, Tokens, form, grid, space};
 
-const PICK_W: f32 = 260.0;
+const PICK_W: f32 = 360.0;
 /// What a select's trigger spends on its padding and chevron.
 const SELECT_PAD: f32 = 56.0;
 const VIEWS: [&str; 2] = ["Cases", "Statistics"];
 const BODY: &str = "bench-compare-body";
+const LEFT: &str = "bench-compare-left";
 const MAX_DIFF_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,7 +54,6 @@ pub(super) struct State {
     a_open: bool,
     b_open: bool,
     pub view: CompareView,
-    view_open: bool,
     flipped_only: bool,
     cache: Option<Cache>,
     /// The chosen row, as a place in the cache's shown rows.
@@ -162,7 +163,7 @@ fn conversation(case: Option<&CaseResult>) -> String {
         out.push_str(&format!(
             "Attempt {}: {}, {verdict}\n",
             a.index + 1,
-            a.stop.label()
+            a.label()
         ));
         if !a.error.is_empty() {
             out.push_str(&format!("Error: {}\n", a.error));
@@ -218,47 +219,76 @@ fn cut_to(size: f32, words: String, room: f32) -> String {
     "…".to_string()
 }
 
+/// The number and the score first: they tell runs apart when the rest is cut.
 fn run_label(run: &BenchRun) -> String {
     let score = run.score().map_or("no score".to_string(), pct);
-    format!("#{} {}, {score}", run.id, run.label())
+    format!("#{}, {score}: {}", run.id, run.label())
 }
 
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The header's switch between the two views and, on the statistics, what they can be asked.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.bench;
+    if st.runs.len() < 2 {
+        return tools;
+    }
+    let tk = Tokens::of(cx.theme());
+    let views_w = VIEWS
+        .iter()
+        .map(|l| ui::text_w(tk.text.body.size, l) + 2.0 * space::MD + space::XXS)
+        .sum::<f32>()
+        + 2.0 * space::XXS;
+    let views = ui::segmented("bench-compare-view", "Compare view", VIEWS)
+        .selected(Some(match st.compare.view {
+            CompareView::Cases => 0,
+            CompareView::Statistics => 1,
+        }))
+        .on_select(|s: &mut App, _, i| {
+            s.bench.compare.a_open = false;
+            s.bench.compare.b_open = false;
+            s.bench.compare.view = if i == 1 {
+                CompareView::Statistics
+            } else {
+                CompareView::Cases
+            };
+        })
+        .chrome()
+        .build(cx);
+    tools = tools.control(views, views_w);
+    if st.compare.view == CompareView::Statistics {
+        tools = stats::header_tools(app, tools);
+    }
+    tools
+}
+
+/// Which two runs are compared, over the page: the one choice both views depend on.
+fn pickers(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let size = app.pane_size(cx, crate::panes::Pane::Bench);
-    let views_w = if size == Size::Compact {
-        ui::control_w(t, "Statistics", true)
-    } else {
-        VIEWS
-            .iter()
-            .map(|l| ui::text_w(tk.text.body.size, l) + 2.0 * space::MD + space::XXS)
-            .sum::<f32>()
-            + 2.0 * space::XXS
-    };
-    let flipped_w = ui::control_w(t, "Flipped only", false);
-    let flipped_on = st.compare.flipped_only;
-    let more_w = tk.control_h;
-    let taken = views_w + more_w + 4.0 * tk.gap + 2.0 * tk.inset;
-    let pick_w = ((pane_w
-        - taken
-        - if st.compare.view == CompareView::Cases {
-            flipped_w
-        } else {
-            0.0
-        })
-        / 2.0)
-        .clamp(120.0, PICK_W);
-    let cmp = &st.compare;
-
+    let cmp = &app.bench.compare;
+    let flipped = (cmp.view == CompareView::Cases).then(|| {
+        let chip = ui::chip_toggle(
+            cx,
+            "bench-compare-flipped",
+            "Flipped only",
+            cmp.flipped_only,
+        )
+        .on_change(|s: &mut App, _, on| set_flipped_only(s, on))
+        .build(cx);
+        form::field(cx, "bench-compare-show-field", "Show", chip).shrink(0.0)
+    });
+    let chip_w = ui::control_w(t, "Flipped only", false);
+    let pick_w = ((width - 2.0 * tk.inset - 2.0 * space::MD - chip_w) / 2.0).clamp(140.0, PICK_W);
     let size_l = tk.text.label.size;
-    let options: Vec<String> = st
-        .runs
+    let runs = &app.bench.runs;
+    let options: Vec<String> = runs
         .iter()
         .map(|r| cut_to(size_l, run_label(r), pick_w - SELECT_PAD))
         .collect();
-    let at = |id: Option<u64>| id.and_then(|i| st.runs.iter().position(|r| r.id == i));
+    let at = |id: Option<u64>| id.and_then(|i| runs.iter().position(|r| r.id == i));
     let a = ui::select("bench-compare-a", "Run A")
         .options(options.clone())
         .selected(at(cmp.a))
@@ -266,7 +296,8 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .on_open(|s: &mut App, open| s.bench.compare.a_open = open)
         .on_choose(|s, i| pick(s, true, i))
         .max_w(pick_w)
-        .build(cx);
+        .build(cx)
+        .w_full();
     let b = ui::select("bench-compare-b", "Run B")
         .options(options)
         .selected(at(cmp.b))
@@ -274,64 +305,25 @@ pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
         .on_open(|s: &mut App, open| s.bench.compare.b_open = open)
         .on_choose(|s, i| pick(s, false, i))
         .max_w(pick_w)
-        .build(cx);
-    let views = ui::segmented("bench-compare-view", "Compare view", VIEWS)
-        .selected(Some(match cmp.view {
-            CompareView::Cases => 0,
-            CompareView::Statistics => 1,
-        }))
-        .on_select(|s: &mut App, _, i| {
-            s.bench.compare.view = if i == 1 {
-                CompareView::Statistics
-            } else {
-                CompareView::Cases
-            };
-            s.bench.compare.view_open = false;
-        })
-        .fold(
-            app.pane_size(cx, crate::panes::Pane::Bench),
-            cmp.view_open,
-            |s, open| {
-                s.bench.compare.view_open = open;
-            },
-        )
-        .build(cx);
-    let flipped = ui::chip_toggle(
-        cx,
-        "bench-compare-flipped",
-        "Flipped only",
-        cmp.flipped_only,
-    )
-    .on_change(|s: &mut App, _, on| set_flipped_only(s, on))
-    .build(cx);
-    let mut bar = ui::toolbar("bench-toolbar", pane_w)
-        .start(Item::new(a, pick_w))
-        .start(Item::new(b, pick_w))
-        .end(Item::new(views, views_w));
-    if cmp.view == CompareView::Cases {
-        bar = bar.end(
-            Item::new(flipped, flipped_w).fold(
-                1,
-                MenuOption::new("Flipped only")
-                    .checked(cmp.flipped_only)
-                    .on_press(move |s: &mut App, _| set_flipped_only(s, !flipped_on)),
-            ),
-        );
-    } else {
-        bar = bar.more(
-            MenuOption::new("Bootstrap settings…")
-                .icon(Builtin::Settings)
-                .on_press(|s: &mut App, _| s.bench.stats.settings_open = true),
-        );
-    }
-    bar.build(app, cx)
+        .build(cx)
+        .w_full();
+    row()
+        .key("bench-compare-pickers")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::SM)
+        .gap(space::MD)
+        .align(weft::Align::End)
+        .child(form::field(cx, "bench-compare-a-field", "Run A (baseline)", a).w(pick_w))
+        .child(form::field(cx, "bench-compare-b-field", "Run B", b).w(pick_w))
+        .children(flipped)
 }
 
 const METRICS: [grid::Col<'static>; 4] = [
     grid::Col::fill("Measure", 120.0),
     grid::Col::num("Run A", 88.0),
     grid::Col::num("Run B", 88.0),
-    grid::Col::num("Change", 88.0).drops(1),
+    grid::Col::num("Change", 112.0).drops(1),
 ];
 
 const DELTAS: [grid::Col<'static>; 5] = [
@@ -342,29 +334,39 @@ const DELTAS: [grid::Col<'static>; 5] = [
     grid::Col::num("Time change", 108.0).drops(2),
 ];
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.bench;
-    let t = cx.theme();
-    let message = if st.loading {
-        Some(("bench-compare-loading", "Loading earlier runs…"))
-    } else {
-        None
-    };
-    if let Some((key, text)) = message {
-        return ui::loading_state(cx, key, text);
+    if st.loading {
+        return ui::loading_state(cx, "bench-compare-loading", "Loading earlier runs…");
     }
     if st.runs.len() < 2 {
         return ui::empty_state(
             cx,
             "bench-compare-empty",
             "Two runs are needed",
-            Some("Finish a second run in Runs, then compare them here."),
+            Some("Finish two runs in Runs, then compare them here."),
             None,
         );
     }
-    if st.compare.view == CompareView::Statistics {
-        return stats::view(app, cx, size);
-    }
+    let size = app.pane_size(cx, Pane::Bench);
+    let (w, h) = app.body_box(cx, Pane::Bench);
+    let tk = Tokens::of(cx.theme());
+    let h = (h - 2.0 * (tk.control_h + space::SM)).max(0.0);
+    let content = if st.compare.view == CompareView::Statistics {
+        stats::view(app, cx, size, h)
+    } else {
+        cases_view(app, cx, size, (w, h))
+    };
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(pickers(app, cx, w))
+        .child(content)
+}
+
+fn cases_view(app: &App, cx: &Cx, size: Size, room: (f32, f32)) -> El<App> {
+    let st = &app.bench;
     let (Some(cache), Some(a), Some(b)) = (
         st.compare.cache.as_ref(),
         st.compare.a.and_then(|i| st.run(i)),
@@ -374,22 +376,60 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
             cx,
             "bench-compare-pick",
             "Pick two runs",
-            Some("Choose Run A and Run B in the toolbar."),
+            Some("Choose Run A and Run B above."),
             None,
         );
     };
-    let outer = super::place(app, cx, BODY).list_detail(grid::cols_w(&DELTAS) - 120.0, 280.0);
-    let metrics = metrics_part(cx, a, b);
-    let cases = cases_part(app, cx, cache, outer.layout().first.0);
-    let left = super::place(app, cx, "bench-compare-left")
-        .over(0.4)
-        .build(cx, metrics, cases, |s| {
-            s.bench.splits.at("bench-compare-left")
-        })
-        .grow(1.0)
-        .h(0.0);
+    if size == Size::Compact {
+        let t = cx.theme();
+        let row_h = grid::Ink::of(t).row_h;
+        let rows = cache.shown.len().clamp(1, 8);
+        return col()
+            .key("bench-compare-scroll-body")
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "bench-compare-scroll", ui::Surface::Island)
+            .child(
+                col()
+                    .w_full()
+                    .child(col().w_full().h(row_h * 9.0).child(metrics_part(cx, a, b)))
+                    .child(
+                        col()
+                            .w_full()
+                            .h(row_h * (rows + 3) as f32)
+                            .child(cases_part(app, cx, cache, room.0)),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .h(360.0)
+                            .child(diff_part(app, cx, cache, a, b)),
+                    ),
+            );
+    }
+    let outer = ui::split(BODY, "Resize the two sides", &st.splits.get(BODY), room)
+        .list_detail(grid::cols_w(&DELTAS) - 120.0, 280.0);
+    let left_w = outer.layout().first.0;
+    // The measures get the height of their rows, the cases the rest.
+    let row_h = grid::Ink::of(cx.theme()).row_h;
+    let left = ui::split(
+        LEFT,
+        "Resize the measures and the cases",
+        &st.splits.get(LEFT),
+        (left_w, room.1),
+    )
+    .stack(true)
+    .initial_px(row_h * 10.0)
+    .build(
+        cx,
+        metrics_part(cx, a, b),
+        cases_part(app, cx, cache, left_w),
+        |s| s.bench.splits.at(LEFT),
+    )
+    .grow(1.0)
+    .h(0.0);
     let right = diff_part(app, cx, cache, a, b);
-    let _ = t;
     outer
         .build(cx, left, right, |s| s.bench.splits.at(BODY))
         .grow(1.0)
@@ -477,16 +517,12 @@ fn metrics_part(cx: &Cx, a: &BenchRun, b: &BenchRun) -> El<App> {
                 .key(format!("bench-compare-metric-{i}"))
         })
         .collect();
-    // The warning closes the measures, toned: these scores are not the published ones.
-    let warning = row()
+    // The note closes the measures, toned: these scores are not the published ones.
+    let note = row()
         .w_full()
         .shrink(0.0)
         .pad_xy(Tokens::of(t).inset, space::SM)
-        .child(ui::tag(
-            cx,
-            "Not comparable to published scores",
-            Tone::Warning,
-        ));
+        .child(ui::text::caption(t, "Not comparable to published scores").color(t.colors.warning));
     ui::part("bench-compare-metrics")
         .bar(table.strip(t, "bench-compare-metrics-strip"))
         .body([
@@ -497,7 +533,7 @@ fn metrics_part(cx: &Cx, a: &BenchRun, b: &BenchRun) -> El<App> {
                 rows,
                 None,
             ),
-            warning,
+            note,
         ])
         .build(t)
 }
@@ -606,6 +642,7 @@ fn cases_part(app: &App, cx: &Cx, cache: &Cache, width: f32) -> El<App> {
                     cells,
                     choose: choose_row,
                     under_strip: Some(ui::Surface::Island),
+                    inset_end: false,
                 },
             ),
             grid::note(cx, words),

@@ -9,16 +9,15 @@ use std::rc::Rc;
 use domain::FindingRecord;
 use proxy::{CryptoAuditSeverity, GRADING_RULES, Probe, TlsAssessment, TlsFinding};
 use weft::kit::{MenuOption, Tone};
-use weft::{Cursor, Cx, El, col, row, wrap_row};
+use weft::{Cx, El, col, row, wrap_row};
 
 use super::inset;
-use super::table::{Grid, grid};
 use super::tls_store;
 use crate::App;
 use crate::panes::Pane;
 use ui::grid::{Col, Ink, Table};
 use ui::tool::{detail, tone_ink};
-use ui::{self, FadeScroll, Held, Item, Kind, Tokens, grid as cells, space};
+use ui::{self, FadeScroll, Held, Kind, Tokens, grid as cells, space};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
@@ -143,8 +142,9 @@ pub(super) fn assess(app: &mut App) {
     }
     let (host_name, port) = match parse_target(&app.blue_crypto.tls.target) {
         Ok(v) => v,
+        // About the field, not about what is shown: a toast, over an old result too.
         Err(e) => {
-            app.blue_crypto.tls.error = Some(e);
+            app.toast(weft::kit::Tone::Danger, e);
             return;
         }
     };
@@ -156,10 +156,11 @@ pub(super) fn assess(app: &mut App) {
     tls.busy = true;
     tls.error = None;
     app.spawn(
-        async move {
+        crate::host::stoppable(policy::stop::WorkKind::Analysis, async move {
             let policy = host.scope.lock().await.clone();
             let pacer = host.pacer.lock().await.clone();
-            let assessed = proxy::assess_tls(&host_name, port, &policy, &pacer)
+            let upstream = proxy::Upstream::load(&host.store)?;
+            let assessed = proxy::assess_tls(&host_name, port, &policy, &upstream, &pacer)
                 .await
                 .map_err(|e| e.to_string())?;
             let store = host.store.clone();
@@ -170,7 +171,7 @@ pub(super) fn assess(app: &mut App) {
             .await
             .map_err(|e| e.to_string())??;
             Ok::<_, String>(Done { history, assessed })
-        },
+        }),
         |app, _, result| {
             let tls = &mut app.blue_crypto.tls;
             tls.busy = false;
@@ -366,77 +367,37 @@ fn probe_tone(p: &Probe) -> Tone {
 
 // ---- Views --------------------------------------------------------------------------------
 
-const TARGET_COLS: [Col<'static>; 4] = [
-    Col::fill("Target", 150.0),
-    Col::text("Grade", 64.0),
-    Col::text("Negotiated", 96.0).drops(2),
-    Col::text("Assessed", 136.0).drops(1),
-];
-
-fn target_row(app: &App, cx: &Cx, width: f32, at: usize) -> El<App> {
-    let ink = Ink::of(cx.theme());
-    let Some(a) = app.blue_crypto.tls.latest_assessments().get(at) else {
-        return col();
-    };
-    let chosen = app.blue_crypto.tls.chosen.as_deref() == Some(&a.target());
-    let letter = a.grade.letter.as_str();
-    Table::new(&ink, &TARGET_COLS)
-        .fit(width)
-        .row(
-            chosen,
-            [
-                Some(cells::words(&ink, a.target(), ink.strong)),
-                Some(cells::words(
-                    &ink,
-                    letter,
-                    tone_ink(cx.theme(), grade_tone(letter)),
-                )),
-                Some(cells::words(&ink, a.negotiated.version.clone(), ink.body)),
-                Some(cells::data(
-                    &ink,
-                    ui::utc_stamp(a.assessed_at_ms),
-                    ink.muted,
-                )),
-            ],
-        )
-        .key(format!("blue-crypto-tls-target-{at}"))
-        .cursor(Cursor::Pointer)
-        .on_press(move |app: &mut App| choose_target(app, at))
-}
-
-fn targets_part(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The assessed targets, two lines each: the target, then its protocol and when; the grade
+/// at the end.
+fn targets_part(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tls = &app.blue_crypto.tls;
-    let count = tls.latest_assessments().len();
-    let chosen = tls.chosen.as_deref().and_then(|c| {
-        tls.latest_assessments()
-            .iter()
-            .position(|a| a.target() == c)
+    let rows = tls.latest_assessments().iter().enumerate().map(|(at, a)| {
+        let letter = a.grade.letter.as_str();
+        ui::rail_row(format!("blue-crypto-tls-target-{at}"), a.target())
+            .detail(format!(
+                "{}, {}",
+                a.negotiated.version,
+                ui::utc_stamp(a.assessed_at_ms)
+            ))
+            .trail(
+                ui::text::body_strong(t, letter)
+                    .color(tone_ink(t, grade_tone(letter)))
+                    .shrink(0.0),
+            )
+            .selected(tls.chosen.as_deref() == Some(&a.target()))
+            .on_press(move |app: &mut App, _| choose_target(app, at))
     });
-    let strip = Table::new(&Ink::of(t), &TARGET_COLS)
-        .fit(width)
-        .strip(t, "blue-crypto-tls-targets-strip");
-    let body = grid(
-        cx,
-        Grid {
-            key: "blue-crypto-tls-grid",
-            row_key: "blue-crypto-tls-target-",
-            label: "Assessed targets",
-            count,
-            columns: TARGET_COLS.len(),
-            head: None,
-            row: Rc::new(move |a, c, r| target_row(a, c, width, r)),
-            chosen,
-            choose: Some(choose_target),
-        },
-    );
-    ui::part("blue-crypto-tls-targets")
-        .bar(strip)
-        .body([
-            body,
-            ui::grid::note(cx, ui::count_label(count, "target", "targets")),
-        ])
-        .build(t)
+    col()
+        .key("blue-crypto-tls-targets")
+        .w_full()
+        .h_full()
+        .child(ui::rail_list(
+            cx,
+            "blue-crypto-tls-grid",
+            "Assessed targets",
+            rows,
+        ))
 }
 
 fn facts(t: &weft::Theme, rows: Vec<(&str, String)>) -> El<App> {
@@ -445,6 +406,15 @@ fn facts(t: &weft::Theme, rows: Vec<(&str, String)>) -> El<App> {
         c = c.child(ui::form::fact(t, k, v));
     }
     c
+}
+
+/// A grade as it is read; T and M are not on the A to F scale and say what they mean.
+fn grade_words(letter: &str) -> String {
+    match letter {
+        "T" => "Grade T, not trusted".to_string(),
+        "M" => "Grade M, wrong name".to_string(),
+        _ => format!("Grade {letter}"),
+    }
 }
 
 fn yes_no(v: Option<bool>, yes: &str, no: &str, unknown: &str) -> String {
@@ -489,33 +459,29 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         ),
         (
             "Names the host",
-            yes_no(a.name_matches, "yes", "no", "unknown"),
+            yes_no(a.name_matches, "Yes", "No", "Unknown"),
         ),
         (
             "Trust",
             if a.trust.trusted {
-                "chains to a root Penta trusts".to_string()
+                "Chains to a root Penta trusts".to_string()
             } else {
                 a.trust
                     .reason
-                    .clone()
-                    .unwrap_or_else(|| "not trusted".to_string())
+                    .as_deref()
+                    .map_or_else(|| "Not trusted".to_string(), ui::text::capitalize)
             },
         ),
         (
             "OCSP stapling",
             yes_no(
                 a.ocsp_stapled,
-                "stapled response present",
-                "no stapled response",
-                "unknown",
+                "Stapled response present",
+                "No stapled response",
+                "Unknown",
             ),
         ),
     ];
-    rows.push((
-        "Route",
-        "Direct: the probe does not use an upstream proxy".to_string(),
-    ));
     if let Some(l) = leaf {
         rows.push(("Certificate", shown(&l.subject)));
         rows.push((
@@ -556,10 +522,10 @@ fn overview(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         .child(not_tested)
 }
 
-const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::text("What", 120.0), Col::fill("Why", 160.0)];
+const NOT_TESTED_COLS: [Col<'static>; 2] = [Col::fill("What", 144.0), Col::fill("Why", 160.0)];
 
 const SUITE_COLS: [Col<'static>; 4] = [
-    Col::text("Version", 64.0),
+    Col::text("Version", 80.0),
     Col::fill("Suite", 140.0),
     Col::text("Forward secrecy", 112.0).drops(1),
     Col::fill("Result", 96.0),
@@ -568,7 +534,7 @@ const SUITE_COLS: [Col<'static>; 4] = [
 const PROTOCOL_COLS: [Col<'static>; 2] = [Col::text("Version", 80.0), Col::fill("Result", 140.0)];
 
 const GROUP_COLS: [Col<'static>; 3] = [
-    Col::text("Version", 64.0),
+    Col::text("Version", 80.0),
     Col::fill("Group", 120.0),
     Col::fill("Result", 112.0),
 ];
@@ -714,7 +680,7 @@ fn certificates(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
                 ("SHA-256", leaf.sha256.clone()),
                 (
                     "Self-signed",
-                    if leaf.self_signed { "yes" } else { "no" }.to_string(),
+                    if leaf.self_signed { "Yes" } else { "No" }.to_string(),
                 ),
                 (
                     "Valid",
@@ -772,7 +738,7 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
                         severity_label(f.severity),
                         tone_ink(t, severity_tone(f.severity)),
                     ),
-                    cells::words(&ink, f.title.as_str(), ink.body),
+                    cells::words(&ink, f.title.replace('`', ""), ink.body),
                     cells::mono(&ink, f.cwe.as_str(), ink.body),
                 ],
             )
@@ -786,8 +752,11 @@ fn findings(app: &App, cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
     col().w_full().gap(space::SM).child(table).child(detail(
         cx,
         "blue-crypto-tls-finding-detail",
-        &f.title,
-        &[("", &f.detail), ("Remediation", &f.remediation)],
+        &f.title.replace('`', ""),
+        &[
+            ("", &f.detail.replace('`', "")),
+            ("Remediation", &f.remediation.replace('`', "")),
+        ],
     ))
 }
 
@@ -827,7 +796,7 @@ fn grade_view(cx: &Cx, a: &TlsAssessment, width: f32) -> El<App> {
         .child(
             row()
                 .gap(space::SM)
-                .child(ui::tag(cx, format!("Grade {}", g.letter), grade_tone(&g.letter)))
+                .child(ui::tag(cx, grade_words(&g.letter), grade_tone(&g.letter)))
                 .child(ui::tag(
                     cx,
                     g.score.map_or("No score".to_string(), |s| format!("{s} of 100")),
@@ -857,7 +826,7 @@ fn run_select(app: &App, cx: &Cx) -> Option<El<App>> {
         .map(|a| format!("{}  {}", ui::utc_stamp(a.assessed_at_ms), a.grade.letter))
         .collect();
     Some(
-        ui::select("blue-crypto-tls-run", "Assessment")
+        ui::select("blue-crypto-tls-history", "Assessment")
             .options(labels)
             .selected(Some(tls.run))
             .open(tls.run_open)
@@ -908,7 +877,7 @@ fn assessment_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         "blue-crypto-tls-result-strip",
         Some(&title),
         None,
-        Some((format!("Grade {letter}"), grade_tone(&letter))),
+        Some((grade_words(&letter), grade_tone(&letter))),
         [],
     );
     let seg = ui::segmented(
@@ -966,39 +935,42 @@ fn assessment_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         .build(t)
 }
 
-pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
+/// The target to assess, and Assess.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let tls = &app.blue_crypto.tls;
-    let width = app.pane_width(cx, Pane::BlueCrypto);
     let field = ui::field(
         cx,
         "blue-crypto-tls-target",
         "Target host and port",
         tls.target.clone(),
     )
-    .placeholder("host, host:port or https URL")
+    .placeholder("Host, host:port or https URL")
     .on_change(|s: &mut App, _, v| s.blue_crypto.tls.target = v)
     .on_submit(|s: &mut App, _| assess(s))
     .build(cx)
-    .w(220.0);
-    let label = if tls.busy { "Assessing" } else { "Assess" };
-    let run = ui::button(cx, "blue-crypto-tls-run", label, Kind::Primary)
-        .icon(weft::Builtin::Play)
-        .disabled(tls.busy)
-        .on_press(|s: &mut App, _| assess(s))
-        .build(cx);
-    let mut bar = ui::toolbar("blue-crypto-tls-bar", width)
-        .start(Item::new(field, 220.0))
-        .end(Item::new(run, ui::control_w(t, "Assessing", true)));
+    .w(220.0)
+    .h(Tokens::of(cx.theme()).chrome_h);
+    tools = tools.control(field, 220.0);
     if tls.shown().is_some() && !tls.demo {
-        bar = bar
+        tools = tools
             .more(MenuOption::new("Create findings").on_press(|s: &mut App, _| create_findings(s)));
     }
-    let out = col()
-        .key("blue-crypto-tls-root")
-        .w_full()
-        .h_full()
-        .child(bar.build(app, cx));
+    tools.primary(
+        "blue-crypto-tls-run",
+        if tls.busy { "Assessing" } else { "Assess" },
+        Some(weft::Builtin::Play),
+        tls.busy,
+        |s, _| assess(s),
+    )
+}
+
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
+    let tls = &app.blue_crypto.tls;
+    let out = col().key("blue-crypto-tls-root").w_full().h_full();
     let known = tls.latest_assessments().len();
     if known == 0 {
         if let Some(e) = &tls.error {
@@ -1026,26 +998,26 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             title,
             Some(words),
             (!tls.busy).then(|| {
-                ui::button(cx, "blue-crypto-tls-demo", "Load demo data", Kind::Primary)
+                ui::button(cx, "blue-crypto-tls-demo", "Load demo data", Kind::Quiet)
                     .on_press(|s: &mut App, _| load_demo(s))
                     .build(cx)
             }),
         ));
     }
-    let span = (width, app.below_toolbar(cx, Pane::BlueCrypto));
-    let split = ui::split(
+    let split = ui::master_detail(
         "blue-crypto-tls-split",
         "Resize the targets and the assessment",
         &tls.split,
-        span,
-    )
-    .master(ui::Size::of(width));
+        app.body_box(cx, Pane::BlueCrypto),
+    );
     let lay = split.layout();
-    let list = targets_part(app, cx, lay.first.0);
+    let list = targets_part(app, cx);
     let result = assessment_part(app, cx, lay.second.0 - TABLE_MARGIN);
     out.child(
         split
-            .build(cx, list, result, |s| &mut s.blue_crypto.tls.split)
+            .build(cx, list, result.grow(1.0).h(0.0), |s| {
+                &mut s.blue_crypto.tls.split
+            })
             .w_full()
             .grow(1.0)
             .h(0.0),

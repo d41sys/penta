@@ -4,10 +4,10 @@
 //! promotion, the Coverage ledger, and secret-redacted multi-format report export (`HTML`,
 //! `PDF`, `Markdown`, `JSON`, `CSV`, `SARIF`, attestation).
 //!
-//! Every sub-tab is parts on the kit (`ui::part`, `ui::split`): Issues is a table beside the
-//! chosen issue's detail over its evidence (the shared message pair); the exploitation queue is
-//! a table beside the chosen item's plan and run bar over its evidence; Passive alerts the same
-//! with the alert; Coverage a form over the ledger; Export the redacted preview.
+//! Issues and the exploitation queue are a rail of findings (grouped by severity or state)
+//! beside the chosen one's detail, which reads top to bottom over its actions; Passive alerts a
+//! table beside the alert over its exchange; Coverage a form over the ledger; Export the
+//! redacted preview.
 //!
 //! Other panes open findings through [`record_issue`], [`show_finding`] and
 //! [`show_passive_alert`].
@@ -24,6 +24,8 @@ mod live;
 mod model;
 mod passive;
 mod queue;
+mod rail;
+mod screenshots;
 mod sla;
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use domain::triage_label;
 use domain::{
     CoverageEntryRecord, EventKind, FindingLane, PassiveAlertRecord, SlaPolicy, TrafficRecord,
     WorkspaceEvent,
@@ -52,7 +55,7 @@ use ui::{self, Size};
 pub(crate) use model::{
     DAY_MS, IssueRow, Mttr, WeekCount, load_issue_rows, mttr_by_severity, weekly_trend,
 };
-use model::{ExportFormat, FindingsTab, RedactedExport, lane_label, triage_label};
+use model::{ExportFormat, FindingsTab, RedactedExport};
 pub(crate) use sla::mttr_days;
 use ui::listing::{self as table, Cache};
 
@@ -70,6 +73,8 @@ enum OpenMenu {
     QueueClass,
     CovOutcome,
     ExportFormat,
+    /// The detail's Mark menu.
+    Mark,
 }
 
 /// The toolbar panel that is open.
@@ -82,6 +87,8 @@ enum Panel {
     Bind,
     /// The dialog that asks whether a saved report is replaced.
     Overwrite,
+    /// The dialog that asks whether a screenshot is removed.
+    RemoveScreenshot,
 }
 
 /// What another pane asked to be shown, kept until the findings have loaded.
@@ -114,6 +121,10 @@ pub struct State {
     /// The rows each table lists, held until what they are made from changes.
     issue_list: Cache<usize>,
     queue_list: Cache<usize>,
+    /// The same rows under their headings, as the rail shows them.
+    issue_rail: Cache<rail::Item>,
+    queue_rail: Cache<rail::Item>,
+    group_by: rail::GroupBy,
     passive_alerts: Vec<PassiveAlertRecord>,
     coverage: Vec<CoverageEntryRecord>,
     /// The recorded exchanges the issues point at, by id.
@@ -162,7 +173,7 @@ pub struct State {
     bind_traffic_id: String,
     bind_poe_level: String,
     bind_note: String,
-    retest_busy: bool,
+    pub(crate) retest_busy: bool,
     // The row menus
     issue_menu: ContextMenuModel,
     issue_menu_row: Option<String>,
@@ -176,14 +187,13 @@ pub struct State {
     // Export state
     export_format: ExportFormat,
     export_preview: Option<RedactedExport>,
-    /// Each tab's list beside its detail, and the detail over its evidence.
+    /// The screenshot editor of the chosen finding.
+    shots: screenshots::State,
+    /// Each tab's list beside its detail; Passive alerts' detail also over its evidence.
     issues_split: ui::SplitState,
-    issues_detail_split: ui::SplitState,
     queue_split: ui::SplitState,
-    queue_detail_split: ui::SplitState,
     passive_split: ui::SplitState,
     passive_detail_split: ui::SplitState,
-    cov_split: ui::SplitState,
     export_filename: String,
     /// The report name a save found already saved, while the dialog asks about replacing it.
     overwrite: Option<String>,
@@ -212,6 +222,9 @@ impl Default for State {
             queue_total: 0,
             issue_list: Cache::default(),
             queue_list: Cache::default(),
+            issue_rail: Cache::default(),
+            queue_rail: Cache::default(),
+            group_by: rail::GroupBy::default(),
             passive_alerts: Vec::new(),
             coverage: Vec::new(),
             exchanges: HashMap::new(),
@@ -243,7 +256,7 @@ impl Default for State {
             draft_seq: 0,
             save_busy: false,
             bind_traffic_id: "1".to_string(),
-            bind_poe_level: "L2".to_string(),
+            bind_poe_level: "L1".to_string(),
             bind_note: String::new(),
             retest_busy: false,
             issue_menu: ContextMenuModel::new(),
@@ -251,18 +264,16 @@ impl Default for State {
             message_menu: ContextMenuModel::new(),
             menu_message: None,
             cov_surface: String::new(),
-            cov_risk: "Authorization (IDOR)".to_string(),
+            cov_risk: String::new(),
             cov_outcome: "no_issue_found".to_string(),
             cov_reason: String::new(),
             export_format: ExportFormat::Html,
             export_preview: None,
+            shots: screenshots::State::default(),
             issues_split: ui::SplitState::default(),
-            issues_detail_split: ui::SplitState::default(),
             queue_split: ui::SplitState::default(),
-            queue_detail_split: ui::SplitState::default(),
             passive_split: ui::SplitState::default(),
             passive_detail_split: ui::SplitState::default(),
-            cov_split: ui::SplitState::default(),
             export_filename: ExportFormat::Html.default_filename(now_ms()),
             overwrite: None,
             export_busy: false,
@@ -386,16 +397,46 @@ impl State {
         })
     }
 
-    /// The queue's chosen item: the one picked while it is listed, else the first listed.
+    /// The Issues rail: [`State::issue_listing`] under its headings.
+    fn issue_rail(&self) -> Rc<ui::Held<rail::Listing>> {
+        let stamp = table::stamp((
+            self.issues_rev,
+            self.severities,
+            self.states,
+            self.lanes,
+            &self.issues_search,
+            self.group_by,
+        ));
+        self.issue_rail.get(stamp, || {
+            rail::grouped(&self.issue_listing().rows, &self.issues, self.group_by)
+        })
+    }
+
+    /// The queue's rail: [`State::queue_listing`] under its headings.
+    fn queue_rail(&self) -> Rc<ui::Held<rail::Listing>> {
+        let stamp = table::stamp((
+            self.issues_rev,
+            self.queue_lane,
+            self.queue_class,
+            self.group_by,
+        ));
+        self.queue_rail.get(stamp, || {
+            rail::grouped(&self.queue_listing().rows, &self.issues, self.group_by)
+        })
+    }
+
+    /// The queue's chosen item: the one picked while it is listed, else the first the rail
+    /// shows.
     fn queue_chosen(&self) -> Option<&IssueRow> {
         let rows = self.queue_listing();
         let picked = self
             .queue_selected
             .as_deref()
             .and_then(|id| self.issue_at.get(id))
-            .filter(|&&at| rows.lists(&at));
-        let at = picked.or_else(|| rows.rows.first())?;
-        Some(&*self.issues[*at])
+            .copied()
+            .filter(|at| rows.lists(at));
+        let at = picked.or_else(|| rail::first(&self.queue_rail()))?;
+        Some(&*self.issues[at])
     }
 
     /// The finding whose evidence the tab on screen shows.
@@ -490,6 +531,8 @@ fn read_again(app: &mut App) {
         reload(app);
     }
 }
+
+pub use screenshots::{flush_pending, on_file_choice};
 
 pub fn reload(app: &mut App) {
     let Some(host) = app.host.clone() else {
@@ -802,7 +845,7 @@ fn set_lane(app: &mut App, ids: Vec<String>, lane: FindingLane) {
                     format!(
                         "Moved {} to {}.",
                         ui::count_label(changed, "issue", "issues"),
-                        lane_label(lane).to_ascii_lowercase()
+                        lane.label().to_ascii_lowercase()
                     ),
                 );
                 reload(app);
@@ -820,7 +863,7 @@ fn set_lane(app: &mut App, ids: Vec<String>, lane: FindingLane) {
                 }
                 app.findings.issues_changed();
                 sync_exchange(app);
-                app.toast(Tone::Danger, format!("Lane not changed: {e}"));
+                app.toast(Tone::Danger, format!("State not changed: {e}"));
             }
         },
     );
@@ -877,7 +920,7 @@ fn retest_selected(app: &mut App) {
 }
 
 /// Replay the finding `finding_id`; the store records the verdict, a `fixed` verdict closing
-/// the finding and a `reproduced` one moving it to the exploited lane.
+/// the finding and a `still_vulnerable` one moving it to the exploited lane.
 fn retest(app: &mut App, finding_id: String) {
     let Some(host) = app.host.clone() else {
         return;
@@ -892,10 +935,11 @@ fn retest(app: &mut App, finding_id: String) {
             Ok(rt) => {
                 let tone = match rt.verdict.as_str() {
                     "fixed" => Tone::Success,
-                    "reproduced" => Tone::Danger,
+                    "still_vulnerable" => Tone::Danger,
                     _ => Tone::Warning,
                 };
-                app.toast(tone, format!("Retest {}: {}", rt.verdict, rt.summary));
+                let words = model::verdict_words(&rt.verdict);
+                app.toast(tone, format!("Retest: {words}. {}", rt.summary));
                 reload(app);
             }
             Err(e) => app.toast(Tone::Danger, format!("Retest failed: {e}")),
@@ -913,13 +957,6 @@ fn lane_tone(lane: FindingLane) -> Tone {
     }
 }
 
-/// An open finding's due day under `sla`, and whether it has passed at `now`.
-fn due_of(issue: &IssueRow, sla: &SlaPolicy, now: i64) -> Option<(String, bool)> {
-    let due = issue.due_ms(sla)?;
-    let day: String = ui::utc_stamp(due).chars().take(10).collect();
-    Some((day, now > due))
-}
-
 /// "Overdue by 3 days" or "Due in 12 days".
 fn due_words(issue: &IssueRow, sla: &SlaPolicy, now: i64) -> Option<String> {
     let due = issue.due_ms(sla)?;
@@ -935,7 +972,7 @@ fn due_words(issue: &IssueRow, sla: &SlaPolicy, now: i64) -> Option<String> {
 fn verdict_tone(verdict: &str) -> Tone {
     match verdict {
         "fixed" => Tone::Success,
-        "reproduced" => Tone::Danger,
+        "still_vulnerable" => Tone::Danger,
         _ => Tone::Warning,
     }
 }
@@ -990,51 +1027,32 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-/// The island header's actions (`panes::header_actions`): New finding, Remediation SLA and
-/// Refresh.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let f = &app.findings;
-    let mut out = Vec::new();
-    if f.tab == FindingsTab::Issues {
-        out.push(
-            ui::chrome_button("findings-new", "New finding", Builtin::Plus)
-                .disabled(f.draft.as_ref().is_some_and(|d| d.id.is_none()))
-                .on_press(|app: &mut App, _| edit::new_finding(app))
-                .build(cx),
-        );
+/// The island header's tools (`panes::header_actions`), for the tab on screen.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    match app.findings.tab {
+        FindingsTab::Issues => issues::header_tools(app, cx),
+        FindingsTab::Queue => queue::header_tools(app, cx),
+        FindingsTab::PassiveAlerts => passive::header_tools(app),
+        FindingsTab::Coverage => ui::header_tools("findings-cov-bar").tool(
+            "findings-refresh",
+            "Refresh",
+            Builtin::Refresh,
+            app.findings.loading,
+            |app: &mut App, _| reload(app),
+        ),
+        FindingsTab::Export => export::header_tools(app),
     }
-    if matches!(f.tab, FindingsTab::Issues | FindingsTab::Queue) {
-        let open = f.panel == Some(Panel::Sla);
-        out.push(
-            ui::chrome_button("findings-sla", "Remediation SLA", Builtin::Settings)
-                .on_press(move |app: &mut App, _| {
-                    if open {
-                        sla::close(app);
-                    } else {
-                        sla::open(app);
-                    }
-                })
-                .build(cx),
-        );
-    }
-    out.push(
-        ui::chrome_button("findings-refresh", "Refresh", Builtin::Refresh)
-            .disabled(f.loading)
-            .on_press(|app: &mut App, _| reload(app))
-            .build(cx),
-    );
-    out
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Findings);
     let size = Size::of(width);
     let body = match app.findings.tab {
-        FindingsTab::Issues => issues::view(app, cx, size, width),
-        FindingsTab::Queue => queue::view(app, cx, size, width),
+        FindingsTab::Issues => issues::view(app, cx),
+        FindingsTab::Queue => queue::view(app, cx),
         FindingsTab::PassiveAlerts => passive::view(app, cx, size, width),
-        FindingsTab::Coverage => coverage::view(app, cx, size, width),
-        FindingsTab::Export => export::view(app, cx, size, width),
+        FindingsTab::Coverage => coverage::view(app, cx, width),
+        FindingsTab::Export => export::view(app, cx, width),
     };
     col()
         .key("findings-pane")
@@ -1045,6 +1063,12 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         .children(
             (app.findings.panel == Some(Panel::Bind))
                 .then(|| evidence::bind_dialog(app, cx))
+                .into_iter()
+                .flatten(),
+        )
+        .children(
+            (app.findings.panel == Some(Panel::RemoveScreenshot))
+                .then(|| screenshots::remove_dialog(app, cx))
                 .into_iter()
                 .flatten(),
         )

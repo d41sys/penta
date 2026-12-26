@@ -25,13 +25,13 @@ const SECTION_COLS: [Col; 6] = [
     Col::text("Address", 112.0).drops(2),
     Col::num("Size", 80.0),
     Col::num("Entropy", 64.0),
-    Col::text("Access", 56.0).drops(1),
+    Col::text("Access", 68.0).drops(1),
     Col::num("At", 80.0).drops(3),
 ];
 const SYMBOL_COLS: [Col; 4] = [
     Col::text("Kind", 72.0),
     Col::fill("Name", 160.0),
-    Col::text("Library", 120.0).drops(1),
+    Col::fill("Library", 120.0).drops(1),
     Col::text("Address", 112.0).drops(2),
 ];
 const STRING_COLS: [Col; 4] = [
@@ -568,18 +568,35 @@ fn strings(s: &State, cx: &Cx, doc: &Doc, w: f32) -> El<App> {
                 None,
             )
         } else {
+            // With no search words the encoding alone left the list empty.
+            let searched = !s.string_query.is_empty();
+            let title = match s.string_enc {
+                _ if searched => "No strings match",
+                StringEnc::Utf16 => "No UTF-16 strings",
+                StringEnc::Ascii => "No ASCII strings",
+                StringEnc::All => "No strings match",
+            };
             ui::empty_state(
                 cx,
                 "reverse-strings-none",
-                "No strings match",
-                Some("Search the text of a string, or choose another encoding."),
+                title,
+                searched.then_some("Search the text of a string, or choose another encoding."),
                 Some(
-                    ui::button(cx, "reverse-strings-clear", "Clear search", Kind::Quiet)
-                        .on_press(|app: &mut App, _| {
-                            app.reverse.string_enc = StringEnc::All;
-                            set_string_query(app, String::new());
-                        })
-                        .build(cx),
+                    ui::button(
+                        cx,
+                        "reverse-strings-clear",
+                        if searched {
+                            "Clear search"
+                        } else {
+                            "Show all encodings"
+                        },
+                        Kind::Quiet,
+                    )
+                    .on_press(|app: &mut App, _| {
+                        app.reverse.string_enc = StringEnc::All;
+                        set_string_query(app, String::new());
+                    })
+                    .build(cx),
                 ),
             )
         };

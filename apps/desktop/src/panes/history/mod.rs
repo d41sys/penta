@@ -13,7 +13,10 @@ pub mod detail;
 mod filter;
 mod filter_panel;
 mod grid;
+mod har_export;
 pub(crate) mod host;
+mod import;
+mod refused;
 mod toolbar;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -30,7 +33,9 @@ use weft::{Act, Cx, El, col};
 pub use filter::tool_name;
 use filter::{FilterPreset, HistoryFilter, SavedExpression};
 use grid::{GridRow, Rows};
+use har_export::HarRows;
 pub use host::HistoryDetail;
+pub use import::on_file_choice;
 
 use crate::App;
 use crate::panes::Pane;
@@ -198,6 +203,8 @@ pub struct State {
     pub rows: Rows,
     /// Rows matching the query on the server, across all pages.
     pub total: u64,
+    /// Rows the search or filter could not decide, because a body could not be read.
+    pub unread: u64,
     /// The chosen rows and the row the keys are on.
     pub grid: grid::Selection,
     /// The columns the grid shows.
@@ -237,6 +244,10 @@ pub struct State {
     split_ratio: ui::SplitState,
     purge_host: String,
     confirm_purge_all: bool,
+    /// A file is being imported.
+    importing: bool,
+    /// The last import that did not take everything, shown until closed.
+    import_report: Option<import::Imported>,
     /// The exchanges a Delete of more than one waits on confirmation for.
     confirm_delete: Vec<i64>,
     /// The filter as it was when the Filter panel opened, for Revert changes.
@@ -244,6 +255,8 @@ pub struct State {
     settings_loaded: bool,
     /// Why the last query failed (not an HTTPQL rejection, which shows under its field).
     error: Option<String>,
+    /// Clients that would not take the proxy's certificate.
+    refused: Vec<proxy::TlsRefusal>,
     next_rev: u64,
     loaded: bool,
     paging: bool,
@@ -272,6 +285,7 @@ impl State {
             log,
             rows: Vec::new(),
             total: 0,
+            unread: 0,
             grid: grid::Selection::default(),
             shown,
             sort: TrafficSort::default(),
@@ -299,10 +313,13 @@ impl State {
             split_ratio: ui::SplitState::new(0.44),
             purge_host: String::new(),
             confirm_purge_all: false,
+            importing: false,
+            import_report: None,
             confirm_delete: Vec::new(),
             filter_opened: None,
             settings_loaded: false,
             error: None,
+            refused: Vec::new(),
             next_rev: 0,
             loaded: false,
             paging: false,
@@ -411,6 +428,7 @@ impl State {
             filter::expression_error(draft)
         };
         self.total = res.total;
+        self.unread = res.unread;
         self.rows = self.wrap_all(res.rows);
         self.keep_loaded_choice();
     }
@@ -421,6 +439,7 @@ impl State {
     fn reread_window(&mut self, res: TrafficQueryResult) -> Vec<i64> {
         self.rows = self.wrap_all(res.rows);
         self.total = res.total;
+        self.unread = res.unread;
         let loaded: HashSet<i64> = self.rows.iter().map(|r| r.data.record.id).collect();
         let beyond: Vec<i64> = if self.total > self.rows.len() as u64 {
             self.grid.ids().filter(|id| !loaded.contains(id)).collect()
@@ -552,6 +571,7 @@ fn load_more(app: &mut App, log: Log) -> bool {
                     .collect();
                 // An empty page means rows vanished (purge) since the count; stop paging there.
                 let empty = fresh.is_empty();
+                h.unread = res.unread;
                 let fresh = h.wrap_all(fresh);
                 h.rows.extend(fresh);
                 h.total = if empty {
@@ -569,6 +589,12 @@ fn load_more(app: &mut App, log: Log) -> bool {
 /// Bus events: a started exchange tails new rows, a finished one is re-read in place. A paused
 /// log counts what is stored instead.
 pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
+    // A refusal, or traffic that may mean one is past.
+    if ev.payload.get("tls_refused").is_some()
+        || (ev.kind == EventKind::TrafficExchangeStarted && !app.history.refused.is_empty())
+    {
+        refused::refresh(app);
+    }
     for log in Log::ALL {
         let h = log.of_mut(app);
         if h.paused.is_some() {
@@ -584,7 +610,15 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
             continue;
         }
         match ev.kind {
-            EventKind::TrafficExchangeStarted => h.want_tail = true,
+            // Said again when a long response shows what has come so far.
+            EventKind::TrafficExchangeStarted if ev.payload.get("arriving").is_none() => {
+                h.want_tail = true;
+            }
+            EventKind::TrafficExchangeStarted => h.want_settle.extend(
+                ev.payload
+                    .get("traffic_id")
+                    .and_then(serde_json::Value::as_i64),
+            ),
             EventKind::TrafficExchangeCaptured | EventKind::TrafficExchangeFailed => {
                 match ev
                     .payload
@@ -848,6 +882,8 @@ fn confirm_beyond_edge(app: &mut App, log: Log, ids: Vec<i64>) {
 /// Merge a tail batch (rows newer than the newest loaded, id ascending) into an id-sorted
 /// window. True when the server holds more new rows than the batch carried.
 fn merge_tail(h: &mut State, batch: TrafficQueryResult, descending: bool) -> bool {
+    // A tail reads only the newest rows, so it can add to what is known to be unread.
+    h.unread = h.unread.max(batch.unread);
     if !descending && (h.rows.len() as u64) < h.total {
         // An ascending window that is not fully loaded receives new rows through paging.
         h.total = h.rows.len() as u64 + batch.total;
@@ -956,20 +992,9 @@ fn upsert_rows(h: &mut State, ids: &[i64], fetched: Vec<TrafficQueryRow>) {
     });
 }
 
-/// The island header's action: send the selected exchange to Repeater.
-pub fn header_actions(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
-    let selected = log.of(app).selected();
-    vec![
-        ui::chrome_button(
-            &log.key("to-repeater"),
-            "Send to Repeater",
-            weft::Builtin::Send,
-        )
-        .disabled(selected.is_none())
-        .on_press(move |s: &mut App, act| actions::send_to_repeater(s, act, log, selected))
-        .build(cx)
-        .tooltip("Send to Repeater"),
-    ]
+/// The island header's tools (`toolbar::header_tools`).
+pub fn header_actions(app: &App, cx: &Cx, log: Log) -> ui::HeaderTools<App> {
+    toolbar::header_tools(app, cx, log)
 }
 
 /// Apply an HTTPQL expression to HTTP History's filter (the Site map's Open in History).
@@ -980,7 +1005,6 @@ pub fn apply_expression(app: &mut App, expression: &str) {
 pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
     let h = log.of(app);
     let pane = log.pane();
-    let width = app.pane_width(cx, pane);
     // The grid takes the whole body until a row is chosen. Then the exchange shows under it, the
     // grid's share 44 to 56 (React's `wb-split-v`) until the divider is dragged.
     // Without rows the grid's place (loading, error, empty) takes the whole body.
@@ -991,7 +1015,7 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
             log.key("split"),
             "Resize traffic and detail",
             &h.split_ratio,
-            (width, app.below_toolbar(cx, pane)),
+            app.body_box(cx, pane),
         )
         .axis(ui::Axis::Vertical)
         .bounds(0.2, 0.8);
@@ -1014,6 +1038,10 @@ pub fn view(app: &App, cx: &Cx, log: Log) -> El<App> {
         .w_full()
         .h_full()
         .child(toolbar::view(app, cx, log))
+        .children(match log {
+            Log::History => refused::view(app, cx),
+            Log::Logger => Vec::new(),
+        })
         .child(body);
     for overlay in toolbar::overlays(app, cx, log) {
         pane = pane.child(overlay);
@@ -1033,6 +1061,7 @@ mod tests {
         TrafficQueryResult {
             rows: Vec::new(),
             total,
+            unread: 0,
         }
     }
 

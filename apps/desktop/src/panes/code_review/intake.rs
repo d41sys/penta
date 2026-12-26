@@ -1,6 +1,7 @@
 //! Intake section: bug-bounty reports ranked by KEV, EPSS and SLA.
 
 use super::*;
+use protect::SecretScanner;
 
 pub(super) const TRIAGE_SOURCE_OPTIONS: [&str; 4] =
     ["Auto-Detect", "HackerOne", "Bugcrowd", "SARIF 2.1.0"];
@@ -155,7 +156,10 @@ pub(super) fn run_triage_queue_action(app: &mut App) {
             app.code_review.triage_error = None;
             app.toast(
                 Tone::Success,
-                format!("Built triage queue: {count} item(s), {kev_count} CISA KEV."),
+                format!(
+                    "Built triage queue: {}, {kev_count} CISA KEV.",
+                    ui::count_label(count, "item", "items")
+                ),
             );
         }
         Err(err) => {
@@ -171,19 +175,40 @@ pub(super) fn load_triage_sample(app: &mut App, sample: &str) {
     run_triage_queue_action(app);
 }
 
-pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The queue as it is copied out, as Markdown and as CSV. Reports are imported text, so written
+/// credential headers are masked, before the Markdown cells escape them. A queue that cannot be
+/// masked is copied empty.
+fn queue_copies(queue: &[TriageQueueEntry]) -> (String, String) {
+    let scanner = SecretScanner::new();
+    let queue = scanner
+        .redact_safe_strings(&queue.to_vec())
+        .map_or_else(|_| Vec::new(), |(safe, _)| safe);
+    (
+        export_triage_queue_markdown(&queue),
+        scanner.redact_safe_csv(&export_triage_queue_csv(&queue)).0,
+    )
+}
+
+/// The header's tools: the intake format, the samples and copies, and Build triage queue.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.code_review;
+    let width = ui::tool::select_w(cx.theme(), &TRIAGE_SOURCE_OPTIONS, 180.0);
     let source = ui::select("code-review-triage-source", "Intake format")
         .options(TRIAGE_SOURCE_OPTIONS)
         .selected(Some(st.triage_source_idx))
         .open(st.triage_source_open)
         .on_open(|s: &mut App, open| s.code_review.triage_source_open = open)
         .on_choose(|s, idx| s.code_review.triage_source_idx = idx)
+        .max_w(width)
+        .chrome()
         .build(cx);
-    let markdown = export_triage_queue_markdown(&st.triage_queue);
-    let csv = export_triage_queue_csv(&st.triage_queue);
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(source, 160.0))
+    let (markdown, csv) = queue_copies(&st.triage_queue);
+    tools
+        .control(source, width)
         .more(
             MenuOption::new("Load HackerOne sample")
                 .on_press(|s: &mut App, _| load_triage_sample(s, SAMPLE_HACKERONE_JSON)),
@@ -213,7 +238,13 @@ pub(super) fn triage_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
                     s.toast(Tone::Success, "Copied the triage queue as CSV.");
                 }),
         )
-        .build(app, cx)
+        .primary(
+            "code-review-build-triage",
+            "Build triage queue",
+            Some(Builtin::Play),
+            false,
+            |s: &mut App, _| run_triage_queue_action(s),
+        )
 }
 
 pub(super) const TRIAGE_COLS: [grid::Col<'static>; 5] = [
@@ -419,3 +450,39 @@ pub(super) fn triage_parts(app: &App, cx: &Cx) -> (El<App>, Option<El<App>>) {
 }
 
 // ---- Threat model (W14) -------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_copied_queue_masks_a_credential_header_written_in_a_report() {
+        let findings = parse_intake_json(None, SAMPLE_HACKERONE_JSON).unwrap();
+        let mut queue =
+            build_triage_queue(findings, now_ms() / 1000, &SlaPolicy::default()).unwrap();
+        queue[0].finding.title = "Authorization: Bearer opaquecredentialvalue".to_string();
+        let (markdown, csv) = queue_copies(&queue);
+        // Markdown cells escape the brackets.
+        for (copy, masked) in [
+            (markdown, r"Bearer \[REDACTED\]"),
+            (csv, "Bearer [REDACTED]"),
+        ] {
+            assert!(copy.contains(masked), "{copy}");
+            assert!(!copy.contains("opaquecredential"), "{copy}");
+        }
+    }
+
+    #[test]
+    fn a_copied_queue_masks_a_quoted_member_the_cells_would_escape() {
+        let findings = parse_intake_json(None, SAMPLE_HACKERONE_JSON).unwrap();
+        let mut queue =
+            build_triage_queue(findings, now_ms() / 1000, &SlaPolicy::default()).unwrap();
+        queue[0].finding.title = r#"Body {"password": "Zq7Lm2Xa4Kp9"} returned"#.to_string();
+        let (markdown, csv) = queue_copies(&queue);
+        for copy in [markdown, csv] {
+            assert!(!copy.contains("Zq7Lm2Xa4Kp9"), "{copy}");
+        }
+    }
+}

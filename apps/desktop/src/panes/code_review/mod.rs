@@ -38,7 +38,7 @@ use domain::{
     build_triage_queue, export_triage_queue_csv, export_triage_queue_markdown, parse_intake_json,
     parse_unified_diff, rank_diff_hotspots, scan_text_hotspots,
 };
-use weft::kit::{Banner, CodeEditor, Dialog, MenuOption, Tone};
+use weft::kit::{CodeEditor, Dialog, MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 use workflow::{
     OpengrepVariantRule, RouteJumpIndex, SourceRoute, StrideError, SystemArchitectureInput,
@@ -50,7 +50,7 @@ use workflow::{
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space};
 
 use self::bridges::*;
 use self::diff::*;
@@ -62,7 +62,6 @@ use self::state::{Doc, Modal};
 use self::threat::*;
 
 const MAX_REPO_FILES_UI: usize = 500;
-const MAX_TRAFFIC_CORRELATE: usize = 500;
 const MAX_LEDGER_LIMIT: usize = 500;
 /// Rows drawn in the hotspot and route lists; the counts above them say when more exist.
 const MAX_HOTSPOT_ROWS: usize = 150;
@@ -198,6 +197,8 @@ pub struct State {
     hotspot_error: Option<String>,
     hotspot_category_filter: Option<HotspotCategory>,
     category_open: bool,
+    /// The header's filter panel of Hotspots.
+    filters_open: bool,
     selected_hotspot: Option<(String, u32)>,
     selected_annotation: Option<String>,
     ann_dialog_open: bool,
@@ -289,6 +290,7 @@ impl Default for State {
             hotspot_error: None,
             hotspot_category_filter: None,
             category_open: false,
+            filters_open: false,
             selected_hotspot: None,
             selected_annotation: None,
             ann_dialog_open: false,
@@ -396,96 +398,35 @@ pub fn select_section(app: &mut App, index: usize) {
     app.code_review.tab = CodeReviewTab::from_index(index);
 }
 
-/// One header action: `label` as its name and tooltip, or `busy` (disabled) while it runs.
-fn run_action(
-    cx: &Cx,
-    key: &str,
-    label: &str,
-    busy: Option<&str>,
-    glyph: Builtin,
-    run: fn(&mut App),
-) -> El<App> {
-    let words = busy.unwrap_or(label);
-    ui::chrome_button(key, words, glyph)
-        .disabled(busy.is_some())
-        .on_press(move |s: &mut App, _| run(s))
-        .build(cx)
-        .tooltip(words)
-}
-
-/// The island header's actions (`panes::header_actions`): each section's run, disabled with
-/// its progress as its name while it runs.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let st = &app.code_review;
-    match st.tab {
-        CodeReviewTab::Review => page::header_actions(app, cx),
-        CodeReviewTab::Diff => vec![run_action(
-            cx,
-            "code-review-git-diff",
-            "Run git diff",
-            st.diff_busy.then_some("Running git diff…"),
-            Builtin::GitFork,
-            run_git_diff_action,
-        )],
-        CodeReviewTab::Hotspots => vec![run_action(
-            cx,
-            "code-review-scan-hotspots",
-            "Scan repository for hotspots",
-            st.hotspot_scanning.then_some("Scanning…"),
-            Builtin::Search,
-            scan_repo_hotspots_action,
-        )],
-        CodeReviewTab::Rules => rules::header_actions(app, cx),
-        CodeReviewTab::Intake => vec![run_action(
-            cx,
-            "code-review-build-triage",
-            "Build triage queue",
-            None,
-            Builtin::Play,
-            run_triage_queue_action,
-        )],
-        CodeReviewTab::ThreatModel => vec![run_action(
-            cx,
-            "code-review-generate-threat-model",
-            "Generate threat model",
-            None,
-            Builtin::Shield,
-            run_threat_model_action,
-        )],
+/// The island header's tools (`panes::header_actions`): each section's view switch, filters
+/// and run, the run disabled with its progress as its name while it runs.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tools = ui::header_tools("code-review-toolbar");
+    match app.code_review.tab {
+        CodeReviewTab::Review => page::header_tools(app, cx, tools),
+        CodeReviewTab::Diff => diff::header_tools(app, cx, tools),
+        CodeReviewTab::Hotspots => hotspots::header_tools(app, cx, tools),
+        CodeReviewTab::Rules => rules::header_tools(app, cx, tools),
+        CodeReviewTab::Intake => intake::header_tools(app, cx, tools),
+        CodeReviewTab::ThreatModel => threat::header_tools(app, tools),
     }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let pane_w = app.pane_width(cx, Pane::CodeReview);
     let size = app.pane_size(cx, Pane::CodeReview);
-    let (bar, body) = match app.code_review.tab {
-        CodeReviewTab::Review => (
-            Some(page::toolbar(app, cx, pane_w, size)),
-            page::body(app, cx),
-        ),
-        CodeReviewTab::Diff => (Some(diff_toolbar(app, cx, pane_w)), view_diff(app, cx)),
-        CodeReviewTab::Hotspots => (
-            Some(hotspots_toolbar(app, cx, pane_w)),
-            view_hotspots(app, cx, size),
-        ),
-        CodeReviewTab::Rules => (
-            Some(rules::toolbar(app, cx, pane_w)),
-            rules::view(app, cx, size),
-        ),
-        CodeReviewTab::Intake => (
-            Some(triage_toolbar(app, cx, pane_w)),
-            view_triage(app, cx, size),
-        ),
-        CodeReviewTab::ThreatModel => (
-            Some(threat_toolbar(app, cx, pane_w)),
-            view_threat(app, cx, size),
-        ),
+    let body = match app.code_review.tab {
+        CodeReviewTab::Review => page::body(app, cx),
+        CodeReviewTab::Diff => view_diff(app, cx),
+        CodeReviewTab::Hotspots => view_hotspots(app, cx, size),
+        CodeReviewTab::Rules => rules::view(app, cx, size),
+        CodeReviewTab::Intake => view_triage(app, cx, size),
+        CodeReviewTab::ThreatModel => view_threat(app, cx, size),
     };
-    let mut root = col().key("code-review-root").w_full().h_full();
-    if let Some(bar) = bar {
-        root = root.child(bar);
-    }
-    root.child(body)
+    col()
+        .key("code-review-root")
+        .w_full()
+        .h_full()
+        .child(body)
         .children(annotation_dialog(app, cx))
         .children(rule_dialog(app, cx))
         .children(diff_paste_dialog(app, cx))
@@ -516,7 +457,7 @@ fn split_with(
 ) -> El<App> {
     let span = (
         app.pane_width(cx, Pane::CodeReview),
-        app.below_toolbar(cx, Pane::CodeReview),
+        app.body_box(cx, Pane::CodeReview).1,
     );
     let outer = ui::split(
         key,

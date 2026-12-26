@@ -1,6 +1,7 @@
 //! What the tools run: the audit, the abuse-control test and the compliance engines.
 
 use super::*;
+use protect::SecretScanner;
 
 pub struct AceFormDraft<'a> {
     pub scenario: AceScenarioKind,
@@ -228,7 +229,8 @@ pub(super) fn run_policy_sspm_action(app: &mut App, notify: bool) {
                     app.toast(
                         tone,
                         format!(
-                            "Policy & SSPM audit complete: posture {score}/100 ({passed}/{total} controls passed, {count} finding(s))."
+                            "Policy & SSPM audit complete: posture {score}/100 ({passed}/{total} controls passed, {}).",
+                            ui::count_label(count, "finding", "findings")
                         ),
                     );
                 }
@@ -358,11 +360,13 @@ pub(super) fn run_ace_test_action(app: &mut App) {
                         },
                         if effective {
                             format!(
-                                "ACE control verified effective ({blocked}/{sent} probe(s) blocked)."
+                                "ACE control verified effective ({blocked} of {} blocked).",
+                                ui::count_label(sent, "probe", "probes")
                             )
                         } else {
                             format!(
-                                "ACE control not observed ({sent} probe(s) completed without block)."
+                                "ACE control not observed ({} completed without block).",
+                                ui::count_label(sent, "probe", "probes")
                             )
                         },
                     );
@@ -393,14 +397,26 @@ pub(super) struct ComplianceRun {
     maturity: Option<Result<MaturityScorecard, String>>,
 }
 
+/// An input as the engines and the reports built from them may hold it: parsed, then masked in
+/// safe mode. `invalid` begins the message for text that does not parse.
+pub(super) fn safe_input<T: serde::Serialize + serde::de::DeserializeOwned>(
+    text: &str,
+    invalid: &str,
+) -> Result<T, String> {
+    let parsed: T = serde_json::from_str(text).map_err(|err| format!("{invalid}: {err}"))?;
+    SecretScanner::new()
+        .redact_safe_strings(&parsed)
+        .map(|(safe, _)| safe)
+        .map_err(|err| format!("{invalid}: {err}"))
+}
+
 /// Runs the three compliance engines on their inputs.
 pub(super) fn compute_compliance(drift: &str, tprm: &str, maturity: &str) -> ComplianceRun {
     let read = |text: &str| (!text.trim().is_empty()).then_some(());
     ComplianceRun {
         drift: read(drift).map(|()| {
             input_checked(drift, "Snapshot pair").and_then(|text| {
-                let pair: DriftPairInput = serde_json::from_str(text)
-                    .map_err(|err| format!("Invalid snapshot pair JSON: {err}"))?;
+                let pair: DriftPairInput = safe_input(text, "Invalid snapshot pair JSON")?;
                 let report = diff_compliance_snapshots(&pair.baseline, &pair.current)
                     .map_err(|e| e.to_string())?;
                 Ok((report, pair.current))
@@ -408,16 +424,14 @@ pub(super) fn compute_compliance(drift: &str, tprm: &str, maturity: &str) -> Com
         }),
         tprm: read(tprm).map(|()| {
             input_checked(tprm, "Questionnaire").and_then(|text| {
-                let bundle: TprmBundleInput = serde_json::from_str(text)
-                    .map_err(|err| format!("Invalid questionnaire JSON: {err}"))?;
+                let bundle: TprmBundleInput = safe_input(text, "Invalid questionnaire JSON")?;
                 draft_tprm_questionnaire(&bundle.questions, &bundle.evidence)
                     .map_err(|e| e.to_string())
             })
         }),
         maturity: read(maturity).map(|()| {
             input_checked(maturity, "Scorecard").and_then(|text| {
-                let input: MaturityScorecardInput = serde_json::from_str(text)
-                    .map_err(|err| format!("Invalid scorecard JSON: {err}"))?;
+                let input: MaturityScorecardInput = safe_input(text, "Invalid scorecard JSON")?;
                 compute_maturity_scorecard(&input).map_err(|e| e.to_string())
             })
         }),
@@ -535,13 +549,18 @@ pub(super) fn run_compliance_maturity_action(app: &mut App, notify: bool) {
                         Tone::Success
                     },
                     format!(
-                        "Compliance & Maturity refreshed: {regressions} control regression(s), {gaps} maturity gap(s)."
+                        "Drift, vendors and maturity refreshed: {}, {}.",
+                        ui::count_label(regressions, "control regression", "control regressions"),
+                        ui::count_label(gaps, "maturity gap", "maturity gaps")
                     ),
                 );
             } else {
                 app.toast(
                     Tone::Danger,
-                    format!("Compliance & Maturity completed with {errors} input error(s)."),
+                    format!(
+                        "Drift, vendors and maturity completed with {}.",
+                        ui::count_label(errors, "input error", "input errors")
+                    ),
                 );
             }
         },
@@ -569,8 +588,8 @@ pub(super) fn run_attestation_export_action(app: &mut App, notify: bool) {
     let gen_ = app.policy_grc.checks.attest_gen;
     app.spawn(
         off_thread(move || {
-            let parsed: RetestAttestationInput = serde_json::from_str(&text)
-                .map_err(|err| format!("Invalid RetestAttestationInput JSON: {err}"))?;
+            let parsed: RetestAttestationInput =
+                safe_input(&text, "Invalid RetestAttestationInput JSON")?;
             build_retest_attestation(&parsed).map_err(|err| err.to_string())
         }),
         move |app, _, built| {
@@ -645,8 +664,9 @@ pub(super) fn render_active_export(app: &mut App, notify: bool) {
                         app.toast(
                             Tone::Success,
                             format!(
-                                "Generated {} ({redactions} redaction(s) scrubbed).",
-                                format.title()
+                                "Generated {} ({} scrubbed).",
+                                format.title(),
+                                ui::count_label(redactions, "redaction", "redactions")
                             ),
                         );
                     }

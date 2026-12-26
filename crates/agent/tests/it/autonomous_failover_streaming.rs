@@ -13,12 +13,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent::{
     AgentMessage, AgentStreamChunk, AutonomousConfig, AutonomousContext, AutonomousRunOptions,
-    BreakerRegistry, CANONICAL_COVERAGE_OUTCOMES, CredentialVault, LlmBackend, LlmPool,
-    LlmPoolEntry, LlmProviderKind, StagnationDetector, answer_side_question_with_pool,
+    BreakerRegistry, CANONICAL_COVERAGE_OUTCOMES, LlmBackend, LlmPool, LlmPoolEntry,
+    LlmProviderKind, StagnationDetector, Usage, Verdict, answer_side_question_with_pool,
     run_autonomous_loop_with_options, save_playbook_skill,
 };
 use domain::{EventBus, TaskGoalRecord, WorkspaceStore};
 use policy::{EgressPacer, NoiseProfile, ScopePolicy};
+use protect::AgentVaultBroker;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -210,8 +211,7 @@ async fn live_anthropic_sse_streaming_delivers_incremental_chunks()
     }];
     let (resp, telemetry) = pool.complete_streaming(&messages, &[], Some(cb)).await?;
     assert_eq!(resp.content, "Claude streamed ok");
-    assert_eq!(resp.usage.prompt_tokens, 42);
-    assert_eq!(resp.usage.completion_tokens, 12);
+    assert_eq!(resp.usage, Usage::from_counts(Some(42), Some(12)));
     assert_eq!(telemetry.provider, "anthropic-main");
     assert_eq!(telemetry.attempt_count, 1);
 
@@ -414,11 +414,11 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
 -> Result<(), Box<dyn std::error::Error>> {
     // 1. Direct unit behavior check
     let mut det = StagnationDetector::new(4);
-    assert!(det.observe(0, 0, 0, 0).is_none());
-    assert!(det.observe(0, 0, 0, 0).is_none());
-    assert!(det.observe(0, 0, 0, 0).is_none());
-    assert!(det.observe(0, 0, 0, 0).is_some());
-    assert!(det.observe(0, 0, 1, 0).is_none());
+    assert_eq!(det.observe(0, 0, 0, 0), Verdict::Quiet);
+    assert_eq!(det.observe(0, 0, 0, 0), Verdict::Quiet);
+    assert_eq!(det.observe(0, 0, 0, 0), Verdict::Quiet);
+    assert!(matches!(det.observe(0, 0, 0, 0), Verdict::Nudge(_)));
+    assert_eq!(det.observe(0, 0, 1, 0), Verdict::Quiet);
     assert_eq!(det.stagnant_turns(), 0);
 
     // 2. End-to-end inside autonomous loop: 4 turns calling `knowledge_lookup` with distinct
@@ -496,7 +496,7 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
     let store = WorkspaceStore::open_in_memory()?;
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-stagnation").with_stagnation_threshold(4);
     let ctx = AutonomousContext {
         policy: &policy,
@@ -504,8 +504,7 @@ async fn stagnation_detector_triggers_and_resets_and_redirects_autonomous_loop()
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
 
     let summary = run_autonomous_loop_with_options(
@@ -551,7 +550,8 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
             }
 
             let resp_json = match turn {
-                // Turn 0: test all 5 canonical coverage states + 1 invalid coverage state
+                // Turn 0: all 5 canonical coverage states, one that is none, and a clean
+                // verdict with nothing to show for it
                 0 => {
                     let mut calls = Vec::new();
                     for (idx, state) in CANONICAL_COVERAGE_OUTCOMES.iter().enumerate() {
@@ -564,7 +564,10 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
                                     "surface": format!("/api/v{idx}"),
                                     "risk_area": "Authorization",
                                     "outcome": state,
-                                    "evidence": format!("evidence-{state}")
+                                    "traffic_ids": [idx + 1],
+                                    "finding_id": "F-1",
+                                    "evidence": format!("evidence-{state}"),
+                                    "reason": "no such feature"
                                 }).to_string()
                             }
                         }));
@@ -578,6 +581,19 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
                                 "surface": "/api/bad",
                                 "risk_area": "Authorization",
                                 "outcome": "tested"
+                            }).to_string()
+                        }
+                    }));
+                    calls.push(json!({
+                        "id": "cov_unproven",
+                        "type": "function",
+                        "function": {
+                            "name": "record_coverage",
+                            "arguments": json!({
+                                "surface": "/api/unproven",
+                                "risk_area": "Authorization",
+                                "outcome": "no_issue_found",
+                                "traffic_ids": [1]
                             }).to_string()
                         }
                     }));
@@ -729,9 +745,32 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
     );
 
     let store = WorkspaceStore::open_in_memory()?;
+    for idx in 0..CANONICAL_COVERAGE_OUTCOMES.len() {
+        store.record_traffic(&domain::TrafficRecord {
+            method: "GET".to_string(),
+            host: "127.0.0.1:3000".to_string(),
+            path: format!("/api/v{idx}"),
+            status_code: 200,
+            request_headers_json: "[]".to_string(),
+            response_headers_json: "[]".to_string(),
+            ..domain::TrafficRecord::default()
+        })?;
+    }
+    store.upsert_finding(&domain::FindingRecord {
+        id: "F-1".to_string(),
+        title: "IDOR".to_string(),
+        severity: "high".to_string(),
+        vuln_class: "CWE-639".to_string(),
+        status: "verified".to_string(),
+        asset_id: None,
+        traffic_id: Some(1),
+        summary: String::new(),
+        poc_script: None,
+        created_at_ms: 1,
+    })?;
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-invariants");
     let ctx = AutonomousContext {
         policy: &policy,
@@ -739,8 +778,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
 
     let summary = run_autonomous_loop_with_options(
@@ -753,7 +791,8 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
     .await?;
     assert_eq!(summary.turns_executed, 4);
 
-    // Exactly the 5 valid canonical coverage states were saved; "tested" was rejected.
+    // Exactly the 5 valid canonical coverage states were saved; "tested" and the verdict on a
+    // path no cited exchange is with were rejected.
     let cov = store.list_coverage_entries()?;
     assert_eq!(cov.len(), 5);
     let outcomes: Vec<&str> = cov.iter().map(|c| c.outcome.as_str()).collect();
@@ -761,6 +800,11 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         assert!(outcomes.contains(expected));
     }
     assert!(!outcomes.contains(&"tested"));
+    let clean = cov.iter().find(|c| c.outcome == "no_issue_found");
+    assert_eq!(
+        clean.map(|c| c.evidence.as_str()),
+        Some("traffic_id=2; finding_id=F-1; evidence-no_issue_found")
+    );
 
     // Hypothesis was reopened only after providing both new_evidence and reopen_reason.
     let hyps = store.list_hypotheses()?;
@@ -779,6 +823,7 @@ async fn coverage_and_hypothesis_tools_enforce_canonical_states_and_reopen_invar
         .map_err(|_| "mutex poisoned")?
         .clone();
     assert!(bodies[1].contains("field 'outcome' must be one of"));
+    assert!(bodies[1].contains("no completed exchange behind this is with '/api/unproven'"));
     assert!(bodies[2].contains("requires a non-empty 'close_reason'"));
     assert!(
         bodies[3].contains("requires both non-empty 'new_evidence' and non-empty 'reopen_reason'")
@@ -869,7 +914,7 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
     let shared_pacer = Arc::new(EgressPacer::from_profile(NoiseProfile::Quiet));
     let bus = EventBus::new();
     let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
-    let vault = CredentialVault::generate_ephemeral();
+    let vault = AgentVaultBroker::ephemeral();
     let cfg = AutonomousConfig::new("sess-skills-goals");
     let ctx = AutonomousContext {
         policy: &policy,
@@ -877,8 +922,7 @@ async fn workspace_skills_and_active_task_goals_injected_with_shared_pacer_and_s
         blobs: None,
         bus: &bus,
         vault: &vault,
-        vault_broker: None,
-        proxy_url: None,
+        proxy: None,
     };
     let options = AutonomousRunOptions::new()
         .with_workspace_dir(&ws_dir)
@@ -998,6 +1042,7 @@ async fn pooled_btw_side_question_fails_over_with_zero_tools_and_nonce_framing()
         &store,
         &scope,
         &pool,
+        None,
     )
     .await;
 

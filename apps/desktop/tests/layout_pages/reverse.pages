@@ -57,14 +57,14 @@ settle
 focus reverse-edit-name:input
 key a cmd
 type bad name
-press reverse-edit-save
+press reverse-edit-primary
 tick 100
 settle
 == renamed
 focus reverse-edit-name:input
 key a cmd
 type verify_key
-press reverse-edit-save
+press reverse-edit-primary
 tick 200
 settle
 == comment
@@ -74,7 +74,7 @@ settle
 == commented
 focus reverse-edit-comment:area
 type compares the key's checksum
-press reverse-edit-save
+press reverse-edit-primary
 tick 200
 settle
 == functions-none

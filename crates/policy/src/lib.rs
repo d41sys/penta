@@ -1,7 +1,11 @@
 //! Unified policy choke point for Penta (`SECURITY.md`).
 
 pub mod approval_rules;
+pub mod approval_scope;
+mod body;
+pub mod burp_scope;
 pub mod dns_pin;
+pub mod effect;
 pub mod fs_root;
 pub mod host_policy;
 pub mod identity;
@@ -13,13 +17,23 @@ pub mod scope;
 pub mod shell_ast;
 pub mod shell_launch;
 pub mod signing;
+pub mod stop;
+pub mod workspace_writer;
 
 pub use approval_rules::{
     ALWAYS_ALLOW_DENYLIST, AlwaysAllowError, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction,
     ApprovalRuleError, ApprovalRuleMatch, evaluate_approval_rules, evaluate_tool_call_rules,
     is_always_allow_denylisted, parse_approval_rule, validate_always_allow_prefix,
 };
+pub use approval_scope::{
+    Action, ApprovalScope, FileAccess, Grantee, Lifetime, MethodClass, ReWriteKind, Resource,
+    holds_vault_handle,
+};
+pub use burp_scope::{BurpScope, BurpScopeError, MAX_BURP_SCOPE_BYTES, parse_burp_scope};
 pub use dns_pin::{DnsPinError, PinnedResolver};
+pub use effect::{
+    AgentGrants, Effect, request_doubt, request_effect, rule_grants_write, tool_rule_note,
+};
 pub use fs_root::{
     DirEntry, EntryKind, FsConfinementError, PickedFileError, WorkspaceLock, WorkspaceRoot,
     read_picked_file,
@@ -37,18 +51,19 @@ pub use pace::{
 };
 pub use risk::{
     AssetInterceptAction, AssetInterceptRule, AssetMatchKind, LeaseSnapshot, RiskAssessment,
-    StatefulLeaseRegistry, evaluate_asset_intercept_rules, score_command_risk,
+    StatefulLeaseRegistry, check_asset_intercept_rules, command_risk_decision,
+    evaluate_asset_intercept_rules, score_command_risk,
 };
 pub use sandbox::{
-    OutputCallback, OutputStream, SandboxBackend, SandboxError, SandboxOutcome, SandboxProfile,
-    StreamedOutcome, clean_stream_line, detect_sandbox_backend, is_invisible_format_char,
-    loopback_proxy_port, proxy_only_enforced, render_macos_seatbelt_profile, run_sandboxed_command,
-    run_sandboxed_command_streaming,
+    ConfinementCapability, OutputCallback, OutputStream, SandboxBackend, SandboxError,
+    SandboxOutcome, SandboxProfile, StreamedOutcome, clean_stream_line, detect_sandbox_backend,
+    is_invisible_format_char, is_presentation_selector, loopback_proxy_port, proxy_only_enforced,
+    render_macos_seatbelt_profile, run_sandboxed_command, run_sandboxed_command_streaming,
 };
 pub use scope::{
     ActionRisk, CanonicalPath, MAX_SCOPE_PATH_BYTES, PathNormalizationError, PolicyDecision,
-    ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError, ScopeRuleKind, ScopeRuleSpec,
-    normalize_url_path,
+    SAVED_SCOPE_KEY, SavedHosts, SavedScope, ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleError,
+    ScopeRuleKind, ScopeRuleSpec, normalize_url_path,
 };
 pub use shell_ast::{
     ExtractedCommand, evaluate_argv_with_policy, evaluate_shell_command,
@@ -59,6 +74,9 @@ pub use signing::{
     ENGAGEMENT_SCOPE_DOMAIN, EngagementScopeSpec, SignatureError, SignedEngagementScope,
     SigningKeyPair, sign_domain_payload, sign_engagement_scope, verify_domain_payload_strict,
     verify_ed25519_hex, verify_engagement_scope_strict,
+};
+pub use workspace_writer::{
+    WRITER_OWNER_ENV, WorkspaceWriter, WriterLockError, lock_workspace_writer,
 };
 
 #[cfg(test)]
@@ -345,7 +363,7 @@ mod tests {
         let pacer = EgressPacer::from_profile(NoiseProfile::Quiet);
         assert_eq!(pacer.profile(), NoiseProfile::Quiet);
         assert!(pacer.try_acquire("lab.local"));
-        pacer.record_status("lab.local", 429);
+        pacer.record_status("lab.local", 429, None);
         // Backoff immediately blocks further acquisition
         assert!(!pacer.try_acquire("lab.local"));
         let stats = pacer.host_stats();

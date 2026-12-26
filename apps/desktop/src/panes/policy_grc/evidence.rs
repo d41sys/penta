@@ -4,14 +4,15 @@
 use std::rc::Rc;
 
 use domain::grc::posture::{EvidenceLink, EvidenceRef};
-use weft::kit::{MenuOption, Tone};
-use weft::{Act, Builtin, Cx, El, col, el};
+use weft::kit::Tone;
+use weft::{Act, Align, Builtin, Cx, El, col, el};
 
+use super::PANE;
 use super::host::{Candidate, Source};
 use super::model::{self, Load, Tab};
 use crate::App;
 use ui::listing::{self, Grid};
-use ui::{self, Item, Kind, Size, Tokens, form, grid, space, text as role, text_w};
+use ui::{self, Kind, Size, Tokens, form, grid, text as role};
 
 const GRID_KEY: &str = "policy-grc-evidence-grid";
 
@@ -109,13 +110,83 @@ fn link_file(app: &mut App) {
     });
 }
 
-fn button_w(t: &weft::Theme, label: &str, icon: bool) -> f32 {
-    let tk = Tokens::of(t);
-    text_w(tk.text.label.size, label)
-        + 2.0 * space::MD
-        + space::XS
-        + if icon { tk.icon + space::XS } else { 0.0 }
+/// The header's tools: the evidence source, the search, Open and Link to control.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let t = cx.theme();
+    let st = &app.policy_grc;
+    if st.open.is_none() {
+        return tools;
+    }
+    let labels = Source::ALL.map(Source::label);
+    let folded = app.pane_width(cx, PANE) < SOURCE_FOLDS_UNDER;
+    let source = ui::segmented("policy-grc-source", "Evidence source", labels)
+        .chrome()
+        .selected(Source::ALL.iter().position(|s| *s == st.source))
+        .on_select(|s: &mut App, _, i| {
+            if let Some(&src) = Source::ALL.get(i) {
+                model::set_source(s, src);
+            }
+        })
+        .fold(
+            if folded { Size::Compact } else { Size::Wide },
+            st.source_open,
+            |s: &mut App, o| s.policy_grc.source_open = o,
+        )
+        .build(cx);
+    let source_w = if folded {
+        ui::tool::select_w(t, &labels, 200.0)
+    } else {
+        crate::panes::intercept::table::segmented_w(t, &labels)
+    };
+    let files = st.source == Source::Files;
+    let link_off = st.selected.is_none()
+        || if files {
+            st.file_path.trim().is_empty()
+        } else {
+            st.cand_selected.is_none()
+        };
+    let mut tools = tools.control(source, source_w);
+    if !files {
+        tools = tools
+            .search(
+                "policy-grc-evidence-search",
+                "Search evidence",
+                &st.cand_query,
+                |s: &mut App, v| s.policy_grc.cand_query = v,
+            )
+            .tool(
+                "policy-grc-candidate-open",
+                "Open",
+                Builtin::ChevronRight,
+                st.cand_selected.is_none(),
+                |s: &mut App, act: &mut Act| {
+                    if let Some(l) = selected_candidate(s).map(|c| c.link.clone()) {
+                        open_link(s, act, &l);
+                    }
+                },
+            );
+    }
+    tools.primary(
+        "policy-grc-link",
+        "Link to control",
+        Some(Builtin::Plus),
+        link_off,
+        |s: &mut App, _| {
+            if s.policy_grc.source == Source::Files {
+                link_file(s);
+            } else {
+                link_selected(s);
+            }
+        },
+    )
 }
+
+/// Under this pane width the four sources are a menu.
+const SOURCE_FOLDS_UNDER: f32 = 1100.0;
 
 pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
     let t = cx.theme();
@@ -138,82 +209,6 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             ),
         );
     }
-    let labels = Source::ALL.map(Source::label);
-    let source = ui::segmented("policy-grc-source", "Evidence source", labels)
-        .selected(Source::ALL.iter().position(|s| *s == st.source))
-        .on_select(|s: &mut App, _, i| {
-            if let Some(&src) = Source::ALL.get(i) {
-                model::set_source(s, src);
-            }
-        })
-        .fold(size, st.source_open, |s: &mut App, o| {
-            s.policy_grc.source_open = o
-        })
-        .build(cx);
-    let source_w = if size == Size::Compact {
-        labels
-            .iter()
-            .map(|l| button_w(t, l, true))
-            .fold(0.0, f32::max)
-    } else {
-        crate::panes::intercept::table::segmented_w(t, &labels)
-    };
-    let mut bar = ui::toolbar("policy-grc-evidence-bar", width).start(Item::new(source, source_w));
-    if st.source != Source::Files {
-        let search = ui::field(
-            cx,
-            "policy-grc-evidence-search",
-            "Search evidence",
-            st.cand_query.clone(),
-        )
-        .placeholder("Search…")
-        .on_change(|s: &mut App, _, v| s.policy_grc.cand_query = v)
-        .build(cx);
-        bar = bar.start(Item::fill(search, 120.0));
-    }
-    let can_link = st.selected.is_some();
-    let link_off = !can_link || (st.source != Source::Files && st.cand_selected.is_none());
-    let open_off = st.source == Source::Files || st.cand_selected.is_none();
-    let open_cand = |s: &mut App, act: &mut Act| {
-        if let Some(l) = selected_candidate(s).map(|c| c.link.clone()) {
-            open_link(s, act, &l);
-        }
-    };
-    let link_cand = |s: &mut App, _: &mut Act| {
-        if s.policy_grc.source == Source::Files {
-            link_file(s);
-        } else {
-            link_selected(s);
-        }
-    };
-    let open = ui::button(cx, "policy-grc-candidate-open", "Open", Kind::Quiet)
-        .disabled(open_off)
-        .on_press(open_cand)
-        .build(cx);
-    let link = ui::button(cx, "policy-grc-link", "Link to control", Kind::Primary)
-        .icon(Builtin::Plus)
-        .disabled(link_off)
-        .on_press(link_cand)
-        .build(cx);
-    let bar = bar
-        .end(
-            Item::new(open, button_w(t, "Open", false)).fold(
-                1,
-                MenuOption::new("Open")
-                    .disabled(open_off)
-                    .on_press(open_cand),
-            ),
-        )
-        .end(
-            Item::new(link, button_w(t, "Link to control", true)).fold(
-                2,
-                MenuOption::new("Link to control")
-                    .icon(Builtin::Plus)
-                    .disabled(link_off)
-                    .on_press(link_cand),
-            ),
-        )
-        .build(app, cx);
 
     let target = match st.selected_control() {
         Some(c) => format!("Linking to {} {}", c.id, c.title),
@@ -241,11 +236,11 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             Load::Ready => table_view(app, cx, size, width),
         }
     };
-    col().w_full().h_full().child(bar).child(strip).child(body)
+    col().w_full().h_full().child(strip).child(body)
 }
 
 fn files_form(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
+    let tk = Tokens::of(cx.theme());
     let st = &app.policy_grc;
     let field = ui::field(
         cx,
@@ -260,29 +255,31 @@ fn files_form(app: &App, cx: &Cx) -> El<App> {
     })
     .on_submit(|s: &mut App, _| link_file(s))
     .build(cx);
-    let mut body = col()
-        .w_full()
-        .gap(space::MD)
-        .pad_xy(Tokens::of(t).inset, Tokens::of(t).block)
-        .child(
-            role::body(
-                t,
-                "A file is linked by its path inside this workspace's folder. Penta checks that it exists, and shows the link as dangling if it is later removed.",
-            )
-            .w_full(),
-        )
-        .child(form::field(cx, "policy-grc-file-path-field", "File path", field));
+    let width = app.pane_width(cx, PANE).min(form::COLUMN_W) - 4.0 * tk.inset;
+    let cell = form::field(cx, "policy-grc-file-path-field", "File path", field);
+    let mut body = vec![form::grid(cx, width, vec![(form::Width::Full, cell)])];
     if let Some(e) = &st.file_error {
-        body = body.child(
-            role::body(t, e.clone())
-                .key("policy-grc-file-error")
-                .color(t.colors.danger),
-        );
+        body.push(form::error(cx.theme(), "policy-grc-file-error", e));
     }
-    ui::part("policy-grc-files")
-        .title("Link a file")
-        .body([body])
-        .build(t)
+    let help = ui::info(
+        cx,
+        "policy-grc-files-help",
+        "A file is linked by its path inside this workspace's folder. Penta checks that it exists, and shows the link as dangling if it is later removed.",
+    );
+    col()
+        .key("policy-grc-files")
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .align(Align::Center)
+        .pad(tk.inset)
+        .child(form::group(
+            cx,
+            "policy-grc-files",
+            "Link a file",
+            Some(help),
+            body,
+        ))
 }
 
 fn table_view(app: &App, cx: &Cx, _size: Size, width: f32) -> El<App> {

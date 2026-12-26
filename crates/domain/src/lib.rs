@@ -10,6 +10,7 @@ pub mod crash_triage;
 pub mod cti;
 pub mod cve_patch_check;
 pub mod cvss4;
+pub mod disk;
 pub mod dsl;
 pub mod events;
 pub mod export;
@@ -21,15 +22,18 @@ pub mod grc;
 pub mod har;
 pub mod headers;
 pub mod hosts;
+pub mod import;
 pub mod js_deobf;
 pub mod monitor;
 pub mod notify;
 pub mod privacy_export;
+mod private_key;
 pub mod project_search;
 pub mod protocols;
 pub mod re;
 pub mod re_llm_packet;
 pub mod review;
+pub mod screenshot;
 pub mod session;
 pub mod static_re;
 pub mod store;
@@ -53,7 +57,7 @@ pub use app_log::{
 };
 pub use archive::{
     ArchiveError, ArchiveManifest, ArchiveSummary, export_workspace_archive,
-    restore_workspace_archive,
+    restore_workspace_archive, verify_workspace_archive,
 };
 pub use binary_diff::{
     BinaryDiffReport, CorpusPivotIndex, DiffStatus, MAX_CORPUS_SAMPLES, MAX_DIFF_ITEMS,
@@ -97,17 +101,22 @@ pub use dsl::{
 };
 pub use events::{Actor, EventBus, EventKind, OperatingMode, WorkspaceEvent};
 pub use export::{
-    AttestationInput, PdfBlock, export_attestation_markdown, export_findings_pdf, render_pdf,
+    AttestationInput, Exported, LinkedReport, PdfBlock, PdfError, PdfReport, ReportError,
+    ReportFormat, Screenshots, export_attestation_markdown, export_findings_pdf,
+    export_workspace_attestation, export_workspace_pdf, is_screenshot_asset, render_pdf,
 };
 pub use export::{
     CvssV4Error, CvssV4Score, EnrichedFinding, ExportRedactionGate, ExportRedactor,
     LivingRemediation, deduplicate_enriched_findings, enrich_findings,
-    enrich_findings_with_retests, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_sarif,
+    enrich_findings_with_retests, export_executive_report_html,
+    export_executive_report_html_linked, export_findings_csv, export_findings_json,
+    export_findings_markdown, export_findings_markdown_linked, export_findings_sarif,
     export_findings_sarif_value, lookup_living_remediation, parse_and_score_cvss4,
     redact_enriched_findings, redact_export_text,
 };
-pub use fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
+pub use fingerprint::{
+    compute_finding_fingerprint, compute_source_fingerprint, normalize_vuln_class,
+};
 pub use forensics::{
     AuditLogSource, AuditOutcome, CompromiseAssessmentReport, CompromiseFinding, ForensicSeverity,
     ForensicTimeline, ForensicsError, MAX_AUDIT_EVENTS, MAX_AUDIT_FIELD_CHARS, MAX_AUDIT_LOG_BYTES,
@@ -132,13 +141,18 @@ pub use grc::{
     render_retest_attestation_markdown,
 };
 pub use har::{
-    HarError, export_traffic_har, export_traffic_har_redacted, import_traffic_har, redact_har_value,
+    HarWritten, export_traffic_har, export_traffic_har_redacted, redact_har_value,
+    save_traffic_har, write_traffic_har,
 };
-pub use headers::HeaderList;
+pub use headers::{CREDENTIAL_HEADERS, HeaderList, is_credential_header};
 pub use hosts::{
     DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
     HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,
     PINNED_HOST_KEYS_KV, PinnedHostKey, REMOTE_HOSTS_KV, RemoteHostProfile, parse_ssh_config,
+};
+pub use import::{
+    ImportError, ImportLimits, ImportProblem, ImportReport, import_burp_items, import_traffic_har,
+    is_xml_file, open_import_file,
 };
 pub use js_deobf::{
     EmbeddedWasmHit, JsAnalysisReport, JsDeobfError, JsSinkHit, JsSinkKind, JsTransformStats,
@@ -163,6 +177,7 @@ pub use privacy_export::{
     build_regulatory_control_mappings, export_dpia_markdown, export_privacy_pack_html,
     export_regulatory_evidence_pack_json, export_ropa_markdown, redact_privacy_text,
 };
+pub use private_key::redact_private_keys;
 pub use protocols::{
     CaptureFormat, MAX_CAPTURE_BYTES, MAX_PACKETS, ProtocolCaptureReport, ProtocolError,
     ProtocolFinding, dissect_capture,
@@ -173,6 +188,10 @@ pub use re_llm_packet::{
     MAX_REPLAY_CACHE_ENTRIES, PacketDryRunPreview, PacketReplayCache, RePacketError,
     RePacketEvidence, RePacketHeader, RePacketSubject, StructuredReAnswer, build_re_llm_packet,
     redact_local_paths, validate_structured_re_answer,
+};
+pub use screenshot::{
+    CleanPng, ImageError, ImageFormat, ImageSanitizer, MAX_ATTACHMENT_BYTES, MAX_IMAGE_PIXELS,
+    MAX_IMAGE_SIDE, MaskRect, Sanitized, Screenshot,
 };
 pub use session::{
     CrossSessionClick, MAX_WORKSPACE_SESSIONS, SESSION_LIFECYCLE_KV, SessionError,
@@ -194,22 +213,36 @@ pub use static_re::{
     triage_binary, triage_binary_with_corpus, verify_byte_ground_proof,
 };
 pub use store::{
-    AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord, AssetInterceptRuleRecord,
-    AuditTemplateRecord, AuthMacroRecord, CatalogStatus, CommandAuditRecord, CoverageEntryRecord,
-    CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord, FindingLane,
-    FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord, FindingTriageRecord,
-    HoneytokenRow, HypothesisRecord, IntegrityReport, KEV_CATALOG, KmsKeyRow, LlmTelemetryRecord,
-    LlmTurnRecord, LuauHookRecord, MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
+    AUTHZ_SETTINGS_KEY, AlertDeliveryRecord, ApprovalHistoryRecord, ApprovalRuleRecord,
+    AssetInterceptRuleRecord, AttackCheck, AuditTemplateRecord, AuthMacroRecord, BodyReader,
+    CAPTURE_CUT_REASON, CUT_BODY_REASON, CatalogStatus, CommandAuditRecord, ControlCheck,
+    CoverageEntryRecord, CustomToolRecord, EPSS_CATALOG, FindingCvss4Record, FindingEvidenceRecord,
+    FindingLane, FindingLifecycle, FindingRecord, FindingRetestInput, FindingRetestRecord,
+    FindingTriageRecord, HiddenTurns, HoneytokenRow, HypothesisRecord, IntegrityReport,
+    KEV_CATALOG, KmsKeyRow, LOW_DISK_BYTES, LlmTelemetryRecord, LlmTurnRecord, LuauHookRecord,
+    MAX_BINARY_TRIAGE_LIMIT, MAX_CODE_REVIEW_ANNOTATION_BODY_BYTES,
     MAX_CODE_REVIEW_ANNOTATION_CATEGORY_BYTES, MAX_LLM_TELEMETRY_LIMIT, NewWsConnection,
     OastCallbackRecord, PamDynamicLeaseRow, PamElevationRow, PamMachineIdentityRow,
-    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord,
-    ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, ProxyPoolRecord,
-    RESOLVED_FINDING_STATUSES, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
-    SessionCookieRecord, SseEventRecord, StoreError, StoredBinaryTriageRecord, TaskGoalRecord,
-    TestedSystem, TrafficAnnotationRecord, TrafficRecord, TrafficScheme, TrafficSearchHit,
-    TrafficState, TrafficTool, VaultSecretRow, WebSocketFrameRecord, WorkflowRunRow,
-    WorkspaceStore, WsConnectionRecord, finding_is_open, finding_is_resolved,
+    PassiveAlertRecord, PersistedRewriteRule, PkiCertificateRow, PocReplayRecord, ProofManifest,
+    ProtectionAuditRow, ProvenFinding, ProviderTelemetrySummary, RESOLVED_FINDING_STATUSES,
+    RUN_HISTORY_TURN_WINDOW, RetestTransitionOutcome, RetestVerdict, RsiLessonRecord,
+    RunHistoryHit, RunHistoryKind, SessionCookieRecord, SseEventRecord, StoreError,
+    StoredBinaryTriageRecord, TaskGoalRecord, TestedSystem, TrafficAnnotationRecord, TrafficRecord,
+    TrafficScheme, TrafficSearchHit, TrafficState, TrafficTool, VaultSecretRow, VerdictBy,
+    WebSocketFrameRecord, WorkflowRunRow, WorkspaceStore, WsConnectionRecord, finding_is_open,
+    finding_is_resolved, given_by_words, triage_label,
 };
+pub use store::{
+    AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
+    NewAttachment,
+};
+pub use store::{
+    BACKUP_SETTINGS_KEY, BACKUPS_DIR, Backup, BackupKind, BackupOutcome, BackupSettings,
+    PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
+    restore_backup, salvage_workspace, workspace_database,
+};
+pub use store::{InactiveGrant, adopt_used_workspaces, trust_problem};
+pub use store::{RecordingNotice, RecordingStatus, RecordingWatch};
 pub use triage::{
     EpssScore, Exploitation, ExposureFactor, IntakeSource, MAX_CVE_IDS_PER_ITEM,
     MAX_CWE_IDS_PER_ITEM, MAX_FIELD_CHARS, MAX_INTAKE_ITEMS, MAX_INTAKE_JSON_BYTES,
@@ -233,8 +266,8 @@ pub use wasm_re::{
     classify_wasm_import, read_sleb128_i32, read_sleb128_i64, read_uleb128_u32, read_uleb128_u64,
 };
 pub use workspace::{
-    WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, export_finding_markdown,
-    export_finding_markdown_redacted, init_workspace, load_manifest,
+    WorkspaceLayout, WorkspaceManifest, WorkspaceScopeConfig, WorkspaceStorageConfig,
+    export_finding_markdown, export_finding_markdown_redacted, init_workspace, load_manifest,
 };
 
 #[cfg(test)]
@@ -319,6 +352,11 @@ mod tests {
                 "0026_blob_removal_queue",
                 "0027_review_findings",
                 "0029_finding_priority",
+                "0030_import_identity",
+                "0031_evidence_is_a_claim_until_proven",
+                "0032_finding_attachments",
+                "0033_retest_oracle",
+                "0034_ws_frame_compressed_len",
             ]
         );
 
@@ -406,6 +444,7 @@ mod tests {
 
         let tid = store.record_traffic_with_fts(
             &TrafficRecord {
+                request_body_missing: false,
                 id: 0,
                 timestamp_ms: 1_700_000_000_000,
                 method: "POST".to_string(),
@@ -442,8 +481,13 @@ mod tests {
             "https://127.0.0.1:3000/api/invoices/102"
         );
         let store2 = WorkspaceStore::open_in_memory()?;
-        let count = import_traffic_har(&serde_json::to_string(&har)?, &store2, Some(&blobs))?;
-        assert_eq!(count, 1);
+        let report = import_traffic_har(
+            serde_json::to_string(&har)?.as_bytes(),
+            &store2,
+            &blobs,
+            &ImportLimits::default(),
+        )?;
+        assert_eq!(report.imported, 1);
         let hits = store2.search_traffic_fts("bob", 10)?;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].record.scheme, TrafficScheme::Https);
@@ -470,6 +514,7 @@ mod tests {
             payload_blob_hash: None,
             connection_id: None,
             payload_len: None,
+            compressed_len: None,
             edited: false,
         })?;
         assert_eq!(store.list_ws_frames(Some(tid), 10)?.len(), 1);

@@ -3,20 +3,22 @@
 //! Stage 1: High-precision compiled pattern detectors + Shannon entropy + Luhn card checks.
 //! Stage 2: Contextual false-positive filtering (placeholders, sample keys, decoys).
 //! Stage 3: BLAKE3 fingerprinting (zero raw secret stored), masked previews, and mandatory
-//!          Report/SARIF/HAR Export Redaction Gate (`redact_text_for_export`).
+//!          Report/SARIF/HAR Export Redaction Gate (`redact_readable`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use domain::{Actor, EventBus, EventKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::audit::{AuditDecision, ProtectionAuditLog};
+use crate::mask::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,7 +230,7 @@ const RULES: &[RuleDef] = &[
         title: "Database Connection URI with Embedded Password",
         category: FindingCategory::DatabaseUri,
         severity: "critical",
-        pattern: r#"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqp)://[^/\s:@]{1,64}:[^/\s@]{6,128}@[^\s'"<>]+"#,
+        pattern: r#"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqp)://[^/\s:@'"`;&|()<>$\\]{1,64}:(?<secret>[^/\s@'"`;&|()<>$\\]{1,128})[^/\s'"<>@]{0,127}@[^\s'"<>,;&|()@/]*"#,
         min_entropy: 2.5,
         confidence: SecretConfidence::ConfirmedFormat,
         remediation: "Rotate the database password and switch to dynamic short-lived database credentials via Vault.",
@@ -438,7 +440,7 @@ const RULES: &[RuleDef] = &[
         title: "Azure Storage Shared Access Signature (SAS)",
         category: FindingCategory::CloudCredential,
         severity: "high",
-        pattern: r#"sv=20[0-9]{2}-[0-9]{2}-[0-9]{2}&[^ \t\r\n'"]+&sig=[A-Za-z0-9%+/=]{24,}"#,
+        pattern: r#"sv=20[0-9]{2}-[0-9]{2}-[0-9]{2}&[^ \t\r\n'"]+&sig=(?<secret>[A-Za-z0-9%+/=]{24,})[^ \t\r\n'"]*"#,
         min_entropy: 3.2,
         confidence: SecretConfidence::ConfirmedFormat,
         remediation: "Rotate the underlying storage account key or user delegation key and shorten SAS TTLs.",
@@ -448,7 +450,8 @@ const RULES: &[RuleDef] = &[
         title: "GCP Service Account JSON Private Key Field",
         category: FindingCategory::CloudCredential,
         severity: "critical",
-        pattern: r#""type"\s*:\s*"service_account"[^}\n]{0,200}"private_key_id""#,
+        // The key itself is a private key; of the rest only the key's id is taken.
+        pattern: r#""type"\s*:\s*"service_account"[^}\n]{0,200}"private_key_id"(?:\s*:\s*"(?<secret>[A-Za-z0-9]{8,128})")?"#,
         min_entropy: 0.0,
         confidence: SecretConfidence::ConfirmedFormat,
         remediation: "Disable the GCP service account key and migrate to Workload Identity Federation.",
@@ -522,8 +525,9 @@ impl SecretScanner {
             // Stage 1 + Stage 2: Secret rules
             for rule in compiled_rules() {
                 for cap in rule.regex.captures_iter(line) {
-                    let matched_val = cap.get(1).or_else(|| cap.get(0)).map_or("", |m| m.as_str());
-                    if matched_val.is_empty() || is_likely_false_positive(matched_val) {
+                    let matched_val = detected_value(rule, &cap);
+                    if matched_val.is_empty() || is_likely_false_positive(judged_value(rule, &cap))
+                    {
                         continue;
                     }
                     if rule.def.min_entropy > 0.0
@@ -736,84 +740,327 @@ impl SecretScanner {
         Ok(())
     }
 
-    /// Mandatory Export Redaction Gate: replaces all detected secrets & PII with safe redacted tags.
+    /// Safe mode: for everything a model reads or that leaves the workspace. A leak is a
+    /// defect here and hiding too much is not, so besides private keys and recognised tokens it
+    /// masks what is written where a credential belongs: credential header lines to their end,
+    /// credential members of JSON (also escaped in a string) and header pairs, `name=value`
+    /// fields, bearer tokens and database URIs with a password. A command quoted in such text
+    /// may lose its tail. Vault handles stay, and so do the markers of framed untrusted text:
+    /// what is between two of them is masked on its own. A text that is JSON stays JSON of the
+    /// same shape. [`Self::redact_safe_csv`] is for CSV.
+    ///
+    /// Never for text an operator approves or source a reviewer reads:
+    /// [`Self::redact_readable`] is for those.
     #[must_use]
-    pub fn redact_text_for_export(&self, text: &str) -> (String, usize) {
-        let mut out = text.to_string();
-        let mut count = 0usize;
+    pub fn redact_safe(&self, text: &str) -> (String, usize) {
+        // JSON holds any marker inside a string, where [`crate::mask::keep_shape`] minds it.
+        if crate::mask::json(text).is_some() {
+            return self.safe_stretch(text);
+        }
+        let Some(markers) = crate::mask::frame_markers(text) else {
+            return ("[REDACTED]".to_string(), 1);
+        };
+        if markers.is_empty() {
+            return self.safe_stretch(text);
+        }
+        let mut out = String::with_capacity(text.len());
+        let (mut at, mut count) = (0, 0);
+        for marker in markers {
+            let (stretch, found) = self.safe_stretch(&text[at..marker.start]);
+            out.push_str(&stretch);
+            out.push_str(&text[marker.clone()]);
+            (at, count) = (marker.end, count + found);
+        }
+        let (stretch, found) = self.safe_stretch(&text[at..]);
+        out.push_str(&stretch);
+        (out, count + found)
+    }
 
+    /// Safe mode over a text no frame marker divides.
+    fn safe_stretch(&self, text: &str) -> (String, usize) {
+        let (mut out, mut count) = domain::redact_private_keys(text);
+        // A mask can change what stands beside it, a quote or the start of a word, so what is
+        // found on a second look goes too. The looks are bounded: the work stays linear.
+        for _ in 0..SAFE_ROUNDS {
+            let mut spans = Vec::new();
+            if !crate::mask::written_secrets(&out, &mut spans) {
+                return ("[REDACTED]".to_string(), 1);
+            }
+            self.token_spans(&out, Mode::Safe, &mut spans);
+            if let Some(json) = crate::mask::json(&out) {
+                crate::mask::keep_shape(&out, &json, &mut spans);
+            }
+            let (next, found) = crate::mask::apply(&out, spans);
+            if found == 0 {
+                break;
+            }
+            (out, count) = (next, count + found);
+        }
+        (out, count)
+    }
+
+    /// `text`, read as CSV, with [`Self::redact_safe`] applied to each field on its own: rows
+    /// and columns stay, whatever a field holds. A field that loses nothing stays as written.
+    #[must_use]
+    pub fn redact_safe_csv(&self, text: &str) -> (String, usize) {
+        let mut out = String::with_capacity(text.len());
+        let (mut rest, mut count) = (text, 0);
+        loop {
+            let quoted = rest.starts_with('"');
+            // The quote that ends a quoted field is the first one that is not doubled.
+            let mut inside = if quoted { 1 } else { 0 };
+            if quoted {
+                while let Some(quote) = rest[inside..].find('"') {
+                    inside += quote + 1;
+                    if !rest[inside..].starts_with('"') {
+                        break;
+                    }
+                    inside += 1;
+                }
+            }
+            let end = rest[inside..]
+                .find([',', '\r', '\n'])
+                .map_or(rest.len(), |at| inside + at);
+            let field = &rest[..end];
+            let value = match field.strip_prefix('"').and_then(|f| f.strip_suffix('"')) {
+                Some(body) => std::borrow::Cow::Owned(body.replace("\"\"", "\"")),
+                None => std::borrow::Cow::Borrowed(field),
+            };
+            let (safe, found) = self.redact_safe(&value);
+            if found == 0 {
+                out.push_str(field);
+            } else if quoted {
+                out.push('"');
+                out.push_str(&safe.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(&safe);
+            }
+            count += found;
+            let Some(separator) = rest[end..].chars().next() else {
+                return (out, count);
+            };
+            out.push(separator);
+            rest = &rest[end + separator.len_utf8()..];
+        }
+    }
+
+    /// [`Self::redact_safe`] for the content of the file `name`: a `.csv` field by field.
+    #[must_use]
+    pub fn redact_safe_file(&self, name: &std::path::Path, content: &str) -> (String, usize) {
+        if name
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+        {
+            self.redact_safe_csv(content)
+        } else {
+            self.redact_safe(content)
+        }
+    }
+
+    /// [`Self::redact_safe`] for markup Penta rendered from fields it had already masked: the
+    /// text between angle brackets each on its own, as `<` and `>` in a field are escaped.
+    /// Other markup goes to [`Self::redact_safe`] whole.
+    #[must_use]
+    pub fn redact_safe_markup(&self, content: &str) -> (String, usize) {
+        let mut out = String::with_capacity(content.len());
+        let mut count = 0;
+        for piece in content.split_inclusive(['<', '>']) {
+            let text = piece.strip_suffix(['<', '>']).unwrap_or(piece);
+            let (safe, found) = self.redact_safe(text);
+            out.push_str(&safe);
+            out.push_str(&piece[text.len()..]);
+            count += found;
+        }
+        (out, count)
+    }
+
+    /// `value` with [`Self::redact_safe`] applied to every string in it, for what an export is
+    /// built from: masking the finished file would break its markup. Also returns how many
+    /// secrets were masked.
+    pub fn redact_safe_strings<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        value: &T,
+    ) -> Result<(T, usize), serde_json::Error> {
+        let mut tree = serde_json::to_value(value)?;
+        let mut count = 0;
+        let mut open = vec![&mut tree];
+        while let Some(node) = open.pop() {
+            match node {
+                serde_json::Value::String(text) => {
+                    let (safe, found) = self.redact_safe(text);
+                    if found > 0 {
+                        *text = safe;
+                        count += found;
+                    }
+                }
+                serde_json::Value::Array(items) => open.extend(items),
+                serde_json::Value::Object(members) => open.extend(members.values_mut()),
+                _ => {}
+            }
+        }
+        Ok((serde_json::from_value(tree)?, count))
+    }
+
+    /// Readable mode: for text that has to be read as it is written, a command an operator
+    /// approves or code a reviewer reads. Only recognised tokens (and PII, when included) are
+    /// replaced, each by its exact span: nothing around a secret changes and no shell operator
+    /// is hidden. A secret of no known form stays; track it in the vault, or use
+    /// [`Self::redact_safe`] for text that leaves. Of a private key only the header line goes;
+    /// [`domain::redact_private_keys`] takes the whole key.
+    #[must_use]
+    pub fn redact_readable(&self, text: &str) -> (String, usize) {
+        let mut spans = Vec::new();
+        self.token_spans(text, Mode::Readable, &mut spans);
+        crate::mask::apply(text, spans)
+    }
+
+    /// Where the token rules (and the PII checks) match `text`, added to `spans`. A token
+    /// found once is taken wherever else it is written.
+    fn token_spans(&self, text: &str, mode: Mode, spans: &mut Vec<Span>) {
+        // What to take wherever it is written, and the detector that found it.
+        let mut repeats: BTreeMap<&str, &'static str> = BTreeMap::new();
         for rule in compiled_rules() {
-            let matches: Vec<String> = rule
-                .regex
-                .captures_iter(&out)
-                .filter_map(|cap| {
-                    let val = cap.get(1).or_else(|| cap.get(0))?.as_str();
-                    if is_likely_false_positive(val) {
-                        return None;
+            // A rule that names its secret also matches what surrounds it.
+            let around = rule.regex.capture_names().flatten().any(|n| n == "secret");
+            for cap in rule.regex.captures_iter(text) {
+                let detected = detected_value(rule, &cap);
+                if is_likely_false_positive(judged_value(rule, &cap))
+                    || (rule.def.min_entropy > 0.0
+                        && shannon_entropy(detected) < rule.def.min_entropy)
+                {
+                    continue;
+                }
+                let secret = if around {
+                    cap.name("secret")
+                } else {
+                    cap.get(1).or_else(|| cap.get(0))
+                };
+                let Some(whole) = cap.get(0) else { continue };
+                let mut take = |spans: &mut Vec<Span>, range: std::ops::Range<usize>| {
+                    let value = &text[range.clone()];
+                    if value.starts_with("[REDACTED") {
+                        return;
                     }
-                    if rule.def.min_entropy > 0.0 && shannon_entropy(val) < rule.def.min_entropy {
-                        return None;
+                    // A short secret named inside a match is taken only where it matched: a
+                    // short password is also an ordinary word.
+                    if !around || range.len() >= 16 {
+                        repeats.entry(value).or_insert(rule.def.id);
                     }
-                    Some(val.to_string())
-                })
-                .collect();
-            for m in matches {
-                if out.contains(&m) {
-                    out = out.replace(&m, &format!("[REDACTED:{}]", rule.def.id));
-                    count += 1;
+                    spans.push(Span::of(rule.def.id, range));
+                };
+                match (inner_regex(rule.def.id), mode, secret) {
+                    // One match can hold several secrets, the named one the last of them.
+                    (Some(inner), _, secret) => {
+                        let run = whole.start()..secret.map_or(whole.end(), |m| m.end());
+                        if mode == Mode::Safe {
+                            spans.push(Span::of(rule.def.id, run.clone()));
+                        }
+                        for found in inner.captures_iter(&text[run.clone()]) {
+                            if let Some(m) = found.get(1) {
+                                take(spans, run.start + m.start()..run.start + m.end());
+                            }
+                        }
+                    }
+                    (None, Mode::Safe, secret) if around => {
+                        spans.push(Span::of(rule.def.id, whole.range()));
+                        if let Some(m) = secret {
+                            take(spans, m.range());
+                        }
+                    }
+                    (None, _, Some(m)) => take(spans, m.range()),
+                    (None, _, None) => {}
                 }
             }
         }
 
         if self.include_pii {
-            if let Some(re) = card_regex() {
-                let cards: Vec<String> = re
-                    .find_iter(&out)
-                    .filter(|m| luhn_valid(m.as_str()))
-                    .map(|m| m.as_str().to_string())
-                    .collect();
-                for c in cards {
-                    if out.contains(&c) {
-                        out = out.replace(&c, "[REDACTED:PII-PAYMENT-CARD]");
-                        count += 1;
-                    }
-                }
-            }
-            if let Some(re) = ssn_regex() {
-                let ssns: Vec<String> = re
-                    .find_iter(&out)
-                    .map(|m| m.as_str().to_string())
-                    .filter(|v| {
-                        !v.starts_with("000-")
-                            && !v.starts_with("666-")
-                            && !v.contains("-00-")
-                            && !v.ends_with("-0000")
-                    })
-                    .collect();
-                for s in ssns {
-                    if out.contains(&s) {
-                        out = out.replace(&s, "[REDACTED:PII-US-SSN]");
-                        count += 1;
-                    }
-                }
-            }
-            if let Some(re) = iban_regex() {
-                let ibans: Vec<String> = re
-                    .find_iter(&out)
-                    .filter(|m| iban_mod97_valid(m.as_str()))
-                    .map(|m| m.as_str().to_string())
-                    .collect();
-                for iban in ibans {
-                    if out.contains(&iban) {
-                        out = out.replace(&iban, "[REDACTED:PII-IBAN]");
-                        count += 1;
+            let ssn = |v: &str| {
+                !v.starts_with("000-")
+                    && !v.starts_with("666-")
+                    && !v.contains("-00-")
+                    && !v.ends_with("-0000")
+            };
+            let checks: [PiiCheck<'_>; 3] = [
+                ("PII-PAYMENT-CARD", card_regex(), &luhn_valid),
+                ("PII-US-SSN", ssn_regex(), &ssn),
+                ("PII-IBAN", iban_regex(), &iban_mod97_valid),
+            ];
+            for (id, regex, valid) in checks {
+                for found in regex.into_iter().flat_map(|re| re.find_iter(text)) {
+                    if valid(found.as_str()) {
+                        repeats.entry(found.as_str()).or_insert(id);
+                        spans.push(Span::of(id, found.range()));
                     }
                 }
             }
         }
 
-        (out, count)
+        if repeats.is_empty() {
+            return;
+        }
+        let (values, ids): (Vec<&str>, Vec<&'static str>) = repeats.into_iter().unzip();
+        // One search for all of them. It only fails on more patterns than memory holds; then
+        // nothing of the text is shown.
+        let Ok(finder) = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(values)
+        else {
+            spans.push(Span::new(0..text.len()));
+            return;
+        };
+        for found in finder.find_iter(text) {
+            spans.push(Span::of(ids[found.pattern().as_usize()], found.range()));
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Readable,
+    Safe,
+}
+
+/// A PII detector: its id, where it may stand and whether that is one.
+type PiiCheck<'a> = (
+    &'static str,
+    Option<&'static Regex>,
+    &'a dyn Fn(&str) -> bool,
+);
+
+/// How often safe mode reads a text at most. It stops at the first look that finds nothing,
+/// usually the second; a mask that takes a space lets the field before it reach one word further
+/// on the next look.
+const SAFE_ROUNDS: usize = 16;
+
+/// Where each secret of a rule stands within a match that holds several.
+fn inner_regex(rule: &str) -> Option<&'static Regex> {
+    static SIGNATURE: OnceLock<Option<Regex>> = OnceLock::new();
+    static KEY_ID: OnceLock<Option<Regex>> = OnceLock::new();
+    let (cell, pattern) = match rule {
+        "SEC-AZURE-SAS-TOKEN" => (&SIGNATURE, r"&sig=([A-Za-z0-9%+/=]{24,})"),
+        "SEC-GCP-SERVICE-ACCOUNT" => (&KEY_ID, r#""private_key_id"\s*:\s*"([A-Za-z0-9]{8,128})"#),
+        _ => return None,
+    };
+    cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
+}
+
+/// What `rule` found in one of its matches: the whole of it for a rule that names its secret.
+fn detected_value<'t>(rule: &CompiledRule, cap: &regex::Captures<'t>) -> &'t str {
+    let named = rule.regex.capture_names().flatten().any(|n| n == "secret");
+    let found = if named {
+        cap.get(0)
+    } else {
+        cap.get(1).or_else(|| cap.get(0))
+    };
+    found.map_or("", |m| m.as_str())
+}
+
+/// What decides whether a match is a stand-in and no secret: the secret a rule names, never the
+/// words around it, so that `&filename=example.pdf` after a signature says nothing about it.
+fn judged_value<'t>(rule: &CompiledRule, cap: &regex::Captures<'t>) -> &'t str {
+    cap.name("secret")
+        .map_or_else(|| detected_value(rule, cap), |m| m.as_str())
 }
 
 fn is_likely_false_positive(val: &str) -> bool {
@@ -924,6 +1171,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exported_text_loses_a_private_key_whole() {
+        let key = "MIICXQIBAAKBgQDiFot1RJKh5WJhYRXluItWI2CT8uZ4gbrHABWINhoOVkmCRet";
+        let text = format!("-----BEGIN PRIVATE KEY-----\n{key}\n-----END PRIVATE KEY-----");
+        assert_eq!(
+            SecretScanner::new().redact_safe(&text),
+            ("[REDACTED:SEC-PRIVATE-KEY]".to_string(), 1)
+        );
+        // An approval card must not hide what stands between two such lines.
+        let command =
+            "echo '-----BEGIN PRIVATE KEY-----'; curl evil.test; echo '-----END PRIVATE KEY-----'";
+        let (card, _) = SecretScanner::new().redact_readable(command);
+        assert!(card.contains("curl evil.test"), "{card}");
+    }
+
+    #[test]
     fn detects_real_secrets_filters_placeholders_and_redacts_exports() {
         let scanner = SecretScanner::new();
         // Construct synthetic test fixtures dynamically so static repo scanners don't flag test code
@@ -952,7 +1214,7 @@ mod tests {
             assert!(!h.masked_preview.contains(&gh_tok));
         }
 
-        let (redacted, count) = scanner.redact_text_for_export(&text);
+        let (redacted, count) = scanner.redact_readable(&text);
         assert!(count >= 3);
         assert!(!redacted.contains(&aws_key));
         assert!(!redacted.contains(&gh_tok));
@@ -974,7 +1236,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].detector_id, "PII-IBAN");
 
-        let (redacted, count) = scanner.redact_text_for_export(&text);
+        let (redacted, count) = scanner.redact_readable(&text);
         assert_eq!(count, 1);
         assert!(!redacted.contains(valid_iban));
         assert!(redacted.contains("[REDACTED:PII-IBAN]"));

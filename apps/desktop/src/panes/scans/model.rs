@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use domain::HeaderList;
-use proxy::active::{ActiveAuditConfig, AuditIssue, AuditRequest, CheckId};
+use proxy::active::{ActiveAuditConfig, AuditIssue, AuditRequest, CheckId, InsertionKind};
 use proxy::api_audit::ApiAuditSeverity;
 use proxy::api_scan::{EndpointFinding, requests_from_spec};
 use proxy::audit_config::AuditStrategy;
@@ -12,6 +12,7 @@ use proxy::crawler::{CrawlConfig, CrawlReport};
 use proxy::desync::DesyncOptions;
 use proxy::discovery::DiscoveredPath;
 use proxy::param_miner::{DiscoveredParam, ParamLocation, ParamMinerConfig};
+use proxy::scan_report::{Untested, UntestedReason};
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 
@@ -48,14 +49,14 @@ impl ScanKind {
     pub const fn label(self) -> &'static str {
         match self {
             ScanKind::Crawl => "Crawl",
-            ScanKind::CrawlAndAudit => "Crawl + Audit",
-            ScanKind::Audit => "Active Audit",
-            ScanKind::Discovery => "Content Discovery",
-            ScanKind::Api => "API Schema Scan",
-            ScanKind::Desync => "HTTP Desync",
-            ScanKind::BrowserCrawl => "Browser Crawl",
-            ScanKind::BrowserCrawlAndAudit => "Browser Crawl + Audit",
-            ScanKind::ParamDiscovery => "Param Discovery",
+            ScanKind::CrawlAndAudit => "Crawl and audit",
+            ScanKind::Audit => "Active audit",
+            ScanKind::Discovery => "Content discovery",
+            ScanKind::Api => "API schema scan",
+            ScanKind::Desync => "HTTP desync",
+            ScanKind::BrowserCrawl => "Browser crawl",
+            ScanKind::BrowserCrawlAndAudit => "Browser crawl and audit",
+            ScanKind::ParamDiscovery => "Parameter discovery",
             ScanKind::Passive => "Passive scan",
         }
     }
@@ -271,6 +272,8 @@ pub enum ScanState {
     Auditing,
     Paused,
     Finished,
+    /// It ran out of budget, or an input it meant to test was not sent or got no answer.
+    Incomplete,
     Stopped,
     Failed,
 }
@@ -283,6 +286,7 @@ impl ScanState {
             ScanState::Auditing => "Auditing",
             ScanState::Paused => "Paused",
             ScanState::Finished => "Finished",
+            ScanState::Incomplete => "Incomplete",
             ScanState::Stopped => "Stopped",
             ScanState::Failed => "Failed",
         }
@@ -323,6 +327,9 @@ pub struct ScanTaskSummary {
     pub requests_sent: usize,
     pub current_url: Option<String>,
     pub issue_counts: BTreeMap<String, usize>,
+    /// Inputs (requests, for parameter mining) that were not tested, whatever the reason.
+    #[serde(default)]
+    pub untested: usize,
     pub error: Option<String>,
 }
 
@@ -347,6 +354,7 @@ pub struct ScanTaskDetail {
     pub endpoint_findings: Vec<EndpointFinding>,
     pub browser: Option<BrowserCrawlReport>,
     pub params: Vec<DiscoveredParam>,
+    pub untested: Untested,
 }
 
 /// Live events pushed from the scan orchestrator to the UI via `Proxy<App>`.
@@ -371,7 +379,7 @@ impl TaskFilter {
         match self {
             TaskFilter::All => "All",
             TaskFilter::Running => "Running",
-            TaskFilter::Done => "Done",
+            TaskFilter::Done => "Finished",
         }
     }
 }
@@ -404,7 +412,7 @@ pub fn now_ms() -> i64 {
 pub fn state_tone(state: ScanState) -> Tone {
     match state {
         ScanState::Crawling | ScanState::Discovering | ScanState::Auditing => Tone::Neutral,
-        ScanState::Paused => Tone::Warning,
+        ScanState::Paused | ScanState::Incomplete => Tone::Warning,
         ScanState::Finished => Tone::Success,
         ScanState::Stopped => Tone::Neutral,
         ScanState::Failed => Tone::Danger,
@@ -536,7 +544,9 @@ pub fn strategy_help(strategy: AuditStrategy) -> &'static str {
     match strategy {
         AuditStrategy::Fast => "Fewest probes per input, skips time-delay checks.",
         AuditStrategy::Balanced => "Default coverage including time-delay checks.",
-        AuditStrategy::Thorough => "Every input, every crawled URL, and deeper probe payloads.",
+        AuditStrategy::Thorough => {
+            "Up to 256 inputs a request, 12 tries each per route, every crawled URL, and deeper probes."
+        }
     }
 }
 
@@ -546,6 +556,54 @@ pub fn format_param_location(loc: ParamLocation) -> &'static str {
         ParamLocation::Header => "header",
         ParamLocation::Form => "form",
         ParamLocation::Json => "json",
+    }
+}
+
+pub const fn untested_label(reason: UntestedReason) -> &'static str {
+    match reason {
+        UntestedReason::NoAnswer => "No answer",
+        UntestedReason::BudgetSpent => "Request budget spent",
+        UntestedReason::Stopped => "Scan ended first",
+        UntestedReason::NotSent => "Not sent: outside the scope or refused",
+        UntestedReason::OverRequestLimit => "Over the limit of inputs per request",
+        UntestedReason::Repeated => "Repeated on this route",
+        UntestedReason::RarelyUseful => "Usually not worth testing",
+    }
+}
+
+pub const fn insertion_kind_label(kind: InsertionKind) -> &'static str {
+    match kind {
+        InsertionKind::Query => "Query",
+        InsertionKind::Form => "Form",
+        InsertionKind::Json => "JSON",
+        InsertionKind::Xml => "XML",
+        InsertionKind::Cookie => "Cookie",
+        InsertionKind::Header => "Header",
+        InsertionKind::PathSegment => "Path",
+    }
+}
+
+/// What a scan that just ended tells in a toast: how much it did not test.
+pub fn ending_toast(task: &ScanTaskSummary) -> Option<(Tone, String)> {
+    let n = task.untested;
+    let noun = match (task.kind, n) {
+        (_, 0) => return None,
+        (ScanKind::ParamDiscovery, 1) => "request",
+        (ScanKind::ParamDiscovery, _) => "requests",
+        (_, 1) => "input",
+        (_, _) => "inputs",
+    };
+    match task.state {
+        ScanState::Incomplete => {
+            Some((Tone::Warning, format!("Incomplete: {n} {noun} not tested")))
+        }
+        ScanState::Finished => Some((Tone::Success, format!("Finished: {n} {noun} skipped"))),
+        ScanState::Crawling
+        | ScanState::Discovering
+        | ScanState::Auditing
+        | ScanState::Paused
+        | ScanState::Stopped
+        | ScanState::Failed => None,
     }
 }
 

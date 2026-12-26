@@ -6,7 +6,9 @@
 //! cannot drift apart. Every call passes one authorize step before its handler runs: target
 //! scope, the passive-only lock, the risk of the action and the workspace's approval rules give
 //! one decision. A server has no operator at hand, so a call that needs approval is refused
-//! unless a stored approval rule allows it; a caller cannot approve itself through an argument.
+//! unless a stored approval rule allows it or the person who started the server granted its
+//! host; a request that deletes data needs its own grant, which no rule stands in for. A caller
+//! cannot approve itself through an argument.
 //! A refusal is a normal tool result with `isError: true` and the reason. Every decision is
 //! written to the approval audit trail.
 
@@ -14,31 +16,31 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use domain::code_review::MAX_REPO_LIST_FILES;
 use domain::{
     BlobStore, ConfinedRepo, FindingEvidenceRecord, FindingRecord, HeaderList, TrafficRecord,
-    TrafficScheme, WorkspaceStore, compute_finding_fingerprint, validate_confined_relative_path,
+    TrafficScheme, WorkspaceStore, compute_finding_fingerprint, compute_source_fingerprint,
+    validate_confined_relative_path,
 };
 use policy::{
-    ActionRisk, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, PolicyDecision, ScopePolicy,
-    StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output, generate_run_nonce,
+    ActionRisk, AgentGrants, ApprovalMatchKind, ApprovalRule, ApprovalRuleAction, Effect,
+    PolicyDecision, ScopePolicy, StreamedOutcome, evaluate_tool_call_rules, frame_untrusted_output,
+    generate_run_nonce, request_doubt, request_effect, rule_grants_write, tool_rule_note,
 };
+use proxy::active::parameter_fingerprint;
+use proxy::api_map::API_MAP_TOOL;
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
-use tokio::sync::watch;
 
 use super::{scrub_mcp_export_value, scrub_sensitive_text};
-use crate::manifest::PluginManifest;
-use crate::runner::{
-    DockerClient, ParamValue, RunDirs, RunLimits, build_tier2_run_argv, container_name_for,
-    plan_host_action, render_and_gate_action_args, resolve_plugin_env, run_host_plan,
-    run_tier2_job,
-};
+use crate::actions::{ActionRequest, action_risk, load_installed, run_action_schema, start_action};
+use crate::runner::DockerClient;
 
 /// A boxed future of one tool call; `Err` is a refusal or failure the caller can read.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>;
@@ -61,11 +63,10 @@ const MAX_GREP_SCAN_BYTES: u64 = 32 * 1024 * 1024;
 const GREP_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const MAX_REDIRECT_FOLLOW: usize = 5;
 const MAX_TITLE_CHARS: usize = 200;
+const MAX_PARAMETER_CHARS: usize = 200;
 const MAX_SUMMARY_CHARS: usize = 4_000;
 const MAX_COUNTEREVIDENCE_CHARS: usize = 2_000;
 const MAX_EVIDENCE_ITEMS: usize = 20;
-const PLUGIN_RUN_TIMEOUT_SECS: u64 = 120;
-const PLUGIN_RUN_OUTPUT_BYTES: usize = 256 * 1024;
 const AUDIT_SUMMARY_CHARS: usize = 300;
 const AUDIT_ACTOR: &str = "mcp";
 
@@ -112,6 +113,8 @@ pub struct McpWriteContext<'a> {
     /// The recording proxy, handed to plugins that must send their traffic through it.
     pub proxy_url: Option<String>,
     pub verifier: Option<&'a dyn PocVerifier>,
+    /// The hosts the person who started the server allowed it to change or delete data on.
+    pub grants: AgentGrants,
     /// The docker client for tier 2 plugins; `None` prepares the user's `docker` on demand.
     pub docker: Option<DockerClient>,
 }
@@ -131,6 +134,10 @@ struct Intent {
     risk: ActionRisk,
     /// The network target, when the call sends a request.
     url: Option<String>,
+    /// What that request can do there; [`Effect::Read`] when none is sent.
+    effect: Effect,
+    /// Why the body could not be read, when it could not.
+    doubt: Option<String>,
     /// Short description used for approval rules and the audit trail.
     subject: String,
 }
@@ -180,7 +187,7 @@ static WRITE_TOOLS: &[WriteTool] = &[
         name: "run_plugin_action",
         description: "Run one action of a plugin installed in this workspace inside its sandbox. \
                       Targets are scope-checked and the run needs an approval rule.",
-        schema: run_plugin_action_schema,
+        schema: run_action_schema,
         mutating: true,
         needs_verifier: false,
         intent: run_plugin_action_intent,
@@ -218,8 +225,12 @@ static WRITE_TOOLS: &[WriteTool] = &[
     WriteTool {
         name: "record_finding",
         description: "Record a finding as a candidate with its evidence (History IDs or \
-                      file:line) and what would show it is a false positive. A finding is never \
-                      confirmed by this tool.",
+                      file:line) and what would show it is a false positive. A finding is one \
+                      weakness in one place: report each endpoint, parameter or source line on \
+                      its own. The first evidence item says where it is, so cite the vulnerable \
+                      request first. When that place already has a finding of the same CWE, \
+                      your evidence joins it and the reply gives its title and place. A finding \
+                      is never confirmed by this tool.",
         schema: record_finding_schema,
         mutating: true,
         needs_verifier: false,
@@ -231,7 +242,8 @@ static WRITE_TOOLS: &[WriteTool] = &[
         description: "Submit a finding to the workspace's proof gate. The gate checks the cited \
                       evidence, then sends the attack request, a control request and a replay of \
                       the attack, and stores the finding as verified (L3) or dismissed with the \
-                      reason. Severity is computed from the CVSS metrics.",
+                      reason. An XSS (CWE-79, CWE-80, CWE-83, CWE-87) is verified only with a \
+                      script_executed oracle; another proof leaves it open at L2. Severity is computed from the CVSS metrics.",
         schema: verify_poc_schema,
         mutating: true,
         needs_verifier: true,
@@ -269,19 +281,60 @@ pub fn write_tool_descriptors(ctx: &McpWriteContext<'_>) -> Vec<Value> {
 /// server's own authorize step decides either way; this only drives the prompt.
 #[must_use]
 pub fn is_write_tool(name: &str) -> bool {
-    WRITE_TOOLS.iter().any(|t| {
-        t.mutating
-            && (name == t.name
+    WRITE_TOOLS
+        .iter()
+        .filter(|t| t.mutating)
+        .map(|t| t.name)
+        .chain(["re_rename", "re_comment"])
+        .any(|tool| {
+            name == tool
                 || name
-                    .strip_suffix(t.name)
-                    .is_some_and(|prefix| prefix.ends_with("__")))
-    })
+                    .strip_suffix(tool)
+                    .is_some_and(|prefix| prefix.ends_with("__"))
+        })
+}
+
+/// The authorize step of `re_load` (reads a workspace file) and of `re_rename` and
+/// `re_comment` (write the binary's project file). `Err` is the refusal as a tool result.
+pub(super) fn authorize_re(
+    ctx: &McpWriteContext<'_>,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Result<(), Value> {
+    let arg = |key: &str| {
+        arguments
+            .and_then(|a| a.get(key))
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+            .unwrap_or_default()
+    };
+    let intent = Intent {
+        risk: if name == "re_load" {
+            ActionRisk::Passive
+        } else {
+            ActionRisk::Active
+        },
+        url: None,
+        effect: Effect::Read,
+        doubt: None,
+        subject: match name {
+            "re_load" => format!("re_load {}", truncate_chars(&arg("path"), 120)),
+            _ => format!(
+                "{name} {} at {}",
+                truncate_chars(&arg("handle"), 16),
+                truncate_chars(&arg("address"), 20)
+            ),
+        },
+    };
+    authorize(ctx, name, &intent)
+        .map(drop)
+        .map_err(|reason| text_result(&Value::String(scrub_sensitive_text(&reason)), true))
 }
 
 /// The read-only tools of `penta mcp serve` that live outside this module.
 const WORKSPACE_READ_TOOLS: &[&str] = &[
     "list_assets",
     "query_traffic",
+    API_MAP_TOOL,
     "list_findings",
     "query_binary_re",
     "get_workspace_summary",
@@ -332,7 +385,7 @@ async fn run(ctx: &McpWriteContext<'_>, tool: &WriteTool, args: &Value) -> Resul
         return Err(format!("{}: arguments must be an object", tool.name));
     }
     let intent = (tool.intent)(ctx, args).map_err(|e| format!("{}: {e}", tool.name))?;
-    let policy = authorize(ctx, tool, &intent)?;
+    let policy = authorize(ctx, tool.name, &intent)?;
     (tool.call)(ctx, args, &policy)
         .await
         .map_err(|e| format!("{}: {e}", tool.name))
@@ -354,7 +407,8 @@ const fn risk_label(risk: ActionRisk) -> &'static str {
     }
 }
 
-fn load_rules(store: &WorkspaceStore) -> Result<Vec<ApprovalRule>, String> {
+/// The workspace's saved approval rules. A kind or action that does not read asks.
+pub fn load_approval_rules(store: &WorkspaceStore) -> Result<Vec<ApprovalRule>, String> {
     let rows = store.list_approval_rules().map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
@@ -373,7 +427,7 @@ fn load_rules(store: &WorkspaceStore) -> Result<Vec<ApprovalRule>, String> {
 /// the call is refused. The decision is written to the audit trail before anything runs.
 fn authorize(
     ctx: &McpWriteContext<'_>,
-    tool: &WriteTool,
+    tool: &str,
     intent: &Intent,
 ) -> Result<ScopePolicy, String> {
     authorize_phase(ctx, tool, intent, "")
@@ -383,17 +437,18 @@ fn authorize(
 /// the audit row, while scope and approval rules see the request's own subject.
 fn authorize_phase(
     ctx: &McpWriteContext<'_>,
-    tool: &WriteTool,
+    tool: &str,
     intent: &Intent,
     phase: &str,
 ) -> Result<ScopePolicy, String> {
-    let policy = (ctx.scope)()
-        .map_err(|e| format!("{}: scope policy unavailable ({e}); refused", tool.name))?;
+    let policy =
+        (ctx.scope)().map_err(|e| format!("{tool}: scope policy unavailable ({e}); refused"))?;
     let scope = match &intent.url {
         Some(url) => policy.evaluate_url(url, intent.risk),
         None => policy.evaluate_action_risk(intent.risk, &intent.subject),
     };
-    let mut approval_needed = intent.risk != ActionRisk::Passive;
+    let changes = intent.effect != Effect::Read;
+    let mut approval_needed = intent.risk != ActionRisk::Passive || changes;
     let mut verdict: Result<(), (&'static str, String)> = match scope {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny { reason } => Err(("deny", reason)),
@@ -402,38 +457,80 @@ fn authorize_phase(
             Err(("ask", reason))
         }
     };
+    // A read by method can still delete: the lock refuses that too.
+    if changes && policy.passive_only_lock() && !matches!(verdict, Err(("deny", _))) {
+        verdict = Err((
+            "deny",
+            "passive_only_lock is active: the request changes data".to_string(),
+        ));
+    }
+    let mut gated = policy.with_agent_gate(tool, Arc::from([]), ctx.grants.clone());
     if verdict.is_ok() || matches!(verdict, Err(("ask", _))) {
-        match load_rules(ctx.store) {
+        match load_approval_rules(ctx.store) {
             Err(e) => {
                 verdict = Err((
                     "ask",
                     format!("approval rules could not be read ({e}); refused"),
                 ));
             }
-            Ok(rules) => match evaluate_tool_call_rules(tool.name, &intent.subject, &rules) {
-                Some(m) if m.action == ApprovalRuleAction::Deny => {
-                    verdict = Err(("deny", m.reason));
+            Ok(rules) => {
+                let matched = evaluate_tool_call_rules(tool, &intent.subject, &rules);
+                let url = intent.url.as_deref().unwrap_or_default();
+                // An allow rule lets a request change data only by its method and URL, not by
+                // text quoted in the query.
+                let method = intent.subject.split(' ').next().unwrap_or_default();
+                let ruled = intent.effect == Effect::Read
+                    || intent.url.is_none()
+                    || rule_grants_write(method, url, &rules);
+                let tool_only = tool_rule_note(tool, &rules);
+                gated = policy.with_agent_gate(tool, rules.into(), ctx.grants.clone());
+                let granted = changes && gated.agent_granted(intent.effect, url);
+                match matched {
+                    Some(m) if m.action == ApprovalRuleAction::Deny => {
+                        verdict = Err(("deny", m.reason));
+                    }
+                    _ if granted => verdict = Ok(()),
+                    _ if intent.effect == Effect::Destroy => {
+                        verdict = Err(("ask", ungranted(intent)));
+                    }
+                    Some(m) if m.action == ApprovalRuleAction::Allow && ruled => {
+                        gated.agent_allow(intent.effect, url);
+                        verdict = Ok(());
+                    }
+                    Some(m) if m.action == ApprovalRuleAction::Allow => {
+                        verdict = Err(("ask", format!("{}.{tool_only}", ungranted(intent))));
+                    }
+                    Some(m) => verdict = Err(("ask", m.reason)),
+                    None if approval_needed => {
+                        let why = match verdict {
+                            Err((_, reason)) => reason,
+                            Ok(()) => format!(
+                                "{} action '{}' requires operator approval",
+                                risk_label(intent.risk),
+                                intent.subject
+                            ),
+                        };
+                        let how = if changes {
+                            ungranted(intent)
+                        } else {
+                            "no approval rule allows it and no operator is attached to this server"
+                                .to_string()
+                        };
+                        let off = ctx
+                            .store
+                            .inactive_grants()
+                            .is_ok_and(|g| g.iter().any(|g| g.id.starts_with("rule:")));
+                        let note = if off {
+                            " (this workspace has allow rules that were not given on this \
+                             machine and are off; a person can review them with `penta trust`)"
+                        } else {
+                            ""
+                        };
+                        verdict = Err(("ask", format!("{why}; {how}{note}{tool_only}")));
+                    }
+                    None => {}
                 }
-                Some(m) if m.action == ApprovalRuleAction::Allow => verdict = Ok(()),
-                Some(m) => verdict = Err(("ask", m.reason)),
-                None if approval_needed => {
-                    let why = match verdict {
-                        Err((_, reason)) => reason,
-                        Ok(()) => format!(
-                            "{} action '{}' requires operator approval",
-                            risk_label(intent.risk),
-                            intent.subject
-                        ),
-                    };
-                    verdict = Err((
-                        "ask",
-                        format!(
-                            "{why}; no approval rule allows it and no operator is attached to this server"
-                        ),
-                    ));
-                }
-                None => {}
-            },
+            }
         }
     }
     let decision = match &verdict {
@@ -445,11 +542,10 @@ fn authorize_phase(
     } else {
         format!(" [{phase}]")
     };
-    let summary: String =
-        scrub_sensitive_text(&format!("mcp {}{phase}: {}", tool.name, intent.subject))
-            .chars()
-            .take(AUDIT_SUMMARY_CHARS)
-            .collect();
+    let summary: String = scrub_sensitive_text(&format!("mcp {tool}{phase}: {}", intent.subject))
+        .chars()
+        .take(AUDIT_SUMMARY_CHARS)
+        .collect();
     ctx.store
         .record_approval(
             now_ms(),
@@ -458,10 +554,42 @@ fn authorize_phase(
             decision,
             AUDIT_ACTOR,
         )
-        .map_err(|e| format!("{}: audit trail write failed ({e}); refused", tool.name))?;
+        .map_err(|e| format!("{tool}: audit trail write failed ({e}); refused"))?;
     match verdict {
-        Ok(()) => Ok(policy),
+        Ok(()) => Ok(gated),
         Err((_, reason)) => Err(format!("refused: {reason}")),
+    }
+}
+
+/// Why a request that changes or deletes data is refused here, and how a person allows it.
+fn ungranted(intent: &Intent) -> String {
+    let at = intent
+        .url
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| {
+            let host = u.host_str()?;
+            Some(match u.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            })
+        })
+        .unwrap_or_default();
+    if intent.effect == Effect::Destroy {
+        let what = intent.doubt.as_deref().map_or_else(
+            || "deletes data".to_string(),
+            |doubt| format!("may delete data ({doubt})"),
+        );
+        format!(
+            "the request {what}, and no operator is attached to this server; a person can \
+             start it with `--allow-destroy {at}`. An approval rule does not cover a deletion, and \
+             do not try it another way"
+        )
+    } else {
+        format!(
+            "no approval rule allows it and no operator is attached to this server; a person can \
+             start it with `--allow-write {at}` or save an allow rule"
+        )
     }
 }
 
@@ -637,13 +765,19 @@ fn parse_send_http(args: &Value) -> Result<ReplayRequest, String> {
     })
 }
 
-fn send_http_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
-    let req = parse_send_http(args)?;
-    Ok(Intent {
+/// The intent of one request.
+fn request_intent(req: ReplayRequest) -> Intent {
+    Intent {
         risk: ActionRisk::from_http_method(&req.method),
+        effect: request_effect(&req.method, &req.url, req.headers.iter(), &req.body),
+        doubt: request_doubt(req.headers.iter(), &req.body),
         subject: http_subject(&req.method, &req.url),
         url: Some(req.url),
-    })
+    }
+}
+
+fn send_http_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
+    Ok(request_intent(parse_send_http(args)?))
 }
 
 async fn send_http(
@@ -690,12 +824,7 @@ async fn send_recorded(
         };
         // Each hop is its own call: scope, deny rules and the audit trail see its URL. A hop
         // that is refused ends the chain at the 3xx that pointed to it.
-        let intent = Intent {
-            risk: ActionRisk::from_http_method(&next.method),
-            subject: http_subject(&next.method, &next.url),
-            url: Some(next.url.clone()),
-        };
-        if authorize(ctx, tool, &intent).is_err() {
+        if authorize(ctx, tool.name, &request_intent(next.clone())).is_err() {
             break;
         }
         last = replay_with_options(&next, policy, ctx.store, options())
@@ -750,14 +879,16 @@ fn headers_object(headers: &HeaderList) -> Value {
 }
 
 fn framed_excerpt(source: &str, text: &str) -> (String, bool) {
-    let (cut, truncated) = truncate_bytes(text, MAX_BODY_EXCERPT_BYTES);
-    let framed = frame_untrusted_output(&generate_run_nonce(), source, &scrub_sensitive_text(cut));
+    // Scrubbed before the cut, here and below: a cut can leave half of a secret.
+    let text = scrub_sensitive_text(text);
+    let (cut, truncated) = truncate_bytes(&text, MAX_BODY_EXCERPT_BYTES);
+    let framed = frame_untrusted_output(&generate_run_nonce(), source, cut);
     (framed, truncated)
 }
 
 fn response_json(resp: &ReplayResponse, hops: &[i64]) -> Value {
     let (body, truncated) = framed_excerpt("http_response_body", &resp.body_utf8);
-    json!({
+    let mut out = json!({
         "traffic_id": resp.traffic_id,
         "status_code": resp.status_code,
         "headers": headers_object(&resp.headers),
@@ -766,7 +897,13 @@ fn response_json(resp: &ReplayResponse, hops: &[i64]) -> Value {
         "body_bytes": resp.body.len(),
         "duration_ms": resp.duration_ms,
         "hop_traffic_ids": hops,
-    })
+    });
+    if let [first, _, ..] = hops {
+        out["note"] = json!(format!(
+            "Redirects were followed and this is the last hop. The request you sent is History id {first} (the first hop): cite that one as verify_poc's control_traffic_id."
+        ));
+    }
+    out
 }
 
 fn record_url(record: &TrafficRecord) -> String {
@@ -874,12 +1011,7 @@ fn build_repeat(
 }
 
 fn repeat_request_intent(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
-    let (req, _) = build_repeat(ctx, args)?;
-    Ok(Intent {
-        risk: ActionRisk::from_http_method(&req.method),
-        subject: http_subject(&req.method, &req.url),
-        url: Some(req.url),
-    })
+    Ok(request_intent(build_repeat(ctx, args)?.0))
 }
 
 async fn repeat_request(
@@ -893,7 +1025,9 @@ async fn repeat_request(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let original_bytes = match (&original.response_blob_hash, ctx.blobs) {
-        (Some(hash), Some(blobs)) => blobs.get(hash).ok().map(|b| b.len()),
+        (Some(hash), Some(blobs)) if !original.response_body_cut() => {
+            blobs.get(hash).ok().map(|b| b.len())
+        }
         _ => None,
     };
     let (last, hops) = send_recorded(ctx, policy, &req, follow).await?;
@@ -917,89 +1051,15 @@ async fn repeat_request(
 // run_plugin_action
 // ---------------------------------------------------------------------------
 
-fn run_plugin_action_schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["plugin", "action"],
-        "properties": {
-            "plugin": { "type": "string", "description": "Plugin id, as installed in the workspace." },
-            "action": { "type": "string" },
-            "args": {
-                "type": "object",
-                "description": "Parameter values of the action: text, number, boolean or list of text.",
-                "additionalProperties": true
-            }
-        }
-    })
-}
-
-fn load_installed_manifest(
-    ctx: &McpWriteContext<'_>,
-    plugin: &str,
-) -> Result<PluginManifest, String> {
-    let valid = !plugin.is_empty()
-        && plugin.len() <= 96
-        && plugin
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !plugin.starts_with('-');
-    if !valid {
-        return Err(format!("'{plugin}' is not a plugin id"));
-    }
-    let dir = ctx.workspace.join("plugins").join(plugin);
-    let (manifest, _) = PluginManifest::load_from_dir(&dir)
-        .map_err(|e| format!("plugin '{plugin}' is not installed in this workspace ({e})"))?;
-    if manifest.id != plugin {
-        return Err(format!(
-            "plugin folder '{plugin}' holds the manifest of '{}'",
-            manifest.id
-        ));
-    }
-    Ok(manifest)
-}
-
-fn param_values(args: &Value) -> Result<BTreeMap<String, ParamValue>, String> {
-    let Some(raw) = args.get("args").filter(|v| !v.is_null()) else {
-        return Ok(BTreeMap::new());
-    };
-    let map = raw.as_object().ok_or("'args' must be an object")?;
-    map.iter()
-        .map(|(k, v)| {
-            let value = match v {
-                Value::Bool(b) => ParamValue::Bool(*b),
-                Value::String(s) => ParamValue::Text(s.clone()),
-                Value::Number(n) => ParamValue::Text(n.to_string()),
-                Value::Array(items) => ParamValue::List(
-                    items
-                        .iter()
-                        .map(|i| {
-                            i.as_str()
-                                .map(str::to_string)
-                                .ok_or_else(|| format!("'{k}' must be a list of text"))
-                        })
-                        .collect::<Result<_, _>>()?,
-                ),
-                _ => return Err(format!("argument '{k}' has an unsupported type")),
-            };
-            Ok((k.clone(), value))
-        })
-        .collect()
-}
-
 fn run_plugin_action_intent(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
     let plugin = str_arg(args, "plugin")?;
     let action = str_arg(args, "action")?;
-    let manifest = load_installed_manifest(ctx, plugin)?;
-    let declared = manifest
-        .actions
-        .iter()
-        .find(|a| a.name == action)
-        .ok_or_else(|| format!("plugin '{plugin}' has no action '{action}'"))?;
-    // A plugin starts a process or a container, so it is never a passive action.
+    let (manifest, _) = load_installed(&ctx.workspace, plugin)?;
     Ok(Intent {
-        risk: declared.risk.max(ActionRisk::Active),
+        risk: action_risk(&manifest, action)?,
         url: None,
+        effect: Effect::Read,
+        doubt: None,
         subject: format!("plugin {plugin} {action}"),
     })
 }
@@ -1011,92 +1071,40 @@ async fn run_plugin_action(
 ) -> Result<Value, String> {
     let plugin = str_arg(args, "plugin")?;
     let action = str_arg(args, "action")?;
-    let manifest = load_installed_manifest(ctx, plugin)?;
-    let values = param_values(args)?;
-    let text_values: BTreeMap<String, String> = values
-        .iter()
-        .map(|(k, v)| {
-            let text = match v {
-                ParamValue::Text(t) => t.clone(),
-                ParamValue::Bool(b) => b.to_string(),
-                ParamValue::List(items) => items.first().cloned().unwrap_or_default(),
-            };
-            (k.clone(), text)
-        })
-        .collect();
-    let limits = RunLimits {
-        timeout_secs: PLUGIN_RUN_TIMEOUT_SECS,
-        max_output_bytes: PLUGIN_RUN_OUTPUT_BYTES,
-    };
-    let noop: policy::OutputCallback = std::sync::Arc::new(|_, _| {});
-    // Nothing cancels a run from here; the time limit stops it.
-    let (_keep_open, cancel) = watch::channel(false);
-    let refuse = |e: crate::runner::RunnerError| e.to_string();
-    let result = match manifest.runtime.tier {
-        3 => {
-            let run_name = format!("mcp-{}", now_ms());
-            let dirs = RunDirs::prepare(&ctx.workspace, &manifest, &run_name).map_err(refuse)?;
-            let plan = plan_host_action(&manifest, action, &values, &dirs, policy, false)
-                .map_err(refuse)?;
-            let env = resolve_plugin_env(&manifest, &BTreeMap::new()).map_err(refuse)?;
-            let proxy = (plan.network == "proxy_required")
-                .then(|| ctx.proxy_url.clone())
-                .flatten();
-            let outcome = run_host_plan(&plan, env, proxy.as_deref(), limits, noop, cancel)
-                .await
-                .map_err(refuse)?;
-            outcome_json(&plan.command_line(), outcome)
-        }
-        2 => {
-            let run_name = format!("mcp-{}", now_ms());
-            let dirs = RunDirs::prepare(&ctx.workspace, &manifest, &run_name).map_err(refuse)?;
-            let rendered =
-                render_and_gate_action_args(&manifest, action, &text_values, policy, false)
-                    .map_err(refuse)?;
-            let name = container_name_for(&manifest.id, &run_name);
-            let argv =
-                build_tier2_run_argv(&manifest, &rendered, &ctx.workspace, &dirs.run_dir, &name)
-                    .map_err(refuse)?;
-            let client = match &ctx.docker {
-                Some(client) => client.clone(),
-                None => DockerClient::prepare().await.map_err(refuse)?,
-            };
-            let outcome = run_tier2_job(
-                &argv,
-                &name,
-                &client,
-                &BTreeMap::new(),
-                &dirs.run_dir,
-                limits,
-                noop,
-                cancel,
-            )
-            .await
-            .map_err(refuse)?;
-            outcome_json(&format!("container {name}"), outcome)
-        }
-        tier => {
-            return Err(format!(
-                "tier {tier} plugins run from the desktop app only; this server runs tier 2 and 3 plugins"
-            ));
-        }
-    };
-    Ok(result)
+    let (manifest, _) = load_installed(&ctx.workspace, plugin)?;
+    // A refusal or failure can quote the plugin's command, so it is framed like the command.
+    let framed_error = |e: String| framed_excerpt("plugin_error", &e).0;
+    let run = start_action(ActionRequest {
+        caller: "mcp",
+        workspace: &ctx.workspace,
+        manifest: &manifest,
+        action,
+        args: args.get("args"),
+        policy,
+        proxy_url: ctx.proxy_url.as_deref(),
+        docker: ctx.docker.as_ref(),
+    })
+    .map_err(framed_error)?;
+    let (command, outcome) = run.finish().await.map_err(framed_error)?;
+    Ok(outcome_json(&command, outcome))
 }
 
 fn outcome_json(command: &str, outcome: StreamedOutcome) -> Value {
+    let (command, _) = framed_excerpt("plugin_command", command);
     match outcome {
         StreamedOutcome::Exited(o) => {
-            let (stdout, _) = truncate_bytes(&o.stdout, MAX_BODY_EXCERPT_BYTES);
-            let (stderr, _) = truncate_bytes(&o.stderr, MAX_BODY_EXCERPT_BYTES);
+            let stdout = scrub_sensitive_text(&o.stdout);
+            let stderr = scrub_sensitive_text(&o.stderr);
+            let (stdout, _) = truncate_bytes(&stdout, MAX_BODY_EXCERPT_BYTES);
+            let (stderr, _) = truncate_bytes(&stderr, MAX_BODY_EXCERPT_BYTES);
             let nonce = generate_run_nonce();
             json!({
                 "command": command,
                 "exit_code": o.exit_code,
                 "duration_ms": o.duration_ms,
                 "output_truncated": o.truncated,
-                "stdout": frame_untrusted_output(&nonce, "plugin_stdout", &scrub_sensitive_text(stdout)),
-                "stderr": frame_untrusted_output(&nonce, "plugin_stderr", &scrub_sensitive_text(stderr)),
+                "stdout": frame_untrusted_output(&nonce, "plugin_stdout", stdout),
+                "stderr": frame_untrusted_output(&nonce, "plugin_stderr", stderr),
             })
         }
         StreamedOutcome::Cancelled { duration_ms } => {
@@ -1117,6 +1125,8 @@ fn source_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String
     Ok(Intent {
         risk: ActionRisk::Passive,
         url: None,
+        effect: Effect::Read,
+        doubt: None,
         subject: format!("source {}", truncate_chars(subject, 120)),
     })
 }
@@ -1184,7 +1194,7 @@ fn source_read(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
         return Err("'start_line' is after 'end_line'".to_string());
     }
     let slice: Vec<&str> = text.lines().skip(start - 1).take(end - start + 1).collect();
-    let joined = slice.join("\n");
+    let joined = scrub_sensitive_text(&slice.join("\n"));
     let (cut, truncated) = truncate_bytes(&joined, MAX_SOURCE_READ_BYTES);
     Ok(json!({
         "path": path,
@@ -1192,7 +1202,7 @@ fn source_read(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
         "end_line": start + slice.len().saturating_sub(1),
         "total_lines": total,
         "truncated": truncated,
-        "text": scrub_sensitive_text(cut),
+        "text": cut,
     }))
 }
 
@@ -1277,7 +1287,7 @@ fn source_grep(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
                 hits.push(format!(
                     "{file}:{}:{}",
                     idx + 1,
-                    scrub_sensitive_text(&truncate_chars(line.trim(), MAX_GREP_LINE_CHARS))
+                    truncate_chars(&scrub_sensitive_text(line.trim()), MAX_GREP_LINE_CHARS)
                 ));
             }
         }
@@ -1303,6 +1313,7 @@ fn record_finding_schema() -> Value {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_EVIDENCE_ITEMS,
+                "description": "The first item is the place of the finding: cite the vulnerable request, or the vulnerable line, first.",
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1312,6 +1323,12 @@ fn record_finding_schema() -> Value {
                         "line": { "type": "integer", "minimum": 1 }
                     }
                 }
+            },
+            "parameter": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_PARAMETER_CHARS,
+                "description": "The vulnerable parameter of the first cited request, named as in the request. Give it whenever one parameter is at fault."
             },
             "counterevidence": {
                 "type": "string",
@@ -1326,6 +1343,8 @@ fn record_finding_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent
     Ok(Intent {
         risk: ActionRisk::Passive,
         url: None,
+        effect: Effect::Read,
+        doubt: None,
         subject: format!(
             "record finding '{}'",
             truncate_chars(str_arg(args, "title")?, 80)
@@ -1376,6 +1395,27 @@ fn parse_evidence(args: &Value) -> Result<Vec<Evidence>, String> {
         .collect()
 }
 
+/// `host` of a History row without its port, as the scanner names a host in a fingerprint.
+fn host_without_port(host: &str) -> String {
+    url::Url::parse(&format!("http://{host}"))
+        .ok()
+        .and_then(|url| url.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| host.to_string())
+}
+
+/// Where an exchange went, without the values of its query.
+fn exchange_place(record: &TrafficRecord) -> String {
+    let path = record.path.split('?').next().unwrap_or(&record.path);
+    scrub_sensitive_text(&format!("{}{path}", record.host))
+}
+
+/// Where a finding is: its asset, its fingerprint and the words for it.
+struct FindingPlace {
+    asset: String,
+    fingerprint: String,
+    text: String,
+}
+
 fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String> {
     let title = str_arg(args, "title")?.trim();
     if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
@@ -1402,11 +1442,23 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
             "'counterevidence' must be 1 to {MAX_COUNTEREVIDENCE_CHARS} characters; write 'none found' when there is none"
         ));
     }
+    let parameter = match args.get("parameter") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let name = value.as_str().unwrap_or_default().trim();
+            if name.is_empty() || name.chars().count() > MAX_PARAMETER_CHARS {
+                return Err(format!(
+                    "'parameter' must be a name of 1 to {MAX_PARAMETER_CHARS} characters"
+                ));
+            }
+            Some(name)
+        }
+    };
     // The evidence is checked against the workspace, never trusted as given.
     let evidence = parse_evidence(args)?;
     let mut lines = Vec::new();
     let mut traffic_ids = Vec::new();
-    let mut asset: Option<String> = None;
+    let mut place: Option<FindingPlace> = None;
     for item in &evidence {
         match item {
             Evidence::Traffic(id) => {
@@ -1415,7 +1467,17 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                     .get_traffic_by_id(*id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("evidence: no History item with id {id}"))?;
-                asset.get_or_insert_with(|| format!("host:{}", record.host));
+                place.get_or_insert_with(|| {
+                    let host = host_without_port(&record.host);
+                    FindingPlace {
+                        asset: format!("host:{}", record.host),
+                        fingerprint: match parameter {
+                            Some(name) => parameter_fingerprint(&cwe, &host, &record.path, name),
+                            None => compute_finding_fingerprint(&cwe, &host, &record.path),
+                        },
+                        text: exchange_place(&record),
+                    }
+                });
                 traffic_ids.push(*id);
                 lines.push(format!("- traffic #{id}"));
             }
@@ -1429,13 +1491,18 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                         text.lines().count()
                     ));
                 }
-                asset.get_or_insert_with(|| format!("file:{file}"));
+                place.get_or_insert_with(|| FindingPlace {
+                    asset: format!("file:{file}"),
+                    fingerprint: compute_source_fingerprint(&cwe, file, *line),
+                    text: format!("{file}:{line}"),
+                });
                 lines.push(format!("- {file}:{line}"));
             }
         }
     }
+    let place = place.ok_or("'evidence' must cite at least one item")?;
     let mut key = blake3::Hasher::new();
-    key.update(cwe.as_bytes());
+    key.update(place.fingerprint.as_bytes());
     key.update(title.as_bytes());
     for line in &lines {
         key.update(line.as_bytes());
@@ -1451,26 +1518,28 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         severity,
         vuln_class: cwe,
         status: "candidate".to_string(),
-        asset_id: asset,
+        asset_id: Some(place.asset),
         traffic_id: traffic_ids.first().copied(),
         summary: body,
         poc_script: None,
         created_at_ms: now_ms(),
     };
-    // A finding this report matches is never rewritten, whatever its status: the caller's text
-    // and severity must not replace a triaged or verified finding's. The new evidence is
-    // attached to it instead.
-    let asset_key = record.asset_id.clone().unwrap_or_default();
-    let fingerprint = compute_finding_fingerprint(&record.vuln_class, &asset_key, &asset_key);
+    // A finding this report matches is not rewritten: the caller's text and severity must not
+    // replace a triaged or verified finding's. The new evidence is attached to it instead. Only
+    // one that nobody but the proof gate dismissed is reopened as this report.
     let existing = ctx
         .store
-        .find_finding_by_fingerprint(&fingerprint)
+        .find_finding_by_fingerprint(&place.fingerprint)
         .map_err(|e| e.to_string())?;
+    let dismissed_by_gate = match &existing {
+        Some(id) => ctx.store.dismissed_by_gate(id).map_err(|e| e.to_string())?,
+        None => false,
+    };
     let (finding_id, deduplicated) = match existing {
-        Some(id) => (id, true),
-        None => ctx
+        Some(id) if !dismissed_by_gate => (id, true),
+        _ => ctx
             .store
-            .upsert_finding_dedup(&record)
+            .upsert_finding_dedup_with_fingerprint(&record, &place.fingerprint)
             .map_err(|e| e.to_string())?,
     };
     let bound: Vec<i64> = ctx
@@ -1486,25 +1555,35 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                 id: 0,
                 finding_id: finding_id.clone(),
                 traffic_id: *traffic_id,
-                poe_level: "claimed".to_string(),
+                poe_level: "L1".to_string(),
                 note: scrub_sensitive_text(&format!(
                     "reported by an agent: {} | counterevidence: {counter}",
-                    truncate_chars(summary, 400)
+                    truncate_chars(&scrub_sensitive_text(summary), 400)
                 )),
                 created_at_ms: now_ms(),
             })
             .map_err(|e| e.to_string())?;
     }
-    let status = ctx
+    let stored = ctx
         .store
         .get_finding(&finding_id)
         .map_err(|e| e.to_string())?
-        .map_or_else(|| "candidate".to_string(), |f| f.status);
-    Ok(json!({
+        .unwrap_or(record);
+    let mut reply = json!({
         "finding_id": finding_id,
-        "status": status,
+        "status": stored.status,
         "deduplicated": deduplicated,
-    }))
+    });
+    if deduplicated {
+        // The caller sees which finding took its report, so it can tell a wrong match.
+        let exchange = match stored.traffic_id {
+            Some(id) => ctx.store.get_traffic_by_id(id).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        reply["title"] = json!(scrub_sensitive_text(&stored.title));
+        reply["place"] = json!(exchange.as_ref().map_or(place.text, exchange_place));
+    }
+    Ok(reply)
 }
 
 // ---------------------------------------------------------------------------
@@ -1520,6 +1599,8 @@ fn verify_poc_schema() -> Value {
 struct PocStep {
     method: String,
     url: String,
+    effect: Effect,
+    doubt: Option<String>,
 }
 
 fn poc_step(args: &Value, key: &str) -> Result<PocStep, String> {
@@ -1537,7 +1618,22 @@ fn poc_step(args: &Value, key: &str) -> Result<PocStep, String> {
         Some(Value::String(m)) if !m.trim().is_empty() => m.trim().to_ascii_uppercase(),
         Some(_) => return Err(format!("'{key}.method' must be a non-empty string")),
     };
-    Ok(PocStep { method, url })
+    let headers = req
+        .get("headers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)));
+    let body = req.get("body").and_then(Value::as_str).unwrap_or_default();
+    let headers: Vec<(&str, &str)> = headers.collect();
+    let effect = request_effect(&method, &url, headers.iter().copied(), body.as_bytes());
+    let doubt = request_doubt(headers.iter().copied(), body.as_bytes());
+    Ok(PocStep {
+        method,
+        url,
+        effect,
+        doubt,
+    })
 }
 
 fn poc_risk(attack: &PocStep, control: &PocStep) -> ActionRisk {
@@ -1553,13 +1649,29 @@ fn poc_intent(step: &PocStep, risk: ActionRisk) -> Intent {
         risk,
         subject: http_subject(&step.method, &step.url),
         url: Some(step.url.clone()),
+        effect: step.effect,
+        doubt: step.doubt.clone(),
     }
 }
 
 fn verify_poc_intent(_: &McpWriteContext<'_>, args: &Value) -> Result<Intent, String> {
     let attack = poc_step(args, "attack")?;
     let control = poc_step(args, "control")?;
-    Ok(poc_intent(&attack, poc_risk(&attack, &control)))
+    let mut intent = poc_intent(&attack, poc_risk(&attack, &control));
+    if poc_destroys(&attack, &control) {
+        // The gate sends nothing for such a proof and says why; scope and deny rules still see
+        // the call.
+        intent.risk = ActionRisk::Passive;
+        intent.effect = Effect::Read;
+    }
+    Ok(intent)
+}
+
+/// Whether proving it would delete data, which the gate never does on its own.
+fn poc_destroys(attack: &PocStep, control: &PocStep) -> bool {
+    [attack, control]
+        .iter()
+        .any(|step| step.effect == Effect::Destroy)
 }
 
 async fn verify_poc(
@@ -1579,8 +1691,15 @@ async fn verify_poc(
         .iter()
         .find(|t| t.name == "verify_poc")
         .ok_or("verify_poc is not in the tool table")?;
-    authorize_phase(ctx, tool, &poc_intent(&control, risk), "control")?;
-    authorize_phase(ctx, tool, &poc_intent(&attack, risk), "replay")?;
+    let mut policy = policy.clone();
+    if !poc_destroys(&attack, &control) {
+        let allowed = authorize_phase(ctx, tool.name, &poc_intent(&control, risk), "control")?;
+        // What a rule allowed for the control is allowed when the gate sends it.
+        if allowed.agent_granted(control.effect, &control.url) {
+            policy.agent_allow(control.effect, &control.url);
+        }
+        authorize_phase(ctx, tool.name, &poc_intent(&attack, risk), "replay")?;
+    }
     // The gate sends the URLs the rules just checked, not the caller's spelling of them.
     let mut canonical = args.clone();
     for (key, step) in [("attack", &attack), ("control", &control)] {
@@ -1589,7 +1708,7 @@ async fn verify_poc(
     verifier
         .verify(PocSubmission {
             arguments: &canonical,
-            policy,
+            policy: &policy,
             store: ctx.store,
             blobs: ctx.blobs,
             repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),

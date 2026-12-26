@@ -23,3 +23,6 @@ sysinfo.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+os = { path = "../os", features = ["test-home"] }

@@ -15,14 +15,14 @@ use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
-use ui::{self, Item, Kind, Size, Tokens, grid, space, text as role, text_w};
+use ui::{self, Size, grid};
 
 use proxy::active::AuditRequest;
 
 use model::{
     DetailTab, ScanControlAction, ScanKind, ScanState, ScanTaskDetail, ScanTaskSpec,
-    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, filter_tasks, issue_total,
-    progress_fraction, upsert_task,
+    ScanTaskSummary, ScanUiEvent, SelectedFinding, TaskFilter, ending_toast, filter_tasks,
+    issue_total, progress_fraction, state_tone, upsert_task,
 };
 use wizard::WizardState;
 
@@ -94,7 +94,17 @@ pub(crate) fn on_task_event(app: &mut App, event: ScanUiEvent) {
             if app.scans.selected_id == Some(task_id) {
                 app.scans.detail = host.get_scan_task(task_id);
             }
+            let ended = !task.state.is_running()
+                && app
+                    .scans
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == task_id && t.state.is_running());
+            let toast = ended.then(|| ending_toast(&task)).flatten();
             upsert_task(&mut app.scans.tasks, task);
+            if let Some((tone, words)) = toast {
+                app.toast(tone, words);
+            }
         }
         ScanUiEvent::Removed { task_id } => {
             app.scans.tasks.retain(|t| t.id != task_id);
@@ -292,22 +302,105 @@ pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
 /// The header's sub-tab at `index` was chosen: Scans has none.
 pub fn select_section(_app: &mut App, _index: usize) {}
 
-/// The island header's actions: New scan and Refresh.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    vec![
-        ui::chrome_button("scans-new", "New scan", Builtin::Plus)
-            .selected(app.scans.wizard_open)
-            .on_press(|app: &mut App, _| open_wizard(app))
-            .build(cx)
-            .tooltip("New scan"),
-        ui::chrome_button("scans-refresh", "Refresh", Builtin::Refresh)
-            .on_press(|app: &mut App, _| {
-                refresh_tasks(app);
-                wizard::refresh_oast_status(app);
-            })
-            .build(cx)
-            .tooltip("Refresh"),
-    ]
+/// The island header's tools: search, the count and the status Filter over the scans, Refresh,
+/// Pause, Resume and Stop all, New scan.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let s = &app.scans;
+    let any_running = s.tasks.iter().any(|task| task.state.is_running());
+    let mut bar = ui::header_tools("scans-toolbar");
+    if !s.tasks.is_empty() {
+        let shown = filter_tasks(&s.tasks, &s.filter_query, s.filter).len();
+        let count = if shown == s.tasks.len() {
+            ui::count_label(shown, "scan", "scans")
+        } else {
+            format!("{shown} of {}", s.tasks.len())
+        };
+        let panel = s.filter_open.then(|| {
+            let at = TaskFilter::ALL
+                .iter()
+                .position(|&f| f == s.filter)
+                .unwrap_or(0);
+            ui::popover_panel("scans-filter-panel", "scans-filter", "Filter")
+                .width(280.0)
+                .child(ui::form::field(
+                    cx,
+                    "scans-filter-state-field",
+                    "Status",
+                    ui::segmented(
+                        "scans-filter-state",
+                        "Scan status",
+                        TaskFilter::ALL.map(TaskFilter::label),
+                    )
+                    .selected(Some(at))
+                    .on_select(|app: &mut App, _, i| {
+                        if let Some(&f) = TaskFilter::ALL.get(i) {
+                            app.scans.filter = f;
+                        }
+                    })
+                    .build(cx),
+                ))
+                .on_reset(s.filter != TaskFilter::All, |app: &mut App, _| {
+                    app.scans.filter = TaskFilter::All;
+                })
+                .on_close(|app: &mut App, _| app.scans.filter_open = false)
+                .build(cx)
+        });
+
+        bar = bar
+            .search(
+                "scans-filter-query",
+                "Search scans",
+                &s.filter_query,
+                |app: &mut App, v| app.scans.filter_query = v,
+            )
+            .count(count)
+            .filter(
+                "scans-filter",
+                usize::from(s.filter != TaskFilter::All),
+                |app: &mut App, open| app.scans.filter_open = open,
+                panel,
+            );
+    }
+    bar = bar.primary(
+        "scans-new",
+        "New scan",
+        Some(Builtin::Plus),
+        s.wizard_open,
+        |app: &mut App, _| open_wizard(app),
+    );
+    // With no scan there is nothing to refresh, pause or stop.
+    if s.tasks.is_empty() {
+        return bar;
+    }
+    bar.tool(
+        "scans-refresh",
+        "Refresh",
+        Builtin::Refresh,
+        false,
+        |app: &mut App, _| {
+            refresh_tasks(app);
+            wizard::refresh_oast_status(app);
+        },
+    )
+    .more(
+        MenuOption::new("Pause all")
+            .icon(Builtin::Pause)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Pause)),
+    )
+    .more(
+        MenuOption::new("Resume all")
+            .icon(Builtin::Play)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Resume)),
+    )
+    .more(
+        MenuOption::new("Stop all")
+            .icon(Builtin::CircleX)
+            .danger(true)
+            .disabled(!any_running)
+            .on_press(|app, _| control_task(app, None, ScanControlAction::Stop)),
+    )
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -325,12 +418,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             Some(
                 "A scan crawls, audits or probes the targets you give it. Its progress and findings appear here.",
             ),
-            Some(
-                ui::button(cx, "scans-empty-new", "New scan", Kind::Primary)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| open_wizard(app))
-                    .build(cx),
-            ),
+            None,
         )
     } else {
         let results = results_part(app, cx, width, false);
@@ -339,7 +427,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                 "scans-split",
                 "Resize the scans list and the scan",
                 &s.split_list,
-                app.body_span(cx, Pane::Scans),
+                app.body_box(cx, Pane::Scans),
             )
             .over(0.36);
             let detail = detail::view(app, cx, size, split.layout().second);
@@ -347,102 +435,10 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
         } else {
             results
         };
-        col()
-            .w_full()
-            .h_full()
-            .child(toolbar(app, cx, width))
-            .child(body.w_full().grow(1.0).h(0.0))
+        body.w_full().h_full()
     };
 
     col().key("scans-pane").w_full().h_full().child(body)
-}
-
-/// The list's one row: search, then the count, the status Filter and More.
-fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.scans;
-    let any_running = s.tasks.iter().any(|task| task.state.is_running());
-    let shown = filter_tasks(&s.tasks, &s.filter_query, s.filter).len();
-    let count = if shown == s.tasks.len() {
-        format!("{shown} {}", if shown == 1 { "scan" } else { "scans" })
-    } else {
-        format!("{shown} of {}", s.tasks.len())
-    };
-    let count_w = text_w(tk.text.label.size, &count) + space::XS;
-    let search_w =
-        (width - 2.0 * tk.inset - count_w - 3.0 * tk.control_h - 4.0 * tk.gap).clamp(160.0, 320.0);
-
-    let search = ui::field(cx, "scans-filter-query", "Search scans", &s.filter_query)
-        .placeholder("Search name, target, profile…")
-        .on_change(|app: &mut App, _, v| app.scans.filter_query = v)
-        .build(cx)
-        .w(search_w);
-
-    let panel = s.filter_open.then(|| {
-        let at = TaskFilter::ALL
-            .iter()
-            .position(|&f| f == s.filter)
-            .unwrap_or(0);
-        ui::popover_panel("scans-filter-panel", "scans-filter", "Filter")
-            .width(280.0)
-            .child(ui::form::field(
-                cx,
-                "scans-filter-state-field",
-                "Status",
-                ui::segmented(
-                    "scans-filter-state",
-                    "Scan status",
-                    TaskFilter::ALL.map(TaskFilter::label),
-                )
-                .selected(Some(at))
-                .on_select(|app: &mut App, _, i| {
-                    if let Some(&f) = TaskFilter::ALL.get(i) {
-                        app.scans.filter = f;
-                    }
-                })
-                .build(cx),
-            ))
-            .on_reset(s.filter != TaskFilter::All, |app: &mut App, _| {
-                app.scans.filter = TaskFilter::All;
-            })
-            .on_close(|app: &mut App, _| app.scans.filter_open = false)
-            .build(cx)
-    });
-
-    ui::toolbar("scans-toolbar", width)
-        .start(Item::new(search, search_w))
-        .end(Item::new(
-            role::label(t, count).color(t.colors.text_muted),
-            count_w,
-        ))
-        .filter(
-            cx,
-            "scans-filter",
-            usize::from(s.filter != TaskFilter::All),
-            |app: &mut App, open| app.scans.filter_open = open,
-            panel,
-        )
-        .more(
-            MenuOption::new("Pause all")
-                .icon(Builtin::Pause)
-                .disabled(!any_running)
-                .on_press(|app, _| control_task(app, None, ScanControlAction::Pause)),
-        )
-        .more(
-            MenuOption::new("Resume all")
-                .icon(Builtin::Play)
-                .disabled(!any_running)
-                .on_press(|app, _| control_task(app, None, ScanControlAction::Resume)),
-        )
-        .more(
-            MenuOption::new("Stop all")
-                .icon(Builtin::CircleX)
-                .danger(true)
-                .disabled(!any_running)
-                .on_press(|app, _| control_task(app, None, ScanControlAction::Stop)),
-        )
-        .build(app, cx)
 }
 
 /// What a scan's Status cell says: the state, and how far it got while it runs.
@@ -468,8 +464,15 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
                 cx,
                 "scans-list-none",
                 "No matching scans",
-                Some("Clear the search or set the status filter to All."),
                 None,
+                Some(
+                    ui::button(cx, "scans-list-clear", "Clear", ui::Kind::Quiet)
+                        .on_press(|app: &mut App, _| {
+                            app.scans.filter_query.clear();
+                            app.scans.filter = TaskFilter::All;
+                        })
+                        .build(cx),
+                ),
             )])
             .build(t);
     }
@@ -477,9 +480,9 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
     let cols = [
         grid::Col::fill("Scan", 160.0),
         grid::Col::fill("Target", 180.0).drops(3),
-        grid::Col::text("Profile", 160.0).drops(1),
+        grid::Col::text("Type", 160.0).drops(1),
         grid::Col::text("Status", 150.0),
-        grid::Col::num("Findings", 88.0),
+        grid::Col::num("Issues", 88.0),
         grid::Col::num("Started", 88.0).drops(2),
     ];
     let table = grid::Table::new(&ink, &cols).fit(width);
@@ -487,10 +490,12 @@ pub(crate) fn results_part(app: &App, cx: &Cx, width: f32, block: bool) -> El<Ap
         .iter()
         .map(|task| {
             let id = task.id;
-            let state_color = match task.state {
-                ScanState::Failed => t.colors.danger,
-                ScanState::Finished | ScanState::Stopped => ink.muted,
-                _ => ink.body,
+            let state_color = match state_tone(task.state) {
+                Tone::Danger => t.colors.danger,
+                Tone::Warning => t.colors.warning,
+                Tone::Success => t.colors.success,
+                _ if task.state.is_running() => ink.body,
+                _ => ink.muted,
             };
             let cells = [
                 grid::words(&ink, task.name.clone(), ink.body),
@@ -571,6 +576,150 @@ mod tests {
         (deps, dir)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scan_sends_nothing_more_once_history_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let blobs = dir.join("blobs");
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let reg = Arc::new(ScanRegistry::new());
+
+        let mut discovery = ScanTaskSpec::default_for(ScanKind::Discovery);
+        discovery.seeds = vec![format!("http://{addr}/a/"), format!("http://{addr}/b/")];
+        discovery.discovery.wordlist = vec!["admin".into()];
+        discovery.discovery.concurrency = 1;
+        let mut api = ScanTaskSpec::default_for(ScanKind::Api);
+        api.requests = vec![proxy::active::AuditRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}/api?q=1"),
+            headers: Default::default(),
+            body: String::new(),
+        }];
+        api.api.active_audit = true;
+
+        for spec in [discovery, api] {
+            let kind = spec.kind;
+            let before = hits.load(Ordering::SeqCst);
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            run_task_in_registry(
+                Arc::clone(&reg),
+                None,
+                deps.clone(),
+                id,
+                spec,
+                Vec::new(),
+                control,
+            )
+            .await;
+            assert_eq!(hits.load(Ordering::SeqCst) - before, 1, "{kind:?}");
+            let detail = reg.get(id).unwrap();
+            assert_eq!(detail.summary.state, ScanState::Failed);
+            // The audit the API scan did not get to lists its request.
+            assert_eq!(
+                detail.untested.total(),
+                usize::from(kind == ScanKind::Api),
+                "{kind:?}"
+            );
+        }
+
+        server.abort();
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_left_inputs_untested_ends_incomplete() {
+        use proxy::scan_report::UntestedReason;
+        use weft::kit::Tone;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let (deps, dir) = test_deps(ScopePolicy::new(vec![], vec![], true));
+        let reg = Arc::new(ScanRegistry::new());
+        let request = |target: &str| proxy::active::AuditRequest {
+            method: "GET".to_string(),
+            url: format!("http://{addr}{target}"),
+            headers: Default::default(),
+            body: String::new(),
+        };
+        let spec = |requests, budget| {
+            let mut spec = ScanTaskSpec::default_for(ScanKind::Audit);
+            spec.requests = requests;
+            spec.audit.checks = vec![proxy::active::CheckId::XssReflected];
+            spec.audit.test_headers = Vec::new();
+            spec.audit.max_requests = budget;
+            spec
+        };
+        let run = async |spec: ScanTaskSpec, stopped: bool| {
+            let (id, _, control) = reg.insert_task(spec.clone()).unwrap();
+            if stopped {
+                control.stop();
+            }
+            let deps = deps.clone();
+            run_task_in_registry(Arc::clone(&reg), None, deps, id, spec, Vec::new(), control).await;
+            reg.get(id).unwrap()
+        };
+
+        // The budget covers the first request only.
+        let requests = vec![request("/?a=1"), request("/?b=1"), request("/?c=1")];
+        let detail = run(spec(requests.clone(), 4), false).await;
+        assert_eq!(detail.summary.state, ScanState::Incomplete);
+        assert_eq!((detail.summary.items_done, detail.summary.untested), (1, 2));
+        assert_eq!(detail.untested.count(UntestedReason::BudgetSpent), 2);
+        assert_eq!(
+            super::ending_toast(&detail.summary),
+            Some((Tone::Warning, "Incomplete: 2 inputs not tested".to_string()))
+        );
+
+        // What the strategy leaves out does not make the scan incomplete.
+        let left_out = vec![request("/?a=1&csrf_token=2")];
+        let detail = run(spec(left_out, 100), false).await;
+        assert_eq!(detail.summary.state, ScanState::Finished);
+        assert_eq!(
+            super::ending_toast(&detail.summary),
+            Some((Tone::Success, "Finished: 1 input skipped".to_string()))
+        );
+
+        // A stopped scan keeps its state, sends nothing and lists what was left.
+        let detail = run(spec(requests, 100), true).await;
+        assert_eq!(detail.summary.state, ScanState::Stopped);
+        assert_eq!(detail.summary.requests_sent, 0);
+        assert_eq!(detail.untested.count(UntestedReason::Stopped), 3);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_stopped_or_failed_task_keeps_the_progress_it_reached() {
         use super::model::{ScanTaskSummary, progress_fraction};
@@ -590,11 +739,13 @@ mod tests {
             requests_sent: 0,
             current_url: None,
             issue_counts: Default::default(),
+            untested: 0,
             error: None,
         };
         assert_eq!(progress_fraction(&task(ScanState::Crawling)), 0.25);
         assert_eq!(progress_fraction(&task(ScanState::Stopped)), 0.25);
         assert_eq!(progress_fraction(&task(ScanState::Failed)), 0.25);
+        assert_eq!(progress_fraction(&task(ScanState::Incomplete)), 0.25);
         assert_eq!(progress_fraction(&task(ScanState::Finished)), 1.0);
     }
 

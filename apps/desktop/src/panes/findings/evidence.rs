@@ -231,7 +231,7 @@ pub(super) fn bind_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     let poe_at = POE_LEVELS
         .iter()
         .position(|&p| p == f.bind_poe_level.as_str())
-        .unwrap_or(2);
+        .unwrap_or(1);
     let tid = ui::field(
         cx,
         "findings-bind-tid",
@@ -319,7 +319,7 @@ pub(super) fn bind_evidence(app: &mut App) {
                 app.toast(
                     Tone::Success,
                     format!(
-                        "Bound traffic #{} ({}) as evidence.",
+                        "Bound exchange #{} ({}) as evidence.",
                         rec.traffic_id, rec.poe_level
                     ),
                 );

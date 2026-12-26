@@ -7,15 +7,17 @@ use super::doc::size_words;
 use super::tree::language;
 use super::{Body, Doc};
 use crate::App;
+use ui::{self, HeaderTools, Kind};
 
-pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The open file's buttons, after its path where it lies in a folder (the tab says its name).
+pub(super) fn header_tools(app: &App, cx: &Cx) -> HeaderTools<App> {
     let st = &app.files;
     let Some(doc) = st.current() else {
-        return Vec::new();
+        return HeaderTools::from(Vec::new());
     };
     let text = doc.body == Body::Text;
     let path = doc.path.clone();
-    vec![
+    let buttons = vec![
         ui::chrome_button(
             "files-edit",
             if doc.editing { "Stop editing" } else { "Edit" },
@@ -42,7 +44,13 @@ pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
                 super::close_doc(s, at);
             })
             .build(cx),
-    ]
+    ];
+    let tools = HeaderTools::from(buttons);
+    if doc.path.contains('/') {
+        tools.count(doc.path.clone())
+    } else {
+        tools
+    }
 }
 
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
@@ -53,7 +61,12 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             "files-pane-empty",
             "No file open",
             Some("Double-click a file in the files panel to open it here."),
-            None,
+            (!st.panel_open).then(|| {
+                ui::button(cx, "files-show", "Show files", Kind::Quiet)
+                    .icon(Builtin::Sidebar)
+                    .on_press(|s: &mut App, a| s.toggle_files_panel(a))
+                    .build(cx)
+            }),
         );
     };
     let mut root = col()
@@ -71,17 +84,11 @@ fn body(doc: &Doc, cx: &Cx) -> El<App> {
     match &doc.body {
         Body::Loading => ui::loading_state(cx, "files-doc-loading", "Reading the file…"),
         Body::Text => {
-            let (words, tone) = if doc.locked {
-                (
-                    "Read only: the file holds U+FEFF characters".to_string(),
-                    Tone::Warning,
-                )
-            } else if doc.dirty {
-                ("Unsaved changes".to_string(), Tone::Warning)
-            } else {
-                ("Saved".to_string(), Tone::Neutral)
-            };
-            editor(doc, cx, !doc.editing, (words, tone))
+            // Unsaved edits are marked on the file's tab, so only a lock needs words here.
+            let warning = doc
+                .locked
+                .then(|| "Read only: the file holds U+FEFF characters".to_string());
+            editor(doc, cx, !doc.editing, warning)
         }
         Body::Binary(bytes) => ui::empty_state(
             cx,
@@ -112,7 +119,7 @@ fn body(doc: &Doc, cx: &Cx) -> El<App> {
                 size_words(super::HEAD_LIMIT),
                 bytes.map_or("a larger file".to_string(), size_words)
             );
-            editor(doc, cx, true, (words, Tone::Warning))
+            editor(doc, cx, true, Some(words))
         }
         Body::Failed(err) => {
             let path = doc.path.clone();
@@ -141,8 +148,8 @@ fn discard_dialog(cx: &Cx, path: &str) -> Vec<El<App>> {
         .build(cx)
 }
 
-/// The file's text in a part: a status strip over the editor.
-fn editor(doc: &Doc, cx: &Cx, read_only: bool, status: (String, Tone)) -> El<App> {
+/// The file's text under the editor's own strip, and over it why it cannot be edited.
+fn editor(doc: &Doc, cx: &Cx, read_only: bool, warning: Option<String>) -> El<App> {
     let editor = CodeEditor::new(
         "files-code",
         format!("Text of {}", doc.path),
@@ -151,19 +158,23 @@ fn editor(doc: &Doc, cx: &Cx, read_only: bool, status: (String, Tone)) -> El<App
     .language(language(&doc.path))
     .read_only(read_only)
     .on_change(|s: &mut App, _, v| super::edit(s, v));
-    let strip = ui::part::title_strip(
-        cx.theme(),
-        "files-doc-strip",
-        Some(doc.path.as_str()),
-        None,
-        Some(status),
-        [],
-    );
-    col().w_full().grow(1.0).h(0.0).child(
-        ui::part("files-doc")
-            .bar(strip)
-            .body([ui::code_editor(cx, "files-code-region", editor)])
-            .build(cx.theme())
-            .h_full(),
-    )
+    let strip = warning.map(|words| {
+        ui::part::title_strip(
+            cx.theme(),
+            "files-doc-strip",
+            None,
+            None,
+            Some((words, Tone::Warning)),
+            [],
+        )
+    });
+    let mut part = ui::part("files-doc").body([ui::code_editor(cx, "files-code-region", editor)]);
+    if let Some(strip) = strip {
+        part = part.bar(strip);
+    }
+    col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .child(part.build(cx.theme()).h_full())
 }

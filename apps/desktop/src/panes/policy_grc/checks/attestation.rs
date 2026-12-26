@@ -7,30 +7,14 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let st = &app.policy_grc.checks;
 
-    let bar = ui::toolbar("policy-grc-attest-bar", st.splits.input_w(width))
-        .start(bar_title(cx, "Retest attestation"))
-        .end(run_item(
-            cx,
-            "policy-grc-attest-run",
-            "Generate",
-            false,
-            |s| {
-                run_attestation_export_action(s, true);
-            },
-        ))
-        .more(
-            MenuOption::new("Load sample with secrets to redact").on_press(|s: &mut App, _| {
-                s.policy_grc.checks.attestation_input = sample_attestation_input_json(true);
-                run_attestation_export_action(s, true);
-            }),
-        )
-        .more(
-            MenuOption::new("Load clean sample").on_press(|s: &mut App, _| {
-                s.policy_grc.checks.attestation_input = sample_attestation_input_json(false);
-                run_attestation_export_action(s, true);
-            }),
-        )
-        .build(app, cx);
+    let bar = ui::part::title_strip(
+        t,
+        "policy-grc-attest-bar",
+        Some("Retest attestation"),
+        None,
+        None,
+        [],
+    );
     let input = region(
         "policy-grc-attest-left",
         t,
@@ -203,7 +187,7 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
                             words(f.retest_status.label()),
                             tone_ink(t, retest_status_tone(f.retest_status)),
                         ),
-                        grid::words(&ink, f.title.as_str(), ink.body),
+                        grid::words(&ink, f.title.replace('`', ""), ink.body),
                         grid::mono(&ink, f.verification_evidence_digest.as_str(), ink.body),
                     ],
                 )

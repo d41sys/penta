@@ -1,0 +1,88 @@
+# The screenshot editor over the finding tests/scripts.rs `findings_screenshots` seeds: attach a
+# picture through the open panel, draw a mask by dragging, move and size it with the keyboard,
+# delete one, caption it, save the report with it, and ask before removing.
+size 1280 1600
+a11y on
+settle
+key 4 cmd
+tick 300
+settle
+expect findings-shot-attach w > 20
+press findings-shot-attach
+tick 100
+expect-panel open findings-attach:F-shot
+panel-pick {shot}
+tick 800
+settle
+expect findings-shot-canvas w > 300
+expect-missing findings-shot-mask-0
+expect findings-shot-delete-mask w > 20
+
+# A drag on the picture (576x360 at 297,878: 0.9 of 640x400) masks the password field.
+drag 495 1058 675 1087
+tick 500
+settle
+expect findings-shot-mask-0 label = Mask 1 of 1: 200 by 32 at 220, 200
+
+# Arrows move the chosen mask (Shift by 10 px) and Option arrows size it.
+focus findings-shot-mask-0
+key ArrowRight shift
+tick 400
+settle
+key ArrowDown alt
+tick 400
+settle
+expect findings-shot-mask-0 label = Mask 1 of 1: 200 by 33 at 230, 200
+
+# A drag on the mask moves it: 45 px left is 50 px of the picture.
+drag 540 1072 495 1072
+tick 500
+settle
+expect findings-shot-mask-0 label = Mask 1 of 1: 200 by 33 at 180, 200
+
+# Add mask puts one in the middle; Delete removes the chosen one.
+press findings-shot-add-mask
+tick 400
+settle
+expect findings-shot-mask-1 w > 20
+focus findings-shot-mask-1
+key Delete
+tick 500
+settle
+expect-missing findings-shot-mask-1
+expect findings-shot-mask-0 label = Mask 1 of 1: 200 by 33 at 180, 200
+
+# The words go into reports with the picture.
+focus findings-shot-caption:input
+type The password is echoed back
+focus findings-shot-alt:input
+type The sign-in form
+press findings-shot-save
+tick 400
+settle
+
+# Removing asks first; dismissed, the screenshot stays.
+press findings-shot-remove
+tick 200
+settle
+expect findings-shot-remove-dialog-primary w > 20
+press findings-shot-remove-dialog-dismiss
+tick 200
+settle
+expect findings-shot-canvas w > 300
+
+# The HTML report is saved with the picture in it, the Markdown report with a file beside it.
+press findings-tabs:4
+tick 800
+settle
+press findings-export-save
+tick 800
+settle
+press findings-export-format
+tick 100
+press findings-export-format:list:2
+tick 800
+settle
+press findings-export-save
+tick 800
+settle

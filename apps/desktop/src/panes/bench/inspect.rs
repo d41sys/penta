@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use policy::ActionRisk;
-use weft::kit::{Banner, MenuOption, Tone};
+use weft::kit::{MenuOption, Tone};
 use weft::{Act, Builtin, Cx, El, col};
 use workflow::{
     BenchRun, RunMode, WorkflowSpec, export_inspect_eval_log_json, export_inspect_task_json,
@@ -17,9 +17,9 @@ use super::templates::{SUITE_LABELS, SuiteTemplate, builtin_suite_template};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::{Pane, tools};
-use ui::{self, Item, Size, Tokens, grid};
+use ui::{self, Tokens, grid};
 
-const GENAI_PLUGIN_IDS: [&str; 4] = ["promptfoo", "garak", "pyrit", "inspect-ai"];
+const GENAI_PLUGIN_IDS: [&str; 3] = ["promptfoo", "garak", "inspect-ai"];
 const BODY: &str = "bench-inspect-body";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +53,6 @@ pub(super) struct State {
     suite_open: bool,
     json: String,
     /// What the last import or export did.
-    status: Option<String>,
     /// Why the last import was rejected.
     alert: Option<String>,
     task_preview: String,
@@ -69,7 +68,7 @@ pub(super) fn opened(app: &mut App) {
         export_inspect_task_json(&builtin_suite_template(st.suite)).unwrap_or_default();
 }
 
-/// The four Tier-2 GenAI plugins as the registry lists them; one it does not list is shown as
+/// The three GenAI plugins as the registry lists them; one it does not list is shown as
 /// not registered, with nothing made up for it.
 fn load_genai_plugins_summary() -> Vec<GenAiPluginSummary> {
     let (_, loaded) = tools::load_registry_plugins(tools::resolve_registry_path().as_deref());
@@ -160,11 +159,10 @@ fn export(app: &mut App) {
             let st = &mut app.bench.inspect;
             st.json = raw;
             st.alert = None;
-            st.status = Some(note);
+            app.toast(Tone::Success, note);
         }
         Err(e) => {
             app.bench.inspect.alert = Some(e.to_string());
-            app.bench.inspect.status = None;
         }
     }
 }
@@ -186,75 +184,43 @@ fn import(app: &mut App) {
             let run = BenchRun::from_eval_report(report, RunMode::Imported, 0, now_ms(), 0.0, 0.0);
             app.bench.push_run(run);
             store::save(app);
-            let st = &mut app.bench.inspect;
-            st.alert = None;
-            st.status = Some(note);
-            app.toast(Tone::Success, "Imported the log as a run.");
+            app.bench.inspect.alert = None;
+            app.toast(Tone::Success, note);
         }
         Err(e) => {
-            let st = &mut app.bench.inspect;
-            st.alert = Some(e.to_string());
-            st.status = None;
+            app.bench.inspect.alert = Some(e.to_string());
         }
     }
 }
 
-pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+pub(super) fn header_tools(app: &App, mut tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
     let st = &app.bench;
     let can_export = st.chosen().is_some_and(|r| r.report.is_some());
-    let button = |key: &str, label: &str, glyph: Builtin, disabled: bool, press: fn(&mut App)| {
-        ui::chrome_button(key, label, glyph)
-            .disabled(disabled)
-            .on_press(move |s: &mut App, _| press(s))
-            .build(cx)
-            .tooltip(label)
-    };
-    vec![
-        button(
-            "bench-inspect-export",
-            "Export the chosen run",
-            Builtin::Download,
-            !can_export,
-            export,
-        ),
-        button(
-            "bench-inspect-import",
-            "Import and verify the log",
-            Builtin::Check,
-            false,
-            import,
-        ),
-    ]
-}
-
-pub(super) fn toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
-    let st = &app.bench.inspect;
-    let t = cx.theme();
-    let words = match (&st.alert, &st.status) {
-        (Some(_), _) => "Rejected".to_string(),
-        (None, Some(s)) => s.clone(),
-        (None, None) => "Nothing imported or exported yet".to_string(),
-    };
-    let w = ui::text_w(Tokens::of(t).text.caption.size, &words).min(pane_w * 0.7);
-    let copy = st.json.clone();
-    ui::toolbar("bench-toolbar", pane_w)
-        .start(Item::new(
-            ui::text::caption(t, words.clone())
-                .key("bench-inspect-summary")
-                .w(w)
-                .tooltip(words),
-            w,
-        ))
-        .more(
+    tools = tools.tool(
+        "bench-inspect-export",
+        "Export the chosen run",
+        Builtin::Download,
+        !can_export,
+        |s: &mut App, _| export(s),
+    );
+    if !st.inspect.json.is_empty() {
+        let copy = st.inspect.json.clone();
+        tools = tools.more(
             MenuOption::new("Copy the log")
                 .icon(Builtin::Copy)
-                .disabled(st.json.is_empty())
                 .on_press(move |s: &mut App, act: &mut Act| {
                     act.copy(copy.clone());
                     s.toast(Tone::Success, "Copied the Inspect AI eval log.");
                 }),
-        )
-        .build(app, cx)
+        );
+    }
+    tools.primary(
+        "bench-inspect-import",
+        "Import and verify",
+        None,
+        false,
+        |s: &mut App, _| import(s),
+    )
 }
 
 const PLUGIN_COLS: [grid::Col<'static>; 5] = [
@@ -272,27 +238,22 @@ const NODE_COLS: [grid::Col<'static>; 4] = [
     grid::Col::text("Next", 140.0).drops(2),
 ];
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
+    let size = app.pane_size(cx, Pane::Bench);
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.bench.inspect;
-    let banner = if let Some(alert) = &st.alert {
-        Some(ui::error_line(
-            cx,
-            "bench-inspect-alert",
-            format!("The log was rejected: {alert}"),
-            |s: &mut App, _| import(s),
-        ))
-    } else {
-        st.status.as_ref().map(|note| {
-            Banner::callout("bench-inspect-status", Tone::Success, note.clone()).build(cx)
-        })
-    };
+    let failed = st.alert.as_ref().map(|alert| {
+        let words = format!("The log was rejected: {alert}");
+        ui::form::error(t, "bench-inspect-alert", &words)
+            .tooltip(words)
+            .w_full()
+    });
     let log = ui::part("bench-inspect-left").title("Eval log").body([col()
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .children(banner.map(|b| col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(b)))
+        .children(failed.map(|b| col().w_full().shrink(0.0).pad_xy(tk.inset, tk.block).child(b)))
         .child(
             ui::text_area(
                 "bench-inspect-json-input",
@@ -491,8 +452,7 @@ fn workflow_table(app: &App, cx: &Cx, width: f32) -> El<App> {
         "bench-w20-scroll",
         rows,
         Some(format!(
-            "{}: {}. Standards: {}.",
-            wf.name,
+            "{}. Standards: {}.",
             wf.summary.trim_end_matches('.'),
             wf.standards.join(", ")
         )),

@@ -3,14 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::archive::{
-    ArchiveError, ArchiveManifest, EXPECTED_ARCHIVE_SCHEMA, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
-    MAX_SINGLE_FILE_BYTES, export_workspace_archive, verify_workspace_archive,
+    ARCHIVE_ALWAYS_UNPACKS_BYTES, ArchiveError, ArchiveManifest, EXPECTED_ARCHIVE_SCHEMA,
+    export_workspace_archive, verify_workspace_archive,
 };
 use domain::notify::{
     AlertChannel, AlertChannelConfig, AlertChannelKind, AlertChannelSecretSpec, is_vault_secret_ref,
@@ -228,7 +227,16 @@ fn rejects_traversal_symlink_duplicate_unlisted_missing_and_bomb_archives()
 
     // 3. Duplicate entry path rejected
     let dup_tar = sandbox.join("duplicate.tar.gz");
+    let dup_manifest = serde_json::to_vec(&ArchiveManifest {
+        schema: EXPECTED_ARCHIVE_SCHEMA.to_string(),
+        created_at_ms: 1,
+        file_digests: BTreeMap::from([(
+            "notes.md".to_string(),
+            blake3::hash(b"v1").to_hex().to_string(),
+        )]),
+    })?;
     write_tar_gz(&dup_tar, Compression::default(), |b| {
+        append_regular(b, "manifest.json", &dup_manifest)?;
         append_regular(b, "notes.md", b"v1")?;
         append_regular(b, "notes.md", b"v2")?;
         Ok(())
@@ -272,66 +280,33 @@ fn rejects_traversal_symlink_duplicate_unlisted_missing_and_bomb_archives()
         Err(ArchiveError::MissingEntry(ref p)) if p == "notes.md"
     ));
 
-    // 6. Oversized decompressed bomb (> MAX_SINGLE_FILE_BYTES) compresses tiny on disk
-    // and must fail closed immediately without creating any files.
-    let single_bomb_tar = sandbox.join("single-bomb.tar.gz");
-    let bomb_size = MAX_SINGLE_FILE_BYTES + 1024;
-    {
-        let out_file = File::create(&single_bomb_tar)?;
-        let enc = GzEncoder::new(out_file, Compression::fast());
-        let mut builder = tar::Builder::new(enc);
+    // 6. A decompression bomb: a listed file that unpacks to far more than the archive's size
+    // allows is refused before it is read, without creating any files.
+    let bomb_tar = sandbox.join("bomb.tar.gz");
+    let bomb_size = ARCHIVE_ALWAYS_UNPACKS_BYTES + 1024;
+    let bomb_manifest = serde_json::to_vec(&ArchiveManifest {
+        schema: EXPECTED_ARCHIVE_SCHEMA.to_string(),
+        created_at_ms: 1,
+        file_digests: BTreeMap::from([("bomb.bin".to_string(), "00".repeat(32))]),
+    })?;
+    write_tar_gz(&bomb_tar, Compression::default(), |b| {
+        append_regular(b, "manifest.json", &bomb_manifest)?;
         let mut header = tar::Header::new_gnu();
         header.set_size(bomb_size);
         header.set_mode(0o600);
-        let name_field = &mut header.as_gnu_mut().ok_or("expected gnu header")?.name;
-        name_field.fill(0);
-        name_field[..8].copy_from_slice(b"bomb.bin");
-        header.set_cksum();
-
-        let zeros = std::io::repeat(0_u8);
-        let mut limited = std::io::Read::take(zeros, bomb_size);
-        builder.append(&header, &mut limited)?;
-        let mut gz = builder.into_inner()?;
-        gz.flush()?;
-        gz.finish()?;
-    }
+        b.append_data(
+            &mut header,
+            "bomb.bin",
+            std::io::Read::take(std::io::repeat(0_u8), bomb_size),
+        )?;
+        Ok(())
+    })?;
     let before = snapshot_dir_entries(&sandbox)?;
     assert!(matches!(
-        verify_workspace_archive(&single_bomb_tar),
+        verify_workspace_archive(&bomb_tar),
         Err(ArchiveError::SizeLimitExceeded { .. })
     ));
     assert_eq!(snapshot_dir_entries(&sandbox)?, before);
-
-    // 7. Cumulative decompressed bomb (> MAX_ARCHIVE_UNCOMPRESSED_BYTES across 5 entries)
-    let multi_bomb_tar = sandbox.join("multi-bomb.tar.gz");
-    let chunk_size = 55 * 1024 * 1024_u64;
-    assert!(chunk_size < MAX_SINGLE_FILE_BYTES);
-    assert!(chunk_size * 5 > MAX_ARCHIVE_UNCOMPRESSED_BYTES);
-    {
-        let out_file = File::create(&multi_bomb_tar)?;
-        let enc = GzEncoder::new(out_file, Compression::fast());
-        let mut builder = tar::Builder::new(enc);
-        for idx in 0..5 {
-            let fname = format!("part-{idx}.bin");
-            let mut header = tar::Header::new_gnu();
-            header.set_size(chunk_size);
-            header.set_mode(0o600);
-            let name_field = &mut header.as_gnu_mut().ok_or("expected gnu header")?.name;
-            name_field.fill(0);
-            name_field[..fname.len()].copy_from_slice(fname.as_bytes());
-            header.set_cksum();
-
-            let mut limited = std::io::Read::take(std::io::repeat(0_u8), chunk_size);
-            builder.append(&header, &mut limited)?;
-        }
-        let mut gz = builder.into_inner()?;
-        gz.flush()?;
-        gz.finish()?;
-    }
-    assert!(matches!(
-        verify_workspace_archive(&multi_bomb_tar),
-        Err(ArchiveError::SizeLimitExceeded { .. })
-    ));
 
     let _ = fs::remove_dir_all(&sandbox);
     Ok(())

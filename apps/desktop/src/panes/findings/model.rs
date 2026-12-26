@@ -14,14 +14,15 @@ use agent::{
     owasp_top10_for_cwe, owasp_top10_for_vuln_class,
 };
 use domain::{
-    AttestationInput, CoverageEntryRecord, ExportRedactor, FindingEvidenceRecord, FindingLane,
-    FindingRecord, FindingRetestRecord, FindingTriageRecord, HeaderList, PassiveAlertRecord,
-    SlaPolicy, WorkspaceStore, enrich_findings, enrich_findings_with_retests,
-    export_attestation_markdown, export_executive_report_html, export_findings_csv,
-    export_findings_json, export_findings_markdown, export_findings_pdf, export_findings_sarif,
-    finding_is_open, redact_enriched_findings,
+    AttackCheck, BlobStore, ControlCheck, CoverageEntryRecord, ExportRedactor, FindingAttachment,
+    FindingEvidenceRecord, FindingLane, FindingRecord, FindingRetestRecord, FindingTriageRecord,
+    HeaderList, LinkedReport, PassiveAlertRecord, PdfReport, RetestVerdict, Screenshots, SlaPolicy,
+    WorkspaceStore, enrich_findings, export_executive_report_html_linked, export_findings_csv,
+    export_findings_json, export_findings_markdown_linked, export_findings_sarif,
+    export_workspace_attestation, export_workspace_pdf, finding_is_open, redact_enriched_findings,
 };
 use protect::SecretScanner;
+use protect::screenshot::ScreenshotSanitizer;
 use proxy::ReplayResponse;
 use serde_json::json;
 
@@ -74,16 +75,6 @@ pub const TRIAGE_STATES: [&str; 5] = [
     "fixed",
     "duplicate",
 ];
-
-pub fn triage_label(state: &str) -> &'static str {
-    match state.trim().to_ascii_lowercase().as_str() {
-        "confirmed" => "Confirmed",
-        "false_positive" => "False positive",
-        "fixed" => "Fixed",
-        "duplicate" => "Duplicate",
-        _ => "New",
-    }
-}
 
 /// Which of [`TRIAGE_STATES`] `state` is: an empty or unknown state is new (`pending`).
 pub fn triage_bucket(state: &str) -> usize {
@@ -154,7 +145,7 @@ impl ExportFormat {
             ExportFormat::Html => "html",
             ExportFormat::Markdown | ExportFormat::Attestation => "markdown",
             ExportFormat::Json | ExportFormat::Sarif => "json",
-            ExportFormat::Csv | ExportFormat::Pdf => "text",
+            ExportFormat::Csv | ExportFormat::Pdf => "Text",
         }
     }
 
@@ -168,11 +159,57 @@ impl ExportFormat {
     }
 }
 
+/// What an export wrote. A PDF keeps the text drawn in it beside the file, for the preview and
+/// the save gate; its glyph codes are not readable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportContent {
+    Text(String),
+    Pdf(PdfReport),
+    /// HTML or Markdown: its screenshots are put in when the file is written.
+    Linked(LinkedReport),
+}
+
+impl std::ops::Deref for ReportContent {
+    type Target = str;
+
+    /// The file.
+    fn deref(&self) -> &str {
+        match self {
+            ReportContent::Text(text) => text,
+            ReportContent::Pdf(report) => report.pdf(),
+            ReportContent::Linked(report) => report.text(),
+        }
+    }
+}
+
+impl From<String> for ReportContent {
+    fn from(text: String) -> Self {
+        ReportContent::Text(text)
+    }
+}
+
+impl Default for ReportContent {
+    fn default() -> Self {
+        ReportContent::Text(String::new())
+    }
+}
+
+impl ReportContent {
+    /// What the preview shows and Copy takes: the file, or for a PDF its text to read.
+    pub fn readable(&self) -> String {
+        match self {
+            ReportContent::Text(text) => text.clone(),
+            ReportContent::Pdf(report) => report.text().to_string(),
+            ReportContent::Linked(report) => report.text().to_string(),
+        }
+    }
+}
+
 /// Rendered & redacted export output.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RedactedExport {
     pub format: ExportFormat,
-    pub content: String,
+    pub content: ReportContent,
     pub secrets_redacted: usize,
     pub findings_count: usize,
 }
@@ -182,6 +219,7 @@ pub struct RedactedExport {
 #[derive(Clone, Debug, PartialEq)]
 pub struct IssueRow {
     pub finding: FindingRecord,
+    pub screenshots: Vec<FindingAttachment>,
     pub triage_state: String,
     pub poe_level: String,
     pub verification_note: String,
@@ -198,6 +236,8 @@ pub struct IssueRow {
     pub lane: FindingLane,
     /// When it was closed: `None` while open, or when no close time is on record.
     pub closed_at_ms: Option<i64>,
+    /// When a retest last brought it back from closed.
+    pub reopened_at_ms: Option<i64>,
 }
 
 impl IssueRow {
@@ -471,15 +511,6 @@ pub const fn queue_moves(lane: FindingLane) -> &'static [QueueMove] {
     }
 }
 
-/// The queue's states in words: a lane as the queue and the issue list name it.
-pub const fn lane_label(lane: FindingLane) -> &'static str {
-    match lane {
-        FindingLane::Candidate => "Candidate",
-        FindingLane::Exploited => "Exploited",
-        FindingLane::Refuted => "Not exploitable",
-    }
-}
-
 /// Where a severity sorts: critical first, anything off the scale with info, last.
 pub fn severity_rank(severity: &str) -> u8 {
     match severity.trim().to_ascii_lowercase().as_str() {
@@ -526,6 +557,16 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
             .entry(rt.finding_id.clone())
             .or_default()
             .push(rt);
+    }
+    let mut screenshots: HashMap<String, Vec<FindingAttachment>> = HashMap::new();
+    for shot in store
+        .list_finding_attachments(None)
+        .map_err(|e| e.to_string())?
+    {
+        screenshots
+            .entry(shot.finding_id.clone())
+            .or_default()
+            .push(shot);
     }
     let cvss_map: HashMap<String, domain::export::CvssV4Score> = store
         .list_finding_cvss4_vectors()
@@ -609,8 +650,12 @@ pub fn load_issue_rows(store: &WorkspaceStore) -> Result<Vec<IssueRow>, String> 
                 .fold(finding.created_at_ms, i64::max);
             let (lane, closed_at_ms) = lifecycles.remove(&finding.id).unwrap_or_default();
             Ok(IssueRow {
+                screenshots: screenshots.remove(&finding.id).unwrap_or_default(),
                 lane,
                 closed_at_ms,
+                reopened_at_ms: store
+                    .finding_reopened_at(&finding.id)
+                    .map_err(|e| e.to_string())?,
                 finding,
                 triage_state,
                 poe_level,
@@ -752,7 +797,16 @@ pub fn retest_request(
 ) -> Result<RetestRequest, String> {
     let parsed = parse_target(url)?;
     let same = recorded.is_some_and(|r| origin_of_url(&parsed).as_ref() == Some(r));
-    let url = parsed.to_string();
+    // The address is the one that was compared; the path and query are as recorded.
+    let url = match url.trim().split_once("://") {
+        Some((_, rest)) => {
+            // A fragment is the browser's own and was never on the wire.
+            let rest = rest.split('#').next().unwrap_or(rest);
+            let target = rest.find(['/', '\\', '?']).map_or("/", |at| &rest[at..]);
+            format!("{}{target}", parsed.origin().ascii_serialization())
+        }
+        None => parsed.to_string(),
+    };
     if same {
         return Ok(RetestRequest {
             url,
@@ -949,34 +1003,33 @@ fn extract_curl_method(poc: &str) -> Option<String> {
     None
 }
 
-/// Classify a finding retest HTTP response into `reproduced`, `fixed`, or `inconclusive`.
-pub fn classify_retest_status(
+/// A retest verdict in plain words; a word History does not know is shown as it is.
+pub fn verdict_words(verdict: &str) -> &str {
+    RetestVerdict::parse(verdict).map_or(verdict, |known| known.words())
+}
+
+/// The verdict of a retest of a finding with no control request: it can say the server did
+/// not answer, and otherwise nothing.
+pub fn judge_unchecked(
     status_code: u16,
     body_len: usize,
     duration_ms: u64,
-) -> (&'static str, String) {
-    if status_code == 429 || status_code >= 500 {
-        (
-            "inconclusive",
-            format!(
-                "Retest returned HTTP {status_code} ({body_len} bytes in {duration_ms} ms) — transient or server error, verdict inconclusive."
-            ),
-        )
-    } else if status_code >= 400 {
-        (
-            "fixed",
-            format!(
-                "Retest returned HTTP {status_code} ({body_len} bytes in {duration_ms} ms) — vulnerability no longer reproduces."
-            ),
-        )
+) -> (RetestVerdict, String) {
+    let attack = if status_code == 429 || status_code >= 500 {
+        AttackCheck::ExecutionFailed
     } else {
-        (
-            "reproduced",
-            format!(
-                "Retest still succeeded with HTTP {status_code} ({body_len} bytes in {duration_ms} ms)."
-            ),
-        )
-    }
+        AttackCheck::Ambiguous
+    };
+    let verdict = RetestVerdict::judge(ControlCheck::NotConfigured, Some(attack));
+    let summary = format!(
+        "HTTP {status_code}, {body_len} bytes in {duration_ms} ms. This finding has no control \
+         request, so a status cannot show whether it is fixed."
+    );
+    let summary = match verdict.next_step() {
+        Some(step) => format!("{summary} {step}"),
+        None => summary,
+    };
+    (verdict, summary)
 }
 
 /// Build a redacted JSON evidence blob from a replay response.
@@ -990,10 +1043,7 @@ pub fn build_retest_evidence_blob(resp: &ReplayResponse) -> Vec<u8> {
     });
     let rendered =
         serde_json::to_string_pretty(&payload).unwrap_or_else(|_| resp.body_utf8.clone());
-    SecretScanner::new()
-        .redact_text_for_export(&rendered)
-        .0
-        .into_bytes()
+    SecretScanner::new().redact_safe(&rendered).0.into_bytes()
 }
 
 /// Promote a passive alert to a Finding + Triage + Evidence binding (deduplicating by fingerprint),
@@ -1002,7 +1052,7 @@ pub fn promote_passive_alert_in_store(
     store: &WorkspaceStore,
     alert_id: i64,
 ) -> Result<(FindingRecord, bool), String> {
-    let alerts = store.list_passive_alerts(500).map_err(|e| e.to_string())?;
+    let alerts = store.all_passive_alerts().map_err(|e| e.to_string())?;
     let alert = alerts
         .into_iter()
         .find(|a| a.id == alert_id)
@@ -1047,7 +1097,7 @@ pub fn promote_passive_alert_in_store(
         .upsert_finding_triage(&FindingTriageRecord {
             finding_id: fid.clone(),
             fingerprint: fp,
-            poe_level: "L2".to_string(),
+            poe_level: "L1".to_string(),
             triage_status: "pending".to_string(),
             verification_note: "Promoted from live Passive Security Scanner.".to_string(),
             updated_at_ms: ts,
@@ -1059,7 +1109,7 @@ pub fn promote_passive_alert_in_store(
                 id: 0,
                 finding_id: fid.clone(),
                 traffic_id: tid,
-                poe_level: "L2".to_string(),
+                poe_level: "L1".to_string(),
                 note: alert.evidence,
                 created_at_ms: ts,
             })
@@ -1088,6 +1138,9 @@ pub fn validate_coverage_entry(
     };
     if surface.trim().is_empty() {
         return Err("coverage surface must not be empty".to_string());
+    }
+    if reason.trim().is_empty() {
+        return Err("Say in the note how it was tested.".to_string());
     }
     let risk_area = if risk_area.trim().is_empty() {
         "General".to_string()
@@ -1139,21 +1192,24 @@ pub fn upsert_finding_triage_preserving_fingerprint(
 }
 
 /// [`SecretScanner`] as the redactor of structured finding fields.
-struct ScannerRedactor(SecretScanner);
+pub(super) struct ScannerRedactor(pub(super) SecretScanner);
 
 impl ExportRedactor for ScannerRedactor {
     fn redact(&self, input: &str) -> (String, usize) {
-        self.0.redact_text_for_export(input)
+        self.0.redact_safe(input)
     }
 }
 
-/// Render workspace findings in `format` and ALWAYS pass through `SecretScanner::redact_text_for_export`.
+/// Render workspace findings in `format`, their fields masked by `SecretScanner::redact_safe`
+/// before rendering: a format that escapes, wraps or lays out its text hides it afterwards.
 ///
-/// PDF and the attestation report are laid out from fields redacted one by one before
-/// rendering: redacting a PDF afterwards would move the byte offsets its cross-reference table
-/// records. `scope` is the workspace's in-scope hosts, which the attestation report lists.
+/// Markdown, JSON, CSV and SARIF are also masked as finished text, which keeps their structure;
+/// so is the attestation report. HTML and PDF are not: the first would lose markup, and masking
+/// a PDF would move the byte offsets its cross-reference table records. `scope` is the
+/// workspace's in-scope hosts, which the attestation report lists.
 pub fn render_redacted_export(
     store: &WorkspaceStore,
+    blobs: &BlobStore,
     workspace_name: &str,
     scope: &[String],
     format: ExportFormat,
@@ -1166,79 +1222,93 @@ pub fn render_redacted_export(
     let cvss4 = store
         .list_finding_cvss4_vectors()
         .map_err(|e| e.to_string())?;
-    let enriched = enrich_findings(&findings, &triages, &evidence, &cvss4);
-    let rendered = match format {
+    let mut enriched = enrich_findings(&findings, &triages, &evidence, &cvss4);
+    let screenshots = Screenshots {
+        blobs,
+        sanitizer: &ScreenshotSanitizer,
+    };
+    if matches!(format, ExportFormat::Html | ExportFormat::Markdown) {
+        screenshots
+            .add_to(store, &mut enriched)
+            .map_err(|e| e.to_string())?;
+    }
+    let redactor = ScannerRedactor(SecretScanner::new());
+    let (masked, mut secrets_redacted) = redact_enriched_findings(&enriched, &redactor);
+    let content = match format {
         ExportFormat::Html => {
+            // Of these two the report shows counts only.
             let coverage = store
                 .list_coverage_entries()
                 .map_err(|e| format!("list coverage entries: {e}"))?;
             let passive = store
-                .list_passive_alerts(500)
+                .all_passive_alerts()
                 .map_err(|e| format!("list passive alerts: {e}"))?;
-            export_executive_report_html(workspace_name, &enriched, &coverage, &passive)
+            let (name, in_name) = redactor.redact(workspace_name);
+            secrets_redacted += in_name;
+            ReportContent::Linked(export_executive_report_html_linked(
+                &name, &masked, &coverage, &passive,
+            ))
         }
-        ExportFormat::Markdown => export_findings_markdown(&enriched),
-        ExportFormat::Json => export_findings_json(&enriched),
-        ExportFormat::Csv => export_findings_csv(&enriched),
-        ExportFormat::Sarif => export_findings_sarif(&enriched),
+        ExportFormat::Markdown => {
+            ReportContent::Linked(export_findings_markdown_linked(&masked).map_text(|text| {
+                let (content, found) = redactor.redact(text);
+                secrets_redacted += found;
+                content
+            }))
+        }
+        ExportFormat::Json | ExportFormat::Csv | ExportFormat::Sarif => {
+            let rendered = match format {
+                ExportFormat::Json => export_findings_json(&masked),
+                ExportFormat::Csv => export_findings_csv(&masked),
+                _ => export_findings_sarif(&masked),
+            };
+            let (content, found) = if format == ExportFormat::Csv {
+                redactor.0.redact_safe_csv(&rendered)
+            } else {
+                redactor.redact(&rendered)
+            };
+            secrets_redacted += found;
+            ReportContent::Text(content)
+        }
         ExportFormat::Pdf | ExportFormat::Attestation => {
-            let retests = store
-                .list_finding_retests(None)
-                .map_err(|e| e.to_string())?;
-            let enriched =
-                enrich_findings_with_retests(&findings, &triages, &evidence, &retests, &cvss4);
-            return render_laid_out(store, workspace_name, scope, format, &enriched);
+            return render_laid_out(store, screenshots, workspace_name, scope, format);
         }
-    };
-    let (redacted, secrets_redacted) = SecretScanner::new().redact_text_for_export(&rendered);
-    Ok(RedactedExport {
-        format,
-        content: redacted,
-        secrets_redacted,
-        findings_count: findings.len(),
-    })
-}
-
-/// PDF or the attestation report of `enriched`, its fields redacted before layout.
-fn render_laid_out(
-    store: &WorkspaceStore,
-    workspace_name: &str,
-    scope: &[String],
-    format: ExportFormat,
-    enriched: &[domain::EnrichedFinding],
-) -> Result<RedactedExport, String> {
-    let lanes: HashMap<String, FindingLane> = store
-        .list_finding_lifecycles()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|l| (l.finding_id, l.lane))
-        .collect();
-    let (redacted, secrets_redacted) =
-        redact_enriched_findings(enriched, &ScannerRedactor(SecretScanner::new()));
-    let content = if format == ExportFormat::Pdf {
-        export_findings_pdf(workspace_name, &redacted, &lanes, now_ms())
-    } else {
-        let systems = store.tested_systems().map_err(|e| e.to_string())?;
-        let coverage = store
-            .list_coverage_entries()
-            .map_err(|e| format!("list coverage entries: {e}"))?;
-        let markdown = export_attestation_markdown(&AttestationInput {
-            workspace_name,
-            scope,
-            systems: &systems,
-            coverage: &coverage,
-            findings: &redacted,
-            lanes: &lanes,
-            generated_at_ms: now_ms(),
-        });
-        // Hosts and coverage notes are not finding fields; the whole text is redacted too.
-        SecretScanner::new().redact_text_for_export(&markdown).0
     };
     Ok(RedactedExport {
         format,
         content,
         secrets_redacted,
-        findings_count: enriched.len(),
+        findings_count: findings.len(),
+    })
+}
+
+/// PDF or the attestation report, their fields masked before layout (`domain` makes both, here
+/// and for the CLI).
+fn render_laid_out(
+    store: &WorkspaceStore,
+    screenshots: Screenshots<'_>,
+    workspace_name: &str,
+    scope: &[String],
+    format: ExportFormat,
+) -> Result<RedactedExport, String> {
+    let redactor = ScannerRedactor(SecretScanner::new());
+    let (content, secrets_redacted, findings_count) = if format == ExportFormat::Pdf {
+        let report = export_workspace_pdf(store, workspace_name, &redactor, now_ms(), screenshots)
+            .map_err(|e| e.to_string())?;
+        let content = ReportContent::Pdf(report.content);
+        (content, report.secrets_redacted, report.findings_count)
+    } else {
+        let report =
+            export_workspace_attestation(store, workspace_name, scope, &redactor, now_ms())
+                .map_err(|e| e.to_string())?;
+        let content = ReportContent::Text(report.content);
+        (content, report.secrets_redacted, report.findings_count)
+    };
+    Ok(RedactedExport {
+        format,
+        content,
+        secrets_redacted,
+        findings_count,
     })
 }
 

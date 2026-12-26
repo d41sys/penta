@@ -5,8 +5,11 @@ pub mod acp;
 pub mod acp_client;
 pub mod attack_chain;
 pub mod autonomous;
+pub mod budget;
 pub mod compaction;
+mod coverage_claim;
 pub mod cti_refresh;
+mod effect_gate;
 pub mod evidence;
 pub mod fingerprint;
 pub mod guardrails;
@@ -26,14 +29,15 @@ pub mod tabletop;
 #[cfg(test)]
 mod test_support;
 mod tool_args;
-pub mod vault;
+mod untested;
 pub mod verifier;
 pub mod workbench_settings;
 
-pub use acp::{evaluate_acp_permission, redact_acp_payload};
+pub use acp::{evaluate_acp_permission, redact_acp_payload, redact_acp_update};
 pub use acp_client::{
-    AcpClient, AcpError, AcpEvent, AcpLaunch, AcpMcpServer, AcpModel, AcpPermissionOption,
-    AcpPermissionRequest, AcpSessionInfo, evaluate_acp_tool_call, penta_mcp_server, penta_mcp_tool,
+    ACP_PROMPT_TIMEOUT, AcpClient, AcpError, AcpEvent, AcpLaunch, AcpMcpServer, AcpModel,
+    AcpPermissionOption, AcpPermissionRequest, AcpSessionInfo, evaluate_acp_tool_call,
+    has_unread_command, penta_mcp_server, penta_mcp_tool, supports_load_session,
     supports_stdio_mcp, tool_call_command,
 };
 pub use attack_chain::{
@@ -49,24 +53,26 @@ pub use autonomous::{
     MAX_REMOTE_MCP_ARGS_BYTES, MAX_REMOTE_MCP_RESPONSE_BYTES, MAX_REMOTE_MCP_TOOLS,
     RemoteMcpEndpointConfig, RemoteMcpError, RemoteMcpInvocationResult, RemoteMcpRegistry,
     RemoteMcpToolPin, ReplayLlmBackend, RequestPreview, RunMode, StopReason, TokenUsage,
-    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas,
-    compute_remote_mcp_tool_pin_sha256, estimate_request_tokens, frame_untrusted_mcp_output,
-    preview_request, qualified_remote_mcp_tool_name, request_body, run_autonomous_loop,
-    run_autonomous_loop_with_options, run_autonomous_loop_with_vault, tool_reaches_target,
+    ToolApprover, ToolCall, ToolDecision, ToolSchema, agent_tool_schemas, estimate_request_tokens,
+    frame_untrusted_mcp_output, preview_request, qualified_remote_mcp_tool_name, request_body,
+    run_autonomous_loop, run_autonomous_loop_with_options, tool_reaches_target,
     verify_poc_input_schema,
 };
+pub use budget::{BudgetError, BudgetLedger, Pricing, Reservation, Spend, Usage};
 pub use compaction::CompactionReport;
 pub use cti_refresh::{
     CATALOG_MAX_AGE_MS, EPSS_FEED_URL, KEV_FEED_URL, RefreshError, RefreshReport, refresh_epss,
     refresh_kev,
 };
+pub use effect_gate::{tool_call_deletes, tool_call_doubt};
 pub use evidence::{
     CodeRef, EvidenceClaim, EvidenceError, MAX_BLOB_HASHES, MAX_CODE_REF_LINES, MAX_CODE_REFS,
     MAX_TRAFFIC_IDS, check_evidence, check_traffic_matches_target,
 };
 pub use fingerprint::compute_finding_fingerprint;
 pub use guardrails::{
-    AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, ProgressSnapshot, StagnationDetector,
+    AntiPollDetector, DEFAULT_STAGNATION_THRESHOLD, MAX_ESCALATIONS, ProgressSnapshot,
+    StagnationDetector, Verdict,
 };
 pub use ingest::{
     MAX_INGEST_BYTES, MAX_INGEST_RECORDS, ScanFormat, ScanIngestionReport, ingest_scan_output,
@@ -83,8 +89,7 @@ pub use lesson_gate::{
     reject_staged_lesson, stage_candidate_lesson, verify_promoted_lesson,
 };
 pub use llm::{
-    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ModelRouter,
-    ReasoningEffort, TaskTier,
+    LlmError, LlmProviderKind, MIN_OUTPUT_TOKENS, ModelLimits, ModelProfile, ReasoningEffort,
 };
 pub use mentor::{GuidedStepProposal, MentorCard, MentorLens};
 pub use pool::{
@@ -92,8 +97,8 @@ pub use pool::{
     MAX_SSE_LINE_BYTES, MAX_SSE_TOTAL_BYTES, PoolTurnTelemetry, SseStreamParser, StreamCallback,
 };
 pub use proof_gate::{
-    DraftError, FindingDraft, GateContext, GateError, GateOutcome, ParsedSubmission,
-    parse_submission, submit_finding,
+    Counterevidence, DraftError, FindingDraft, GateContext, GateError, GateOutcome,
+    ParsedSubmission, parse_submission, submit_finding,
 };
 pub use routing::{
     BranchError, BranchTurn, ModelRole, ModelRoleRouting, PlaybookRefinementProposal,
@@ -115,9 +120,9 @@ pub use skill_packages::{
     remove_skill_package, set_skill_package_enabled,
 };
 pub use skills::{
-    InstalledSkillFolder, PlaybookSkill, install_skill_folder, is_builtin_skill_id,
-    list_playbook_skills, list_skill_files, read_skill_companion, remove_skill_folder,
-    save_playbook_skill,
+    InstalledSkillFolder, PlaybookSkill, ScreenedSkill, admission_records, install_skill_folder,
+    is_builtin_skill_id, list_playbook_skills, list_skill_files, read_skill_companion,
+    remove_skill_folder, save_playbook_skill, screen_playbook_skills,
 };
 pub use tabletop::{
     IrPhase, MAX_TABLETOP_RATIONALE_BYTES, PhaseScoreSummary, RubricCriterion,
@@ -125,10 +130,10 @@ pub use tabletop::{
     TabletopInject, TabletopInjectEvaluation, TabletopScenario, TabletopSession,
     builtin_tabletop_scenarios,
 };
-pub use vault::{AuthRole, CredentialVault, SealedCredential, VaultError};
 pub use verifier::{
-    DismissalReason, FindingStage, Observation, Oracle, PocProof, PocRequest, ProofLevel,
-    ProofReport, VerifyError, run_proof, send_once, verify_fix,
+    DismissalReason, FindingStage, Observation, Oracle, PageScripts, PocProof, PocRequest,
+    ProofLevel, ProofReport, ProxyRoute, RecordedControl, RetestCheck, RetestReport, ScriptHistory,
+    SendVia, ServedScript, VerifyError, run_proof, run_retest, send_once,
 };
 pub use workbench_settings::{
     AGENT_WORKBENCH_SETTINGS_KV, AgentNotificationPrefs, AgentPlacement, AgentSettingsError,
@@ -142,11 +147,17 @@ mod tests {
     use domain::{Actor, EventBus, EventKind, WorkspaceStore};
     use lab::start_practice_lab;
     use policy::{ActionRisk, PolicyDecision, ScopePolicy};
+    use protect::{AgentVaultBroker, AuthRole};
     use serde_json::json;
 
-    /// The exchange the autonomous test's finding cites as evidence.
-    fn seed_traffic(store: &WorkspaceStore) -> Result<i64, Box<dyn std::error::Error>> {
-        Ok(store.record_traffic(&domain::TrafficRecord {
+    /// The exchange the autonomous test's finding cites as evidence (row 1) and the anonymous
+    /// control it cites as counterevidence (the returned row).
+    fn seed_traffic(
+        store: &WorkspaceStore,
+        control_host: &str,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        let evidence = domain::TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "GET".to_string(),
@@ -162,23 +173,13 @@ mod tests {
             http_version: String::new(),
             state: domain::TrafficState::default(),
             state_reason: String::new(),
+        };
+        assert_eq!(store.record_traffic(&evidence)?, 1);
+        Ok(store.record_traffic(&domain::TrafficRecord {
+            host: control_host.to_string(),
+            status_code: 401,
+            ..evidence
         })?)
-    }
-
-    #[test]
-    fn credential_vault_enforces_aes_gcm_per_row_aad() -> Result<(), Box<dyn std::error::Error>> {
-        let mut vault = CredentialVault::generate_ephemeral();
-        let mut sealed =
-            vault.store_role_secret("cred-1", AuthRole::UserA, "Authorization", "Bearer alice")?;
-        assert_eq!(vault.unseal_record(&sealed)?, "Bearer alice");
-
-        // Moving ciphertext to another role must fail AAD authentication
-        sealed.role = AuthRole::Admin;
-        assert!(matches!(
-            vault.unseal_record(&sealed),
-            Err(VaultError::DecryptFailed)
-        ));
-        Ok(())
     }
 
     #[test]
@@ -314,7 +315,10 @@ mod tests {
                                                 ]
                                             },
                                             "evidence": { "traffic_ids": [1] },
-                                            "counterevidence": "Anonymous request to the same URL is refused, so the response is not public."
+                                            "counterevidence": {
+                                                "control_traffic_id": 2,
+                                                "note": "Anonymous request to the same URL is refused, so the response is not public."
+                                            }
                                         }).to_string()
                                     }
                                 }]
@@ -343,21 +347,11 @@ mod tests {
 
         let policy = ScopePolicy::new(vec![lab.addr.to_string()], vec![], true);
         let store = WorkspaceStore::open_in_memory()?;
-        assert_eq!(seed_traffic(&store)?, 1);
+        assert_eq!(seed_traffic(&store, &lab.addr.to_string())?, 2);
         let bus = EventBus::new();
-        let mut vault = CredentialVault::generate_ephemeral();
-        vault.store_role_secret(
-            "alice",
-            AuthRole::UserA,
-            "Authorization",
-            "Bearer demo-token-alice",
-        )?;
-        vault.store_role_secret(
-            "bob",
-            AuthRole::UserB,
-            "Authorization",
-            "Bearer demo-token-bob",
-        )?;
+        let vault = AgentVaultBroker::ephemeral();
+        vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
+        vault.set_role_credential(AuthRole::UserB, "Authorization", "Bearer demo-token-bob")?;
 
         let backend = HttpLlmBackend::new(
             ModelProfile {
@@ -406,7 +400,7 @@ mod tests {
         // 3. Replay the exact recorded LLM session offline against the lab deterministically!
         let replay_backend = ReplayLlmBackend::from_store(&store, "sess-idor-live")?;
         let replay_store = WorkspaceStore::open_in_memory()?;
-        assert_eq!(seed_traffic(&replay_store)?, 1);
+        assert_eq!(seed_traffic(&replay_store, &lab.addr.to_string())?, 2);
         let mut replay_cfg = AutonomousConfig::new("sess-idor-replay");
         replay_cfg.record_turns = false;
         let replayed = run_autonomous_loop(

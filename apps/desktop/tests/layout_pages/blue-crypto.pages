@@ -65,6 +65,26 @@ settle
 press blue-crypto-det-subset-demo
 tick 100
 settle
+== detection-yara-not-proven
+press blue-crypto-det-subset:1
+tick 100
+settle
+focus blue-crypto-det-yara-cases:input
+key a cmd
+key Backspace
+tick 100
+press blue-crypto-det-run
+tick 400
+settle
+expect blue-crypto-det-subset-summary w > 100
+== detection-yara-failed
+focus blue-crypto-det-yara-cases:input
+type [{"id":"missed","expected_match":true,"payload":"nothing here"}]
+tick 100
+press blue-crypto-det-run
+tick 400
+settle
+expect blue-crypto-det-subset-summary w > 100
 == detection-falco
 press blue-crypto-det-lang:2
 tick 100
@@ -82,19 +102,18 @@ expect blue-crypto-finding-0 w > 100
 press blue-crypto-finding-1
 tick 100
 settle
-== audit-tool-open
-press blue-crypto-tool-select
-tick 100
-settle
 == audit-nonce-timing
-press blue-crypto-tool-select:list:2
+press blue-crypto-tool-2
 tick 100
 settle
-press blue-crypto-input-bar-more
-press blue-crypto-input-bar-more:menu:0
+press blue-crypto-tools-more
+press blue-crypto-tools-more:menu:0
 tick 100
 settle
 == audit-kat
+press blue-crypto-tool-4
+tick 100
+settle
 press blue-crypto-run-kat
 tick 100
 settle

@@ -1,11 +1,10 @@
-//! The avatar menu and the workspace switcher panel of the top bar, and the About dialog the
-//! avatar menu opens.
+//! The avatar menu and the workspace switcher panel of the top bar, and the About dialog.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use weft::kit::{Avatar, ContextMenuModel, Dialog, DropdownModel, OptionHeading, OptionRow, Tone};
+use weft::kit::{Avatar, ContextMenuModel, Dialog, DropdownModel, OptionRow, Tone};
 use weft::{Act, Align, Builtin, Cx, El, Role, col, icon, row};
 
 use super::{icons, palette, workspace::WorkspaceKind};
@@ -31,6 +30,10 @@ const ABOUT_W: f32 = 360.0;
 pub struct Chrome {
     pub(super) avatar: DropdownModel,
     pub(super) about: bool,
+    /// Whether the window is dark now, for the menu bar, which has no window to ask.
+    pub(super) dark: std::cell::Cell<bool>,
+    /// The keyboard preferences the window's shortcut table was made from.
+    pub(super) bound_keys: std::cell::OnceCell<super::keymap::KeyboardPrefs>,
     /// The + menu's filter.
     pub(super) add_filter: String,
     /// The group member each group last showed: what its + menu entry opens.
@@ -57,19 +60,17 @@ pub struct Chrome {
     pub(super) status: super::footer::Status,
 }
 
-/// Who is at the computer: the login name, its initials and the machine's name.
+/// Who is at the computer: the login name and its initials.
 struct Me {
     name: String,
     initials: String,
-    machine: String,
 }
 
 impl Me {
-    fn new(name: String, machine: String) -> Me {
+    fn new(name: String) -> Me {
         Me {
             initials: initials(&name),
             name,
-            machine,
         }
     }
 }
@@ -78,13 +79,11 @@ static ME: LazyLock<Me> = LazyLock::new(|| {
     let name = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "Penta".to_string());
-    let machine = sysinfo::System::host_name().unwrap_or_default();
-    Me::new(name, machine.trim_end_matches(".local").to_string())
+    Me::new(name)
 });
 
 /// Who a headless run (a script, a snapshot) shows: the same on every computer.
-static HEADLESS_ME: LazyLock<Me> =
-    LazyLock::new(|| Me::new("Penta User".to_string(), "This Mac".to_string()));
+static HEADLESS_ME: LazyLock<Me> = LazyLock::new(|| Me::new("Penta User".to_string()));
 
 fn me(app: &App) -> &'static Me {
     if app.headless() { &HEADLESS_ME } else { &ME }
@@ -118,35 +117,8 @@ fn menu_row(
         .on_press(on_press)
 }
 
-/// A block of the account menu that states a fact and takes no press: a quiet heading over
-/// a line of words and a line under it.
-fn fact(cx: &Cx, key: &str, heading: &str, glyph: weft::Icon, line: &str, note: &str) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    col()
-        .key(key)
-        .w_full()
-        .child(OptionHeading::new(heading).lead_slot(false).build(cx))
-        .child(
-            row()
-                .w_full()
-                .gap(space::MD)
-                .pad_xy(space::SM, space::XS)
-                .align(Align::Center)
-                .child(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(text::body(t, line).max_lines(1).min_w(0.0).tooltip(line))
-                        .child(text::caption(t, note).max_lines(1).min_w(0.0).tooltip(note)),
-                ),
-        )
-}
-
-/// The avatar and its account panel: who this is and that no account is linked yet, then
-/// Settings, Keyboard shortcuts and About, the device and the local user, the workspace
-/// actions and Quit.
+/// The avatar and its panel: who this is, then the person's own settings. Everything else the
+/// app does is in the menu bar and the command palette.
 pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
@@ -192,30 +164,26 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
                 )
                 .child(text::caption(t, cx.text("shell.menus.local_profile"))),
         );
-    let status = match &app.proxy_addr {
-        Some(addr) => cx.format("shell.menus.proxy_on", &[("addr", &addr)]),
-        None => cx.text("shell.menus.proxy_off").to_string(),
-    };
-    let machine = if me.machine.is_empty() {
-        cx.text("shell.menus.this_mac")
-    } else {
-        me.machine.as_str()
-    };
     let rows = col()
         .w(MENU_W)
         .child(head)
+        .child(ui::divider(t).margin_xy(0.0, space::XS))
         .child(
             menu_row(
-                "shell-avatar-signin",
-                cx.text("shell.menus.sign_in"),
-                Builtin::LogIn.icon(),
-                |_, _| {},
+                "shell-avatar-appearance",
+                cx.text("shell.menus.appearance"),
+                Builtin::Contrast.icon(),
+                move |s, a| {
+                    close(s);
+                    crate::panes::settings::open_section(
+                        s,
+                        a,
+                        crate::panes::settings::Section::Appearance,
+                    );
+                },
             )
-            .description(cx.text("shell.menus.not_available_yet"))
-            .disabled(true)
             .build(cx),
         )
-        .child(ui::divider(t).margin_xy(0.0, space::XS))
         .child(
             menu_row(
                 "shell-avatar-settings",
@@ -227,91 +195,6 @@ pub(super) fn avatar(app: &App, cx: &Cx) -> El<App> {
                 },
             )
             .shortcut(["⌘", ","])
-            .build(cx),
-        )
-        .child(
-            menu_row(
-                "shell-avatar-keys",
-                cx.text("shell.menus.keyboard_shortcuts"),
-                weft::Builtin::CommandKey.icon(),
-                move |s, a| {
-                    close(s);
-                    crate::panes::settings::open_section(
-                        s,
-                        a,
-                        crate::panes::settings::Section::Keyboard,
-                    );
-                },
-            )
-            .build(cx),
-        )
-        .child(
-            menu_row(
-                "shell-avatar-about",
-                cx.text("shell.menus.about_penta"),
-                icons::info_circle(),
-                move |s, _| {
-                    close(s);
-                    s.shell.chrome.about = true;
-                },
-            )
-            .build(cx),
-        )
-        .child(ui::divider(t).margin_xy(0.0, space::XS))
-        .child(fact(
-            cx,
-            "shell-avatar-device",
-            cx.text("shell.menus.device"),
-            WorkspaceKind::Local.icon(),
-            machine,
-            &status,
-        ))
-        .child(fact(
-            cx,
-            "shell-avatar-user",
-            cx.text("shell.menus.signed_in_as"),
-            weft::Builtin::User.icon(),
-            &me.name,
-            &cx.format("shell.menus.local_user_on", &[("machine", &machine)]),
-        ))
-        .child(ui::divider(t).margin_xy(0.0, space::XS))
-        .child(
-            menu_row(
-                "shell-avatar-new-workspace",
-                cx.text("shell.menus.new_workspace"),
-                icons::add(),
-                move |s, _| {
-                    close(s);
-                    s.open_workspace_gate();
-                },
-            )
-            .build(cx),
-        )
-        .child(
-            menu_row(
-                "shell-avatar-switch-workspace",
-                cx.text("shell.menus.switch_workspace"),
-                weft::Builtin::Layers.icon(),
-                move |s, _| {
-                    close(s);
-                    s.open_workspaces();
-                },
-            )
-            .shortcut(["⇧", "⌘", "O"])
-            .build(cx),
-        )
-        .child(ui::divider(t).margin_xy(0.0, space::XS))
-        .child(
-            menu_row(
-                "shell-avatar-quit",
-                cx.text("shell.menus.quit_penta"),
-                weft::Builtin::LogOut.icon(),
-                move |s, a| {
-                    close(s);
-                    a.quit();
-                },
-            )
-            .shortcut(["⌘", "Q"])
             .build(cx),
         );
     let (_, h) = cx.size();

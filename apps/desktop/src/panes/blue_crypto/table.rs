@@ -23,6 +23,8 @@ pub(super) struct Grid {
     /// What a row's key starts with; the place follows.
     pub(super) row_key: &'static str,
     pub(super) label: &'static str,
+    /// The surface it lies on, which its edge fades take.
+    pub(super) on: ui::Surface,
     pub(super) count: usize,
     pub(super) columns: usize,
     /// The head row, sticky over the rows; none when the part's strip names the columns.
@@ -92,12 +94,11 @@ pub(super) fn grid(cx: &Cx, g: Grid) -> El<App> {
         grid = grid.active_descendant(format!("{row_key}{at}"));
     }
     // The fades lie over the grid, the top one under its sticky head.
-    col().w_full().h_full().child(grid).children(ui::fades_over(
-        cx,
-        key,
-        ui::Surface::Island,
-        row_h,
-    ))
+    col()
+        .w_full()
+        .h_full()
+        .child(grid)
+        .children(ui::fades_over(cx, key, g.on, row_h))
 }
 
 /// The keys of a grid: the arrows, Page Up and Down, Home and End move the choice. A key that

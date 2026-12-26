@@ -1,6 +1,5 @@
 //! New tab from cURL: a small dialog with the command, what was read from it and Open.
 
-use weft::kit::{Banner, Tone};
 use weft::{Cx, El};
 
 use super::{curl, import_curl};
@@ -14,8 +13,8 @@ pub(super) fn curl_dialog(command: &str, cx: &Cx) -> Vec<El<App>> {
     let command_field = form::field(
         cx,
         "repeater-curl-command-field",
-        "curl command",
-        ui::text_area("repeater-curl-command", "curl command", command.to_string())
+        "cURL command",
+        ui::text_area("repeater-curl-command", "cURL command", command.to_string())
             .placeholder(
                 "curl 'https://example.com/api' -H 'Accept: application/json' --data-raw '…'",
             )
@@ -31,28 +30,30 @@ pub(super) fn curl_dialog(command: &str, cx: &Cx) -> Vec<El<App>> {
     let mut ok = false;
     match &parsed {
         Some(Err(e)) => {
-            dialog = dialog.field(
-                Banner::callout("repeater-curl-error", Tone::Danger, e.clone())
-                    .title("Cannot import")
-                    .build(cx),
-            );
+            let mut why: Vec<char> = e.chars().collect();
+            if let Some(first) = why.first_mut() {
+                *first = first.to_ascii_uppercase();
+            }
+            let mut why: String = why.into_iter().collect();
+            if !why.ends_with('.') {
+                why.push('.');
+            }
+            dialog = dialog.field(form::error(t, "repeater-curl-error", &why).w_full());
         }
         Some(Ok(import)) => {
             ok = true;
             if !import.warnings.is_empty() {
                 dialog = dialog.field(
-                    Banner::callout(
-                        "repeater-curl-warnings",
-                        Tone::Warning,
-                        import.warnings.join("\n"),
-                    )
-                    .title("Imported with warnings")
-                    .build(cx),
+                    ui::text::label(t, import.warnings.join("\n"))
+                        .key("repeater-curl-warnings")
+                        .color(t.colors.warning)
+                        .w_full()
+                        .max_lines(6),
                 );
             }
             let req = &import.request;
             let summary = format!(
-                "{} {}, {} headers, {} byte body",
+                "{} {}, {} headers, {}-byte body",
                 req.method,
                 req.url,
                 req.headers.len(),

@@ -1044,7 +1044,7 @@ fn validate_http_url(parsed: Url, label: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-fn is_valid_graphql_name(name: &str) -> bool {
+pub(crate) fn is_valid_graphql_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_GQL_NAME_LEN {
         return false;

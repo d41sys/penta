@@ -15,15 +15,22 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 mod attestation;
+mod linked;
 mod pdf;
+mod report;
 
 pub use attestation::{AttestationInput, export_attestation_markdown};
-pub use pdf::{PdfBlock, export_findings_pdf, render_pdf};
+pub use linked::{LinkedReport, ReportFormat, is_screenshot_asset};
+pub use pdf::{PdfBlock, PdfError, PdfReport, export_findings_pdf, render_pdf};
+pub use report::{
+    Exported, ReportError, Screenshots, export_workspace_attestation, export_workspace_pdf,
+};
 
-use crate::fingerprint::{compute_finding_fingerprint, normalize_vuln_class};
+use crate::fingerprint::{compute_finding_fingerprint, names_a_place, normalize_vuln_class};
+use crate::screenshot::Screenshot;
 use crate::store::{
     CoverageEntryRecord, FindingCvss4Record, FindingEvidenceRecord, FindingRecord,
-    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord,
+    FindingRetestRecord, FindingTriageRecord, PassiveAlertRecord, given_by_words, triage_label,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -168,6 +175,9 @@ pub struct EnrichedFinding {
     pub cvss4: Option<CvssV4Score>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retests: Vec<FindingRetestRecord>,
+    /// Sanitized screenshots, which only the HTML, Markdown and PDF reports carry.
+    #[serde(skip)]
+    pub screenshots: Vec<Screenshot>,
 }
 
 impl EnrichedFinding {
@@ -252,7 +262,7 @@ pub struct FindingStaleness {
 
 /// Compute finding staleness from persisted retest history and finding verification state.
 ///
-/// Uses the newest retest matching `finding.id` with a `verified` or `reproduced` verdict; if none
+/// Uses the newest retest matching `finding.id` with a `verified` or `still_vulnerable` verdict; if none
 /// exist and the finding itself has status `verified`, falls back to `finding.created_at_ms`.
 /// Otherwise returns [`StalenessStatus::Unverified`].
 ///
@@ -322,7 +332,7 @@ fn compute_finding_staleness_inner(
 fn is_verified_retest_verdict(verdict: &str) -> bool {
     matches!(
         verdict.trim().to_ascii_lowercase().as_str(),
-        "verified" | "reproduced"
+        "verified" | "still_vulnerable"
     )
 }
 
@@ -392,6 +402,7 @@ pub fn enrich_findings_with_retests(
             evidence: ev_map.remove(f.id.as_str()).unwrap_or_default(),
             cvss4: cvss_map.get(f.id.as_str()).cloned(),
             retests: retest_map.remove(f.id.as_str()).unwrap_or_default(),
+            screenshots: Vec::new(),
         })
         .collect()
 }
@@ -484,6 +495,11 @@ pub fn export_findings_markdown_with_staleness(
     now_ms: i64,
     stale_after_days: u64,
 ) -> String {
+    let marked = markdown_marked(items, now_ms, stale_after_days);
+    LinkedReport::new(ReportFormat::Markdown, marked, items).inline()
+}
+
+fn markdown_marked(items: &[EnrichedFinding], now_ms: i64, stale_after_days: u64) -> String {
     let deduped = deduplicate_enriched_findings(items);
     let mut out = String::from("# Penta Security Findings Report\n\n");
     out.push_str(&format!("Total findings: **{}**\n\n", deduped.len()));
@@ -503,8 +519,10 @@ pub fn export_findings_markdown_with_staleness(
             f.vuln_class
         ));
         out.push_str(&format!(
-            "- **Status:** {} | **Triage:** {} | **PoE Level:** {}\n",
-            f.status, triage, poe
+            "- **Lifecycle:** {} | **Status:** {} | **PoE Level:** {}\n",
+            f.status,
+            triage_label(triage),
+            poe
         ));
         if let Some(days) = staleness.age_days {
             out.push_str(&format!(
@@ -553,6 +571,9 @@ pub fn export_findings_markdown_with_staleness(
         {
             out.push_str(&format!("### Proof of Concept\n\n```bash\n{poc}\n```\n\n"));
         }
+        item.screenshots
+            .iter()
+            .for_each(|shot| out.push_str(&linked::mark(shot)));
         out.push_str(&format!(
             "### Remediation ({})\n\n{}\n\n- **Verification:** {}\n- **Standards:** {}\n\n",
             rem.vuln_class,
@@ -571,9 +592,11 @@ pub fn export_findings_markdown_with_staleness(
                 } else {
                     format!(" — {}", rt.summary.trim())
                 };
+                let by =
+                    given_by_words(&rt.given_by).map_or_else(String::new, |by| format!(", {by}"));
                 out.push_str(&format!(
-                    "- **{}**{} @ `{}`{}\n",
-                    rt.verdict, status_str, rt.timestamp_ms, summary_str
+                    "- **{}**{}{} @ `{}`{}\n",
+                    rt.verdict, status_str, by, rt.timestamp_ms, summary_str
                 ));
             }
             out.push('\n');
@@ -587,6 +610,13 @@ pub fn export_findings_markdown_with_staleness(
 #[must_use]
 pub fn export_findings_markdown(items: &[EnrichedFinding]) -> String {
     export_findings_markdown_with_staleness(items, current_unix_ms(), DEFAULT_STALE_AFTER_DAYS)
+}
+
+/// [`export_findings_markdown`] with its screenshots still to be put in.
+#[must_use]
+pub fn export_findings_markdown_linked(items: &[EnrichedFinding]) -> LinkedReport {
+    let marked = markdown_marked(items, current_unix_ms(), DEFAULT_STALE_AFTER_DAYS);
+    LinkedReport::new(ReportFormat::Markdown, marked, items)
 }
 
 /// Build a strict OASIS SARIF 2.1.0 & GitHub Code Scanning-compatible JSON `Value` with explicit
@@ -992,9 +1022,10 @@ fn build_sarif_code_flows(item: &EnrichedFinding, artifact_uri: &str) -> Option<
         } else {
             format!(": {summary}")
         };
+        let by = given_by_words(&rt.given_by).map_or_else(String::new, |by| format!(", {by}"));
         let message = format!(
-            "Retest verdict '{}'{} @ {}ms{}",
-            rt.verdict, status_part, rt.timestamp_ms, summary_part
+            "Retest verdict '{}'{}{} @ {}ms{}",
+            rt.verdict, status_part, by, rt.timestamp_ms, summary_part
         );
         steps.push(TraceStep {
             timestamp_ms: rt.timestamp_ms,
@@ -1199,6 +1230,16 @@ fn build_sarif_rule(
     rule
 }
 
+/// Whether the finding is what a failed proof left, which says nothing of another finding with its
+/// fingerprint.
+fn failed_its_proof(item: &EnrichedFinding) -> bool {
+    item.finding.status == "dismissed"
+        && item
+            .triage
+            .as_ref()
+            .is_some_and(|t| t.triage_status == "pending")
+}
+
 fn compute_primary_location_line_hash(
     item: &EnrichedFinding,
     rule_id: &str,
@@ -1218,6 +1259,12 @@ fn compute_primary_location_line_hash(
             },
             |fp| format!("{rule_id}\0{artifact_uri}\0{fp}"),
         );
+    // A code host takes two results with one hash for one alert.
+    let seed = if failed_its_proof(item) {
+        format!("{seed}\0dismissed")
+    } else {
+        seed
+    };
     let digest = blake3::hash(seed.as_bytes()).to_hex().to_string();
     format!("{}:1", &digest[..32])
 }
@@ -1295,6 +1342,25 @@ pub fn export_executive_report_html_with_staleness(
     now_ms: i64,
     stale_after_days: u64,
 ) -> String {
+    let marked = html_marked(
+        workspace_name,
+        items,
+        coverage,
+        passive_alerts,
+        now_ms,
+        stale_after_days,
+    );
+    LinkedReport::new(ReportFormat::Html, marked, items).inline()
+}
+
+fn html_marked(
+    workspace_name: &str,
+    items: &[EnrichedFinding],
+    coverage: &[CoverageEntryRecord],
+    passive_alerts: &[PassiveAlertRecord],
+    now_ms: i64,
+    stale_after_days: u64,
+) -> String {
     let deduped = deduplicate_enriched_findings(items);
     let active_findings: Vec<&EnrichedFinding> = deduped
         .iter()
@@ -1344,7 +1410,7 @@ pub fn export_executive_report_html_with_staleness(
                 label = staleness.status.label(),
             )
         };
-        let rem = lookup_living_remediation(&f.vuln_class);
+        let rem = lookup_living_remediation(&f.vuln_class).plain();
         let ev_ids: Vec<String> = item
             .evidence
             .iter()
@@ -1365,8 +1431,10 @@ pub fn export_executive_report_html_with_staleness(
                     } else {
                         format!(" &mdash; {}", html_escape(rt.summary.trim()))
                     };
+                    let by = given_by_words(&rt.given_by)
+                        .map_or_else(String::new, |by| format!(", {by}"));
                     format!(
-                        "<li><strong>{verdict}</strong>{code} @ <code>{ts}</code>{note}</li>",
+                        "<li><strong>{verdict}</strong>{code}{by} @ <code>{ts}</code>{note}</li>",
                         verdict = html_escape(&rt.verdict),
                         ts = rt.timestamp_ms,
                     )
@@ -1376,6 +1444,7 @@ pub fn export_executive_report_html_with_staleness(
                 "<div class=\"retests\"><strong>Retest History</strong><ul>{entries}</ul></div>"
             )
         };
+        let shots: String = item.screenshots.iter().map(linked::mark).collect();
         finding_rows.push_str(&format!(
             "<article class=\"card\">
               <div class=\"meta\">
@@ -1394,6 +1463,7 @@ pub fn export_executive_report_html_with_staleness(
                 <strong>Remediation ({rem_class}):</strong> {rem_text}<br />
                 <span class=\"sub\"><strong>Verification:</strong> {rem_verify} &bull; <strong>Standards:</strong> {rem_refs}</span>
               </div>
+              {shots}
               {retest_block}
             </article>",
             sev_lc = html_escape(&f.severity.to_ascii_lowercase()),
@@ -1401,7 +1471,7 @@ pub fn export_executive_report_html_with_staleness(
             cvss_badge = cvss_badge,
             vuln = html_escape(&f.vuln_class),
             poe = html_escape(poe),
-            triage = html_escape(triage),
+            triage = html_escape(triage_label(triage)),
             status = html_escape(&f.status),
             staleness_badge = staleness_badge,
             title = html_escape(&f.title),
@@ -1448,6 +1518,9 @@ pub fn export_executive_report_html_with_staleness(
   .remediation {{ margin-top: 10px; padding: 8px 10px; background: #f8fafc; border-left: 3px solid #2563eb; font-size: 13px; }}
   .retests {{ margin-top: 8px; font-size: 12px; }}
   .retests ul {{ margin: 4px 0 0 18px; padding: 0; }}
+  figure {{ margin: 10px 0 0; }}
+  figure img {{ max-width: 100%; height: auto; border: 1px solid #d9dde5; }}
+  figcaption {{ font-size: 12px; color: #5b6270; }}
   code {{ font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }}
   @media print {{ body {{ margin: 0; max-width: none; }} }}
 </style>
@@ -1511,6 +1584,25 @@ pub fn export_executive_report_html(
     )
 }
 
+/// [`export_executive_report_html`] with its screenshots still to be put in.
+#[must_use]
+pub fn export_executive_report_html_linked(
+    workspace_name: &str,
+    items: &[EnrichedFinding],
+    coverage: &[CoverageEntryRecord],
+    passive_alerts: &[PassiveAlertRecord],
+) -> LinkedReport {
+    let marked = html_marked(
+        workspace_name,
+        items,
+        coverage,
+        passive_alerts,
+        current_unix_ms(),
+        DEFAULT_STALE_AFTER_DAYS,
+    );
+    LinkedReport::new(ReportFormat::Html, marked, items)
+}
+
 /// Standardized entry from Penta's Living Findings & Remediation Library (SysReptor/Ghostwriter pattern).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LivingRemediation {
@@ -1518,6 +1610,17 @@ pub struct LivingRemediation {
     pub standard_refs: Vec<String>,
     pub remediation: String,
     pub verification_step: String,
+}
+
+impl LivingRemediation {
+    /// The same entry for a place that shows plain text: without the code marks a Markdown
+    /// report keeps.
+    #[must_use]
+    pub fn plain(mut self) -> Self {
+        self.remediation.retain(|c| c != '`');
+        self.verification_step.retain(|c| c != '`');
+        self
+    }
 }
 
 /// Look up pre-approved, standards-grounded remediation text for a CWE/OWASP class so testers
@@ -1666,9 +1769,13 @@ pub fn lookup_living_remediation(vuln_class: &str) -> LivingRemediation {
 }
 
 /// Cross-tool fingerprint deduplication: collapses duplicate findings sharing the same normalized
-/// triage fingerprint (or canonical `compute_finding_fingerprint` fallback), keeping the highest
-/// severity, CVSS v4.0 score, lifecycle status, PoE level (`L1 < L2 < L3`), and triage status while
+/// triage fingerprint, keeping the highest
+/// severity, CVSS v4.0 score, lifecycle status, PoE level (`L1` to `L5`), and triage status while
 /// merging all distinct bound evidence receipts, verification notes, and retest history.
+///
+/// A finding without a fingerprint merges by its asset when that names a place, by its title when
+/// it has no asset, and otherwise stands alone. A finding whose proof failed, and whose
+/// triage nobody has set, merges only with others like it: it must not stand for one that is open.
 #[must_use]
 pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedFinding> {
     let mut order: Vec<String> = Vec::new();
@@ -1681,14 +1788,20 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
             .map(|t| t.fingerprint.trim().to_ascii_lowercase())
             .filter(|fp| !fp.is_empty())
             .unwrap_or_else(|| {
-                let asset = item.finding.asset_id.as_deref().unwrap_or("");
-                let endpoint = item
-                    .finding
-                    .asset_id
-                    .as_deref()
-                    .unwrap_or(item.finding.title.as_str());
-                compute_finding_fingerprint(&item.finding.vuln_class, asset, endpoint)
+                let finding = &item.finding;
+                match finding.asset_id.as_deref() {
+                    Some(asset) if names_a_place(asset) => {
+                        compute_finding_fingerprint(&finding.vuln_class, asset, asset)
+                    }
+                    Some(_) => format!("finding:{}", finding.id),
+                    None => compute_finding_fingerprint(&finding.vuln_class, "", &finding.title),
+                }
             });
+        let key = if failed_its_proof(item) {
+            format!("dismissed:{key}")
+        } else {
+            key
+        };
 
         if let Some(existing) = merged.get_mut(&key) {
             if sev_weight(&item.finding.severity) > sev_weight(&existing.finding.severity) {
@@ -1751,6 +1864,15 @@ pub fn deduplicate_enriched_findings(items: &[EnrichedFinding]) -> Vec<EnrichedF
                     existing.retests.push(rt.clone());
                 }
             }
+            for shot in &item.screenshots {
+                if !existing
+                    .screenshots
+                    .iter()
+                    .any(|s| s.attachment_id == shot.attachment_id)
+                {
+                    existing.screenshots.push(shot.clone());
+                }
+            }
         } else {
             order.push(key.clone());
             merged.insert(key, item.clone());
@@ -1775,6 +1897,8 @@ fn sev_weight(sev: &str) -> u8 {
 
 fn poe_rank(level: &str) -> u8 {
     match level.trim().to_ascii_uppercase().as_str() {
+        "L5" => 5,
+        "L4" => 4,
         "L3" => 3,
         "L2" => 2,
         "L1" => 1,
@@ -1949,7 +2073,7 @@ impl ExportRedactor for ExportRedactionGate {
             }
         }
 
-        let (s, c) = redact_pem_private_keys(&out);
+        let (s, c) = crate::private_key::redact_private_keys(&out);
         out = s;
         count += c;
 
@@ -2032,6 +2156,7 @@ pub fn redact_enriched_findings<R: ExportRedactor + ?Sized>(
                 total += c;
             };
             scrub(&mut cloned.finding.title);
+            scrub(&mut cloned.finding.vuln_class);
             scrub(&mut cloned.finding.summary);
             if let Some(asset) = cloned.finding.asset_id.as_mut() {
                 scrub(asset);
@@ -2047,6 +2172,10 @@ pub fn redact_enriched_findings<R: ExportRedactor + ?Sized>(
             }
             for rt in &mut cloned.retests {
                 scrub(&mut rt.summary);
+            }
+            for shot in &mut cloned.screenshots {
+                scrub(&mut shot.caption);
+                scrub(&mut shot.alt_text);
             }
             cloned
         })
@@ -2134,57 +2263,6 @@ fn is_placeholder_token(val: &str) -> bool {
         || low.contains("changeme")
         || low.contains("redacted")
         || low.contains("{{vault:")
-}
-
-fn redact_pem_private_keys(input: &str) -> (String, usize) {
-    const BEGIN: &str = "-----BEGIN ";
-    const END: &str = "-----END ";
-    const PRIV_SUFFIX: &str = "PRIVATE KEY-----";
-
-    let mut out = String::with_capacity(input.len());
-    let mut count = 0usize;
-    let mut pos = 0;
-    while let Some(rel) = input[pos..].find(BEGIN) {
-        let start = pos + rel;
-        let after_begin = &input[start + BEGIN.len()..];
-        let Some(hdr_end_rel) = after_begin.find(PRIV_SUFFIX) else {
-            out.push_str(&input[pos..start + BEGIN.len()]);
-            pos = start + BEGIN.len();
-            continue;
-        };
-        let label = &after_begin[..hdr_end_rel];
-        if label.len() > 32
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
-        {
-            out.push_str(&input[pos..start + BEGIN.len()]);
-            pos = start + BEGIN.len();
-            continue;
-        }
-        let header_end = start + BEGIN.len() + hdr_end_rel + PRIV_SUFFIX.len();
-        let mut search_limit = (header_end + 16_384).min(input.len());
-        while search_limit > header_end && !input.is_char_boundary(search_limit) {
-            search_limit -= 1;
-        }
-        let tail = &input[header_end..search_limit];
-        let block_end = if let Some(end_rel) = tail.find(END) {
-            let after_end = &tail[end_rel + END.len()..];
-            if let Some(foot_rel) = after_end.find(PRIV_SUFFIX) {
-                header_end + end_rel + END.len() + foot_rel + PRIV_SUFFIX.len()
-            } else {
-                header_end
-            }
-        } else {
-            header_end
-        };
-        out.push_str(&input[pos..start]);
-        out.push_str("[REDACTED:SEC-PRIVATE-KEY]");
-        count += 1;
-        pos = block_end;
-    }
-    out.push_str(&input[pos..]);
-    (out, count)
 }
 
 fn redact_aws_keys(input: &str) -> (String, usize) {
@@ -3478,8 +3556,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_proof_does_not_take_the_place_of_an_open_or_verified_finding() {
+        let mk = |id: &str, status: &str, triage_status: &str| EnrichedFinding {
+            screenshots: Vec::new(),
+            finding: FindingRecord {
+                id: id.to_string(),
+                title: format!("title of {id}"),
+                severity: "high".to_string(),
+                vuln_class: "CWE-79".to_string(),
+                status: status.to_string(),
+                asset_id: None,
+                traffic_id: None,
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            triage: Some(FindingTriageRecord {
+                finding_id: id.to_string(),
+                fingerprint: "one".to_string(),
+                poe_level: "L1".to_string(),
+                triage_status: triage_status.to_string(),
+                verification_note: String::new(),
+                updated_at_ms: 1,
+            }),
+            evidence: Vec::new(),
+            cvss4: None,
+            retests: Vec::new(),
+        };
+        // Newest first, as the store lists them.
+        for (status, triage) in [("candidate", "pending"), ("verified", "confirmed")] {
+            let kept = deduplicate_enriched_findings(&[
+                mk("failed-2", "dismissed", "pending"),
+                mk("failed-1", "dismissed", "pending"),
+                mk("real", status, triage),
+            ]);
+            let kept: Vec<_> = kept
+                .iter()
+                .map(|k| (k.finding.id.as_str(), k.finding.status.as_str()))
+                .collect();
+            assert_eq!(kept, [("failed-2", "dismissed"), ("real", status)]);
+            let sarif = export_findings_sarif_value(&[
+                mk("failed", "dismissed", "pending"),
+                mk("real", status, triage),
+            ]);
+            let hash = |n: usize| {
+                sarif["runs"][0]["results"][n]["partialFingerprints"]["primaryLocationLineHash"]
+                    .as_str()
+            };
+            assert!(hash(0).is_some() && hash(1).is_some());
+            assert_ne!(hash(0), hash(1));
+        }
+    }
+
+    #[test]
+    fn findings_without_a_fingerprint_merge_only_where_they_name_one_place() {
+        let mk = |id: &str, title: &str, asset: Option<&str>| EnrichedFinding {
+            screenshots: Vec::new(),
+            finding: FindingRecord {
+                id: id.to_string(),
+                title: title.to_string(),
+                severity: "medium".to_string(),
+                vuln_class: "CWE-79".to_string(),
+                status: "candidate".to_string(),
+                asset_id: asset.map(ToString::to_string),
+                traffic_id: None,
+                summary: String::new(),
+                poc_script: None,
+                created_at_ms: 1,
+            },
+            triage: None,
+            evidence: Vec::new(),
+            cvss4: None,
+            retests: Vec::new(),
+        };
+        let kept = |asset: Option<&str>, titles: [&str; 2]| {
+            deduplicate_enriched_findings(&[mk("a", titles[0], asset), mk("b", titles[1], asset)])
+                .len()
+        };
+        // A host or a file does not say where in it.
+        for asset in [
+            "host:app.test",
+            "app.test:8443",
+            "origin:https://app.test",
+            "https://app.test/",
+            "file:src/app.js",
+        ] {
+            assert_eq!(kept(Some(asset), ["XSS", "XSS"]), 2, "{asset}");
+        }
+        for asset in ["https://app.test/search?q=1", "endpoint:/api/orders/1"] {
+            assert_eq!(kept(Some(asset), ["XSS in q", "Echoed q"]), 1, "{asset}");
+        }
+        assert_eq!(kept(None, ["XSS", "XSS"]), 1);
+        assert_eq!(kept(None, ["XSS in search", "XSS in profile"]), 2);
+    }
+
+    #[test]
     fn deduplicates_cross_tool_findings_and_resolves_living_remediation() {
         let mk = |id: &str, sev: &str, traffic_id: i64| EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: id.to_string(),
                 title: "Duplicate IDOR".to_string(),
@@ -3526,6 +3700,7 @@ mod tests {
     fn deduplication_upgrades_poe_triage_notes_and_uses_canonical_fallback_across_all_exporters()
     -> Result<(), Box<dyn std::error::Error>> {
         let nuclei_candidate = EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "nuclei-sqli-1".to_string(),
                 title: "Generic SQLi".to_string(),
@@ -3559,6 +3734,7 @@ mod tests {
         };
 
         let penta_verified = EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "penta-sqli-1".to_string(),
                 title: "SQL Injection on Orders API".to_string(),
@@ -3598,6 +3774,7 @@ mod tests {
                 status_code: Some(400),
                 summary: "Parameterized query deployed".to_string(),
                 evidence_blob_hash: None,
+                given_by: "person".to_string(),
             }],
         };
 
@@ -3619,12 +3796,17 @@ mod tests {
         assert!(md.contains("parameterized prepared statements"));
         assert!(md.contains("Retest History"));
         assert!(md.contains("Parameterized query deployed"));
+        assert!(
+            md.contains("**fixed** (HTTP 400), given by a person"),
+            "{md}"
+        );
 
         let html = export_executive_report_html("lab", &pair, &[], &[]);
         assert!(html.contains("Active Findings: 1"));
         assert!(html.contains("parameterized prepared statements"));
         assert!(html.contains("Retest History"));
         assert!(html.contains("Parameterized query deployed"));
+        assert!(html.contains("(HTTP 400), given by a person"));
 
         let sarif = export_findings_sarif_value(&pair);
         assert_eq!(
@@ -3695,6 +3877,7 @@ mod tests {
         );
 
         let enriched = vec![EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-LEAK".to_string(),
                 title: format!("Exposed token {aws_key}"),
@@ -3723,10 +3906,11 @@ mod tests {
                 id: 1,
                 finding_id: "F-LEAK".to_string(),
                 timestamp_ms: 1001,
-                verdict: "reproduced".to_string(),
+                verdict: "still_vulnerable".to_string(),
                 status_code: Some(200),
                 summary: format!("Still leaking {pan} and {b64_std}"),
                 evidence_blob_hash: None,
+                given_by: String::new(),
             }],
         }];
 
@@ -3805,6 +3989,7 @@ mod tests {
 
         // Also verify `deduplicate_enriched_findings` with `asset_id: None` and em-dash title
         let finding_emdash = EnrichedFinding {
+            screenshots: Vec::new(),
             finding: FindingRecord {
                 id: "F-UTF8".to_string(),
                 title: "IDOR — Invoice API".to_string(),
@@ -3841,6 +4026,7 @@ mod tests {
             created_at_ms: 1000,
         };
         let enriched = vec![EnrichedFinding {
+            screenshots: Vec::new(),
             finding,
             triage: Some(FindingTriageRecord {
                 finding_id: "f-1".to_string(),

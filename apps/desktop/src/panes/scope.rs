@@ -10,7 +10,10 @@
 use std::sync::Arc;
 
 use domain::{Actor, EventKind, WorkspaceEvent, WorkspaceStore};
-use policy::{ScopePolicy, ScopeProtocol, ScopeRule, ScopeRuleKind, ScopeRuleSpec};
+use policy::{
+    BurpScope, MAX_BURP_SCOPE_BYTES, SAVED_SCOPE_KEY, SavedScope, ScopePolicy, ScopeProtocol,
+    ScopeRule, ScopeRuleKind, ScopeRuleSpec, parse_burp_scope,
+};
 use serde::{Deserialize, Serialize};
 use weft::kit::Tone;
 use weft::{Act, Align, Builtin, Cx, El, col, row};
@@ -21,7 +24,6 @@ use crate::panes::Pane;
 use crate::panes::filter_form::{Form, check, line};
 use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space};
 
-const DESKTOP_SCOPE_KV: &str = "desktop_scope";
 const DESKTOP_CAPTURE_KV: &str = "desktop_capture";
 /// The rule panel's width.
 const PANEL_W: f32 = 560.0;
@@ -35,30 +37,15 @@ fn now_ms() -> i64 {
 
 // ---- Stored scope ------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
-struct StoredScope {
-    allow: Vec<String>,
-    deny: Vec<String>,
-    allow_loopback_lab: bool,
-    #[serde(default)]
-    rules: Vec<ScopeRule>,
-}
-
 #[derive(Default, Serialize, Deserialize)]
 struct CapturePrefs {
     record_out_of_scope: Option<bool>,
 }
 
 fn save_desktop_scope(store: &WorkspaceStore, scope: &ScopePolicy) -> Result<(), String> {
-    let saved = StoredScope {
-        allow: scope.allow_hosts().to_vec(),
-        deny: scope.deny_hosts().to_vec(),
-        allow_loopback_lab: scope.allow_loopback_lab(),
-        rules: scope.rules().to_vec(),
-    };
-    let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+    let raw = serde_json::to_string(&SavedScope::of(scope)).map_err(|e| e.to_string())?;
     store
-        .set_kv(DESKTOP_SCOPE_KV, &raw, now_ms())
+        .set_kv(SAVED_SCOPE_KEY, &raw, now_ms())
         .map_err(|e| e.to_string())
 }
 
@@ -131,6 +118,26 @@ fn rebuilt(current: &ScopePolicy, hosts: Option<Hosts>, rules: Vec<ScopeRule>) -
     )
     .with_passive_only_lock(current.passive_only_lock())
     .with_rules(rules)
+}
+
+/// The rules of the Burp options file at `path`; nothing is saved.
+async fn read_burp_scope(path: std::path::PathBuf) -> Result<BurpScope, String> {
+    tokio::task::spawn_blocking(move || {
+        let limits = domain::ImportLimits {
+            max_file_bytes: MAX_BURP_SCOPE_BYTES,
+            ..domain::ImportLimits::default()
+        };
+        let file = domain::open_import_file(&path, &limits).map_err(|e| e.to_string())?;
+        let mut raw = String::new();
+        std::io::Read::read_to_string(
+            &mut std::io::Read::take(file, MAX_BURP_SCOPE_BYTES),
+            &mut raw,
+        )
+        .map_err(|e| e.to_string())?;
+        parse_burp_scope(&raw).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 impl Host {
@@ -287,6 +294,8 @@ pub struct State {
     /// `None` until read.
     record: Option<bool>,
     saving: bool,
+    /// Rules read from a Burp options file, waiting for the operator to confirm them.
+    import: Option<BurpScope>,
     /// The tester's URL.
     test_url: String,
 }
@@ -316,6 +325,12 @@ impl State {
     pub fn count_words(&self) -> String {
         let h = self.hosts();
         format!("{} allowed, {} denied", h.allow.len(), h.deny.len())
+    }
+
+    /// Imported rules are waiting for confirmation.
+    #[cfg(test)]
+    pub fn importing_rules(&self) -> bool {
+        self.import.is_some()
     }
 
     pub fn passive_only_lock(&self) -> bool {
@@ -458,6 +473,94 @@ pub fn edit_rules(
 /// How many rules the saved scope has.
 pub fn saved_rule_count(app: &App) -> usize {
     app.target_scope.saved_rules().len()
+}
+
+/// The tag of the native open panel "Import Burp scope" asks for.
+const BURP_SCOPE_TAG: &str = "scope-burp";
+
+/// The options file the open panel chose is read, and its rules shown for confirmation.
+pub fn on_file_choice(app: &mut App, _act: &mut Act, choice: &weft::FileChoice) {
+    if choice.tag != BURP_SCOPE_TAG {
+        return;
+    }
+    let Some(path) = choice.paths.first() else {
+        return;
+    };
+    app.spawn(
+        read_burp_scope(path.clone()),
+        |app, _, result| match result {
+            Ok(found) => app.target_scope.import = Some(found),
+            Err(e) => app.toast(Tone::Danger, format!("Burp scope not read: {e}")),
+        },
+    );
+}
+
+/// Add the confirmed rules to the saved scope, leaving out those already there.
+fn add_imported(app: &mut App) {
+    let Some(found) = app.target_scope.import.take() else {
+        return;
+    };
+    let new: Vec<ScopeRuleSpec> = found.rules.iter().map(|r| r.spec().clone()).collect();
+    edit_rules(
+        app,
+        move |mut rules| {
+            for rule in new {
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
+            }
+            rules
+        },
+        "Added the Burp scope rules.".to_string(),
+    );
+}
+
+fn import_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
+    let t = cx.theme();
+    let Some(found) = &app.target_scope.import else {
+        return Vec::new();
+    };
+    let intro = if found.rules.is_empty() {
+        "The file holds no rule Penta can add. Nothing changes."
+    } else {
+        "These rules are added to the workspace scope. Include rules widen what tools may reach."
+    };
+    let mut dialog = ui::dialog("scope-import", "Import Burp scope")
+        .width(520.0)
+        .scroll_fields()
+        .field(ui::text::body(t, intro).w_full());
+    for (i, warning) in found.warnings.iter().enumerate() {
+        dialog = dialog.field(
+            ui::text::body(t, warning.clone())
+                .key(format!("scope-import-warning-{i}"))
+                .w_full(),
+        );
+    }
+    for (i, rule) in found.rules.iter().enumerate() {
+        dialog = dialog.field(
+            ui::text::body(t, rule.spec().to_string())
+                .key(format!("scope-import-rule-{i}"))
+                .w_full(),
+        );
+    }
+    for (i, note) in found.notes.iter().enumerate() {
+        dialog = dialog.field(
+            ui::text::body(t, note.clone())
+                .key(format!("scope-import-note-{i}"))
+                .color(t.colors.text_muted)
+                .w_full(),
+        );
+    }
+    let dialog = match found.rules.len() {
+        0 => dialog.close_only("Close"),
+        n => dialog.primary(
+            format!("Add {}", ui::count_label(n, "rule", "rules")),
+            |s: &mut App, _| add_imported(s),
+        ),
+    };
+    dialog
+        .on_dismiss(|s: &mut App, _| s.target_scope.import = None)
+        .build(cx)
 }
 
 /// Whether the proxy records out-of-scope traffic; `None` until read.
@@ -1003,6 +1106,20 @@ fn rules_group(app: &App, cx: &Cx, width: f32) -> El<App> {
         .icon(Builtin::Plus)
         .on_press(add_rule)
         .build(cx);
+    let import = ui::button(cx, "scope-burp-import", "Import Burp scope…", Kind::Quiet)
+        .disabled(app.host.is_none() || s.dirty())
+        .on_press(|_: &mut App, act: &mut Act| {
+            act.open_panel(
+                BURP_SCOPE_TAG,
+                weft::OpenOptions::new().title("Import Burp scope (options JSON)"),
+            );
+        })
+        .build(cx)
+        .tooltip(if s.dirty() {
+            "Revert or save your edits first"
+        } else {
+            "Rules from a Burp project or user options file"
+        });
     let control = if s.rules.is_empty() {
         row()
             .key("scope-rules-empty")
@@ -1019,12 +1136,20 @@ fn rules_group(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .min_w(0.0),
             )
             .child(add)
+            .child(import)
     } else {
         col()
             .w_full()
             .gap(tk.block)
             .child(rules_table(app, cx, width))
-            .child(row().w_full().align(Align::Center).child(add))
+            .child(
+                row()
+                    .w_full()
+                    .gap(tk.gap)
+                    .align(Align::Center)
+                    .child(add)
+                    .child(import),
+            )
     };
     form::section_notes(
         cx,
@@ -1137,6 +1262,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
     if let Some(panel) = s.editing.and_then(|at| rule_panel(app, cx, at)) {
         pane = pane.child(panel);
     }
+    pane = pane.children(import_dialog(app, cx));
     pane
 }
 
@@ -1262,9 +1388,9 @@ mod tests {
         assert!(next.passive_only_lock());
         assert_eq!(next.allow_hosts(), ["new.example"]);
         save_desktop_scope(&store, &next).unwrap();
-        let raw = store.get_kv(DESKTOP_SCOPE_KV).unwrap().unwrap();
-        let restored: StoredScope = serde_json::from_str(&raw).unwrap();
-        assert_eq!(restored.deny, vec!["ads.example"]);
+        let raw = store.get_kv(SAVED_SCOPE_KEY).unwrap().unwrap();
+        let restored: SavedScope = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.hosts.unwrap().deny, vec!["ads.example"]);
         assert_eq!(restored.rules[0].spec().host, "shop.example");
         // No hosts given: the current ones stay.
         let kept = rebuilt(&next, None, Vec::new());

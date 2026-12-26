@@ -25,7 +25,7 @@ use crate::App;
 use crate::host::{Host, now_ms, record_url};
 use crate::http_text::parse_request;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
 
 mod actions;
 mod bench;
@@ -237,7 +237,7 @@ impl State {
             }
             None => {
                 self.selected_script_id = None;
-                self.script_name = "New Script".to_string();
+                self.script_name = "New script".to_string();
                 self.script_source = SAMPLE_LUAU_SCRIPT.to_string();
             }
         }
@@ -337,118 +337,208 @@ fn new_check(app: &mut App) {
     app.extensions.tab = ExtensionsTab::YamlTemplates;
 }
 
-/// The island header's actions (`panes::header_actions`): the section's primary actions.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`): the section's search, tools and main
+/// action.
+pub fn header_tools(app: &App) -> ui::HeaderTools<App> {
     let st = &app.extensions;
-    let refresh = || {
-        ui::chrome_button("extensions-refresh", "Refresh", Builtin::Refresh)
-            .on_press(|app: &mut App, _| refresh_workspace_data(app))
-            .build(cx)
-            .tooltip("Reload extensions from the workspace")
+    let mut tools = ui::header_tools("extensions-toolbar");
+    let refresh = |tools: ui::HeaderTools<App>| {
+        tools.tool(
+            "extensions-refresh",
+            "Reload extensions",
+            Builtin::Refresh,
+            false,
+            |app: &mut App, _| refresh_workspace_data(app),
+        )
     };
-    let new_script_btn = || {
-        ui::chrome_button("extensions-script-new", "New script", Builtin::Plus)
-            .on_press(|app: &mut App, _| new_script(app))
-            .build(cx)
-            .tooltip("New Luau script")
+    let count = |shown: usize, total: usize| {
+        if shown == total {
+            ui::count_label(total, "extension", "extensions")
+        } else {
+            format!("{shown} of {total}")
+        }
     };
     match st.tab {
-        ExtensionsTab::Installed => vec![
-            refresh(),
-            new_script_btn(),
-            ui::chrome_button("extensions-tpl-new", "New check", Builtin::ListChecks)
-                .on_press(|app: &mut App, _| new_check(app))
-                .build(cx)
-                .tooltip("New YAML check"),
-        ],
-        ExtensionsTab::Available => vec![
-            refresh(),
-            ui::chrome_button(
+        ExtensionsTab::Installed => {
+            let total = catalog::installed_total(st);
+            if total > 0 {
+                tools = tools
+                    .search(
+                        "extensions-installed-search",
+                        "Search installed",
+                        &st.catalog.installed_query,
+                        |app: &mut App, v| app.extensions.catalog.installed_query = v,
+                    )
+                    .count(count(catalog::installed_rows(st).len(), total));
+            }
+            tools = refresh(tools)
+                .tool(
+                    "extensions-script-new",
+                    "New script",
+                    Builtin::Plus,
+                    false,
+                    |app: &mut App, _| new_script(app),
+                )
+                .tool(
+                    "extensions-tpl-new",
+                    "New check",
+                    Builtin::ListChecks,
+                    false,
+                    |app: &mut App, _| new_check(app),
+                );
+        }
+        ExtensionsTab::Available => {
+            let total = catalog::available_total(st);
+            if total > 0 {
+                tools = tools
+                    .search(
+                        "extensions-available-search",
+                        "Search available",
+                        &st.catalog.available_query,
+                        |app: &mut App, v| app.extensions.catalog.available_query = v,
+                    )
+                    .count(count(catalog::available_rows(st).len(), total));
+            }
+            tools = refresh(tools).tool(
                 "extensions-available-git",
                 "Add from Git URL",
                 Builtin::Plus,
-            )
-            .disabled(app.host.is_none())
-            .on_press(|app: &mut App, _| plugins::open_add_git(app))
-            .build(cx)
-            .tooltip("Install a plugin or skill from a Git repository"),
-        ],
-        ExtensionsTab::Runs => vec![refresh()],
-        ExtensionsTab::LuauScripts => vec![
-            new_script_btn(),
-            ui::chrome_button("extensions-script-run", "Run script", Builtin::Play)
-                .disabled(st.script_running)
-                .on_press(|app: &mut App, _| run_script_action(app))
-                .build(cx)
-                .tooltip(if st.script_running {
-                    "Running…"
-                } else {
-                    "Run on the chosen message"
-                }),
-            ui::chrome_button("extensions-script-save", "Save script", Builtin::Check)
-                .disabled(st.script_name.trim().is_empty())
-                .on_press(|app: &mut App, _| save_script_action(app, false))
-                .build(cx)
-                .tooltip("Save script"),
-        ],
-        ExtensionsTab::YamlTemplates => vec![
-            ui::chrome_button("extensions-tpl-new", "New check", Builtin::Plus)
-                .on_press(|app: &mut App, _| new_check(app))
-                .build(cx)
-                .tooltip("New check from the passive sample"),
-            ui::chrome_button("extensions-tpl-save", "Save check", Builtin::Check)
-                .disabled(st.yaml_validation.is_err())
-                .on_press(|app: &mut App, _| save_yaml_template_action(app))
-                .build(cx)
-                .tooltip("Save check"),
-        ],
-        ExtensionsTab::CheckRuns => {
-            let run = if st.check_running {
-                ui::chrome_button("extensions-run-stop", "Stop run", Builtin::Stop)
-                    .on_press(|app: &mut App, _| stop_check_run_action(app))
-                    .build(cx)
-                    .tooltip("Stop run")
-            } else {
-                ui::chrome_button("extensions-run-start", "Run over History", Builtin::Play)
-                    .disabled(st.chosen_templates.is_empty())
-                    .on_press(|app: &mut App, _| start_check_run_action(app))
-                    .build(cx)
-                    .tooltip("Run the chosen checks over History")
-            };
-            vec![
-                run,
-                ui::chrome_button("extensions-runs-clear", "Clear results", Builtin::Trash)
-                    .disabled(st.check_matches.is_empty())
-                    .on_press(|app: &mut App, _| clear_check_results_action(app))
-                    .build(cx)
-                    .tooltip("Clear results"),
-            ]
+                app.host.is_none(),
+                |app: &mut App, _| plugins::open_add_git(app),
+            );
         }
-        ExtensionsTab::ActiveCheckBench => vec![
-            ui::chrome_button("extensions-bench-run", "Run bench", Builtin::Play)
-                .disabled(st.bench_busy || app.host.is_none())
-                .on_press(|app: &mut App, _| run_active_bench_action(app))
-                .build(cx)
-                .tooltip(if st.bench_busy {
-                    "Running…"
-                } else {
-                    "Send the check's probes to the target"
-                }),
-        ],
+        ExtensionsTab::Runs => {
+            let jobs = st.plugins.jobs.len();
+            if jobs > 0 {
+                tools = tools.count(ui::count_label(jobs, "run", "runs"));
+            }
+            tools = refresh(tools);
+        }
+        ExtensionsTab::LuauScripts => {
+            let selected = st.selected_script_id.is_some();
+            tools = tools
+                .tool(
+                    "extensions-script-new",
+                    "New script",
+                    Builtin::Plus,
+                    false,
+                    |app: &mut App, _| new_script(app),
+                )
+                .tool(
+                    "extensions-script-save",
+                    "Save script",
+                    Builtin::Check,
+                    st.script_name.trim().is_empty(),
+                    |app: &mut App, _| save_script_action(app, false),
+                )
+                .more(
+                    MenuOption::new("Run on the sample message")
+                        .on_press(|app: &mut App, _| app.extensions.script_history_idx = 0),
+                )
+                .more(
+                    MenuOption::new("Duplicate")
+                        .disabled(!selected)
+                        .on_press(|app: &mut App, _| save_script_action(app, true)),
+                )
+                .more(
+                    MenuOption::new("Delete script")
+                        .disabled(!selected)
+                        .on_press(|app: &mut App, _| delete_script_action(app)),
+                )
+                .primary(
+                    "extensions-script-run",
+                    "Run script",
+                    Some(Builtin::Play),
+                    st.script_running,
+                    |app: &mut App, _| run_script_action(app),
+                );
+        }
+        ExtensionsTab::YamlTemplates => {
+            if !st.templates.is_empty() {
+                tools = tools.count(ui::count_label(st.templates.len(), "check", "checks"));
+            }
+            tools = tools
+                .tool(
+                    "extensions-tpl-new",
+                    "New check",
+                    Builtin::Plus,
+                    false,
+                    |app: &mut App, _| new_check(app),
+                )
+                .more(MenuOption::new("Passive sample").on_press(|app: &mut App, _| new_check(app)))
+                .more(
+                    MenuOption::new("Active sample").on_press(|app: &mut App, _| {
+                        app.extensions.selected_template_id = None;
+                        app.extensions.yaml_enabled = true;
+                        app.extensions
+                            .set_yaml_draft(sample_active_template_yaml().to_string());
+                    }),
+                )
+                .primary(
+                    "extensions-tpl-save",
+                    "Save check",
+                    None,
+                    st.yaml_validation.is_err(),
+                    |app: &mut App, _| save_yaml_template_action(app),
+                );
+        }
+        ExtensionsTab::CheckRuns => {
+            tools = tools.tool(
+                "extensions-runs-clear",
+                "Clear results",
+                Builtin::Trash,
+                st.check_matches.is_empty(),
+                |app: &mut App, _| clear_check_results_action(app),
+            );
+            tools = if st.check_running {
+                tools.primary(
+                    "extensions-run-stop",
+                    "Stop run",
+                    Some(Builtin::Stop),
+                    false,
+                    |app: &mut App, _| stop_check_run_action(app),
+                )
+            } else {
+                tools.primary(
+                    "extensions-run-start",
+                    "Run over History",
+                    Some(Builtin::Play),
+                    st.chosen_templates.is_empty(),
+                    |app: &mut App, _| start_check_run_action(app),
+                )
+            };
+        }
+        ExtensionsTab::ActiveCheckBench => {
+            tools = tools
+                .more(
+                    MenuOption::new("Active sample").on_press(|app: &mut App, _| {
+                        app.extensions.bench_yaml = sample_active_template_yaml().to_string();
+                        app.extensions.bench_error = None;
+                    }),
+                )
+                .primary(
+                    "extensions-bench-run",
+                    "Run bench",
+                    Some(Builtin::Play),
+                    st.bench_busy || app.host.is_none(),
+                    |app: &mut App, _| run_active_bench_action(app),
+                );
+        }
     }
+    tools
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Extensions).max(320.0);
     let size = Size::of(width);
     let body = match app.extensions.tab {
-        ExtensionsTab::Installed => catalog::view_installed(app, cx, width, size),
-        ExtensionsTab::Available => catalog::view_available(app, cx, width, size),
-        ExtensionsTab::LuauScripts => view_luau_scripts(app, cx, width, size),
-        ExtensionsTab::YamlTemplates => view_yaml_templates(app, cx, width, size),
+        ExtensionsTab::Installed => catalog::view_installed(app, cx),
+        ExtensionsTab::Available => catalog::view_available(app, cx),
+        ExtensionsTab::LuauScripts => view_luau_scripts(app, cx),
+        ExtensionsTab::YamlTemplates => view_yaml_templates(app, cx),
         ExtensionsTab::CheckRuns => view_check_runs(app, cx, width, size),
         ExtensionsTab::ActiveCheckBench => view_active_bench(app, cx, width, size),
-        ExtensionsTab::Runs => plugins::view_runs(app, cx, width, size),
+        ExtensionsTab::Runs => plugins::view_runs(app, cx),
     };
     col()
         .key("extensions-root")
@@ -472,24 +562,4 @@ fn note_line(cx: &Cx, key: &str, words: impl Into<String>, color: weft::Color) -
 /// A split of this pane filling `span`, the divider kept in the pane's state.
 fn split(app: &App, key: &'static str, span: (f32, f32)) -> ui::Split {
     ui::split(key, "Drag to resize", &app.extensions.splits.get(key), span)
-}
-
-/// A part over its chosen row's detail part, the divider between them resizes. Both are parts.
-fn table_over_detail(
-    app: &App,
-    cx: &Cx,
-    key: &'static str,
-    size: Size,
-    table: El<App>,
-    detail: Option<El<App>>,
-) -> El<App> {
-    match detail {
-        Some(detail) => split(app, key, app.body_span(cx, Pane::Extensions))
-            .axis(ui::Axis::Vertical)
-            .initial(if size == Size::Compact { 0.45 } else { 0.55 })
-            .build(cx, table, detail, move |s| s.extensions.splits.at(key))
-            .grow(1.0)
-            .h(0.0),
-        None => table.w_full().grow(1.0).h(0.0),
-    }
 }

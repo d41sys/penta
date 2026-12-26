@@ -49,6 +49,20 @@ fn step(rt: &mut Runtime<App>, folder: &Path, source: &str) {
     }
 }
 
+/// Waits until the window's text search finds `text` `count` times. A shell's echo, and its
+/// redraw after a resize, reach the screen a moment after the state that asked for them.
+fn until_found(rt: &mut Runtime<App>, folder: &Path, text: &str, count: usize) {
+    let mut opts = Options::new("terminal-live", folder);
+    opts.pictures = false;
+    let source = format!("settle\nfind {text}\nexpect-match-count {count}\nfind-clear\n");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while let Err(e) = run(rt, &source, &opts) {
+        assert!(Instant::now() < deadline, "{e}\nin:\n{source}");
+        std::thread::sleep(Duration::from_millis(20));
+        rt.run_proxied();
+    }
+}
+
 fn until(rt: &mut Runtime<App>, what: &str, done: impl FnMut(&App) -> bool) {
     until_for(rt, what, Duration::from_secs(45), done);
 }
@@ -506,6 +520,32 @@ fn a_suggested_command_waits_at_the_prompt_and_tells_the_mentor() {
     assert_eq!(told.payload["auto_executed"], false);
 }
 
+#[test]
+fn a_refused_commands_reason_stays_until_escape() {
+    let (_guard, folder) = workspace("/bin/sh");
+    let mut rt = runtime(&folder);
+    step(&mut rt, &folder, "size 1280 800\nsettle\n");
+    rt.update(|app, act| super::paste_command(app, act, "echo penta-review"));
+    until(&mut rt, "the command at the prompt", |app| {
+        app.terminal
+            .active_tab()
+            .is_some_and(|t| t.life == Life::Running)
+    });
+    rt.update(|app, act| super::paste_command(app, act, "rm -rf /"));
+    until(&mut rt, "the refusal", |app| {
+        app.terminal.paste_blocked.is_some()
+    });
+    step(
+        &mut rt,
+        &folder,
+        &format!(
+            "tick 100\nsettle\nexpect terminal-paste-blocked label contains Blocked by policy\n\
+             focus {INPUT_KEY}\nkey Escape\ntick 100\nsettle\n\
+             expect-missing terminal-paste-blocked\n"
+        ),
+    );
+}
+
 /// The cell's centre in the window: `row` and `col` on the screen, from 0.
 fn cell_point(rt: &mut Runtime<App>, row: u16, col: u16) -> (f32, f32) {
     let row_rect = rt.rect_of(&format!("terminal-screen-{row}")).unwrap();
@@ -598,7 +638,9 @@ fn an_unread_input_queue_does_not_hold_up_another_shell() {
     let Some((_guard, folder, mut rt)) = zsh_workspace() else {
         return;
     };
-    command(&mut rt, &folder, "sleep 30");
+    // Out of line mode, so a write the program does not read blocks. In line mode macOS drops
+    // what does not fit, and the queue drains by itself.
+    command(&mut rt, &folder, "stty -icanon; sleep 30");
     until(&mut rt, "sleep in the foreground", |app| {
         app.terminal
             .active_tab()
@@ -608,46 +650,31 @@ fn an_unread_input_queue_does_not_hold_up_another_shell() {
             == Some("sleep")
     });
     let parked = rt.state().terminal.active_tab().unwrap().id.clone();
-    rt.update(|app, _| {
-        let input = &app
-            .terminal
-            .active_tab()
-            .unwrap()
-            .pty
-            .as_ref()
-            .unwrap()
-            .input;
-        for _ in 0..session::INPUT_QUEUE {
-            let _ = input.try_send(Outgoing::Bytes(
-                session::Input::Raw,
-                vec![b'x'; super::MAX_PTY_WRITE_BYTES],
-            ));
-        }
-        let start = Instant::now();
-        while app
-            .terminal
-            .active_tab()
-            .unwrap()
-            .pty
-            .as_ref()
-            .unwrap()
-            .input
-            .capacity()
-            > 0
-        {
-            assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "the parked PTY accepted all the input"
-            );
-            session::write_bytes_to_pty(
-                app,
-                &parked,
-                vec![b'x'; super::MAX_PTY_WRITE_BYTES],
-                session::Input::Raw,
-            );
-        }
-        session::write_bytes_to_pty(app, &parked, vec![b'x'], session::Input::Raw);
+    let queue = rt
+        .state()
+        .terminal
+        .active_tab()
+        .unwrap()
+        .pty
+        .as_ref()
+        .unwrap()
+        .input
+        .clone();
+    let unread = |len| Outgoing::Bytes(session::Input::Raw, vec![b'x'; len]);
+    // More than any PTY buffers: the writer thread takes it and stays in that write.
+    assert!(
+        queue
+            .try_send(unread(4 * super::MAX_PTY_WRITE_BYTES))
+            .is_ok()
+    );
+    until(&mut rt, "the writer to take the large write", |_| {
+        queue.capacity() == session::INPUT_QUEUE
     });
+    for _ in 0..session::INPUT_QUEUE {
+        assert!(queue.try_send(unread(1)).is_ok());
+    }
+    drop(queue);
+    rt.update(|app, _| session::write_bytes_to_pty(app, &parked, vec![b'x'], session::Input::Raw));
     assert!(
         rt.state()
             .shell
@@ -1126,7 +1153,7 @@ fn the_lock_is_never_loosened_by_a_saved_rule_and_the_stricter_decision_wins() {
         (deny(), Allow, "deny"),
         (Allow, deny(), "deny"),
     ] {
-        let got = match super::stricter(a, b) {
+        let got = match a.strictest(b) {
             Allow => "allow",
             RequireApproval { .. } => "approval",
             Deny { .. } => "deny",
@@ -2224,19 +2251,12 @@ fn the_approval_banner_shows_a_long_command_whole_and_selectable() {
     // It is selectable text: the window's text search takes it in, once more than without the
     // banner (the typed line is on the screen too).
     let last = "w057-";
-    step(
-        &mut rt,
-        &folder,
-        &format!("find {last}\nexpect-match-count 2\nfind-clear\npress terminal-approval-cancel\n"),
-    );
+    until_found(&mut rt, &folder, last, 2);
+    step(&mut rt, &folder, "press terminal-approval-cancel\n");
     until(&mut rt, "the refusal", |app| {
         blocks(app).iter().any(|b| b.refused.is_some())
     });
-    step(
-        &mut rt,
-        &folder,
-        &format!("tick 100\nsettle\nfind {last}\nexpect-match-count 1\nfind-clear\n"),
-    );
+    until_found(&mut rt, &folder, last, 1);
 }
 
 #[test]

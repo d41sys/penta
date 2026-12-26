@@ -374,17 +374,23 @@ pub fn run_compromise_assessment(timeline: &ForensicTimeline) -> CompromiseAsses
         .fold(0u8, |acc, f| acc.saturating_add(f.severity.risk_weight()))
         .min(100);
 
+    let source = match timeline.source.as_str() {
+        "okta" => "Okta",
+        "entra_id" => "Microsoft Entra ID",
+        "github" => "GitHub",
+        other => other,
+    };
     let summary = if findings.is_empty() {
         format!(
             "Analyzed {} {} audit events; no high-signal compromise chains detected.",
             timeline.events.len(),
-            timeline.source
+            source
         )
     } else {
         format!(
             "Analyzed {} {} audit events; detected {} compromise finding(s) across {} actor(s) (risk score {}/100).",
             timeline.events.len(),
-            timeline.source,
+            source,
             findings.len(),
             affected_actors.len(),
             risk_score

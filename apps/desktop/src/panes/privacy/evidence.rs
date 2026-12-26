@@ -8,10 +8,10 @@ use domain::{
 use policy::ActionRisk;
 use protect::{
     ConsentBasis, LinddunCategory as LineageLinddunCategory, PrivacyFinding, PrivacyLineageReport,
-    PrivacySeverity as LineageSeverity,
+    PrivacySeverity as LineageSeverity, SecretScanner,
 };
 use proxy::{
-    DsarSurfaceStatus, DsarVerdict, DsarVerifyConfig, PrivacyFindingCategory,
+    DsarSurfaceResult, DsarSurfaceStatus, DsarVerdict, DsarVerifyConfig, PrivacyFindingCategory,
     PrivacySeverity as AuditSeverity,
 };
 use weft::kit::Tone;
@@ -123,13 +123,21 @@ pub fn render_privacy_export(
     input: &PrivacyEvidencePackInput,
     format: ExportPreviewFormat,
 ) -> Result<RedactedPrivacyExport, String> {
+    // The domain gate knows token formats and personal data; headers, cookies and written
+    // passwords are safe mode's.
+    let (input, masked) = SecretScanner::new()
+        .redact_safe_strings(input)
+        .map_err(|err| err.to_string())?;
+    let input = &input;
     let res = match format {
         ExportPreviewFormat::RopaMarkdown => export_ropa_markdown(input),
         ExportPreviewFormat::DpiaMarkdown => export_dpia_markdown(input),
         ExportPreviewFormat::RegulatoryJson => export_regulatory_evidence_pack_json(input),
         ExportPreviewFormat::SafeHtml => export_privacy_pack_html(input),
     };
-    res.map_err(|err| err.to_string())
+    let mut artifact = res.map_err(|err| err.to_string())?;
+    artifact.redaction_count += masked;
+    Ok(artifact)
 }
 
 /// Filter lineage findings that represent AI training-data governance alerts
@@ -231,20 +239,58 @@ pub(super) fn dsar_verdict_label(verdict: DsarVerdict) -> &'static str {
         DsarVerdict::RetainedPii => "Retained PII",
         DsarVerdict::ErasureRequestFailed => "Erasure failed",
         DsarVerdict::PreCheckNotFound => "Canary not found first",
+        DsarVerdict::Unconfirmed => "Not confirmed",
     }
 }
 
-/// One verification URL's pre- and post-erasure result; `-` where a step did not run.
+/// A saved check holds its verdict as the words that were shown.
+pub(super) mod saved_verdict {
+    use proxy::DsarVerdict;
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    use super::dsar_verdict_label;
+
+    pub fn serialize<S: Serializer>(verdict: &DsarVerdict, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str(dsar_verdict_label(*verdict))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<DsarVerdict, D::Error> {
+        let words = String::deserialize(from)?;
+        [
+            DsarVerdict::Erased,
+            DsarVerdict::RetainedPii,
+            DsarVerdict::ErasureRequestFailed,
+            DsarVerdict::PreCheckNotFound,
+            DsarVerdict::Unconfirmed,
+        ]
+        .into_iter()
+        .find(|verdict| dsar_verdict_label(*verdict) == words)
+        .ok_or_else(|| de::Error::custom(format!("unknown verdict '{words}'")))
+    }
+}
+
+/// One checked URL: what it says about the erasure and why, then its two answers.
 pub(super) fn endpoint_status_line(ep: &DsarSurfaceStatus) -> String {
-    let status = |s: Option<u16>| s.map_or_else(|| "-".to_string(), |s| s.to_string());
-    let found = ep
-        .pre_erasure_canary_found
-        .map_or_else(|| "-".to_string(), |f| f.to_string());
+    let status = |s: Option<u16>| s.map_or_else(|| "no answer".to_string(), |s| s.to_string());
+    let before = match ep.pre_erasure_canary_found {
+        None => "not read".to_string(),
+        Some(true) => format!("{} with the marker", status(ep.pre_erasure_status)),
+        Some(false) => format!("{} without the marker", status(ep.pre_erasure_status)),
+    };
+    let Some(result) = ep.result else {
+        return format!("{}. Before: {before}.", ep.url);
+    };
+    let label = match result {
+        DsarSurfaceResult::Kept => "Kept",
+        DsarSurfaceResult::Gone => "Gone",
+        DsarSurfaceResult::Unconfirmed => "Not confirmed",
+        DsarSurfaceResult::Unproven => "Proves nothing",
+    };
     format!(
-        "pre={} (found={found}), post={} (retained={})",
-        status(ep.pre_erasure_status),
-        status(ep.post_erasure_status),
-        ep.post_erasure_canary_found
+        "{}: {label}, {}. Before: {before}. After: {}.",
+        ep.url,
+        ep.reason,
+        status(ep.post_erasure_status)
     )
 }
 
@@ -252,7 +298,7 @@ pub(super) fn dsar_verdict_tone(verdict: DsarVerdict) -> Tone {
     match verdict {
         DsarVerdict::Erased => Tone::Success,
         DsarVerdict::RetainedPii | DsarVerdict::ErasureRequestFailed => Tone::Danger,
-        DsarVerdict::PreCheckNotFound => Tone::Warning,
+        DsarVerdict::PreCheckNotFound | DsarVerdict::Unconfirmed => Tone::Warning,
     }
 }
 

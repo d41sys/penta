@@ -380,11 +380,15 @@ fn start(app: &mut App, launch: Launch, plan: Plan) {
             });
         }
     };
+    let work = policy::stop::begin(policy::stop::WorkKind::Replay);
+    work.sets(Arc::clone(&cancel));
     app.spawn(
         async move {
+            let _work = work;
             let egress = Egress {
                 policy: host.scope.lock().await.clone(),
                 pacer: host.pacer.lock().await.clone(),
+                upstream: proxy::Upstream::load(&host.store)?,
             };
             match launch {
                 Launch::Fuzz(approval) => {

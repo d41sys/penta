@@ -232,12 +232,23 @@ EOF"#;
         let tool = fake_tool(tmp.path(), echo);
         let got = run(&tool, tmp.path(), RULE, &[]).await.unwrap();
         let said = &got.findings[0].message;
+        // Word by word: the rule file's random folder name may itself hold `p/`.
+        let words: Vec<&str> = said.split_whitespace().collect();
+        assert!(words.contains(&"--sarif"), "{said}");
+        let configs: Vec<&str> = words
+            .windows(2)
+            .filter(|w| w[0] == "--config")
+            .map(|w| w[1])
+            .collect();
         assert!(
-            said.contains("--sarif") && said.contains("--config"),
+            matches!(configs[..], [c] if c.starts_with('/') && c.ends_with("/rules.yaml")),
             "{said}"
         );
         assert!(
-            !said.contains("--config auto") && !said.contains("p/"),
+            !words.iter().any(|w| *w == "auto"
+                || w.starts_with("p/")
+                || w.starts_with("http")
+                || w.starts_with("--config=")),
             "{said}"
         );
     }

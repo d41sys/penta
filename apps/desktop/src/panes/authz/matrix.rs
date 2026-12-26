@@ -3,6 +3,7 @@
 //! with what the cell means in plain words. Nothing shows in the pair until a cell is chosen.
 
 use domain::TrafficRecord;
+use proxy::authz::SENT_WITHOUT;
 use weft::kit::{ContextMenu, MenuOption, ProgressBar, Tone};
 use weft::{Align, Builtin, Cx, El, col, el, row};
 
@@ -19,7 +20,7 @@ use crate::panes::editor::pair::{Half, Pair, Status, Which};
 use crate::panes::filter_form::{Form, chip, chip_w, chips, line};
 use crate::panes::message::{self, MenuKind};
 use ui::theme;
-use ui::{self, FadeScroll, Item, Kind, Tokens, grid, space};
+use ui::{self, FadeScroll, Kind, Tokens, grid, space};
 
 /// The width of the filter panel.
 const FILTER_W: f32 = 380.0;
@@ -49,21 +50,21 @@ fn lay_out(app: &App, all: &[MatrixRow], rows: &[MatrixRow]) -> (Vec<String>, Ve
         .chain(saved.vault_roles.iter().map(String::as_str))
         .chain(["Unauthenticated"])
         .collect();
+    // A cell is a replay, or an identity that was not sent; a row that failed is neither.
+    let is_cell =
+        |r: &MatrixRow| r.replay_traffic_id.is_some() || r.verdict != MatrixVerdict::Error;
     for r in all {
-        if r.replay_traffic_id.is_some() && !known.contains(&r.identity.as_str()) {
+        if is_cell(r) && !known.contains(&r.identity.as_str()) {
             known.push(&r.identity);
         }
     }
     // With no replay at all (a run that reached nothing), the identities set up still head
     // the columns, so a failed request has a place in the matrix.
-    let any_replay = all.iter().any(|r| r.replay_traffic_id.is_some());
+    let any_replay = all.iter().any(is_cell);
     let columns: Vec<String> = if any_replay {
         known
             .into_iter()
-            .filter(|name| {
-                all.iter()
-                    .any(|r| r.replay_traffic_id.is_some() && r.identity == *name)
-            })
+            .filter(|name| all.iter().any(|r| is_cell(r) && r.identity == *name))
             .map(str::to_string)
             .collect()
     } else {
@@ -100,23 +101,44 @@ fn lay_out(app: &App, all: &[MatrixRow], rows: &[MatrixRow]) -> (Vec<String>, Ve
             }
         };
         let line = &mut lines[at].1;
-        if r.replay_traffic_id.is_none() {
-            line.failed = Some(r.clone());
-        } else if let Some(col) = columns.iter().position(|c| *c == r.identity) {
-            line.cells[col] = Some(r.clone());
+        match columns.iter().position(|c| *c == r.identity) {
+            Some(col) => line.cells[col] = Some(r.clone()),
+            None if r.replay_traffic_id.is_none() => line.failed = Some(r.clone()),
+            None => {}
         }
     }
     (columns, lines.into_iter().map(|(_, l)| l).collect())
 }
 
-/// What a cell means, in plain words.
+/// What a cell means, in plain words, followed by the parameters its replay was sent without.
 pub(super) fn explain(row: &MatrixRow) -> String {
+    let detail = row.error_detail.as_deref().unwrap_or_default();
+    // The bypass words quote the whole note already.
+    let Some(at) = detail
+        .find(SENT_WITHOUT)
+        .filter(|_| row.verdict != MatrixVerdict::Bypass)
+    else {
+        return explain_verdict(row);
+    };
+    let mut plain = row.clone();
+    plain.error_detail =
+        Some(detail[..at].trim_end_matches("; ").to_string()).filter(|d| !d.is_empty());
+    format!("{} Note: {}.", explain_verdict(&plain), &detail[at..])
+}
+
+fn explain_verdict(row: &MatrixRow) -> String {
     let alike = (row.similarity * 100.0).round() as u32;
     match row.verdict {
-        MatrixVerdict::Bypass => format!(
-            "The same response as the owner's: status {} and {alike}% alike. Likely broken access control.",
-            row.replay_status
-        ),
+        MatrixVerdict::Bypass => {
+            let same = format!(
+                "The same response as the owner's: status {} and {alike}% alike. Likely broken access control.",
+                row.replay_status
+            );
+            match &row.error_detail {
+                Some(note) => format!("{same} Before you report it: {note}."),
+                None => same,
+            }
+        }
         MatrixVerdict::Enforced => match row.replay_status {
             401 | 403 => format!("Refused with {}. Access control held.", row.replay_status),
             // The run keeps the verdict, not what decided it: a redirect and a refusal marker
@@ -127,9 +149,21 @@ pub(super) fn explain(row: &MatrixRow) -> String {
             ),
             _ => "The response carries a refusal marker. Access control held.".to_string(),
         },
-        MatrixVerdict::Inconclusive => format!(
-            "Not the owner's response ({alike}% alike) and not a refusal: status {}. Check it by hand.",
-            row.replay_status
+        MatrixVerdict::Inconclusive => match (&row.error_detail, row.replay_traffic_id) {
+            (Some(why), None) => format!("Not checked: {why}. Check it by hand."),
+            (Some(why), Some(_)) => {
+                format!("Status {}: {why}. Check it by hand.", row.replay_status)
+            }
+            (None, _) => format!(
+                "Not the owner's response ({alike}% alike) and not a refusal: status {}. Check it by hand.",
+                row.replay_status
+            ),
+        },
+        MatrixVerdict::Expired => format!(
+            "Not checked: {}. Store a new credential for this identity, or press Run to try it again.",
+            row.error_detail
+                .as_deref()
+                .unwrap_or("its credential is no longer good")
         ),
         MatrixVerdict::Error => {
             let said = row
@@ -149,146 +183,151 @@ fn verdict_tone(v: MatrixVerdict) -> Tone {
     match v {
         MatrixVerdict::Bypass | MatrixVerdict::Error => Tone::Danger,
         MatrixVerdict::Enforced => Tone::Success,
-        MatrixVerdict::Inconclusive => Tone::Warning,
+        MatrixVerdict::Inconclusive | MatrixVerdict::Expired => Tone::Warning,
     }
 }
 
-fn toolbar(app: &App, cx: &Cx, width: f32, counts: VerdictCounts, shown: usize) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The Results tab's header tools: the search, the result filter, the count, live checking
+/// and Clear results.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    mut tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let s = &app.authz;
     let has_results = !s.results.is_empty() || !s.session_errors.is_empty();
-    let count = if shown == counts.all {
-        ui::count_label(shown, "check", "checks")
-    } else {
-        format!("{shown} of {}", counts.all)
-    };
-    let count_w = ui::text_w(tk.text.label.size, &count) + space::XS;
-    let search_w =
-        (width - 2.0 * tk.inset - count_w - 2.0 * tk.control_h - 3.0 * tk.gap).clamp(160.0, 320.0);
-    let search = ui::field(cx, "authz-search", "Search results", &s.filter_text)
-        .placeholder("Search method, URL or identity…")
-        .on_change(|app: &mut App, _, v: String| app.authz.filter_text = v)
-        .build(cx)
-        .w(search_w);
-
-    let panel = s.filter_open.then(|| {
-        let form = Form::of(cx, FILTER_W);
-        let item = |key: &str, label: String, target: VerdictFilter| {
-            let w = chip_w(cx, &label, false);
-            (
-                chip(
-                    cx,
-                    key.to_string(),
-                    &label,
-                    None,
-                    s.verdict_filter == target,
-                    move |app| app.authz.verdict_filter = target,
-                ),
-                w,
+    let live = s.saved.live;
+    if has_results {
+        let all_rows = build_matrix_rows(&s.results, &s.session_errors);
+        let counts = count_verdicts(&all_rows);
+        let shown = filter_and_sort_rows(&all_rows, s.verdict_filter, &s.filter_text, s.sort).len();
+        tools = tools
+            .count(if shown == counts.all {
+                ui::count_label(shown, "check", "checks")
+            } else {
+                format!("{shown} of {}", counts.all)
+            })
+            .search(
+                "authz-search",
+                "Search results",
+                &s.filter_text,
+                |app: &mut App, v| app.authz.filter_text = v,
             )
-        };
-        let results = chips(
+            .filter(
+                "authz-filter",
+                usize::from(s.verdict_filter != VerdictFilter::All),
+                |app: &mut App, open| app.authz.filter_open = open,
+                s.filter_open.then(|| filter_panel(app, cx, counts)),
+            )
+            .more(
+                MenuOption::new("Clear results")
+                    .icon(Builtin::Trash)
+                    .on_press(|app: &mut App, _| clear_results(app)),
+            );
+    }
+    tools.more(
+        MenuOption::new("Check new requests live")
+            .checked(live)
+            .on_press(move |app: &mut App, _| toggle_live(app, !live)),
+    )
+}
+
+/// The result filter and the order, over the header's Filter button.
+fn filter_panel(app: &App, cx: &Cx, counts: VerdictCounts) -> El<App> {
+    let s = &app.authz;
+    let form = Form::of(cx, FILTER_W);
+    let item = |key: &str, label: String, target: VerdictFilter| {
+        let w = chip_w(cx, &label, false);
+        (
+            chip(
+                cx,
+                key.to_string(),
+                &label,
+                None,
+                s.verdict_filter == target,
+                move |app| app.authz.verdict_filter = target,
+            ),
+            w,
+        )
+    };
+    let results = chips(
+        cx,
+        form,
+        vec![
+            item(
+                "authz-filter-all",
+                format!("All {}", counts.all),
+                VerdictFilter::All,
+            ),
+            item(
+                "authz-filter-bypass",
+                format!("Bypassed {}", counts.bypass),
+                VerdictFilter::Bypass,
+            ),
+            item(
+                "authz-filter-enforced",
+                format!("Enforced {}", counts.enforced),
+                VerdictFilter::Enforced,
+            ),
+            item(
+                "authz-filter-inconclusive",
+                format!("Unknown {}", counts.inconclusive),
+                VerdictFilter::Inconclusive,
+            ),
+            item(
+                "authz-filter-expired",
+                format!("Expired {}", counts.expired),
+                VerdictFilter::Expired,
+            ),
+            item(
+                "authz-filter-error",
+                format!("Error {}", counts.error),
+                VerdictFilter::Error,
+            ),
+        ],
+    );
+    let sort_idx = match s.sort {
+        AuthzSort::Newest => 0,
+        AuthzSort::Verdict => 1,
+        AuthzSort::Host => 2,
+    };
+    let sort = ui::select("authz-sort", "Sort by")
+        .options(["Newest", "Most serious", "Host"])
+        .selected(Some(sort_idx))
+        .open(s.open_menu == Some(OpenMenu::Sort))
+        .on_open(|app: &mut App, open| {
+            app.authz.open_menu = open.then_some(OpenMenu::Sort);
+        })
+        .on_choose(|app, idx| {
+            app.authz.sort = match idx {
+                1 => AuthzSort::Verdict,
+                2 => AuthzSort::Host,
+                _ => AuthzSort::Newest,
+            };
+        })
+        .build(cx);
+    ui::popover_panel("authz-filter-panel", "authz-filter", "Filter")
+        .width(FILTER_W)
+        .child(line(cx, form, "authz-filters", "Result", results))
+        .child(line(
             cx,
             form,
-            vec![
-                item(
-                    "authz-filter-all",
-                    format!("All {}", counts.all),
-                    VerdictFilter::All,
-                ),
-                item(
-                    "authz-filter-bypass",
-                    format!("Bypassed {}", counts.bypass),
-                    VerdictFilter::Bypass,
-                ),
-                item(
-                    "authz-filter-enforced",
-                    format!("Enforced {}", counts.enforced),
-                    VerdictFilter::Enforced,
-                ),
-                item(
-                    "authz-filter-inconclusive",
-                    format!("Unknown {}", counts.inconclusive),
-                    VerdictFilter::Inconclusive,
-                ),
-                item(
-                    "authz-filter-error",
-                    format!("Error {}", counts.error),
-                    VerdictFilter::Error,
-                ),
-            ],
-        );
-        let sort_idx = match s.sort {
-            AuthzSort::Newest => 0,
-            AuthzSort::Verdict => 1,
-            AuthzSort::Host => 2,
-        };
-        let sort = ui::select("authz-sort", "Sort by")
-            .options(["Newest", "Most serious", "Host"])
-            .selected(Some(sort_idx))
-            .open(s.open_menu == Some(OpenMenu::Sort))
-            .on_open(|app: &mut App, open| {
-                app.authz.open_menu = open.then_some(OpenMenu::Sort);
-            })
-            .on_choose(|app, idx| {
-                app.authz.sort = match idx {
-                    1 => AuthzSort::Verdict,
-                    2 => AuthzSort::Host,
-                    _ => AuthzSort::Newest,
-                };
-            })
-            .build(cx);
-        ui::popover_panel("authz-filter-panel", "authz-filter", "Filter")
-            .width(FILTER_W)
-            .child(line(cx, form, "authz-filters", "Result", results))
-            .child(line(
-                cx,
-                form,
-                "authz-sort-line",
-                "Sort by",
-                row().w_full().child(sort),
-            ))
-            .on_reset(
-                s.verdict_filter != VerdictFilter::All || s.sort != AuthzSort::Newest,
-                |app: &mut App, _| {
-                    app.authz.verdict_filter = VerdictFilter::All;
-                    app.authz.sort = AuthzSort::Newest;
-                },
-            )
-            .on_close(|app: &mut App, _| {
-                app.authz.filter_open = false;
-                app.authz.open_menu = None;
-            })
-            .build(cx)
-    });
-
-    let live = s.saved.live;
-    ui::toolbar("authz-toolbar", width)
-        .start(Item::new(search, search_w))
-        .end(Item::new(
-            ui::text::label(t, count).color(t.colors.text_muted),
-            count_w,
+            "authz-sort-line",
+            "Sort by",
+            row().w_full().child(sort),
         ))
-        .filter(
-            cx,
-            "authz-filter",
-            usize::from(s.verdict_filter != VerdictFilter::All),
-            |app: &mut App, open| app.authz.filter_open = open,
-            panel,
+        .on_reset(
+            s.verdict_filter != VerdictFilter::All || s.sort != AuthzSort::Newest,
+            |app: &mut App, _| {
+                app.authz.verdict_filter = VerdictFilter::All;
+                app.authz.sort = AuthzSort::Newest;
+            },
         )
-        .more(
-            MenuOption::new("Check new requests live")
-                .checked(live)
-                .on_press(move |app: &mut App, _| toggle_live(app, !live)),
-        )
-        .more(
-            MenuOption::new("Clear results")
-                .icon(Builtin::Trash)
-                .disabled(!has_results)
-                .on_press(|app: &mut App, _| clear_results(app)),
-        )
-        .build(app, cx)
+        .on_close(|app: &mut App, _| {
+            app.authz.filter_open = false;
+            app.authz.open_menu = None;
+        })
+        .build(cx)
 }
 
 /// The run's progress, one line under the toolbar while there is a run to show.
@@ -299,7 +338,7 @@ fn progress(app: &App, cx: &Cx) -> Option<El<App>> {
     let frac = if run.total == 0 {
         0.0_f64
     } else {
-        run.done as f64 / run.total as f64
+        run.tested as f64 / run.total as f64
     };
     let (state, tone) = match run.state {
         AuthzRunState::Running => ("checking", Tone::Neutral),
@@ -307,6 +346,8 @@ fn progress(app: &App, cx: &Cx) -> Option<El<App>> {
         AuthzRunState::Finished => ("finished", Tone::Success),
         AuthzRunState::Stopped => ("stopped", Tone::Warning),
     };
+    // With nothing replayed a tinted track reads as a full bar.
+    let bar_tone = if run.tested == 0 { Tone::Neutral } else { tone };
     let words = format!(
         "Run {} {state}: {} of {} replayed",
         run.id, run.tested, run.total
@@ -324,7 +365,7 @@ fn progress(app: &App, cx: &Cx) -> Option<El<App>> {
                 ProgressBar::new("authz-progress", "Run progress")
                     .value(Some(frac))
                     .value_text(format!("{}%", (frac * 100.0).round() as u32))
-                    .tone(tone)
+                    .tone(bar_tone)
                     .build(cx)
                     .w(0.0)
                     .grow(1.0),
@@ -341,7 +382,6 @@ fn progress(app: &App, cx: &Cx) -> Option<El<App>> {
 pub(super) fn tab(app: &App, cx: &Cx, width: f32) -> El<App> {
     let s = &app.authz;
     let all_rows = build_matrix_rows(&s.results, &s.session_errors);
-    let counts = count_verdicts(&all_rows);
     let visible = filter_and_sort_rows(&all_rows, s.verdict_filter, &s.filter_text, s.sort);
     let chosen = s
         .selected_row_key
@@ -353,7 +393,6 @@ pub(super) fn tab(app: &App, cx: &Cx, width: f32) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
-        .child(toolbar(app, cx, width, counts, visible.len()))
         .children(progress(app, cx));
 
     if !s.loaded && s.results.is_empty() {
@@ -398,7 +437,7 @@ pub(super) fn tab(app: &App, cx: &Cx, width: f32) -> El<App> {
     }
 
     let (columns, lines) = lay_out(app, &all_rows, &visible);
-    let part_h = app.below_toolbar(cx, Pane::Authz) - progress_h(app, cx);
+    let part_h = app.body_box(cx, Pane::Authz).1 - progress_h(app, cx);
     let table_part = results_part(app, cx, width, &columns, &lines, chosen);
     let body = match chosen.filter(|r| r.replay_traffic_id.is_some() || s.show_owner) {
         Some(row) => {
@@ -463,7 +502,11 @@ fn results_part(
     ];
     let identity_cols: Vec<grid::Col> = columns
         .iter()
-        .map(|name| grid::Col::text(name, 140.0))
+        .map(|name| {
+            // Wide enough for the identity's name, up to a point.
+            let words = ui::text_w(Tokens::of(cx.theme()).text.body.size, name);
+            grid::Col::text(name, (words + 64.0).clamp(140.0, 260.0))
+        })
         .collect();
     let identities = grid::Table::new(&ink, &identity_cols);
     // The request takes what the identity columns leave while they all fit beside at least a
@@ -492,7 +535,11 @@ fn results_part(
             .row(
                 false,
                 [
-                    Some(grid::data(&ink, line.method.clone(), ink.body)),
+                    Some(grid::data(
+                        &ink,
+                        line.method.clone(),
+                        theme::method_color(t, &line.method),
+                    )),
                     Some(grid::mono(&ink, line.url.clone(), ink.body)),
                     Some(owner),
                 ],
@@ -640,7 +687,7 @@ fn cell_of(
     if chosen {
         cell = cell.fill(ink.selection).hover_fill(ink.selection);
     }
-    if r.replay_traffic_id.is_some() {
+    if !identity.is_empty() {
         cell = cell.child(el().size(8.0, 8.0).radius(4.0).fill(colour).shrink(0.0));
     }
     cell.child(grid::words(ink, words, r.verdict.color(t)).key(words_key))
@@ -776,7 +823,24 @@ mod tests {
     fn a_verdict_is_explained_in_plain_words_with_the_numbers_it_has() {
         let bypass = explain(&row(MatrixVerdict::Bypass, 200, 0.97));
         assert!(bypass.contains("97% alike") && bypass.contains("broken access control"));
+        let mut with_note = row(MatrixVerdict::Bypass, 200, 0.97);
+        with_note.error_detail = Some("it was also sent x-key (1)".to_string());
+        assert!(explain(&with_note).contains("it was also sent x-key (1)"));
         assert!(explain(&row(MatrixVerdict::Enforced, 403, 0.0)).contains("Refused with 403"));
+        let mut refused = row(MatrixVerdict::Enforced, 403, 0.0);
+        refused.error_detail = Some("it was sent without sid (1)".to_string());
+        let refused = explain(&refused);
+        assert!(refused.contains("Refused with 403") && refused.contains("without sid"));
+        // What was removed is said after the ordinary words, not instead of them.
+        let mut unsure = row(MatrixVerdict::Inconclusive, 200, 0.4);
+        unsure.error_detail = Some("it was sent without sid (1)".to_string());
+        let unsure = explain(&unsure);
+        assert!(unsure.contains("40% alike") && unsure.contains("without sid"));
+        let mut broken = row(MatrixVerdict::Error, 500, 0.0);
+        broken.error_detail =
+            Some("Replay returned status 500; it was sent without sid (1)".into());
+        let broken = explain(&broken);
+        assert!(broken.contains("status 500") && broken.contains("without sid"));
         // A 3xx may be a redirect or a response with a refusal marker; the words claim neither alone.
         let redirected = explain(&row(MatrixVerdict::Enforced, 302, 0.0));
         assert!(redirected.contains("a redirect") && redirected.contains("refusal marker"));

@@ -17,7 +17,6 @@ use proxy::{
 
 use crate::host::Host;
 
-const CONNECTION_LIMIT: usize = 500;
 const FRAME_LIMIT: usize = 500;
 const SECURITY_FRAME_LIMIT: usize = 200;
 
@@ -125,7 +124,7 @@ impl Host {
     ) -> impl Future<Output = Result<Vec<WsConnectionRecord>, String>> + Send + 'static {
         let store = self.store.clone();
         async move {
-            tokio::task::spawn_blocking(move || store.list_ws_connections(CONNECTION_LIMIT))
+            tokio::task::spawn_blocking(move || store.all_ws_connections())
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())
@@ -164,7 +163,10 @@ impl Host {
                         .get(hash)
                         .ok()
                         .map(|b| Arc::new(WsPayload::from_bytes(&b))),
-                    None => Some(Arc::new(WsPayload::from_bytes(&[]))),
+                    // No blob: empty, or not stored.
+                    None => (frame.payload_len.unwrap_or(0) == 0
+                        && frame.payload_preview.is_empty())
+                    .then(|| Arc::new(WsPayload::from_bytes(&[]))),
                 };
                 Ok(WsFrameDetail { frame, payload })
             })
@@ -269,7 +271,7 @@ impl Host {
                     Some(text) => (
                         format!("ws-frame-{frame_id}.txt"),
                         protect::SecretScanner::new()
-                            .redact_text_for_export(text)
+                            .redact_safe(text)
                             .0
                             .into_bytes(),
                     ),
@@ -338,14 +340,19 @@ impl Host {
                             .as_deref()
                             .and_then(|h| blobs.get(h).ok())
                             .unwrap_or_else(|| f.payload_preview.as_bytes().to_vec());
-                        WsLoggedFrame::from_raw(
+                        let frame = WsLoggedFrame::from_raw(
                             (idx + 1) as u64,
                             conn_key.clone(),
                             f.timestamp_ms,
                             parse_direction(&f.direction),
                             parse_opcode(&f.opcode),
                             &bytes,
-                        )
+                        );
+                        let size = |n: Option<i64>| n.and_then(|n| usize::try_from(n).ok());
+                        match (size(f.compressed_len), size(f.payload_len)) {
+                            (Some(wire), Some(inflated)) => frame.with_compression(wire, inflated),
+                            _ => frame,
+                        }
                     })
                     .collect();
                 Ok(analyze_ws_security(&handshake, &logged))
@@ -666,6 +673,146 @@ mod tests {
         })
         .await
         .expect("the condition was not reached")
+    }
+
+    /// A frame whose payload was not stored is not shown as an empty one.
+    #[test]
+    fn a_frame_whose_payload_was_not_stored_has_no_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(dir.path()).unwrap();
+        let frame = |len: i64| {
+            host.store
+                .record_ws_frame(&domain::WebSocketFrameRecord {
+                    id: 0,
+                    traffic_id: None,
+                    timestamp_ms: 1,
+                    direction: "client_to_server".to_string(),
+                    opcode: "text".to_string(),
+                    payload_preview: "hello"[..usize::try_from(len).unwrap()].to_string(),
+                    payload_blob_hash: None,
+                    connection_id: None,
+                    payload_len: Some(len),
+                    compressed_len: None,
+                    edited: false,
+                })
+                .unwrap()
+        };
+        let (unstored, empty) = (frame(5), frame(0));
+        host.runtime().block_on(async {
+            let detail = host.ws_frame_detail(unstored).await.unwrap();
+            assert!(detail.payload.is_none());
+            let detail = host.ws_frame_detail(empty).await.unwrap();
+            assert_eq!(detail.payload.unwrap().text.as_deref(), Some(""));
+        });
+    }
+
+    #[test]
+    fn a_saved_frame_masks_an_opaque_credential_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(dir.path()).unwrap();
+        let text = "GET / HTTP/1.1\r\nAuthorization: Bearer opaquecredentialvalue\r\n";
+        let hash = host
+            .blobs
+            .put(text.as_bytes(), &domain::blobs::pin())
+            .unwrap();
+        let id = host
+            .store
+            .record_ws_frame(&domain::WebSocketFrameRecord {
+                id: 0,
+                traffic_id: None,
+                timestamp_ms: 1,
+                direction: "client_to_server".to_string(),
+                opcode: "text".to_string(),
+                payload_preview: String::new(),
+                payload_blob_hash: Some(hash),
+                connection_id: None,
+                payload_len: Some(text.len() as i64),
+                compressed_len: None,
+                edited: false,
+            })
+            .unwrap();
+        let path = host.runtime().block_on(host.save_ws_frame(id)).unwrap();
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains("Bearer [REDACTED]"), "{saved}");
+        assert!(!saved.contains("opaquecredential"), "{saved}");
+    }
+
+    /// A Repeater handshake that offers compression gets readable messages, and one that
+    /// unpacks to far more than crossed the wire is reported.
+    #[test]
+    fn a_compressed_repeater_message_is_read_and_its_expansion_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::open(dir.path()).unwrap();
+        host.runtime().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            *host.scope.lock().await = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let key = head
+                    .lines()
+                    .filter_map(|l| l.split_once(": "))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+                    .unwrap()
+                    .1;
+                let accept = proxy::compute_ws_accept_key(key);
+                let answer = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\
+                     Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                // 100,000 times `0`, deflated to 115 bytes, in two fragments.
+                let mut body = vec![
+                    0xec, 0xc1, 0x31, 0x01, 0, 0, 0, 0xc2, 0xa0, 0x4a, 0xeb, 0x9f, 0xce, 0x1a,
+                    0x1e, 0x40, 0x01,
+                ];
+                body.extend([0; 96]);
+                body.extend([0xaf, 0x06]);
+                let mut wire = vec![0x41, 60];
+                wire.extend(&body[..60]);
+                wire.extend([0x80, 55]);
+                wire.extend(&body[60..]);
+                stream.write_all(&wire).await.unwrap();
+                let _ = stream.read_u8().await;
+            });
+
+            let opened = host
+                .open_ws_repeater_session(
+                    format!("ws://{addr}/export"),
+                    [("Sec-WebSocket-Extensions", "permessage-deflate")]
+                        .into_iter()
+                        .collect(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let id = opened.connection_id;
+            let frame = eventually(|| async {
+                host.ws_frames(Some(id)).await.unwrap().0.into_iter().next()
+            })
+            .await;
+            assert_eq!(
+                (frame.payload_len, frame.compressed_len),
+                (Some(100_000), Some(115))
+            );
+            let detail = host.ws_frame_detail(frame.id).await.unwrap();
+            let text = detail.payload.unwrap().text.clone().unwrap();
+            assert_eq!(text, "0".repeat(100_000));
+            let findings = host.ws_connection_security(id).await.unwrap();
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.rule_id == "WS-DEFLATE-EXPANSION-RATIO"),
+                "{findings:?}"
+            );
+        });
     }
 
     /// The lab's order ticker and chat, through the proxy: what the WebSockets tab reads from the

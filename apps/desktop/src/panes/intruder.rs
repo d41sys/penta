@@ -1,4 +1,5 @@
-//! Intruder pane: Positions, Payloads, Settings (request engine and grep) and Results, wired
+//! Intruder pane: Positions (the request template beside the tree of positions and their
+//! payloads), Results and Settings (request engine and grep), wired
 //! directly to `proxy::preview_intruder_attack`, `proxy::builtin_intruder_presets`,
 //! and `proxy::run_intruder_attack` under workspace `ScopePolicy` and `EgressPacer`.
 
@@ -22,7 +23,7 @@ use proxy::{
     builtin_intruder_presets, preview_intruder_attack,
 };
 use weft::kit::{ContextMenuModel, Tone};
-use weft::{Act, Builtin, Cx, El, Theme, col};
+use weft::{Act, Cx, El, col};
 
 use crate::App;
 use crate::http_text::parse_request;
@@ -30,9 +31,8 @@ use crate::panes::Pane;
 use crate::panes::editor::pair;
 use crate::panes::history::HistoryDetail;
 use crate::panes::message::Message;
-use ui::{self, Item, Kind, Size, Tokens, space, text_w};
+use ui::{self, Size};
 
-use host::ControlAction;
 pub use sets::EditablePayloadSet;
 
 pub const MODES: &[(IntruderMode, &str)] = &[
@@ -55,29 +55,26 @@ pub fn mode_desc(mode: IntruderMode) -> &'static str {
 pub enum Tab {
     #[default]
     Positions,
-    Payloads,
-    Settings,
     Results,
+    Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Positions, Tab::Payloads, Tab::Settings, Tab::Results];
+    const ALL: [Tab; 3] = [Tab::Positions, Tab::Results, Tab::Settings];
 
     fn id(self) -> &'static str {
         match self {
             Tab::Positions => "positions",
-            Tab::Payloads => "payloads",
-            Tab::Settings => "settings",
             Tab::Results => "results",
+            Tab::Settings => "settings",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             Tab::Positions => "Positions",
-            Tab::Payloads => "Payloads",
-            Tab::Settings => "Settings",
             Tab::Results => "Results",
+            Tab::Settings => "Settings",
         }
     }
 }
@@ -248,7 +245,8 @@ pub struct State {
     pub mode_open: bool,
     pub payload_sets: Vec<EditablePayloadSet>,
     pub active_set: usize,
-    pub set_menu_open: bool,
+    /// Which part of the chosen set shows under the positions tree.
+    pub node: payloads::Node,
     pub presets: Vec<(String, Vec<String>)>,
     pub selected_preset: usize,
     pub preset_open: bool,
@@ -271,6 +269,11 @@ pub struct State {
     pub active_control: Option<Arc<AttackControl>>,
     pub status: Option<AttackStatus>,
     pub planned_for_run: usize,
+    /// What the run's attack asked for; more than it planned when Max requests cut it.
+    pub asked_for_run: proxy::RequestTotal,
+    /// The authority of the last target that read as one; a `Host` header naming it follows
+    /// the Target URL.
+    target_origin: String,
     /// Positions in the template, from [`template_positions`].
     positions: usize,
     pub result_grep: GrepSettings,
@@ -324,7 +327,7 @@ impl Default for State {
                 "101", "102", "103", "104", "105",
             ])],
             active_set: 0,
-            set_menu_open: false,
+            node: payloads::Node::default(),
             presets,
             selected_preset: 0,
             preset_open: false,
@@ -353,6 +356,8 @@ impl Default for State {
             active_control: None,
             status: None,
             planned_for_run: 0,
+            asked_for_run: proxy::RequestTotal::default(),
+            target_origin: "http://127.0.0.1:3000".to_string(),
             positions: 0,
             result_grep: GrepSettings::default(),
             rows: Results::default(),
@@ -471,10 +476,10 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-/// The island header's actions (`panes::header_actions`): none. Start attack sits at the end
-/// of every section's toolbar, so it is in reach from each.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: the results' search, count, filter and table settings, the
+/// running attack's Pause, and Start attack or Stop.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    results::header_tools(app, cx)
 }
 
 /// `msg`'s request as a text template these tools can edit and send, or why it cannot be one.
@@ -539,21 +544,55 @@ pub fn receive(app: &mut App, act: &mut Act, msg: &Message) {
     } else if !msg.host.is_empty() {
         s.target = format!("http://{}", msg.host);
     }
+    if let Ok(origin) = parse_target_origin(&s.target) {
+        s.target_origin = origin;
+    }
     s.raw = auto_markers(&request);
     s.tab = Tab::Positions;
     s.refresh_preview();
     app.open_pane(act, Pane::Intruder);
 }
 
+/// The least width of the request template beside the positions tree.
+const TEMPLATE_MIN_W: f32 = 460.0;
+
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Intruder);
+    let height = app.body_box(cx, Pane::Intruder).1;
     let size = Size::of(width);
     let s = &app.intruder;
     let body = match s.tab {
-        Tab::Positions => positions::view(app, cx, size, width),
-        Tab::Payloads => payloads::view(app, cx, width),
-        Tab::Settings => payloads::settings_view(app, cx, size, width),
-        Tab::Results => results::view(app, cx, width),
+        Tab::Settings => payloads::settings_view(app, cx, size),
+        // A narrow pane gives Results the whole of it; the tree is one tab away.
+        Tab::Results if size == Size::Compact => results::view(app, cx, (width, height)),
+        tab => {
+            // Beside the tree the template keeps room for its title and marker buttons.
+            let stacked = width - payloads::TREE_W < TEMPLATE_MIN_W;
+            let split = ui::split(
+                "intruder-split",
+                "Resize the attack and its positions",
+                &s.sets_split,
+                (width, height),
+            )
+            .stack(stacked)
+            .bounds(0.2, 0.8);
+            let split = if stacked {
+                split.initial(0.45)
+            } else {
+                split.initial_px((width - payloads::TREE_W).max(payloads::TREE_W * 0.7))
+            };
+            let at = split.layout();
+            let main = if tab == Tab::Results {
+                results::view(app, cx, at.first)
+            } else {
+                positions::view(app, cx)
+            };
+            let column = payloads::column(app, cx, at.second.0);
+            split
+                .build(cx, main, column, |s| &mut s.intruder.sets_split)
+                .w_full()
+                .h_full()
+        }
     };
     col().key("intruder-pane").w_full().h_full().child(
         col()
@@ -585,93 +624,39 @@ pub(crate) fn find_text(app: &App, request: bool) -> Option<impl Fn() -> String 
 /// Whether the attack as configured can start.
 fn can_start(s: &State) -> bool {
     s.build_error.is_none()
+        && s.position_count() > 0
         && s.preview
             .as_ref()
             .is_some_and(|p| p.error.is_none() && p.planned_requests > 0)
 }
 
+/// `500 of 1000 requests` when Max requests cuts an attack that asks for `asked` down to
+/// `planned`; `None` when nothing is cut.
+fn cut_requests(app: &App, planned: usize, asked: proxy::RequestTotal) -> Option<String> {
+    let key = if asked.at_least {
+        "intruder.requests_of_more"
+    } else if asked.count > planned {
+        "intruder.requests_of"
+    } else {
+        return None;
+    };
+    Some(app.format(key, &[("planned", &planned), ("total", &asked.count)]))
+}
+
 /// `2 positions, 10 requests`: what the attack as configured would do.
-pub(super) fn plan_summary(s: &State) -> String {
+pub(super) fn plan_summary(app: &App) -> String {
+    let s = &app.intruder;
     let positions = s.position_count();
     let planned = s.preview.as_ref().map_or(0, |p| p.planned_requests);
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let asked = s.preview.as_ref().map(|p| p.asked).unwrap_or_default();
     format!(
         "{}, {}",
         plural(positions, "position", "positions"),
-        plural(planned, "request", "requests")
+        cut_requests(app, planned, asked).unwrap_or_else(|| plural(planned, "request", "requests"))
     )
 }
-
-/// The end of every section's toolbar: Start attack (the pane's one primary action), or while
-/// an attack runs its progress, Pause or Resume, and Stop. Also how wide they are together.
-pub(super) fn attack_items(app: &App, cx: &Cx) -> (Vec<Item<App>>, f32) {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.intruder;
-    if !s.is_running() {
-        let start = ui::button(cx, "intruder-start", "Start attack", Kind::Primary)
-            .icon(Builtin::Play)
-            .disabled(!can_start(s))
-            .on_press(|app: &mut App, _| results::start_attack(app))
-            .build(cx)
-            .tooltip("Run the attack; its rows appear in Results");
-        let w = ui::control_w(t, "Start attack", true);
-        return (vec![Item::new(start, w)], w);
-    }
-    let (sent, planned, _) = results::run_progress(s);
-    let progress = if s.status == Some(AttackStatus::Paused) {
-        format!("Paused at {sent} of {planned}")
-    } else {
-        format!("{sent} of {planned} sent")
-    };
-    let progress_w = text_w(tk.text.label.size, &progress);
-    let toggle = if s.status == Some(AttackStatus::Paused) {
-        ui::button(cx, "intruder-resume", "Resume", Kind::Quiet)
-            .icon(Builtin::Play)
-            .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Resume))
-            .build(cx)
-    } else {
-        ui::button(cx, "intruder-pause", "Pause", Kind::Quiet)
-            .icon(Builtin::Pause)
-            .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Pause))
-            .build(cx)
-    };
-    let stop = ui::button(cx, "intruder-cancel", "Stop", Kind::Danger)
-        .icon(Builtin::CircleX)
-        .on_press(|app: &mut App, _| results::control_attack(app, ControlAction::Cancel))
-        .build(cx)
-        .tooltip("Stop the attack; the rows sent so far stay");
-    let (toggle_w, stop_w) = (
-        ui::control_w(t, "Resume", true),
-        ui::control_w(t, "Stop", true),
-    );
-    (
-        vec![
-            Item::new(
-                ui::text::label(t, progress.clone())
-                    .key("intruder-progress")
-                    .label(progress),
-                progress_w,
-            ),
-            Item::new(toggle, toggle_w),
-            Item::new(stop, stop_w),
-        ],
-        progress_w + toggle_w + stop_w + 2.0 * tk.gap,
-    )
-}
-
-/// About how wide a select of `options` is.
-pub(super) fn select_w<'a>(t: &Theme, options: impl IntoIterator<Item = &'a str>) -> f32 {
-    let tk = Tokens::of(t);
-    let longest = options
-        .into_iter()
-        .map(|o| text_w(tk.text.label.size, o))
-        .fold(0.0, f32::max);
-    longest + space::LG + space::XXL
-}
-
-// ---- Pure Intruder domain helpers --------------------------------------------------------
 
 /// Number of payload sets required by `mode` for `positions` marked positions.
 pub fn set_count_for(mode: IntruderMode, positions: usize) -> usize {
@@ -915,6 +900,36 @@ fn parse_target_origin(raw: &str) -> Result<String, String> {
     Ok(format!("{}{host_part}", &trimmed[..scheme_len]))
 }
 
+/// Set the Target URL. A `Host` header that named the old target names the new one; any other
+/// is the operator's and stays.
+fn set_target(s: &mut State, target: String) {
+    s.target = target;
+    let Ok(origin) = parse_target_origin(&s.target) else {
+        return;
+    };
+    let old = std::mem::replace(&mut s.target_origin, origin);
+    let mut at = 0;
+    let mut followed = None;
+    for line in s.raw.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = text.split_once(':')
+            && name.eq_ignore_ascii_case("host")
+            && let Some(host) = proxy::retargeted_host(value, &old, &s.target_origin)
+        {
+            let start = at + text.len() - value.trim_start().len();
+            followed = Some((start..start + value.trim().len(), host));
+            break;
+        }
+        at += line.len();
+    }
+    if let Some((range, host)) = followed {
+        s.raw.replace_range(range, &host);
+    }
+}
+
 pub fn parse_throttle_list(raw: &str) -> Vec<u16> {
     raw.split(|c: char| c == ',' || c.is_whitespace())
         .filter_map(|tok| tok.trim().parse::<u16>().ok())
@@ -964,11 +979,8 @@ fn request_config(
     }
     let mut headers = HeaderList::new();
     for (name, val) in parsed.headers.iter() {
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host" | "content-length" | "transfer-encoding" | "connection"
-        ) {
+        // Content-Length is worked out from each request's body, unless the operator marked it.
+        if name.eq_ignore_ascii_case("content-length") && !val.contains('§') {
             continue;
         }
         headers.push(name, val);
@@ -1107,6 +1119,50 @@ mod tests {
     }
 
     #[test]
+    fn framing_and_host_headers_of_the_template_reach_the_attack() {
+        let state = state_with(
+            "POST / HTTP/1.1\nHost: §a.example§\nTransfer-Encoding: chunked\nConnection: close\nContent-Length: 9\n\n§x§",
+            IntruderMode::Sniper,
+        );
+        let request = build_attack(&state).unwrap().request;
+        assert_eq!(request.headers.get("host"), Some("§a.example§"));
+        assert_eq!(request.headers.get("transfer-encoding"), Some("chunked"));
+        assert_eq!(request.headers.get("connection"), Some("close"));
+        assert!(!request.headers.contains("content-length"));
+        assert_eq!(state.preview.unwrap().positions.len(), 2);
+    }
+
+    #[test]
+    fn a_host_naming_the_target_follows_it_and_another_stays() {
+        let mut s = state_with(
+            "GET / HTTP/1.1\nHost: 127.0.0.1:3000\n\n",
+            IntruderMode::Sniper,
+        );
+        for typed in [
+            "http://a",
+            "http://a.example",
+            "http://",
+            "https://b.example:8443",
+        ] {
+            set_target(&mut s, typed.to_string());
+        }
+        assert_eq!(s.raw, "GET / HTTP/1.1\nHost: b.example:8443\n\n");
+        s.raw = "GET / HTTP/1.1\nHost: evil.example\n\n".to_string();
+        set_target(&mut s, "http://c.example".to_string());
+        assert_eq!(s.raw, "GET / HTTP/1.1\nHost: evil.example\n\n");
+    }
+
+    #[test]
+    fn a_plan_cut_by_max_requests_says_how_many_of_how_many() {
+        let mut app = App::new(&tempfile::tempdir().unwrap().keep(), true);
+        let items: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
+        let items: Vec<&str> = items.iter().map(String::as_str).collect();
+        app.intruder.payload_sets = vec![EditablePayloadSet::new(&items)];
+        app.intruder.refresh_preview();
+        assert_eq!(plan_summary(&app), "1 position, 500 of 1000 requests");
+    }
+
+    #[test]
     fn recursive_grep_runs_one_at_a_time_and_cluster_bomb_needs_it_last() {
         use super::sets::PayloadKind;
         let mut s = state_with(
@@ -1150,9 +1206,9 @@ mod tests {
         assert_eq!(s.position_count(), 1);
         assert_eq!(s.set_count(), 1);
 
-        // A marker in Host, which the attack drops, is no position either.
+        // A marker in Host is a position: the header is sent.
         let s = state_with("GET /a HTTP/1.1\nHost: §h§\n\n", IntruderMode::ClusterBomb);
-        assert_eq!(s.position_count(), 0);
+        assert_eq!(s.position_count(), 1);
 
         // Multi-byte text around and inside markers.
         let s = state_with(
@@ -1562,12 +1618,12 @@ mod tests {
 
         assert_eq!(app.intruder.raw, before);
         assert_eq!(app.intruder.position_count(), 1);
-        assert!(
-            app.intruder
-                .marker_note
-                .as_deref()
-                .is_some_and(|n| n.starts_with("No query, cookie or body values"))
+        let said = app.shell.app_logs.query(
+            domain::AppLogLevel::Info,
+            "No query, cookie or body values",
+            1,
         );
+        assert_eq!(said.len(), 1, "the toast says why nothing was marked");
     }
 
     #[test]

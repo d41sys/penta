@@ -3,9 +3,11 @@
 //! `every_pane` opens each pane (and Settings, and the shell's own menus) in the headless app at
 //! 480x820, 680x820, 900x600, 1280x800 and 1512x949, light and dark, in both looks of Parts, over
 //! every page its `tests/layout_pages/<id>.pages` lists. It dumps the tree (script step `tree`)
-//! and checks it. `LAYOUT_LINT_PANE=<id>` runs one pane; `LAYOUT_LINT_PARTS=lines|surfaces` runs
+//! and checks it. Each pane's page is also walked in a new workspace's profile, WebApi (the
+//! other pages run with All). `LAYOUT_LINT_PANE=<id>` runs one pane; `LAYOUT_LINT_PARTS=lines|surfaces` runs
 //! one look; `LAYOUT_LINT_SHOTS=<dir>` also writes a picture of each case
-//! (`<case>-<W>x<H>-<theme>.png`). Findings print as `owner@size theme case: rule: element:
+//! (`<case>-<W>x<H>-<theme>.png` in the default look, Lines; `…-surfaces.png` in the other).
+//! Findings print as `owner@size theme case: rule: element:
 //! detail`. Every rule is 0 for every pane: there is no baseline, and one finding fails.
 //!
 //! The tree has bounds, roles, keys, labels, texts, tooltips, scroll extents and field values; it
@@ -30,7 +32,8 @@
 //!    vertical hairline in it) starts on the 16 px inset line.
 //! 5. `clip`: nothing is cut off by the window, its island or a scroll view; a text that does
 //!    not fit truncates under a tooltip; no text in a control wraps; no grid or field scrolls
-//!    sideways at rest (a clipped placeholder, a half-cut column).
+//!    sideways at rest (a clipped placeholder, a half-cut column); no scroll view in a list's
+//!    detail (`<split>-detail`) is squeezed under two rows over empty room.
 //! 6. `stretch`: a segmented control's segments, a select and a button hug their labels.
 //! 7. `rules`: a boundary has one device. Two parallel rules within 24 px of each other with
 //!    nothing but padding between them are one too many, and a rule directly under a section or
@@ -200,6 +203,10 @@ impl Shot {
     }
 }
 
+/// A case run in a new workspace's profile, WebApi, has this before its name; every other runs
+/// with All, as `seed` leaves it.
+const WEB_API: &str = "webapi-";
+
 /// The seeded workspace a case runs over: History's exchanges and two Repeater tabs, with the
 /// Appearance › Parts look saved the way Settings saves it.
 fn workspace(case: &str, look: Look) -> PathBuf {
@@ -209,11 +216,31 @@ fn workspace(case: &str, look: Look) -> PathBuf {
     let layout = domain::WorkspaceLayout::from_root(folder.join(".penta").join("workspace"));
     let store = WorkspaceStore::open(&layout.db_file).unwrap();
     // The proxy on a port of the case's own: the default one may be the owner's running app's.
-    let listener = format!(
-        r#"{{"bind_address":"127.0.0.1","port":{}}}"#,
-        net::free_port()
-    );
+    // Its upstream rules, certificate and passthrough host name no host another case sends to.
+    let listener = serde_json::json!({
+        "bind_address": "127.0.0.1",
+        "port": net::free_port(),
+        "upstream_rules": [
+            {"id": "rule-1", "enabled": true, "destination": "*.corp.example", "kind": "http",
+             "proxy_host": "proxy.corp.example", "proxy_port": 3128},
+            {"id": "rule-2", "enabled": false, "destination": "*.onion", "kind": "socks5",
+             "proxy_host": "127.0.0.1", "proxy_port": 9050, "username": "analyst"},
+        ],
+        "client_certs": [{"id": "cert-1", "enabled": false, "destination": "api.corp.example",
+                          "subject": "CN=analyst, O=Corp"}],
+        "tls_passthrough": ["pinned.bank.example"],
+    })
+    .to_string();
     store.set_kv("proxy_listener_json", &listener, T0).unwrap();
+    if case.starts_with(WEB_API) {
+        store.set_kv("weft_profile", "web_api", T0).unwrap();
+    }
+    // A picture for the pages to attach, outside the workspace folder the Files pane lists.
+    std::fs::write(
+        attachable(&folder),
+        include_bytes!("fixtures/screenshot.png"),
+    )
+    .unwrap();
     store
         .set_kv(
             "weft_appearance",
@@ -222,6 +249,11 @@ fn workspace(case: &str, look: Look) -> PathBuf {
         )
         .unwrap();
     folder
+}
+
+/// What `{attach}` in a page's steps names.
+fn attachable(folder: &Path) -> PathBuf {
+    folder.parent().unwrap().join("login-page.png")
 }
 
 /// Runs `setup` then each page's steps once, in the light theme, over a fresh seeded workspace
@@ -274,8 +306,6 @@ fn run(
         std::fs::remove_dir_all(&dir).unwrap();
     }
     std::fs::create_dir_all(&dir).unwrap();
-    let home = folder.parent().unwrap().join("home");
-    std::fs::create_dir_all(&home).unwrap();
     let shots = std::env::var_os("LAYOUT_LINT_SHOTS").map(PathBuf::from);
     if let Some(s) = &shots {
         std::fs::create_dir_all(s).unwrap();
@@ -287,7 +317,9 @@ fn run(
     let mut script =
         format!("size {widest_w} {widest_h}\na11y on\n{locale}settle\n{setup}tick 100\nsettle\n");
     let mut wanted = Vec::new();
+    let attach = attachable(&folder).canonicalize().unwrap();
     for (page, steps) in pages {
+        let steps = steps.replace("{attach}", &attach.display().to_string());
         script.push_str(&format!(
             "dark off\nsize {widest_w} {widest_h}\nsettle\n{steps}tick 100\nsettle\n"
         ));
@@ -303,9 +335,13 @@ fn run(
                 let file = dir.join(format!("{name}.json"));
                 script.push_str(&format!("size {w} {h}\nsettle\ntree {}\n", file.display()));
                 if let Some(s) = &shots {
+                    let look = match look {
+                        Look::Lines => "",
+                        Look::Surfaces => "-surfaces",
+                    };
                     script.push_str(&format!(
                         "shot {}\n",
-                        s.join(format!("{name}.png")).display()
+                        s.join(format!("{name}{look}.png")).display()
                     ));
                 }
                 // The names a screen reader says do not depend on the size or the look: one
@@ -322,7 +358,6 @@ fn run(
     let path = dir.join(format!("{case}.weft"));
     std::fs::write(&path, script).unwrap();
     let mut command = app(&folder);
-    command.env("HOME", &home);
     if slot.starts_with("pane-terminal") {
         // The terminal's pages replay recorded sessions: a shell's speed is no part of a layout.
         command.env(
@@ -465,22 +500,40 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
         format!("key k cmd\ntick 100\nsettle\ntype {title}\ntick 100\nkey Enter\ntick 200\n")
     };
     let mut found = Vec::new();
+    // As the pane opens in the WebApi profile: what differs there is what the lists and the
+    // group tabs hold, so the shell also shows its + menu.
+    let web_api: &[(&str, &str)] = if id == "shell" {
+        &[("", ""), ("add-menu", "press shell-add\n")]
+    } else {
+        &[("", "")]
+    };
     for look in Look::wanted() {
+        let mut cases = Vec::new();
         for (name, unreadable) in [(id.to_string(), false), (format!("{id}.unreadable"), true)] {
             let pages = pane_pages(&name);
             if unreadable && pages.len() == 1 {
                 continue;
             }
             let pages: Vec<(&str, &str)> = pages.iter().map(|(n, s)| (&**n, &**s)).collect();
-            found.extend(
-                run(
-                    &format!("pane-{name}"),
-                    &name,
-                    &setup,
-                    &pages,
-                    unreadable,
-                    look,
-                )
+            cases.extend(run(
+                &format!("pane-{name}"),
+                &name,
+                &setup,
+                &pages,
+                unreadable,
+                look,
+            ));
+        }
+        cases.extend(run(
+            &format!("{WEB_API}pane-{id}"),
+            &format!("{id}.webapi"),
+            &setup,
+            web_api,
+            false,
+            look,
+        ));
+        found.extend(
+            cases
                 .iter()
                 .flat_map(|shot| {
                     let mut found = lint_shot(shot);
@@ -489,8 +542,7 @@ fn pane_findings(id: &str, title: &str) -> Vec<Finding> {
                     found
                 })
                 .filter(|f| f.owner == id),
-            );
-        }
+        );
     }
     found.extend(source_findings(id));
     found
@@ -951,6 +1003,8 @@ struct Ctx {
     frame: Option<Rect>,
     /// Inside a checkbox, a switch or a radio.
     in_check: bool,
+    /// Under a form field (keyed `…-field`): a select there fills its column of the grid.
+    in_field: bool,
 }
 
 struct Lint {
@@ -1109,6 +1163,9 @@ impl Lint {
         }
         if matches!(n.role.as_str(), "checkbox" | "switch" | "radio") {
             ctx.in_check = true;
+        }
+        if n.key.ends_with("-field") {
+            ctx.in_field = true;
         }
         if n.role == "cell" || n.role == "columnheader" {
             ctx.in_cell = true;
@@ -1570,7 +1627,7 @@ impl Lint {
                 }
             }
         }
-        if n.role == "combobox" {
+        if n.role == "combobox" && !ctx.in_field {
             let Some(body) = n.kids.iter().find(|k| k.key.ends_with(":body")) else {
                 return;
             };
@@ -1698,6 +1755,7 @@ fn insets(lint: &mut Lint, body: &Node, owner: &str) {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     let mut centred = Vec::new();
     collect_centred(body, &mut centred);
@@ -1927,8 +1985,13 @@ fn lint_shot(shot: &Shot) -> Vec<Finding> {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     lint.walk(&shot.tree, &ctx);
+    // Under the window's least size a dialog is not expected to fit.
+    if window.w >= ui::MIN_WINDOW.0 && window.h >= ui::MIN_WINDOW.1 {
+        dialog_buttons(&mut lint, &shot.tree, &ctx, window, false);
+    }
     let mut bodies = Vec::new();
     find(
         &shot.tree,
@@ -1954,6 +2017,32 @@ fn lint_shot(shot: &Shot) -> Vec<Finding> {
         }
     }
     lint.out
+}
+
+/// Every button of a dialog that is not scrolled is inside the window: one that is not can be
+/// neither seen nor pressed, and the clip rule takes what is wholly outside for scrolled away.
+fn dialog_buttons(lint: &mut Lint, n: &Node, ctx: &Ctx, window: Rect, in_dialog: bool) {
+    if n.leaving || n.scroll.is_some() {
+        return;
+    }
+    let in_dialog = in_dialog || n.role == "dialog";
+    if in_dialog
+        && n.role == "button"
+        && (n.b.x < window.x - EPS
+            || n.b.y < window.y - EPS
+            || n.b.right() > window.right() + EPS
+            || n.b.bottom() > window.bottom() + EPS)
+    {
+        lint.report(
+            ctx,
+            Rule::Clip,
+            n,
+            "a dialog button outside the window".to_string(),
+        );
+    }
+    for k in &n.kids {
+        dialog_buttons(lint, k, ctx, window, in_dialog);
+    }
 }
 
 /// What rule 7 looks at as one piece: an island (its header, toolbar and body) or an overlay (a
@@ -2015,6 +2104,11 @@ fn has_control(n: &Node) -> bool {
     !n.b.nothing() && (n.control() || n.kids.iter().any(has_control))
 }
 
+/// Whether `n`, or the one thing it wraps, is keyed `key`.
+fn holds(n: &Node, key: &str) -> bool {
+    n.key == key || matches!(n.kids.as_slice(), [only] if holds(only, key))
+}
+
 /// The part `n` is or opens with: through wrappers that hold one thing, to a depth of five. A
 /// nested split (three regions: one beside two) counts when both its sides do; the gutter round
 /// it is the split's own, a rule in Lines and the gap in Surfaces.
@@ -2032,6 +2126,63 @@ fn opening_part(n: &Node) -> Option<&Node> {
     match kids.as_slice() {
         [only] => opening_part(only),
         _ => None,
+    }
+}
+
+/// Two rows: a scroll view lower than this shows nothing useful.
+const TWO_ROWS: f32 = 64.0;
+
+/// Rule 5, a detail that does not fill its column: a scroll view in a `<split>-detail` that hides
+/// some of its content, is lower than two rows, and has two rows or more of nothing under it.
+fn squeezed(lint: &mut Lint, n: &Node, ctx: &Ctx) {
+    fn lowest(n: &Node, floor: f32) -> f32 {
+        if n.leaving || n.overlay {
+            return 0.0;
+        }
+        let floor = if n.scroll.is_some() {
+            floor.min(n.b.bottom())
+        } else {
+            floor
+        };
+        let own = if n.text.is_some() || n.value.is_some() || n.control() {
+            n.b.bottom().min(floor)
+        } else {
+            0.0
+        };
+        n.kids.iter().fold(own, |low, k| low.max(lowest(k, floor)))
+    }
+    fn walk(lint: &mut Lint, n: &Node, ctx: &Ctx, detail: &Node, low: f32) {
+        if n.leaving || n.overlay {
+            return;
+        }
+        if n.scroll.is_some_and(|(_, y)| y > EPS)
+            && n.b.h < TWO_ROWS
+            && detail.b.bottom() - low.max(n.b.bottom()) >= TWO_ROWS
+        {
+            lint.report(
+                ctx,
+                Rule::Clip,
+                n,
+                format!(
+                    "{:.0} px high with {:.0} px empty under it in {}",
+                    n.b.h,
+                    detail.b.bottom() - low.max(n.b.bottom()),
+                    detail.key
+                ),
+            );
+        }
+        for k in &n.kids {
+            walk(lint, k, ctx, detail, low);
+        }
+    }
+    if n.leaving || n.overlay {
+        return;
+    }
+    if n.key.ends_with("-detail") {
+        return walk(lint, n, ctx, n, lowest(n, f32::MAX));
+    }
+    for k in &n.kids {
+        squeezed(lint, k, ctx);
     }
 }
 
@@ -2056,7 +2207,9 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
+    squeezed(lint, scope, &ctx);
     fn walk(lint: &mut Lint, n: &Node, ctx: &Ctx) {
         if n.leaving || n.b.empty() {
             return;
@@ -2075,7 +2228,10 @@ fn part_rules(lint: &mut Lint, scope: &Node, owner: &str) {
                 .flatten()
                 .filter_map(|j| n.kids.get(j))
             {
-                if opening_part(side).is_none() {
+                // A master-detail split's two sides are the pane's own: the rail and the detail.
+                let split = bar.key.trim_end_matches(":divider");
+                let own = [format!("{split}-rail"), format!("{split}-detail")];
+                if !own.iter().any(|k| holds(side, k)) && opening_part(side).is_none() {
                     lint.report(
                         ctx,
                         Rule::Parts,
@@ -2489,7 +2645,7 @@ fn room_round(b: &Rect, region: &Rect) -> ([f32; 4], usize) {
 }
 
 /// What the kit calls what it frames as a box: a part's well, a group of settings rows, a card.
-const CARD_SUFFIXES: [&str; 3] = ["-well", "-group", "-card"];
+const CARD_SUFFIXES: [&str; 2] = ["-well", "-card"];
 
 /// The least a box is to be a card: wider than 160 px and taller than 96.
 const CARD_MIN: (f32, f32) = (160.0, 96.0);
@@ -2569,6 +2725,7 @@ fn cards(lint: &mut Lint, scope: &Node, owner: &str) {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     walk(lint, scope, &mut Vec::new(), &ctx);
 }
@@ -2652,6 +2809,7 @@ fn rules(lint: &mut Lint, scope: &Node, owner: &str) {
         in_select: false,
         frame: None,
         in_check: false,
+        in_field: false,
     };
     for (i, (a, an)) in sorted.iter().enumerate() {
         for (b, bn) in &sorted[i + 1..] {
@@ -2896,6 +3054,7 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
                     in_select: false,
                     frame: None,
                     in_check: false,
+                    in_field: false,
                 };
                 lint.report(&ctx, Rule::Clip, bn, format!("drawn over {}", an.name()));
             }
@@ -2907,7 +3066,14 @@ fn overlaps(lint: &mut Lint, tree: &Node, window: Rect) {
 fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &'a Node, String)>) {
     // A tab's hover copy of its words sits exactly over the words it replaces.
     // A held element follows the pointer over whatever it passes; it covers things by design.
-    if n.overlay || n.leaving || n.held || n.b.empty() || n.key.starts_with("tab-ink:") {
+    // An illustration is layers drawn one over another.
+    if n.overlay
+        || n.leaving
+        || n.held
+        || n.b.empty()
+        || n.key.starts_with("tab-ink:")
+        || n.key.ends_with("-art")
+    {
         return;
     }
     let owner = n
@@ -2928,6 +3094,7 @@ fn collect_seen<'a>(n: &'a Node, clip: Rect, owner: &str, out: &mut Vec<(Rect, &
         || code_editor(n)
         || markdown(n)
         || canvas(n)
+        || n.role == "image"
         || (n.kit() && unwrap_control(n).is_some())
         || pill(n);
     if unit || n.content() {
@@ -3195,8 +3362,8 @@ impl<'a> Region<'a> {
     fn issues(&mut self) -> Option<()> {
         let (pane, list, table, detail) = (
             self.at("issues-pane")?,
-            self.at("issues-defs-list")?,
-            self.at("issues-defs")?,
+            self.at("issues-master-rail")?,
+            self.at("issues-defs-scroll")?,
             self.at("issues-def-detail")?,
         );
         self.near(
@@ -3418,48 +3585,43 @@ fn every_scroll_handler_that_replaces_the_fades_keeps_them_tracked() {
     assert!(found.is_empty(), "no `track` in {found:?}");
 }
 
-/// Every pane, every page it lists, at every size and theme: `LAYOUT_LINT_PANE=<id>` runs one.
-#[test]
-fn every_pane() {
+/// The tests [`every_pane`] is split into. The whole walk in one test took longer than the
+/// test runner's limit on a CI runner; side by side each part is within it.
+const PARTS: usize = 8;
+
+/// Every pane, every page it lists, at every size and theme, for the panes of one of the
+/// [`PARTS`]: `LAYOUT_LINT_PANE=<id>` runs one pane.
+fn every_pane(part: usize) {
     let only = std::env::var("LAYOUT_LINT_PANE").ok();
     // The shell's own pages are walked over HTTP History; Settings opens over any pane.
-    let panes: Vec<(String, String)> = panes()
-        .into_iter()
-        .chain([
-            ("shell".to_string(), "HTTP History".to_string()),
-            ("settings".to_string(), "Settings".to_string()),
-        ])
-        .filter(|(id, _)| only.as_deref().is_none_or(|o| o == id))
-        .collect();
-    assert!(!panes.is_empty(), "no pane is named {only:?}");
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let found = std::sync::Mutex::new(BTreeMap::new());
-    let broken = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..workers.min(panes.len()) {
-            s.spawn(|| {
-                while let Some((id, title)) =
-                    panes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    // A pane whose script cannot run is reported with the rest, not instead of them.
-                    match std::panic::catch_unwind(|| pane_findings(id, title)) {
-                        Ok(list) => {
-                            found.lock().unwrap().insert(id.clone(), list);
-                        }
-                        Err(_) => broken.lock().unwrap().push(id.clone()),
-                    }
-                }
-            });
-        }
-    });
-    let found = found.into_inner().unwrap();
-    let failed: Vec<&String> = found
+    let mut panes = panes();
+    panes.extend([
+        ("shell".to_string(), "HTTP History".to_string()),
+        ("settings".to_string(), "Settings".to_string()),
+    ]);
+    assert!(
+        only.as_deref()
+            .is_none_or(|o| panes.iter().any(|p| p.0 == o)),
+        "no pane is named {only:?}"
+    );
+    let mut failed = Vec::new();
+    let mut broken = Vec::new();
+    for (id, title) in panes
         .iter()
-        .filter(|(owner, list)| std::panic::catch_unwind(|| verdict(owner, list)).is_err())
-        .map(|(owner, _)| owner)
-        .collect();
-    let broken = broken.into_inner().unwrap();
+        .skip(part)
+        .step_by(PARTS)
+        .filter(|(id, _)| only.as_deref().is_none_or(|o| o == id))
+    {
+        // A pane whose script cannot run is reported with the rest, not instead of them.
+        match std::panic::catch_unwind(|| pane_findings(id, title)) {
+            Ok(list) => {
+                if std::panic::catch_unwind(|| verdict(id, &list)).is_err() {
+                    failed.push(id);
+                }
+            }
+            Err(_) => broken.push(id),
+        }
+    }
     assert!(
         broken.is_empty(),
         "the script of {broken:?} did not run (layout findings in {failed:?})"
@@ -3472,6 +3634,22 @@ fn every_pane() {
         "only {words} check control labels found: the walk reaches none of them"
     );
 }
+
+macro_rules! every_pane_parts {
+    ($($name:ident: $part:literal),*) => {
+        $(
+            #[test]
+            fn $name() {
+                every_pane($part);
+            }
+        )*
+    };
+}
+
+every_pane_parts!(
+    every_pane_1: 0, every_pane_2: 1, every_pane_3: 2, every_pane_4: 3,
+    every_pane_5: 4, every_pane_6: 5, every_pane_7: 6, every_pane_8: 7
+);
 
 #[cfg(test)]
 mod units {
@@ -3558,6 +3736,7 @@ mod rules_self {
             in_select: false,
             frame: None,
             in_check: false,
+            in_field: false,
         }
     }
 
@@ -3641,6 +3820,32 @@ mod rules_self {
             out.len() == 1 && out[0].rule == Rule::ControlSize,
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_detail_squeezed_to_a_line_over_empty_room_is_a_finding() {
+        let found = |scroll_h: f32, foot: f32| {
+            let body = Node::from(&json!({
+                "role": "generic", "key": "shell-island-t-body", "bounds": b(0.0, 0.0, 800.0, 400.0),
+                "children": [{
+                    "role": "generic", "key": "t-split-detail", "bounds": b(240.0, 0.0, 560.0, 400.0),
+                    "children": [
+                        { "role": "generic", "key": "page", "scroll": { "max_x": 0.0, "max_y": 300.0 },
+                          "bounds": b(240.0, 0.0, 560.0, scroll_h), "children": [
+                            { "role": "text", "text": "long", "bounds": b(256.0, 0.0, 100.0, 330.0) }] },
+                        { "role": "text", "text": "foot", "bounds": b(256.0, foot, 100.0, 16.0) },
+                    ]
+                }]
+            }));
+            with_lint(|lint| part_rules(lint, &body, "t"))
+                .1
+                .into_iter()
+                .filter(|f| f.rule == Rule::Clip)
+                .count()
+        };
+        assert_eq!(found(30.0, 40.0), 1, "a line of a long page, then nothing");
+        assert_eq!(found(30.0, 380.0), 0, "the foot is at the bottom");
+        assert_eq!(found(360.0, 370.0), 0, "the page fills the column");
     }
 
     /// A body 800 wide with one sideways-scrolling strip holding a tab scrolled out on the

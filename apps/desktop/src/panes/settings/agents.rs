@@ -690,13 +690,14 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx.text("settings.agents.credentials"),
             vec![workspace_page::vault_row(app, cx)],
         ),
-        Group::new(
-            cx.text("settings.agents.safety"),
-            vec![
+        Group::new(cx.text("settings.agents.safety"), {
+            let mut rows = vec![
                 workspace_page::noise_row(app, cx, size),
                 workspace_page::approval_rules_row(app, cx),
-            ],
-        ),
+            ];
+            rows.extend(super::trust::rows(app, cx));
+            rows
+        }),
     ]
 }
 

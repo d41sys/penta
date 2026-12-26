@@ -567,7 +567,7 @@ pub fn compute_workspace_analytics(store: &WorkspaceStore) -> Result<WorkspaceAn
         .count();
     let findings_by_severity = SeverityBreakdown::from_findings(&findings);
     let passive = store
-        .list_passive_alerts(500)
+        .all_passive_alerts()
         .map_err(|e| format!("list passive alerts: {e}"))?;
     let coverage = store
         .list_coverage_entries()
@@ -746,16 +746,30 @@ pub fn parse_lesson_tags_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Format a [`LessonGateError`] into an operator-facing fail-closed status message.
+/// The form's name for one of the gate's fields.
+fn field_name(field: &str) -> &str {
+    match field {
+        "title" => "Candidate title",
+        "body" => "Guidance",
+        "reviewer" => "Reviewer",
+        "reason" | "rejection_reason" => "Rejection reason",
+        "tag" | "tags" => "Tags",
+        other => other,
+    }
+}
+
+/// What a [`LessonGateError`] says under the form's fields.
 pub fn format_lesson_gate_error(err: &LessonGateError) -> String {
     match err {
         LessonGateError::SensitiveDataDetected { field, category } => format!(
-            "Blocked (fail-closed): sensitive data ({category}) detected in '{field}'. Remove raw secrets or PII before staging or adjudicating."
+            "{} holds sensitive data ({category}). Remove secrets and personal data first.",
+            field_name(field)
         ),
         LessonGateError::InvalidEvidenceDigest => {
-            "Blocked (fail-closed): evidence digest must be a 64-character lowercase hexadecimal BLAKE3 digest.".to_string()
+            "Evidence digest must be 64 lowercase hex characters.".to_string()
         }
-        other => format!("Blocked (fail-closed): {other}"),
+        LessonGateError::EmptyField { field } => format!("{} is required.", field_name(field)),
+        other => other.to_string(),
     }
 }
 
@@ -784,10 +798,7 @@ pub fn promote_lesson_with_operator_signoff(
     let promoted = promote_staged_lesson(lesson, digest, verifier)
         .map_err(|err| format_lesson_gate_error(&err))?;
     if !verify_promoted_lesson(&promoted) {
-        return Err(
-            "Blocked (fail-closed): promoted lesson failed BLAKE3 receipt integrity verification."
-                .to_string(),
-        );
+        return Err("The promotion's BLAKE3 receipt does not verify.".to_string());
     }
     Ok(promoted)
 }

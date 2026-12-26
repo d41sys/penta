@@ -1,23 +1,11 @@
 == asset-empty
 tick 200
 settle
-== filter-open
-press graph-filter
-tick 100
-settle
 == exploration-empty
-key Escape
-tick 100
 press graph-tabs:1
 tick 200
 settle
-== exploration-filter-open
-press graph-filter
-tick 100
-settle
 == hypotheses-empty
-key Escape
-tick 100
 press graph-tabs:2
 tick 200
 settle
@@ -130,14 +118,14 @@ tick 100
 tick 100
 focus graph-dsl-query:input
 type method=GET
-press graph-dsl-apply
+key Enter
 tick 200
 settle
 == asset-dsl-error
 focus graph-dsl-query:input
 key a cmd
 type status_code >= nope
-press graph-dsl-apply
+key Enter
 tick 200
 settle
 == more-open

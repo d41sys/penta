@@ -338,11 +338,25 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             &format!("settings-row-session-{idx}"),
             &sess.name,
             cx.format(
-                "settings.sessions.tab_s_pane_s_on_2",
+                "settings.sessions.counts_on",
                 &[
-                    ("len", &(sess.tabs.len())),
-                    ("pane_count", &pane_count),
-                    ("host_label", &host_label),
+                    (
+                        "tabs",
+                        &cx.plural(
+                            "shell.palette.tab_count",
+                            sess.tabs.len() as f64,
+                            &[("count", &(sess.tabs.len()))],
+                        ),
+                    ),
+                    (
+                        "panes",
+                        &cx.plural(
+                            "settings.sessions.pane_count",
+                            pane_count as f64,
+                            &[("count", &pane_count)],
+                        ),
+                    ),
+                    ("host", &host_label),
                 ],
             ),
             actions_row,

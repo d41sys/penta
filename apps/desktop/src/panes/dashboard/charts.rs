@@ -2,12 +2,14 @@
 //! [`ui::chart`]. A chart's series are built apart from drawing so a test can compare
 //! them with the store.
 
-use weft::{Cx, El, Theme, col, row};
+use weft::kit::{BreakdownItem, BreakdownList, ChartSwatch};
+use weft::{Cx, El, Theme, col};
 
 use super::model::{DURATION_BOUNDS_MS, TrafficStats};
+use super::overview;
 use crate::App;
 use ui::chart::{self, Group};
-use ui::{self, Size, Tokens, space, text as role};
+use ui::{self, Parts, Size, Tokens};
 
 /// The series of the six charts, each a list of bars in drawing order.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,8 +22,12 @@ pub struct Series {
     pub tools: Vec<Group>,
 }
 
-/// How tall the two column charts are.
-const CHART_H: f32 = 96.0;
+/// How tall a chart's plot is.
+pub const CHART_H: f32 = 128.0;
+/// The time line's plot is lower: it spans the pane and is not the first thing to read.
+const TIME_H: f32 = 72.0;
+/// How strong its columns are against the other charts' ink.
+const TIME_INK: f32 = 0.45;
 
 const CLASS_NAMES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "No response"];
 
@@ -92,7 +98,9 @@ pub fn series(t: &Theme, s: &TrafficStats) -> Series {
         over_time: s
             .over_time
             .iter()
-            .map(|&(start, n)| Group::one(bin_stamp(start, s.bin_ms), n, plain))
+            .map(|&(start, n)| {
+                Group::one(bin_stamp(start, s.bin_ms), n, plain.with_alpha(TIME_INK))
+            })
             .collect(),
         status_classes: s
             .status_classes
@@ -116,83 +124,148 @@ pub fn series(t: &Theme, s: &TrafficStats) -> Series {
     }
 }
 
-/// The tile width a response-time column keeps room for its own label ("1k-2.5k") at.
-const LABELLED_COLUMNS_W: f32 = 360.0;
+/// A kit chart under `key`: its own parts stand under `<key>:`, so it reads as one component.
+pub(super) fn kit(key: &str, chart: El<App>) -> El<App> {
+    col().key(key).w_full().child(chart)
+}
 
-/// The charts in parts, two to a line when the pane is wide enough.
-pub fn view(cx: &Cx, size: Size, width: f32, s: &TrafficStats) -> El<App> {
+/// Named counts in the kit's breakdown: the name, the bar and the count, with a swatch of the
+/// group's ink when `swatches` is on. The card's title names the column, so it has no headings
+/// of its own.
+fn breakdown(cx: &Cx, key: &str, name: &str, groups: &[Group], swatches: bool) -> El<App> {
+    let t = cx.theme();
+    kit(
+        key,
+        BreakdownList::new(
+            format!("{key}:chart"),
+            name,
+            groups.iter().map(|g| {
+                let item = BreakdownItem::new(g.label.clone(), g.total() as f64);
+                match g.parts.first().filter(|_| swatches) {
+                    Some(p) => item.prefix(ChartSwatch::new(p.ink).build(cx)),
+                    None => item,
+                }
+            }),
+        )
+        .sort(false)
+        .color(chart::ink(t))
+        .framed(false)
+        .build(cx),
+    )
+}
+
+/// The charts in parts, two to a line when the pane is wide enough: the time line across the
+/// pane, then `severity` beside the status classes and the rest.
+pub fn view(cx: &Cx, size: Size, sr: &Series, bin_ms: i64, severity: El<App>) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let sr = series(t, s);
     let none = "No traffic yet. Browse through the proxy or send a request from Repeater.";
-    let tile_w = (width - 2.0 * space::LG) / if size == Size::Compact { 1.0 } else { 2.0 };
-    let card = |key: &str, title: &str, body: El<App>| {
-        ui::part(key)
-            .title(title)
-            .body([row().w_full().pad_xy(tk.inset, tk.block).child(body)])
-            .build(t)
-    };
-    let time = col()
-        .w_full()
-        .gap(tk.gap)
-        .child(chart::line(
+    let empty = |groups: &[Group]| groups.iter().all(|g| g.total() == 0);
+    let time = if empty(&sr.over_time) {
+        overview::nothing(cx, "dashboard-chart-time-plot", none)
+    } else {
+        let each = if bin_ms > 0 {
+            format!("each column is {}", span_words(bin_ms))
+        } else {
+            String::new()
+        };
+        chart::columns_noted(
             cx,
             "dashboard-chart-time-plot",
             &sr.over_time,
-            chart::ink(t),
-            CHART_H,
+            TIME_H,
             none,
-        ))
-        .children((s.bin_ms > 0).then(|| {
-            role::caption(t, format!("Each point is {}.", span_words(s.bin_ms)))
-                .color(t.colors.text_muted)
-        }));
+            &each,
+        )
+    };
+    let duration = if empty(&sr.durations) {
+        overview::nothing(
+            cx,
+            "dashboard-chart-duration-plot",
+            "No response times recorded yet.",
+        )
+    } else {
+        // Rows, so that every bin keeps its name at any width.
+        breakdown(
+            cx,
+            "dashboard-chart-duration-plot",
+            "Response time (ms)",
+            &sr.durations,
+            false,
+        )
+    };
+    // Rows too: under the kit's columns the names drift from their bars.
+    let status = if empty(&sr.status_classes) {
+        overview::nothing(cx, "dashboard-chart-status-bars", none)
+    } else {
+        breakdown(
+            cx,
+            "dashboard-chart-status-bars",
+            "Status classes",
+            &sr.status_classes,
+            true,
+        )
+    };
+    let list = |key: &str, name: &str, groups: &[Group]| {
+        if empty(groups) {
+            overview::nothing(cx, key, none)
+        } else {
+            breakdown(cx, key, name, groups, false)
+        }
+    };
+    // A card of rows sits closer to its edge; words in place of the rows keep the card's inset.
+    let list_card = |groups: &[Group]| {
+        if empty(groups) {
+            overview::card
+        } else {
+            overview::rows_card
+        }
+    };
     let cards = vec![
-        card("dashboard-chart-time", "Requests over time", time),
-        card(
+        list_card(&sr.status_classes)(cx, "dashboard-chart-status", "Status classes", status),
+        list_card(&sr.durations)(
+            cx,
             "dashboard-chart-duration",
             "Response time (ms)",
-            if tile_w >= LABELLED_COLUMNS_W {
-                chart::columns_labelled(
-                    cx,
-                    "dashboard-chart-duration-plot",
-                    &sr.durations,
-                    CHART_H,
-                    "No response times recorded yet.",
-                )
-            } else {
-                chart::columns(
-                    cx,
-                    "dashboard-chart-duration-plot",
-                    &sr.durations,
-                    CHART_H,
-                    "No response times recorded yet.",
-                )
-            },
+            duration,
         ),
-        card(
-            "dashboard-chart-status",
-            "Status classes",
-            chart::rows(cx, "dashboard-chart-status-bars", &sr.status_classes, none),
-        ),
-        card(
-            "dashboard-chart-methods",
-            "Methods",
-            chart::rows(cx, "dashboard-chart-methods-bars", &sr.methods, none),
-        ),
-        card(
+        severity,
+        list_card(&sr.hosts)(
+            cx,
             "dashboard-chart-hosts",
             "Top hosts",
-            chart::rows(cx, "dashboard-chart-hosts-bars", &sr.hosts, none),
+            list("dashboard-chart-hosts-bars", "Host", &sr.hosts),
         ),
-        card(
+        list_card(&sr.methods)(
+            cx,
+            "dashboard-chart-methods",
+            "Methods",
+            list("dashboard-chart-methods-bars", "Method", &sr.methods),
+        ),
+        list_card(&sr.tools)(
+            cx,
             "dashboard-chart-tools",
             "Traffic by tool",
-            chart::rows(cx, "dashboard-chart-tools-bars", &sr.tools, none),
+            list("dashboard-chart-tools-bars", "Tool", &sr.tools),
         ),
     ];
     let per_line = if size == Size::Compact { 1 } else { 2 };
-    chart::tiles(cx, "dashboard-charts", cards, per_line)
+    let wide = vec![overview::card(
+        cx,
+        "dashboard-chart-time",
+        "Requests over time",
+        time,
+    )];
+    col()
+        .w_full()
+        .gap(if tk.parts == Parts::Lines {
+            0.0
+        } else {
+            tk.gap
+        })
+        .child(chart::tiles(cx, "dashboard-chart-over-time", wide, 1))
+        .children((tk.parts == Parts::Lines).then(|| ui::divider(t)))
+        .child(chart::tiles(cx, "dashboard-charts", cards, per_line))
 }
 
 #[cfg(test)]

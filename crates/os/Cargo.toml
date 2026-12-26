@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Single cross-platform OS boundary for Penta (macOS, Linux, Windows, and deterministic headless mock)."
 
+[features]
+# Test targets only: keeps a test from using the person's own Penta folder.
+test-home = []
+
 [dependencies]
 blake3.workspace = true
 thiserror.workspace = true

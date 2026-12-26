@@ -10,7 +10,6 @@ mod view;
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -24,12 +23,10 @@ use workflow::{
 
 use crate::App;
 use crate::host::now_ms;
-use crate::panes::comparer::{self, LineMark, SideBySideRow};
 
-pub(super) use view::view;
+pub(super) use view::{header_tools, view};
 
-/// The one suite the bench lists: its id and the name shown.
-pub(super) const SUITE_ID: &str = "penta-bench";
+/// The one suite the bench runs.
 pub(super) const SUITE_NAME: &str = "penta-bench";
 
 /// Runs kept (the oldest leave first), so a long session does not grow without end.
@@ -155,14 +152,6 @@ fn check_budget(b: &BenchmarkBudget) -> Result<(), String> {
     Ok(())
 }
 
-/// The chosen case's expected and actual lines laid side by side.
-pub(super) struct CaseDiff {
-    run: u64,
-    case: String,
-    pub rows: Rc<[SideBySideRow]>,
-    pub marks: Rc<[(LineMark, LineMark)]>,
-}
-
 #[derive(Default)]
 pub struct State {
     /// Oldest first.
@@ -180,7 +169,6 @@ pub struct State {
     pub(super) error: Option<String>,
     pub(super) budget: BenchmarkBudget,
     pub(super) dialog: Option<BudgetDraft>,
-    pub(super) diff: Option<CaseDiff>,
 }
 
 impl State {
@@ -199,29 +187,6 @@ impl State {
         self.running.is_none() && !self.loading && self.chosen().is_some_and(|r| r.failed() > 0)
     }
 
-    /// Lays the chosen case's expected and actual lines side by side, once per choice.
-    fn sync_diff(&mut self) {
-        let Some((run, case)) = self.chosen_check() else {
-            self.diff = None;
-            return;
-        };
-        if self
-            .diff
-            .as_ref()
-            .is_some_and(|d| d.run == run.id && d.case == case.id)
-        {
-            return;
-        }
-        let (expected, actual) = expected_actual(case, &run.budget);
-        let (rows, marks) = comparer::side_by_side_of(&expected, &actual);
-        self.diff = Some(CaseDiff {
-            run: run.id,
-            case: case.id.clone(),
-            rows,
-            marks,
-        });
-    }
-
     /// Chooses `id`'s run and, in it, the first failed case (else the first case).
     fn choose_run(&mut self, id: u64) {
         let Some(run) = self.runs.iter().find(|r| r.id == id) else {
@@ -234,7 +199,6 @@ impl State {
             .or(run.cases.first())
             .map(|c| c.id.clone());
         self.chosen_run = Some(id);
-        self.sync_diff();
     }
 }
 
@@ -589,8 +553,13 @@ pub(super) fn start(app: &mut App, kind: RunKind) {
     });
     let budget = st.budget.clone();
     let held = budget.clone();
+    let work = policy::stop::begin(policy::stop::WorkKind::Workflow);
+    work.sets(Arc::clone(&stop));
     app.spawn(
-        async move { execute(ids, budget, stop).await },
+        async move {
+            let _work = work;
+            execute(ids, budget, stop).await
+        },
         move |app, _, result| finish(app, kind, held, result),
     );
 }
@@ -658,7 +627,6 @@ pub(super) fn choose_case(app: &mut App, case: &str) {
         .is_some_and(|r| r.cases.iter().any(|c| c.id == case))
     {
         st.chosen_case = Some(case.to_string());
-        st.sync_diff();
     }
 }
 

@@ -19,6 +19,7 @@ mod agent_page;
 mod agents;
 mod appearance;
 mod assistant;
+mod backups;
 mod general;
 mod hosts;
 mod keyboard;
@@ -30,6 +31,9 @@ mod prefs;
 mod rendering;
 mod sessions;
 mod target;
+pub(crate) mod trust;
+mod upstream;
+pub(crate) use upstream::keep_encrypted;
 mod workbench;
 mod workspace_page;
 
@@ -45,7 +49,7 @@ use crate::shell::browser::BrowserView;
 use crate::shell::host::ProxyPage;
 use crate::shell::icons;
 use settings_ui::page::{self, Group};
-use ui::{self, FadeScroll, Size, Tokens, space, text};
+use ui::{self, FadeScroll, Kind, Size, Tokens, space, text};
 
 /// Whether structured app logs are also appended to the workspace log file.
 pub fn logs_write_to_file(app: &App) -> bool {
@@ -82,8 +86,6 @@ pub fn active_host_label(app: &App) -> String {
 const PANEL_W: f32 = 1040.0;
 const PANEL_H: f32 = 720.0;
 const PANEL_MARGIN: f32 = 32.0;
-/// The nav down the panel's side.
-const NAV_W: f32 = 220.0;
 /// Below this width the nav folds into a select above the section.
 const FOLD_W: f32 = 640.0;
 /// The widest a section's rows run: past it a row's control is too far from its name to read
@@ -357,17 +359,21 @@ pub struct State {
     query: String,
     /// The section select of a folded nav.
     nav_open: bool,
+    /// The nav's share of the panel, as last dragged.
+    split: ui::SplitState,
     /// The listener and CA.
     proxy: Option<ProxyPage>,
     /// Why the proxy settings could not be read.
     proxy_error: Option<String>,
+    upstream: upstream::UpstreamState,
     bind_input: String,
     port_input: String,
-    bind_open: bool,
     browsers: Option<BrowserView>,
     browser_open: bool,
     profile_open: bool,
     language_open: bool,
+    profile_select_open: bool,
+    hidden_pane_open: bool,
     workbench: workbench::WorkbenchState,
     layout: layout::LayoutSettingsState,
     rendering: rendering::RenderingSettingsState,
@@ -407,6 +413,8 @@ pub fn open(app: &mut App, _act: &mut Act) {
 fn close(app: &mut App) {
     app.scope.open = false;
     app.scope.nav_open = false;
+    // A dialog left open, and what was typed in it, goes with the panel.
+    app.scope.upstream = upstream::UpstreamState::default();
 }
 
 /// The panel, while it is open: a dialog over a dim, the nav and the section inside it.
@@ -428,9 +436,15 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .size(panel_w)
         .initial_focus("settings-search:input")
         .on_dismiss(|s: &mut App, _| close(s))
-        .child(el().key("settings-body").w(w).h(h).child(frame(app, cx, w)))
+        .child(
+            el().key("settings-body")
+                .w(w)
+                .h(h)
+                .child(frame(app, cx, (w, h))),
+        )
         .build(cx)
         .into_iter()
+        .chain(upstream::dialog(app, cx))
         .collect()
 }
 
@@ -533,29 +547,32 @@ fn change(app: &mut App, act: &mut Act, edit: impl FnOnce(&mut Appearance)) {
 
 // ---- The frame ----------------------------------------------------------------------------
 
-/// The section column's width class in a frame `w` wide, once the inset each side of the rows
-/// is taken off.
-fn section_size(w: f32, inset: f32) -> Size {
-    let room = if w < FOLD_W { w } else { w - NAV_W - 1.0 };
+/// The width class of a section column in `room`, once the inset each side of the rows is taken
+/// off.
+fn section_size(room: f32, inset: f32) -> Size {
     Size::of(room.min(PAGE_MAX_W + 2.0 * inset) - 2.0 * inset)
 }
 
 /// The settings file's place in the head: a press shows it in the file manager. Nothing when
 /// the settings are kept in memory only.
-fn file_button(app: &App, cx: &Cx) -> Option<El<App>> {
+fn file_button(app: &App, cx: &Cx, folded: bool) -> Option<El<App>> {
     let path = app.settings.path()?.to_path_buf();
-    Some(
-        ui::chrome_button(
-            "settings-file",
-            cx.text("settings.show_settings_json_your_settings"),
-            Builtin::File.icon(),
-        )
-        .on_press(move |s: &mut App, a: &mut Act| {
-            s.settings.ensure_on_disk();
-            a.reveal_in_file_manager(path.clone());
-        })
-        .build(cx),
-    )
+    let words = cx.text("settings.show_settings_json");
+    let open = move |s: &mut App, a: &mut Act| {
+        s.settings.ensure_on_disk();
+        a.reveal_in_file_manager(path.clone());
+    };
+    // In a narrow panel the room goes to the search.
+    Some(if folded {
+        ui::icon_button(cx, "settings-file", words, Builtin::File)
+            .on_press(open)
+            .build(cx)
+    } else {
+        ui::button(cx, "settings-file", words, Kind::Ghost)
+            .icon(Builtin::File.icon())
+            .on_press(open)
+            .build(cx)
+    })
 }
 
 /// Why the settings file does not read, above the section while it does not.
@@ -584,11 +601,21 @@ fn file_problem(app: &App, cx: &Cx) -> Option<El<App>> {
     )
 }
 
-/// The nav and the section, in a frame `w` wide.
-fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
+/// The nav and the section, in a frame of `area`.
+fn frame(app: &App, cx: &Cx, area: (f32, f32)) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let size = section_size(w, tk.inset);
+    let folded = area.0 < FOLD_W;
+    let split = (!folded).then(|| {
+        ui::master_detail(
+            "settings-split",
+            cx.text("settings.settings_sections"),
+            &app.scope.split,
+            area,
+        )
+    });
+    let room = split.as_ref().map_or(area.0, |s| s.layout().second.0);
+    let size = section_size(room, tk.inset);
     let found = results(app, cx, size);
     let section = if app.scope.searching() {
         shown_in(&found, app.scope.section)
@@ -596,7 +623,6 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         Some(app.scope.section)
     };
     let counts: Vec<(Section, usize)> = found.iter().map(|(s, g)| (*s, page::count(g))).collect();
-    let folded = w < FOLD_W;
     // Folded, the section select stands where the title would, naming the same section.
     let lead = if folded {
         section_select(app, cx)
@@ -622,8 +648,9 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .gap(tk.gap)
         .align(Align::Center)
         .child(lead)
-        .child(el().grow(1.0))
-        .children(file_button(app, cx));
+        .children((!folded).then(|| el().grow(1.0)))
+        .children(folded.then(|| search(app, cx).grow(1.0).w(0.0).min_w(0.0)))
+        .children(file_button(app, cx, folded));
     let body = match section {
         Some(section) => {
             let groups = if app.scope.searching() {
@@ -653,7 +680,7 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .grow(1.0)
         .h(0.0)
         .min_h(0.0)
-        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Well)
+        .fade_scroll_y(cx, "settings-scroll", ui::Surface::Island)
         .align(Align::Center)
         .pad_edges(Edges {
             top: 0.0,
@@ -668,11 +695,8 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         .w(0.0)
         .min_w(0.0)
         .h_full()
-        // The page is a column of a readable width in the middle of the pane's room, in a
-        // well: the nav stands on the panel and the page is the dark step under it.
+        // The page is a column of a readable width in the middle of the detail's room.
         .align(Align::Center)
-        .radius(tk.radius.control)
-        .fill(ui::color::well(t))
         .child(head)
         .children(file_problem(app, cx))
         .child(scroll);
@@ -687,19 +711,22 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
         Section::ALL.to_vec()
     };
     let shown = section;
-    let frame = if folded {
-        col()
+    let frame = match split {
+        None => col()
             .key("settings-frame")
             .w_full()
             .h_full()
-            .child(content.w_full().h(0.0).grow(1.0))
-    } else {
-        row()
+            .child(content.w_full().h(0.0).grow(1.0)),
+        Some(split) => el()
             .key("settings-frame")
             .w_full()
             .h_full()
-            .child(nav(app, cx, &counts))
-            .child(content)
+            .child(split.build(
+                cx,
+                nav(app, cx, &counts),
+                content.w_full().h(0.0).grow(1.0),
+                |s: &mut App| &mut s.scope.split,
+            )),
     };
     frame.on_key(move |s: &mut App, ev: &KeyEvent| {
         if !ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || listed.is_empty() {
@@ -727,66 +754,33 @@ fn frame(app: &App, cx: &Cx, w: f32) -> El<App> {
 /// A row of the nav: an icon and a name, `trail` at its end.
 fn nav_row(
     cx: &Cx,
-    key: String,
     glyph: Icon,
-    name: &str,
+    section: Section,
     trail: Option<&str>,
     active: bool,
-    section: Section,
-) -> El<App> {
+) -> ui::RailRow<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let ink = if active {
-        t.colors.text_strong
-    } else {
-        t.colors.text_muted
-    };
-    let mut r = row()
-        .key(key)
-        .role(Role::Link)
-        .label(name)
-        .selected(active)
-        .focusable()
-        .focus_ring(t.colors.focus_ring)
-        .w_full()
-        .h(tk.control_h)
-        .pad_xy(space::SM, 0.0)
-        .radius(tk.radius.control)
-        .gap(space::SM)
-        .align(Align::Center)
-        .hover_fill(ui::color::hover(t))
-        .on_press(move |s: &mut App| select_section(s, section))
-        .child(icon(glyph).size(tk.icon).color(ink).el())
-        .child(
-            text::body(t, name)
-                .color(ink)
-                .tooltip(name)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .children(trail.map(|words| text::caption(t, words).max_lines(1).shrink(0.0)));
-    if active {
-        r = r.fill(ui::color::selection(t));
+    let row = ui::rail_row(
+        format!("settings-nav-{}", section.id()),
+        cx.text(section.label()),
+    )
+    .lead(icon(glyph).size(tk.icon).color(t.colors.text_muted).el())
+    .selected(active)
+    .on_press(move |s: &mut App, _| select_section(s, section));
+    match trail {
+        Some(words) => row.trail(text::caption(t, words).max_lines(1).shrink(0.0)),
+        None => row,
     }
-    r
 }
 
-/// The nav: the search, then the sections; while a search is typed, the sections that hold
-/// rows it finds, each with how many.
-fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.scope;
-    let current = if s.searching() {
-        shown_in_counts(counts, s.section)
-    } else {
-        Some(s.section)
-    };
-    let search = ui::field(
+/// The search over the sections' rows.
+fn search(app: &App, cx: &Cx) -> El<App> {
+    ui::field(
         cx,
         "settings-search",
         cx.text("settings.search_settings"),
-        s.query.clone(),
+        app.scope.query.clone(),
     )
     .placeholder(cx.text("settings.search_settings"))
     .on_change(|s: &mut App, _, v| {
@@ -794,63 +788,79 @@ fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
         load(s);
     })
     .build(cx)
-    .w_full();
-    let mut list = col()
+}
+
+/// The nav: the search, then the sections; while a search is typed, the sections that hold
+/// rows it finds, each with how many.
+fn nav(app: &App, cx: &Cx, counts: &[(Section, usize)]) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let s = &app.scope;
+    let current = if s.searching() {
+        shown_in_counts(counts, s.section)
+    } else {
+        Some(s.section)
+    };
+    let rows: Vec<ui::RailRow<App>> = if s.searching() {
+        counts
+            .iter()
+            .map(|(section, n)| {
+                let n = n.to_string();
+                nav_row(
+                    cx,
+                    section.icon(),
+                    *section,
+                    Some(&n),
+                    current == Some(*section),
+                )
+            })
+            .collect()
+    } else {
+        Section::ALL
+            .into_iter()
+            .map(|section| {
+                // A section the settings file changes says so.
+                let edited = section.edited(&app.settings);
+                nav_row(
+                    cx,
+                    section.icon(),
+                    section,
+                    edited.then_some(cx.text("settings.edited")),
+                    current == Some(section),
+                )
+            })
+            .collect()
+    };
+    col()
         .key("settings-nav")
         .role(Role::Navigation)
         .label(cx.text("settings.settings_sections"))
-        .w(NAV_W)
+        .w_full()
         .h_full()
-        .shrink(0.0)
-        .pad_xy(space::SM, tk.inset)
-        .gap(space::XXS)
-        // Up and Down move through the search and the sections.
+        // Up and Down move through the search and the sections, so the list here is not a
+        // `rail_list`, which keeps the arrows to its own rows.
         .arrow_nav(Nav::Vertical)
-        .child(el().w_full().pad_xy(space::SM, 0.0).child(search))
-        .child(el().h(tk.block - space::XXS));
-    if !s.searching() {
-        for section in Section::ALL {
-            // A section the settings file changes says so.
-            let edited = section.edited(&app.settings);
-            list = list.child(nav_row(
-                cx,
-                format!("settings-nav-{}", section.id()),
-                section.icon(),
-                cx.text(section.label()),
-                edited.then_some(cx.text("settings.edited")),
-                current == Some(section),
-                section,
-            ));
-        }
-        return list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well);
-    }
-    if counts.is_empty() {
-        return list.child(
-            el().w_full().pad_xy(space::SM, 0.0).child(
-                text::label(
-                    t,
-                    cx.format(
-                        "settings.no_settings_match_2",
-                        &[("trim", &(s.query.trim()))],
-                    ),
-                )
-                .key("settings-search-none")
-                .max_lines(3),
-            ),
-        );
-    }
-    for (section, n) in counts {
-        list = list.child(nav_row(
-            cx,
-            format!("settings-nav-{}", section.id()),
-            section.icon(),
-            cx.text(section.label()),
-            Some(&n.to_string()),
-            current == Some(*section),
-            *section,
-        ));
-    }
-    list.fade_scroll_y(cx, "settings-nav", ui::Surface::Well)
+        .child(
+            el().w_full()
+                .pad_xy(space::SM, tk.block)
+                .child(search(app, cx).w_full()),
+        )
+        .child(
+            el().key("settings-nav-list")
+                .w_full()
+                .grow(1.0)
+                .h(0.0)
+                .min_h(0.0)
+                .fade_scroll_y(cx, "settings-nav-list-scroll", ui::Surface::Rail)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(space::XXS)
+                        .pad_xy(space::SM, space::XS)
+                        .role(Role::List)
+                        .label(cx.text("settings.settings_sections"))
+                        .children(rows.into_iter().map(|r| r.build(cx))),
+                ),
+        )
 }
 
 /// [`shown_in`] over the counts the nav was given.
@@ -976,6 +986,75 @@ mod tests {
 
     const ISLAND: &str = "shell-island-history";
 
+    #[test]
+    fn a_proxy_password_is_saved_to_the_file_and_shown_nowhere() {
+        const PASSWORD: &str = "s3cret-pass";
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Proxy);
+        let settle = |rt: &mut Runtime<App>| {
+            rt.run_proxied();
+            for _ in 0..10 {
+                rt.advance(0.1);
+            }
+        };
+        assert!(rt.press_key("settings-upstream-add"));
+        settle(&mut rt);
+        for (field, words) in [
+            ("destination", "*.corp.example"),
+            ("host", "proxy.corp.example"),
+            ("port", "3128"),
+            ("username", "alice"),
+            ("password", PASSWORD),
+        ] {
+            assert!(
+                rt.focus(&format!("settings-upstream-{field}:input")),
+                "{field}"
+            );
+            assert!(rt.type_text(words), "{field}");
+            settle(&mut rt);
+        }
+        let shown = |rt: &mut Runtime<App>| format!("{}{:?}", rt.tree(), rt.state().scope);
+        assert!(!shown(&mut rt).contains(PASSWORD), "while it is typed");
+        assert!(rt.press_key("settings-upstream-rule-dialog-primary"));
+        settle(&mut rt);
+        assert!(
+            rt.rect_of("settings-upstream-rule-dialog-primary")
+                .is_none()
+        );
+        assert!(rt.rect_of("settings-row-upstream-rule-0").is_some());
+
+        let store = rt.state().host.as_ref().unwrap().store.clone();
+        let saved = store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap().unwrap();
+        assert!(
+            saved.contains("alice") && !saved.contains(PASSWORD),
+            "{saved}"
+        );
+        let kept = store.folder().unwrap().join(".penta-vault-proxy-auth.json");
+        assert!(std::fs::read_to_string(kept).unwrap().contains(PASSWORD));
+        let upstream = proxy::Upstream::load(&store).unwrap();
+        assert!(matches!(
+            upstream.proxy_for("a.corp.example", 443),
+            Ok(Some(_))
+        ));
+
+        assert!(rt.press_key("settings-upstream-rule-0-edit"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-upstream-password").is_some());
+        assert!(!shown(&mut rt).contains(PASSWORD), "once saved");
+
+        // The saved password was typed for that proxy: another port asks for it again.
+        assert!(rt.focus("settings-upstream-port:input"));
+        assert!(rt.type_text("9"));
+        settle(&mut rt);
+        assert!(rt.press_key("settings-upstream-rule-dialog-primary"));
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-upstream-error").is_some());
+        assert_eq!(
+            store.get_kv(proxy::LISTENER_SETTINGS_KEY).unwrap().unwrap(),
+            saved
+        );
+    }
+
     // ---- The pane ---------------------------------------------------------------------------
 
     #[test]
@@ -1015,7 +1094,7 @@ mod tests {
                 "and fills it: {frame:?} in {panel:?}"
             );
             let nav = rt.rect_of("settings-nav").unwrap();
-            assert_eq!(nav.w, super::NAV_W);
+            assert!((nav.w - 280.0).abs() <= 1.0, "the shared rail: {nav:?}");
             assert!(rt.rect_of("settings-nav-advanced").is_some());
             let group = rt.rect_of("settings-appearance").expect("the section");
             assert!(
@@ -1058,7 +1137,22 @@ mod tests {
         search(&mut rt, "gpu");
         assert_eq!(rt.state().scope.section, Section::Appearance);
         assert!(rt.rect_of("settings-nav-appearance").is_some());
-        assert!(rt.rect_of("settings-appearance-part-0").is_some());
+    }
+
+    #[test]
+    fn the_frame_stats_switch_shows_the_overlay_once_saved() {
+        let (_dir, mut rt) = window((1512.0, 949.0));
+        open_on(&mut rt, Section::Appearance);
+        rt.update(|app, _| app.scope.rendering.prefs.show_frame_stats_hud = true);
+        rt.run_proxied();
+        rt.advance(0.1);
+        assert!(rt.rect_of("shell-frame-hud").is_none(), "a draft only");
+        assert!(rt.press_key("settings-save"));
+        rt.run_proxied();
+        for _ in 0..5 {
+            rt.advance(0.1);
+        }
+        assert!(rt.rect_of("shell-frame-hud").is_some());
     }
 
     #[test]
@@ -1160,7 +1254,6 @@ mod tests {
         );
 
         search(&mut rt, "plaid");
-        assert!(rt.rect_of("settings-search-none").is_some());
         assert!(rt.rect_of("settings-search-empty").is_some());
         search(&mut rt, "  ");
         assert!(
@@ -1281,7 +1374,10 @@ mod tests {
     #[test]
     fn the_lines_look_takes_the_gaps_and_corners_away() {
         let (_dir, mut rt) = window((1280.0, 800.0));
-        appearance(&mut rt, |a| a.look.parts = ui::Parts::Surfaces);
+        appearance(&mut rt, |a| {
+            a.look.parts = ui::Parts::Surfaces;
+            a.look.corners = CornerStyle::Round;
+        });
         let islands = rt.rect_of(ISLAND).unwrap();
         assert!(radius(&mut rt, ISLAND) > 0.0);
         appearance(&mut rt, |a| a.look.parts = ui::Parts::Lines);
@@ -1403,8 +1499,9 @@ mod tests {
         appearance(&mut rt, |a| a.pane_headers = PaneHeaders::WhenSplit);
         assert!(rt.rect_of(bar).is_some(), "two panes: the headers stay");
         appearance(&mut rt, |a| a.pane_headers = PaneHeaders::Never);
-        assert!(rt.rect_of(bar).is_none());
+        // The name and the close go; a pane with tools keeps a slim bar so they stay in reach.
         assert!(rt.rect_of(close).is_none());
+        assert!(rt.rect_of(bar).is_some(), "Comparer's tools are in its bar");
     }
 
     #[test]
@@ -1544,6 +1641,96 @@ mod tests {
         rt.run_proxied();
         rt.update(|app, _| size = app.shell.appearance.terminal_text);
         assert_eq!(size, 0);
+    }
+
+    /// A workspace moved since its allow rule was saved, so the rule is off, opened on the
+    /// Agents page; its buttons switch the rule on and the deletion question off and on.
+    #[test]
+    fn permissions_from_elsewhere_are_allowed_from_their_row() {
+        use crate::backend::trust::asks_before_deleting;
+        let temp = tempfile::tempdir().unwrap();
+        let author = temp.path().join("author");
+        let root = author.join(".penta/workspace");
+        domain::init_workspace(&root, "lab", &["api.test".to_string()]).unwrap();
+        let store =
+            WorkspaceStore::open(domain::WorkspaceLayout::from_root(&root).db_file).unwrap();
+        store
+            .upsert_approval_rule(&domain::ApprovalRuleRecord {
+                id: "r".to_string(),
+                name: "Let health checks through".to_string(),
+                enabled: true,
+                match_kind: "string".to_string(),
+                pattern: "POST https://api.test/health".to_string(),
+                action: "allow".to_string(),
+                created_at_ms: 1,
+            })
+            .unwrap();
+        drop(store);
+        let moved = temp.path().join("received");
+        std::fs::rename(author, &moved).unwrap();
+
+        let mut rt = Runtime::new(
+            App::new(&moved, true),
+            crate::view,
+            (1280.0, 900.0),
+            1.0,
+            false,
+        );
+        crate::setup(&mut rt, true);
+        let settle = |rt: &mut Runtime<App>| {
+            for _ in 0..8 {
+                rt.run_proxied();
+                rt.advance(0.1);
+            }
+        };
+        let off = |rt: &mut Runtime<App>| {
+            let mut off = (0, false);
+            rt.update(|app, _| {
+                let store = &app.host.as_ref().unwrap().store;
+                off = (
+                    store.inactive_grants().unwrap().len(),
+                    asks_before_deleting(store),
+                );
+            });
+            off
+        };
+        open_on(&mut rt, Section::Agents);
+        settle(&mut rt);
+        assert_eq!(off(&mut rt), (1, true));
+
+        search(&mut rt, "workspace");
+        settle(&mut rt);
+        picture(&mut rt, "trust-rows");
+        assert!(rt.rect_of("settings-row-trust-hosts").is_some());
+        assert!(rt.press_key("settings-trust-allow-0"));
+        settle(&mut rt);
+        assert_eq!(off(&mut rt), (0, true), "allowed");
+        assert!(rt.rect_of("settings-trust-allow-0").is_none());
+
+        search(&mut rt, "deletes");
+        settle(&mut rt);
+        picture(&mut rt, "trust-ask");
+        assert!(rt.press_key("settings-agent-ask-delete"));
+        settle(&mut rt);
+        assert_eq!(off(&mut rt), (0, false), "asking turned off");
+        assert!(rt.press_key("settings-agent-ask-delete"));
+        settle(&mut rt);
+        assert_eq!(off(&mut rt), (0, true), "and on again");
+    }
+
+    /// Write a picture of the window when `PENTA_TRUST_SHOTS` names a folder.
+    fn picture(rt: &mut Runtime<App>, name: &str) {
+        let Some(dir) = std::env::var_os("PENTA_TRUST_SHOTS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = weft::script::Options::new("trust-shots", &dir);
+        opts.pictures = true;
+        let shot = format!(
+            "settle\nshot {}\n",
+            dir.join(format!("{name}.png")).display()
+        );
+        weft::script::run(rt, &shot, &opts).unwrap();
     }
 
     #[test]
@@ -1907,7 +2094,7 @@ mod tests {
             .and_then(|f| f.set_modified(written))
             .expect("backdate orphan");
         let gate = domain::blobs::removal_gate();
-        let referenced = store.referenced_blob_hashes().expect("refs");
+        let referenced = store.referenced_blob_hashes(&blobs).expect("refs");
         let gc = blobs
             .gc_unreferenced(&referenced, gate.release())
             .expect("gc");

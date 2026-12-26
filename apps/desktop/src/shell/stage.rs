@@ -26,6 +26,10 @@ const GRIP_H: f32 = 10.0;
 const GRIP_ABOVE: f32 = 4.0;
 /// An island narrower than this leaves its header's icon and section rule out.
 const HEADER_TIGHT_W: f32 = 180.0;
+/// How much wider a name is set semibold than [`ui::text_w`] measures it.
+const BOLD_ROOM: f32 = 1.06;
+/// The least width worth giving a pane's cut name.
+const NAME_LEAST: f32 = 24.0;
 /// What a pane's grip carries: this and the pane's id.
 const PANE_PAYLOAD: &str = "pane:";
 /// The share of an island's width or height each edge drop target takes.
@@ -585,6 +589,12 @@ impl App {
         ui::Size::of(self.pane_width(cx, pane))
     }
 
+    /// The box of `pane`'s body (width, height), (0, 0) when it is not shown: the span of a
+    /// pane whose tools are in its header.
+    pub fn body_box(&self, cx: &Cx, pane: impl Into<Block>) -> (f32, f32) {
+        pane_body_size(self, cx, pane.into()).unwrap_or((0.0, 0.0))
+    }
+
     /// The height of `pane`'s body under a one-row toolbar (0 when it is not
     /// shown): the span of a split that fills the rest of the pane.
     pub fn below_toolbar(&self, cx: &Cx, pane: impl Into<Block>) -> f32 {
@@ -671,7 +681,7 @@ fn subtab_strip(app: &App, cx: &Cx, pane: impl Into<Block>) -> Option<El<App>> {
     ))
 }
 
-/// The six-dot handle a pane is dragged by: a pill on the middle of the island's top edge
+/// The six-dot handle a pane is dragged by: a tab on the middle of the island's top edge
 /// (`.tn-grip`). It is drawn over the header, so it is only there while the pointer is on
 /// the island or the pane is held.
 fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
@@ -687,7 +697,7 @@ fn grip(cx: &Cx, pane: impl Into<Block>, island_w: f32) -> El<App> {
         .left(((island_w - GRIP_W) / 2.0).max(0.0))
         .w(GRIP_W)
         .h(GRIP_H)
-        .radius(GRIP_H / 2.0)
+        .radius(Tokens::of(t).radius.control)
         .fill(ui::color::surface(t))
         .hover_fill(ui::color::hover(t))
         .align(Align::Center)
@@ -860,12 +870,82 @@ fn island(
             + if icon { tk.icon + tk.gap } else { 0.0 }
             + if closes { tk.chrome_h + tk.gap } else { 0.0 }
     };
-    let wanted = actions.len() as f32 * (tk.chrome_h + tk.gap);
     let tight = header == Header::Full && size.0 < HEADER_TIGHT_W;
-    let with_actions = kept(header == Header::Full && !tight) + wanted <= size.0;
-    let strip = subtab_strip(app, cx, pane);
+    // The tools are never left out: folded, they take their place before the icon does.
+    let least = actions.min_width(t);
+    let shown_icon = header == Header::Full && !tight && kept(true) + least <= size.0;
+    // What the tools have: the island less the icon, the name, the sections and the close.
+    let tabs = panes::subtabs(app, pane);
+    let title_w = if header == Header::Full && !(tight && !tabs.is_empty()) {
+        ui::text_w(tk.text.body.size * BOLD_ROOM, head_title) + tk.gap
+    } else {
+        0.0
+    };
+    let tabs_w = if tabs.is_empty() {
+        0.0
+    } else {
+        ui::subtabs_width(t, &tabs) + 2.0 * tk.gap + 1.0
+    };
+    // A sliver (a third of a narrow window) keeps More and the close button, not its name.
+    let named = size.0 >= kept(false) + least + NAME_LEAST;
+    // What neither the close button nor the gaps beside the sections and the spacer take.
+    let spare = size.0 - kept(false) - 2.0 * tk.gap;
+    let floor = least.min(spare);
+    let mut room = (size.0 - kept(shown_icon) - title_w - tabs_w - tk.gap).max(
+        actions
+            .snug_width(t)
+            .min(spare - NAME_LEAST - tk.gap)
+            .max(floor),
+    );
+    // What the sections are left with, and whether the active one shows there unscrolled; if
+    // not they become one menu, and the title and it come before the tools' own buttons.
+    let rule_w = if header == Header::Full && !tight {
+        1.0 + tk.gap
+    } else {
+        0.0
+    };
+    let beside = |icon: bool| size.0 - kept(icon) - title_w - rule_w - 2.0 * tk.gap;
+    let folded = !tabs.is_empty()
+        && !ui::subtab_shows_active(t, &tabs, beside(shown_icon) - actions.taken(t, room));
+    let mut shown_icon = shown_icon;
+    // Folded, the menu keeps its words as long as it can, with the title beside it if both
+    // fit; in less it is a chevron, and in a sliver it goes.
+    let (mut titled, mut words, mut menu_w) = (true, true, 0.0);
+    if folded {
+        menu_w = ui::subtab_menu_width(t, &tabs);
+        shown_icon = shown_icon && beside(true) - menu_w >= floor;
+        titled = named && beside(shown_icon) + tk.gap - menu_w >= floor;
+        words = titled || spare - menu_w >= floor;
+        if !words {
+            menu_w = tk.chrome_h;
+        }
+        let left = if titled {
+            beside(shown_icon)
+        } else {
+            spare - tk.gap
+        };
+        room = (left - menu_w).max(floor.min(spare - menu_w));
+    }
+    let strip = if !folded {
+        subtab_strip(app, cx, pane)
+    } else if spare >= tk.chrome_h {
+        Some(ui::subtab_menu(
+            app,
+            cx,
+            &format!("shell-island-{id}-subtabs"),
+            &cx.format(
+                "shell.stage.sections",
+                &[("title", &cx.text(pane.title_key()))],
+            ),
+            tabs,
+            words,
+            move |s: &mut App, a, i| panes::select_subtab(s, a, pane, i),
+        ))
+    } else {
+        None
+    };
     if header == Header::Full {
-        if !tight {
+        if shown_icon {
             bar = bar.child(
                 icon(head_icon)
                     .size(tk.icon)
@@ -875,19 +955,20 @@ fn island(
             );
         }
         // Tight, an island with sections names itself by the section it shows.
-        if !(tight && strip.is_some()) {
+        if named && titled && !(tight && strip.is_some()) {
             bar = bar.child(
                 text::body_strong(t, head_title)
                     .key(format!("shell-island-{id}-name"))
                     .max_lines(1)
                     .tooltip(head_title)
                     .min_w(0.0)
-                    .shrink(1.0),
+                    // Beside sections the title stays whole: they are what gives way.
+                    .shrink(if strip.is_some() { 0.0 } else { 1.0 }),
             );
         }
     }
     if let Some(strip) = strip {
-        if header == Header::Full && !tight {
+        if header == Header::Full && !tight && titled {
             bar = bar.child(
                 el().w(1.0)
                     .h(space::LG)
@@ -896,11 +977,17 @@ fn island(
             );
         }
         // The sections scroll sideways when the island is narrow.
-        bar = bar.child(strip.shrink(1.0).min_w(0.0));
+        bar = bar.child(if folded {
+            strip.shrink(0.0)
+        } else {
+            strip.shrink(1.0).min_w(0.0)
+        });
     }
     bar = bar.child(el().grow(1.0).min_w(0.0));
-    if with_actions {
-        bar = bar.children(actions.into_iter().map(|a| a.shrink(0.0)));
+    // Under this a pane holds its close button and nothing beside it (only the Files panel
+    // dragged wide over a narrow window makes one).
+    if spare - menu_w >= tk.chrome_h + tk.gap {
+        bar = bar.children(actions.build(app, cx, room.max(1.0)));
     }
     if closes {
         bar = bar.child(
@@ -1174,7 +1261,7 @@ fn gutter(app: &App, cx: &Cx, id: u32, axis: Axis, span: f32) -> El<App> {
     let t = cx.theme();
     let size = gutter_of(app);
     let flush = app.shell.appearance.flush();
-    let mut pill = el().radius(1.0).fill(t.colors.accent);
+    let mut pill = el().fill(t.colors.accent);
     pill = match axis {
         Axis::Right => pill.w(space::XXS).h(space::XXL),
         Axis::Down => pill.w(space::XXL).h(space::XXS),
@@ -1436,6 +1523,7 @@ mod tests {
 
     use crate::App;
     use crate::backend::workspace_catalog::create_workspace_dir;
+    use crate::panes::Pane;
 
     /// A window with a split of History and Repeater in the look `parts`.
     fn split_window(parts: ui::tokens::Parts) -> (tempfile::TempDir, Runtime<App>) {
@@ -1543,6 +1631,34 @@ mod tests {
                     "{pane} {part} {r:?} inside {island:?}"
                 );
             }
+        }
+    }
+
+    /// At any width the pane's title stops short of its sections, and the section shown is on
+    /// screen: as a tab, or as the name of the sections' menu.
+    #[test]
+    fn a_title_never_runs_into_the_sections_and_the_shown_one_is_on_screen() {
+        for w in [600.0, 700.0, 900.0, 1100.0, 1600.0] {
+            let (_t, mut rt) = narrow_window(w);
+            let island = rt.rect_of("shell-island-history").unwrap();
+            let strip = rt.rect_of("shell-island-history-subtabs").unwrap();
+            if let Some(name) = rt.rect_of("shell-island-history-name") {
+                assert!(name.x + name.w < strip.x, "{w}: {name:?} into {strip:?}");
+            }
+            let shown = crate::panes::subtabs(rt.state(), Pane::History)
+                .into_iter()
+                .find(|tab| tab.active)
+                .unwrap();
+            // A menu has no tab of its own: its button is named for the section.
+            let tab = rt.rect_of(&shown.key).unwrap_or(strip);
+            assert!(
+                tab.x >= strip.x && tab.x + tab.w <= strip.x + strip.w + 0.5,
+                "{w}: {tab:?} out of view in {strip:?}"
+            );
+            assert!(
+                strip.x + strip.w <= island.x + island.w + 0.5,
+                "{w}: {strip:?}"
+            );
         }
     }
 

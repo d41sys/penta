@@ -20,7 +20,10 @@ use crate::api_audit::{
 use crate::api_import::build_repeater_seeds_from_spec;
 use crate::audit_config::action_risk_for_method;
 use crate::intruder::{AttackContext, AttackControl};
-use crate::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
+use crate::replay::{
+    ForeignHost, Refusals, ReplayError, ReplayOptions, ReplayRequest, ReplayResponse,
+    replay_with_options,
+};
 use crate::suite::ToolSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +85,10 @@ pub struct ApiScanReport {
     pub findings: usize,
     /// Requests the scope refused or that failed to send.
     pub not_sent: usize,
+    /// Why the scan ended early: a request was sent that History could not record.
+    pub error: Option<String>,
+    /// How many requests scope or a `Host` rule refused, and why the first one was.
+    pub warning: Option<String>,
 }
 
 /// Requests for every endpoint in `spec` (`base_url` overrides the spec's servers when set),
@@ -180,26 +187,30 @@ struct Sender<'a, 'c> {
     control: &'c AttackControl,
     sent: usize,
     not_sent: usize,
+    refused: Refusals,
+    halted: Option<String>,
 }
 
 impl Sender<'_, '_> {
     async fn send(&mut self, req: &AuditRequest) -> Option<ReplayResponse> {
-        if !self.control.proceed().await {
+        if self.halted.is_some() || !self.control.proceed().await {
             return None;
         }
         let risk = action_risk_for_method(&req.method);
-        if !matches!(
-            self.ctx.policy.evaluate_url(&req.url, risk),
-            PolicyDecision::Allow
-        ) {
+        if let PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } =
+            self.ctx.policy.evaluate_url(&req.url, risk)
+        {
+            self.refused.note(reason);
             self.not_sent += 1;
             return None;
         }
         let host = Url::parse(&req.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_string));
-        if let Some(host) = &host {
-            self.ctx.pacer.acquire(host).await;
+        if let Some(host) = &host
+            && !self.control.paced(self.ctx.pacer, host).await
+        {
+            return None;
         }
         let replay = ReplayRequest {
             method: req.method.clone(),
@@ -211,16 +222,37 @@ impl Sender<'_, '_> {
             blobs: self.ctx.blobs,
             bus: self.ctx.bus,
             tool_source: ToolSource::Scanner,
+            foreign_host: ForeignHost::IfInScope,
             ..ReplayOptions::default()
         };
         self.sent += 1;
-        let Ok(resp) = replay_with_options(&replay, self.ctx.policy, self.ctx.store, options).await
-        else {
-            self.not_sent += 1;
-            return None;
+        let resp = match self
+            .control
+            .in_flight(replay_with_options(
+                &replay,
+                self.ctx.policy,
+                self.ctx.store,
+                options,
+            ))
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err @ (ReplayError::Unrecorded { .. } | ReplayError::Vault(_))) => {
+                self.halted = Some(err.to_string());
+                return None;
+            }
+            Err(err) => {
+                if let ReplayError::PolicyDenied(reason) = err {
+                    self.refused.note(reason);
+                }
+                self.not_sent += 1;
+                return None;
+            }
         };
         if let Some(host) = &host {
-            self.ctx.pacer.record_status(host, resp.status_code);
+            self.ctx
+                .pacer
+                .record_status(host, resp.status_code, resp.headers.get("retry-after"));
         }
         Some(resp)
     }
@@ -268,18 +300,21 @@ pub async fn run_api_scan<F>(
 where
     F: FnMut(ApiScanEvent),
 {
+    let _work = policy::stop::begin(policy::stop::WorkKind::Scan);
     let mut sender = Sender {
         ctx,
         control,
         sent: 0,
         not_sent: 0,
+        refused: Refusals::default(),
+        halted: None,
     };
     let mut report = ApiScanReport::default();
     let mut cors_targets: BTreeMap<String, &AuditRequest> = BTreeMap::new();
     let mut graphql_targets: BTreeSet<String> = BTreeSet::new();
     let limits = GraphQlAuditLimits::default();
     for (index, req) in requests.iter().enumerate() {
-        if control.is_stopped() {
+        if control.is_stopped() || sender.halted.is_some() {
             break;
         }
         on_event(ApiScanEvent::Item {
@@ -393,6 +428,8 @@ where
     }
     report.requests_sent = sender.sent;
     report.not_sent = sender.not_sent;
+    report.warning = sender.refused.warning();
+    report.error = sender.halted;
     on_event(ApiScanEvent::Progress {
         requests_sent: sender.sent,
     });

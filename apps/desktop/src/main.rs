@@ -1,7 +1,11 @@
 //! Penta's desktop front end on Weft: the app state the panes share, the window's setup, and
 //! the root view (the shell in `shell`, the panes in `panes`).
 
+#[cfg(test)]
+#[path = "../../../crates/policy/tests/it/alone.rs"]
+mod alone;
 mod backend;
+mod crash_notice;
 mod host;
 mod http_text;
 mod i18n;
@@ -13,6 +17,8 @@ mod popups;
 mod shell;
 #[cfg(test)]
 mod testing;
+#[cfg(all(test, unix))]
+mod walkthrough;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,12 +48,16 @@ pub struct App {
     pub open_error: Option<String>,
     /// Set once [`App::shutdown_for_exit`] ran, so closing then quitting waits only once.
     exited: bool,
+    /// Lets `penta stop` reach this window; `None` headless, or if it could not be opened.
+    pub(crate) stop_server: Option<shell::stop::StopServer>,
     /// Set in setup; background tasks change state through it.
     pub ui: Option<Proxy<App>>,
     /// Tabs, splits, the top bar's popovers, the notifications and the appearance.
     pub shell: shell::State,
     pub palette: CommandModel,
     pub toasts: ToastQueue,
+    /// The report of an earlier crash, while its notice is up.
+    pub crash_report: Option<PathBuf>,
     /// `Some("127.0.0.1:8788")` while the proxy runs.
     pub proxy_addr: Option<String>,
     /// A start or stop of the proxy is in flight.
@@ -108,6 +118,9 @@ pub struct App {
 impl App {
     /// The app over the workspace of `folder`; `inline` for headless runs (see [`App::spawn`]).
     pub fn new(folder: &Path, inline: bool) -> App {
+        if !inline {
+            backend::trust::adopt_used_workspaces();
+        }
         let (host, open_error) = match Host::open(folder) {
             Ok(host) => (Some(Arc::new(host)), None),
             Err(e) => (None, Some(e)),
@@ -140,10 +153,12 @@ impl App {
             settings,
             settings_watch: None,
             exited: false,
+            stop_server: None,
             ui: None,
             shell,
             palette: CommandModel::new(),
             toasts: ToastQueue::default(),
+            crash_report: None,
             proxy_addr: None,
             proxy_busy: false,
             history: history::State::default(),
@@ -195,6 +210,7 @@ impl App {
         if app.settings.take_imported() {
             app.write_settings();
         }
+        app.load_profile();
         app
     }
 
@@ -317,7 +333,7 @@ impl App {
     }
 
     /// Show `msg` as a toast, keep it in notification history, and record a redacted structured
-    /// log entry (plus optional workspace file sink when `Settings -> Logs -> Write to file` is on).
+    /// log entry (also in Penta's log file when `Settings -> Logs -> Write to file` is on).
     pub fn toast(&mut self, tone: Tone, msg: impl Into<String>) {
         let msg = ui::text::sanitize_display(msg);
         let level = match tone {
@@ -332,27 +348,8 @@ impl App {
             &msg,
             std::collections::BTreeMap::new(),
         ) && settings::logs_write_to_file(self)
-            && !self.inline
-            && let Some(host) = self.host.clone()
-            && let Ok(line) = serde_json::to_string(&entry)
         {
-            let folder = host.folder.clone();
-            host.runtime().spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(root) = policy::WorkspaceRoot::open(&folder) {
-                        let mut existing = root
-                            .read_to_string("logs/penta-app.log")
-                            .unwrap_or_default();
-                        if existing.len() > 2 * 1024 * 1024 {
-                            existing.clear();
-                        }
-                        existing.push_str(&line);
-                        existing.push('\n');
-                        let _ = root.write_bytes("logs/penta-app.log", existing.as_bytes());
-                    }
-                })
-                .await;
-            });
+            ::host::diag::log(level, &entry.target, &entry.message);
         }
         self.shell.push_note(tone, msg.clone());
         self.toasts.push(tone, msg);
@@ -497,7 +494,9 @@ impl App {
         panes::repeater::flush_and_wait(self);
         panes::organizer::flush_pending(self);
         panes::note::flush_pending(self);
+        panes::findings::flush_pending(self);
         panes::extensions::stop_running_jobs(&self.extensions);
+        self.stop_server = None;
         if let Some(old_host) = self.host.take() {
             agent::shutdown(&mut self.agent, &old_host);
             shutdown_host_services(old_host);
@@ -511,6 +510,10 @@ impl App {
         panes::repeater::flush_and_wait(self);
         panes::organizer::flush_pending(self);
         panes::note::flush_pending(self);
+        panes::findings::flush_pending(self);
+        if !self.inline {
+            backend::trust::adopt_used_workspaces();
+        }
         let new_host = match Host::open(&folder) {
             Ok(host) => Arc::new(host),
             Err(err) => {
@@ -581,6 +584,9 @@ impl App {
         self.proxy_addr = None;
         self.proxy_busy = false;
         self.reset_pane_states();
+        // The log names the targets worked on, and an export of it goes into the open
+        // workspace: nothing of the one left behind stays.
+        self.shell.app_logs.clear();
         self.shell.workspace_gate_open = false;
         self.shell.workspace_gate_error = None;
         self.shell.workspace_create_path.clear();
@@ -604,6 +610,8 @@ impl App {
 
         self.enter_workspace_tabs(act);
         self.toast(Tone::Success, format!("Switched workspace to {new_name}."));
+        authz::announce_live(self);
+        panes::settings::trust::announce(self);
     }
 
     fn reset_pane_states(&mut self) {
@@ -672,6 +680,7 @@ impl ui::UiState for App {
 }
 
 fn start_bus_bridge(host: &Host, ui: &Proxy<App>, epoch: u64) {
+    authz::follow_live(host, ui, epoch);
     let mut rx = host.bus().subscribe();
     let bridge = ui.clone();
     host.runtime().spawn(async move {
@@ -741,7 +750,7 @@ fn shutdown_host_services(old_host: Arc<Host>) {
     if let Ok(mut ws) = old_host.ws_sessions.lock() {
         ws.clear();
     }
-    old_host.authz_live.store(false, Ordering::Relaxed);
+    old_host.authz.set(false);
     old_host.stop_scan_tasks();
     drop(old_host);
 }
@@ -758,6 +767,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
         .chain(panes::settings::dialog(app, cx))
         .chain(panes::message::overlay(app, cx))
         .chain(shell::palette(app, cx))
+        .chain(crash_notice::dialog(app, cx))
         .collect();
     let toasts = toast_stack(app, cx);
     let hud = frame_stats_hud(app, cx);
@@ -776,7 +786,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// Compact non-focusable top-right frame-stats HUD overlay shown when
-/// `Settings -> Rendering -> Frame rendering stats overlay` (or Monitoring HUD) is enabled.
+/// `Settings -> Rendering -> Frame rendering stats overlay` is enabled.
 fn frame_stats_hud(app: &App, cx: &Cx) -> Option<El<App>> {
     if !app.shell.rendering_prefs.show_frame_stats_hud {
         return None;
@@ -893,8 +903,8 @@ impl ToastQueue {
     }
 }
 
-/// The toasts, bottom right above the status bar, newest at the bottom: each wraps its words to
-/// as many lines as they need and has a close button.
+/// The toasts, bottom right above the status bar and the room of a pane's action bar, newest at
+/// the bottom: each wraps its words to as many lines as they need and has a close button.
 fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
     let shown = app.toasts.shown();
     if shown.is_empty() {
@@ -978,7 +988,7 @@ fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
             .press_through(true)
             .anchor_rect(weft::Rect::new(
                 w - tk.inset,
-                h - shell::footer::height(app, cx) - tk.inset,
+                h - shell::footer::height(app, cx) - ui::action_bar_h(t) - tk.inset,
                 0.0,
                 0.0,
             ))
@@ -1019,6 +1029,8 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let kb = rt.state().shell.keyboard_prefs.clone();
     rt.set_shortcuts(shell::shortcuts_for(&kb));
     rt.on_key_window(|app: &mut App, act, ev| shell::dispatch_key_window(app, act, ev));
+    rt.state().shell.keys_bound(&kb);
+    rt.set_menu_bar(shell::menu_bar);
     if !headless {
         if !kb.global_toggle_hotkey.trim().is_empty()
             && let Ok(chord) = ::settings::keymap::KeyChord::parse(&kb.global_toggle_hotkey, false)
@@ -1064,8 +1076,24 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
         true
     });
     let ui = rt.proxy();
+    if !headless && let Some(dir) = ::host::stop::runtime_dir() {
+        let server_ui = ui.clone();
+        ui.send(
+            move |app: &mut App, _| match shell::stop::StopServer::start(dir, server_ui) {
+                Ok(server) => app.stop_server = Some(server),
+                Err(e) => app.toast(
+                    Tone::Warning,
+                    format!("`penta stop` cannot reach this window: {e}"),
+                ),
+            },
+        );
+    }
     if let Some(host) = rt.state().host.clone() {
         start_bus_bridge(&host, &ui, rt.state().workspace_epoch);
+        ui.send(|app: &mut App, _| {
+            authz::announce_live(app);
+            panes::settings::trust::announce(app);
+        });
         if !headless {
             shell::footer::watch(&host, &ui, rt.state().workspace_epoch);
             let ui_hb = ui.clone();
@@ -1106,10 +1134,13 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             });
             let ui_rest = ui.clone();
             let resume = host.resume_rest_api();
+            let epoch = rt.state().workspace_epoch;
             host.runtime().spawn(async move {
                 if let Err(err) = resume.await {
                     ui_rest.send(move |app: &mut App, _| {
-                        app.toast(Tone::Warning, format!("REST API did not resume: {err}"));
+                        if app.workspace_epoch == epoch {
+                            app.toast(Tone::Warning, format!("REST API did not resume: {err}"));
+                        }
                     });
                 }
             });
@@ -1124,6 +1155,9 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
             });
         }
         app.ui = Some(handle);
+        if !headless {
+            crash_notice::check(app);
+        }
         shell::footer::refresh(app);
         if let Some((open, w)) = app.host.as_ref().and_then(|h| h.saved_files_panel()) {
             panes::files::restore_panel(app, open, w);
@@ -1162,9 +1196,20 @@ fn pacing(r: &shell::rendering::RenderingPrefs) -> Pacing {
     }
 }
 
+/// Children run in groups of their own, which the desktop's signals do not reach: a signal
+/// that ends the window ends them first.
+fn end_on_signals() -> std::io::Result<()> {
+    policy::stop::on_termination(|signal| {
+        policy::stop::end_children();
+        std::process::exit(128 + signal);
+    })
+}
+
 fn main() -> Result<(), String> {
+    ::host::diag::init("desktop");
     let args = Args::from_env()?;
     let headless = args.headless();
+    end_on_signals().map_err(|e| format!("cannot watch for signals: {e}"))?;
     let app = App::new(&host::workspace_folder(), headless);
     args.launch_with("Penta", (1280.0, 800.0), app, view, move |rt| {
         setup(rt, headless)

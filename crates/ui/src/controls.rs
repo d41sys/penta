@@ -231,6 +231,7 @@ pub struct Select<S> {
     on_open: Option<Open<S>>,
     on_choose: Option<Choose<S>>,
     max_w: f32,
+    chrome: bool,
 }
 
 /// A select: `label` names it (and shows while nothing is chosen).
@@ -244,6 +245,7 @@ pub fn select<S: 'static>(key: &str, label: &str) -> Select<S> {
         on_open: None,
         on_choose: None,
         max_w: 280.0,
+        chrome: false,
     }
 }
 
@@ -286,6 +288,12 @@ impl<S: 'static> Select<S> {
     /// The choice, for a handler that needs the window (to change its theme or language).
     pub fn on_choose_with(mut self, f: impl Fn(&mut S, &mut Act, usize) + 'static) -> Self {
         self.on_choose = Some(Rc::new(f));
+        self
+    }
+
+    /// At the height of the island header's controls (28 px).
+    pub fn chrome(mut self) -> Self {
+        self.chrome = true;
         self
     }
 
@@ -344,11 +352,23 @@ impl<S: 'static> Select<S> {
             // `max_w` is given at the 13 px scale; a larger UI font size widens it with the words.
             .max_w(self.max_w * (t.text.sm.size / super::tokens::BODY_SIZE).max(1.0))
             .align(Align::Stretch)
-            .child(kit.build(cx).expanded(open).h(tk.control_h).min_w(0.0))
+            .child(
+                kit.build(cx)
+                    .expanded(open)
+                    .h(if self.chrome {
+                        tk.chrome_h
+                    } else {
+                        tk.control_h
+                    })
+                    .min_w(0.0),
+            )
             .children(list)
             .child(sizer)
     }
 }
+
+/// The tallest a select's list gets; more options scroll inside it.
+pub const LIST_MAX_H: f32 = 320.0;
 
 /// A select's open list: an overlay against the trigger `key`, as wide as it, on the side with
 /// the room (Weft flips it and caps it to the room that side leaves), whose rows scroll inside
@@ -404,15 +424,18 @@ fn options_list<S: 'static>(
                 .build(cx),
         );
     }
+    let mut place = Placement::default()
+        .side(Side::Bottom)
+        .cross(Cross::Start)
+        .gap(4.0);
+    if let Some(margin) = super::popover::popup_margin(&Tokens::of(t), cx.size().0) {
+        place = place.margin(margin);
+    }
     let mut list = overlay()
         .key(list_key.as_str())
         .anchor(key)
-        .placement(
-            Placement::default()
-                .side(Side::Bottom)
-                .cross(Cross::Start)
-                .gap(4.0),
-        )
+        .placement(place)
+        .max_h(LIST_MAX_H)
         .match_anchor_width()
         .hover_group()
         .on_dismiss(move |s: &mut S| {
@@ -445,6 +468,7 @@ pub struct Segmented<S> {
     on_select: Option<Pick<S>>,
     fold: Option<(bool, Open<S>)>,
     size: Size,
+    chrome: bool,
 }
 
 /// Segments named `label`, one per choice; keyed `<key>:<i>`.
@@ -461,10 +485,17 @@ pub fn segmented<T: Into<String>, S: 'static>(
         on_select: None,
         fold: None,
         size: Size::Wide,
+        chrome: false,
     }
 }
 
 impl<S: 'static> Segmented<S> {
+    /// At the height of the island header's controls (28 px).
+    pub fn chrome(mut self) -> Self {
+        self.chrome = true;
+        self
+    }
+
     pub fn selected(mut self, at: Option<usize>) -> Self {
         self.selected = at;
         self
@@ -496,9 +527,12 @@ impl<S: 'static> Segmented<S> {
                 .selected
                 .and_then(|i| self.choices.get(i))
                 .map_or(self.label.as_str(), String::as_str);
-            let trigger = button(cx, &self.key, shown, Kind::Quiet)
+            let mut trigger = button(cx, &self.key, shown, Kind::Quiet)
                 .trailing_icon(weft::Builtin::ChevronDown)
                 .build(cx);
+            if self.chrome {
+                trigger = trigger.h(Tokens::of(cx.theme()).chrome_h);
+            }
             let items = self
                 .choices
                 .iter()
@@ -524,7 +558,11 @@ impl<S: 'static> Segmented<S> {
         let selected = self.selected;
         let mut track = SegmentTrack::new(key.as_str(), self.label.as_str())
             .role(Role::RadioGroup)
-            .size(size_of(cx.theme()))
+            .size(if self.chrome {
+                ButtonSize::Compact
+            } else {
+                size_of(cx.theme())
+            })
             .equal(false)
             .selected(selected);
         for c in &self.choices {
@@ -563,11 +601,16 @@ impl<S: 'static> Segmented<S> {
         let track = track
             .fill(color::well(t))
             .border(1.0, weft::Color::TRANSPARENT);
-        let Some(f) = on_select else { return track };
+        // In a column that stretches its children the track would fill the line; in a row it
+        // keeps the width of its segments.
+        let hug = |track: El<S>| row().shrink(0.0).child(track);
+        let Some(f) = on_select else {
+            return hug(track);
+        };
         let from = (0..count)
             .find(|i| cx.is_focused(&format!("{key}:{i}")))
             .or(selected);
-        track.on_key_with(move |s, a: &mut Act, ev: &KeyEvent| {
+        hug(track.on_key_with(move |s, a: &mut Act, ev: &KeyEvent| {
             let to = match (ev.key.as_str(), from) {
                 ("ArrowRight" | "ArrowDown", Some(i)) if i + 1 < count => i + 1,
                 ("ArrowLeft" | "ArrowUp", Some(i)) if i > 0 => i - 1,
@@ -577,7 +620,7 @@ impl<S: 'static> Segmented<S> {
             f(s, a, to);
             a.focus(format!("{key}:{to}"));
             true
-        })
+        }))
     }
 }
 
@@ -741,6 +784,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_segmented_track_is_as_wide_as_its_segments_not_as_its_column() {
+        CHOSEN.set(0);
+        let mut rt = Runtime::new(Demo::default(), view, (600.0, 200.0), 1.0, false);
+        rt.set_fonts(crate::fonts());
+        let (light, dark) = penta_pair(Look::default());
+        rt.set_themes(light, dark);
+        rt.advance(0.1);
+        let at = |rt: &mut Runtime<Demo>, k: &str| rt.rect_of(k).unwrap();
+        let (track, first, last) = (
+            at(&mut rt, "seg"),
+            at(&mut rt, "seg:0"),
+            at(&mut rt, "seg:2"),
+        );
+        let (before, after) = (first.x - track.x, track.x + track.w - (last.x + last.w));
+        assert!(
+            (before - after).abs() < 0.5 && before < 8.0,
+            "track {track:?} holds {first:?}..{last:?} with {before} and {after} around them"
+        );
+    }
+
+    fn low_select(_: &Demo, cx: &Cx) -> El<Demo> {
+        col().w_full().h_full().child(weft::el().h(360.0)).child(
+            select("low", "Pick")
+                .options((0..40).map(|i| format!("Choice {i}")))
+                .open(true)
+                .on_open(|_: &mut Demo, _| {})
+                .build(cx),
+        )
+    }
+
+    #[test]
+    fn a_long_list_opened_low_in_the_window_stays_under_the_top_bar_and_scrolls() {
+        use crate::Parts;
+        use crate::testing::window;
+        let mut rt = window(low_select, (900.0, 600.0), true, Parts::Lines);
+        rt.advance(0.5);
+        rt.frame();
+        let list = rt.rect_of("low:list").expect("the list");
+        let bar = Tokens::of(&penta_pair(Look::default()).1).bar_h;
+        assert!(list.y >= bar, "{list:?} covers the top bar");
+        assert!(
+            list.h <= LIST_MAX_H + 0.5 && list.y + list.h <= 600.0,
+            "{list:?}"
+        );
     }
 
     thread_local! {

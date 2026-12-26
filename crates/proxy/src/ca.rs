@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Write;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -15,12 +14,12 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
+use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -35,7 +34,8 @@ pub const MAX_CLIENT_CERT_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_CLIENT_CERT_CHAIN_LEN: usize = 16;
 /// CA certificate file written by [`WorkspaceCa::load_or_generate`]; import it to trust the proxy.
 pub const CA_CERT_FILE: &str = "penta-proxy-ca.pem";
-const CA_KEY_FILE: &str = "penta-proxy-ca.key.pem";
+/// Maximum accepted size for a stored CA key or certificate file.
+pub(crate) const MAX_STORED_CA_BYTES: u64 = 64 * 1024;
 /// Host the proxy answers itself, without contacting any upstream or recording traffic:
 /// `http://penta/` links to the CA certificate, `http://penta/cert` downloads it.
 pub const CA_DOWNLOAD_HOST: &str = "penta";
@@ -73,6 +73,8 @@ pub enum CaError {
     Io(#[from] std::io::Error),
     #[error("stored CA certificate is unreadable: {0}")]
     StoredCert(String),
+    #[error("CA folder error: {0}")]
+    Store(#[from] policy::FsConfinementError),
     #[error("client certificate error: {0}")]
     ClientCert(#[from] ClientCertError),
 }
@@ -354,95 +356,32 @@ impl ClientIdentity {
     pub fn to_private_key_der(&self) -> PrivateKeyDer<'static> {
         build_private_key_der(self.key_format, &self.private_key_der)
     }
-}
 
-/// Configuration for upstream TLS client connections, supporting mTLS client certificates
-/// and additional trusted root CAs (e.g., private corporate/lab CAs).
-#[derive(Clone, Default)]
-pub struct UpstreamTlsConfig {
-    pub client_identity: Option<Arc<ClientIdentity>>,
-    pub extra_root_certs: Vec<CertificateDer<'static>>,
-}
-
-impl std::fmt::Debug for UpstreamTlsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UpstreamTlsConfig")
-            .field("client_identity", &self.client_identity)
-            .field("extra_root_cert_count", &self.extra_root_certs.len())
-            .finish()
-    }
-}
-
-impl UpstreamTlsConfig {
+    /// The chain and the unencrypted key in one PEM buffer, as [`Self::from_combined_pem`]
+    /// reads it. It holds the private key: write it only to an owner-only file.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.client_identity.is_none() && self.extra_root_certs.is_empty()
-    }
-
-    #[must_use]
-    pub fn with_client_identity(mut self, identity: Arc<ClientIdentity>) -> Self {
-        self.client_identity = Some(identity);
-        self
-    }
-
-    #[must_use]
-    pub fn with_extra_root_ca_der(mut self, cert_der: CertificateDer<'static>) -> Self {
-        self.extra_root_certs.push(cert_der);
-        self
-    }
-
-    /// Parse one or more PEM-encoded root CA certificates and trust them in addition to
-    /// `webpki-roots` for upstream server verification.
-    pub fn with_extra_root_ca_pem(mut self, ca_pem: &[u8]) -> Result<Self, ClientCertError> {
-        check_input_bounds(ca_pem, "root CA PEM")?;
-        let certs = parse_pem_certificates(ca_pem)?;
-        for cert in &certs {
-            P12Certificate::from_der(cert.as_ref())
-                .map_err(|e| ClientCertError::InvalidCertificate(e.to_string()))?;
-        }
-        self.extra_root_certs.extend(certs);
-        Ok(self)
-    }
-
-    /// Build a `rustls::ClientConfig` enforcing server verification and optional mTLS client auth.
-    pub fn build_rustls_client_config(&self) -> Result<Arc<ClientConfig>, ClientCertError> {
-        self.build_rustls_client_config_alpn(&[])
-    }
-
-    /// Build a `rustls::ClientConfig` enforcing server verification, optional mTLS client auth,
-    /// and custom ALPN protocols (e.g. `&[b"h2", b"http/1.1"]`).
-    pub fn build_rustls_client_config_alpn(
-        &self,
-        alpn: &[&[u8]],
-    ) -> Result<Arc<ClientConfig>, ClientCertError> {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        for cert in &self.extra_root_certs {
-            root_store
-                .add(cert.clone())
-                .map_err(|e| ClientCertError::InvalidCertificate(e.to_string()))?;
-        }
-
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(root_store);
-
-        let mut config = if let Some(ref identity) = self.client_identity {
-            builder.with_client_auth_cert(
-                identity.cert_chain().to_vec(),
-                identity.to_private_key_der(),
-            )?
-        } else {
-            builder.with_no_client_auth()
+    pub fn to_combined_pem(&self) -> Zeroizing<String> {
+        let label = match self.key_format {
+            PrivateKeyFormat::Pkcs8 => "PRIVATE KEY",
+            PrivateKeyFormat::Pkcs1 => "RSA PRIVATE KEY",
+            PrivateKeyFormat::Sec1 => "EC PRIVATE KEY",
         };
-        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-        Ok(Arc::new(config))
+        let blocks = self
+            .cert_chain
+            .iter()
+            .map(|cert| ("CERTIFICATE", cert.as_ref()))
+            .chain(std::iter::once((label, self.private_key_der.as_slice())));
+        let mut out = Zeroizing::new(String::new());
+        for (label, der) in blocks {
+            let body = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(der));
+            out.push_str(&format!("-----BEGIN {label}-----\n"));
+            for line in body.as_bytes().chunks(64) {
+                out.extend(line.iter().map(|b| char::from(*b)));
+                out.push('\n');
+            }
+            out.push_str(&format!("-----END {label}-----\n"));
+        }
+        out
     }
 }
 
@@ -628,6 +567,7 @@ pub struct WorkspaceCa {
     ca_der: CertificateDer<'static>,
     ca_pem: String,
     leaf_cache: Mutex<LeafCertCache>,
+    recovery: Option<String>,
 }
 
 impl std::fmt::Debug for WorkspaceCa {
@@ -670,52 +610,35 @@ impl WorkspaceCa {
             ca_key,
             ca_pem,
             leaf_cache: Mutex::new(LeafCertCache::new(MAX_CACHED_LEAF_CERTS)),
+            recovery: None,
         })
     }
 
-    /// Load the CA stored in `dir`, or generate one and store it there, so the CA a browser
-    /// or OS trusts stays the same across proxy restarts. The private key is written owner-only.
-    pub fn load_or_generate(dir: &Path, workspace_name: &str) -> Result<Self, CaError> {
-        let cert_path = dir.join(CA_CERT_FILE);
-        let key_path = dir.join(CA_KEY_FILE);
-        if cert_path.is_file() && key_path.is_file() {
-            return Self::from_pem(
-                &fs::read_to_string(&cert_path)?,
-                &fs::read_to_string(&key_path)?,
-            );
-        }
-        let ca = Self::generate(workspace_name)?;
-        ca.store(dir)?;
-        Ok(ca)
+    /// Why [`Self::load_or_generate`] replaced the stored CA with this one, if it did.
+    #[must_use]
+    pub fn recovery(&self) -> Option<&str> {
+        self.recovery.as_deref()
     }
 
-    /// Replace the CA stored in `dir` with a new one. Every client that trusted the old CA must
-    /// trust the new certificate before intercepted HTTPS works again.
-    pub fn regenerate(dir: &Path, workspace_name: &str) -> Result<Self, CaError> {
-        let ca = Self::generate(workspace_name)?;
-        ca.store(dir)?;
-        Ok(ca)
+    pub(crate) fn set_recovery(&mut self, why: String) {
+        self.recovery = Some(why);
     }
 
-    /// Write key and certificate to temporary files first so a failed write never leaves a
-    /// certificate paired with the wrong key.
-    fn store(&self, dir: &Path) -> Result<(), CaError> {
-        fs::create_dir_all(dir)?;
-        let key_tmp = dir.join(format!("{CA_KEY_FILE}.tmp"));
-        let cert_tmp = dir.join(format!("{CA_CERT_FILE}.tmp"));
-        let mut key_file = owner_only_file(&key_tmp)?;
-        key_file.write_all(self.ca_key.serialize_pem().as_bytes())?;
-        key_file.sync_all()?;
-        fs::write(&cert_tmp, &self.ca_pem)?;
-        fs::rename(&key_tmp, dir.join(CA_KEY_FILE))?;
-        fs::rename(&cert_tmp, dir.join(CA_CERT_FILE))?;
-        Ok(())
+    pub(crate) fn key_pem(&self) -> String {
+        self.ca_key.serialize_pem()
     }
 
-    fn from_pem(ca_pem: &str, key_pem: &str) -> Result<Self, CaError> {
+    pub(crate) fn from_pem(ca_pem: &str, key_pem: &str) -> Result<Self, CaError> {
         let ca_key = KeyPair::from_pem(key_pem)?;
         let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes())
             .map_err(|e| CaError::StoredCert(e.to_string()))?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(ca_der.as_ref())
+            .map_err(|e| CaError::StoredCert(e.to_string()))?;
+        if parsed.public_key().raw != ca_key.public_key_der().as_slice() {
+            return Err(CaError::StoredCert(
+                "the private key does not match the certificate".to_string(),
+            ));
+        }
         let ca_cert = CertificateParams::from_ca_cert_der(&ca_der)?.self_signed(&ca_key)?;
         Ok(Self {
             ca_cert,
@@ -723,6 +646,7 @@ impl WorkspaceCa {
             ca_der,
             ca_pem: ca_pem.to_string(),
             leaf_cache: Mutex::new(LeafCertCache::new(MAX_CACHED_LEAF_CERTS)),
+            recovery: None,
         })
     }
 
@@ -916,17 +840,6 @@ fn normalize_cert_host(raw: &str) -> Result<String, CaError> {
     Ok(normalized)
 }
 
-fn owner_only_file(path: &Path) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,15 +937,9 @@ mod tests {
     #[test]
     fn stored_ca_is_reused_across_loads_and_signs_leaves() -> Result<(), Box<dyn std::error::Error>>
     {
-        let dir = std::env::temp_dir().join(format!(
-            "penta-ca-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        let first = WorkspaceCa::load_or_generate(&dir, "persist-ws")?;
-        let second = WorkspaceCa::load_or_generate(&dir, "persist-ws")?;
+        let dir = tempfile::tempdir()?;
+        let first = WorkspaceCa::load_or_generate(dir.path(), "persist-ws")?;
+        let second = WorkspaceCa::load_or_generate(dir.path(), "persist-ws")?;
         assert_eq!(first.ca_cert_pem(), second.ca_cert_pem());
         assert_eq!(first.spki_sha256_base64(), second.spki_sha256_base64());
         assert_eq!(first.ca_der, second.ca_der);
@@ -1055,13 +962,6 @@ mod tests {
             rustls::pki_types::UnixTime::now(),
         )?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dir.join(CA_KEY_FILE))?.permissions().mode();
-            assert_eq!(mode & 0o077, 0, "CA key must be owner-only");
-        }
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

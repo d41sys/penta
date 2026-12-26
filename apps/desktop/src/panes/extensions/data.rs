@@ -488,6 +488,7 @@ mod tests {
         let blobs = BlobStore::open(dir.path().join("blobs")).expect("blobs");
 
         let mk = |path: &str, body: &str| TrafficRecord {
+            request_body_missing: false,
             id: 0,
             timestamp_ms: 1,
             method: "GET".to_string(),

@@ -1,8 +1,8 @@
 apiVersion: penta/v1
 id: binwalk
 name: binwalk
-version: 3.1.0
-summary: Binwalk offline firmware image integrity scanner and SquashFS/CramFS filesystem extraction auditor.
+version: 2.3.3
+summary: Binwalk 2 offline firmware image signature scanner and SquashFS/CramFS filesystem extraction auditor.
 suite: client-binary
 license: MIT
 
@@ -29,16 +29,17 @@ runtime:
   network: none
   filesystem: workspace_ro
   container:
-    image: ghcr.io/penta-plugins/binwalk@sha256:d493554dac818ab5b9ca319d779890b40f844ca2aad0bb937c63a98c86d2c002
+    # Third-party image (cincan/binwalk, Binwalk 2.3.3, amd64 only); the project publishes no pullable image. Digest is the manifest of the latest-stable tag.
+    image: docker.io/cincan/binwalk@sha256:45d7159e4449ab297c96c67b3bf4656e7e0f73be5b5e4f1877249fbde7f067fd
     entrypoint: ["binwalk"]
 
 actions:
   - name: scan_signatures
-    description: Inspect embedded partitions, SquashFS/CramFS headers, and entropy without extracting files.
+    description: Inspect embedded partitions and SquashFS/CramFS headers without extracting files; the log is a text table.
     risk: passive
     args_template:
       - "--log"
-      - "/tmp/binwalk-signatures.json"
+      - "/out/binwalk-signatures.log"
       - "{{image_path}}"
     params:
       image_path:
@@ -46,18 +47,18 @@ actions:
         required: true
         scope_checked: false
     output:
-      format: json
+      format: text
       ingest_as: firmware_signatures
 
   - name: extract_confined
-    description: Extract embedded filesystems into an isolated ephemeral /tmp directory for hardening checklist review.
+    description: Extract embedded filesystems into the run directory for hardening checklist review.
     risk: passive
     args_template:
       - "--extract"
       - "--directory"
-      - "/tmp/binwalk-extracted"
+      - "/out/binwalk-extracted"
       - "--log"
-      - "/tmp/binwalk-extract.json"
+      - "/out/binwalk-extract.log"
       - "{{image_path}}"
     params:
       image_path:
@@ -65,7 +66,7 @@ actions:
         required: true
         scope_checked: false
     output:
-      format: json
+      format: text
       ingest_as: firmware_extraction
 
 guide: GUIDE.md

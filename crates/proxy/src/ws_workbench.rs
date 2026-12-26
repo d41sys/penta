@@ -16,9 +16,10 @@
 //!   §4.2.2 `Sec-WebSocket-Accept` SHA-1 digests, sends masked client frames, and enforces
 //!   one shared wall-clock deadline across resolution, connect, TLS, handshake, send, and read.
 
+use crate::credential_names::{is_credential_name, is_secret_in_url};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -29,15 +30,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::audit_config::validate_custom_header_name;
+use crate::dial::{self, RouteError};
 use crate::egress::validate_request_target_path;
+use crate::group_send::{NO_VAULT, holds_handle};
+use crate::upstream::Upstream;
 use crate::websocket::{
-    ParsedWsFrame, WsDecodeError, WsFrameDecoder, WsFrameOwner, record_ws_frame,
+    ParsedWsFrame, WsCompressedSize, WsDecodeError, WsFrameDecoder, WsFrameOwner, record_ws_frame,
 };
+use crate::ws_deflate::MessageInflater;
 
 /// Hard upper bound on frames retained in a [`WsWorkbenchLog`] ring buffer (`4_096`).
 pub const MAX_WS_LOG_FRAMES: usize = 4_096;
@@ -70,6 +74,10 @@ pub const MAX_WS_JSON_NODES: usize = 4_096;
 /// compression bomb risk (`CWE-409`).
 pub const WS_COMPRESSION_BOMB_RATIO: usize = 20;
 
+/// Smallest unpacked message the ratio applies to: a repeated heartbeat shrinks to a few bytes
+/// and costs its reader nothing.
+const WS_COMPRESSION_BOMB_MIN_BYTES: usize = 64 * 1024;
+
 const WS_RFC6455_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const FORBIDDEN_WS_CUSTOM_HEADERS: &[&str] = &[
@@ -87,6 +95,7 @@ const FORBIDDEN_WS_CUSTOM_HEADERS: &[&str] = &[
     "trailer",
 ];
 
+/// Query parameters that are a finding whatever their value.
 const SENSITIVE_WS_QUERY_PARAMS: &[&str] = &[
     "token",
     "jwt",
@@ -163,6 +172,8 @@ pub enum WsWorkbenchError {
     InvalidAcceptKey { expected: String, actual: String },
     #[error("WebSocket protocol error: {0}")]
     ProtocolError(String),
+    #[error("{0}; nothing was sent")]
+    VaultHandle(&'static str),
 }
 
 /// Direction of a captured or replayed WebSocket frame.
@@ -315,16 +326,17 @@ impl WsLoggedFrame {
         self
     }
 
-    /// Attach `permessage-deflate` compressed and uncompressed byte counts for
-    /// compression-bomb ratio auditing (`CWE-409`).
+    /// Attach the sizes of a message that crossed the wire as `permessage-deflate`, for
+    /// compression-bomb ratio auditing (`CWE-409`). The payload is the inflated one.
     #[must_use]
-    pub const fn with_compression(
-        mut self,
-        compressed_bytes: usize,
-        uncompressed_bytes: usize,
-    ) -> Self {
+    pub fn with_compression(mut self, compressed_bytes: usize, uncompressed_bytes: usize) -> Self {
         self.compressed_bytes = compressed_bytes;
         self.uncompressed_bytes = uncompressed_bytes;
+        if uncompressed_bytes > self.payload_bytes.len() {
+            self.original_len = uncompressed_bytes;
+            self.truncated = true;
+            self.payload_view = build_payload_view(self.opcode, &self.payload_bytes, true);
+        }
         self
     }
 
@@ -449,29 +461,6 @@ impl WsWorkbenchLog {
         let seq = self.allocate_seq();
         let frame =
             WsLoggedFrame::from_raw(seq, connection_id, timestamp_ms, direction, opcode, payload);
-        self.push_internal(frame)
-    }
-
-    /// Record a WebSocket frame alongside `permessage-deflate` compression size metrics.
-    pub fn record_frame_with_compression(
-        &mut self,
-        connection_id: impl Into<String>,
-        direction: WsDirection,
-        opcode: WsOpcode,
-        payload: &[u8],
-        compressed_bytes: usize,
-        uncompressed_bytes: usize,
-    ) -> &WsLoggedFrame {
-        let seq = self.allocate_seq();
-        let frame = WsLoggedFrame::from_raw(
-            seq,
-            connection_id,
-            now_epoch_ms(),
-            direction,
-            opcode,
-            payload,
-        )
-        .with_compression(compressed_bytes, uncompressed_bytes);
         self.push_internal(frame)
     }
 
@@ -728,8 +717,9 @@ fn check_query_tokens(parsed_url: Option<&Url>, findings: &mut Vec<WsSecurityFin
         if v.trim().is_empty() {
             continue;
         }
-        let norm = k.trim().to_ascii_lowercase();
-        if SENSITIVE_WS_QUERY_PARAMS.contains(&norm.as_str()) {
+        if SENSITIVE_WS_QUERY_PARAMS.contains(&k.trim().to_ascii_lowercase().as_str())
+            || is_secret_in_url(&k, &v)
+        {
             matched_keys.insert(k.into_owned());
         }
     }
@@ -829,6 +819,7 @@ fn check_compression_bomb(
     for frame in frames {
         if let Some(ratio) = frame.uncompressed_bytes.checked_div(frame.compressed_bytes)
             && ratio >= WS_COMPRESSION_BOMB_RATIO
+            && frame.uncompressed_bytes >= WS_COMPRESSION_BOMB_MIN_BYTES
         {
             anomalous_count = anomalous_count.saturating_add(1);
             max_ratio = max_ratio.max(ratio);
@@ -1073,21 +1064,23 @@ impl fmt::Debug for WsReplayResponse {
     }
 }
 
-/// Execute a scope-gated, SSRF-pinned RFC 6455 WebSocket replay using the system
-/// [`PinnedResolver`].
+/// Execute a scope-gated, SSRF-pinned RFC 6455 WebSocket replay, going the way `upstream` says,
+/// using the system [`PinnedResolver`].
 pub async fn execute_ws_replay(
     request: &WsReplayRequest,
     scope: &ScopePolicy,
+    upstream: &Upstream,
 ) -> Result<WsReplayResponse, WsWorkbenchError> {
     let resolver = PinnedResolver::from_system()
         .map_err(|err| WsWorkbenchError::ResolverInit(err.to_string()))?;
-    execute_ws_replay_with_resolver(request, scope, &resolver).await
+    execute_ws_replay_with_resolver(request, scope, upstream, &resolver).await
 }
 
 /// Variant of [`execute_ws_replay`] accepting an explicit [`PinnedResolver`].
 pub async fn execute_ws_replay_with_resolver(
     request: &WsReplayRequest,
     scope: &ScopePolicy,
+    upstream: &Upstream,
     resolver: &PinnedResolver,
 ) -> Result<WsReplayResponse, WsWorkbenchError> {
     let (payload, opcode) = request.resolved_payload_and_opcode();
@@ -1114,6 +1107,7 @@ pub async fn execute_ws_replay_with_resolver(
             headers: &request.headers,
         },
         scope,
+        upstream,
         resolver,
         deadline,
     )
@@ -1158,12 +1152,17 @@ struct WsUpgraded {
 async fn dial_ws_upgrade(
     target: &WsDialTarget<'_>,
     scope: &ScopePolicy,
+    upstream: &Upstream,
     resolver: &PinnedResolver,
     deadline: tokio::time::Instant,
 ) -> Result<WsUpgraded, WsWorkbenchError> {
     let sanitized_url = sanitize_url_for_display(target.raw_url);
     if contains_crlf_or_nul(target.raw_url) {
         return Err(WsWorkbenchError::ForbiddenControlChars);
+    }
+    let origin = target.origin.unwrap_or_default().as_bytes();
+    if holds_handle(target.raw_url, target.headers, origin) {
+        return Err(WsWorkbenchError::VaultHandle(NO_VAULT));
     }
 
     let parsed = Url::parse(target.raw_url).map_err(|e| WsWorkbenchError::InvalidUrl {
@@ -1223,26 +1222,31 @@ async fn dial_ws_upgrade(
     }
     let validated_headers = validate_ws_custom_headers(target.headers)?;
 
-    let host_unbracketed = raw_host.trim_matches(['[', ']']).to_string();
-    let pinned_addrs = tokio::time::timeout_at(
+    let route = tokio::time::timeout_at(
         deadline,
-        resolver.resolve_and_pin(scope, &raw_host, port, ActionRisk::Active),
+        dial::route(
+            scope,
+            resolver,
+            None,
+            upstream,
+            &raw_host,
+            port,
+            ActionRisk::Active,
+        ),
     )
     .await
     .map_err(|_| WsWorkbenchError::Timeout {
         url: sanitized_url.clone(),
     })?
-    .map_err(|err| map_dns_pin_error(&sanitized_url, &raw_host, err))?;
+    .map_err(|err| match err {
+        RouteError::Target(err) => map_dns_pin_error(&sanitized_url, &raw_host, err),
+        RouteError::Refused(reason) => WsWorkbenchError::ScopeDenied {
+            url: sanitized_url.clone(),
+            reason,
+        },
+    })?;
 
-    let pinned_addr: SocketAddr =
-        *pinned_addrs
-            .first()
-            .ok_or_else(|| WsWorkbenchError::DnsPinFailed {
-                host: host_unbracketed.clone(),
-                reason: "resolver returned no pinned socket addresses".to_string(),
-            })?;
-
-    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(pinned_addr))
+    let tcp = tokio::time::timeout_at(deadline, route.connect(true))
         .await
         .map_err(|_| WsWorkbenchError::Timeout {
             url: sanitized_url.clone(),
@@ -1260,18 +1264,15 @@ async fn dial_ws_upgrade(
     };
 
     let (mut stream, cert_error): (Box<dyn WsIo>, _) = if use_tls {
-        let tls = tokio::time::timeout_at(
-            deadline,
-            crate::connect_upstream_tls(tcp, &host_unbracketed),
-        )
-        .await
-        .map_err(|_| WsWorkbenchError::Timeout {
-            url: sanitized_url.clone(),
-        })?
-        .map_err(|err| WsWorkbenchError::Transport {
-            url: sanitized_url.clone(),
-            reason: format!("TLS handshake failed: {err}"),
-        })?;
+        let tls = tokio::time::timeout_at(deadline, route.tls(tcp, &[]))
+            .await
+            .map_err(|_| WsWorkbenchError::Timeout {
+                url: sanitized_url.clone(),
+            })?
+            .map_err(|err| WsWorkbenchError::Transport {
+                url: sanitized_url.clone(),
+                reason: format!("TLS handshake failed: {err}"),
+            })?;
         (Box::new(tls.stream), tls.cert_error)
     } else {
         (Box::new(tcp), None)
@@ -1378,22 +1379,22 @@ async fn run_ws_exchange(
 
     let mut decoder =
         WsFrameDecoder::with_limits(MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_FRAME_PAYLOAD_BYTES);
+    let mut inflater = MessageInflater::negotiated(&handshake_headers);
     let mut received_frames: Vec<WsLoggedFrame> = Vec::new();
-    let mut next_seq = 2_u64;
     let mut saw_close = false;
 
     if !leftover.is_empty() {
         let initial_frames = decoder
             .push_and_drain(&leftover)
             .map_err(map_decode_error)?;
-        for frame in initial_frames {
+        for mut frame in initial_frames {
+            let compressed = inflate_frame(inflater.as_mut(), &mut frame);
             if handle_server_frame(
                 &mut stream,
                 frame,
+                compressed,
                 &connection_id,
-                &mut next_seq,
                 &mut received_frames,
-                ctx.max_response_frames,
                 ctx.deadline,
             )
             .await?
@@ -1415,14 +1416,14 @@ async fn run_ws_exchange(
                 let decoded = decoder
                     .push_and_drain(&read_buf[..n])
                     .map_err(map_decode_error)?;
-                for frame in decoded {
+                for mut frame in decoded {
+                    let compressed = inflate_frame(inflater.as_mut(), &mut frame);
                     if handle_server_frame(
                         &mut stream,
                         frame,
+                        compressed,
                         &connection_id,
-                        &mut next_seq,
                         &mut received_frames,
-                        ctx.max_response_frames,
                         ctx.deadline,
                     )
                     .await?
@@ -1628,12 +1629,36 @@ pub async fn open_ws_repeater(
     resolver: &PinnedResolver,
     recorder: WsRepeaterRecorder,
 ) -> Result<WsRepeaterSession, WsWorkbenchError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        open_ws_repeater_now(target, scope, resolver, recorder),
+    )
+    .await
+    .unwrap_or_else(|stopped| {
+        Err(WsWorkbenchError::Transport {
+            url: target.url.clone(),
+            reason: stopped.to_string(),
+        })
+    })
+}
+
+async fn open_ws_repeater_now(
+    target: &WsRepeaterTarget,
+    scope: &ScopePolicy,
+    resolver: &PinnedResolver,
+    recorder: WsRepeaterRecorder,
+) -> Result<WsRepeaterSession, WsWorkbenchError> {
     let timeout = Duration::from_millis(
         target
             .connect_timeout_ms
             .clamp(MIN_WS_TIMEOUT_MS, MAX_WS_TIMEOUT_MS),
     );
     let deadline = tokio::time::Instant::now() + timeout;
+    let upstream =
+        Upstream::load(&recorder.store).map_err(|reason| WsWorkbenchError::Transport {
+            url: target.url.clone(),
+            reason: format!("cannot apply the saved upstream settings: {reason}"),
+        })?;
     let upgraded = dial_ws_upgrade(
         &WsDialTarget {
             raw_url: &target.url,
@@ -1641,6 +1666,7 @@ pub async fn open_ws_repeater(
             headers: &target.headers,
         },
         scope,
+        &upstream,
         resolver,
         deadline,
     )
@@ -1661,6 +1687,7 @@ pub async fn open_ws_repeater(
         crate::websocket::record_ws_notice(
             &recorder.store,
             &recorder.blobs,
+            &recorder.bus,
             WsFrameOwner {
                 connection_id: Some(connection_id),
                 traffic_id: None,
@@ -1691,7 +1718,7 @@ async fn run_repeater(
         connection_id: Some(connection_id),
         traffic_id: None,
     };
-    let record = |direction, opcode: u8, payload: &[u8]| {
+    let record = |direction, opcode: u8, payload: &[u8], compressed| {
         record_ws_frame(
             &recorder.store,
             &recorder.blobs,
@@ -1700,9 +1727,11 @@ async fn run_repeater(
             direction,
             opcode,
             payload,
+            compressed,
             false,
         )
     };
+    let mut inflater = MessageInflater::negotiated(&upgraded.handshake_headers);
     let (mut reader, mut writer) = tokio::io::split(upgraded.stream);
     let mut decoder =
         WsFrameDecoder::with_limits(MAX_WS_FRAME_PAYLOAD_BYTES, MAX_WS_FRAME_PAYLOAD_BYTES);
@@ -1714,8 +1743,14 @@ async fn run_repeater(
                 break;
             };
             pending.clear();
-            for frame in frames {
-                record(WsDirection::ServerToClient, frame.opcode, &frame.payload);
+            for mut frame in frames {
+                let compressed = inflate_frame(inflater.as_mut(), &mut frame);
+                record(
+                    WsDirection::ServerToClient,
+                    frame.opcode,
+                    &frame.payload,
+                    compressed,
+                );
                 let reply = match WsOpcode::from_raw(frame.opcode) {
                     Some(WsOpcode::Ping) => Some(WsOpcode::Pong),
                     Some(WsOpcode::Close) => Some(WsOpcode::Close),
@@ -1729,7 +1764,7 @@ async fn run_repeater(
                     };
                     let _ = write_client_frame(&mut writer, reply, body).await;
                     if reply == WsOpcode::Close {
-                        record(WsDirection::ClientToServer, reply.as_raw(), body);
+                        record(WsDirection::ClientToServer, reply.as_raw(), body, None);
                         break 'session;
                     }
                 }
@@ -1740,9 +1775,10 @@ async fn run_repeater(
                 Some(RepeaterCommand::Send { opcode, payload, reply }) => {
                     let sent = write_client_frame(&mut writer, opcode, &payload).await;
                     let result = sent.and_then(|()| {
-                        record(WsDirection::ClientToServer, opcode.as_raw(), &payload).ok_or_else(
-                            || WsWorkbenchError::ProtocolError("could not record the frame".into()),
-                        )
+                        record(WsDirection::ClientToServer, opcode.as_raw(), &payload, None)
+                            .ok_or_else(|| {
+                                WsWorkbenchError::ProtocolError("could not record the frame".into())
+                            })
                     });
                     let failed = result.is_err();
                     let _ = reply.send(result);
@@ -1753,7 +1789,12 @@ async fn run_repeater(
                 Some(RepeaterCommand::Close) | None => {
                     let normal = 1000_u16.to_be_bytes();
                     if write_client_frame(&mut writer, WsOpcode::Close, &normal).await.is_ok() {
-                        record(WsDirection::ClientToServer, WsOpcode::Close.as_raw(), &normal);
+                        record(
+                            WsDirection::ClientToServer,
+                            WsOpcode::Close.as_raw(),
+                            &normal,
+                            None,
+                        );
                     }
                     break;
                 }
@@ -1794,13 +1835,37 @@ where
     .map_err(|err| io_error(err.to_string()))
 }
 
+/// Replace the payload of a compressed message with its inflated bytes and return its sizes.
+/// A message that cannot be inflated keeps its wire bytes.
+fn inflate_frame(
+    inflater: Option<&mut MessageInflater>,
+    frame: &mut ParsedWsFrame,
+) -> Option<WsCompressedSize> {
+    if !frame.compressed {
+        return None;
+    }
+    let mut inflated = inflater?.read(&frame.payload, MAX_WS_FRAME_PAYLOAD_BYTES)?;
+    // Text cut inside a character would read as binary, which is saved without redaction.
+    if inflated.total > inflated.payload.len()
+        && let Err(e) = std::str::from_utf8(&inflated.payload)
+        && e.error_len().is_none()
+    {
+        inflated.payload.truncate(e.valid_up_to());
+    }
+    let wire = std::mem::replace(&mut frame.payload, inflated.payload).len();
+    Some(WsCompressedSize {
+        wire,
+        inflated: inflated.total,
+    })
+}
+
+/// Log one server frame and answer it; true when it closed the connection.
 async fn handle_server_frame<S>(
     stream: &mut S,
     frame: ParsedWsFrame,
+    compressed: Option<WsCompressedSize>,
     connection_id: &str,
-    next_seq: &mut u64,
     received_frames: &mut Vec<WsLoggedFrame>,
-    max_response_frames: usize,
     deadline: tokio::time::Instant,
 ) -> Result<bool, WsWorkbenchError>
 where
@@ -1818,21 +1883,20 @@ where
         ))
     })?;
 
-    if received_frames.len() < max_response_frames {
-        let seq = *next_seq;
-        *next_seq = next_seq.saturating_add(1);
-        received_frames.push(
-            WsLoggedFrame::from_raw(
-                seq,
-                connection_id.to_string(),
-                now_epoch_ms(),
-                WsDirection::ServerToClient,
-                opcode,
-                &frame.payload,
-            )
-            .with_flags(frame.fin, frame.masked),
-        );
+    let mut logged = WsLoggedFrame::from_raw(
+        // The sent frame is 1.
+        received_frames.len() as u64 + 2,
+        connection_id.to_string(),
+        now_epoch_ms(),
+        WsDirection::ServerToClient,
+        opcode,
+        &frame.payload,
+    )
+    .with_flags(frame.fin, frame.masked);
+    if let Some(size) = compressed {
+        logged = logged.with_compression(size.wire, size.inflated);
     }
+    received_frames.push(logged);
 
     match opcode {
         WsOpcode::Close => {
@@ -2358,28 +2422,10 @@ fn get_header_ci<'a>(headers: &'a HeaderList, name: &str) -> Option<&'a str> {
 }
 
 fn is_sensitive_header_name(name: &str) -> bool {
+    // Debug output hides any `…key…` too: hiding more than a credential costs nothing here.
     let lower = name.to_ascii_lowercase();
-    if lower == "sec-websocket-key" || lower == "sec-websocket-accept" {
-        return false;
-    }
-    matches!(
-        lower.as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "set-cookie"
-            | "x-api-key"
-            | "api-key"
-            | "x-auth-token"
-            | "x-access-token"
-            | "x-csrf-token"
-            | "x-xsrf-token"
-    ) || lower.contains("auth")
-        || lower.contains("cookie")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("key")
+    !matches!(lower.as_str(), "sec-websocket-key" | "sec-websocket-accept")
+        && (crate::traffic_schema::is_sensitive_header_name(name) || lower.contains("key"))
 }
 
 fn redact_headers_for_debug(headers: &HeaderList) -> Vec<(&str, &str)> {
@@ -2407,8 +2453,10 @@ fn sanitize_url_for_display(raw_url: &str) -> String {
         let redacted_pairs: Vec<(String, String)> = parsed
             .query_pairs()
             .map(|(k, v)| {
-                let norm = k.to_ascii_lowercase();
-                if SENSITIVE_WS_QUERY_PARAMS.contains(&norm.as_str()) {
+                // Hiding more than a credential costs nothing here.
+                if SENSITIVE_WS_QUERY_PARAMS.contains(&k.to_ascii_lowercase().as_str())
+                    || is_credential_name(&k)
+                {
                     (k.into_owned(), "[REDACTED]".to_string())
                 } else {
                     (k.into_owned(), v.into_owned())
@@ -2449,6 +2497,37 @@ fn now_epoch_ms() -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_long_compressed_text_is_cut_between_characters() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let text = format!("x{}", "é".repeat(200_000));
+        let mut wire = Vec::with_capacity(text.len());
+        flate2::Compress::new(flate2::Compression::default(), false).compress_vec(
+            text.as_bytes(),
+            &mut wire,
+            flate2::FlushCompress::Sync,
+        )?;
+        let answer = [(
+            "Sec-WebSocket-Extensions".to_string(),
+            "permessage-deflate".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let mut inflater = MessageInflater::negotiated(&answer);
+        let mut frame = ParsedWsFrame {
+            fin: true,
+            opcode: 0x1,
+            masked: false,
+            compressed: true,
+            payload: wire[..wire.len() - 4].to_vec(),
+        };
+        let size = inflate_frame(inflater.as_mut(), &mut frame).ok_or("not inflated")?;
+        assert_eq!(size.inflated, text.len());
+        assert_eq!(frame.payload.len(), MAX_WS_FRAME_PAYLOAD_BYTES - 1);
+        assert!(text.starts_with(std::str::from_utf8(&frame.payload)?));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn handshake_accepts_upgrade_tokens_on_any_header_line() -> Result<(), WsWorkbenchError> {
         let mut raw: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: acc\r\n\r\n";
@@ -2480,5 +2559,71 @@ mod tests {
             compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+}
+
+#[cfg(test)]
+mod query_credential_tests {
+    use super::*;
+
+    fn raises(pair: &str) -> bool {
+        let url = Url::parse(&format!("https://app.test/x?{pair}")).ok();
+        let mut findings: Vec<WsSecurityFinding> = Vec::new();
+        check_query_tokens(url.as_ref(), &mut findings);
+        !findings.is_empty()
+    }
+
+    #[test]
+    fn only_a_credential_in_the_url_is_a_finding() {
+        // Every name found before, whatever its value.
+        for name in [
+            "token",
+            "jwt",
+            "api_key",
+            "apikey",
+            "access_token",
+            "secret",
+            "session",
+            "session_id",
+            "auth",
+            "password",
+        ] {
+            assert!(raises(&format!("{name}=abc")), "{name}");
+        }
+        // Other spellings of a credential, around a value that could be one.
+        for name in [
+            "sessionToken",
+            "authToken",
+            "api-token",
+            "refresh_token",
+            "sid",
+            "jsessionid",
+            "client_secret",
+            "X-Amz-Signature",
+        ] {
+            assert!(raises(&format!("{name}=Qm2Lx7aaTk4bN8vR")), "{name}");
+            for ordinary in ["17", "true", "false", "none"] {
+                assert!(!raises(&format!("{name}={ordinary}")), "{name}={ordinary}");
+            }
+        }
+        for pair in [
+            "token_count=1234567890",
+            "session_type=Qm2Lx7aaTk4bN8vR",
+            "tokens=Qm2Lx7aaTk4bN8vR",
+            "tokenizer=Qm2Lx7aaTk4bN8vR",
+            "signature_required=Qm2Lx7aaTk4bN8vR",
+            "has_password=true",
+            "password_reset=Qm2Lx7aaTk4bN8vR",
+            "authMethod=Qm2Lx7aaTk4bN8vR",
+            "cookie_banner=Qm2Lx7aaTk4bN8vR",
+            "secretary_id=Qm2Lx7aaTk4bN8vR",
+            "session=morning-slot",
+        ] {
+            // `session` is a name the WebSocket check has always found.
+            if pair.starts_with("session=") && raises("session=abc") {
+                continue;
+            }
+            assert!(!raises(pair), "{pair}");
+        }
     }
 }

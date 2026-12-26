@@ -26,12 +26,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/d41sys/penta"
 
 [workspace.dependencies]
+aho-corasick = "1"
 # The GPU UI engine the desktop app and its UI crates are drawn with; one pin for all of them.
 weft = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d", features = ["kit", "md"] }
 weft-text = { git = "https://github.com/d41sys/weft.git", rev = "305e427f1056b844b87b69feb5a781b44a44446d" }
@@ -43,10 +44,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml_ng = "0.10"
 thiserror = "2"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 blake3 = "1.8"
 petgraph = "0.8"
-hickory-resolver = "0.25"
+hickory-resolver = "0.26"
 brush-parser = "0.5"
 cap-std = "3"
 cap-primitives = "3"
@@ -56,6 +57,7 @@ sha2 = "0.10"
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 base64 = "0.22"
 url = "2.5"
+percent-encoding = "2.3"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 http-body-util = "0.1"
@@ -77,18 +79,32 @@ tree-sitter-typescript = "0.23"
 tree-sitter-python = "0.25"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = "1"
+# Reading and writing attached screenshots, the decoders Weft already draws pictures with: png
+# (MIT or Apache-2.0) and zune-jpeg (MIT, Apache-2.0 or Zlib).
+png = "0.18"
+zune-jpeg = "0.5"
+zune-core = "0.5"
 brotli-decompressor = "5"
 tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 zeroize = "1"
 subtle = "2"
 cvss = { version = "3.0", features = ["v4", "serde"] }
 keyring = "4.2"
 time = "0.3"
 x509-parser = "0.18"
+# Streaming reader for the Burp Suite XML import; it never reads a DTD or expands an entity (MIT).
+quick-xml = "0.41"
 # Sigma rule parsing and evaluation for the Crypto and Blue Ops detection tests (MIT or Apache-2.0).
 sigma-rust = "0.7"
 proptest = "1"
+# The PDF report: glyph metrics of the bundled fonts (MIT or Apache-2.0), their subsetting for
+# embedding (MIT or Apache-2.0) and composing decomposed letters into one glyph (MIT or Apache-2.0).
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+subsetter = { version = "0.2", default-features = false }
+unicode-normalization = "0.1"
+# An independent PDF reader for the tests of the report (MIT).
+pdf-extract = "0.12"
 # The settings file is JSON with comments; edits made from the Settings pane keep the comments (MIT).
 jsonc-parser = { version = "0.34", features = ["serde", "cst"] }
 # Watches the settings file so an edit made in any editor applies at once (CC0-1.0).

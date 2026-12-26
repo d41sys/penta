@@ -13,10 +13,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Barrier;
 use url::Url;
 
+use crate::dial;
+use crate::group_send::{NO_VAULT, holds_handle};
 use crate::raw_http::{RawReadError, RawTarget, record_exchange, serialize_request};
-use crate::replay::{ReplayError, ReplayRequest, replay_request};
-use crate::routing::ListenerRouting;
+use crate::replay::{
+    ForeignHost, ReplayError, ReplayOptions, ReplayRequest, replay_request, replay_with_options,
+};
 use crate::suite::ToolSource;
+use crate::upstream::Upstream;
 
 pub const MAX_RACE_CONCURRENCY: usize = 32;
 pub const DEFAULT_RACE_REQUEST_TIMEOUT_MS: u64 = 10_000;
@@ -26,12 +30,16 @@ pub const DEFAULT_RACE_REQUEST_TIMEOUT_MS: u64 = 10_000;
 pub struct RaceConfig {
     /// Per-worker HTTP request timeout in milliseconds.
     pub request_timeout_ms: u64,
+    /// Whether a person typed the request's `Host`.
+    #[serde(skip)]
+    pub foreign_host: ForeignHost,
 }
 
 impl Default for RaceConfig {
     fn default() -> Self {
         Self {
             request_timeout_ms: DEFAULT_RACE_REQUEST_TIMEOUT_MS,
+            foreign_host: ForeignHost::Refused,
         }
     }
 }
@@ -105,6 +113,23 @@ pub async fn run_race_burst_with_config(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<RaceBurstReport, ReplayError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        run_race_burst_with_config_now(req, concurrency, config, policy, store, blobs, bus),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
+}
+
+async fn run_race_burst_with_config_now(
+    req: &ReplayRequest,
+    concurrency: usize,
+    config: &RaceConfig,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<RaceBurstReport, ReplayError> {
     if !(2..=MAX_RACE_CONCURRENCY).contains(&concurrency) {
         return Err(ReplayError::PolicyDenied(format!(
             "invalid race concurrency {concurrency}: must be between 2 and {MAX_RACE_CONCURRENCY}"
@@ -141,14 +166,22 @@ pub async fn run_race_burst_with_config(
         }
     }
 
+    let upstream = Arc::new(Upstream::load(store).map_err(ReplayError::Upstream)?);
     let resolver = PinnedResolver::from_system().map_err(|e| ReplayError::Dns(e.to_string()))?;
-    resolver
-        .resolve_and_pin(policy, host, port, ActionRisk::Active)
-        .await
-        .map_err(|e| ReplayError::Dns(e.to_string()))?;
+    dial::route(
+        policy,
+        &resolver,
+        None,
+        &upstream,
+        host,
+        port,
+        ActionRisk::Active,
+    )
+    .await?;
 
     let timeout_dur = Duration::from_millis(config.request_timeout_ms);
     let timeout_ms = config.request_timeout_ms;
+    let foreign_host = config.foreign_host;
     let barrier = Arc::new(Barrier::new(concurrency));
     let started = Instant::now();
 
@@ -160,17 +193,23 @@ pub async fn run_race_burst_with_config(
         let store_clone = store.clone();
         let blobs_clone = blobs.cloned();
         let bus_clone = bus.cloned();
+        let upstream = Arc::clone(&upstream);
         handles.push(tokio::spawn(async move {
             b.wait().await;
             let attempt_started = Instant::now();
             match tokio::time::timeout(
                 timeout_dur,
-                replay_request(
+                replay_with_options(
                     &req_clone,
                     &pol_clone,
                     &store_clone,
-                    blobs_clone.as_ref(),
-                    bus_clone.as_ref(),
+                    ReplayOptions {
+                        blobs: blobs_clone.as_ref(),
+                        bus: bus_clone.as_ref(),
+                        foreign_host,
+                        upstream: Some(&upstream),
+                        ..ReplayOptions::default()
+                    },
                 ),
             )
             .await
@@ -186,10 +225,14 @@ pub async fn run_race_burst_with_config(
                 },
                 Ok(Err(err)) => RaceAttemptOutcome {
                     index: idx,
-                    status_code: 0,
+                    // A request that was answered keeps its status and row.
+                    status_code: match &err {
+                        ReplayError::Unrecorded { status_code, .. } => *status_code,
+                        _ => 0,
+                    },
                     body_len: 0,
                     duration_ms: u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(0),
-                    traffic_id: 0,
+                    traffic_id: err.traffic_id().unwrap_or(0),
                     error: Some(err.to_string()),
                     timed_out: false,
                 },
@@ -232,7 +275,8 @@ pub async fn run_race_burst_with_config(
             if outcome.timed_out {
                 timeout_count += 1;
             }
-        } else {
+        }
+        if outcome.status_code != 0 {
             *histogram.entry(outcome.status_code).or_insert(0) += 1;
             if (200..300).contains(&outcome.status_code) {
                 success_2xx_count += 1;
@@ -297,6 +341,22 @@ pub async fn probe_workflow_step_skip(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<StepSkipOutcome, ReplayError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        probe_workflow_step_skip_now(journey, target_step_idx, policy, store, blobs, bus),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
+}
+
+async fn probe_workflow_step_skip_now(
+    journey: &AppFlowJourney,
+    target_step_idx: usize,
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+) -> Result<StepSkipOutcome, ReplayError> {
     let step = journey.steps.get(target_step_idx).ok_or_else(|| {
         ReplayError::InvalidUrl(
             journey.name.clone(),
@@ -351,14 +411,31 @@ pub struct LastByteRaceReport {
 /// requests within a fraction of a millisecond (last-byte synchronisation).
 ///
 /// Every request is scope-checked as an active action, and every exchange is recorded.
-/// Connections tunnel through the upstream proxy `routing` picks for their origin.
+/// Connections go the way `upstream` says; `None` is what the workspace saved.
 pub async fn run_last_byte_race(
     requests: &[ReplayRequest],
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
-    routing: Option<&ListenerRouting>,
+    upstream: Option<&Upstream>,
+    timeout: Duration,
+) -> Result<LastByteRaceReport, ReplayError> {
+    policy::stop::run(
+        policy::stop::WorkKind::Request,
+        run_last_byte_race_now(requests, policy, store, blobs, bus, upstream, timeout),
+    )
+    .await
+    .unwrap_or_else(|stopped| Err(ReplayError::Transport(stopped.to_string())))
+}
+
+async fn run_last_byte_race_now(
+    requests: &[ReplayRequest],
+    policy: &ScopePolicy,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    bus: Option<&EventBus>,
+    upstream: Option<&Upstream>,
     timeout: Duration,
 ) -> Result<LastByteRaceReport, ReplayError> {
     if !(2..=MAX_RACE_CONCURRENCY).contains(&requests.len()) {
@@ -366,17 +443,20 @@ pub async fn run_last_byte_race(
             "a race needs 2 to {MAX_RACE_CONCURRENCY} requests"
         )));
     }
+    let upstream = Upstream::given_or_saved(upstream, store).map_err(ReplayError::Upstream)?;
     let mut prepared = Vec::with_capacity(requests.len());
     for req in requests {
+        if holds_handle(&req.url, &req.headers, &req.body) {
+            return Err(ReplayError::Vault(NO_VAULT.to_string()));
+        }
         match policy.evaluate_url(&req.url, ActionRisk::Active) {
             PolicyDecision::Allow => {}
             PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
                 return Err(ReplayError::PolicyDenied(reason));
             }
         }
-        let target = RawTarget::resolve(&req.url, policy, ActionRisk::Active)
-            .await?
-            .routed(routing);
+        let target =
+            RawTarget::resolve(&req.url, policy, &upstream, None, ActionRisk::Active).await?;
         let bytes = serialize_request(req, &target)?;
         prepared.push((target, bytes));
     }
@@ -425,7 +505,7 @@ pub async fn run_last_byte_race(
         let outcome = match resp {
             Ok(resp) => {
                 *status_histogram.entry(resp.status).or_default() += 1;
-                let traffic_id = record_exchange(
+                let recorded = record_exchange(
                     store,
                     blobs,
                     bus,
@@ -434,15 +514,19 @@ pub async fn run_last_byte_race(
                     req,
                     &resp,
                     response_ms,
-                )
-                .ok();
+                    String::new(),
+                );
+                let (traffic_id, error) = match recorded {
+                    Ok(id) => (Some(id), None),
+                    Err(err) => (err.traffic_id(), Some(err.to_string())),
+                };
                 LastByteOutcome {
                     index,
                     status_code: Some(resp.status),
                     body_len: resp.body.len(),
                     traffic_id,
                     response_ms,
-                    error: None,
+                    error,
                 }
             }
             Err(err) => LastByteOutcome {
@@ -575,6 +659,7 @@ mod tests {
             2,
             &RaceConfig {
                 request_timeout_ms: 0,
+                ..RaceConfig::default()
             },
             &policy,
             &store,
@@ -811,6 +896,7 @@ mod tests {
             4,
             &RaceConfig {
                 request_timeout_ms: 150,
+                ..RaceConfig::default()
             },
             &policy,
             &store,

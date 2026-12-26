@@ -1,6 +1,6 @@
 [package]
 name = "penta"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -11,6 +11,7 @@ name = "penta"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 weft.workspace = true
 ui = { path = "../../crates/ui" }
 settings_ui = { path = "../../crates/settings_ui" }
@@ -52,12 +53,19 @@ rustc-demangle = "0.1.28"
 cpp_demangle = "0.6.0"
 
 [dev-dependencies]
+# Reads the screenshots of saved reports back.
+png.workspace = true
+# Reads exported PDF reports back.
+pdf-extract.workspace = true
 # Small ELF, Mach-O and PE executables assembled in code for the Reverse pane's tests.
 domain = { path = "../../crates/domain", features = ["samples"] }
 # Local TLS servers with certificates made at test time, for the Crypto & Blue Ops pane's tests.
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 tokio-rustls = "0.26"
+# Calls with something added to them, against the grant of the plain one.
+proptest.workspace = true
+os = { path = "../../crates/os", features = ["test-home"] }
 
 [lints.rust]
 unsafe_code = "forbid"

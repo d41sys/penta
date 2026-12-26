@@ -1,0 +1,321 @@
+//! The one way out to a target: [`route`] checks and pins where a send goes, [`Route`] connects
+//! it. Both apply the workspace's [`Upstream`].
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use policy::{ActionRisk, DnsPinError, PinnedResolver, ScopePolicy, is_denied_metadata_hostname};
+use thiserror::Error;
+use tokio::net::TcpStream;
+
+use crate::ca::ClientIdentity;
+use crate::egress::ProxyPipelineControls;
+use crate::routing::{PinnedProxy, UpstreamProxy, UpstreamProxyKind};
+use crate::upstream::Upstream;
+use crate::upstream_tls::{UpstreamTls, connect_upstream_tls};
+
+#[derive(Debug, Error)]
+pub enum RouteError {
+    /// The scope or the address rules refused the destination, or its name did not resolve.
+    #[error(transparent)]
+    Target(#[from] DnsPinError),
+    /// An asset rule blocked the destination, or the upstream proxy may not be used.
+    #[error("{0}")]
+    Refused(String),
+}
+
+/// What a kept connection must have in common with a [`Route`] for a request to go out on it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ReuseKey {
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+    /// The certificate presented, by its digest.
+    client_cert: Option<String>,
+    strict_tls: bool,
+}
+
+/// A checked, pinned way to one `host:port`.
+#[derive(Debug, Clone)]
+pub struct Route {
+    /// Unbracketed.
+    host: String,
+    port: u16,
+    /// The destination's pinned addresses; empty when only the upstream proxy resolves it.
+    addrs: Vec<SocketAddr>,
+    via: Option<PinnedProxy>,
+    identity: Option<Arc<ClientIdentity>>,
+    strict_tls: bool,
+}
+
+/// Where a send to `host:port` goes under `policy`, `pipeline`'s asset rules and `upstream`.
+///
+/// A name the policy allows that does not resolve here is still sent to an upstream proxy, which
+/// resolves it on its side (an internal name, say). Every other refusal stops the send.
+///
+/// # Errors
+/// The destination or the upstream proxy is refused.
+pub async fn route(
+    policy: &ScopePolicy,
+    resolver: &PinnedResolver,
+    pipeline: Option<&ProxyPipelineControls>,
+    upstream: &Upstream,
+    host: &str,
+    port: u16,
+    risk: ActionRisk,
+) -> Result<Route, RouteError> {
+    let bare = host.trim_matches(['[', ']']);
+    let host_port = host_port(bare, port);
+    let default_pipeline;
+    let pipeline = match pipeline {
+        Some(pipeline) => pipeline,
+        None => {
+            default_pipeline = ProxyPipelineControls::default();
+            &default_pipeline
+        }
+    };
+    let asset = |ip: Option<IpAddr>| {
+        pipeline
+            .check_asset_intercept(&host_port, ip)
+            .map_err(RouteError::Refused)
+    };
+    asset(None)?;
+    let way = Way::to(upstream, bare, port)?;
+    let addrs = match resolver.resolve_and_pin(policy, host, port, risk).await {
+        Ok(addrs) => addrs,
+        Err(DnsPinError::ResolveFailed { .. } | DnsPinError::NoAddresses { .. })
+            if way.proxy.is_some() && proxy_may_resolve(bare) =>
+        {
+            Vec::new()
+        }
+        Err(err) => return Err(err.into()),
+    };
+    for addr in &addrs {
+        asset(Some(addr.ip()))?;
+    }
+    finish(policy, resolver, pipeline, way, bare, port, addrs).await
+}
+
+/// Where the traffic of a host outside the scope goes when it is only relayed, never recorded:
+/// the address rules of authorized browsing, then the upstream proxy whose rule matches, if any.
+/// Such a name must resolve here; it is never left to the proxy. The proxy still resolves the
+/// name it is given itself, so its answer can differ from the one checked here.
+pub(crate) async fn browse(
+    policy: &ScopePolicy,
+    resolver: &PinnedResolver,
+    pipeline: &ProxyPipelineControls,
+    upstream: &Upstream,
+    host: &str,
+    port: u16,
+) -> Result<Route, RouteError> {
+    let bare = host.trim_matches(['[', ']']);
+    let host_port = host_port(bare, port);
+    let way = Way::to(upstream, bare, port)?;
+    let addrs = resolver
+        .resolve_for_authorized_browsing(policy, &pipeline.intercept_rules, host, port)
+        .await?;
+    for addr in &addrs {
+        pipeline
+            .check_asset_intercept(&host_port, Some(addr.ip()))
+            .map_err(RouteError::Refused)?;
+    }
+    finish(policy, resolver, pipeline, way, bare, port, addrs).await
+}
+
+/// What [`Upstream`] saves for one destination, read before anything is resolved or sent.
+struct Way<'a> {
+    proxy: Option<&'a UpstreamProxy>,
+    identity: Option<&'a Arc<ClientIdentity>>,
+    strict_tls: bool,
+}
+
+impl<'a> Way<'a> {
+    fn to(upstream: &'a Upstream, bare: &str, port: u16) -> Result<Self, RouteError> {
+        let refused = |reason: &str| RouteError::Refused(reason.to_string());
+        Ok(Self {
+            proxy: upstream.proxy_for(bare, port).map_err(refused)?,
+            identity: upstream.client_identity_for(bare, port).map_err(refused)?,
+            strict_tls: upstream.verifies_tls(),
+        })
+    }
+}
+
+fn host_port(bare: &str, port: u16) -> String {
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+/// The route to a destination already checked: its upstream proxy pinned, if a rule matches.
+async fn finish(
+    policy: &ScopePolicy,
+    resolver: &PinnedResolver,
+    pipeline: &ProxyPipelineControls,
+    way: Way<'_>,
+    bare: &str,
+    port: u16,
+    addrs: Vec<SocketAddr>,
+) -> Result<Route, RouteError> {
+    let via = match way.proxy {
+        Some(proxy) => Some(
+            pipeline
+                .pin_routed_proxy(resolver, policy, proxy)
+                .await
+                .map_err(RouteError::Refused)?,
+        ),
+        None => None,
+    };
+    Ok(Route {
+        host: bare.to_string(),
+        port,
+        addrs,
+        via,
+        identity: way.identity.cloned(),
+        strict_tls: way.strict_tls,
+    })
+}
+
+/// Whether a name that does not resolve here may be left to the proxy: a plain host name (no
+/// byte that could write into the proxy's request), not a metadata name, and not an address in a short or numeric spelling the proxy could read as one.
+#[must_use]
+pub fn proxy_may_resolve(host: &str) -> bool {
+    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+    let numeric = !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || last.starts_with("0x")
+            || last.starts_with("0X"));
+    !numeric && crate::routing::is_host_name(host) && !is_denied_metadata_hostname(host)
+}
+
+impl Route {
+    /// The destination's host (unbracketed) and port.
+    /// Read from this route and nothing else, so a connection is reused only by a request that
+    /// would have opened it the same way.
+    pub(crate) fn reuse_key(&self) -> ReuseKey {
+        ReuseKey {
+            host: self.host.clone(),
+            port: self.port,
+            proxy: self.proxy().map(ToString::to_string),
+            client_cert: self.identity().map(|i| i.leaf_sha256().to_string()),
+            strict_tls: self.strict_tls(),
+        }
+    }
+
+    /// The destination's pinned addresses; empty when only the upstream proxy knows them.
+    #[must_use]
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+
+    /// The destination's first pinned address; `None` when only the upstream proxy knows it.
+    #[must_use]
+    pub fn addr(&self) -> Option<SocketAddr> {
+        self.addrs.first().copied()
+    }
+
+    /// The upstream proxy that carries this route.
+    #[must_use]
+    pub fn proxy(&self) -> Option<&UpstreamProxy> {
+        self.via.as_ref().map(PinnedProxy::proxy)
+    }
+
+    /// This route without the client certificate saved for its destination, for a request that
+    /// asks for another host.
+    #[must_use]
+    pub(crate) fn without_identity(mut self) -> Self {
+        self.identity = None;
+        self
+    }
+
+    pub(crate) fn identity(&self) -> Option<&Arc<ClientIdentity>> {
+        self.identity.as_ref()
+    }
+
+    pub(crate) const fn strict_tls(&self) -> bool {
+        self.strict_tls
+    }
+
+    /// The address of the destination `stream` reaches, as History records it: empty when only
+    /// the upstream proxy knows it.
+    #[must_use]
+    pub fn remote_ip(&self, stream: &TcpStream) -> String {
+        let addr = match &self.via {
+            Some(_) => self.addr(),
+            None => stream.peer_addr().ok(),
+        };
+        addr.map(|a| a.ip().to_string()).unwrap_or_default()
+    }
+
+    /// A stream to the destination: to a pinned address, or through the upstream proxy. With
+    /// `tunnel` false an HTTP proxy connection is left open for an absolute-form request.
+    ///
+    /// # Errors
+    /// The connection failed; a proxy failure names the proxy.
+    pub async fn connect(&self, tunnel: bool) -> std::io::Result<TcpStream> {
+        match &self.via {
+            Some(via) => via.dial(&self.host, self.port, tunnel).await.map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("upstream proxy {} failed: {e}", via.proxy()),
+                )
+            }),
+            None => TcpStream::connect(self.addrs.as_slice()).await,
+        }
+    }
+
+    /// TLS over `tcp` with the workspace's client certificate and certificate checking.
+    pub(crate) async fn tls(&self, tcp: TcpStream, alpn: &[&[u8]]) -> std::io::Result<UpstreamTls> {
+        connect_upstream_tls(
+            tcp,
+            &self.host,
+            alpn,
+            self.identity.as_deref(),
+            self.strict_tls,
+        )
+        .await
+    }
+
+    /// An HTTP client that can only reach this route: pinned addresses, the upstream proxy and
+    /// its sign-in, the client certificate, no redirects and no proxy from the environment. It
+    /// verifies the server certificate, whatever the workspace setting says.
+    ///
+    /// # Errors
+    /// The proxy or the client certificate cannot be used.
+    pub fn http_client(&self) -> Result<reqwest::ClientBuilder, String> {
+        let mut client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if !self.addrs.is_empty() {
+            client = client.resolve_to_addrs(&self.host, &self.addrs);
+        }
+        if let Some(via) = &self.via {
+            let proxy = via.proxy();
+            let (host, port) = proxy.endpoint();
+            // `socks5h` hands the proxy the name, never an address resolved here.
+            let scheme = match proxy.kind() {
+                UpstreamProxyKind::Http => "http",
+                UpstreamProxyKind::Socks5 => "socks5h",
+            };
+            let authority = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            let mut hop = reqwest::Proxy::all(format!("{scheme}://{authority}"))
+                .map_err(|e| format!("upstream proxy {proxy} cannot be used: {e}"))?;
+            if let Some((user, password)) = proxy.credentials() {
+                hop = hop.basic_auth(user, password);
+            }
+            client = client.resolve_to_addrs(host, via.addrs()).proxy(hop);
+        }
+        if let Some(identity) = &self.identity {
+            let identity = reqwest::Identity::from_pem(identity.to_combined_pem().as_bytes())
+                .map_err(|_| "the client certificate cannot be used".to_string())?;
+            client = client.identity(identity);
+        }
+        Ok(client)
+    }
+}

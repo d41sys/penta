@@ -24,97 +24,127 @@ impl Analysis {
     }
 }
 
-pub(super) fn view_cbom(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> {
-    let t = cx.theme();
+/// The header: the sample, the report's view and its copy, then Analyze.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
     let st = &app.workflows;
-
-    let loc_w = if size == Size::Compact { 160.0 } else { 220.0 };
-    let location = ui::field(
-        cx,
-        "workflows-cbom-location",
-        "Source location",
-        st.cbom_location.clone(),
-    )
-    .placeholder("Source, e.g. nginx.conf")
-    .on_change(|s: &mut App, _, v| s.workflows.cbom_location = v)
-    .build(cx)
-    .w(loc_w);
-    let sample_label = "Load sample";
-    let sample = ui::button(cx, "workflows-cbom-sample", sample_label, Kind::Quiet)
-        .on_press(|s: &mut App, _| {
+    let mut tools = tools.tool(
+        "workflows-cbom-sample",
+        "Load sample",
+        Builtin::File,
+        false,
+        |s: &mut App, _| {
             s.workflows.cbom_input = DEFAULT_CBOM_INPUT.to_string();
-            s.workflows.cbom_location = "editor".to_string();
+            s.workflows.cbom_location = PASTED.to_string();
             run_cbom_analysis(s);
-        })
-        .build(cx);
-    let bar = ui::toolbar("workflows-cbom-toolbar", pane_w)
-        .start(Item::new(location, loc_w))
-        .start(
-            Item::new(sample, ui::control_w(cx.theme(), sample_label, false)).fold(
-                1,
-                MenuOption::new(sample_label).on_press(|s: &mut App, _| {
-                    s.workflows.cbom_input = DEFAULT_CBOM_INPUT.to_string();
-                    s.workflows.cbom_location = "editor".to_string();
-                    run_cbom_analysis(s);
-                }),
+        },
+    );
+    if st.cbom_report.is_some() {
+        let views = ["Summary", "CycloneDX JSON"];
+        let views_w = crate::panes::intercept::table::segmented_w(cx.theme(), &views);
+        let segmented = ui::segmented("workflows-cbom-view", "Report view", views)
+            .selected(Some(usize::from(st.cbom_show_json)))
+            .on_select(|s: &mut App, _, i| s.workflows.cbom_show_json = i == 1)
+            .chrome()
+            .build(cx);
+        tools = tools.control(segmented, views_w).tool(
+            "workflows-cbom-copy-json",
+            "Copy CycloneDX JSON",
+            Builtin::Copy,
+            false,
+            copy_cbom_json,
+        );
+    }
+    tools.primary(
+        "workflows-cbom-run",
+        "Analyze",
+        Some(Builtin::Play),
+        st.cbom_input.trim().is_empty(),
+        |s: &mut App, _| run_cbom_analysis(s),
+    )
+}
+
+pub(super) fn view_cbom(app: &App, cx: &Cx) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.workflows;
+    let size = app.pane_size(cx, Pane::Workflows);
+
+    let location = form::field(
+        cx,
+        "workflows-cbom-source",
+        "Source name",
+        ui::field(
+            cx,
+            "workflows-cbom-location",
+            "Source name",
+            st.cbom_location.clone(),
+        )
+        .placeholder("For example nginx.conf")
+        .on_change(|s: &mut App, _, v| s.workflows.cbom_location = v)
+        .build(cx)
+        .w_full(),
+    );
+    let source = col()
+        .w_full()
+        .h_full()
+        .child(
+            el().w_full()
+                .shrink(0.0)
+                .pad_xy(tk.inset, tk.block)
+                .child(location.w_full()),
+        )
+        .child(
+            col().w_full().grow(1.0).h(0.0).child(
+                ui::text_area(
+                    "workflows-cbom-input",
+                    "Configuration or CBOM text",
+                    st.cbom_input.clone(),
+                )
+                .placeholder("Paste TLS, SSH or certificate configuration…")
+                .mono()
+                .fill()
+                .on_change(|s: &mut App, _, v| {
+                    s.workflows.cbom_input = v;
+                    // A report of text that is gone would mislead.
+                    if s.workflows.cbom_input.trim().is_empty() {
+                        s.workflows.cbom_report = None;
+                    }
+                })
+                .build(cx),
             ),
         );
-
     let input = ui::part("workflows-cbom-config")
         .title("Configuration")
-        .well(
-            ui::text_area(
-                "workflows-cbom-input",
-                "Configuration or CBOM text",
-                st.cbom_input.clone(),
-            )
-            .placeholder("Paste TLS, SSH or certificate configuration…")
-            .mono()
-            .fill()
-            .on_change(|s: &mut App, _, v| s.workflows.cbom_input = v)
-            .build(cx),
-        )
+        .body([source])
         .build(t);
 
-    let mut report = ui::part("workflows-cbom-report-part").title("Report");
-    if st.cbom_report.is_some() {
-        report = report.actions([ui::segmented(
-            "workflows-cbom-view",
-            "Report view",
-            ["Report", "CycloneDX JSON"],
-        )
-        .selected(Some(usize::from(st.cbom_show_json)))
-        .on_select(|s: &mut App, _, i| s.workflows.cbom_show_json = i == 1)
-        .build(cx)]);
-    }
     let report = match &st.cbom_report {
-        None => report.body([ui::empty_state(
+        None => ui::empty_state(
             cx,
             "workflows-cbom-empty",
             "No CBOM report yet",
-            Some("Paste configuration in the Configuration part, then analyze it to rate its post-quantum readiness."),
-            Some(
-                ui::button(cx, "workflows-cbom-analyze", "Analyze", Kind::Quiet)
-                    .icon(Builtin::Play)
-                    .disabled(st.cbom_input.trim().is_empty())
-                    .on_press(|s: &mut App, _| run_cbom_analysis(s))
-                    .build(cx),
-            ),
-        )]),
-        Some(a) if st.cbom_show_json => report.well(
-            ui::code_view(
-                "workflows-cbom-json-view",
-                Arc::clone(&a.json),
-                a.json_version,
-            )
-            .build(cx),
+            Some("Paste configuration and analyze it to rate its post-quantum readiness."),
+            None,
         ),
-        Some(a) => report.body([view_cbom_report(cx, size, &a.report)]),
-    }
-    .build(t);
+        Some(a) if st.cbom_show_json => ui::code_view(
+            "workflows-cbom-json-view",
+            Arc::clone(&a.json),
+            a.json_version,
+        )
+        .build(cx),
+        Some(a) => view_cbom_report(app, cx, &a.report),
+    };
+    let report = ui::part("workflows-cbom-report-part")
+        .title("Report")
+        .body([report])
+        .build(t);
 
     let compact = size == Size::Compact;
-    let split = ui::split(
+    ui::split(
         "workflows-cbom-split",
         "Drag to resize",
         &st.splits.get("workflows-cbom-split"),
@@ -126,17 +156,10 @@ pub(super) fn view_cbom(app: &App, cx: &Cx, size: Size, pane_w: f32) -> El<App> 
         s.workflows.splits.at("workflows-cbom-split")
     })
     .grow(1.0)
-    .h(0.0);
-
-    col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .child(bar.build(app, cx))
-        .child(split)
+    .h(0.0)
 }
 
-fn view_cbom_report(cx: &Cx, size: Size, report: &CbomReadinessReport) -> El<App> {
+fn view_cbom_report(app: &App, cx: &Cx, report: &CbomReadinessReport) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let score = compute_quantum_readiness_score(report);
@@ -147,40 +170,49 @@ fn view_cbom_report(cx: &Cx, size: Size, report: &CbomReadinessReport) -> El<App
     } else {
         Tone::Danger
     };
-    let summary = [
-        form::row(
-            cx,
-            "workflows-cbom-score",
-            size,
-            "Quantum readiness",
-            "",
-            ui::text::figure(t, format!("{score}%")).color(tone_ink(t, score_tone)),
-        ),
-        form::row(
-            cx,
-            "workflows-cbom-pqc",
-            size,
-            "PQC ready",
-            "",
-            ui::text::figure(t, report.pqc_ready_count.to_string()),
-        ),
-        form::row(
-            cx,
-            "workflows-cbom-vulnerable",
-            size,
-            "Quantum vulnerable",
-            "",
-            ui::text::figure(t, report.quantum_vulnerable_count.to_string()),
-        ),
-        form::row(
-            cx,
-            "workflows-cbom-weak",
-            size,
-            "Deprecated or weak",
-            "",
-            ui::text::figure(t, report.deprecated_weak_count.to_string()),
-        ),
-    ];
+    // The report takes its half of the pane, or the whole of it when the two stack.
+    let pane_w = app.pane_width(cx, Pane::Workflows);
+    let half = if app.pane_size(cx, Pane::Workflows) == Size::Compact {
+        pane_w
+    } else {
+        pane_w / 2.0
+    };
+    let figure = |key: &str, label: &str, value: String| {
+        (
+            form::Width::Short,
+            form::field(cx, key, label, ui::text::title(t, value)),
+        )
+    };
+    let summary = form::grid(
+        cx,
+        half - 2.0 * (tk.inset + tk.block),
+        vec![
+            (
+                form::Width::Short,
+                form::field(
+                    cx,
+                    "workflows-cbom-score",
+                    "Quantum readiness",
+                    ui::text::title(t, format!("{score}%")).color(tone_ink(t, score_tone)),
+                ),
+            ),
+            figure(
+                "workflows-cbom-pqc",
+                "PQC ready",
+                report.pqc_ready_count.to_string(),
+            ),
+            figure(
+                "workflows-cbom-vulnerable",
+                "Quantum vulnerable",
+                report.quantum_vulnerable_count.to_string(),
+            ),
+            figure(
+                "workflows-cbom-weak",
+                "Deprecated or weak",
+                report.deprecated_weak_count.to_string(),
+            ),
+        ],
+    );
     let recs: Vec<El<App>> = cbom_migration_recommendations(report)
         .into_iter()
         .enumerate()
@@ -188,7 +220,6 @@ fn view_cbom_report(cx: &Cx, size: Size, report: &CbomReadinessReport) -> El<App
             row()
                 .key(format!("workflows-cbom-rec-{i}"))
                 .w_full()
-                .pad_xy(0.0, tk.gap)
                 .child(ui::text::body(t, rec).min_w(0.0).grow(1.0))
         })
         .collect();
@@ -198,48 +229,47 @@ fn view_cbom_report(cx: &Cx, size: Size, report: &CbomReadinessReport) -> El<App
         .enumerate()
         .map(|(i, a)| view_cbom_asset(cx, i, a))
         .collect();
-    let assets_section = if assets.is_empty() {
-        col()
-            .key("workflows-cbom-no-assets")
-            .w_full()
-            .gap(tk.gap)
-            .child(ui::text::title(t, "Assets"))
-            .child(
-                ui::text::body(t, "No cryptographic primitive was found in the text.")
-                    .color(t.colors.text_muted),
-            )
+    let found = ui::count_label(assets.len(), "asset", "assets");
+    let assets = if assets.is_empty() {
+        vec![
+            ui::text::body(t, "No cryptographic primitive was found in the text.")
+                .color(t.colors.text_muted),
+        ]
     } else {
-        form::section(
-            cx,
-            "workflows-cbom-assets",
-            "Assets",
-            Some(&format!("{} found.", assets.len())),
-            assets,
-        )
+        assets
     };
-    col()
-        .key("workflows-cbom-report")
+    let content = col()
         .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, "workflows-cbom-report-scroll", ui::Surface::Island)
+        .shrink(0.0)
         .pad_xy(tk.inset, tk.inset)
-        .gap(space::XL)
-        .child(form::section(
+        .gap(tk.inset)
+        .child(form::group(
             cx,
             "workflows-cbom-summary",
             "Readiness",
             None,
-            summary,
+            [summary],
         ))
-        .child(form::section(
+        .child(form::group(
             cx,
             "workflows-cbom-recs",
             "Migration",
             None,
             recs,
         ))
-        .child(assets_section)
+        .child(form::group(
+            cx,
+            "workflows-cbom-assets",
+            &found,
+            None,
+            assets,
+        ));
+    col()
+        .key("workflows-cbom-report")
+        .w_full()
+        .h_full()
+        .fade_scroll_y(cx, "workflows-cbom-report-scroll", ui::Surface::Island)
+        .child(content)
 }
 
 /// Copies the report shown now.
@@ -258,7 +288,6 @@ fn view_cbom_asset(cx: &Cx, idx: usize, asset: &CryptoAssetFinding) -> El<App> {
     col()
         .key(format!("workflows-cbom-asset-{idx}"))
         .w_full()
-        .pad_xy(0.0, tk.gap)
         .gap(space::XXS)
         .child(
             row()

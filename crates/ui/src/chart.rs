@@ -1,11 +1,11 @@
-//! One small chart component: horizontal bars ([`rows`]), columns, stacked or not
-//! ([`columns`]), and a line ([`line`]). The same [`Group`]s feed all three.
+//! Columns, stacked or not ([`columns`]), for the dense charts of a viewer, and the grid charts
+//! stand in ([`tiles`]). A chart with axes, legends or lists is the kit's.
 //!
 //! Tokens only and nothing but the data: no grid, axis, legend, track or shadow. Hovering a
 //! bar, a column or a place on the line shows its value in a tooltip. With no values the chart is
 //! one muted sentence that says what to do next.
 
-use weft::{Align, Color, Cx, El, Path, Point, Rect, col, el, path, row};
+use weft::{Align, Color, Cx, El, col, el, row};
 
 use crate::{self as ui, Parts, Tokens, space, text as role};
 
@@ -144,23 +144,6 @@ pub fn ink(t: &weft::Theme) -> Color {
     t.colors.text_muted
 }
 
-/// What the values column of [`rows`] keeps: as wide as the widest value, measured in the
-/// face it is set in, so no value is ever cut.
-pub fn value_w(t: &weft::Theme, groups: &[Group]) -> f32 {
-    let size = role::data_size(t);
-    groups
-        .iter()
-        .map(|g| ui::data_w(size, &g.say(g.total())))
-        .fold(0.0, f32::max)
-        .ceil()
-        + 2.0
-}
-
-/// Bars this tall in a row of [`rows`].
-const ROW_H: f32 = 24.0;
-const BAR_H: f32 = 10.0;
-/// The most room a row's label takes.
-const LABEL_MAX_W: f32 = 168.0;
 /// Columns are this far apart.
 const COLUMN_GAP: f32 = 2.0;
 
@@ -182,97 +165,24 @@ fn empty<S>(cx: &Cx, key: &str, words: &str) -> El<S> {
         )
 }
 
-/// A bar of `groups`' parts across `width_of` the biggest total: the parts side by side in
-/// proportion, then what is left of the track.
-fn bar<S: 'static>(group: &Group, max: u64, radius: f32) -> El<S> {
-    let mut bar = row().w(0.0).grow(1.0).h(BAR_H).align(Align::Center);
-    for part in group.parts.iter().filter(|p| p.value > 0) {
-        bar = bar.child(
-            el().w(0.0)
-                .grow(part.value as f32)
-                .h_full()
-                .radius(radius)
-                .fill(part.ink),
-        );
-    }
-    let rest = max.saturating_sub(group.total());
-    if rest > 0 {
-        bar = bar.child(el().w(0.0).grow(rest as f32).h_full());
-    }
-    bar
-}
-
-/// Horizontal bars, one row a group: the label, the bar, the value. The bars share one scale.
-pub fn rows<S: 'static>(cx: &Cx, key: &str, groups: &[Group], none: &str) -> El<S> {
-    if nothing(groups) {
-        return empty(cx, key, none);
-    }
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let max = groups.iter().map(Group::total).max().unwrap_or(0);
-    let label_w = groups
-        .iter()
-        .map(|g| ui::text_w(tk.text.body.size, &g.label))
-        .fold(0.0, f32::max)
-        .ceil()
-        .min(LABEL_MAX_W)
-        + 2.0;
-    let value_w = value_w(t, groups);
-    let mut out = col().key(key).w_full().gap(space::XS);
-    for (i, g) in groups.iter().enumerate() {
-        out = out.child(
-            row()
-                .key(format!("{key}-{i}"))
-                .w_full()
-                .h(ROW_H)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .tooltip(g.tip())
-                .child(
-                    role::body(t, g.label.clone())
-                        .max_lines(1)
-                        .w(label_w)
-                        .shrink(0.0),
-                )
-                .child(bar(g, max, tk.radius.tag))
-                .child(
-                    role::figure(t, g.say(g.total()))
-                        .color(t.colors.text_muted)
-                        .w(value_w)
-                        .shrink(0.0),
-                ),
-        );
-    }
-    out
-}
+/// The widest a column grows: a chart of one column shows one column, not a field.
+const COLUMN_MAX_W: f32 = 64.0;
 
 /// Columns side by side on one scale, `height` tall, stacked when a group has several parts.
 /// Under them the span from the first label to the last; each one's own is in its tooltip.
 pub fn columns<S: 'static>(cx: &Cx, key: &str, groups: &[Group], height: f32, none: &str) -> El<S> {
-    plot_columns(cx, key, groups, height, none, false)
+    columns_noted(cx, key, groups, height, none, "")
 }
 
-/// [`columns`] with each column's own label under it, for a few named bins.
-pub fn columns_labelled<S: 'static>(
+/// [`columns`] with `note` (what one column stands for) after the labels under the plot, on the
+/// same line.
+pub fn columns_noted<S: 'static>(
     cx: &Cx,
     key: &str,
     groups: &[Group],
     height: f32,
     none: &str,
-) -> El<S> {
-    plot_columns(cx, key, groups, height, none, true)
-}
-
-/// The widest a column grows: a chart of one column shows one column, not a field.
-const COLUMN_MAX_W: f32 = 64.0;
-
-fn plot_columns<S: 'static>(
-    cx: &Cx,
-    key: &str,
-    groups: &[Group],
-    height: f32,
-    none: &str,
-    each: bool,
+    note: &str,
 ) -> El<S> {
     if nothing(groups) {
         return empty(cx, key, none);
@@ -285,7 +195,6 @@ fn plot_columns<S: 'static>(
         .h(height)
         .gap(COLUMN_GAP)
         .align(Align::Stretch);
-    let mut names = row().w_full().gap(COLUMN_GAP);
     for (i, g) in groups.iter().enumerate() {
         let mut column = col()
             .key(format!("{key}-{i}"))
@@ -310,37 +219,24 @@ fn plot_columns<S: 'static>(
             );
         }
         plot = plot.child(column);
-        names = names.child(
-            role::caption(t, g.label.clone())
-                .color(t.colors.text_muted)
-                .max_lines(1)
-                .w(0.0)
-                .grow(1.0)
-                .max_w(COLUMN_MAX_W),
-        );
     }
-    if each {
-        return col()
-            .key(key)
-            .w_full()
-            .gap(space::XS)
-            .child(plot)
-            .child(names);
-    }
-    axis(cx, key, plot, groups)
+    axis(cx, key, plot, groups, note)
 }
 
 /// `plot` over the first and last labels of `groups`.
-fn axis<S: 'static>(cx: &Cx, key: &str, plot: El<S>, groups: &[Group]) -> El<S> {
+fn axis<S: 'static>(cx: &Cx, key: &str, plot: El<S>, groups: &[Group], note: &str) -> El<S> {
     let t = cx.theme();
     let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
         return plot;
     };
-    let span = if groups.len() > 1 {
+    let mut span = if groups.len() > 1 {
         format!("{} to {}", first.label, last.label)
     } else {
         first.tip()
     };
+    if !note.is_empty() {
+        span = format!("{span}, {note}");
+    }
     let ends = role::caption(t, span).color(t.colors.text_muted);
     col()
         .key(key)
@@ -348,59 +244,6 @@ fn axis<S: 'static>(cx: &Cx, key: &str, plot: El<S>, groups: &[Group]) -> El<S> 
         .gap(space::XS)
         .child(plot)
         .child(ends)
-}
-
-/// A line through each group's total, `height` tall, on the same scale as [`columns`] (zero at
-/// the bottom). One group is a column.
-pub fn line<S: 'static>(
-    cx: &Cx,
-    key: &str,
-    groups: &[Group],
-    ink: Color,
-    height: f32,
-    none: &str,
-) -> El<S> {
-    if groups.len() < 2 {
-        return columns(cx, key, groups, height, none);
-    }
-    if nothing(groups) {
-        return empty(cx, key, none);
-    }
-    const W: f32 = 1000.0;
-    const H: f32 = 100.0;
-    let max = groups.iter().map(Group::total).max().unwrap_or(1).max(1) as f32;
-    let last = (groups.len() - 1) as f32;
-    let at = |i: usize, g: &Group| Point::new(i as f32 / last * W, H - g.total() as f32 / max * H);
-    let mut shape = Path::new();
-    for (i, g) in groups.iter().enumerate() {
-        let p = at(i, g);
-        if i == 0 {
-            shape.move_to(p);
-        } else {
-            shape.line_to(p);
-        }
-    }
-    let view = Rect::new(0.0, 0.0, W, H);
-    let layer = path(shape)
-        .view_box_stretched(view)
-        .path_stroke(ink, 1.5)
-        .absolute()
-        .left(0.0)
-        .top(0.0)
-        .w_full()
-        .h_full();
-    let mut hover = row().absolute().left(0.0).top(0.0).w_full().h_full();
-    for (i, g) in groups.iter().enumerate() {
-        hover = hover.child(
-            el().key(format!("{key}-{i}"))
-                .w(0.0)
-                .grow(1.0)
-                .h_full()
-                .tooltip(g.tip()),
-        );
-    }
-    let plot = el().w_full().h(height).child(layer).child(hover);
-    axis(cx, key, plot, groups)
 }
 
 #[cfg(test)]
@@ -468,27 +311,9 @@ mod tests {
     }
 
     #[test]
-    fn the_values_column_holds_the_widest_value_whole() {
-        let t = weft::Theme::dark();
+    fn a_count_is_said_in_thousands() {
         let ink = Color::rgba8(0, 0, 0, 255);
-        let groups = [
-            Group::one("a", 7, ink),
-            Group::one("b", 48, ink),
-            Group::one("c", 12_345, ink),
-        ];
-        assert_eq!(groups[2].say(12_345), "12,345");
-        let w = value_w(&t, &groups);
-        for g in &groups {
-            assert!(
-                w >= ui::data_w(role::data_size(&t), &g.say(g.total())),
-                "{}",
-                g.label
-            );
-        }
-        assert!(
-            w > value_w(&t, &groups[..2]),
-            "the widest value sets the column"
-        );
+        assert_eq!(Group::one("c", 12_345, ink).say(12_345), "12,345");
     }
 
     mod geometry {

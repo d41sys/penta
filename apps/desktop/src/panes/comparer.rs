@@ -9,7 +9,7 @@ use proxy::{
     ByteDiffResult, DiffLine, DiffMasks, DiffOp, DiffResult, WordDiffResult, compute_byte_diff,
     compute_text_diff_masked, compute_word_diff_masked,
 };
-use weft::kit::{Banner, MenuOption, Tone};
+use weft::kit::{MenuOption, Tone};
 use weft::{
     Act, Align, Builtin, Color, Cursor, Cx, El, Family, Role, Shortcuts, Span, col, el, rich, row,
     span, text,
@@ -18,7 +18,7 @@ use weft::{
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::{Message, Part};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space};
 
 const DEFAULT_LEFT: &str =
     "HTTP/1.1 200 OK\nX-Role: user_a\n{\"invoice_id\": 101, \"owner\": \"alice\"}";
@@ -29,7 +29,7 @@ const MAX_LISTED_BYTE_RANGES: usize = 200;
 const MAX_RENDERED_DIFF_LINES: usize = 500;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// The item list beside the diff (wide) or over it (compact), px.
-const LIST_W: f32 = 360.0;
+const LIST_W: f32 = 420.0;
 /// The result beside the list needs this much for its strip and legend; a narrower pane puts
 /// the list over it.
 const RESULT_MIN_W: f32 = 480.0;
@@ -790,10 +790,14 @@ fn refresh_recent_traffic(app: &mut App) {
                         let short_path: String = rec.path.chars().take(36).collect();
                         RecentTraffic {
                             id: rec.id,
-                            label: format!(
-                                "#{} {} {} ({})",
-                                rec.id, rec.method, short_path, rec.status_code
-                            ),
+                            label: if rec.status_code == 0 {
+                                format!("#{} {} {short_path} (no response)", rec.id, rec.method)
+                            } else {
+                                format!(
+                                    "#{} {} {short_path} ({})",
+                                    rec.id, rec.method, rec.status_code
+                                )
+                            },
                         }
                     })
                     .collect();
@@ -929,15 +933,108 @@ pub fn subtabs(_app: &App) -> Vec<ui::SubTab> {
 /// The header's sub-tab at `index` was chosen.
 pub fn select_section(_app: &mut App, _index: usize) {}
 
-/// The island header's actions (`panes::header_actions`): the diff runs as items change, so
-/// there is nothing to start.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: what the diff compares by, Add, Masks, Swap, Remove and More.
+/// The diff runs as items change, so there is nothing to start.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tk = Tokens::of(cx.theme());
+    let c = &app.comparer;
+    let size = Size::of(app.pane_width(cx, Pane::Comparer));
+    let adding = c.adding;
+    let add = ui::chrome_button("comparer-add", "Add an item", Builtin::Plus)
+        .selected(adding)
+        .on_press(move |s: &mut App, _| {
+            s.comparer.adding = !adding;
+            s.comparer.open = None;
+        })
+        .build(cx)
+        .tooltip("Add an item")
+        .children(adding.then(|| add_panel(app, cx)));
+    let mut bar = ui::header_tools("comparer-toolbar");
+    if !c.items.is_empty() {
+        let mode_idx = match c.mode {
+            DiffMode::Words => 0,
+            DiffMode::Lines => 1,
+            DiffMode::Bytes => 2,
+        };
+        let mode = ui::segmented("comparer-mode", "Compare by", MODES)
+            .chrome()
+            .selected(Some(mode_idx))
+            .on_select(|s: &mut App, _, i| {
+                set_mode(
+                    s,
+                    match i {
+                        0 => DiffMode::Words,
+                        2 => DiffMode::Bytes,
+                        _ => DiffMode::Lines,
+                    },
+                );
+            })
+            .fold(size, c.open == Some(Open::Mode), |s: &mut App, open| {
+                s.comparer.open = open.then_some(Open::Mode);
+            })
+            .build(cx);
+        let mode_w = if size == Size::Compact {
+            button_w(&tk, MODES[mode_idx], true)
+        } else {
+            segments_w(&tk, &MODES)
+        };
+        bar = bar.control(mode, mode_w);
+    }
+    bar = bar.control(add, tk.control_h);
+    // Bytes has its own hex layout; the masks are for the text modes.
+    if c.mode != DiffMode::Bytes && !c.items.is_empty() {
+        let open = c.open == Some(Open::Masks);
+        let masks = ui::chrome_button(MASKS_KEY, "Masks", Builtin::Sliders)
+            .selected(open || c.masks_count() > 0)
+            .expanded(open)
+            .on_press(move |s: &mut App, _| s.comparer.open = (!open).then_some(Open::Masks))
+            .build(cx)
+            .tooltip("Masks: what to ignore on both sides")
+            .children(open.then(|| masks_panel(app, cx)));
+        bar = bar.control(masks, tk.control_h);
+    }
+    if c.items.is_empty() {
+        return bar.more(
+            MenuOption::new("Refresh recent traffic")
+                .icon(Builtin::Refresh)
+                .on_press(|s: &mut App, _| refresh_recent_traffic(s)),
+        );
+    }
+    bar.tool(
+        "comparer-swap",
+        "Swap A and B",
+        Builtin::ArrowUpDown,
+        c.a.is_none() && c.b.is_none(),
+        |s: &mut App, _| s.comparer.swap(),
+    )
+    .tool(
+        "comparer-remove",
+        "Remove item",
+        Builtin::Trash,
+        c.selected.is_none(),
+        |s: &mut App, _| remove_selected(s),
+    )
+    .more(
+        MenuOption::new("Ignore whitespace")
+            .checked(c.ignore_whitespace)
+            .disabled(c.mode == DiffMode::Bytes)
+            .on_press(|s: &mut App, _| toggle_ignore_whitespace(s)),
+    )
+    .more(
+        MenuOption::new("Refresh recent traffic")
+            .icon(Builtin::Refresh)
+            .on_press(|s: &mut App, _| refresh_recent_traffic(s)),
+    )
+    .more(
+        MenuOption::new("Clear all items")
+            .icon(Builtin::Trash)
+            .disabled(c.items.is_empty())
+            .on_press(|s: &mut App, _| s.comparer.clear()),
+    )
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Comparer);
-    let size = Size::of(width);
     let c = &app.comparer;
 
     let body = if c.items.is_empty() && !c.loading_exchange {
@@ -956,7 +1053,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
             "comparer-split",
             "Resize item list",
             &c.split,
-            (width, app.below_toolbar(cx, Pane::Comparer)),
+            app.body_box(cx, Pane::Comparer),
         );
         let split = if width < LIST_W + RESULT_MIN_W {
             split
@@ -994,104 +1091,7 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
                     go_hunk(s, a, false);
                 }),
         )
-        .child(toolbar(app, width, size, cx))
         .child(body)
-}
-
-fn toolbar(app: &App, width: f32, size: Size, cx: &Cx) -> El<App> {
-    let tk = Tokens::of(cx.theme());
-    let c = &app.comparer;
-
-    let mode_idx = match c.mode {
-        DiffMode::Words => 0,
-        DiffMode::Lines => 1,
-        DiffMode::Bytes => 2,
-    };
-    let mode_seg = ui::segmented("comparer-mode", "Compare by", MODES)
-        .selected(Some(mode_idx))
-        .on_select(|s: &mut App, _, i| {
-            set_mode(
-                s,
-                match i {
-                    0 => DiffMode::Words,
-                    2 => DiffMode::Bytes,
-                    _ => DiffMode::Lines,
-                },
-            );
-        })
-        .fold(size, c.open == Some(Open::Mode), |s: &mut App, open| {
-            s.comparer.open = open.then_some(Open::Mode);
-        })
-        .build(cx);
-    let mode_w = if size == Size::Compact {
-        button_w(&tk, MODES[mode_idx], true)
-    } else {
-        segments_w(&tk, &MODES)
-    };
-
-    let adding = c.adding;
-    let add_btn = ui::button(cx, "comparer-add", "Add", Kind::Quiet)
-        .icon(Builtin::Plus)
-        .on_press(move |s: &mut App, _| {
-            s.comparer.adding = !adding;
-            s.comparer.open = None;
-        })
-        .build(cx)
-        .children(adding.then(|| add_panel(app, cx)));
-
-    let can_swap = c.a.is_some() || c.b.is_some();
-    let swap_btn = ui::button(cx, "comparer-swap", "Swap A and B", Kind::Ghost)
-        .disabled(!can_swap)
-        .on_press(|s: &mut App, _| s.comparer.swap())
-        .build(cx);
-
-    let remove_btn = ui::icon_button(cx, "comparer-remove", "Remove item", Builtin::Trash)
-        .disabled(c.selected.is_none())
-        .on_press(|s: &mut App, _| remove_selected(s))
-        .build(cx)
-        .tooltip("Remove item");
-
-    let mut bar = ui::toolbar("comparer-toolbar", width);
-    // Bytes has its own hex layout; the masks are for the text modes.
-    if c.mode != DiffMode::Bytes {
-        let masks_open = c.open == Some(Open::Masks);
-        bar = bar.filter(
-            cx,
-            MASKS_KEY,
-            c.masks_count(),
-            |s, on| s.comparer.open = on.then_some(Open::Masks),
-            masks_open.then(|| masks_panel(app, cx)),
-        );
-    }
-    bar.start(Item::new(mode_seg, mode_w))
-        .start(Item::new(add_btn, button_w(&tk, "Add", true)))
-        .start(
-            Item::new(swap_btn, button_w(&tk, "Swap A and B", false)).fold(
-                1,
-                MenuOption::new("Swap A and B")
-                    .disabled(!can_swap)
-                    .on_press(|s: &mut App, _| s.comparer.swap()),
-            ),
-        )
-        .end(Item::new(remove_btn, tk.control_h))
-        .more(
-            MenuOption::new("Ignore whitespace")
-                .checked(c.ignore_whitespace)
-                .disabled(c.mode == DiffMode::Bytes)
-                .on_press(|s: &mut App, _| toggle_ignore_whitespace(s)),
-        )
-        .more(
-            MenuOption::new("Refresh recent traffic")
-                .icon(Builtin::Refresh)
-                .on_press(|s: &mut App, _| refresh_recent_traffic(s)),
-        )
-        .more(
-            MenuOption::new("Clear all items")
-                .icon(Builtin::Trash)
-                .disabled(c.items.is_empty())
-                .on_press(|s: &mut App, _| s.comparer.clear()),
-        )
-        .build(app, cx)
 }
 
 /// The masks: one regular expression per line; what they match is the same on both sides.
@@ -1113,11 +1113,7 @@ fn masks_panel(app: &App, cx: &Cx) -> El<App> {
                 .build(cx),
         ));
     if let Some(e) = &c.masks_error {
-        panel = panel.child(
-            ui::text::label(t, e.clone())
-                .key("comparer-masks-error")
-                .color(t.colors.danger),
-        );
+        panel = panel.child(form::error(t, "comparer-masks-error", e).w_full());
     }
     panel
         .on_reset(!c.masks_text.is_empty(), |s: &mut App, _| {
@@ -1145,7 +1141,7 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
             .build(cx),
     );
     let add_text = row().w_full().child(el().grow(1.0)).child(
-        ui::button(cx, "comparer-add-text-save", "Add item", Kind::Primary)
+        ui::button(cx, "comparer-add-text-save", "Add text", Kind::Quiet)
             .disabled(c.draft.is_empty())
             .on_press(|s: &mut App, _| add_draft(s))
             .build(cx),
@@ -1208,7 +1204,7 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
         }
         list
     };
-    let recent = form::field(cx, "comparer-add-recent-field", "Recent exchange", recent);
+    let recent = form::field(cx, "comparer-add-recent-field", "Recent exchanges", recent);
     let file = form::field(
         cx,
         "comparer-add-file-field",
@@ -1237,7 +1233,7 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
         ),
     );
 
-    ui::popover_panel("comparer-add-panel", "comparer-add", "Add item")
+    ui::popover_panel("comparer-add-panel", "comparer-add", "Add")
         .width(ADD_PANEL_W)
         .child(paste)
         .child(add_text)
@@ -1255,14 +1251,14 @@ fn add_panel(app: &App, cx: &Cx) -> El<App> {
 fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
-    let ink = grid::Ink::under_strip(t, ui::Surface::Well);
+    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     let c = &app.comparer;
     // The first mark column holds the region's inset before its glyph.
     let cols = [
         grid::Col::text("A", ink.inset + MARK_W + ink.pad),
         grid::Col::text("B", MARK_W + 2.0 * ink.pad),
         grid::Col::num("Length", 64.0).drops(2),
-        grid::Col::text("Source", 96.0).drops(1),
+        grid::Col::text("Source", 120.0).drops(1),
         grid::Col::fill("Data", 96.0),
     ];
     let table = grid::Table::new(&ink, &cols).fit((width - 2.0 * tk.inset).max(0.0));
@@ -1327,13 +1323,13 @@ fn inputs_part(app: &App, cx: &Cx, width: f32) -> El<App> {
 
     ui::part("comparer-inputs")
         .bar(table.strip(t, "comparer-inputs-strip"))
-        .well(table.body(
+        .body([table.body(
             cx,
             "comparer-items",
             "comparer-items-scroll",
             rows,
             Some(ui::count_label(c.items.len(), "item", "items")),
-        ))
+        )])
         .build(t)
 }
 
@@ -1489,12 +1485,15 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
         .child(legend_part(
             "-",
             t.colors.danger,
-            format!("{} removed", summary.removed),
+            format!(
+                "{} removed",
+                summary.removed.saturating_sub(summary.changed)
+            ),
         ))
         .child(legend_part(
             "+",
             t.colors.success,
-            format!("{} added", summary.added),
+            format!("{} added", summary.added.saturating_sub(summary.changed)),
         ))
         .child(legend_part(
             "~",
@@ -1539,8 +1538,10 @@ fn diff_region(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .shrink(0.0)
                 .pad_xy(tk.inset, space::SM)
                 .child(
-                    Banner::callout("comparer-notice", Tone::Warning, msg.trim().to_string())
-                        .build(cx),
+                    ui::text::label(t, msg.trim().to_string())
+                        .key("comparer-notice")
+                        .color(t.colors.warning)
+                        .max_lines(3),
                 ),
         );
     }
@@ -1854,14 +1855,15 @@ fn byte_rows(diff: &ByteDiffResult, left: &[u8], right: &[u8], width: f32, cx: &
                 .shrink(0.0)
                 .pad_xy(tk.inset, space::SM)
                 .child(
-                Banner::callout(
-                    "comparer-byte-large",
-                    Tone::Warning,
+                ui::text::label(
+                    t,
                     format!(
                         "Items larger than {MAX_HEX_VIEW_BYTES} bytes show the changed ranges only."
                     ),
                 )
-                .build(cx),
+                .key("comparer-byte-large")
+                .color(t.colors.warning)
+                .max_lines(3),
             ),
         );
     } else {
@@ -1869,7 +1871,8 @@ fn byte_rows(diff: &ByteDiffResult, left: &[u8], right: &[u8], width: f32, cx: &
         let byte_w = ui::data_w(size, "00 ");
         let fixed =
             tk.inset + space::MD + space::SM + ui::data_w(size, "00000000") + space::SM + tk.gap;
-        let room = (width / 2.0 - fixed - 1.0).max(byte_w * 4.0);
+        // Both sides also keep the trailing inset and the scroll bar clear.
+        let room = (width / 2.0 - fixed - tk.inset - 1.0).max(byte_w * 4.0);
         let per_row = match (room / byte_w) as usize {
             n if n >= 16 => 16,
             n if n >= 8 => 8,

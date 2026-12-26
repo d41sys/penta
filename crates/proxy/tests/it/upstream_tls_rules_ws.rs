@@ -4,8 +4,9 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use crate::in_folder::ProxyInFolder;
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
 use policy::ScopePolicy;
 use protect::{AccessBundle, AgentVaultBroker, SecretVault};
@@ -13,8 +14,7 @@ use proxy::replay::{RedirectMode, ReplayInput, ReplayOptions, replay_following_r
 use proxy::{
     ProxyConfig, ReplayError, ReplayRequest, RewriteAction, RewriteMatcher, RewritePhase,
     RewriteRule, RunningProxy, TLS_UNVERIFIED_TAG, WS_NOTICE_OPCODE, compute_ws_accept_key,
-    encode_ws_frame, replay_request_with_vault, set_verify_upstream_tls, start_proxy,
-    start_proxy_with_vault,
+    encode_ws_frame, replay_request_with_vault, start_proxy, start_proxy_with_vault,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -30,24 +30,22 @@ async fn proxy(
     tag: &str,
     scope: Vec<String>,
     store: &WorkspaceStore,
-) -> std::io::Result<RunningProxy> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!("penta-{tag}-{}-{nanos}", std::process::id()));
-    start_proxy(
+) -> std::io::Result<ProxyInFolder> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
         ScopePolicy::new(scope, vec![], true).for_operator(),
         store.clone(),
-        BlobStore::open(dir.join("blobs")).map_err(std::io::Error::other)?,
+        BlobStore::open(dir.path().join("blobs")).map_err(std::io::Error::other)?,
         EventBus::new(),
         tag,
     )
     .await
-    .map_err(std::io::Error::other)
+    .map_err(std::io::Error::other)?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<String> {
@@ -123,9 +121,6 @@ async fn spawn_self_signed_origin()
     Ok((addr, seen))
 }
 
-/// Serialises the tests that depend on the process-wide verification switch.
-static TLS_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// Nothing reaches the origin within a short grace period.
 async fn assert_origin_saw_nothing(seen: &mut mpsc::UnboundedReceiver<String>) {
     let got = tokio::time::timeout(Duration::from_millis(200), seen.recv()).await;
@@ -143,17 +138,14 @@ fn https_client(proxy: &RunningProxy) -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-// The only test in this binary that touches the process-wide verification switch.
 #[tokio::test]
 async fn self_signed_upstream_is_reached_and_flagged_unless_verification_is_on() -> TestResult {
-    let _switch = TLS_SWITCH.lock().await;
     let (origin, _seen) = spawn_self_signed_origin().await?;
     let store = WorkspaceStore::open_in_memory()?;
     let running = proxy("tls-unverified", vec!["localhost".to_string()], &store).await?;
     let client = https_client(&running)?;
     let url = format!("https://localhost:{}/admin", origin.port());
 
-    set_verify_upstream_tls(false);
     let resp = client.get(&url).send().await?;
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(resp.text().await?, "self-ok");
@@ -172,10 +164,8 @@ async fn self_signed_upstream_is_reached_and_flagged_unless_verification_is_on()
         note.note
     );
 
-    set_verify_upstream_tls(true);
-    let refused = client.get(&url).send().await;
-    set_verify_upstream_tls(false);
-    let refused = refused?;
+    running.update_upstream(proxy::Upstream::direct().with_strict_tls(true))?;
+    let refused = client.get(&url).send().await?;
     assert_eq!(refused.status().as_u16(), 502);
     let body = refused.text().await?;
     assert!(body.contains("upstream TLS handshake failed"), "{body}");
@@ -206,12 +196,11 @@ fn vault_for(origin: SocketAddr) -> Result<AgentVaultBroker, Box<dyn std::error:
 
 #[tokio::test]
 async fn vault_secrets_are_never_sent_over_unverified_tls() -> TestResult {
-    let _switch = TLS_SWITCH.lock().await;
     let (origin, mut seen) = spawn_self_signed_origin().await?;
     let broker = vault_for(origin)?;
     let store = WorkspaceStore::open_in_memory()?;
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let blobs = BlobStore::open(std::env::temp_dir().join(format!("penta-vault-tls-{nanos}")))?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::open(dir.path())?;
     let scope = ScopePolicy::new(vec!["localhost".to_string()], vec![], true).for_operator();
     let running = start_proxy_with_vault(
         ProxyConfig {
@@ -280,7 +269,6 @@ async fn vault_secrets_are_never_sent_over_unverified_tls() -> TestResult {
 
 #[tokio::test]
 async fn verbatim_send_to_unverified_origin_is_flagged_in_history() -> TestResult {
-    let _switch = TLS_SWITCH.lock().await;
     let (origin, _seen) = spawn_self_signed_origin().await?;
     let store = WorkspaceStore::open_in_memory()?;
     let scope = ScopePolicy::new(vec!["localhost".to_string()], vec![], true).for_operator();
@@ -563,7 +551,7 @@ async fn websocket_offer_is_stripped_frames_are_text_and_oversize_frames_leave_a
     let request = format!(
         "GET http://{server}/live HTTP/1.1\r\nHost: {server}\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Version: 13\r\nX-Penta-Tool: t\r\n\
          Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
     );
     client.write_all(request.as_bytes()).await?;
@@ -572,12 +560,13 @@ async fn websocket_offer_is_stripped_frames_are_text_and_oversize_frames_leave_a
     let upstream_head = tokio::time::timeout(WAIT, handshakes.recv())
         .await?
         .ok_or("server saw no handshake")?;
-    assert!(
-        !upstream_head
-            .to_ascii_lowercase()
-            .contains("sec-websocket-extensions"),
-        "{upstream_head}"
-    );
+    // Nor does the crawler's mark, which is for the proxy only, reach the server.
+    for absent in ["sec-websocket-extensions", "x-penta-tool"] {
+        assert!(
+            !upstream_head.to_ascii_lowercase().contains(absent),
+            "{upstream_head}"
+        );
+    }
 
     client
         .write_all(&encode_ws_frame(true, 0, 0x1, Some([1, 2, 3, 4]), b"hello"))

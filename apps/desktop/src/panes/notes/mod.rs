@@ -1,6 +1,6 @@
 //! Knowledge & playbooks pane:
-//! - Offline Security Knowledge Base (`agent::search_knowledge`) with a framework select
-//!   and detail viewer
+//! - Offline Security Knowledge Base (`agent::search_knowledge`): the entries in a rail, the
+//!   framework behind the header's filter, and a reader
 //! - Methodology Playbook Skills (`agent::list_playbook_skills` / `save_playbook_skill`)
 //!   with `SKILL.md` authoring and live Markdown preview
 //!
@@ -14,11 +14,11 @@ use agent::{
 };
 use weft::kit::{Mdx, Tone};
 use weft::md::{CodeHeader, Markdown, MdStyle, Quote, TableRules};
-use weft::{Act, Align, Builtin, Cx, El, Role, col, row, wrap_row};
+use weft::{Act, Align, Builtin, Cx, El, col, row, wrap_row};
 
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, space};
+use ui::{self, FadeScroll, Kind, Size, Tokens, space};
 
 /// Hard size cap for workspace notes and text files (4 MiB).
 pub const MAX_WORKSPACE_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -199,8 +199,11 @@ pub struct State {
     skill_mode: EditorMode,
     skill_md: Markdown<App>,
     skill_saving: bool,
+    /// The New playbook dialog is open.
+    new_open: bool,
     new_skill_id: String,
     packages: skills::Packages,
+    blocked: skills::Blocked,
 }
 
 impl Default for State {
@@ -229,8 +232,10 @@ impl Default for State {
             skill_mode: EditorMode::Split,
             skill_md,
             skill_saving: false,
+            new_open: false,
             new_skill_id: String::new(),
             packages: skills::Packages::default(),
+            blocked: skills::Blocked::default(),
         }
     }
 }
@@ -243,36 +248,6 @@ pub fn opened(app: &mut App, _act: &mut Act) {
     }
     app.notes.loaded = true;
     refresh_playbook_skills(app);
-}
-
-/// A row of a list beside an editor: the whole row chooses, the chosen one is tinted.
-pub(super) fn list_row(t: &weft::Theme, key: String, label: String, chosen: bool) -> El<App> {
-    let tk = Tokens::of(t);
-    let tint = |on| {
-        if on {
-            ui::color::selection(t)
-        } else {
-            weft::Color::TRANSPARENT
-        }
-    };
-    row()
-        .key(key)
-        .role(Role::Option)
-        .label(label)
-        .selected(chosen)
-        .focusable()
-        .focus_ring(t.colors.focus_ring)
-        .w_full()
-        .min_h(tk.row_h)
-        .pad_xy(tk.inset, space::XS)
-        .gap(space::SM)
-        .align(Align::Center)
-        .fill(tint(chosen))
-        .hover_fill(if chosen {
-            ui::color::selection(t)
-        } else {
-            ui::color::hover(t)
-        })
 }
 
 // ---- View ---------------------------------------------------------------------------------
@@ -291,107 +266,38 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-/// The island header's actions (`panes::header_actions`): the shown tab's save, and its
-/// refresh or copy where it has one.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let st = &app.notes;
-    match st.tab {
-        NotesTab::KnowledgeBase => {
-            let entry = selected_kb_entry(st);
-            let copy_text = entry.map(kb_entry_text);
-            vec![
-                ui::chrome_button("notes-kb-copy", "Copy entry", Builtin::Copy)
-                    .disabled(copy_text.is_none())
-                    .on_press(move |s: &mut App, act: &mut Act| {
-                        if let Some(text) = &copy_text {
-                            act.copy(text.clone());
-                            s.toast(Tone::Success, "Copied knowledge entry.");
-                        }
-                    })
-                    .build(cx)
-                    .tooltip("Copy entry"),
-            ]
-        }
-        NotesTab::PlaybookSkills => vec![
-            ui::chrome_button("notes-skill-save", "Save SKILL.md", Builtin::Save)
-                .disabled(
-                    st.selected_skill_id.is_none()
-                        || st.skill_saving
-                        || skills::selected_read_only(st),
-                )
-                .on_press(|s: &mut App, _| save_current_playbook_skill(s))
-                .build(cx)
-                .tooltip(if skills::selected_read_only(st) {
-                    "This skill comes from a package and is read only"
-                } else {
-                    "Save SKILL.md"
-                }),
-        ],
+/// The island header's tools: search, count and framework over the knowledge base; New,
+/// Import and Save over the playbooks.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    match app.notes.tab {
+        NotesTab::KnowledgeBase => kb_header(app, cx),
+        NotesTab::PlaybookSkills => skills_header(app, cx),
     }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let pane_w = app.pane_width(cx, Pane::Notes);
-    let size = app.pane_size(cx, Pane::Notes);
-    let (bar, body) = match app.notes.tab {
-        NotesTab::KnowledgeBase => (
-            kb_toolbar(app, cx, pane_w),
-            view_knowledge_base(app, cx, size),
-        ),
-        NotesTab::PlaybookSkills => (
-            skills_toolbar(app, cx, pane_w),
-            view_playbook_skills(app, cx, size),
-        ),
+    let body = match app.notes.tab {
+        NotesTab::KnowledgeBase => view_knowledge_base(app, cx),
+        NotesTab::PlaybookSkills => view_playbook_skills(app, cx),
     };
     col()
         .key("notes-root")
         .w_full()
         .h_full()
-        .child(bar)
         .child(body)
         .children(skills::overlays(app, cx))
 }
 
-/// A caption at a toolbar's end, cut under a tooltip when the row is short.
-fn bar_caption(t: &weft::Theme, words: String) -> Item<App> {
-    let w = ui::text_w(Tokens::of(t).text.caption.size, &words);
-    Item::new(
-        ui::text::caption(t, words.clone())
-            .tooltip(words.clone())
-            .min_w(0.0),
-        w,
-    )
-    .fold_info(0, words)
-}
-
-/// Edit, Split or Preview for the text `field` picks out of the state, folding to a menu
-/// (`menu`) in a compact pane.
-fn mode_segment(
-    app: &App,
-    cx: &Cx,
-    key: &str,
-    label: &str,
-    mode: EditorMode,
-    menu: OpenMenu,
-    field: fn(&mut State) -> &mut EditorMode,
-) -> El<App> {
+/// Edit, Split or Preview, in the strip of the part it changes.
+fn mode_segment(app: &App, cx: &Cx) -> El<App> {
     let size = app.pane_size(cx, Pane::Notes);
-    ui::segmented(key, label, EDITOR_MODE_LABELS)
-        .selected(Some(mode.index()))
-        .on_select(move |s: &mut App, _, idx| *field(&mut s.notes) = EditorMode::from_index(idx))
-        .fold(size, app.notes.open == Some(menu), move |s, o| {
-            s.notes.open = o.then_some(menu)
+    ui::segmented("notes-skill-mode", "Playbook view", EDITOR_MODE_LABELS)
+        .selected(Some(app.notes.skill_mode.index()))
+        .on_select(|s: &mut App, _, idx| s.notes.skill_mode = EditorMode::from_index(idx))
+        .fold(size, app.notes.open == Some(OpenMenu::SkillMode), |s, o| {
+            s.notes.open = o.then_some(OpenMenu::SkillMode)
         })
         .build(cx)
-}
-
-fn mode_segment_w(t: &weft::Theme) -> f32 {
-    let tk = Tokens::of(t);
-    EDITOR_MODE_LABELS
-        .iter()
-        .map(|l| ui::text_w(tk.text.label.size, l) + 2.0 * space::MD)
-        .sum::<f32>()
-        + 2.0 * space::XS
 }
 
 /// Rendered Markdown on the island, scrolling with fades.
@@ -407,26 +313,33 @@ pub(crate) fn preview_region(cx: &Cx, key: &str, md: &Markdown<App>) -> El<App> 
         .child(md.view(cx))
 }
 
-/// The box under a sub-tab's toolbar that its split fills.
-fn body_span(app: &App, cx: &Cx) -> (f32, f32) {
-    (
-        app.pane_width(cx, Pane::Notes),
-        app.below_toolbar(cx, Pane::Notes),
-    )
+/// The pane's two columns: the list of the shown tab in the rail, `detail` laid out for the
+/// box it gets.
+fn columns(
+    app: &App,
+    cx: &Cx,
+    key: &'static str,
+    rail: El<App>,
+    detail: impl FnOnce((f32, f32)) -> El<App>,
+    get: fn(&mut App) -> &mut ui::SplitState,
+) -> El<App> {
+    let split = ui::master_detail(
+        key,
+        "Resize the list and the detail",
+        &app.notes.splits.get(key),
+        app.body_box(cx, Pane::Notes),
+    );
+    let size = split.layout().second;
+    split.build(cx, rail, detail(size), get)
 }
 
-/// A list beside its detail (over it in a compact pane) filling `span`, the first side
-/// `initial` of it until the divider is dragged.
-fn body_split(
-    app: &App,
-    key: &'static str,
-    initial: f32,
-    compact: bool,
-    span: (f32, f32),
-) -> ui::Split {
-    ui::split(key, "Resize", &app.notes.splits.get(key), span)
-        .initial(initial)
-        .stack(compact)
+/// A rail: its title over its rows.
+fn rail(cx: &Cx, key: &str, title: &str, rows: Vec<ui::RailRow<App>>) -> El<App> {
+    col()
+        .w_full()
+        .h_full()
+        .child(ui::rail_head(cx, &format!("{key}-head"), title, []))
+        .child(ui::rail_list(cx, key, title, rows))
 }
 
 /// What the shown tab edits, for find and replace: its text, the key of its field and what
@@ -475,6 +388,8 @@ mod tests {
             "sub/penta.yaml",
             ".penta-vault",
             ".penta-vault.enc",
+            ".penta-writer.lock",
+            ".penta-writer.holder",
             "workspace.db",
             "workspace.db-wal",
             "workspace.db-shm",

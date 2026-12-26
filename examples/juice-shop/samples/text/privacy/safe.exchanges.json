@@ -1,0 +1,32 @@
+[
+  {
+    "method": "GET",
+    "url": "https://shop.citruscart.example/products",
+    "request_headers": [
+      [
+        "Referer",
+        "https://shop.citruscart.example/"
+      ]
+    ],
+    "response_headers": [],
+    "request_body": "",
+    "response_body": "ok",
+    "first_party_origin": "https://shop.citruscart.example",
+    "consent_granted": false
+  },
+  {
+    "method": "POST",
+    "url": "https://shop.citruscart.example/telemetry",
+    "request_headers": [
+      [
+        "Content-Type",
+        "application/json"
+      ]
+    ],
+    "response_headers": [],
+    "request_body": "{\"page\": \"products\"}",
+    "response_body": "ok",
+    "first_party_origin": "https://shop.citruscart.example",
+    "consent_granted": false
+  }
+]

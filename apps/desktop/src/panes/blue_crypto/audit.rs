@@ -2,12 +2,16 @@
 
 use super::*;
 
-const CRYPTO_TOOL_LABELS: [&str; 4] = [
+const CRYPTO_TOOL_LABELS: [&str; 5] = [
     "OAuth 2 and OIDC",
     "SAML 2.0",
     "Nonce and timing",
     "Key zeroization",
+    "Known-answer tests",
 ];
+
+/// The height of a verifier's input, over its results.
+const EDITOR_H: f32 = 260.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum CryptoTool {
@@ -16,6 +20,8 @@ pub(super) enum CryptoTool {
     SamlXml,
     NonceAndTiming,
     KeyZeroization,
+    /// The NIST and RFC vectors: they take no input.
+    Vectors,
 }
 
 impl CryptoTool {
@@ -25,6 +31,7 @@ impl CryptoTool {
             Self::SamlXml => 1,
             Self::NonceAndTiming => 2,
             Self::KeyZeroization => 3,
+            Self::Vectors => 4,
         }
     }
 
@@ -33,6 +40,7 @@ impl CryptoTool {
             1 => Self::SamlXml,
             2 => Self::NonceAndTiming,
             3 => Self::KeyZeroization,
+            4 => Self::Vectors,
             _ => Self::OAuthOidc,
         }
     }
@@ -42,7 +50,7 @@ impl CryptoTool {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) tool: CryptoTool,
-    pub(super) tool_open: bool,
+    split: ui::SplitState,
     pub(super) finding_sel: usize,
     pub(super) oauth_input: String,
     pub(super) saml_input: String,
@@ -111,6 +119,10 @@ impl Outcome {
     }
 }
 
+fn counted(findings: usize) -> String {
+    ui::count_label(findings, "finding", "findings")
+}
+
 fn compute(i: Inputs) -> Outcome {
     let sizes = [
         &i.oauth,
@@ -130,17 +142,14 @@ fn compute(i: Inputs) -> Outcome {
         CryptoTool::OAuthOidc => match serde_json::from_str::<OAuthFlowSample>(&i.oauth) {
             Ok(sample) => {
                 let findings = audit_oauth_oidc_flow(&sample);
-                let words = format!("OAuth2/OIDC audit complete: {} finding(s).", findings.len());
+                let words = format!("OAuth2/OIDC audit complete: {}.", counted(findings.len()));
                 Outcome::found(findings, Tone::Warning, words)
             }
             Err(e) => Outcome::failed(format!("Invalid OAuthFlowSample JSON: {e}")),
         },
         CryptoTool::SamlXml => match audit_saml_assertion(&i.saml) {
             Ok(findings) => {
-                let words = format!(
-                    "SAML 2.0 XML audit complete: {} finding(s).",
-                    findings.len()
-                );
+                let words = format!("SAML 2.0 XML audit complete: {}.", counted(findings.len()));
                 Outcome::found(findings, Tone::Warning, words)
             }
             Err(e) => Outcome::failed(format!("SAML audit error: {e}")),
@@ -148,12 +157,14 @@ fn compute(i: Inputs) -> Outcome {
         CryptoTool::KeyZeroization => {
             let findings = audit_key_zeroization_source(&i.zeroize);
             let words = format!(
-                "Key zeroization audit complete: {} finding(s).",
-                findings.len()
+                "Key zeroization audit complete: {}.",
+                counted(findings.len())
             );
             Outcome::found(findings, Tone::Warning, words)
         }
         CryptoTool::NonceAndTiming => compute_nonce_timing(&i),
+        // Its button runs `run_kat_vectors_action`.
+        CryptoTool::Vectors => Outcome::found(Vec::new(), Tone::Warning, String::new()),
     }
 }
 
@@ -170,9 +181,9 @@ fn compute_nonce_timing(i: &Inputs) -> Outcome {
             Ok(samples) => {
                 out.findings = detect_nonce_iv_reuse(&samples);
                 let words = format!(
-                    "Checked {} nonce sample(s): {} finding(s).",
-                    samples.len(),
-                    out.findings.len()
+                    "Checked {}: {}.",
+                    ui::count_label(samples.len(), "nonce sample", "nonce samples"),
+                    counted(out.findings.len())
                 );
                 out.toast = (
                     if out.findings.is_empty() {
@@ -326,14 +337,15 @@ fn run_kat_vectors_action(app: &mut App) {
 
 // ---- Tab 1: Crypto & Protocols (W16) ------------------------------------------------------
 
-/// What each verifier's two samples are called in the input bar's More menu.
-fn sample_labels(tool: CryptoTool) -> [&'static str; 2] {
-    match tool {
+/// What each verifier's two samples are called in the header's More menu.
+fn sample_labels(tool: CryptoTool) -> Option<[&'static str; 2]> {
+    Some(match tool {
         CryptoTool::OAuthOidc => ["Load vulnerable flow", "Load hardened flow (RFC 9700)"],
         CryptoTool::SamlXml => ["Load XSW and SHA-1 sample", "Load signed hardened sample"],
         CryptoTool::NonceAndTiming => ["Load leaky timings", "Load constant-time timings"],
         CryptoTool::KeyZeroization => ["Load unwiped key sample", "Load zeroizing guard sample"],
-    }
+        CryptoTool::Vectors => return None,
+    })
 }
 
 fn load_crypto_sample(app: &mut App, hardened: bool) {
@@ -352,55 +364,104 @@ fn load_crypto_sample(app: &mut App, hardened: bool) {
             };
         }
         CryptoTool::KeyZeroization => st.zeroize_input = sample_zeroization_source(hardened),
+        CryptoTool::Vectors => return,
     }
     run_active_crypto_tool_action(app);
 }
 
-pub(super) fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
+/// The header's tools: the run of the tool on show, and its samples under More.
+pub(super) fn header_tools(app: &App) -> ui::HeaderTools<App> {
     let st = &app.blue_crypto.audit;
-    let [vulnerable, hardened] = sample_labels(st.tool);
-
-    let tool_select = ui::select("blue-crypto-tool-select", "Verifier")
-        .options(CRYPTO_TOOL_LABELS)
-        .selected(Some(st.tool.index()))
-        .open(st.tool_open)
-        .on_open(|s: &mut App, open| s.blue_crypto.audit.tool_open = open)
-        .on_choose(|s, idx| {
-            let audit = &mut s.blue_crypto.audit;
-            audit.tool = CryptoTool::from_index(idx);
-            audit.finding_sel = 0;
-            audit.ran = false;
-            audit.error = None;
-        });
-    let bar = ui::toolbar(
-        "blue-crypto-input-bar",
-        app.blue_crypto.splits.input_w(width),
-    )
-    .start(select_item(
-        cx,
-        tool_select.max_w(220.0).build(cx),
-        &CRYPTO_TOOL_LABELS,
-        220.0,
-    ))
-    .end(run_item(
-        cx,
-        "blue-crypto-run-audit",
-        "Run",
-        run_active_crypto_tool_action,
-    ))
-    .more(MenuOption::new(vulnerable).on_press(|s: &mut App, _| load_crypto_sample(s, false)))
-    .more(MenuOption::new(hardened).on_press(|s: &mut App, _| load_crypto_sample(s, true)))
-    .build(app, cx);
-
-    let editor = match st.tool {
-        CryptoTool::OAuthOidc => CodeEditor::new(
-            "blue-crypto-oauth-input",
-            "OAuth 2 and OIDC flow JSON",
-            st.oauth_input.as_str(),
+    let tools = ui::header_tools("blue-crypto-tools");
+    let Some([vulnerable, hardened]) = sample_labels(st.tool) else {
+        return tools.primary(
+            "blue-crypto-run-kat",
+            if st.kat_report.is_some() {
+                "Run again"
+            } else {
+                "Run known-answer tests"
+            },
+            Some(Builtin::Play),
+            false,
+            |s: &mut App, _| run_kat_vectors_action(s),
+        );
+    };
+    tools
+        .more(MenuOption::new(vulnerable).on_press(|s: &mut App, _| load_crypto_sample(s, false)))
+        .more(MenuOption::new(hardened).on_press(|s: &mut App, _| load_crypto_sample(s, true)))
+        .primary(
+            "blue-crypto-run-audit",
+            "Run",
+            Some(Builtin::Play),
+            st.busy,
+            |s: &mut App, _| run_active_crypto_tool_action(s),
         )
-        .language("json")
-        .on_change(|s: &mut App, _, v| s.blue_crypto.audit.oauth_input = v),
+}
+
+/// The verifiers in a rail, the chosen one's input over its results beside it.
+pub(super) fn view_crypto_tab(app: &App, cx: &Cx) -> El<App> {
+    let st = &app.blue_crypto.audit;
+    let split = ui::master_detail(
+        "blue-crypto-audit-body",
+        "Resize tools and input",
+        &st.split,
+        app.body_box(cx, Pane::BlueCrypto),
+    );
+    let width = split.layout().second.0;
+    let rows: Vec<_> = CRYPTO_TOOL_LABELS
+        .into_iter()
+        .enumerate()
+        .map(|(idx, name)| {
+            let mut entry = ui::rail_row(format!("blue-crypto-tool-{idx}"), name)
+                .selected(st.tool.index() == idx)
+                .on_press(move |s: &mut App, _| {
+                    let audit = &mut s.blue_crypto.audit;
+                    audit.tool = CryptoTool::from_index(idx);
+                    audit.findings = Vec::new();
+                    audit.timing_report = None;
+                    audit.finding_sel = 0;
+                    audit.ran = false;
+                    audit.error = None;
+                    // A run of the tool left behind must not fill this one.
+                    audit.generation += 1;
+                    audit.busy = false;
+                });
+            if idx == CryptoTool::Vectors.index()
+                && let Some(kat) = &st.kat_report
+            {
+                let ink = if kat.all_passed {
+                    cx.theme().colors.success
+                } else {
+                    cx.theme().colors.danger
+                };
+                entry = entry.trail(
+                    ui::text::figure(cx.theme(), format!("{}/{}", kat.passed, kat.total))
+                        .color(ink),
+                );
+            }
+            entry
+        })
+        .collect();
+    let rail = ui::rail_list(cx, "blue-crypto-tools-list", "Audit tools", rows);
+    let detail = col()
+        .key("blue-crypto-audit-right")
+        .w_full()
+        .h_full()
+        .child(if st.tool == CryptoTool::Vectors {
+            vectors_report(app, cx, width)
+        } else {
+            verifier(app, cx, width)
+        });
+    split.build(cx, rail, detail, |s: &mut App| {
+        &mut s.blue_crypto.audit.split
+    })
+}
+
+/// A verifier's input, then what its last run found.
+fn verifier(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.blue_crypto.audit;
+    let editor = match st.tool {
         CryptoTool::SamlXml => CodeEditor::new(
             "blue-crypto-saml-input",
             "SAML 2.0 assertion XML",
@@ -422,75 +483,70 @@ pub(super) fn view_crypto_tab(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
         .language("rust")
         .on_change(|s: &mut App, _, v| s.blue_crypto.audit.zeroize_input = v),
+        CryptoTool::OAuthOidc | CryptoTool::Vectors => CodeEditor::new(
+            "blue-crypto-oauth-input",
+            "OAuth 2 and OIDC flow JSON",
+            st.oauth_input.as_str(),
+        )
+        .language("json")
+        .on_change(|s: &mut App, _, v| s.blue_crypto.audit.oauth_input = v),
     };
 
-    let mut options = Vec::new();
-    if st.tool == CryptoTool::NonceAndTiming {
-        options.push(option_row(
-            cx,
-            "blue-crypto-timing-baseline-row",
-            "Baseline ns",
-            ui::field(
-                cx,
-                "blue-crypto-timing-baseline",
-                "Baseline timings in ns, comma-separated",
-                st.timing_baseline_input.clone(),
-            )
-            .placeholder("Comma-separated readings")
-            .on_change(|s: &mut App, a, v| {
-                s.blue_crypto.audit.timing_baseline_input = v;
-                // Only an action reads the text: the view has nothing to redraw.
-                a.view_unchanged();
-            })
-            .build(cx),
-        ));
-        options.push(option_row(
-            cx,
-            "blue-crypto-timing-candidate-row",
-            "Candidate ns",
-            ui::field(
-                cx,
-                "blue-crypto-timing-candidate",
-                "Candidate timings in ns, comma-separated",
-                st.timing_candidate_input.clone(),
-            )
-            .placeholder("Comma-separated readings")
-            .on_change(|s: &mut App, a, v| {
-                s.blue_crypto.audit.timing_candidate_input = v;
-                // Only an action reads the text: the view has nothing to redraw.
-                a.view_unchanged();
-            })
-            .build(cx),
-        ));
-    }
-    options.push(ui::code_editor(cx, "blue-crypto-audit-editor", editor));
-    let input = region("blue-crypto-audit-left", t, bar, options);
-
-    let result = col()
-        .key("blue-crypto-audit-right")
-        .w_full()
-        .h_full()
-        .child(ui::section_header(
-            cx,
-            "blue-crypto-audit-report-head",
-            "Findings",
-            std::iter::empty::<El<App>>(),
-        ))
-        .child(crypto_report(
-            app,
-            cx,
-            app.blue_crypto.splits.result_w(width),
-        ));
-
-    tool(app, cx, "blue-crypto-audit-body", width, input, result)
-}
-
-/// The crypto verifier's result: the figures, the findings and the chosen one's account, the
-/// t-test's figures, and the known-answer tests.
-fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let ink = grid::Ink::of(cx.theme());
-    let st = &app.blue_crypto.audit;
     let mut scroll = result_scroll(cx, "blue-crypto-audit-report-scroll");
+    if st.tool == CryptoTool::NonceAndTiming {
+        scroll = scroll
+            .child(option_row(
+                cx,
+                "blue-crypto-timing-baseline-row",
+                "Baseline ns",
+                // The area asks for the whole width: the column gives it what is left.
+                col().child(
+                    ui::text_area(
+                        "blue-crypto-timing-baseline",
+                        "Baseline timings in ns, comma-separated",
+                        st.timing_baseline_input.clone(),
+                    )
+                    .height(64.0)
+                    .mono()
+                    .placeholder("Comma-separated readings")
+                    .on_change(|s: &mut App, a, v| {
+                        s.blue_crypto.audit.timing_baseline_input = v;
+                        // Only an action reads the text: the view has nothing to redraw.
+                        a.view_unchanged();
+                    })
+                    .build(cx),
+                ),
+            ))
+            .child(option_row(
+                cx,
+                "blue-crypto-timing-candidate-row",
+                "Candidate ns",
+                // The area asks for the whole width: the column gives it what is left.
+                col().child(
+                    ui::text_area(
+                        "blue-crypto-timing-candidate",
+                        "Candidate timings in ns, comma-separated",
+                        st.timing_candidate_input.clone(),
+                    )
+                    .height(64.0)
+                    .mono()
+                    .placeholder("Comma-separated readings")
+                    .on_change(|s: &mut App, a, v| {
+                        s.blue_crypto.audit.timing_candidate_input = v;
+                        // Only an action reads the text: the view has nothing to redraw.
+                        a.view_unchanged();
+                    })
+                    .build(cx),
+                ),
+            ));
+    }
+    scroll = scroll.child(
+        col()
+            .w_full()
+            .h(EDITOR_H)
+            .shrink(0.0)
+            .child(ui::code_editor(cx, "blue-crypto-audit-editor", editor)),
+    );
 
     if let Some(err) = &st.error {
         scroll = scroll.child(ui::tool::failed(
@@ -499,6 +555,18 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             err,
             |s: &mut App, _| run_active_crypto_tool_action(s),
         ));
+    }
+    if !st.ran {
+        if st.error.is_none() {
+            scroll = scroll.child(demo_empty(
+                cx,
+                "blue-crypto-audit-empty",
+                "Nothing audited yet",
+                "Paste the input above and press Run, or load a sample.",
+                |s| load_crypto_sample(s, false),
+            ));
+        }
+        return scroll;
     }
 
     let findings_tone = if st.findings.is_empty() {
@@ -520,37 +588,15 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
         let v = TimingVerdict::of(tr);
         figures.push(("Welch's t", v.value, v.tone));
     }
-    if let Some(kat) = &st.kat_report {
-        figures.push((
-            "Known-answer tests",
-            format!("{} of {} passed", kat.passed, kat.total),
-            if kat.all_passed {
-                Tone::Success
-            } else {
-                Tone::Danger
-            },
-        ));
-    }
-    if !st.ran && st.error.is_none() {
-        scroll = scroll.child(demo_empty(
-            cx,
-            "blue-crypto-audit-empty",
-            "Nothing audited yet",
-            "Paste a flow, assertion, timings or key-handling source and press Run, or load a sample.",
-            |s| load_crypto_sample(s, false),
-        ));
-    } else {
-        scroll = scroll.child(summary(cx, "blue-crypto-metrics", figures));
-    }
-
-    if st.ran && st.findings.is_empty() {
+    scroll = scroll.child(summary(cx, "blue-crypto-metrics", figures));
+    if st.findings.is_empty() {
         scroll = scroll.child(note(
             cx,
             "blue-crypto-findings-empty",
             "No findings: the input passes every check this verifier runs.",
             None,
         ));
-    } else if st.ran {
+    } else {
         let sel = st.finding_sel.min(st.findings.len() - 1);
         let lines = st
             .findings
@@ -567,7 +613,7 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
                         ),
                         grid::mono(&ink, f.cwe.as_str(), ink.body),
                         grid::words(&ink, crypto_category_label(f.category), ink.body),
-                        grid::words(&ink, f.title.as_str(), ink.body),
+                        grid::words(&ink, f.title.replace('`', ""), ink.body),
                         grid::mono(&ink, f.location.as_deref().unwrap_or(""), ink.body),
                     ],
                 )
@@ -594,8 +640,11 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             scroll = scroll.child(detail(
                 cx,
                 "blue-crypto-finding-detail",
-                &f.title,
-                &[("", &f.detail), ("Remediation", &f.remediation)],
+                &f.title.replace('`', ""),
+                &[
+                    ("", &f.detail.replace('`', "")),
+                    ("Remediation", &f.remediation.replace('`', "")),
+                ],
             ));
         }
     }
@@ -663,25 +712,14 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             ));
     }
 
-    let rerun = ui::button(
-        cx,
-        "blue-crypto-run-kat",
-        if st.kat_report.is_some() {
-            "Run again"
-        } else {
-            "Run"
-        },
-        Kind::Quiet,
-    )
-    .icon(Builtin::Refresh)
-    .on_press(|s: &mut App, _| run_kat_vectors_action(s))
-    .build(cx);
-    scroll = scroll.child(ui::section_header(
-        cx,
-        "blue-crypto-kat-head",
-        "Known-answer tests",
-        [rerun],
-    ));
+    scroll
+}
+
+/// The known-answer tests' results.
+fn vectors_report(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let ink = grid::Ink::of(cx.theme());
+    let st = &app.blue_crypto.audit;
+    let mut scroll = result_scroll(cx, "blue-crypto-audit-report-scroll");
     match &st.kat_report {
         Some(kat) => {
             let lines = kat
@@ -729,7 +767,7 @@ fn crypto_report(app: &App, cx: &Cx, width: f32) -> El<App> {
             scroll = scroll.child(note(
                 cx,
                 "blue-crypto-kat-empty",
-                "The NIST and RFC vectors have not run yet.",
+                "The NIST and RFC vectors have not run yet. Press Run known-answer tests.",
                 None,
             ));
         }

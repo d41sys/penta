@@ -519,7 +519,14 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         cmd(
             "import-har",
             "Import a W3C HAR 1.2 archive into the workspace ledger.",
+            true,
+            true,
             false,
+        ),
+        cmd(
+            "import-burp",
+            "Import a Burp Suite items XML export, or the target scope of a Burp options file.",
+            true,
             true,
             false,
         ),
@@ -560,7 +567,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         ),
         cmd(
             "storage",
-            "Purge captured traffic and garbage-collect unreferenced BLAKE3 blobs.",
+            "Purge captured traffic, garbage-collect unreferenced blobs, back up, restore and salvage the database.",
             true,
             true,
             false,
@@ -574,7 +581,7 @@ pub fn build_capability_manifest() -> CapabilityManifest {
         ),
         cmd(
             "ingest",
-            "Ingest external scanner output (nmap, nuclei, httpx, ffuf) into the ledger.",
+            "Ingest external scanner output (nmap, nuclei, httpx, ffuf, capa, floss, trivy, sarif) into the ledger.",
             true,
             true,
             false,
