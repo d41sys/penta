@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use domain::{
-    Actor, BlobStore, EventBus, EventKind, NewWsConnection, TrafficTool, WebSocketFrameRecord,
-    WorkspaceStore,
+    Actor, BlobStore, EventBus, EventKind, NewWsConnection, WebSocketFrameRecord, WorkspaceStore,
 };
 use regex::bytes::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -1047,6 +1046,8 @@ pub struct WsRelayContext {
     pub record: bool,
     /// The workspace scope includes `url`: rewrite rules marked in-scope only apply.
     pub in_scope: bool,
+    /// Opened by Penta's own browser crawl: recorded as its traffic, and no frame is held.
+    pub from_crawler: bool,
 }
 
 struct PumpState {
@@ -1077,7 +1078,7 @@ pub async fn relay_ws_connection<C, U>(
             .open_ws_connection(&NewWsConnection {
                 traffic_id: ctx.traffic_id,
                 url: ctx.url.clone(),
-                tool: TrafficTool::Proxy,
+                tool: crate::traffic_tool(ctx.from_crawler),
                 source_connection_id: None,
                 opened_ms: now_ms(),
                 request_headers_json: ctx.request_headers_json.clone(),
@@ -1245,7 +1246,8 @@ impl PumpState {
             .ctx
             .control
             .rewrite(self.direction, &original, self.ctx.in_scope);
-        let decided = if self.ctx.control.is_intercepting(self.direction) {
+        let hold = !self.ctx.from_crawler && self.ctx.control.is_intercepting(self.direction);
+        let decided = if hold {
             let candidate = rewritten.unwrap_or_else(|| original.clone());
             match self
                 .ctx

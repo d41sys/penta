@@ -438,7 +438,6 @@ fn remove_profile(profile: &Path) {
 pub struct Browser {
     running: Running,
     cdp: Cdp,
-    via_penta_proxy: bool,
 }
 
 impl std::fmt::Debug for Browser {
@@ -539,19 +538,7 @@ impl Browser {
             json!({ "behavior": "deny" }),
         )
         .await?;
-        Ok(Self {
-            running,
-            cdp,
-            via_penta_proxy: false,
-        })
-    }
-
-    /// The browser sends through Penta's proxy: tag requests so the proxy records them as
-    /// crawler traffic and never holds them for interception.
-    #[must_use]
-    pub const fn via_penta_proxy(mut self) -> Self {
-        self.via_penta_proxy = true;
-        self
+        Ok(Self { running, cdp })
     }
 
     /// Close the browser, wait for it to exit and remove its profile.
@@ -1105,14 +1092,6 @@ pub async fn browser_crawl(
     };
     for method in ["Page.enable", "Network.enable", "Runtime.enable"] {
         cdp.call(Some(&session), method, json!({})).await?;
-    }
-    if browser.via_penta_proxy {
-        cdp.call(
-            Some(&session),
-            "Network.setExtraHTTPHeaders",
-            json!({ "headers": { crate::CRAWLER_TOOL_HEADER: crate::CRAWLER_TOKEN.as_str() } }),
-        )
-        .await?;
     }
     if config.dom_hooks {
         cdp.call(

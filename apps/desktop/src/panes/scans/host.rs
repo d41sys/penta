@@ -5,7 +5,7 @@
 //! while strictly enforcing `host.scope.lock().await.for_operator()` and `host.pacer`.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -364,16 +364,7 @@ async fn collaborator_dns_zone(
         .map(|d| d.zone.clone())
 }
 
-fn client_proxy_addr(addr: SocketAddr) -> String {
-    let ip = match addr.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    SocketAddr::new(ip, addr.port()).to_string()
-}
-
-fn proxy_browser_flags(proxy_addr: &str, ca_spki_sha256: &str) -> Vec<String> {
+fn proxy_browser_flags(proxy_addr: SocketAddr, ca_spki_sha256: &str) -> Vec<String> {
     vec![
         format!("--proxy-server=http://{proxy_addr}"),
         format!("--proxy-bypass-list=<-loopback>;{POC_HOST}"),
@@ -482,12 +473,17 @@ async fn run_browser_crawl_task(
 ) -> Result<BrowserCrawlReport, String> {
     let executable =
         find_chromium().ok_or("Browser crawls need Chrome, Chromium, Edge or Brave installed.")?;
-    let (proxy_addr, spki) = {
+    // Kept until the crawl ends: the browser sends through it.
+    let (listener, spki) = {
         let guard = deps.proxy.lock().await;
         let proxy = guard
             .as_ref()
             .ok_or("Start the MITM proxy before launching a browser crawl.")?;
-        (client_proxy_addr(proxy.addr), proxy.ca_spki_sha256.clone())
+        let listener = proxy
+            .crawler_listener()
+            .await
+            .map_err(|e| format!("The proxy could not open a port for the crawl: {e}"))?;
+        (listener, proxy.ca_spki_sha256.clone())
     };
     let profile = deps
         .workspace_dir
@@ -496,11 +492,10 @@ async fn run_browser_crawl_task(
     let browser = Browser::launch(
         &executable,
         &profile,
-        &proxy_browser_flags(&proxy_addr, &spki),
+        &proxy_browser_flags(listener.addr, &spki),
     )
     .await
-    .map_err(|e| e.to_string())?
-    .via_penta_proxy();
+    .map_err(|e| e.to_string())?;
 
     let result = browser_crawl(
         &browser,
