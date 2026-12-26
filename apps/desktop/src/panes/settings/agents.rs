@@ -687,6 +687,10 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         Group::new(cx.text("settings.agents.custom_agents"), custom_rows),
         Group::new(cx.text("settings.agents.mcp_servers"), mcp_rows),
         Group::new(
+            cx.text("settings.local.title"),
+            super::local_only::rows(app, cx),
+        ),
+        Group::new(
             cx.text("settings.agents.credentials"),
             vec![workspace_page::vault_row(app, cx)],
         ),

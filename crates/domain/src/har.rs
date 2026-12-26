@@ -438,7 +438,7 @@ fn header_value(headers_json: &str, wanted: &str) -> Option<String> {
 }
 
 /// Pure-Rust UTC ISO-8601 formatter (zero external date crates needed).
-fn format_epoch_ms_iso8601(ms: i64) -> String {
+pub fn format_epoch_ms_iso8601(ms: i64) -> String {
     let clamped = ms.max(0);
     let secs = clamped / 1000;
     let millis = clamped % 1000;

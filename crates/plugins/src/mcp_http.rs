@@ -2,6 +2,7 @@
 //! SHA-256 tool pins and tool-poisoning screening, and `tools/call` of approved tools only,
 //! with nonce-framed output.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use policy::{
@@ -177,6 +178,7 @@ async fn build_pinned_client(
     cfg: &RemoteMcpServerConfig,
     policy: Option<&ScopePolicy>,
     risk: ActionRisk,
+    held: Option<&[SocketAddr]>,
 ) -> Result<(reqwest::Client, Url), McpHttpError> {
     let parsed =
         Url::parse(cfg.endpoint_url.trim()).map_err(|e| McpHttpError::InvalidUrl(e.to_string()))?;
@@ -213,12 +215,15 @@ async fn build_pinned_client(
     let addr = pinned.first().copied().ok_or_else(|| {
         McpHttpError::BlockedByPolicy(format!("DNS resolution returned no addresses for '{host}'"))
     })?;
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(host, addr)
-        .build()
-        .map_err(|e| McpHttpError::Transport(e.to_string()))?;
+        .redirect(reqwest::redirect::Policy::none());
+    let client = match held {
+        Some(held) => builder.no_proxy().resolve_to_addrs(host, held),
+        None => builder.resolve(host, addr),
+    }
+    .build()
+    .map_err(|e| McpHttpError::Transport(e.to_string()))?;
     Ok((client, parsed))
 }
 
@@ -226,8 +231,9 @@ async fn open_session(
     cfg: &RemoteMcpServerConfig,
     policy: Option<&ScopePolicy>,
     risk: ActionRisk,
+    held: Option<&[SocketAddr]>,
 ) -> Result<McpHttpSession, McpHttpError> {
-    let (client, url) = build_pinned_client(cfg, policy, risk).await?;
+    let (client, url) = build_pinned_client(cfg, policy, risk, held).await?;
     let auth = cfg.auth_header.as_deref();
     Ok(McpHttpSession::open(client, url, auth, MAX_MCP_RESPONSE_BYTES, "penta").await)
 }
@@ -269,7 +275,7 @@ async fn probe_remote_mcp_tools_inner_now(
     cfg: &RemoteMcpServerConfig,
     policy: Option<&ScopePolicy>,
 ) -> Result<RemoteMcpProbeResult, McpHttpError> {
-    let mut session = open_session(cfg, policy, ActionRisk::Passive).await?;
+    let mut session = open_session(cfg, policy, ActionRisk::Passive, None).await?;
     let listed = session.list_tools().await?;
 
     Ok(RemoteMcpProbeResult {
@@ -290,6 +296,9 @@ pub struct RemoteMcpCall<'a> {
     pub nonce: Option<&'a str>,
     /// Resolves `{{vault:...}}` handles and scrubs echoed secrets.
     pub secret_broker: Option<&'a dyn McpSecretBroker>,
+    /// The only addresses the call may dial, when what it carries was admitted to them: no
+    /// proxy is used then.
+    pub held: Option<&'a [SocketAddr]>,
 }
 
 impl std::fmt::Debug for RemoteMcpCall<'_> {
@@ -332,6 +341,7 @@ async fn call_remote_mcp_tool_now(
         arguments,
         nonce,
         secret_broker,
+        held,
     } = call;
     match policy.evaluate_action_risk(risk, tool_name) {
         PolicyDecision::Allow => {}
@@ -339,7 +349,7 @@ async fn call_remote_mcp_tool_now(
             return Err(McpHttpError::BlockedByPolicy(reason));
         }
     }
-    let mut session = open_session(cfg, Some(policy), risk).await?;
+    let mut session = open_session(cfg, Some(policy), risk, held).await?;
     let listed = session.list_tools().await?;
     let live = McpToolDescriptor::list_from(&listed.result)
         .into_iter()
@@ -434,6 +444,7 @@ mod tests {
             arguments: &arguments,
             nonce: None,
             secret_broker: None,
+            held: None,
         };
         call_remote_mcp_tool(cfg, policy, admissions, request).await
     }

@@ -4,9 +4,13 @@
 //! excluded, or one whose name says it holds secrets, is never sent. What the model suggests
 //! is text until the reviewer adds a suggestion as a finding; it never sets a triage.
 
+use domain::SentRefs;
 use std::sync::Arc;
 
-use ::agent::{AgentMessage, LlmPool, LlmPoolEntry, estimate_request_tokens, request_body};
+use ::agent::{
+    AgentMessage, LlmBackend, LlmPool, LlmPoolEntry, ModelGate, estimate_request_tokens,
+    request_body,
+};
 use domain::review::{Engine, Level, ReviewFinding, fingerprint_for};
 use protect::{AgentVaultBroker, SecretScanner};
 use serde::Deserialize;
@@ -337,6 +341,12 @@ pub(super) fn send(app: &mut App) {
     let gen_ = r.agent.gen_;
     let range = preview.lines;
     let messages = Arc::new(preview.messages);
+    let sent = SentRefs {
+        files: [preview.file.clone()].into(),
+        // The request is made of these lines of this file and nothing else.
+        complete: true,
+        ..SentRefs::default()
+    };
     app.spawn(
         async move {
             let cfg = tokio::task::spawn_blocking({
@@ -361,7 +371,9 @@ pub(super) fn send(app: &mut App) {
             .await
             .map_err(|e| e.to_string())??;
             let (entries, cfg) = cfg;
-            let pool = LlmPool::new(entries, host.llm_breakers.clone());
+            let gate = ModelGate::for_workspace(&host.store, "code review", "");
+            let pool = LlmPool::new(entries, host.llm_breakers.clone(), gate);
+            pool.put_in(sent);
             // No tools: the model can read the lines it was given and nothing else.
             pool.complete_with_telemetry(&messages, &[])
                 .await

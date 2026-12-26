@@ -20,6 +20,7 @@ use policy::{
 };
 use protect::{AgentVaultBroker, extract_vault_handles};
 use proxy::Upstream;
+use proxy::authz::roles::refused_range;
 use proxy::browser::{OfflineRenderer, RecordedPage, ScriptSource, find_chromium};
 use proxy::{
     ReplayOptions, ReplayRequest, ToolSource, redact_response_with_vault, replay_with_options,
@@ -620,6 +621,8 @@ async fn send_limited_now(
                 .resolve_and_pin_client_proxy(policy, proxy_host, proxy_port)
                 .await
                 .map_err(|e| VerifyError::PolicyDenied(e.to_string()))?;
+            // Carries proof traffic to the target in scope, nothing to a model or an MCP server.
+            #[allow(clippy::disallowed_methods)]
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .proxy(reqwest::Proxy::all(proxy)?);
@@ -902,6 +905,15 @@ async fn send_vaulted(
     via: Via<'_>,
     vault: Option<&AgentVaultBroker>,
 ) -> Result<Observation, VerifyError> {
+    let headers: HeaderList = req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    // Before the vault fills the handles in: they mark every header of a role.
+    if let Some(why) = refused_range(&req.url, &headers) {
+        return Err(VerifyError::PolicyDenied(why.to_string()));
+    }
     let via = match via {
         Via::Send(via) => via,
         Via::Recorded(store, blobs) => {
@@ -911,11 +923,6 @@ async fn send_vaulted(
     let Some(vault) = vault else {
         return send_once(policy, req, via).await;
     };
-    let headers: HeaderList = req
-        .headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
     let injected = vault
         .inject_http_request(
             "verify_poc",
@@ -1412,6 +1419,28 @@ mod tests {
                     Err(VerifyError::InvalidSpec(_))
                 ),
                 "{bad:?} must be refused"
+            );
+        }
+
+        // A part of an answer can cut a secret in two, on every route a proof takes.
+        for name in ["Range", "If-Range", "Request-Range"] {
+            let mut part = proof(body_has("ok"));
+            part.attack.headers = [
+                ("Authorization".to_string(), "Bearer aaaa.bbbb".to_string()),
+                (name.to_string(), "bytes=0-7".to_string()),
+            ]
+            .into();
+            let refused = run_proof(
+                &policy,
+                &part,
+                ProxyRoute::Direct(&Upstream::direct()),
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(&refused, Err(VerifyError::PolicyDenied(why)) if why.contains("part of the answer")),
+                "{name}: {refused:?}"
             );
         }
 

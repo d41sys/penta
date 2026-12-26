@@ -488,6 +488,21 @@ fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
         });
     }
     bar = bar.child(el().grow(1.0));
+    if app.agent.autonomous.meter.local_only {
+        bar = bar.child(
+            // An icon, so that the row of controls does not wrap when it is there.
+            ui::icon_button(
+                cx,
+                "agent-local-only",
+                cx.text("agent.data_local"),
+                Builtin::Shield,
+            )
+            .on_press(|app: &mut App, act: &mut Act| {
+                crate::panes::settings::open_section(app, act, Section::Agents);
+            })
+            .build(cx),
+        );
+    }
     if acp_chat {
         bar = bar
             .child(unavailable(

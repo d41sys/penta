@@ -27,11 +27,11 @@ use crate::App;
 use crate::panes::{Pane, notes};
 
 use custom::{CustomToolRunOutput, PendingCustomApproval};
-use mcp::load_remote_mcp_servers;
+pub(crate) use mcp::load_remote_mcp_servers;
 pub use registry::{LoadedPlugin, load_registry_plugins, resolve_penta_cli, resolve_registry_path};
 pub use registry::{find_on_path, is_binary_on_path};
 
-const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
+pub(crate) const REMOTE_MCP_KV: &str = "remote_mcp_servers_json";
 
 const HTTP_METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const CUSTOM_KINDS: [&str; 2] = ["http", "command"];

@@ -9,6 +9,7 @@ pub mod effect;
 pub mod fs_root;
 pub mod host_policy;
 pub mod identity;
+pub mod local_only;
 pub mod nonce;
 pub mod pace;
 pub mod risk;
@@ -44,6 +45,7 @@ pub use host_policy::{
     validate_username,
 };
 pub use identity::{AssessmentIdentity, validate_upstream_proxy_url};
+pub use local_only::{LocalOnlyRefusal, local_addresses, named_host};
 pub use nonce::{frame_untrusted_output, generate_run_nonce};
 pub use pace::{
     CircuitState, EgressPacer, GovernorConfig, HostHealthSnapshot, HostPaceStats, MAX_BACKOFF_MS,

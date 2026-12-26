@@ -23,7 +23,9 @@ pub use attachments::{
     AttachmentError, FindingAttachment, MAX_ALT_TEXT_CHARS, MAX_CAPTION_CHARS, MAX_MASKS,
     NewAttachment,
 };
+mod model_sends;
 mod ws_history;
+pub use model_sends::{MODEL_SENDS_KEPT, ModelSend, SendOutcome, SentRefs};
 pub use ws_history::{
     NewWsConnection, WebSocketFrameRecord, WsConnectionRecord, WsFrameAnnotation,
 };
@@ -41,7 +43,10 @@ pub use backup::{
     PurgedBackups, SalvageReport, back_up, back_up_if_due, list_backups, newest_good_backup,
     restore_backup, salvage_workspace, workspace_database,
 };
-pub use trust::{InactiveGrant, adopt_used_workspaces, trust_problem};
+pub use trust::{
+    InactiveGrant, LetThrough, LetThroughEntry, LocalOnly, adopt_used_workspaces,
+    new_workspaces_local_only, set_new_workspaces_local_only, trust_problem,
+};
 mod organizer;
 mod recording;
 pub use organizer::{
@@ -53,6 +58,19 @@ mod code_review;
 mod finding_priority;
 mod imports;
 mod issues;
+#[cfg(test)]
+mod ledger_tests;
+mod links;
+pub use links::LinkId;
+mod subjects;
+use crate::endpoint::Server;
+pub use subjects::{Declared, SubjectKind, SubjectRecord};
+use subjects::{Purge, purge_ledger};
+mod tries;
+pub use tries::{
+    Cell, Check, EndpointLedger, Evidence, EvidenceRole, NewTry, ParamLocation, ParamRef, Role,
+    TryActor, TryId, TryReason, TryRecord, Verdict,
+};
 mod retest;
 pub use retest::{
     AttackCheck, ControlCheck, FindingRetestInput, RetestTransitionOutcome, RetestVerdict,
@@ -774,6 +792,11 @@ const MIGRATIONS: &[(&str, &str)] = &[
         ws_history::MIGRATION_0034_NAME,
         ws_history::MIGRATION_0034_SQL,
     ),
+    (subjects::MIGRATION_0035_NAME, subjects::MIGRATION_0035_SQL),
+    (
+        model_sends::MIGRATION_0036_NAME,
+        model_sends::MIGRATION_0036_SQL,
+    ),
 ];
 
 const MIGRATION_LEDGER_SQL: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1005,6 +1028,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("{0}")]
+    Ledger(String),
     #[error("migration checksum mismatch for '{name}'")]
     MigrationChecksumMismatch { name: String },
     #[error("invalid retest verdict '{0}': expected one of {names}", names = RetestVerdict::names())]
@@ -1977,6 +2002,18 @@ impl WorkspaceStore {
         )?)
     }
 
+    /// The ids of the exchanges recorded after `id`, newest first.
+    pub fn traffic_ids_after(&self, id: i64) -> Result<Vec<i64>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt =
+            conn.prepare("SELECT id FROM traffic_exchanges WHERE id > ?1 ORDER BY id DESC")?;
+        let ids = stmt.query_map(params![id], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
     /// Fetch a single captured traffic exchange by primary key.
     /// Every exchange's id, newest first.
     pub fn traffic_ids(&self) -> Result<Vec<i64>, StoreError> {
@@ -1986,6 +2023,25 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare("SELECT id FROM traffic_exchanges ORDER BY id DESC")?;
         let ids = stmt.query_map([], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// The exchanges whose request or response body is the blob `hash`, newest first, at most
+    /// a few: enough to say how those bytes were sent.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on `SQLite` read failures.
+    pub fn traffic_ids_with_blob(&self, hash: &str) -> Result<Vec<i64>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id FROM traffic_exchanges
+             WHERE request_blob_hash = ?1 OR response_blob_hash = ?1
+             ORDER BY id DESC LIMIT 8",
+        )?;
+        let ids = stmt.query_map([hash], |row| row.get(0))?;
         Ok(ids.collect::<Result<_, _>>()?)
     }
 
@@ -2353,30 +2409,21 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.execute(
-            "INSERT INTO findings
-                (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                severity = excluded.severity,
-                status = excluded.status,
-                traffic_id = excluded.traffic_id,
-                summary = excluded.summary,
-                poc_script = excluded.poc_script",
-            params![
-                finding.id,
-                finding.title,
-                finding.severity,
-                finding.vuln_class,
-                finding.status,
-                finding.asset_id,
-                finding.traffic_id,
-                finding.summary,
-                finding.poc_script,
-                finding.created_at_ms,
-            ],
-        )?;
+        write_finding(&conn, finding)
+    }
+
+    /// [`WorkspaceStore::upsert_finding`] for what a person wrote: a status that changes what
+    /// stands for the finding settles the tries it was made of.
+    pub fn upsert_finding_by_hand(&self, finding: &FindingRecord) -> Result<(), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = tries::finding_stand(&tx, &finding.id)?;
+        write_finding(&tx, finding)?;
+        tries::follow_finding(&tx, &finding.id, &TryActor::Person, before)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3451,6 +3498,7 @@ impl WorkspaceStore {
         if parent_exists.is_none() {
             return Err(StoreError::FindingNotFound(rec.finding_id.clone()));
         }
+        let before = tries::finding_stand(&tx, &rec.finding_id)?;
         tx.execute(
             "INSERT INTO finding_triage (finding_id, fingerprint, poe_level, triage_status, verification_note, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -3469,6 +3517,7 @@ impl WorkspaceStore {
                 rec.updated_at_ms
             ],
         )?;
+        tries::follow_finding(&tx, &rec.finding_id, &TryActor::Person, before)?;
         tx.commit()?;
         Ok(())
     }
@@ -3507,6 +3556,7 @@ impl WorkspaceStore {
             return Ok(false);
         }
 
+        let before = tries::finding_stand(&tx, id)?;
         let now_ms = current_epoch_ms();
         let updated = tx.execute(
             "UPDATE finding_triage
@@ -3533,6 +3583,7 @@ impl WorkspaceStore {
             )?;
         }
 
+        tries::follow_finding(&tx, id, &TryActor::Person, before)?;
         tx.commit()?;
         Ok(true)
     }
@@ -4312,7 +4363,12 @@ impl WorkspaceStore {
         host: &str,
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, true, |tx| {
+        let named = ["http", "https"]
+            .iter()
+            .filter_map(|scheme| Server::of_stored(scheme, host))
+            .collect();
+        self.delete_traffic_matching(blobs, Some(Purge::Matching(named)), |tx| {
+            check_purged_host(tx, host)?;
             tx.execute(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id)
                  SELECT id FROM traffic_exchanges WHERE host = ?1",
@@ -4330,7 +4386,12 @@ impl WorkspaceStore {
         schemes: &[&str],
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, true, |tx| {
+        let named = schemes
+            .iter()
+            .filter_map(|scheme| Server::of_stored(scheme, host))
+            .collect();
+        self.delete_traffic_matching(blobs, Some(Purge::Matching(named)), |tx| {
+            check_purged_host(tx, host)?;
             let mut insert = tx.prepare(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id)
                  SELECT id FROM traffic_exchanges WHERE host = ?1 AND COALESCE(scheme, '') = ?2",
@@ -4347,7 +4408,7 @@ impl WorkspaceStore {
         &self,
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, true, |tx| {
+        self.delete_traffic_matching(blobs, Some(Purge::All), |tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO temp.doomed_traffic (id) SELECT id FROM traffic_exchanges",
                 [],
@@ -4368,7 +4429,7 @@ impl WorkspaceStore {
         ids: &[i64],
         blobs: &crate::blobs::BlobStore,
     ) -> Result<DeletedTraffic, StoreError> {
-        self.delete_traffic_matching(blobs, false, |tx| {
+        self.delete_traffic_matching(blobs, None, |tx| {
             let mut insert =
                 tx.prepare("INSERT OR IGNORE INTO temp.doomed_traffic (id) VALUES (?1)")?;
             for id in ids {
@@ -4379,15 +4440,17 @@ impl WorkspaceStore {
     }
 
     /// [`WorkspaceStore::delete_traffic`] of the exchanges `choose` puts in
-    /// `temp.doomed_traffic`. A `purge` replaces the older backups once the rows are gone,
-    /// whether or not their bodies then can be removed.
+    /// `temp.doomed_traffic`. A `purge` also takes what the ledger of subjects and tries holds
+    /// of them, and replaces the older backups once the rows are gone, whether or not their
+    /// bodies then can be removed.
     fn delete_traffic_matching(
         &self,
         blobs: &crate::blobs::BlobStore,
-        purge: bool,
+        purge: Option<Purge>,
         choose: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
     ) -> Result<DeletedTraffic, StoreError> {
-        let (deleted, kept) = {
+        let purged = purge.is_some();
+        let (deleted, kept, forgotten) = {
             let mut conn = self
                 .conn
                 .lock()
@@ -4431,15 +4494,19 @@ impl WorkspaceStore {
                 "DELETE FROM traffic_fts WHERE traffic_id IN (SELECT id FROM temp.doomed_traffic)",
                 [],
             )?;
+            let forgotten = match purge {
+                Some(purge) => purge_ledger(&tx, purge)?,
+                None => 0,
+            };
             let deleted = tx.execute(
                 "DELETE FROM traffic_exchanges WHERE id IN (SELECT id FROM temp.doomed_traffic)",
                 [],
             )?;
             tx.execute("DELETE FROM temp.doomed_traffic", [])?;
             tx.commit()?;
-            (deleted, kept)
+            (deleted, kept, forgotten)
         };
-        if purge && deleted > 0 {
+        if purged && deleted + forgotten > 0 {
             self.purged();
         }
         let removed = self.finish_blob_removals(blobs)?;
@@ -6037,6 +6104,54 @@ fn map_binary_triage_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBina
 /// judged since. Only the gate writes the status `dismissed`.
 const DISMISSED_BY_GATE: &str =
     "(f.status = 'dismissed' AND f.lane = 'refuted' AND ft.triage_status = 'pending')";
+
+fn write_finding(conn: &Connection, finding: &FindingRecord) -> Result<(), StoreError> {
+    conn.execute(
+            "INSERT INTO findings
+                (id, title, severity, vuln_class, status, asset_id, traffic_id, summary, poc_script, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                severity = excluded.severity,
+                status = excluded.status,
+                traffic_id = excluded.traffic_id,
+                summary = excluded.summary,
+                poc_script = excluded.poc_script",
+            params![
+                finding.id,
+                finding.title,
+                finding.severity,
+                finding.vuln_class,
+                finding.status,
+                finding.asset_id,
+                finding.traffic_id,
+                finding.summary,
+                finding.poc_script,
+                finding.created_at_ms,
+            ],
+        )?;
+    Ok(())
+}
+
+/// Refuse an IPv6 address without its brackets that no exchange is recorded under: it names no
+/// server, and a purge of it would seem done.
+fn check_purged_host(conn: &Connection, host: &str) -> Result<(), StoreError> {
+    if host.starts_with('[') || host.matches(':').count() < 2 {
+        return Ok(());
+    }
+    let recorded: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM traffic_exchanges WHERE host = ?1)",
+        params![host],
+        |row| row.get(0),
+    )?;
+    if recorded {
+        return Ok(());
+    }
+    Err(StoreError::InvalidInput(format!(
+        "nothing is recorded under `{host}`: write an IPv6 address in brackets, with the port \
+         after them, such as `[::1]:8080`"
+    )))
+}
 
 fn is_dismissed_by_gate(conn: &Connection, finding_id: &str) -> Result<bool, StoreError> {
     Ok(conn.query_row(

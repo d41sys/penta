@@ -187,9 +187,11 @@ struct Env {
 impl Env {
     fn new(addr: SocketAddr, name: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("penta-visible-{name}-{}", std::process::id()));
+        let store = WorkspaceStore::open_in_memory()?;
+        super::bind_vault_roles(&store, &addr.to_string())?;
         Ok(Self {
             policy: ScopePolicy::new(vec![addr.to_string()], vec![], true),
-            store: WorkspaceStore::open_in_memory()?,
+            store,
             blobs: BlobStore::open(dir.join("blobs"))?,
             bus: EventBus::new(),
             vault: AgentVaultBroker::ephemeral(),
@@ -361,17 +363,12 @@ async fn history_keeps_an_ordinary_session_cookie_that_the_model_never_sees() ->
     const COOKIE: &str = "sid=ordinary9Qm2Lx7";
     let (addr, wire) = server(COOKIE, format!("your cookie is {COOKIE}")).await?;
     let env = Env::new(addr, "retain")?;
-    env.vault.set_role_credential(
-        AuthRole::UserA,
-        "Authorization",
-        &format!("Bearer {ROLE_TOKEN}"),
-    )?;
 
     let url = format!("http://{addr}/me");
     let backend = Recorder::new(vec![call(
         "http",
         "http_request",
-        json!({ "url": url, "role": "user_a", "headers": { "Cookie": COOKIE } }),
+        json!({ "url": url, "headers": { "Cookie": COOKIE } }),
     )]);
     env.run(&backend, "Check the session").await?;
     assert!(!backend.result_of("http")?.contains("ordinary9Qm2Lx7"));
@@ -385,16 +382,8 @@ async fn history_keeps_an_ordinary_session_cookie_that_the_model_never_sees() ->
         env.body_of(record.response_blob_hash.as_deref())?
             .contains(COOKIE)
     );
-    // The role's token is a handle in the row, not the token.
-    let handle = env
-        .vault
-        .role_header(AuthRole::UserA)
-        .map(|(_, handle)| handle);
-    assert_eq!(request.get("authorization"), handle.as_deref());
-
     // Sending the retained request again, as Repeater does, carries the same session.
-    let mut headers = request;
-    headers.remove("authorization");
+    let headers = request;
     replay_with_options(
         &ReplayRequest {
             method: record.method,
@@ -950,31 +939,36 @@ async fn an_earlier_conversation_is_scrubbed_before_the_model_reads_it_again() -
     Ok(())
 }
 
-/// A proof whose attack sends the `user_a` credential.
-fn role_proof(env: &Env, addr: SocketAddr) -> Result<agent::PocProof, Box<dyn std::error::Error>> {
+/// A proof whose attack sends the `user_a` credential, and the vault of a call that named it.
+fn role_proof(
+    env: &Env,
+    addr: SocketAddr,
+) -> Result<(agent::PocProof, AgentVaultBroker), Box<dyn std::error::Error>> {
     env.vault.set_role_credential(
         AuthRole::UserA,
         "Authorization",
         &format!("Bearer {ROLE_TOKEN}"),
     )?;
     let (name, handle) = env.vault.role_header(AuthRole::UserA).ok_or("no role")?;
-    Ok(serde_json::from_value(json!({
+    let named = env.vault.granting(&[&handle]);
+    let proof = serde_json::from_value(json!({
         "attack": { "method": "GET", "url": format!("http://{addr}/p"), "headers": { name: handle } },
         "control": { "method": "GET", "url": format!("http://{addr}/p?control=1") },
         "oracle": { "type": "body_regex", "pattern": "echoed" }
-    }))?)
+    }))?;
+    Ok((proof, named))
 }
 
 #[tokio::test]
 async fn a_proof_keeps_no_echo_of_the_credential_it_sent() -> TestResult {
     let (addr, wire) = server("a=b", format!("echoed {ROLE_TOKEN}")).await?;
     let env = Env::new(addr, "echo")?;
-    let proof = role_proof(&env, addr)?;
+    let (proof, named) = role_proof(&env, addr)?;
     let report = agent::run_proof(
         &env.policy,
         &proof,
         ProxyRoute::Direct(&Upstream::direct()),
-        Some(&env.vault),
+        Some(&named),
         None,
     )
     .await?;
@@ -993,7 +987,7 @@ async fn a_proof_is_not_judged_on_a_response_that_had_to_be_withheld() -> TestRe
     // Claims gzip and is not: nobody can search it for the credential.
     let (addr, _wire) = server("a=b\r\nContent-Encoding: gzip", "echoed".into()).await?;
     let env = Env::new(addr, "withheld")?;
-    let proof = role_proof(&env, addr)?;
+    let (proof, named) = role_proof(&env, addr)?;
     let listener = ProxyRoute::Listener {
         url: "http://127.0.0.1:9",
         store: &env.store,
@@ -1001,7 +995,7 @@ async fn a_proof_is_not_judged_on_a_response_that_had_to_be_withheld() -> TestRe
     };
     let direct = Upstream::direct();
     for route in [ProxyRoute::Direct(&direct), listener] {
-        let outcome = agent::run_proof(&env.policy, &proof, route, Some(&env.vault), None).await;
+        let outcome = agent::run_proof(&env.policy, &proof, route, Some(&named), None).await;
         let Err(error) = outcome else {
             return Err(format!("{route:?} judged a withheld body").into());
         };
@@ -1262,5 +1256,104 @@ async fn an_agent_finds_what_earlier_runs_left_and_not_its_own_words() -> TestRe
     );
     let guess = backend.result_of("guess")?;
     assert!(guess.contains("Nothing from earlier runs"), "{guess}");
+    Ok(())
+}
+
+/// The built-in agent masks what `penta mcp serve` masks: a saved identity's header of any
+/// name, and a session id seen only in a body of History.
+#[tokio::test]
+async fn the_agent_masks_what_the_workspace_knows_from_identities_and_bodies() -> TestResult {
+    const TENANT: &str = "T9pq2Lm8xW4zKc";
+    const SEEN: &str = "k3Jd8sQw1Zp6Rt9v";
+    let (addr, _) = server("theme=dark", format!("tenant {TENANT} earlier {SEEN}")).await?;
+    let env = Env::new(addr, "known")?;
+    env.store.set_kv(
+        domain::AUTHZ_SETTINGS_KEY,
+        &json!({ "config": { "identities": [
+            { "name": "carol", "headers": { "X-Tenant": TENANT } }
+        ] } })
+        .to_string(),
+        1,
+    )?;
+    let pin = domain::blobs::pin();
+    env.store.record_traffic(&TrafficRecord {
+        request_body_missing: false,
+        id: 0,
+        timestamp_ms: 1,
+        method: "GET".into(),
+        host: addr.to_string(),
+        path: "/login".into(),
+        status_code: 200,
+        request_blob_hash: None,
+        response_blob_hash: Some(
+            env.blobs
+                .put(json!({ "sessionId": SEEN }).to_string().as_bytes(), &pin)?,
+        ),
+        request_headers_json: "[]".into(),
+        response_headers_json: r#"[["content-type","application/json"]]"#.into(),
+        scheme: domain::TrafficScheme::Http,
+        tool: domain::TrafficTool::Proxy,
+        http_version: String::new(),
+        state: domain::TrafficState::Complete,
+        state_reason: String::new(),
+    })?;
+    let backend = Recorder::new(vec![call(
+        "http",
+        "http_request",
+        json!({ "url": format!("http://{addr}/me") }),
+    )]);
+    env.run(&backend, "Read the page").await?;
+    let shown = backend.result_of("http")?;
+    assert!(shown.contains("tenant "), "{shown}");
+    assert!(!shown.contains(TENANT) && !shown.contains(SEEN), "{shown}");
+    Ok(())
+}
+
+/// A part of an answer can cut a secret in two, so a send with a credential asks for none.
+#[tokio::test]
+async fn the_agent_may_not_ask_for_a_part_of_an_answer_to_a_role() -> TestResult {
+    let (addr, wire) = server("theme=dark", "ok".to_string()).await?;
+    let env = Env::new(addr, "range")?;
+    env.vault.set_role_credential(
+        AuthRole::UserA,
+        "Authorization",
+        &format!("Bearer {ROLE_TOKEN}"),
+    )?;
+    let backend = Recorder::new(vec![call(
+        "http",
+        "http_request",
+        json!({ "url": format!("http://{addr}/me"), "role": "user_a",
+                "headers": { "Range": "bytes=0-7" } }),
+    )]);
+    env.run(&backend, "Read a part").await?;
+    let shown = backend.result_of("http")?;
+    assert!(shown.contains("part of the answer"), "{shown}");
+    assert!(wire.lock().map_err(|_| "poisoned")?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_claim_on_a_request_sent_as_anon_records_anonymous() -> TestResult {
+    let (addr, _wire) = server("a=b; Path=/", "ok".into()).await?;
+    let env = Env::new(addr, "anon")?;
+    let url = format!("http://{addr}/open");
+    let backend = Recorder::new(vec![
+        call(
+            "http",
+            "http_request",
+            json!({ "url": url, "role": "anon" }),
+        ),
+        call(
+            "covered",
+            "record_coverage",
+            json!({
+                "surface": "/open", "risk_area": "IDOR", "outcome": "no_issue_found",
+                "traffic_ids": [1], "evidence": "nothing came back"
+            }),
+        ),
+    ]);
+    env.run(&backend, "Try it as nobody").await?;
+    let tried = env.store.tries()?.pop().ok_or("no try")?;
+    assert_eq!(tried.role, domain::Role::Anonymous);
     Ok(())
 }

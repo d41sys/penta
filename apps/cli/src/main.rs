@@ -8,10 +8,12 @@ mod backup_cmd;
 pub mod bench_cmd;
 pub mod describe_cmd;
 pub mod doctor;
+mod local_cmd;
 pub mod openapi_cmd;
 pub mod proof_verifier;
 mod recording_notes;
 mod restore_notes;
+mod tries_cmd;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -107,6 +109,54 @@ enum Commands {
         /// Persist a hard NIST SP 800-82 passive-only safety lock in `penta.yaml`.
         #[arg(long = "passive-only", default_value_t = false)]
         passive_only: bool,
+        /// Keep this workspace's data local from the start (see `penta local-only`).
+        #[arg(long = "local-only", default_value_t = false)]
+        local_only: bool,
+    },
+    /// Keep a workspace's data from going to a model that is not on this machine or a host you
+    /// named.
+    LocalOnly {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[command(subcommand)]
+        action: Option<local_cmd::LocalOnlyAction>,
+    },
+    /// List every send of a workspace's data to a model that was attempted, and what was refused.
+    ModelLog {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// The newest rows to list: 200 when not given, every row with `--json`.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Only the refused sends.
+        #[arg(long)]
+        refused: bool,
+        /// Print the rows as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List what was tried on each endpoint seen, what came of it and why something could not
+    /// be tried.
+    Tries {
+        #[arg(long)]
+        workspace: PathBuf,
+        /// Only the endpoints of this host (`name`, `name:port` or an origin).
+        #[arg(long)]
+        host: Option<String>,
+        /// Print the listing as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Also list the rows of SQL injection tried in fixed words of a path that found
+        /// nothing. JSON always has them.
+        #[arg(long)]
+        all: bool,
+        /// Reject the link with this number: the endpoint is not a case of that route. No
+        /// import makes the link again.
+        #[arg(long, value_name = "LINK", conflicts_with = "confirm")]
+        reject: Option<i64>,
+        /// Confirm the link with this number.
+        #[arg(long, value_name = "LINK")]
+        confirm: Option<i64>,
     },
     /// Manage built-in 1-click legal practice labs (zero Docker required).
     Lab {
@@ -890,7 +940,8 @@ enum StorageCommands {
         into: PathBuf,
     },
     /// Purge captured traffic records (and FTS5 index entries) for a specific host or the entire
-    /// workspace. Older hourly and upgrade backups are deleted once a fresh one has been made
+    /// workspace. What was recorded as tried on their endpoints, and its links, go with them.
+    /// Older hourly and upgrade backups are deleted once a fresh one has been made
     /// and checked; if it cannot be, they are kept and the output names them. Databases a
     /// restore replaced are never deleted.
     Purge {
@@ -2210,6 +2261,9 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
                 None => e.to_string(),
             })?;
             let deleted_traffic = gone.deleted;
+            let sends_kept = store
+                .model_sends(1, false)
+                .is_ok_and(|rows| !rows.is_empty());
             for failure in &gone.blob_failures {
                 eprintln!("warning: stored body not removed: {failure}");
             }
@@ -2224,6 +2278,7 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
                     "kept_traffic": gone.kept.len(),
                     "bodies_kept_until_gc": gone.kept_fresh,
                     "scope": scope_label,
+                    "model_record_kept": sends_kept,
                 });
                 let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
                 println!("{text}");
@@ -2232,6 +2287,9 @@ fn execute_storage_cmd(action: StorageCommands) -> Result<(), String> {
                     "Purged {deleted_traffic} traffic record(s) (scope={scope_label}) from {}",
                     layout.root.display()
                 );
+                if sends_kept {
+                    println!("{}", domain::MODEL_SENDS_KEPT);
+                }
                 if let Some(kept) = gone.kept_summary() {
                     println!("{kept}.");
                 }
@@ -2958,6 +3016,18 @@ fn render_workspace_export(
                     LinkedReport::default()
                 }
             };
+            let report = if matches!(format, ExportFormat::Md | ExportFormat::Html) {
+                let ledger = store.ledger(None).map_err(|e| e.to_string())?;
+                report.with_untried(&ledger, |text| {
+                    if no_redact {
+                        text.to_string()
+                    } else {
+                        redactor.redact(text).0
+                    }
+                })
+            } else {
+                report
+            };
 
             if no_redact {
                 Ok((report, 0))
@@ -3083,6 +3153,12 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
         | Commands::Skill {
             action: SkillCommands::Allow { workspace, .. },
         } => Some(Existing(workspace)),
+        Commands::Tries {
+            workspace,
+            reject,
+            confirm,
+            ..
+        } => reject.or(*confirm).map(|_| Existing(workspace)),
         Commands::Mcp {
             action: McpCommands::Serve { workspace, .. },
         } => Some(Existing(workspace)),
@@ -3115,6 +3191,12 @@ fn writer_workspace(command: &Commands) -> Option<Writes<'_>> {
             | WorkflowCommands::Cbom { .. }
             | WorkflowCommands::CbomTls { .. } => None,
         },
+        Commands::LocalOnly {
+            workspace,
+            action: Some(local_cmd::LocalOnlyAction::On | local_cmd::LocalOnlyAction::Off),
+        } => Some(Existing(workspace)),
+        // Reading, or writing only the person's own record.
+        Commands::LocalOnly { .. } | Commands::ModelLog { .. } => None,
         Commands::Storage { action } => match action {
             StorageCommands::Purge { workspace, .. }
             | StorageCommands::Gc { workspace, .. }
@@ -3335,6 +3417,23 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
         Some(Writes::Existing(_)) | None => None,
     };
     let result: Result<(), String> = match cli.command {
+        Commands::Tries {
+            workspace,
+            host,
+            json: as_json,
+            all,
+            reject,
+            confirm,
+        } => {
+            let layout = WorkspaceLayout::from_root(&workspace);
+            let judged = match reject.map(|n| (n, false)).or(confirm.map(|n| (n, true))) {
+                Some((link, holds)) => tries_cmd::judge(&layout, link, holds),
+                None => Ok(()),
+            };
+            judged
+                .and_then(|()| open_reader(&layout))
+                .and_then(|store| tries_cmd::run(&store, host.as_deref(), as_json, all))
+        }
         Commands::Version => {
             println!("penta {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -3343,6 +3442,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             dir,
             scopes,
             passive_only,
+            local_only,
         } => {
             let name = dir
                 .file_name()
@@ -3355,7 +3455,10 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 passive_only,
             )
             .map_err(|e| e.to_string())?;
-            let _store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
+            if local_only {
+                store.set_local_only(true).map_err(|e| e.to_string())?;
+            }
             println!("Initialized Penta workspace at {}", layout.root.display());
             println!("  config: {}", layout.config_file.display());
             println!("  db:     {}", layout.db_file.display());
@@ -3363,8 +3466,18 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             if passive_only {
                 println!("  safety: passive_only_lock=true (NIST SP 800-82)");
             }
+            if store.local_only().on {
+                println!("  data:   kept local (penta local-only)");
+            }
             Ok(())
         }
+        Commands::LocalOnly { workspace, action } => local_cmd::run(&workspace, action),
+        Commands::ModelLog {
+            workspace,
+            limit,
+            refused,
+            json,
+        } => local_cmd::log(&workspace, limit, refused, json),
         Commands::Lab { action } => match action {
             LabCommands::List => {
                 println!("Built-in loopback practice labs (zero Docker required):");
@@ -3755,7 +3868,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let vault = AgentVaultBroker::ephemeral();
+            let vault = AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
             warn_inactive_grants(&store, &workspace);
             let policy = scope_policy(&manifest, &store)?;
             let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
@@ -3796,6 +3909,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                         limits_override: None,
                     },
                     api_key,
+                    agent::ModelGate::for_workspace(&store, "agent", cfg.session_id.clone()),
                 );
                 run_autonomous_loop_with_options(&backend, &cfg, &objective, &ctx, &options)
                     .await
@@ -3982,7 +4096,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
-                let vault = AgentVaultBroker::ephemeral();
+                let vault =
+                    AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
                 let policy = scope_policy(&manifest, &store)?;
                 let prior_state = if let Some(ref run_id) = resume {
                     let prior = load_workflow_checkpoint(&store, run_id)
@@ -4589,9 +4704,16 @@ async fn serve_mcp_stream<R: BufRead + Send + 'static, W: Write>(
                         continue;
                     }
                     match serde_json::from_str::<JsonRpcRequest>(line) {
-                        Ok(req) => {
-                            handle_mcp_server_request_with_ctx(&req, re.as_deref_mut(), ctx).await
-                        }
+                        Ok(req) => match agent::ModelGate::outside_agent_refused(ctx.store) {
+                            // The switch may have been turned on since this server started.
+                            Some(why) if !matches!(req.method.as_str(), "initialize" | "ping") => {
+                                json_rpc_error_response(req.id.clone(), -32000, why)
+                            }
+                            _ => {
+                                handle_mcp_server_request_with_ctx(&req, re.as_deref_mut(), ctx)
+                                    .await
+                            }
+                        },
                         Err(err) => json_rpc_error_response(
                             Value::Null,
                             -32700,
@@ -4718,6 +4840,7 @@ async fn serve_mcp_stdio(
     let layout = WorkspaceLayout::from_root(workspace);
     let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
     warn_inactive_grants(&store, workspace);
+    agent::ModelGate::admit_outside_agent(&store, "mcp serve", "").map_err(|e| e.to_string())?;
     let blobs = match fs::symlink_metadata(&layout.blobs_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -4760,6 +4883,7 @@ async fn serve_mcp_stdio(
         verifier: Some(&verifier),
         grants,
         docker: None,
+        view: plugins::workspace_view(&layout.root),
     };
     let stdin = io::BufReader::new(io::stdin());
     let stdout = io::stdout();
@@ -5392,6 +5516,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_already_running_shows_nothing_once_the_data_is_to_stay_local()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = WorkspaceStore::open(dir.path().join("workspace.sqlite"))?;
+        store.set_local_only(true)?;
+        let ctx = McpWriteContext {
+            scope: Box::new(|| Ok(ScopePolicy::default())),
+            store: &store,
+            blobs: None,
+            repo: None,
+            workspace: PathBuf::new(),
+            proxy_url: None,
+            verifier: None,
+            grants: Default::default(),
+            docker: None,
+            view: plugins::workspace_view(Path::new("")),
+        };
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            "\n"
+        );
+        let mut output = Vec::new();
+        serve_mcp_stream(
+            io::BufReader::new(io::Cursor::new(input)),
+            &mut output,
+            &ctx,
+            None,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        let answer: Value = serde_json::from_slice(&output)?;
+        assert!(answer["result"].is_null(), "{answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("data stays local")),
+            "{answer}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn serve_mcp_stream_handles_parse_error_oversized_frame_and_recovers()
     -> Result<(), Box<dyn std::error::Error>> {
         let store = WorkspaceStore::open_in_memory()?;
@@ -5417,6 +5583,7 @@ mod tests {
             verifier: None,
             grants: Default::default(),
             docker: None,
+            view: plugins::workspace_view(Path::new("")),
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

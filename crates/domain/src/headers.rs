@@ -31,6 +31,43 @@ pub fn is_credential_header(name: &str) -> bool {
         .any(|known| name.eq_ignore_ascii_case(known))
 }
 
+/// Whether `value` is a number, a flag or a short word rather than something generated.
+#[must_use]
+pub fn is_ordinary_value(value: &str) -> bool {
+    let value = value.trim();
+    value.len() < 8
+        || value.parse::<f64>().is_ok()
+        || matches!(value, "true" | "false")
+        || (value.len() <= 16
+            && value
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, '-' | '_')))
+}
+
+/// Whether `name` is that of an anti-forgery token. Such a value has to be read and sent back
+/// for a form to be tested, so it is not treated as a secret.
+#[must_use]
+pub fn is_csrf_name(name: &str) -> bool {
+    let whole: String = name
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | '.'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "csrf",
+        "xsrf",
+        "antiforgery",
+        "requestverificationtoken",
+        "authenticitytoken",
+        "wpnonce",
+    ]
+    .iter()
+    .any(|word| whole.contains(word))
+        // Laravel's form field.
+        || name == "_token"
+}
+
 /// Ordered header lines. Name lookups ignore ASCII case; names keep the case they arrived in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderList(Vec<(String, String)>);

@@ -250,6 +250,7 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "tar",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
@@ -1930,6 +1931,7 @@ dependencies = [
  "tree-sitter-typescript",
  "ttf-parser",
  "unicode-normalization",
+ "url",
  "yaxpeax-arch",
  "yaxpeax-arm",
 ]
@@ -4755,6 +4757,7 @@ dependencies = [
  "protect",
  "protocol",
  "proxy",
+ "rand 0.9.5",
  "regex",
  "reqwest",
  "serde",

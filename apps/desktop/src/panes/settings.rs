@@ -24,6 +24,7 @@ mod general;
 mod hosts;
 mod keyboard;
 mod layout;
+mod local_only;
 mod logs;
 mod monitoring;
 mod network;
@@ -445,6 +446,7 @@ pub fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
         .into_iter()
         .chain(upstream::dialog(app, cx))
+        .chain(local_only::dialog(app, cx))
         .collect()
 }
 
@@ -910,7 +912,7 @@ mod tests {
     use weft::{CornerStyle, Density, Runtime, Scheme};
 
     use super::prefs::save_noise_profile;
-    use super::{Section, load, open_section, terminal_launch};
+    use super::{Section, load, local_only, open_section, terminal_launch};
     use crate::App;
     use crate::backend::approval_gate;
     use crate::backend::workspace_catalog::create_workspace_dir;
@@ -1716,6 +1718,145 @@ mod tests {
         assert!(rt.press_key("settings-agent-ask-delete"));
         settle(&mut rt);
         assert_eq!(off(&mut rt), (0, true), "and on again");
+    }
+
+    /// The switch shows what it lets through only while it is on, stores what its controls say,
+    /// and the record of sends is listed under it.
+    #[test]
+    fn keeping_data_local_is_set_from_its_rows() {
+        let (_dir, mut rt) = window((1280.0, 900.0));
+        let settle = |rt: &mut Runtime<App>| {
+            for _ in 0..8 {
+                rt.run_proxied();
+                rt.advance(0.1);
+            }
+        };
+        let switch = |rt: &mut Runtime<App>| {
+            let mut now = domain::LocalOnly::default();
+            rt.update(|app, _| now = app.host.as_ref().unwrap().store.local_only());
+            now
+        };
+        open_on(&mut rt, Section::Agents);
+        search(&mut rt, "workspace");
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-row-local-hosts").is_none());
+        assert!(rt.press_key("settings-local-only"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).on);
+        search(&mut rt, "host");
+        settle(&mut rt);
+
+        rt.update(|app, _| {
+            app.scope.workspace_page.local_only.draft_host = "gpu.lan:8000".to_string();
+        });
+        assert!(rt.press_key("settings-local-host-add"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).allowed.hosts.is_empty(), "asked first");
+        picture(&mut rt, "local-confirm-host");
+        assert!(rt.press_key("settings-local-confirm-primary"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).allowed.hosts.contains("gpu.lan:8000"));
+        picture(&mut rt, "local-on");
+        let field = rt.rect_of("settings-local-host").unwrap();
+        let add = rt.rect_of("settings-local-host-add").unwrap();
+        assert!((field.y + field.h / 2.0 - add.y - add.h / 2.0).abs() <= 0.5);
+        assert!(rt.press_key("settings-local-host-remove-0"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).allowed.hosts.is_empty(), "one click back");
+
+        search(&mut rt, "outside");
+        settle(&mut rt);
+        assert!(rt.press_key("settings-local-outside-agents"));
+        settle(&mut rt);
+        assert!(!switch(&mut rt).allowed.outside_agents, "asked first");
+        assert!(rt.press_key("settings-local-confirm-primary"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).allowed.outside_agents);
+        assert!(rt.press_key("settings-local-outside-agents"));
+        settle(&mut rt);
+        assert!(!switch(&mut rt).allowed.outside_agents, "one click back");
+
+        search(&mut rt, "workspace");
+        settle(&mut rt);
+        assert!(rt.press_key("settings-local-only"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).on, "asked first");
+        picture(&mut rt, "local-confirm-off");
+        assert!(rt.press_key("settings-local-confirm-primary"));
+        settle(&mut rt);
+        assert!(!switch(&mut rt).on);
+        assert!(rt.press_key("settings-local-only"));
+        settle(&mut rt);
+        assert!(switch(&mut rt).on);
+
+        // Shown as on, not stored: the default is the person's, and other tests share the folder.
+        rt.update(|app, _| app.scope.workspace_page.local_only.new_workspaces = true);
+        assert!(rt.press_key("settings-local-new-workspaces"));
+        rt.update(|app, _| {
+            let asked = app.scope.workspace_page.local_only.confirm.take();
+            assert!(matches!(asked, Some(local_only::Loosen::OffForNew)));
+        });
+        // A list the Tools pane cannot read does not hide how the switch stands.
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            store
+                .set_kv(crate::panes::tools::REMOTE_MCP_KV, "{", 1)
+                .unwrap();
+            app.scope.workspace_page.local_only = local_only::State::default();
+            local_only::load(app);
+        });
+        search(&mut rt, "host");
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-row-local-hosts").is_some());
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            store
+                .set_kv(crate::panes::tools::REMOTE_MCP_KV, "[]", 2)
+                .unwrap();
+        });
+
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            ::agent::ModelGate::admit_outside_agent(store, "mcp serve", "").unwrap_err();
+            app.scope.workspace_page.loaded = false;
+        });
+        search(&mut rt, "");
+        search(&mut rt, "Purging History keeps");
+        settle(&mut rt);
+        assert!(rt.rect_of("settings-local-export").is_some());
+        picture(&mut rt, "local-sends");
+        // More rows than a page or a round number holds: the export has them all.
+        rt.update(|app, _| {
+            let store = &app.host.as_ref().unwrap().store;
+            let one = store.model_sends(1, false).unwrap().remove(0);
+            for _ in 0..10_001 {
+                store.record_model_send(&one).unwrap();
+            }
+        });
+        assert!(rt.press_key("settings-local-export"));
+        let folder = _dir.path().join("w/exports");
+        let mut rows = 0;
+        for _ in 0..500 {
+            rt.run_proxied();
+            let written = std::fs::read_dir(&folder)
+                .ok()
+                .and_then(|mut entries| entries.next())
+                .and_then(|entry| std::fs::read(entry.ok()?.path()).ok())
+                .and_then(|json| serde_json::from_slice::<Vec<serde_json::Value>>(&json).ok());
+            if let Some(written) = written {
+                rows = written.len();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(rows, 10_002);
+        rt.update(|app, act| {
+            let mut next = app.shell.appearance;
+            next.theme = crate::shell::appearance::ThemePref::Dark;
+            app.set_appearance(act, next);
+        });
+        settle(&mut rt);
+        picture(&mut rt, "local-sends-dark");
     }
 
     /// Write a picture of the window when `PENTA_TRUST_SHOTS` names a folder.
