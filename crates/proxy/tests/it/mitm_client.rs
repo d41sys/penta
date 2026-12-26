@@ -175,6 +175,16 @@ impl H1 {
         path: &str,
         headers: &[(&str, &str)],
     ) -> Result<Response<hyper::body::Incoming>, Box<dyn Error>> {
+        self.send(method, path, headers, Bytes::new()).await
+    }
+
+    pub async fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> Result<Response<hyper::body::Incoming>, Box<dyn Error>> {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
@@ -183,10 +193,7 @@ impl H1 {
             req = req.header(*name, *value);
         }
         self.sender.ready().await?;
-        Ok(self
-            .sender
-            .send_request(req.body(Full::new(Bytes::new()))?)
-            .await?)
+        Ok(self.sender.send_request(req.body(Full::new(body))?).await?)
     }
 
     /// Send and read the whole answer: its status and body.

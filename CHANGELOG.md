@@ -42,6 +42,7 @@ All notable changes to Penta are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A row in HTTP History whose request body was too large to keep still says so when Penta quits, or cannot record the rest, while its response arrives.
 - A nuclei import opens a finding again that only the proof gate had dismissed, with the scanner's title and severity. It was counted as a duplicate and dropped. The import says how many it reopened, and a finding a person closed stays closed.
 - A nuclei import no longer overwrites a finding of an earlier one. A result of the same template on the same line of another file replaced it, also when a person had closed it, and the finding then named another address than its asset. Findings already overwritten are not restored; import the earlier file again to add them.
 - The weak Content-Security-Policy alert reads a policy as the browser does. It takes every CSP header, the directive that really applies to inline scripts, `on…` attributes, `eval` and script URLs, and reports only what every policy lets through, naming the directive. `'unsafe-inline'` beside a nonce, or `default-src *` under `script-src 'self'`, is no longer reported; `https:`, `http:` and `data:` as script sources, and a page whose policy has no script directive, now are. `frame-ancestors` in any of the headers counts against clickjacking. Alerts already stored stay as they are, with their old evidence, also when the page is visited again.
