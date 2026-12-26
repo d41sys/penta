@@ -316,7 +316,8 @@ impl Rig {
                 traffic_id: Some(1),
             },
             identities,
-            Some(vault),
+            // As the app runs a check: the person's own vault.
+            Some(&vault.for_operator()),
             sessions,
             config,
             ctx,

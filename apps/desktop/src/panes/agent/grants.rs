@@ -41,14 +41,7 @@ pub fn tool_scope(who: Grantee, tool: &str, arguments: &Value) -> Option<Approva
         _ => return None,
     };
     // Every role named counts, `anon` included: it can hold a stored credential too.
-    let roles = roles
-        .into_iter()
-        .map(|role| match role.to_ascii_lowercase().as_str() {
-            "usera" => "user_a".to_string(),
-            "userb" => "user_b".to_string(),
-            other => other.to_string(),
-        })
-        .collect();
+    let roles = roles.into_iter().map(str::to_ascii_lowercase).collect();
     let headers = sent_headers(arguments.get("headers"))?;
     // Only `http_request` sends a body.
     let body = match tool {
@@ -231,7 +224,7 @@ mod tests {
         };
         assert!(!call("anon").covers(&call("admin")));
         assert!(!call("user_a").covers(&call("admin")));
-        assert!(call("userA").covers(&call("user_a")));
+        assert!(call("User_A").covers(&call("user_a")));
     }
 
     fn agent_scope(tool: &str, arguments: Value) -> Option<ApprovalScope> {

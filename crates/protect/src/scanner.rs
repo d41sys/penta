@@ -753,31 +753,40 @@ impl SecretScanner {
     /// [`Self::redact_readable`] is for those.
     #[must_use]
     pub fn redact_safe(&self, text: &str) -> (String, usize) {
+        self.redact_safe_with(text, None)
+    }
+
+    /// [`Self::redact_safe`], writing what `label` makes of each value in place of the mask.
+    pub(crate) fn redact_safe_with(
+        &self,
+        text: &str,
+        label: Option<&dyn Fn(&str) -> String>,
+    ) -> (String, usize) {
         // JSON holds any marker inside a string, where [`crate::mask::keep_shape`] minds it.
         if crate::mask::json(text).is_some() {
-            return self.safe_stretch(text);
+            return self.safe_stretch(text, label);
         }
         let Some(markers) = crate::mask::frame_markers(text) else {
             return ("[REDACTED]".to_string(), 1);
         };
         if markers.is_empty() {
-            return self.safe_stretch(text);
+            return self.safe_stretch(text, label);
         }
         let mut out = String::with_capacity(text.len());
         let (mut at, mut count) = (0, 0);
         for marker in markers {
-            let (stretch, found) = self.safe_stretch(&text[at..marker.start]);
+            let (stretch, found) = self.safe_stretch(&text[at..marker.start], label);
             out.push_str(&stretch);
             out.push_str(&text[marker.clone()]);
             (at, count) = (marker.end, count + found);
         }
-        let (stretch, found) = self.safe_stretch(&text[at..]);
+        let (stretch, found) = self.safe_stretch(&text[at..], label);
         out.push_str(&stretch);
         (out, count + found)
     }
 
     /// Safe mode over a text no frame marker divides.
-    fn safe_stretch(&self, text: &str) -> (String, usize) {
+    fn safe_stretch(&self, text: &str, label: Option<&dyn Fn(&str) -> String>) -> (String, usize) {
         let (mut out, mut count) = domain::redact_private_keys(text);
         // A mask can change what stands beside it, a quote or the start of a word, so what is
         // found on a second look goes too. The looks are bounded: the work stays linear.
@@ -790,7 +799,7 @@ impl SecretScanner {
             if let Some(json) = crate::mask::json(&out) {
                 crate::mask::keep_shape(&out, &json, &mut spans);
             }
-            let (next, found) = crate::mask::apply(&out, spans);
+            let (next, found) = crate::mask::apply(&out, spans, label);
             if found == 0 {
                 break;
             }
@@ -912,7 +921,7 @@ impl SecretScanner {
     pub fn redact_readable(&self, text: &str) -> (String, usize) {
         let mut spans = Vec::new();
         self.token_spans(text, Mode::Readable, &mut spans);
-        crate::mask::apply(text, spans)
+        crate::mask::apply(text, spans, None)
     }
 
     /// Where the token rules (and the PII checks) match `text`, added to `spans`. A token

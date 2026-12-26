@@ -1977,6 +1977,18 @@ impl WorkspaceStore {
         )?)
     }
 
+    /// The ids of the exchanges recorded after `id`, newest first.
+    pub fn traffic_ids_after(&self, id: i64) -> Result<Vec<i64>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt =
+            conn.prepare("SELECT id FROM traffic_exchanges WHERE id > ?1 ORDER BY id DESC")?;
+        let ids = stmt.query_map(params![id], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
     /// Fetch a single captured traffic exchange by primary key.
     /// Every exchange's id, newest first.
     pub fn traffic_ids(&self) -> Result<Vec<i64>, StoreError> {
@@ -1986,6 +1998,25 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare("SELECT id FROM traffic_exchanges ORDER BY id DESC")?;
         let ids = stmt.query_map([], |row| row.get(0))?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// The exchanges whose request or response body is the blob `hash`, newest first, at most
+    /// a few: enough to say how those bytes were sent.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on `SQLite` read failures.
+    pub fn traffic_ids_with_blob(&self, hash: &str) -> Result<Vec<i64>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id FROM traffic_exchanges
+             WHERE request_blob_hash = ?1 OR response_blob_hash = ?1
+             ORDER BY id DESC LIMIT 8",
+        )?;
+        let ids = stmt.query_map([hash], |row| row.get(0))?;
         Ok(ids.collect::<Result<_, _>>()?)
     }
 

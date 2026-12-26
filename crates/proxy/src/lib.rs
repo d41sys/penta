@@ -36,6 +36,7 @@ pub mod intruder;
 pub mod issue_defs;
 pub mod jwt_attack;
 pub mod linkfinder;
+pub mod model_view;
 mod next_data;
 pub mod oast;
 pub mod oast_dns;
@@ -3433,9 +3434,9 @@ mod tests {
         let diff = diff_role_replay(
             &req,
             "UserB",
-            Some(("Authorization", "Bearer bob")),
+            &[("Authorization".to_string(), "Bearer bob".to_string())],
             "UserA",
-            Some(("Authorization", "Bearer alice")),
+            &[("Authorization".to_string(), "Bearer alice".to_string())],
             &policy,
             &store,
             ReplayOptions {

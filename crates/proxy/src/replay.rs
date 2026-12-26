@@ -308,6 +308,11 @@ pub async fn replay_with_options(
     options: ReplayOptions<'_>,
 ) -> Result<ReplayResponse, ReplayError> {
     stoppable(async {
+        if options.tool_source == ToolSource::Agent
+            && let Some(why) = crate::authz::roles::refused_range(&req.url, &req.headers)
+        {
+            return Err(ReplayError::PolicyDenied(why.to_string()));
+        }
         let rules = crate::session_rules::rules_for(store, &options.tool_source, &req.url)?;
         if rules.is_empty() {
             return replay_once(req, policy, store, options).await;
@@ -649,7 +654,17 @@ pub(crate) async fn replay_once(
             &host_port,
             options.bus,
         )
-        .map_err(ReplayError::PolicyDenied)
+        .map_err(|reason| {
+            let role = injected.as_ref().is_some_and(|i| i.role_needs_verified_tls);
+            ReplayError::PolicyDenied(if role {
+                format!(
+                    "{reason}. To send the role to this host anyway, the person binds it to \
+                     https+insecure://{host_port} in Authorization > Options > Role hosts"
+                )
+            } else {
+                reason
+            })
+        })
     };
 
     // A connection along the route picked above, with TLS done for https.
@@ -1584,9 +1599,14 @@ fn carry_set_cookies(headers: &mut HeaderList, response: &HeaderList, secure_ok:
             None => jar.push((name.to_string(), value.to_string())),
         }
     }
-    let cookie = jar
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
+    // A role's handle stands for whole cookies and has no name of its own.
+    let cookie = headers
+        .get_all("cookie")
+        .flat_map(|line| line.split(';'))
+        .map(str::trim)
+        .filter(|part| part.starts_with("{{vault:"))
+        .map(ToString::to_string)
+        .chain(jar.iter().map(|(name, value)| format!("{name}={value}")))
         .collect::<Vec<_>>()
         .join("; ");
     headers.set("Cookie", cookie);
@@ -1795,22 +1815,22 @@ pub async fn replay_traffic_by_id(
 pub async fn diff_role_replay(
     base_req: &ReplayRequest,
     baseline_role: &str,
-    baseline_header: Option<(&str, &str)>,
+    baseline_headers: &[(String, String)],
     test_role: &str,
-    test_header: Option<(&str, &str)>,
+    test_headers: &[(String, String)],
     policy: &ScopePolicy,
     store: &WorkspaceStore,
     options: ReplayOptions<'_>,
 ) -> Result<RoleDiffResult, ReplayError> {
     let mut req_a = base_req.clone();
     strip_auth_headers(&mut req_a.headers);
-    if let Some((k, v)) = baseline_header {
-        req_a.headers.push(k, v);
+    for (k, v) in baseline_headers {
+        req_a.headers.push(k.as_str(), v.as_str());
     }
     let mut req_b = base_req.clone();
     strip_auth_headers(&mut req_b.headers);
-    if let Some((k, v)) = test_header {
-        req_b.headers.push(k, v);
+    for (k, v) in test_headers {
+        req_b.headers.push(k.as_str(), v.as_str());
     }
 
     let resp_a = replay_with_options(&req_a, policy, store, options.clone()).await?;

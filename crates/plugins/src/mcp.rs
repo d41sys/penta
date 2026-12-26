@@ -25,6 +25,7 @@ use policy::{ActionRisk, PolicyDecision, ScopePolicy, frame_untrusted_output};
 use proxy::api_map::{
     API_MAP_DESCRIPTION, API_MAP_TOOL, ApiMapQuery, api_map, api_map_input_schema,
 };
+use proxy::model_view::ModelView;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,8 +35,10 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::admission::{AdmissionError, Admissions, ScreenFinding, admit, screen_text};
 
+mod mask_key;
 mod re_tools;
 mod write_tools;
+pub use mask_key::{mask_key, workspace_view};
 pub use re_tools::{ReEdit, ReProjectError, ReSession, load_re_project, save_re_edit};
 pub use write_tools::{
     McpWriteContext, PocFuture, PocSubmission, PocVerifier, is_read_tool, is_write_tool,
@@ -55,19 +58,6 @@ const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_SERVER_ERROR: i64 = -32000;
 
 /// Parts of a JSON key whose value is a secret, beside the credential headers.
-const SENSITIVE_JSON_KEYS: &[&str] = &[
-    "authorization",
-    "cookie",
-    "api-key",
-    "apikey",
-    "api_key",
-    "token",
-    "private_key",
-    "password",
-    "passwd",
-    "secret",
-    "bearer",
-];
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -897,6 +887,48 @@ pub fn handle_mcp_server_request_with_re(
     blobs: Option<&BlobStore>,
     re: Option<&mut ReSession>,
 ) -> JsonRpcResponse {
+    let view = ModelView::keyed(rand::random());
+    let response = dispatch(req, &view, store, blobs, re);
+    sealed(req, &view, store, blobs, response)
+}
+
+/// The one way out of this server: what a tool answered, and every error, with secrets masked.
+fn sealed(
+    req: &JsonRpcRequest,
+    view: &ModelView,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    mut response: JsonRpcResponse,
+) -> JsonRpcResponse {
+    // The other methods answer with what is written in this program.
+    let result = response
+        .result
+        .as_mut()
+        .filter(|_| req.method == "tools/call");
+    let outcome = [result, response.error.as_mut()]
+        .into_iter()
+        .flatten()
+        .try_for_each(|value| view.seal(store, blobs, value));
+    if let Some(notice) = view.take_notice() {
+        eprintln!("penta mcp serve: {notice}");
+    }
+    if let Err(why) = outcome {
+        response.result = None;
+        response.error = Some(json!({
+            "code": JSONRPC_SERVER_ERROR,
+            "message": format!("the answer is withheld: {why}"),
+        }));
+    }
+    response
+}
+
+fn dispatch(
+    req: &JsonRpcRequest,
+    view: &ModelView,
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    re: Option<&mut ReSession>,
+) -> JsonRpcResponse {
     let with_re = re.is_some();
     // Tools that need authorization run only through `handle_mcp_server_request_with_ctx`.
     let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1010,10 +1042,7 @@ pub fn handle_mcp_server_request_with_re(
                 "list_assets" => store
                     .load_asset_graph()
                     .map(|g| {
-                        let scrubbed = serde_json::to_value(g.export_snapshot())
-                            .map(|v| scrub_mcp_export_value(&v))
-                            .unwrap_or(Value::Null);
-                        json!({ "content": [{ "type": "text", "text": serde_json::to_string(&scrubbed).unwrap_or_default() }] })
+                        json!({ "content": [{ "type": "text", "text": serde_json::to_string(&g.export_snapshot()).unwrap_or_default() }] })
                     })
                     .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string())),
                 "query_traffic" => {
@@ -1030,10 +1059,7 @@ pub fn handle_mcp_server_request_with_re(
                     store
                         .list_traffic(limit)
                         .map(|rows| {
-                            let scrubbed = serde_json::to_value(&rows)
-                                .map(|v| scrub_mcp_export_value(&v))
-                                .unwrap_or(Value::Null);
-                            json!({ "content": [{ "type": "text", "text": serde_json::to_string(&scrubbed).unwrap_or_default() }] })
+                            json!({ "content": [{ "type": "text", "text": serde_json::to_string(&rows).unwrap_or_default() }] })
                         })
                         .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string()))
                 }
@@ -1047,14 +1073,15 @@ pub fn handle_mcp_server_request_with_re(
                 "list_findings" => store
                     .list_findings()
                     .map(|rows| {
-                        let scrubbed = serde_json::to_value(&rows)
-                            .map(|v| scrub_mcp_export_value(&v))
-                            .unwrap_or(Value::Null);
-                        json!({ "content": [{ "type": "text", "text": serde_json::to_string(&scrubbed).unwrap_or_default() }] })
+                        json!({ "content": [{ "type": "text", "text": serde_json::to_string(&rows).unwrap_or_default() }] })
                     })
                     .map_err(|e| (JSONRPC_SERVER_ERROR, e.to_string())),
                 "query_binary_re" => refuse_screenshot(req.params.get("arguments"), store)
-                    .and_then(|()| handle_query_binary_re(req.params.get("arguments"), blobs)),
+                    .and_then(|()| {
+                        handle_query_binary_re(req.params.get("arguments"), blobs, |hash, bytes| {
+                            view.may_show_bytes(store, blobs, hash, bytes, false)
+                        })
+                    }),
                 "get_workspace_summary" => {
                     handle_get_workspace_summary(req.params.get("arguments"), store, blobs)
                 }
@@ -1101,6 +1128,35 @@ pub async fn handle_mcp_server_request_with_ctx(
     re: Option<&mut ReSession>,
     ctx: &McpWriteContext<'_>,
 ) -> JsonRpcResponse {
+    let response = dispatch_with_ctx(req, re, ctx).await;
+    sealed(req, &ctx.view, ctx.store, ctx.blobs, response)
+}
+
+/// Why the binary a `re_*` call reads may not be shown: it is a body of History that holds a
+/// secret, known now or learned since it was loaded.
+fn refused_binary(
+    ctx: &McpWriteContext<'_>,
+    re: &ReSession,
+    arguments: Option<&Value>,
+) -> Result<(), String> {
+    let text = |key| arguments.and_then(|a| a.get(key)).and_then(Value::as_str);
+    let Some(path) = text("path").or_else(|| text("handle").and_then(|h| re.path_of(h))) else {
+        return Ok(());
+    };
+    // What cannot be read here is refused by the tool itself.
+    let Ok(bytes) = re.read(path) else {
+        return Ok(());
+    };
+    let hash = blake3::hash(&bytes).to_hex();
+    ctx.view
+        .may_show_bytes(ctx.store, ctx.blobs, &hash, &bytes, true)
+}
+
+async fn dispatch_with_ctx(
+    req: &JsonRpcRequest,
+    re: Option<&mut ReSession>,
+    ctx: &McpWriteContext<'_>,
+) -> JsonRpcResponse {
     match req.method.as_str() {
         "tools/call" => {
             let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1108,24 +1164,28 @@ pub async fn handle_mcp_server_request_with_ctx(
             if let Some(result) = write_tools::call_write_tool(ctx, name, arguments).await {
                 return rpc_response(req, Ok(result));
             }
+            if let Some(session) = re.as_deref()
+                && name.starts_with("re_")
+                && let Err(why) = refused_binary(ctx, session, arguments)
+            {
+                return rpc_response(req, Err((JSONRPC_SERVER_ERROR, why)));
+            }
             let re = match re {
                 Some(session) if re_tools::is_gated_tool(name) => {
                     return match write_tools::authorize_re(ctx, name, arguments) {
                         Ok(()) => match re_tools::call(Some(session), name, arguments) {
                             Some(result) => rpc_response(req, result),
-                            None => {
-                                handle_mcp_server_request_with_re(req, ctx.store, ctx.blobs, None)
-                            }
+                            None => dispatch(req, &ctx.view, ctx.store, ctx.blobs, None),
                         },
                         Err(refused) => rpc_response(req, Ok(refused)),
                     };
                 }
                 other => other,
             };
-            return handle_mcp_server_request_with_re(req, ctx.store, ctx.blobs, re);
+            dispatch(req, &ctx.view, ctx.store, ctx.blobs, re)
         }
         "tools/list" => {
-            let mut resp = handle_mcp_server_request_with_re(req, ctx.store, ctx.blobs, re);
+            let mut resp = dispatch(req, &ctx.view, ctx.store, ctx.blobs, re);
             if let Some(tools) = resp
                 .result
                 .as_mut()
@@ -1134,11 +1194,10 @@ pub async fn handle_mcp_server_request_with_ctx(
             {
                 tools.extend(write_tools::write_tool_descriptors(ctx));
             }
-            return resp;
+            resp
         }
-        _ => {}
+        _ => dispatch(req, &ctx.view, ctx.store, ctx.blobs, re),
     }
-    handle_mcp_server_request_with_re(req, ctx.store, ctx.blobs, re)
 }
 
 fn append_re_tools(mut list: Value, with_re: bool) -> Value {
@@ -1211,6 +1270,7 @@ fn refuse_screenshot(
 fn handle_query_binary_re(
     arguments: Option<&Value>,
     blobs: Option<&BlobStore>,
+    may_show: impl Fn(&str, &[u8]) -> Result<(), String>,
 ) -> Result<Value, (i64, String)> {
     let Some(args) = arguments.and_then(Value::as_object) else {
         return Err((
@@ -1307,6 +1367,8 @@ fn handle_query_binary_re(
             ),
         ));
     }
+
+    may_show(blob_hash, &bytes).map_err(|why| (JSONRPC_SERVER_ERROR, why))?;
 
     let payload_json = match kind {
         "sections" => {
@@ -1417,270 +1479,6 @@ fn handle_get_workspace_summary(
     Ok(json!({ "content": [{ "type": "text", "text": payload_json }] }))
 }
 
-fn is_sensitive_json_key(key: &str) -> bool {
-    if domain::is_credential_header(key) {
-        return true;
-    }
-    let lower = key.to_ascii_lowercase();
-    SENSITIVE_JSON_KEYS.iter().any(|rk| lower.contains(rk))
-}
-
-fn scrub_mcp_export_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                if is_sensitive_json_key(k) {
-                    out.insert(k.clone(), Value::String("<redacted>".to_string()));
-                } else if matches!(k.as_str(), "request_headers_json" | "response_headers_json") {
-                    let scrubbed_headers = match v.as_str() {
-                        Some(raw_json) => scrub_serialized_headers_json(raw_json),
-                        None => scrub_mcp_export_value(v).to_string(),
-                    };
-                    out.insert(k.clone(), Value::String(scrubbed_headers));
-                } else {
-                    out.insert(k.clone(), scrub_mcp_export_value(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(scrub_mcp_export_value).collect()),
-        Value::String(s) => Value::String(scrub_sensitive_text(s)),
-        other => other.clone(),
-    }
-}
-
-fn scrub_serialized_headers_json(raw_json: &str) -> String {
-    match domain::HeaderList::from_json(raw_json) {
-        Ok(headers) => headers
-            .into_iter()
-            .map(|(name, value)| {
-                let value = if is_sensitive_json_key(&name) {
-                    "<redacted>".to_string()
-                } else {
-                    scrub_sensitive_text(&value)
-                };
-                (name, value)
-            })
-            .collect::<domain::HeaderList>()
-            .to_json(),
-        Err(_) => scrub_sensitive_text(raw_json),
-    }
-}
-
-/// Scrub inline sensitive headers, Bearer/Basic tokens, JWTs, API keys, and private keys from text.
-#[must_use]
-pub fn scrub_sensitive_text(input: &str) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let mut out = scrub_pem_blocks(input);
-    out = scrub_inline_headers_and_auth(&out);
-    out = scrub_known_token_prefixes(&out);
-    out
-}
-
-fn scrub_pem_blocks(input: &str) -> String {
-    let mut out = input.to_string();
-    while let Some(start) = out.find("-----BEGIN ") {
-        let rest = &out[start..];
-        let Some(header_end) = rest.find("PRIVATE KEY-----") else {
-            break;
-        };
-        let after_header = start + header_end + "PRIVATE KEY-----".len();
-        let end = if let Some(end_rel) = out[after_header..].find("-----END ") {
-            let end_start = after_header + end_rel;
-            out[end_start..]
-                .find("-----")
-                .and_then(|_| {
-                    let after_prefix = &out[end_start + "-----END ".len()..];
-                    after_prefix
-                        .find("-----")
-                        .map(|p| end_start + "-----END ".len() + p + 5)
-                })
-                .unwrap_or(out.len())
-        } else {
-            out.len()
-        };
-        out.replace_range(start..end, "<redacted:private_key>");
-    }
-    out
-}
-
-fn scrub_inline_headers_and_auth(input: &str) -> String {
-    let mut result = input.to_string();
-    for name in domain::CREDENTIAL_HEADERS {
-        let prefix = format!("{name}:");
-        result = match name {
-            // Also what source code calls an object member, so only the value goes.
-            "api-key" | "apikey" => redact_value_after_case_insensitive_prefix(&result, &prefix),
-            _ => redact_after_case_insensitive_prefix(&result, &prefix, " <redacted>"),
-        };
-    }
-    for scheme in [
-        "bearer ",
-        "basic ",
-        "api_key=",
-        "apikey=",
-        "access_token=",
-        "refresh_token=",
-        "client_secret=",
-        "password=",
-        "passwd=",
-        "secret=",
-    ] {
-        result = redact_token_after_case_insensitive_prefix(&result, scheme, "<redacted>");
-    }
-    result
-}
-
-fn redact_after_case_insensitive_prefix(
-    input: &str,
-    prefix_lower: &str,
-    replacement: &str,
-) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    let lower = input.to_ascii_lowercase();
-    while let Some(rel) = lower[cursor..].find(prefix_lower) {
-        let start = cursor + rel;
-        let val_start = start + prefix_lower.len();
-        out.push_str(&input[cursor..val_start]);
-        let rest = &input[val_start..];
-        let val_end_rel = rest.find(['\r', '\n', '"', '\'']).unwrap_or(rest.len());
-        let trimmed = rest[..val_end_rel].trim();
-        if trimmed == "<redacted>" {
-            out.push_str(&rest[..val_end_rel]);
-        } else {
-            out.push_str(replacement);
-        }
-        cursor = val_start + val_end_rel;
-    }
-    out.push_str(&input[cursor..]);
-    out
-}
-
-/// The one value after `prefix_lower`, quoted or bare, replaced; what follows it stays.
-fn redact_value_after_case_insensitive_prefix(input: &str, prefix_lower: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    let lower = input.to_ascii_lowercase();
-    while let Some(rel) = lower[cursor..].find(prefix_lower) {
-        let after = cursor + rel + prefix_lower.len();
-        let rest = &input[after..];
-        let start =
-            after + rest.len() - rest.trim_start_matches([' ', '\t', '\\', '"', '\'']).len();
-        let value = &input[start..];
-        let len = value
-            .find(|c: char| c.is_whitespace() || "\"'`\\,;(){}[]<>&|".contains(c))
-            .unwrap_or(value.len());
-        out.push_str(&input[cursor..start]);
-        if len > 0 {
-            out.push_str("<redacted>");
-        }
-        cursor = start + len;
-    }
-    out.push_str(&input[cursor..]);
-    out
-}
-
-fn redact_token_after_case_insensitive_prefix(
-    input: &str,
-    prefix_lower: &str,
-    replacement: &str,
-) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    let lower = input.to_ascii_lowercase();
-    while let Some(rel) = lower[cursor..].find(prefix_lower) {
-        let start = cursor + rel;
-        let val_start = start + prefix_lower.len();
-        out.push_str(&input[cursor..val_start]);
-        let rest = &input[val_start..];
-        let token_len = rest
-            .bytes()
-            .take_while(|b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b':' | b'~')
-            })
-            .count();
-        if token_len >= 6 {
-            out.push_str(replacement);
-            cursor = val_start + token_len;
-        } else {
-            cursor = val_start;
-        }
-    }
-    out.push_str(&input[cursor..]);
-    out
-}
-
-fn scrub_known_token_prefixes(input: &str) -> String {
-    const PREFIXES: &[(&str, usize)] = &[
-        ("github_pat_", 24),
-        ("sk-ant-", 20),
-        ("sk-proj-", 20),
-        ("sk-svcacct-", 20),
-        ("sk_live_", 18),
-        ("rk_live_", 18),
-        ("ghp_", 20),
-        ("gho_", 20),
-        ("ghs_", 20),
-        ("glpat-", 18),
-        ("xoxb-", 18),
-        ("xoxp-", 18),
-        ("xoxa-", 18),
-        ("xoxr-", 18),
-        ("AIza", 30),
-        ("AKIA", 20),
-        ("ASIA", 20),
-        ("eyJ", 30),
-        ("sk-", 24),
-    ];
-
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let mut matched_len = None;
-        for &(prefix, min_len) in PREFIXES {
-            if input[i..].starts_with(prefix) {
-                let prev_is_ident =
-                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                if prev_is_ident {
-                    continue;
-                }
-                let tok_len = input[i..]
-                    .bytes()
-                    .take_while(|b| {
-                        b.is_ascii_alphanumeric()
-                            || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
-                    })
-                    .count();
-                let valid = if prefix == "eyJ" {
-                    tok_len >= min_len && input[i..i + tok_len].matches('.').count() >= 2
-                } else {
-                    tok_len >= min_len
-                };
-                if valid {
-                    matched_len = Some(tok_len);
-                    break;
-                }
-            }
-        }
-        if let Some(tok_len) = matched_len {
-            out.push_str("<redacted>");
-            i += tok_len;
-        } else if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1717,40 +1515,6 @@ mod tests {
             Ok(ResolvedMcpSecrets::new(resolved_args, move |out| {
                 out.replace(&secret, "[REDACTED_VAULT_SECRET]")
             }))
-        }
-    }
-
-    #[test]
-    fn every_credential_header_written_in_text_is_scrubbed() {
-        for name in [
-            "Api-Key",
-            "ApiKey",
-            "x-auth-token",
-            "Cookie",
-            "Proxy-Authorization",
-        ] {
-            let out = scrub_sensitive_text(&format!("{name}: opaqueopaqueopaque"));
-            assert!(!out.contains("opaque"), "{name}: {out}");
-        }
-    }
-
-    #[test]
-    fn an_api_key_member_in_source_loses_only_its_value() {
-        for (source, shown) in [
-            (
-                "new OpenAI({ apiKey: process.env.KEY, baseURL: cfg.url, verify: false });",
-                "new OpenAI({ apiKey: <redacted>, baseURL: cfg.url, verify: false });",
-            ),
-            (
-                r#"{ apiKey: "plainliteralvalue12", verify: false }"#,
-                r#"{ apiKey: "<redacted>", verify: false }"#,
-            ),
-            (
-                "api-key: opaqueopaqueopaque\nAccept: */*",
-                "api-key: <redacted>\nAccept: */*",
-            ),
-        ] {
-            assert_eq!(scrub_sensitive_text(source), shown);
         }
     }
 

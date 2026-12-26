@@ -658,3 +658,144 @@ fn a_rule_saved_on_another_machine_allows_nothing_until_accepted_here() -> Resul
     let _ = std::fs::remove_dir_all(home);
     Ok(())
 }
+
+const ALICE_TOKEN: &str = "alice7Qm2Lx9Tz4Kd1";
+const BOB_TOKEN: &str = "bob5Vn8Rc3Wp6Hs0Fa";
+
+/// An API where invoice 102 is Alice's and any signed-in user can read it.
+fn leaking_invoices() -> Result<SocketAddr, Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let mut buf = [0_u8; 8192];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let signed_in = req.contains(ALICE_TOKEN) || req.contains(BOB_TOKEN);
+            let (status, body) = if signed_in {
+                (
+                    "200 OK",
+                    r#"{"invoice":102,"owner":"alice","total":"INV-102-ALICE"}"#,
+                )
+            } else {
+                ("401 Unauthorized", r#"{"error":"sign in"}"#)
+            };
+            let _ = write!(
+                sock,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    Ok(addr)
+}
+
+#[test]
+fn an_outside_agent_checks_idor_between_two_roles_by_name() -> Result<(), Box<dyn Error>> {
+    let ws = temp_dir("idor-ws")?;
+    let addr = leaking_invoices()?;
+    let ws_arg = ws.display().to_string();
+    let init = crate::cli()
+        .args(["init", &ws_arg, "--scope", "127.0.0.1"])
+        .output()?;
+    assert!(init.status.success());
+    let hosts = [format!("http://{addr}")];
+    let settings = json!({ "config": {
+        "identities": [
+            { "name": "alice", "headers": { "Authorization": format!("Bearer {ALICE_TOKEN}") } },
+            { "name": "bob", "headers": { "Authorization": format!("Bearer {BOB_TOKEN}") } },
+        ],
+        "roleHosts": { "alice": hosts, "bob": hosts },
+    }});
+    domain::WorkspaceStore::open(domain::WorkspaceLayout::from_root(&ws).db_file)?.set_kv(
+        domain::AUTHZ_SETTINGS_KEY,
+        &settings.to_string(),
+        1,
+    )?;
+    // Saved by another Penta home, so the bindings are off until the person allows them.
+    let listed = crate::cli()
+        .args(["trust", "--workspace", &ws_arg])
+        .output()?;
+    let listed = String::from_utf8(listed.stdout)?;
+    let token = listed
+        .lines()
+        .find(|line| line.contains("authz_settings"))
+        .and_then(|line| line.split('\t').next())
+        .ok_or_else(|| format!("no permission to allow: {listed}"))?;
+    assert!(
+        crate::cli()
+            .args(["trust", "--workspace", &ws_arg, "--accept", token])
+            .status()?
+            .success()
+    );
+
+    let mut child = crate::cli()
+        .args(["mcp", "serve", "--workspace", &ws_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let mut id = 0_u64;
+    let mut seen = String::new();
+    let mut tool = |name: &str, arguments: Value| -> Result<Value, Box<dyn Error>> {
+        id += 1;
+        writeln!(stdin, "{}", call(id, name, arguments))?;
+        let mut line = String::new();
+        stdout.read_line(&mut line)?;
+        seen.push_str(&line);
+        let reply: Value = serde_json::from_str(&line)?;
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("text")?;
+        Ok(serde_json::from_str(text)?)
+    };
+
+    let roles = tool("list_roles", json!({}))?;
+    assert_eq!(roles["roles"][0]["name"], "alice", "{roles}");
+    let url = format!("http://{addr}/invoices/102");
+    let own = tool("send_http", json!({ "url": url, "role": "alice" }))?;
+    let other = tool("send_http", json!({ "url": url, "role": "bob" }))?;
+    assert_eq!(other["status_code"], 200, "{other}");
+    let anonymous = tool("send_http", json!({ "url": url, "role": "anon" }))?;
+    assert_eq!(anonymous["status_code"], 401, "{anonymous}");
+
+    let verdict = tool(
+        "verify_poc",
+        json!({
+            "finding_id": "F-IDOR",
+            "title": "Bob reads Alice's invoice",
+            "cwe": "CWE-639",
+            "summary": "invoice 102 is served to any signed-in user",
+            "cvss_metrics": {
+                "AV": "N", "AC": "L", "AT": "N", "PR": "L", "UI": "N",
+                "VC": "H", "VI": "N", "VA": "N", "SC": "N", "SI": "N", "SA": "N"
+            },
+            "attack": { "method": "GET", "url": url, "role": "bob" },
+            "control": { "method": "GET", "url": url },
+            "expected_control_status": 401,
+            "oracle": { "type": "body_regex", "pattern": "INV-102-ALICE" },
+            "evidence": { "traffic_ids": [own["traffic_id"], other["traffic_id"]] },
+            "counterevidence": {
+                "control_traffic_id": anonymous["traffic_id"],
+                "note": "Without a session the invoice is refused."
+            }
+        }),
+    )?;
+    assert_eq!(verdict["stage"], "verified", "{verdict}");
+    assert!(
+        verdict["roles"].as_str().is_some_and(|r| r.contains("bob")),
+        "{verdict}"
+    );
+
+    drop(stdin);
+    let out = child.wait_with_output()?;
+    seen.push_str(&String::from_utf8_lossy(&out.stderr));
+    for token in [ALICE_TOKEN, BOB_TOKEN] {
+        assert!(!seen.contains(token), "{seen}");
+    }
+    Ok(())
+}

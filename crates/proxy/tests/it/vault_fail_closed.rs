@@ -347,9 +347,9 @@ async fn two_withheld_bodies_are_not_evidence_of_a_bypass() -> TestResult {
     let diff = diff_role_replay(
         &request,
         "user_b",
-        Some(("X-Key", "{{vault:env/key}}")),
+        &[("X-Key".to_string(), "{{vault:env/key}}".to_string())],
         "user_a",
-        Some(("X-Key", "{{vault:env/key}}")),
+        &[("X-Key".to_string(), "{{vault:env/key}}".to_string())],
         &env.policy,
         &env.store,
         ReplayOptions {
@@ -377,5 +377,172 @@ async fn two_withheld_bodies_are_not_evidence_of_a_bypass() -> TestResult {
     );
     assert_eq!(verdict, AuthzVerdict::Uncertain);
     assert!(similarity < 0.01, "{similarity}");
+    Ok(())
+}
+
+/// A role's cookie header is a handle with no cookie name of its own; a redirect that also sets
+/// a cookie must not lose it.
+#[tokio::test]
+async fn a_cookie_role_survives_a_redirect_that_sets_a_cookie() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0_u8; 8192];
+            let read = sock.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+            let head = if request.starts_with("GET /go ") {
+                "302 Found\r\nLocation: /next\r\nSet-Cookie: seen=1"
+            } else {
+                "200 OK"
+            };
+            if let Ok(mut log) = log.lock() {
+                log.push(request);
+            }
+            let resp = format!("HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let env = Env::new(addr, "cookie-redirect")?;
+    env.broker
+        .set_role_credential(protect::AuthRole::UserA, "Cookie", "sid=roleSession9Qm2Lx")?;
+    let (name, handle) = env
+        .broker
+        .role_header(protect::AuthRole::UserA)
+        .ok_or("role header")?;
+    let mut headers = HeaderList::new();
+    headers.push(name, handle);
+    let broker = env.broker.for_operator();
+    let req = ReplayRequest {
+        method: "GET".into(),
+        url: format!("http://{addr}/go"),
+        headers,
+        body: Vec::new(),
+    };
+    replay_following_redirects(
+        ReplayInput::Framed(&req),
+        &env.policy,
+        &env.store,
+        ReplayOptions {
+            vault_broker: Some(&broker),
+            blobs: Some(&env.blobs),
+            ..ReplayOptions::default()
+        },
+        RedirectMode::Always,
+        3,
+    )
+    .await?;
+    let log = seen.lock().map_err(|_| "lock")?;
+    assert_eq!(log.len(), 2);
+    assert!(log[1].contains("sid=roleSession9Qm2Lx"), "{}", log[1]);
+    assert!(log[1].contains("seen=1"), "{}", log[1]);
+    Ok(())
+}
+
+/// An HTTPS server with a certificate it signed itself, keeping connections open; `seen` holds
+/// the requests that reached it.
+async fn self_signed_server()
+-> Result<(SocketAddr, Arc<std::sync::Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        certified.key_pair.serialize_der(),
+    ));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![certified.cert.der().clone()], key)?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let (acceptor, log) = (acceptor.clone(), Arc::clone(&log));
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(sock).await else {
+                    return;
+                };
+                let mut buf = vec![0_u8; 8192];
+                while let Ok(read @ 1..) = tls.read(&mut buf).await {
+                    let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                    if let Ok(mut log) = log.lock() {
+                        log.push(request);
+                    }
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                    let _ = tls.flush().await;
+                }
+            });
+        }
+    });
+    Ok((addr, seen))
+}
+
+/// A role an agent names goes over a certificate that checks out, on a kept connection too,
+/// unless the person's binding of that host says otherwise.
+#[tokio::test]
+async fn a_role_goes_over_an_unverified_certificate_only_where_its_binding_says_so() -> TestResult {
+    let (addr, seen) = self_signed_server().await?;
+    let host = format!("localhost:{}", addr.port());
+    let url = format!("https://{host}/me");
+    let env = Env::new(addr, "role-tls")?;
+    let policy = ScopePolicy::new(vec![host.clone()], vec![], true);
+    let bind = |entry: String, at: i64| {
+        let settings = serde_json::json!({ "config": {
+            "identities": [ { "name": "alice", "headers": { "Authorization": "Bearer alice-T0ken-93kd" } } ],
+            "roleHosts": { "alice": [entry] },
+        }});
+        env.store
+            .set_kv(domain::AUTHZ_SETTINGS_KEY, &settings.to_string(), at)
+    };
+    let slot = proxy::replay::ConnectionSlot::default();
+    let send = async |role: Option<&proxy::authz::roles::Applied>| {
+        let mut headers = HeaderList::new();
+        if let Some(role) = role {
+            role.put(&mut headers)?;
+        }
+        let request = ReplayRequest {
+            method: "GET".into(),
+            url: url.clone(),
+            headers,
+            body: Vec::new(),
+        };
+        replay_with_options(
+            &request,
+            &policy,
+            &env.store,
+            ReplayOptions {
+                vault_broker: role.map(|role| &role.vault),
+                connection: Some(&slot),
+                tool_source: proxy::ToolSource::Agent,
+                ..ReplayOptions::default()
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+    };
+
+    bind(format!("https://{host}"), 1)?;
+    let role = proxy::authz::roles::apply(&env.store, &env.broker, "alice", &url)?;
+    // Without the role first, so that the refused send finds a kept connection.
+    send(None).await?;
+    for _ in 0..2 {
+        let why = send(Some(&role)).await.err().ok_or("sent")?;
+        assert!(why.contains(&format!("https+insecure://{host}")), "{why}");
+        assert!(why.contains("certificate not verified"), "{why}");
+    }
+    assert_eq!(seen.lock().map_err(|_| "lock")?.len(), 1);
+
+    bind(format!("https+insecure://{host}"), 2)?;
+    send(Some(&role)).await?;
+    let log = seen.lock().map_err(|_| "lock")?;
+    assert_eq!(log.len(), 2);
+    assert!(log[1].contains("alice-T0ken-93kd"), "{}", log[1]);
     Ok(())
 }

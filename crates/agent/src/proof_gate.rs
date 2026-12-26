@@ -3,6 +3,8 @@
 //! a gate is stored as dismissed with the reason; a draft missing an id, a CWE or CVSS metrics is
 //! an error and stores nothing.
 
+use protect::AgentVaultBroker;
+use proxy::authz::roles;
 use std::path::{Path, PathBuf};
 
 use domain::blobs::{BlobError, BlobStore};
@@ -155,6 +157,83 @@ pub struct ParsedSubmission {
     pub evidence: EvidenceClaim,
     pub attack_role: Option<String>,
     pub control_role: Option<String>,
+}
+
+/// What [`ParsedSubmission::apply_roles`] put on a proof.
+#[derive(Debug)]
+pub struct ProofRoles {
+    /// Sends the proof: it fills in the handles of the named roles and no other role's.
+    pub vault: AgentVaultBroker,
+    /// Says which role each request is sent as, and whose session looks over.
+    pub note: String,
+}
+
+impl ParsedSubmission {
+    /// Put the credentials of the roles the call names on the attack and the control.
+    ///
+    /// # Errors
+    /// A role that cannot be used on its request, or one that sends a header the call also
+    /// sets. Nothing may be sent then.
+    pub fn apply_roles(
+        &mut self,
+        store: &WorkspaceStore,
+        vault: &AgentVaultBroker,
+    ) -> Result<ProofRoles, String> {
+        let mut granted = Vec::new();
+        let mut notes = Vec::new();
+        for (side, request, name) in [
+            (
+                "attack",
+                &mut self.proof.attack,
+                self.attack_role.as_deref(),
+            ),
+            (
+                "control",
+                &mut self.proof.control,
+                self.control_role.as_deref(),
+            ),
+        ] {
+            let Some(name) = name else { continue };
+            let role = roles::apply(store, vault, name, &request.url)?;
+            role.refuse_conflict(
+                request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            )?;
+            let expired = if role.expired() {
+                " (its session looks expired)"
+            } else {
+                ""
+            };
+            notes.push(format!("{side} sent as {}{expired}", role.name));
+            for (header, handle) in role.headers {
+                granted.push(handle.clone());
+                // The call's anti-forgery cookies, which the conflict check let through, stay.
+                let own = header
+                    .eq_ignore_ascii_case("cookie")
+                    .then(|| {
+                        let key = request
+                            .headers
+                            .keys()
+                            .find(|key| key.eq_ignore_ascii_case("cookie"))?
+                            .clone();
+                        request.headers.remove(&key)
+                    })
+                    .flatten();
+                let value = match own {
+                    Some(own) => format!("{handle}; {own}"),
+                    None => handle,
+                };
+                request.headers.insert(header, value);
+            }
+        }
+        let handles: Vec<&str> = granted.iter().map(String::as_str).collect();
+        Ok(ProofRoles {
+            vault: vault.granting(&handles),
+            note: notes.join(", "),
+        })
+    }
 }
 
 fn request_part(
