@@ -87,7 +87,11 @@ fn is_scheme(word: &str) -> bool {
 
 /// `text` with every span taken out, and how many tags that wrote. Spans that overlap are one.
 /// A vault handle or a tag inside a span stays, so that masking twice changes nothing.
-pub(crate) fn apply(text: &str, mut spans: Vec<Span>) -> (String, usize) {
+pub(crate) fn apply(
+    text: &str,
+    mut spans: Vec<Span>,
+    label: Option<&dyn Fn(&str) -> String>,
+) -> (String, usize) {
     let Some(stand_in) = STAND_IN.as_ref() else {
         return (MASK.to_string(), 1);
     };
@@ -120,7 +124,11 @@ pub(crate) fn apply(text: &str, mut spans: Vec<Span>) -> (String, usize) {
             i += 1;
         }
         let rule = rule.or(if plain { None } else { inner_rule });
-        let mut tag = rule.map_or_else(|| MASK.to_string(), |rule| format!("[REDACTED:{rule}]"));
+        let mut tag = match (label, rule) {
+            (Some(label), _) => label(&text[start..end]),
+            (None, Some(rule)) => format!("[REDACTED:{rule}]"),
+            (None, None) => MASK.to_string(),
+        };
         if quoted {
             tag = format!("\"{tag}\"");
         }
@@ -459,6 +467,7 @@ fn value_spans(kind: Kind, value: &str, at: usize, spans: &mut Vec<Span>) {
                     .split_once('=')
                     .filter(|(name, _)| is_cookie_name(name.trim_end()));
                 match pair {
+                    Some((name, _)) if domain::is_csrf_name(name.trim_end()) => {}
                     Some((name, v)) => {
                         // A value with `=` in it can be further cookies joined to an attribute.
                         if !attribute(name.trim_end()) || v.contains('=') {
@@ -491,7 +500,7 @@ fn value_spans(kind: Kind, value: &str, at: usize, spans: &mut Vec<Span>) {
 pub(crate) fn mask_header_value(lower: &str, value: &str) -> String {
     let mut spans = Vec::new();
     value_spans(Kind::of(lower), value, 0, &mut spans);
-    apply(value, spans).0
+    apply(value, spans, None).0
 }
 
 impl<'t> Doc<'t> {
@@ -764,6 +773,10 @@ fn named(doc: &mut Doc<'_>, names: &Regex) {
         }
         if word == last_name && last_name > 0 {
             word = last_word;
+        }
+        // An anti-forgery token is read and sent back, as `csrf_access_token` is.
+        if domain::is_csrf_name(&text[word..name.end()]) {
+            continue;
         }
         let at = caps.get(0).map_or(name.end(), |m| m.end());
         let before = floor;

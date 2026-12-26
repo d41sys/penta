@@ -350,6 +350,13 @@ mod tests {
         assert_eq!(seed_traffic(&store, &lab.addr.to_string())?, 2);
         let bus = EventBus::new();
         let vault = AgentVaultBroker::ephemeral();
+        let hosts = [format!("http://{}", lab.addr)];
+        store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &serde_json::json!({ "config": { "roleHosts": { "user_a": hosts, "user_b": hosts } } })
+                .to_string(),
+            1,
+        )?;
         vault.set_role_credential(AuthRole::UserA, "Authorization", "Bearer demo-token-alice")?;
         vault.set_role_credential(AuthRole::UserB, "Authorization", "Bearer demo-token-bob")?;
 
@@ -401,6 +408,12 @@ mod tests {
         let replay_backend = ReplayLlmBackend::from_store(&store, "sess-idor-live")?;
         let replay_store = WorkspaceStore::open_in_memory()?;
         assert_eq!(seed_traffic(&replay_store, &lab.addr.to_string())?, 2);
+        replay_store.set_kv(
+            domain::AUTHZ_SETTINGS_KEY,
+            &serde_json::json!({ "config": { "roleHosts": { "user_a": hosts, "user_b": hosts } } })
+                .to_string(),
+            1,
+        )?;
         let mut replay_cfg = AutonomousConfig::new("sess-idor-replay");
         replay_cfg.record_turns = false;
         let replayed = run_autonomous_loop(

@@ -47,6 +47,7 @@ enum Kv {
 #[derive(Clone, Copy)]
 enum Safe {
     EmptyList,
+    EmptyObject,
     False,
     Text(&'static str),
 }
@@ -55,6 +56,7 @@ impl Safe {
     fn value(self) -> Value {
         match self {
             Self::EmptyList => Value::Array(Vec::new()),
+            Self::EmptyObject => Value::Object(serde_json::Map::new()),
             Self::False => Value::Bool(false),
             Self::Text(text) => Value::String(text.to_string()),
         }
@@ -119,7 +121,11 @@ fn kv_grant(key: &str) -> Option<Kv> {
             ("/client_certs", Safe::EmptyList),
             ("/bind_address", Safe::Text("127.0.0.1")),
         ]),
-        "authz_settings" => Kv::Fields(&[("/live", Safe::False)]),
+        "authz_settings" => Kv::Fields(&[
+            ("/live", Safe::False),
+            // Which hosts each role's credential may go to.
+            ("/config/roleHosts", Safe::EmptyObject),
+        ]),
         "agent_workbench_settings_v1" => Kv::Fields(&[
             ("/mcp_servers", Safe::EmptyList),
             ("/custom_agents", Safe::EmptyList),
@@ -216,13 +222,15 @@ fn strict_object(json: &str) -> Option<Value> {
 }
 
 /// [`strict_object`], with an object at every step on the way to each of `fields`.
-/// Whether the list `next` has every item of the list `stored`.
+/// Whether the list or table `next` has every item of `stored`.
 fn holds_all(next: Option<&Value>, stored: Option<&Value>) -> bool {
-    match (
-        next.and_then(Value::as_array),
-        stored.and_then(Value::as_array),
-    ) {
-        (Some(next), Some(stored)) => stored.iter().all(|item| next.contains(item)),
+    match (next, stored) {
+        (Some(Value::Array(next)), Some(Value::Array(stored))) => {
+            stored.iter().all(|item| next.contains(item))
+        }
+        (Some(Value::Object(next)), Some(Value::Object(stored))) => stored
+            .iter()
+            .all(|(name, item)| next.get(name) == Some(item)),
         _ => false,
     }
 }
@@ -841,7 +849,7 @@ impl WorkspaceStore {
         let trusted = self.trusted();
         let mut dropped = false;
         for (field, safe) in fields {
-            if !matches!(safe, Safe::EmptyList)
+            if !matches!(safe, Safe::EmptyList | Safe::EmptyObject)
                 || kv_field_grant(key, &stored, field, *safe).is_none_or(|g| trusted.holds(&g))
                 // Written back empty, the stored list is kept.
                 || next.pointer(field) == Some(&safe.value())

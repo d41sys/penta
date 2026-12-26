@@ -3755,7 +3755,7 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
             let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
             let blobs = BlobStore::for_workspace(&layout).map_err(|e| e.to_string())?;
             let bus = EventBus::new();
-            let vault = AgentVaultBroker::ephemeral();
+            let vault = AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
             warn_inactive_grants(&store, &workspace);
             let policy = scope_policy(&manifest, &store)?;
             let sid = session_id.unwrap_or_else(|| "agent-cli-session".to_string());
@@ -3982,7 +3982,8 @@ async fn execute_with_exit(cli: Cli) -> Result<ExitCode, String> {
                 let store = WorkspaceStore::open(&layout.db_file).map_err(|e| e.to_string())?;
                 let blobs = BlobStore::for_workspace(&layout).ok();
                 let bus = EventBus::new();
-                let vault = AgentVaultBroker::ephemeral();
+                let vault =
+                    AgentVaultBroker::ephemeral().with_mask_key(plugins::mask_key(&workspace));
                 let policy = scope_policy(&manifest, &store)?;
                 let prior_state = if let Some(ref run_id) = resume {
                     let prior = load_workflow_checkpoint(&store, run_id)
@@ -4760,6 +4761,7 @@ async fn serve_mcp_stdio(
         verifier: Some(&verifier),
         grants,
         docker: None,
+        view: plugins::workspace_view(&layout.root),
     };
     let stdin = io::BufReader::new(io::stdin());
     let stdout = io::stdout();
@@ -5417,6 +5419,7 @@ mod tests {
             verifier: None,
             grants: Default::default(),
             docker: None,
+            view: plugins::workspace_view(Path::new("")),
         };
         serve_mcp_stream(reader, &mut output, &ctx, None)
             .await

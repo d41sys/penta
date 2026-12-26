@@ -1326,8 +1326,10 @@ mod tests {
                         headers,
                         body: Vec::new(),
                     };
+                    // As the tool sends it for a call that named the role.
+                    let vault = host.vault.granting(&[&handle]);
                     let options = proxy::ReplayOptions {
-                        vault_broker: Some(&host.vault),
+                        vault_broker: Some(&vault),
                         ..proxy::ReplayOptions::default()
                     };
                     proxy::replay_with_options(&request, &policy, &host.store, options)

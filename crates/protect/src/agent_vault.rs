@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use aho_corasick::AhoCorasick;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use domain::{Actor, EventBus, EventKind, HeaderList};
+use domain::{Actor, EventBus, EventKind, HeaderList, is_csrf_name};
 use policy::{ActionRisk, PolicyDecision, ScopePolicy};
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,8 @@ struct HeaderBindings {
     /// Canonical vault key to what it is bound to.
     by_key: BTreeMap<String, HeaderBinding>,
     roles: BTreeMap<AuthRole, String>,
+    /// The handle each role's header was last sealed under.
+    named: BTreeMap<(String, String), String>,
 }
 
 #[derive(Clone)]
@@ -79,6 +81,20 @@ struct HeaderBinding {
     identity: bool,
     /// Changed or removed: never unsealed again, but still scrubbed from what leaves.
     retired: bool,
+    /// Which URLs the credential may go to.
+    hosts: Option<HostCheck>,
+}
+
+/// Whether a role's credential may go to a URL. Asked for every request that carries it.
+pub type HostCheck = Arc<dyn Fn(&Url) -> Option<HostCertificate> + Send + Sync>;
+
+/// What a role's binding asks of the certificate of a host it allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCertificate {
+    /// The credential goes only over a certificate that checks out.
+    MustVerify,
+    /// The person's binding says this host's certificate need not.
+    Any,
 }
 
 /// Stands in stored text where a vault secret was.
@@ -119,6 +135,8 @@ pub struct InjectedHttpRequest {
     /// The injected handles whose secrets may only travel over verified TLS: everything except
     /// the test-account header credentials, which go wherever the scope allows.
     pub verified_tls_handles: Vec<String>,
+    /// Some of those are a role's, named in an agent's call, whose binding can say otherwise.
+    pub role_needs_verified_tls: bool,
     pub redactor: ResponseRedactor,
 }
 
@@ -370,7 +388,8 @@ impl Needles {
 }
 
 /// A credential and the pieces of it a server may echo on their own: what follows an
-/// authentication scheme, a Basic password, and each cookie value of eight bytes or more.
+/// authentication scheme, a Basic password, and each cookie value of eight bytes or more that
+/// is not an anti-forgery token: that one has to be read and sent back.
 pub fn secret_parts(value: &str) -> Vec<Zeroizing<String>> {
     let mut parts = vec![Zeroizing::new(value.to_string())];
     let mut push = |part: &str| {
@@ -398,7 +417,8 @@ pub fn secret_parts(value: &str) -> Vec<Zeroizing<String>> {
         }
     }
     for piece in value.split(';') {
-        if let Some((_, v)) = piece.split_once('=')
+        if let Some((name, v)) = piece.split_once('=')
+            && !is_csrf_name(name.trim())
             && v.trim().len() >= 8
         {
             push(v.trim());
@@ -483,7 +503,7 @@ pub(crate) fn build_secret_variants(raw: &str) -> Vec<Zeroizing<String>> {
     out
 }
 
-fn percent_encode(s: &str, uppercase: bool, encode_all_bytes: bool) -> String {
+pub(crate) fn percent_encode(s: &str, uppercase: bool, encode_all_bytes: bool) -> String {
     let mut out = String::with_capacity(s.len().saturating_mul(3));
     for b in s.bytes() {
         if !encode_all_bytes
@@ -515,6 +535,10 @@ pub struct AgentVaultBroker {
     audit: ProtectionAuditLog,
     bindings: Arc<Mutex<HeaderBindings>>,
     operator: bool,
+    /// The role handles this copy of the vault fills in: those of a call that named the role.
+    granted: Arc<BTreeSet<String>>,
+    /// Keys the stand-ins of masked values, when they are to be told apart.
+    mask_key: Option<Arc<Zeroizing<[u8; 32]>>>,
 }
 
 impl std::fmt::Debug for AgentVaultBroker {
@@ -535,7 +559,22 @@ impl AgentVaultBroker {
             audit,
             bindings: Arc::default(),
             operator: false,
+            granted: Arc::default(),
+            mask_key: None,
         }
+    }
+
+    /// Masked values read as stand-ins keyed by `key`: the same value gives the same one, and
+    /// without the key a stand-in says nothing about a guess. `key` is made for one workspace
+    /// and stays outside it.
+    #[must_use]
+    pub fn with_mask_key(mut self, key: [u8; 32]) -> Self {
+        self.mask_key = Some(Arc::new(Zeroizing::new(key)));
+        self
+    }
+
+    pub(crate) fn mask_key(&self) -> Option<&[u8; 32]> {
+        self.mask_key.as_deref().map(|key| &**key)
     }
 
     /// The same vault for what the operator sends by hand (Authz and local replay), which may
@@ -567,6 +606,8 @@ impl AgentVaultBroker {
             audit,
             bindings: Arc::default(),
             operator: false,
+            granted: Arc::default(),
+            mask_key: None,
         }
     }
 
@@ -678,6 +719,7 @@ impl AgentVaultBroker {
                 header: header.to_string(),
                 identity: env == IDENTITY_ENV,
                 retired: false,
+                hosts: None,
             },
         );
         Ok(summary.canonical_key)
@@ -719,6 +761,78 @@ impl AgentVaultBroker {
         }
         bindings.roles.insert(role, key);
         Ok(())
+    }
+
+    /// Seal `value` as what the role `name` sends as `header`, to go only where `allowed`
+    /// says. The same pair keeps its handle, which names the role; a changed value retires it.
+    ///
+    /// # Errors
+    /// A header or value that cannot be sent, or a failed write to the vault.
+    pub fn seal_role(
+        &self,
+        name: &str,
+        header: &str,
+        value: &str,
+        allowed: HostCheck,
+    ) -> Result<String, AgentVaultError> {
+        validate_header(header, value)?;
+        let mut bindings = self.lock_bindings();
+        let slot = (name.to_string(), header.to_ascii_lowercase());
+        let old = bindings.named.get(&slot).cloned();
+        let key = match old.as_ref().filter(|key| self.holds(key, value)) {
+            Some(key) => key.clone(),
+            None => {
+                let label: String = name
+                    .chars()
+                    .map(|c| match c {
+                        c if c.is_ascii_alphanumeric() => c.to_ascii_lowercase(),
+                        _ => '-',
+                    })
+                    .take(32)
+                    .collect();
+                let key = self.store_header_credential(
+                    &mut bindings,
+                    ROLE_ENV,
+                    &format!("{label}_"),
+                    header,
+                    value,
+                )?;
+                if let Some(old) = old.and_then(|old| bindings.by_key.get_mut(&old)) {
+                    old.retired = true;
+                }
+                bindings.named.insert(slot, key.clone());
+                key
+            }
+        };
+        if let Some(bound) = bindings.by_key.get_mut(&key) {
+            bound.hosts = Some(allowed);
+        }
+        Ok(handle_for(&key))
+    }
+
+    /// A copy of the vault that fills in `handles` of role credentials. Every other copy
+    /// refuses them, so a call that did not name the role cannot send them.
+    #[must_use]
+    pub fn granting(&self, handles: &[&str]) -> Self {
+        let mut copy = self.clone();
+        copy.granted = Arc::new(
+            self.granted
+                .iter()
+                .cloned()
+                .chain(handles.iter().flat_map(|h| extract_vault_handles(h)))
+                .collect(),
+        );
+        copy
+    }
+
+    /// Let the header credential `handle` stands for go only where `allowed` says.
+    pub fn bind_hosts(&self, handle: &str, allowed: HostCheck) {
+        let mut bindings = self.lock_bindings();
+        for key in extract_vault_handles(handle) {
+            if let Some(bound) = bindings.by_key.get_mut(&key) {
+                bound.hosts = Some(Arc::clone(&allowed));
+            }
+        }
     }
 
     /// Whether the credential `value` stands for, or `value` itself, holds a JSON Web Token
@@ -854,6 +968,7 @@ impl AgentVaultBroker {
                 body: body.to_vec(),
                 injected_handles: Vec::new(),
                 verified_tls_handles: Vec::new(),
+                role_needs_verified_tls: false,
                 redactor: ResponseRedactor::default(),
             });
         }
@@ -926,6 +1041,18 @@ impl AgentVaultBroker {
             } else {
                 let reason = if bound.identity && !self.operator {
                     Some("a saved identity is used only by Authz and your own replays".to_string())
+                } else if !self.operator && !self.granted.contains(handle) {
+                    Some(
+                        "a role's credential is sent only by naming the role in the call \
+                         (`role`), not by writing its handle"
+                            .to_string(),
+                    )
+                } else if bound
+                    .hosts
+                    .as_ref()
+                    .is_some_and(|allowed| allowed(&parsed).is_none())
+                {
+                    Some(format!("this role is not bound to {host_port}"))
                 } else if !only_in_header(handle, &bound.header, url_str, headers, body_utf8) {
                     Some(format!(
                         "this credential is sent only as the value of '{}'",
@@ -1047,9 +1174,20 @@ impl AgentVaultBroker {
         };
 
         let injected_handles: Vec<String> = resolved.keys().cloned().collect();
+        // A role an agent named goes over a checked certificate whatever the workspace says;
+        // a person's own replay of it, and a saved identity, follow the workspace.
+        let role_must_verify = |handle: &String| {
+            self.granted.contains(handle)
+                && header_bound.get(handle).is_some_and(|bound| {
+                    // A binding that can no longer be read lifts nothing.
+                    bound.hosts.as_ref().and_then(|allowed| allowed(&parsed))
+                        != Some(HostCertificate::Any)
+                })
+        };
+        let role_needs_verified_tls = injected_handles.iter().any(role_must_verify);
         let verified_tls_handles = injected_handles
             .iter()
-            .filter(|h| !header_bound.contains_key(*h))
+            .filter(|h| !header_bound.contains_key(*h) || role_must_verify(h))
             .cloned()
             .collect();
         let redactor = ResponseRedactor {
@@ -1065,6 +1203,7 @@ impl AgentVaultBroker {
             body: out_body,
             injected_handles,
             verified_tls_handles,
+            role_needs_verified_tls,
             redactor,
         })
     }
@@ -1316,10 +1455,26 @@ mod tests {
         broker.set_role_credential(AuthRole::UserA, "Authorization", "Bearer role-9Qm2Lx")?;
         let (header, handle) = broker.role_header(AuthRole::UserA).ok_or("not stored")?;
         let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+        // Writing the handle is not naming the role.
+        let unnamed: HeaderList = [(header.clone(), handle.clone())].into_iter().collect();
+        assert!(
+            broker
+                .inject_http_request(
+                    "test",
+                    "GET",
+                    "http://127.0.0.1:3000/",
+                    &unnamed,
+                    b"",
+                    &policy,
+                    None,
+                )
+                .is_err()
+        );
+        let named = broker.granting(&[&handle]);
         let send = |url: &str, name: &str, body: &str| {
             let mut headers = HeaderList::new();
             headers.push(name, handle.clone());
-            broker.inject_http_request(
+            named.inject_http_request(
                 "test",
                 "POST",
                 url,
@@ -1659,8 +1814,9 @@ mod tests {
             broker.set_role_credential(AuthRole::UserA, "Authorization", &value)?;
             let (header, handle) = broker.role_header(AuthRole::UserA).ok_or("not stored")?;
             let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
+            let named = broker.granting(&[&handle]);
             let headers: HeaderList = [(header, handle)].into_iter().collect();
-            let sent = broker.inject_http_request(
+            let sent = named.inject_http_request(
                 "test",
                 "GET",
                 "http://127.0.0.1:3000/",
@@ -1720,7 +1876,7 @@ mod tests {
         let policy = ScopePolicy::new(vec!["127.0.0.1:3000".to_string()], vec![], true);
         let send = |broker: &AgentVaultBroker| {
             let headers: HeaderList = [(header.clone(), recorded.clone())].into_iter().collect();
-            broker.inject_http_request(
+            broker.granting(&[&recorded]).inject_http_request(
                 "test",
                 "GET",
                 "http://127.0.0.1:3000/",

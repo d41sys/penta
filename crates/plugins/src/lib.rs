@@ -59,7 +59,7 @@ pub use mcp::{
     McpToolDescriptor, McpWriteContext, PocFuture, PocSubmission, PocVerifier, ReEdit,
     ReProjectError, ReSession, ServerApproval, handle_mcp_server_request,
     handle_mcp_server_request_with_ctx, handle_mcp_server_request_with_re, is_read_tool,
-    is_write_tool, load_approval_rules, load_re_project, save_re_edit,
+    is_write_tool, load_approval_rules, load_re_project, mask_key, save_re_edit, workspace_view,
 };
 pub use mcp_http::{
     McpHttpError, RemoteMcpCall, RemoteMcpCallResult, RemoteMcpProbeResult, RemoteMcpServerConfig,

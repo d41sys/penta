@@ -525,17 +525,38 @@ fn a_run_without_prices_reports_no_dollar_amount() {
     assert!(!out.note.contains("dollar"), "{}", out.note);
 }
 
+/// The dollars the ledger must have free before it sends the first request of a case: a token for
+/// each byte of the largest one, the provider's overhead, and the shortest reply. Measured, since
+/// most of it is the tool schemas, which grow with every tool.
+fn price_of_a_first_request() -> f64 {
+    let lab = lab();
+    let (addr, bodies) = provider(|_| finish("nothing"));
+    let m = manifest();
+    let mut j = job(&m, &lab, lab_scope());
+    j.config.run_budget_usd = 0.0;
+    j.config.run_budget_tokens = 0;
+    j.budget = j.config.ledger();
+    let (input, output) = (
+        j.config.input_usd_per_million,
+        j.config.output_usd_per_million,
+    );
+    run_for(j, addr, &Arc::new(AtomicBool::new(false)));
+    let largest = bodies.lock().unwrap().iter().map(String::len).max();
+    let bytes = u32::try_from(largest.expect("a request was sent")).unwrap();
+    (f64::from(bytes + 1024) * input + 1024.0 * output) / 1_000_000.0
+}
+
 #[test]
 fn every_attempt_is_completed_stopped_by_the_budget_or_not_run() {
+    let first = price_of_a_first_request();
     // Dollars, tokens, whether one reply ends an attempt, and what follows: requests sent,
-    // attempts stopped, attempts not run. Four cases by three repetitions.
-    // A request is priced at about 0.051 dollars before it is sent, mostly for the tool schemas,
-    // and a reply costs 0.006.
+    // attempts stopped, attempts not run. Four cases by three repetitions. A reply costs 0.006,
+    // so half of that over the price of a request pays for exactly one.
     for (usd, tokens, one_reply, requests, stopped, not_run) in [
         (0.001, 0, true, 0, 0, 12),
-        (0.054, 0, true, 1, 0, 11),
-        (0.084, 0, true, 6, 0, 6),
-        (0.054, 0, false, 1, 1, 11),
+        (first + 0.003, 0, true, 1, 0, 11),
+        (first + 0.033, 0, true, 6, 0, 6),
+        (first + 0.003, 0, false, 1, 1, 11),
         (0.0, 2_400, true, 2, 0, 10),
         (0.0, 2_400, false, 2, 1, 11),
     ] {

@@ -33,14 +33,15 @@ use policy::{
 };
 use proxy::active::parameter_fingerprint;
 use proxy::api_map::API_MAP_TOOL;
+use proxy::authz::roles::{self, Applied};
 use proxy::replay::{ReplayOptions, ReplayRequest, ReplayResponse, replay_with_options};
 use proxy::suite::ToolSource;
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 
-use super::{scrub_mcp_export_value, scrub_sensitive_text};
 use crate::actions::{ActionRequest, action_risk, load_installed, run_action_schema, start_action};
 use crate::runner::DockerClient;
+use proxy::model_view::ModelView;
 
 /// A boxed future of one tool call; `Err` is a refusal or failure the caller can read.
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>;
@@ -83,6 +84,8 @@ pub struct PocSubmission<'a> {
     /// The source folder cited code references are read from.
     pub repo_root: Option<&'a Path>,
     pub proxy_url: Option<&'a str>,
+    /// The vault that holds the credentials of the roles a proof names.
+    pub view: &'a ModelView,
 }
 
 /// Future of one verification; `Ok` is the verdict the caller reads, `Err` means nothing was
@@ -117,6 +120,8 @@ pub struct McpWriteContext<'a> {
     pub grants: AgentGrants,
     /// The docker client for tier 2 plugins; `None` prepares the user's `docker` on demand.
     pub docker: Option<DockerClient>,
+    /// The vault roles are sent from, and what has been learned of the workspace's secrets.
+    pub view: ModelView,
 }
 
 impl std::fmt::Debug for McpWriteContext<'_> {
@@ -160,6 +165,21 @@ struct WriteTool {
 
 /// Every tool of this module. `tools/list` and `tools/call` both read this table.
 static WRITE_TOOLS: &[WriteTool] = &[
+    WriteTool {
+        name: "list_roles",
+        description: "List the logged-in roles of this workspace that `role` can name: their \
+                      hosts and which headers they send, never a value. A role with `unusable` \
+                      is refused until a person fixes what it says.",
+        schema: list_roles_schema,
+        mutating: false,
+        needs_verifier: false,
+        intent: list_roles_intent,
+        call: |ctx, _, _| {
+            Box::pin(async move {
+                roles::list(ctx.store, &ctx.view.vault).map(|roles| json!({ "roles": roles }))
+            })
+        },
+    },
     WriteTool {
         name: "send_http",
         description: "Send one HTTP request to an in-scope target and record it in History. \
@@ -327,7 +347,7 @@ pub(super) fn authorize_re(
     };
     authorize(ctx, name, &intent)
         .map(drop)
-        .map_err(|reason| text_result(&Value::String(scrub_sensitive_text(&reason)), true))
+        .map_err(|reason| text_result(&Value::String(reason), true))
 }
 
 /// The read-only tools of `penta mcp serve` that live outside this module.
@@ -361,17 +381,21 @@ pub async fn call_write_tool(
         .and_then(|t| offered(ctx, t))?;
     let empty = json!({});
     let args = arguments.unwrap_or(&empty);
-    let outcome = run(ctx, tool, args).await;
+    let outcome = if let Some(why) = roles::unsendable(tool.name, args) {
+        Err(why.to_string())
+    } else {
+        run(ctx, tool, args).await
+    };
     Some(match outcome {
         Ok(value) => text_result(&value, false),
-        Err(reason) => text_result(&Value::String(scrub_sensitive_text(&reason)), true),
+        Err(reason) => text_result(&Value::String(reason), true),
     })
 }
 
 fn text_result(value: &Value, is_error: bool) -> Value {
     let text = match value {
         Value::String(s) => s.clone(),
-        other => serde_json::to_string(&scrub_mcp_export_value(other)).unwrap_or_default(),
+        other => serde_json::to_string(other).unwrap_or_default(),
     };
     let mut out = json!({ "content": [{ "type": "text", "text": text }] });
     if is_error {
@@ -542,7 +566,13 @@ fn authorize_phase(
     } else {
         format!(" [{phase}]")
     };
-    let summary: String = scrub_sensitive_text(&format!("mcp {tool}{phase}: {}", intent.subject))
+    let summary: String = ctx
+        .view
+        .text(
+            ctx.store,
+            ctx.blobs,
+            &format!("mcp {tool}{phase}: {}", intent.subject),
+        )
         .chars()
         .take(AUDIT_SUMMARY_CHARS)
         .collect();
@@ -736,6 +766,20 @@ fn http_subject(method: &str, url: &str) -> String {
     format!("{method} {url}")
 }
 
+fn list_roles_schema() -> Value {
+    json!({ "type": "object", "additionalProperties": false, "properties": {} })
+}
+
+fn list_roles_intent(_: &McpWriteContext<'_>, _: &Value) -> Result<Intent, String> {
+    Ok(Intent {
+        risk: ActionRisk::Passive,
+        url: None,
+        effect: Effect::Read,
+        doubt: None,
+        subject: "list_roles".to_string(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // send_http / repeat_request
 // ---------------------------------------------------------------------------
@@ -751,9 +795,59 @@ fn send_http_schema() -> Value {
             "headers": { "type": "object", "additionalProperties": { "type": "string" } },
             "body": { "type": "string" },
             "body_encoding": { "type": "string", "enum": ["utf8", "base64"], "default": "utf8" },
-            "follow_redirects": { "type": "boolean", "default": false }
+            "follow_redirects": { "type": "boolean", "default": false },
+            "role": role_schema()
         }
     })
+}
+
+fn role_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Send as this logged-in role (list_roles names them); 'anon' sends no \
+                        credential. Do not also set the headers the role sends."
+    })
+}
+
+/// The role `args` names, checked against `url`, with its headers put on `headers`.
+fn apply_role(
+    ctx: &McpWriteContext<'_>,
+    args: &Value,
+    url: &str,
+    headers: &mut HeaderList,
+) -> Result<Option<Applied>, String> {
+    let Some(name) = opt_str_arg(args, "role")? else {
+        return Ok(None);
+    };
+    let applied = roles::apply(ctx.store, &ctx.view.vault, name, url)?;
+    applied.put(headers)?;
+    Ok(Some(applied))
+}
+
+/// Say in `out` which role the request was sent as, and when its session looks to be over.
+/// `left_origin` is set when a redirect led to another origin, where nothing of the role went.
+fn name_role(
+    out: &mut Value,
+    role: Option<&Applied>,
+    response: &ReplayResponse,
+    left_origin: bool,
+) {
+    let Some(role) = role else {
+        return;
+    };
+    out["role"] = json!(role.name);
+    if left_origin {
+        out["role_not_sent_on"] = json!(
+            "a redirect led to another origin: this last answer is to a request without the role"
+        );
+        return;
+    }
+    if role.looks_expired(response.status_code, &response.headers) {
+        out["session"] = json!(
+            "looks expired: the server or the token says this role's session is over. A person \
+             has to store a new one"
+        );
+    }
 }
 
 fn parse_send_http(args: &Value) -> Result<ReplayRequest, String> {
@@ -785,13 +879,17 @@ async fn send_http(
     args: &Value,
     policy: &ScopePolicy,
 ) -> Result<Value, String> {
-    let req = parse_send_http(args)?;
+    let mut req = parse_send_http(args)?;
     let follow = args
         .get("follow_redirects")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (last, hops) = send_recorded(ctx, policy, &req, follow).await?;
-    Ok(response_json(&last, &hops))
+    let url = req.url.clone();
+    let role = apply_role(ctx, args, &url, &mut req.headers)?;
+    let sent = send_recorded(ctx, policy, &req, follow, role.as_ref()).await?;
+    let mut out = response_json(ctx, &sent.last, &sent.ids)?;
+    name_role(&mut out, role.as_ref(), &sent.last, sent.left_origin);
+    Ok(out)
 }
 
 /// Send `req` through the proxy's replay engine, which checks scope again, pins the address at
@@ -802,7 +900,8 @@ async fn send_recorded(
     policy: &ScopePolicy,
     req: &ReplayRequest,
     follow: bool,
-) -> Result<(ReplayResponse, Vec<i64>), String> {
+    role: Option<&Applied>,
+) -> Result<Sent, String> {
     // Only a passive request follows redirects. A 307 or 308 resends the method and body to a
     // URL nobody authorized, so a request that needed approval stops at its 3xx.
     let follow = follow && ActionRisk::from_http_method(&req.method) == ActionRisk::Passive;
@@ -810,6 +909,8 @@ async fn send_recorded(
         blobs: ctx.blobs,
         actor_label: AUDIT_ACTOR,
         tool_source: ToolSource::Agent,
+        // Only a call that named a role sends with a vault that fills its handle.
+        vault_broker: role.map(|role| &role.vault),
         ..ReplayOptions::default()
     };
     let mut current = req.clone();
@@ -818,6 +919,7 @@ async fn send_recorded(
         .map_err(|e| e.to_string())?;
     let mut ids = vec![last.traffic_id];
     let send_tool = WRITE_TOOLS.iter().find(|t| t.name == "send_http");
+    let mut left_origin = false;
     while follow && ids.len() <= MAX_REDIRECT_FOLLOW {
         let (Some(tool), Some(next)) = (send_tool, redirect_hop(&current, &last)) else {
             break;
@@ -831,9 +933,26 @@ async fn send_recorded(
             .await
             .map_err(|e| e.to_string())?;
         ids.push(last.traffic_id);
+        left_origin |= origin(&current.url) != origin(&next.url);
         current = next;
     }
-    Ok((last, ids))
+    Ok(Sent {
+        last,
+        ids,
+        left_origin,
+    })
+}
+
+/// What [`send_recorded`] did.
+struct Sent {
+    last: ReplayResponse,
+    /// The History ids of all hops.
+    ids: Vec<i64>,
+    left_origin: bool,
+}
+
+fn origin(url: &str) -> Option<url::Origin> {
+    url::Url::parse(url).ok().map(|url| url.origin())
 }
 
 /// The request a passive request's redirect asks for: the `Location` resolved against the
@@ -878,16 +997,24 @@ fn headers_object(headers: &HeaderList) -> Value {
     json!(joined)
 }
 
-fn framed_excerpt(source: &str, text: &str) -> (String, bool) {
-    // Scrubbed before the cut, here and below: a cut can leave half of a secret.
-    let text = scrub_sensitive_text(text);
+fn framed_excerpt(ctx: &McpWriteContext<'_>, source: &str, text: &str) -> (String, bool) {
+    // Masked before the cut, here and below: a cut can leave half of a secret.
+    let text = ctx.view.text(ctx.store, ctx.blobs, text);
     let (cut, truncated) = truncate_bytes(&text, MAX_BODY_EXCERPT_BYTES);
     let framed = frame_untrusted_output(&generate_run_nonce(), source, cut);
     (framed, truncated)
 }
 
-fn response_json(resp: &ReplayResponse, hops: &[i64]) -> Value {
-    let (body, truncated) = framed_excerpt("http_response_body", &resp.body_utf8);
+fn response_json(
+    ctx: &McpWriteContext<'_>,
+    resp: &ReplayResponse,
+    hops: &[i64],
+) -> Result<Value, String> {
+    // What is about to be quoted is read for secrets in full, however long.
+    for id in hops {
+        ctx.view.learn_shown(ctx.store, ctx.blobs, *id)?;
+    }
+    let (body, truncated) = framed_excerpt(ctx, "http_response_body", &resp.body_utf8);
     let mut out = json!({
         "traffic_id": resp.traffic_id,
         "status_code": resp.status_code,
@@ -903,7 +1030,7 @@ fn response_json(resp: &ReplayResponse, hops: &[i64]) -> Value {
             "Redirects were followed and this is the last hop. The request you sent is History id {first} (the first hop): cite that one as verify_poc's control_traffic_id."
         ));
     }
-    out
+    Ok(out)
 }
 
 fn record_url(record: &TrafficRecord) -> String {
@@ -935,7 +1062,8 @@ fn repeat_request_schema() -> Value {
                     "body_encoding": { "type": "string", "enum": ["utf8", "base64"], "default": "utf8" }
                 }
             },
-            "follow_redirects": { "type": "boolean", "default": false }
+            "follow_redirects": { "type": "boolean", "default": false },
+            "role": role_schema()
         }
     })
 }
@@ -988,6 +1116,16 @@ fn build_repeat(
         let name = name.as_str().ok_or("'remove_headers' must hold strings")?;
         headers.remove(name);
     }
+    if args.get("role").is_some_and(|role| !role.is_null()) {
+        // The role named now replaces whoever sent the recorded request.
+        roles::strip_credentials(ctx.store, &mut headers)?;
+    } else if roles::strip_role_handles(&mut headers) {
+        return Err(
+            "this request was sent as a role; name the role to send it as in `role` ('anon' \
+             for none)"
+                .to_string(),
+        );
+    }
     for (name, value) in headers_arg(edits, "set_headers")? {
         headers.set(&name, value);
     }
@@ -1019,7 +1157,9 @@ async fn repeat_request(
     args: &Value,
     policy: &ScopePolicy,
 ) -> Result<Value, String> {
-    let (req, original) = build_repeat(ctx, args)?;
+    let (mut req, original) = build_repeat(ctx, args)?;
+    let url = req.url.clone();
+    let role = apply_role(ctx, args, &url, &mut req.headers)?;
     let follow = args
         .get("follow_redirects")
         .and_then(Value::as_bool)
@@ -1030,8 +1170,13 @@ async fn repeat_request(
         }
         _ => None,
     };
-    let (last, hops) = send_recorded(ctx, policy, &req, follow).await?;
-    let mut out = response_json(&last, &hops);
+    let Sent {
+        last,
+        ids,
+        left_origin,
+    } = send_recorded(ctx, policy, &req, follow, role.as_ref()).await?;
+    let mut out = response_json(ctx, &last, &ids)?;
+    name_role(&mut out, role.as_ref(), &last, left_origin);
     out["original"] = json!({
         "traffic_id": original.id,
         "status_code": original.status_code,
@@ -1073,7 +1218,7 @@ async fn run_plugin_action(
     let action = str_arg(args, "action")?;
     let (manifest, _) = load_installed(&ctx.workspace, plugin)?;
     // A refusal or failure can quote the plugin's command, so it is framed like the command.
-    let framed_error = |e: String| framed_excerpt("plugin_error", &e).0;
+    let framed_error = |e: String| framed_excerpt(ctx, "plugin_error", &e).0;
     let run = start_action(ActionRequest {
         caller: "mcp",
         workspace: &ctx.workspace,
@@ -1086,15 +1231,15 @@ async fn run_plugin_action(
     })
     .map_err(framed_error)?;
     let (command, outcome) = run.finish().await.map_err(framed_error)?;
-    Ok(outcome_json(&command, outcome))
+    Ok(outcome_json(ctx, &command, outcome))
 }
 
-fn outcome_json(command: &str, outcome: StreamedOutcome) -> Value {
-    let (command, _) = framed_excerpt("plugin_command", command);
+fn outcome_json(ctx: &McpWriteContext<'_>, command: &str, outcome: StreamedOutcome) -> Value {
+    let (command, _) = framed_excerpt(ctx, "plugin_command", command);
     match outcome {
         StreamedOutcome::Exited(o) => {
-            let stdout = scrub_sensitive_text(&o.stdout);
-            let stderr = scrub_sensitive_text(&o.stderr);
+            let stdout = ctx.view.text(ctx.store, ctx.blobs, &o.stdout);
+            let stderr = ctx.view.text(ctx.store, ctx.blobs, &o.stderr);
             let (stdout, _) = truncate_bytes(&stdout, MAX_BODY_EXCERPT_BYTES);
             let (stderr, _) = truncate_bytes(&stderr, MAX_BODY_EXCERPT_BYTES);
             let nonce = generate_run_nonce();
@@ -1194,7 +1339,7 @@ fn source_read(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
         return Err("'start_line' is after 'end_line'".to_string());
     }
     let slice: Vec<&str> = text.lines().skip(start - 1).take(end - start + 1).collect();
-    let joined = scrub_sensitive_text(&slice.join("\n"));
+    let joined = ctx.view.text(ctx.store, ctx.blobs, &slice.join("\n"));
     let (cut, truncated) = truncate_bytes(&joined, MAX_SOURCE_READ_BYTES);
     Ok(json!({
         "path": path,
@@ -1260,6 +1405,7 @@ fn source_grep(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
     let files = repo
         .list_files(MAX_REPO_LIST_FILES)
         .map_err(|e| e.to_string())?;
+    let masker = ctx.view.masker(ctx.store, ctx.blobs)?;
     let mut hits = Vec::new();
     let mut scanned: u64 = 0;
     let mut truncated = false;
@@ -1287,7 +1433,7 @@ fn source_grep(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, String>
                 hits.push(format!(
                     "{file}:{}:{}",
                     idx + 1,
-                    truncate_chars(&scrub_sensitive_text(line.trim()), MAX_GREP_LINE_CHARS)
+                    truncate_chars(&masker.scrub(line.trim()), MAX_GREP_LINE_CHARS)
                 ));
             }
         }
@@ -1404,9 +1550,10 @@ fn host_without_port(host: &str) -> String {
 }
 
 /// Where an exchange went, without the values of its query.
-fn exchange_place(record: &TrafficRecord) -> String {
+fn exchange_place(ctx: &McpWriteContext<'_>, record: &TrafficRecord) -> String {
     let path = record.path.split('?').next().unwrap_or(&record.path);
-    scrub_sensitive_text(&format!("{}{path}", record.host))
+    ctx.view
+        .text(ctx.store, ctx.blobs, &format!("{}{path}", record.host))
 }
 
 /// Where a finding is: its asset, its fingerprint and the words for it.
@@ -1475,7 +1622,7 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                             Some(name) => parameter_fingerprint(&cwe, &host, &record.path, name),
                             None => compute_finding_fingerprint(&cwe, &host, &record.path),
                         },
-                        text: exchange_place(&record),
+                        text: exchange_place(ctx, &record),
                     }
                 });
                 traffic_ids.push(*id);
@@ -1508,13 +1655,17 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
         key.update(line.as_bytes());
     }
     let id = format!("mcp-{}", &key.finalize().to_hex()[..16]);
-    let body = scrub_sensitive_text(&format!(
-        "{summary}\n\nEvidence:\n{}\n\nCounterevidence: {counter}",
-        lines.join("\n")
-    ));
+    let body = ctx.view.text(
+        ctx.store,
+        ctx.blobs,
+        &format!(
+            "{summary}\n\nEvidence:\n{}\n\nCounterevidence: {counter}",
+            lines.join("\n")
+        ),
+    );
     let record = FindingRecord {
         id,
-        title: scrub_sensitive_text(title),
+        title: ctx.view.text(ctx.store, ctx.blobs, title),
         severity,
         vuln_class: cwe,
         status: "candidate".to_string(),
@@ -1556,10 +1707,14 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
                 finding_id: finding_id.clone(),
                 traffic_id: *traffic_id,
                 poe_level: "L1".to_string(),
-                note: scrub_sensitive_text(&format!(
-                    "reported by an agent: {} | counterevidence: {counter}",
-                    truncate_chars(&scrub_sensitive_text(summary), 400)
-                )),
+                note: ctx.view.text(
+                    ctx.store,
+                    ctx.blobs,
+                    &format!(
+                        "reported by an agent: {} | counterevidence: {counter}",
+                        truncate_chars(&ctx.view.text(ctx.store, ctx.blobs, summary), 400)
+                    ),
+                ),
                 created_at_ms: now_ms(),
             })
             .map_err(|e| e.to_string())?;
@@ -1580,8 +1735,12 @@ fn record_finding(ctx: &McpWriteContext<'_>, args: &Value) -> Result<Value, Stri
             Some(id) => ctx.store.get_traffic_by_id(id).map_err(|e| e.to_string())?,
             None => None,
         };
-        reply["title"] = json!(scrub_sensitive_text(&stored.title));
-        reply["place"] = json!(exchange.as_ref().map_or(place.text, exchange_place));
+        reply["title"] = json!(ctx.view.text(ctx.store, ctx.blobs, &stored.title));
+        reply["place"] = json!(
+            exchange
+                .as_ref()
+                .map_or(place.text, |record| exchange_place(ctx, record))
+        );
     }
     Ok(reply)
 }
@@ -1713,6 +1872,7 @@ async fn verify_poc(
             blobs: ctx.blobs,
             repo_root: ctx.repo.as_ref().map(ConfinedRepo::root_path),
             proxy_url: ctx.proxy_url.as_deref(),
+            view: &ctx.view,
         })
         .await
 }

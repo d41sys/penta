@@ -144,7 +144,9 @@ pub use har::{
     HarWritten, export_traffic_har, export_traffic_har_redacted, redact_har_value,
     save_traffic_har, write_traffic_har,
 };
-pub use headers::{CREDENTIAL_HEADERS, HeaderList, is_credential_header};
+pub use headers::{
+    CREDENTIAL_HEADERS, HeaderList, is_credential_header, is_csrf_name, is_ordinary_value,
+};
 pub use hosts::{
     DiscoveredSshHost, HOST_ROUTING_PREFS_KV, HostConnectionState, HostError, HostKeyVerification,
     HostRegistry, HostRoutingPrefs, HostSource, LocalhostRouting, MAX_REMOTE_HOSTS,

@@ -550,6 +550,20 @@ pub(super) fn call(
     })
 }
 
+impl ReSession {
+    /// The workspace path the binary of `handle` was loaded from.
+    pub(super) fn path_of(&self, handle: &str) -> Option<&str> {
+        self.loaded.get(handle).map(|loaded| loaded.path.as_str())
+    }
+
+    /// The bytes of a workspace file, as `re_load` reads them.
+    pub(super) fn read(&self, path: &str) -> Result<Vec<u8>, (i64, String)> {
+        self.workspace()?
+            .read_bytes(path, MAX_RE_BINARY_BYTES as u64)
+            .map_err(|e| map_fs(path, e))
+    }
+}
+
 fn re_load(s: &mut ReSession, args: Option<&Value>) -> ToolResult {
     let a = Args::new("re_load", args, &["path"])?;
     let path = a.str_req("path", MAX_RE_PATH_BYTES)?;
@@ -944,6 +958,7 @@ mod tests {
                 verifier: None,
                 grants: Default::default(),
                 docker: None,
+                view: super::super::workspace_view(&self.dir),
             };
             self.runtime.block_on(handle_mcp_server_request_with_ctx(
                 &req,
