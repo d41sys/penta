@@ -499,17 +499,33 @@ async fn a_kept_connection_that_closes_under_a_get_is_tried_once_more() -> TestR
 
 #[tokio::test]
 async fn nothing_that_may_have_done_something_is_sent_twice() -> TestResult {
-    // A POST without a body, and a GET whose answer had begun.
-    for (tag, method, last) in [
-        ("race-post", "POST", &b""[..]),
-        ("race-begun", "GET", &b"HTTP/1.1 2"[..]),
+    const NONE: &[(&str, &str)] = &[];
+    // A POST without a body, a GET whose answer had begun, and GETs that ask for a change.
+    for (tag, method, path, headers, last) in [
+        ("race-post", "POST", "/2", NONE, &b""[..]),
+        ("race-begun", "GET", "/2", NONE, &b"HTTP/1.1 2"[..]),
+        ("race-query", "GET", "/2?_method=DELETE", NONE, &b""[..]),
+        (
+            "race-graphql",
+            "GET",
+            "/2?query=mutation%7Bban%7D",
+            NONE,
+            &b""[..],
+        ),
+        (
+            "race-header",
+            "GET",
+            "/2",
+            &[("X-HTTP-Method-Override", "PUT")][..],
+            &b""[..],
+        ),
     ] {
         let (addr, sent) = gives_up(last).await?;
         let store = WorkspaceStore::open_in_memory()?;
         let (proxy, _) = listener(tag, &store, 1 << 20, ProxyStartOptions::default()).await?;
         let mut client = H1::open(&proxy, addr.port()).await?;
         assert_eq!(client.get("/1").await?.0, 200);
-        let resp = client.request(method, "/2", &[]).await?;
+        let resp = client.request(method, path, headers).await?;
         assert_eq!(resp.status().as_u16(), 502, "{tag}");
         assert_eq!(noted(&sent).len(), 2, "{tag}: {:?}", noted(&sent));
         proxy.shutdown();

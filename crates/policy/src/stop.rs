@@ -198,6 +198,15 @@ impl Work {
         self.ticket.stopped().await;
     }
 
+    /// What `future` gives, or [`Stopped`] as soon as a stop is made, which drops it.
+    pub async fn unless_stopped<F: Future>(&self, future: F) -> Result<F::Output, Stopped> {
+        tokio::select! {
+            biased;
+            () = self.stopped() => Err(Stopped),
+            out = future => Ok(out),
+        }
+    }
+
     /// Set `flag`, the work's own cancel switch, when a stop is made.
     pub fn sets(&self, flag: Arc<AtomicBool>) {
         if self.is_stopped() {
