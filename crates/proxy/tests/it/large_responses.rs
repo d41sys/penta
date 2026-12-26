@@ -800,7 +800,9 @@ fn a_row_abandoned_while_its_response_arrives_keeps_what_it_said() -> TestResult
         let addr = stalls().await?;
         let (proxy, _) = start("abandoned", &store).await?;
         let mut client = H1::open(&proxy, addr.port()).await?;
-        let body = client.request("GET", "/", &[]).await?.into_body();
+        // Sent, but too large to keep.
+        let upload = Bytes::from(vec![b'u'; CAPTURE + 1]);
+        let body = client.send("POST", "/", &[], upload).await?.into_body();
         arriving(&store).await?;
         Ok::<_, Box<dyn std::error::Error>>((proxy, client, body))
     })?;
@@ -814,5 +816,8 @@ fn a_row_abandoned_while_its_response_arrives_keeps_what_it_said() -> TestResult
         "{}",
         row.state_reason
     );
+    assert!(row.request_body_missing);
+    let why = "request body not stored";
+    assert_eq!(row.state_reason.matches(why).count(), 1, "{row:?}");
     Ok(())
 }
