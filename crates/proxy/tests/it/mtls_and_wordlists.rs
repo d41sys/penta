@@ -708,7 +708,7 @@ async fn the_proxy_sends_a_client_certificate_only_for_the_host_it_is_saved_for(
     )?);
     let upstream = Upstream::direct().with_client_identity(HostPattern::parse("*")?, identity);
 
-    let blobs = std::env::temp_dir().join(format!("penta-proxy-mtls-{}", addr.port()));
+    let blobs = tempfile::tempdir()?;
     let own = format!("localhost:{}", addr.port());
     let running = proxy::start_proxy_with_options(
         proxy::ProxyConfig {
@@ -718,7 +718,7 @@ async fn the_proxy_sends_a_client_certificate_only_for_the_host_it_is_saved_for(
         ScopePolicy::new(vec![own.clone(), "also.example".to_string()], vec![], true)
             .for_operator(),
         WorkspaceStore::open_in_memory()?,
-        domain::BlobStore::open(&blobs)?,
+        domain::BlobStore::open(blobs.path())?,
         domain::EventBus::new(),
         "mtls",
         proxy::ProxyStartOptions::default().with_upstream(upstream),
@@ -741,8 +741,22 @@ async fn the_proxy_sends_a_client_certificate_only_for_the_host_it_is_saved_for(
             assert_eq!(answer.status(), status, "{host}, websocket: {websocket}");
         }
     }
+    // A rule can ask for the other host too.
+    running.rewrite.upsert_rule(proxy::RewriteRule {
+        id: "host".to_string(),
+        name: "host".to_string(),
+        enabled: true,
+        priority: 1,
+        phase: proxy::RewritePhase::Request,
+        matcher: proxy::RewriteMatcher::default(),
+        actions: vec![proxy::RewriteAction::SetHeader {
+            name: "Host".to_string(),
+            value: "also.example".to_string(),
+        }],
+    })?;
+    let answer = client.get(format!("https://{own}/")).send().await?;
+    assert_eq!(answer.status(), 502);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     running.shutdown();
-    let _ = std::fs::remove_dir_all(&blobs);
     Ok(())
 }

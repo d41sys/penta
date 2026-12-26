@@ -2,6 +2,7 @@
 //! offers and calling an approved tool.
 
 use domain::WorkspaceStore;
+use plugins::mcp_http::redact_auth as redact;
 use plugins::{
     AdmissionRecords, Admissions, McpError, McpToolDescriptor, RemoteMcpCall,
     RemoteMcpServerConfig, ServerApproval, call_remote_mcp_tool, probe_remote_mcp_tools,
@@ -264,65 +265,6 @@ fn remove_mcp_server(app: &mut App, id: String) {
             }
         },
     );
-}
-
-/// What a stored Authorization header must never show as: the whole value, each word of it (the
-/// token after `Bearer`), and for `Basic` what its base64 word says (`user:pass` and each part).
-fn secrets_of(header: &str) -> Vec<String> {
-    let header = header.trim();
-    let mut out = vec![header.to_string()];
-    for word in header.split_whitespace() {
-        out.push(word.to_string());
-        if header.to_ascii_lowercase().starts_with("basic ")
-            && let Some(plain) = base64_decode(word)
-        {
-            out.extend(plain.split(':').map(str::to_string));
-            out.push(plain);
-        }
-    }
-    // A word of 1 to 3 characters is hidden only inside the whole header, never on its own: a
-    // short fragment would blank every "a" in the text.
-    let whole = out.remove(0);
-    out.retain(|s| s.chars().count() >= 4);
-    out.insert(0, whole);
-    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    out.dedup();
-    out
-}
-
-/// A tiny standard-alphabet base64 reader, for a `Basic` word; `None` when it is not base64 text.
-fn base64_decode(word: &str) -> Option<String> {
-    let mut bits = 0u32;
-    let mut have = 0;
-    let mut bytes = Vec::new();
-    for c in word.trim_end_matches('=').chars() {
-        let v = match c {
-            'A'..='Z' => c as u32 - 'A' as u32,
-            'a'..='z' => c as u32 - 'a' as u32 + 26,
-            '0'..='9' => c as u32 - '0' as u32 + 52,
-            '+' | '-' => 62,
-            '/' | '_' => 63,
-            _ => return None,
-        };
-        bits = bits << 6 | v;
-        have += 6;
-        if have >= 8 {
-            have -= 8;
-            bytes.push((bits >> have) as u8);
-            bits &= (1 << have) - 1;
-        }
-    }
-    String::from_utf8(bytes).ok()
-}
-
-/// `text` with the server's stored Authorization header, or any part of it, written as `•••`:
-/// a server that echoes the request back must not put its token on the screen or in a log.
-fn redact(text: &str, auth_header: Option<&str>) -> String {
-    let mut out = text.to_string();
-    for secret in auth_header.map(secrets_of).unwrap_or_default() {
-        out = out.replace(&secret, "•••");
-    }
-    out
 }
 
 /// A probe's text from the server, with the stored header hidden from it.

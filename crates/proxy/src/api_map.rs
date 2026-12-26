@@ -9,11 +9,12 @@ use domain::{BlobStore, TrafficRecord, WorkspaceStore};
 use protect::ModelVisibleScrubber;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use crate::intercept::{STATIC_FILE_EXTENSIONS, path_extension};
 use crate::traffic_schema::{
-    MAX_SYNTH_EXCHANGES, NEXT_DATA_KEY, TrafficSchemaError, openapi_for_model,
-    samples_from_records, verify_zero_leak_gate,
+    MAX_SYNTH_EXCHANGES, NEXT_DATA_KEY, Sighting, TrafficSchemaError, extract_origin,
+    openapi_for_model, samples_from_records, verify_zero_leak_gate,
 };
 
 /// Most bytes of JSON one answer holds.
@@ -92,12 +93,34 @@ pub fn api_map(
     blobs: Option<&BlobStore>,
     query: &ApiMapQuery,
 ) -> Result<String, TrafficSchemaError> {
+    answer(store, blobs, query, None)
+}
+
+/// [`api_map`] of only the endpoints with an exchange that `judge` calls untested and none that
+/// it calls tested. An error when it ignores all there are: an empty list would say that
+/// everything was tested.
+pub fn api_map_of_untested(
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    query: &ApiMapQuery,
+    judge: &dyn Fn(&TrafficRecord) -> Sighting,
+) -> Result<String, TrafficSchemaError> {
+    answer(store, blobs, query, Some(judge))
+}
+
+fn answer(
+    store: &WorkspaceStore,
+    blobs: Option<&BlobStore>,
+    query: &ApiMapQuery,
+    judge: Option<&dyn Fn(&TrafficRecord) -> Sighting>,
+) -> Result<String, TrafficSchemaError> {
     let mut records = store
         .list_traffic(MAX_SYNTH_EXCHANGES)
         .map_err(|e| TrafficSchemaError::Store(e.to_string()))?;
     let older_not_read = records.len() == MAX_SYNTH_EXCHANGES;
     // An exchange without an answer says nothing about the API.
     records.retain(|r| (100..=599).contains(&r.status_code) && !is_static_file(r));
+    let sightings: Option<Vec<Sighting>> = judge.map(|judge| records.iter().map(judge).collect());
     let (samples, bodies_not_read) = samples_from_records(records, blobs, MAX_READ_BYTES);
 
     let mut scrubber = ModelVisibleScrubber::new(None);
@@ -106,10 +129,25 @@ pub fn api_map(
             scrubber.learn_headers(&headers.iter().cloned().collect());
         }
     }
-    let host = query.host.as_deref();
-    let (mut openapi, stats) = openapi_for_model(&samples, |origin| {
-        host.is_none_or(|host| is_origin(origin, host))
-    });
+    let asked = |origin: &str| {
+        query
+            .host
+            .as_deref()
+            .is_none_or(|host| is_origin(origin, host))
+    };
+    if let Some(sightings) = &sightings {
+        let mut judged = samples
+            .iter()
+            .zip(sightings)
+            .filter(|(_, sighting)| **sighting != Sighting::Ignored)
+            .filter_map(|(sample, _)| extract_origin(&Url::parse(&sample.url).ok()?));
+        if !judged.any(|origin| asked(&origin)) {
+            return Err(TrafficSchemaError::InvalidInput(
+                "no captured exchange is with an in-scope endpoint (on this `host`)".to_string(),
+            ));
+        }
+    }
+    let (mut openapi, stats) = openapi_for_model(&samples, asked, sightings.as_deref());
     mask_names(&mut openapi, &scrubber);
 
     let mut answer = match &query.path {
@@ -581,20 +619,18 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     struct Workspace {
-        dir: std::path::PathBuf,
         store: WorkspaceStore,
         blobs: BlobStore,
+        _dir: tempfile::TempDir,
     }
 
     impl Workspace {
         fn new(name: &str) -> Result<Self, Box<dyn std::error::Error>> {
-            let dir =
-                std::env::temp_dir().join(format!("penta-api-map-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = tempfile::Builder::new().prefix(name).tempdir()?;
             Ok(Self {
                 store: WorkspaceStore::open_in_memory()?,
-                blobs: BlobStore::open(&dir)?,
-                dir,
+                blobs: BlobStore::open(dir.path())?,
+                _dir: dir,
             })
         }
 
@@ -635,12 +671,6 @@ mod tests {
             assert!(text.len() <= MAX_ANSWER_BYTES + 1024, "{}", text.len());
             assert!(!text.contains("ordinary9Qm2Lx7"), "{text}");
             Ok(serde_json::from_str(&text)?)
-        }
-    }
-
-    impl Drop for Workspace {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 

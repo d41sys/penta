@@ -51,12 +51,12 @@ struct Env {
     store: WorkspaceStore,
     blobs: BlobStore,
     broker: AgentVaultBroker,
-    dir: std::path::PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl Env {
     fn new(addr: SocketAddr, name: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(format!("penta-closed-{name}-{}", std::process::id()));
+        let dir = tempfile::Builder::new().prefix(name).tempdir()?;
         let broker = AgentVaultBroker::ephemeral();
         broker.put_secret(
             "operator",
@@ -69,9 +69,9 @@ impl Env {
         Ok(Self {
             policy: ScopePolicy::new(vec![addr.to_string()], vec![], true),
             store: WorkspaceStore::open_in_memory()?,
-            blobs: BlobStore::open(dir.join("blobs"))?,
+            blobs: BlobStore::open(dir.path().join("blobs"))?,
             broker,
-            dir,
+            _dir: dir,
         })
     }
 
@@ -92,12 +92,6 @@ impl Env {
         assert!(body.starts_with("[REDACTED"), "{body}");
         assert!(!body.contains(SECRET));
         Ok(())
-    }
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

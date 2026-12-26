@@ -8,8 +8,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use domain::{BlobStore, EventBus, HeaderList, TrafficRecord, TrafficState, WorkspaceStore};
 use policy::{EgressPacer, PaceConfig, ScopePolicy};
@@ -49,14 +48,6 @@ pub(super) fn authority(base: &str) -> String {
         .to_string()
 }
 
-fn temp_dir(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("penta-juice-{label}-{nanos}"))
-}
-
 /// One workspace: store, blobs, the operator scope for Juice Shop and a fast pacer.
 pub(super) struct Workspace {
     base: String,
@@ -65,23 +56,23 @@ pub(super) struct Workspace {
     pub(super) bus: EventBus,
     pub(super) policy: ScopePolicy,
     pub(super) pacer: EgressPacer,
-    dir: PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl Workspace {
     pub(super) fn new(base: &str, label: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let dir = temp_dir(label);
+        let dir = tempfile::Builder::new().prefix(label).tempdir()?;
         Ok(Self {
             base: base.to_string(),
             store: WorkspaceStore::open_in_memory()?,
-            blobs: BlobStore::open(dir.join("blobs"))?,
+            blobs: BlobStore::open(dir.path().join("blobs"))?,
             bus: EventBus::new(),
             policy: ScopePolicy::new(vec![authority(base)], vec![], true),
             pacer: EgressPacer::new(PaceConfig {
                 requests_per_second: 200.0,
                 burst: 200.0,
             }),
-            dir,
+            _dir: dir,
         })
     }
 
@@ -154,12 +145,6 @@ impl Workspace {
 
     fn traffic(&self) -> Result<Vec<TrafficRecord>, Box<dyn std::error::Error>> {
         Ok(self.store.list_traffic(5_000)?)
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

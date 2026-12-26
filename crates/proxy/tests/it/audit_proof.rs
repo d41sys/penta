@@ -351,9 +351,8 @@ async fn an_error_seen_once_or_with_no_meaning_is_not_a_finding() -> TestResult 
 #[tokio::test]
 async fn a_boolean_finding_keeps_its_four_exchanges() -> TestResult {
     let addr = start_app(None).await?;
-    let dir = std::env::temp_dir().join(format!("penta-audit-proof-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let blobs = BlobStore::open(dir.join("blobs"))?;
+    let dir = tempfile::tempdir()?;
+    let blobs = BlobStore::open(dir.path().join("blobs"))?;
     let store = WorkspaceStore::open_in_memory()?;
     let expected = rows(&[
         ("attack", "7 AND 7=8"),
@@ -371,7 +370,6 @@ async fn a_boolean_finding_keeps_its_four_exchanges() -> TestResult {
     assert_eq!(evidence(&store, &id)?, expected);
     store.purge_all_traffic(&blobs)?;
     assert_eq!(evidence(&store, &id)?, expected);
-    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
@@ -420,9 +418,8 @@ async fn a_callback_names_the_request_that_caused_it() -> TestResult {
 
 #[tokio::test]
 async fn evidence_that_cannot_be_stored_is_told_and_the_finding_stays() -> TestResult {
-    let dir = std::env::temp_dir().join(format!("penta-audit-evidence-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let db = dir.join("workspace.sqlite");
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("workspace.sqlite");
     let store = WorkspaceStore::open(&db)?;
     rusqlite::Connection::open(&db)?.execute_batch(
         "CREATE TRIGGER refuse BEFORE INSERT ON finding_evidence
@@ -462,6 +459,5 @@ async fn evidence_that_cannot_be_stored_is_told_and_the_finding_stays() -> TestR
     assert_eq!(told[0].0, kept.id);
     assert!(told[0].1.contains("no room"), "{told:?}");
     drop(store);
-    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

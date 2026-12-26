@@ -1035,10 +1035,11 @@ fn clear_collection(app: &mut App) {
         host.organizer_clear_collection(id),
         move |app, _, result| match result {
             Ok(n) => {
+                let note = app.text("settings.backups.keep_note");
                 app.toast(
                     Tone::Neutral,
                     format!(
-                        "Cleared {} from {name}.",
+                        "Cleared {} from {name}. {note}",
                         ui::count_label(n, "item", "items")
                     ),
                 );
@@ -1179,7 +1180,8 @@ fn delete_item(app: &mut App, id: i64) {
         host.organizer_delete_items(vec![id]),
         |app, _, result| match result {
             Ok(_) => {
-                app.toast(Tone::Neutral, "Item deleted.");
+                let note = app.text("settings.backups.keep_note");
+                app.toast(Tone::Neutral, format!("Item deleted. {note}"));
                 reload_all(app);
             }
             Err(e) => app.toast(Tone::Danger, format!("Delete failed: {e}")),

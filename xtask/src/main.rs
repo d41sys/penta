@@ -25,6 +25,7 @@ struct Package {
 struct Dependency {
     name: String,
     kind: Option<String>,
+    features: Vec<String>,
 }
 
 /// Layer-1 pure-data crates must never depend on runtime, domain, CLI, UI, async, or DB crates.
@@ -50,13 +51,13 @@ const FORBIDDEN_IN_UI: &[&str] = &[
 
 /// The workspace crates each of these may link in production; dev-dependencies are free.
 const ALLOWED_INTERNAL: &[(&str, &[&str])] = &[
-    ("policy", &[]),
-    ("domain", &[]),
+    ("policy", &["os"]),
+    ("domain", &["os"]),
     ("protect", &["domain", "policy"]),
     ("proxy", &["domain", "policy", "protect"]),
     (
         "plugins",
-        &["domain", "policy", "proxy", "protocol", "settings"],
+        &["domain", "os", "policy", "proxy", "protocol", "settings"],
     ),
 ];
 
@@ -66,6 +67,29 @@ fn is_app(pkg: &Package) -> bool {
         .parent()
         .and_then(Path::parent)
         .is_some_and(|dir| dir.ends_with("apps"))
+}
+
+/// Crates that resolve Penta's own folder, or keep what a person allowed in it.
+const REACH_PENTA_HOME: &[&str] = &["os", "domain", "policy"];
+
+/// A crate that can reach Penta's folder builds its tests with `os/test-home`, so no test uses
+/// the folder of the person running it, whatever their shell has set.
+fn check_test_home(pkg: &Package, errors: &mut Vec<String>) {
+    let dev = |dep: &Dependency| dep.kind.as_deref() == Some("dev");
+    let reaches = pkg
+        .dependencies
+        .iter()
+        .any(|dep| dep.kind.is_none() && REACH_PENTA_HOME.contains(&dep.name.as_str()));
+    let guarded = pkg
+        .dependencies
+        .iter()
+        .any(|dep| dev(dep) && dep.name == "os" && dep.features.iter().any(|f| f == "test-home"));
+    if reaches && !guarded {
+        errors.push(format!(
+            "crate `{}` can reach Penta's folder: add `os = {{ path = \"…/os\", features = [\"test-home\"] }}` to its [dev-dependencies]",
+            pkg.name
+        ));
+    }
 }
 
 /// Each `tests/*.rs` is a binary of its own, linked against the whole crate and its dependencies.
@@ -141,6 +165,7 @@ fn check_layers() -> Result<(), String> {
             ));
         }
         check_test_binaries(pkg, &mut errors);
+        check_test_home(pkg, &mut errors);
         for dep in &pkg.dependencies {
             if dep.kind.as_deref() == Some("dev") {
                 continue;

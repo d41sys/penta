@@ -171,6 +171,7 @@ async fn mcp_send_http_takes_the_saved_rule() -> TestResult {
         workspace: std::env::temp_dir(),
         proxy_url: None,
         verifier: None,
+        grants: Default::default(),
         docker: None,
     };
     let request = JsonRpcRequest {

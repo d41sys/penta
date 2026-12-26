@@ -410,6 +410,11 @@ pub async fn execute_auth_macro_with_headers(
     blobs: Option<&BlobStore>,
     bus: Option<&EventBus>,
 ) -> Result<AuthMacroOutcome, String> {
+    // Off also means not set up on this computer: a workspace from elsewhere cannot have its
+    // login request sent by being picked from a list.
+    if !m.enabled {
+        return Err(format!("auth macro '{}' is off", m.name));
+    }
     if m.inject_header.trim().is_empty() || contains_crlf_or_nul(&m.inject_header) {
         return Err(
             "Auth macro inject_header is empty or contains forbidden characters".to_string(),

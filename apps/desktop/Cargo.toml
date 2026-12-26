@@ -65,6 +65,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tokio-rustls = "0.26"
 # Calls with something added to them, against the grant of the plain one.
 proptest.workspace = true
+os = { path = "../../crates/os", features = ["test-home"] }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -62,7 +62,6 @@ use self::state::{Doc, Modal};
 use self::threat::*;
 
 const MAX_REPO_FILES_UI: usize = 500;
-const MAX_TRAFFIC_CORRELATE: usize = 500;
 const MAX_LEDGER_LIMIT: usize = 500;
 /// Rows drawn in the hotspot and route lists; the counts above them say when more exist.
 const MAX_HOTSPOT_ROWS: usize = 150;

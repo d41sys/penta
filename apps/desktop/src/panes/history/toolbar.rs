@@ -478,7 +478,10 @@ fn purge_panel(app: &App, cx: &Cx, log: Log) -> El<App> {
     .child(
         ui::text::body(
             t,
-            "Deletes every recorded exchange of the host. It cannot be undone.",
+            format!(
+                "Deletes every recorded exchange of the host. It cannot be undone. {}",
+                cx.text("settings.backups.purge_note")
+            ),
         )
         .color(t.colors.text_muted),
     )
@@ -578,7 +581,8 @@ pub fn overlays(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
                 .field(ui::text::body(
                     cx.theme(),
                     format!(
-                        "This deletes {n} recorded exchanges from this workspace. It cannot be undone."
+                        "This deletes {n} recorded exchanges from this workspace. It cannot be undone. {}",
+                        cx.text("settings.backups.keep_note")
                     ),
                 ))
                 .primary("Delete", move |s: &mut App, _| {
@@ -596,8 +600,9 @@ pub fn overlays(app: &App, cx: &Cx, log: Log) -> Vec<El<App>> {
                 .field(ui::text::body(
                     cx.theme(),
                     format!(
-                        "This deletes all {} recorded exchanges of this workspace. It cannot be undone.",
-                        log.of(app).total
+                        "This deletes all {} recorded exchanges of this workspace. It cannot be undone. {}",
+                        log.of(app).total,
+                        cx.text("settings.backups.purge_note")
                     ),
                 ))
                 .primary("Purge All", move |s: &mut App, _| {

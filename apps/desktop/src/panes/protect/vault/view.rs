@@ -638,7 +638,8 @@ pub(in crate::panes::protect) fn dialogs(app: &App, cx: &Cx) -> Vec<El<App>> {
                     ui::text::body(
                         cx.theme(),
                         format!(
-                            "{name} and every earlier version of it are removed from the vault. This cannot be undone."
+                            "{name} and every earlier version of it are removed from the vault. This cannot be undone. {}",
+                            cx.text("settings.backups.keep_note")
                         ),
                     )
                     .w_full(),

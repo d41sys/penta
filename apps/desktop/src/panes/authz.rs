@@ -1061,7 +1061,9 @@ impl Host {
             let raw_records = run_records(&store, &spec, &settings.config)?;
             let records: Vec<TrafficRecord> = raw_records
                 .into_iter()
+                // A replay cannot be compared with part of the original answer.
                 .filter(|r| !is_static(&r.path) && policy.url_in_scope(&record_url(r)))
+                .filter(|r| !r.response_body_cut())
                 .collect();
             if records.is_empty() {
                 return Err("No matching in-scope 2xx proxied requests in history.".to_string());
@@ -2984,6 +2986,8 @@ mod tests {
                 "PENTA_STOP_TEST",
                 format!("{}|{held_addr}|{dead_addr}", dir.display()),
             )
+            // The shells it runs write their history here, not in the developer's home.
+            .env("HOME", &dir)
             .kill_on_drop(true)
             .spawn()
             .unwrap();

@@ -7,10 +7,8 @@ use std::time::{Duration, Instant};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const BIN: &str = env!("CARGO_BIN_EXE_cli");
-
 fn penta(home: &Path) -> Command {
-    let mut command = Command::new(BIN);
+    let mut command = crate::cli();
     command.env("PENTA_HOME", home);
     command
 }
@@ -24,6 +22,18 @@ fn stop_ends_a_running_proxy_and_turns_off_saved_live_checks() -> TestResult {
     assert!(init.status.success(), "{init:?}");
     let db = workspace.join("workspace.sqlite");
     domain::WorkspaceStore::open(&db)?.set_kv("authz_settings", r#"{"live":true}"#, 1)?;
+    // The commands below have a Penta folder of their own: allow live checks there.
+    let listed = penta(&home)
+        .args(["trust", "--workspace"])
+        .arg(&workspace)
+        .output()?;
+    let listed = String::from_utf8(listed.stdout)?;
+    let token = listed.split('\t').next().ok_or("nothing listed")?;
+    let trusted = penta(&home)
+        .args(["trust", "--accept", token, "--workspace"])
+        .arg(&workspace)
+        .output()?;
+    assert!(trusted.status.success(), "{trusted:?}");
 
     let mut proxy = penta(&home)
         .args(["proxy", "--listen", "127.0.0.1:0", "--workspace"])

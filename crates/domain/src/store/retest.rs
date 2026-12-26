@@ -455,10 +455,13 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        put_retest_check(&conn, finding_id, spec_json, now_ms)
+        put_retest_check(&conn, finding_id, spec_json, now_ms)?;
+        drop(conn);
+        self.record_retest_check(finding_id, spec_json)
     }
 
-    /// The check a retest of `finding_id` runs; `None` when none was configured.
+    /// The check a retest of `finding_id` runs; `None` when none was configured, or when the
+    /// one stored was not set on this machine.
     ///
     /// # Errors
     /// When the read fails.
@@ -467,13 +470,27 @@ impl WorkspaceStore {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(conn
+        let stored: Option<String> = conn
             .query_row(
                 "SELECT spec_json FROM finding_retest_checks WHERE finding_id = ?1",
                 params![finding_id],
                 |row| row.get(0),
             )
-            .optional()?)
+            .optional()?;
+        drop(conn);
+        Ok(stored.and_then(|spec| self.filter_retest_check(finding_id, spec)))
+    }
+
+    pub(super) fn stored_retest_checks(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT finding_id, spec_json FROM finding_retest_checks ORDER BY finding_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>().map_err(StoreError::from)
     }
 
     /// When a retest last reopened `finding_id` after it was closed.

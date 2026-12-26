@@ -105,6 +105,24 @@ fn save(
     });
 }
 
+/// Add `pattern` to the hosts that are not decrypted, then run `done`.
+pub(crate) fn keep_encrypted(
+    app: &mut App,
+    pattern: String,
+    done: impl FnOnce(&mut App) + Send + 'static,
+) {
+    save(
+        app,
+        move |settings| {
+            if !settings.tls_passthrough.contains(&pattern) {
+                settings.tls_passthrough.push(pattern);
+            }
+            Ok(SecretChanges::default())
+        },
+        done,
+    );
+}
+
 fn saved_toast(app: &mut App) {
     app.toast(Tone::Success, app.text("settings.upstream.saved"));
 }

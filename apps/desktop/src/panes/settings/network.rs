@@ -44,6 +44,21 @@ pub(super) fn load_proxy(app: &mut App) {
     });
 }
 
+/// Put proxy settings that cannot be read back to the defaults.
+fn reset_proxy(app: &mut App) {
+    let Some(host) = app.host.clone() else { return };
+    app.spawn(host.reset_listener(), |app, _, result| match result {
+        Ok(()) => {
+            app.toast(
+                Tone::Success,
+                app.text("settings.network.proxy_settings_were_reset"),
+            );
+            load_proxy(app);
+        }
+        Err(e) => app.toast(Tone::Danger, e),
+    });
+}
+
 fn save_listener(app: &mut App) {
     let Some(host) = app.host.clone() else { return };
     let Ok(port) = app.scope.port_input.trim().parse::<u16>() else {
@@ -472,6 +487,16 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                         Kind::Quiet,
                     )
                     .on_press(|s: &mut App, _| load_proxy(s))
+                    .build(cx),
+                )
+                .child(
+                    ui::button(
+                        cx,
+                        "settings-proxy-reset",
+                        cx.text("settings.network.reset_proxy_settings"),
+                        Kind::Quiet,
+                    )
+                    .on_press(|s: &mut App, _| reset_proxy(s))
                     .build(cx),
                 ),
         )],

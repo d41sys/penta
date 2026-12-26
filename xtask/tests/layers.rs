@@ -6,7 +6,12 @@ use std::process::Command;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// A workspace of `(directory, package, dependencies)`; a dependency is another member's name.
-fn workspace(tag: &str, members: &[(&str, &str, &[&str])]) -> std::io::Result<PathBuf> {
+/// It also holds `os`, which every member's tests use with `os_features`.
+fn workspace(
+    tag: &str,
+    members: &[(&str, &str, &[&str])],
+    os_features: &str,
+) -> std::io::Result<PathBuf> {
     let root = std::env::temp_dir().join(format!("penta-layers-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let dirs: Vec<String> = members.iter().map(|m| format!("\"{}\"", m.0)).collect();
@@ -14,10 +19,17 @@ fn workspace(tag: &str, members: &[(&str, &str, &[&str])]) -> std::io::Result<Pa
     std::fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[workspace]\nresolver = \"2\"\nmembers = [{}]\n",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/os\", {}]\n",
             dirs.join(", ")
         ),
     )?;
+    let os = root.join("crates/os");
+    std::fs::create_dir_all(os.join("src"))?;
+    std::fs::write(
+        os.join("Cargo.toml"),
+        "[package]\nname = \"os\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\ntest-home = []\n",
+    )?;
+    std::fs::write(os.join("src/lib.rs"), "")?;
     for (dir, name, deps) in members {
         let mut manifest = format!(
             "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n"
@@ -29,6 +41,10 @@ fn workspace(tag: &str, members: &[(&str, &str, &[&str])]) -> std::io::Result<Pa
                 root.join(path).display()
             ));
         }
+        manifest.push_str(&format!(
+            "\n[dev-dependencies]\nos = {{ path = \"{}\", features = [{os_features}] }}\n",
+            os.display()
+        ));
         std::fs::create_dir_all(root.join(dir).join("src"))?;
         std::fs::write(root.join(dir).join("Cargo.toml"), manifest)?;
         std::fs::write(root.join(dir).join("src/lib.rs"), "")?;
@@ -61,6 +77,7 @@ fn forbidden_production_edges_fail_the_check_and_are_named() -> TestResult {
         let root = workspace(
             &format!("{from}-{to}"),
             &[(from_dir, from, &[to]), (to_dir, to, &[])],
+            "\"test-home\"",
         )?;
         let (ok, err) = layers(&root)?;
         assert!(!ok, "{from} -> {to} passed");
@@ -84,9 +101,30 @@ fn allowed_edges_pass() -> TestResult {
             ("crates/proxy", "proxy", &["domain", "policy", "protect"]),
             ("apps/cli", "cli", &["proxy"]),
         ],
+        "\"test-home\"",
     )?;
     let (ok, err) = layers(&root)?;
     assert!(ok, "{err}");
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn a_crate_whose_tests_could_use_the_real_penta_folder_is_named() -> TestResult {
+    let root = workspace(
+        "real-home",
+        &[
+            ("crates/domain", "domain", &[]),
+            ("crates/protect", "protect", &["domain"]),
+        ],
+        "",
+    )?;
+    let (ok, err) = layers(&root)?;
+    assert!(!ok, "passed");
+    assert!(
+        err.contains("`protect` can reach Penta's folder") && !err.contains("`domain` can"),
+        "{err}"
+    );
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

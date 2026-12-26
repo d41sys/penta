@@ -190,9 +190,7 @@ pub(crate) fn config_dir(host: &Host) -> PathBuf {
     if cfg!(test) {
         return host.workspace_dir.clone();
     }
-    home_dir()
-        .map(|h| h.join(".penta"))
-        .unwrap_or_else(|| host.workspace_dir.clone())
+    os::penta_home().unwrap_or_else(|| host.workspace_dir.clone())
 }
 
 /// Resolve an agent command line through `penta-policy`: split without a shell, executable on

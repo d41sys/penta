@@ -448,6 +448,9 @@ fn delete_frame(app: &mut App, id: i64) {
         match res {
             Ok(gone) => {
                 crate::panes::history::actions::report_deletion(app, &gone, "frame", "frames");
+                if gone.deleted > 0 {
+                    app.toast(Tone::Neutral, app.text("settings.backups.keep_note"));
+                }
                 let s = &mut app.websockets.history;
                 if gone.deleted > 0 && s.selected_frame == Some(id) {
                     s.selected_frame = None;

@@ -38,7 +38,7 @@ async fn server() -> Result<(SocketAddr, UnboundedReceiver<String>), std::io::Er
 struct Lab {
     proxy: RunningProxy,
     store: WorkspaceStore,
-    dir: std::path::PathBuf,
+    _dir: tempfile::TempDir,
     addr: SocketAddr,
     heads: UnboundedReceiver<String>,
 }
@@ -58,8 +58,7 @@ impl Lab {
             .iter()
             .map(|host| host.replace("{addr}", &addr.to_string()))
             .collect();
-        let name = format!("penta-asked-{tag}-{passthrough}-{}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
+        let dir = tempfile::Builder::new().prefix(tag).tempdir()?;
         let store = WorkspaceStore::open_in_memory()?;
         let block = AssetInterceptRule {
             id: "block".to_string(),
@@ -85,7 +84,7 @@ impl Lab {
             )
             .for_operator(),
             store.clone(),
-            BlobStore::open(dir.join("blobs"))?,
+            BlobStore::open(dir.path().join("blobs"))?,
             EventBus::new(),
             tag,
             options
@@ -96,7 +95,7 @@ impl Lab {
         Ok(Self {
             proxy,
             store,
-            dir,
+            _dir: dir,
             addr,
             heads,
         })
@@ -118,12 +117,6 @@ impl Lab {
             .list_traffic(50)?
             .into_iter()
             .find(|row| row.path == path))
-    }
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -198,6 +191,44 @@ async fn a_host_outside_scope_is_treated_as_if_it_were_connected_to() -> TestRes
         lab.send(&path, &format!("Host: {}\r\n{kind}", lab.addr))
             .await?;
         assert!(lab.row(&path)?.is_some(), "{path} was not recorded");
+    }
+    Ok(())
+}
+
+/// A response too large to be read whole takes its own way through; scope decides there too.
+#[tokio::test]
+async fn an_out_of_scope_host_is_passed_through_untouched_whatever_the_size() -> TestResult {
+    const HUGE: usize = 33 * 1024 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = format!("HTTP/1.1 201 Created\r\nContent-Length: {HUGE}\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&vec![b'a'; HUGE]).await;
+        }
+    });
+    let lab = Lab::start(
+        "huge",
+        &[&addr.to_string()],
+        true,
+        ProxyStartOptions::default(),
+    )
+    .await?;
+    lab.proxy
+        .rewrite
+        .upsert_rule(mark(RewritePhase::Response, false, "rewritten"))?;
+    for (host, touched) in [("other.example", false), (&*addr.to_string(), true)] {
+        let mut client = TcpStream::connect(lab.proxy.addr).await?;
+        let head = format!("GET http://{addr}/{host} HTTP/1.1\r\nHost: {host}\r\n{CLOSE}\r\n");
+        client.write_all(head.as_bytes()).await?;
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await?;
+        assert!(answer.len() > HUGE, "{}", answer.len());
+        let head = String::from_utf8_lossy(&answer[..512]);
+        assert_eq!(head.contains("rewritten"), touched, "{head}");
+        assert_eq!(lab.row(&format!("/{host}"))?.is_some(), touched);
     }
     Ok(())
 }

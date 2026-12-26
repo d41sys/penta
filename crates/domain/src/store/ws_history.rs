@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::trust::JsonRule;
 use super::{DeletedTraffic, StoreError, TrafficTool, WorkspaceStore, clamp_query_limit};
 
 pub(super) const MIGRATION_0013_NAME: &str = "0013_websocket_connections";
@@ -139,6 +140,11 @@ pub struct NewWsConnection {
 
 impl WorkspaceStore {
     pub fn record_ws_frame(&self, frame: &WebSocketFrameRecord) -> Result<i64, StoreError> {
+        let written = self.insert_ws_frame(frame);
+        self.noted(written, super::recording::Unwritten::Lost)
+    }
+
+    fn insert_ws_frame(&self, frame: &WebSocketFrameRecord) -> Result<i64, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -273,6 +279,17 @@ impl WorkspaceStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(&format!("{CONNECTION_SELECT} ORDER BY c.id DESC LIMIT ?1"))?;
         let rows = stmt.query_map(params![clamp_query_limit(limit)], map_connection_row)?;
+        rows.collect::<Result<_, _>>().map_err(StoreError::from)
+    }
+
+    /// Every connection, newest first.
+    pub fn all_ws_connections(&self) -> Result<Vec<WsConnectionRecord>, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(&format!("{CONNECTION_SELECT} ORDER BY c.id DESC"))?;
+        let rows = stmt.query_map([], map_connection_row)?;
         rows.collect::<Result<_, _>>().map_err(StoreError::from)
     }
 
@@ -440,8 +457,15 @@ impl WorkspaceStore {
         })
     }
 
-    /// Ordered WebSocket rewrite rules as stored JSON documents.
+    /// Ordered WebSocket rewrite rules as stored JSON documents; one not given on this
+    /// machine reads as switched off.
     pub fn list_ws_rewrite_rules(&self) -> Result<Vec<String>, StoreError> {
+        let mut rules = self.stored_ws_rewrite_rules()?;
+        self.filter_json_rules(JsonRule::WebSocket, &mut rules);
+        Ok(rules)
+    }
+
+    pub(super) fn stored_ws_rewrite_rules(&self) -> Result<Vec<String>, StoreError> {
         let conn = self
             .conn
             .lock()
@@ -466,7 +490,8 @@ impl WorkspaceStore {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        drop(conn);
+        self.record_json_rules(JsonRule::WebSocket, rules_json)
     }
 }
 
@@ -659,7 +684,7 @@ mod tests {
             [],
         )?;
         let old = conn.last_insert_rowid();
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         assert!(store.ws_frame_annotations(None)?.is_empty());
         store.patch_ws_frame_annotations(&[old], Some("before 0022"), None, 1)?;
         assert_eq!(
@@ -675,9 +700,10 @@ mod tests {
     #[test]
     fn rewrite_rules_keep_order_on_replace() -> Result<(), StoreError> {
         let store = WorkspaceStore::open_in_memory()?;
-        store.replace_ws_rewrite_rules(&["b".to_string(), "a".to_string()])?;
-        store.replace_ws_rewrite_rules(&["c".to_string(), "b".to_string(), "a".to_string()])?;
-        assert_eq!(store.list_ws_rewrite_rules()?, vec!["c", "b", "a"]);
+        let [a, b, c] = ["a", "b", "c"].map(|id| format!(r#"{{"id":"{id}"}}"#));
+        store.replace_ws_rewrite_rules(&[b.clone(), a.clone()])?;
+        store.replace_ws_rewrite_rules(&[c.clone(), b.clone(), a.clone()])?;
+        assert_eq!(store.list_ws_rewrite_rules()?, vec![c, b, a]);
         Ok(())
     }
 
@@ -705,7 +731,7 @@ mod tests {
             )?;
         }
 
-        let store = WorkspaceStore::configure_and_migrate(conn)?;
+        let store = WorkspaceStore::configure_and_migrate(conn, None)?;
         let listed = store.list_ws_connections(10)?;
         assert_eq!(listed.len(), 1);
         let c = &listed[0];

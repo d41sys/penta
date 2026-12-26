@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 /// Built in pieces so no scanner reads this file as holding a token.
 fn token() -> String {
@@ -12,10 +12,7 @@ fn token() -> String {
 }
 
 fn run_penta(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cli"))
-        .args(args)
-        .output()
-        .expect("penta runs")
+    crate::cli().args(args).output().expect("penta runs")
 }
 
 /// A workspace whose name and one finding hold a token.

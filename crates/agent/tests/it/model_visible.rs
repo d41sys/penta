@@ -303,6 +303,16 @@ async fn no_echoed_credential_reaches_the_model_through_any_tool() -> TestResult
         call("assets", "list_assets", json!({})),
         call("map", "api_map", json!({})),
         call("endpoint", "api_map", json!({ "path": "/echoed" })),
+        call("untested", "api_map", json!({ "untested": true })),
+        call(
+            "covered",
+            "record_coverage",
+            json!({
+                "surface": "/echoed", "risk_area": "XSS", "outcome": "no_issue_found",
+                "traffic_ids": [1], "evidence": "plain text"
+            }),
+        ),
+        call("left", "api_map", json!({ "untested": true })),
     ]);
     let summary = env
         .run(
@@ -317,7 +327,9 @@ async fn no_echoed_credential_reaches_the_model_through_any_tool() -> TestResult
         assert!(wire.contains(sent), "the server never received {sent}");
     }
     // Every tool answered with framed target data.
-    for id in ["http", "diff", "search", "assets", "map", "endpoint"] {
+    for id in [
+        "http", "diff", "search", "assets", "map", "endpoint", "untested",
+    ] {
         let result = backend.result_of(id)?;
         assert!(result.contains("<untrusted_data nonce="), "{id}: {result}");
         assert_no_canary(&result, id);
@@ -326,6 +338,12 @@ async fn no_echoed_credential_reaches_the_model_through_any_tool() -> TestResult
     assert!(backend.result_of("search")?.contains("/echoed"));
     assert!(backend.result_of("map")?.contains("/echoed"));
     assert!(backend.result_of("endpoint")?.contains("responses"));
+    assert!(backend.result_of("untested")?.contains("/echoed"));
+    let left = backend.result_of("left")?;
+    assert!(
+        left.contains(r#""/echo""#) && !left.contains("/echoed"),
+        "{left}"
+    );
 
     assert_no_canary(&backend.requests()?, "a model request");
     assert_no_canary(

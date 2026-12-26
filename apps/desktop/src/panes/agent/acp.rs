@@ -806,11 +806,9 @@ pub fn reduce_acp_update(entries: &mut Vec<AgentEntry>, update: &Value, at_ms: i
 // ---- Host Actions -------------------------------------------------------------------------
 
 fn proxy_ca_cert_path(workspace_dir: &Path) -> Option<PathBuf> {
-    let home_ca = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    let home_ca = os::penta_home()
         .filter(|p| p.is_absolute())
-        .map(|h| h.join(".penta").join("proxy-ca").join(proxy::CA_CERT_FILE));
+        .map(|h| h.join("proxy-ca").join(proxy::CA_CERT_FILE));
     let ws_ca = workspace_dir.join("proxy-ca").join(proxy::CA_CERT_FILE);
     home_ca
         .filter(|p| p.is_file())

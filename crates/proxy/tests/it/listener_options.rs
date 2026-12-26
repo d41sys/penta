@@ -2,17 +2,16 @@
 
 use std::error::Error;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::in_folder::ProxyInFolder;
 use base64::Engine as _;
 use domain::{BlobStore, EventBus, WorkspaceStore};
 use policy::ScopePolicy;
 use proxy::{
-    CaCertFormat, HostPattern, ListenerRouting, ProxyConfig, ProxyStartOptions, RunningProxy,
-    UpstreamHop, UpstreamProxy, UpstreamProxyKind, UpstreamRule, WorkspaceCa,
-    start_proxy_with_options,
+    CaCertFormat, HostPattern, ListenerRouting, ProxyConfig, ProxyStartOptions, UpstreamHop,
+    UpstreamProxy, UpstreamProxyKind, UpstreamRule, WorkspaceCa, start_proxy_with_options,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -22,33 +21,27 @@ use tokio::net::{TcpListener, TcpStream};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("penta-{tag}-{}-{nanos}", std::process::id()))
-}
-
 async fn start(
     tag: &str,
     store: &WorkspaceStore,
     scope: Vec<String>,
     routing: ListenerRouting,
-) -> Result<RunningProxy, Box<dyn Error>> {
-    let dir = temp_dir(tag);
-    Ok(start_proxy_with_options(
+) -> Result<ProxyInFolder, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let running = start_proxy_with_options(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             ..ProxyConfig::default()
         },
         ScopePolicy::new(scope, vec![], true).for_operator(),
         store.clone(),
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         tag,
         ProxyStartOptions::default().with_upstream(proxy::Upstream::new(routing)),
     )
-    .await?)
+    .await?;
+    Ok(ProxyInFolder::new(running, dir))
 }
 
 fn rule(pattern: &str, hop: UpstreamHop) -> Result<UpstreamRule, String> {
@@ -399,10 +392,10 @@ async fn upstream_rules_route_first_match_and_fall_back_to_direct() -> TestResul
 
 #[test]
 fn der_export_is_the_same_certificate_as_pem_and_regeneration_replaces_it() -> TestResult {
-    let dir = temp_dir("ca-export");
-    let ca = WorkspaceCa::load_or_generate(&dir.join("ca"), "export")?;
-    let pem_path = dir.join("ca.pem");
-    let der_path = dir.join("ca.der");
+    let dir = tempfile::tempdir()?;
+    let ca = WorkspaceCa::load_or_generate(&dir.path().join("ca"), "export")?;
+    let pem_path = dir.path().join("ca.pem");
+    let der_path = dir.path().join("ca.der");
     ca.export_certificate(&pem_path, CaCertFormat::Pem)?;
     ca.export_certificate(&der_path, CaCertFormat::Der)?;
 
@@ -417,11 +410,10 @@ fn der_export_is_the_same_certificate_as_pem_and_regeneration_replaces_it() -> T
         .collect();
     assert_eq!(ca.fingerprint_sha256(), expected.join(":"));
 
-    let rotated = WorkspaceCa::regenerate(&dir.join("ca"), "export")?;
+    let rotated = WorkspaceCa::regenerate(&dir.path().join("ca"), "export")?;
     assert_ne!(rotated.fingerprint_sha256(), ca.fingerprint_sha256());
-    let reloaded = WorkspaceCa::load_or_generate(&dir.join("ca"), "export")?;
+    let reloaded = WorkspaceCa::load_or_generate(&dir.path().join("ca"), "export")?;
     assert_eq!(reloaded.fingerprint_sha256(), rotated.fingerprint_sha256());
 
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

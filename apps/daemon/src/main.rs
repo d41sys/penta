@@ -6,6 +6,7 @@
 //! write. Binds strictly to loopback with constant-time token auth,
 //! bounded connection concurrency, read timeouts, and capped NDJSON frame reads.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    host::diag::init("daemon");
     let workspace = std::env::args()
         .nth(1)
         .map(PathBuf::from)
@@ -45,7 +47,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(0);
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let local_addr = listener.local_addr()?;
-    println!(
+    // Not `println!`, which panics if whoever started the daemon stopped reading.
+    let _ = writeln!(
+        std::io::stdout(),
         "{}",
         serde_json::json!({
             "event": "daemon_ready",
@@ -61,7 +65,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (stream, _) = match listener.accept().await {
             Ok(conn) => conn,
             Err(err) => {
-                eprintln!("penta-daemon transient accept error: {err}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "penta-daemon transient accept error: {err}"
+                );
+                host::diag::log(
+                    host::diag::AppLogLevel::Warn,
+                    "daemon",
+                    &format!("accept failed: {err}"),
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }

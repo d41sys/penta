@@ -10,6 +10,7 @@
 
 mod actions;
 pub mod appearance;
+mod backups;
 pub mod browser;
 pub mod find;
 pub mod footer;
@@ -24,6 +25,7 @@ mod menubar;
 mod menus;
 mod palette;
 pub(crate) mod profile;
+mod recording;
 pub mod rendering;
 mod stage;
 pub(crate) mod stop;

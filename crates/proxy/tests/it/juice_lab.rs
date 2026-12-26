@@ -27,12 +27,12 @@ macro_rules! lab_or_skip {
     };
 }
 
-const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
-const JSON: (&str, &str) = ("Content-Type", "application/json");
+pub(super) const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
+pub(super) const JSON: (&str, &str) = ("Content-Type", "application/json");
 /// A TLS port of the lab.
 const LAB_TLS: &str = "127.0.0.1:3444";
 /// The name the lab's container has for the machine the tests run on.
-const HOST_FROM_LAB: &str = "host.docker.internal";
+pub(super) const HOST_FROM_LAB: &str = "host.docker.internal";
 
 fn audit(
     ws: &Workspace,
@@ -49,7 +49,12 @@ fn audit(
     }
 }
 
-fn post(ws: &Workspace, path: &str, content: &[(&str, &str)], body: &str) -> ReplayRequest {
+pub(super) fn post(
+    ws: &Workspace,
+    path: &str,
+    content: &[(&str, &str)],
+    body: &str,
+) -> ReplayRequest {
     ReplayRequest {
         method: "POST".to_string(),
         url: ws.url(path),
@@ -58,10 +63,19 @@ fn post(ws: &Workspace, path: &str, content: &[(&str, &str)], body: &str) -> Rep
     }
 }
 
-/// The session cookie of a lab user (`alice`, `bob` or `admin`).
-async fn lab_login(ws: &Workspace, user: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let body = format!("user={user}&password=lab-{user}");
-    let resp = ws.send(&post(ws, "/lab/login", &[FORM], &body)).await?;
+/// The login form of a lab user (`alice`, `bob` or `admin`), filled in.
+pub(super) fn login_body(user: &str) -> String {
+    format!("user={user}&password=lab-{user}")
+}
+
+/// The session cookie of a lab user.
+pub(super) async fn lab_login(
+    ws: &Workspace,
+    user: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let resp = ws
+        .send(&post(ws, "/lab/login", &[FORM], &login_body(user)))
+        .await?;
     let cookie = resp
         .headers
         .get("set-cookie")
@@ -360,7 +374,7 @@ async fn out_of_band_ids(ws: &Workspace) -> Result<BTreeSet<String>, Box<dyn std
 }
 
 /// A callback catcher on every interface: the container does not see the host's loopback.
-async fn lab_catcher(ws: &Workspace) -> Result<proxy::RunningOastCatcher, String> {
+pub(super) async fn lab_catcher(ws: &Workspace) -> Result<proxy::RunningOastCatcher, String> {
     proxy::start_oast_catcher(
         "0.0.0.0:0",
         true,
@@ -747,12 +761,8 @@ async fn the_shop_page_tracks_before_consent() -> TestResult {
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     };
-    let browser = Browser::launch(
-        &chrome,
-        &std::env::temp_dir().join("penta-lab-consent"),
-        &[],
-    )
-    .await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let config = BrowserCrawlConfig {
         max_depth: 0,
         dom_hooks: false,
@@ -761,6 +771,7 @@ async fn the_shop_page_tracks_before_consent() -> TestResult {
     let seeds = [ws.url("/lab/privacy/shop")];
     let control = AttackControl::default();
     let report = browser_crawl(&browser, &seeds, &config, ws.ctx(), &control, |_| {}).await?;
+    browser.close().await;
     let exchanges: Vec<PreConsentExchange> = report
         .script_requests
         .iter()
@@ -797,8 +808,8 @@ async fn browser_crawl_finds_dom_xss_and_script_only_pages() -> TestResult {
         eprintln!("no Chromium-family browser installed; skipping");
         return Ok(());
     };
-    let browser =
-        Browser::launch(&chrome, &std::env::temp_dir().join("penta-lab-dom"), &[]).await?;
+    let profile = tempfile::tempdir()?;
+    let browser = Browser::launch(&chrome, profile.path(), &[]).await?;
     let config = BrowserCrawlConfig {
         max_depth: 1,
         ..BrowserCrawlConfig::default()
@@ -806,6 +817,7 @@ async fn browser_crawl_finds_dom_xss_and_script_only_pages() -> TestResult {
     let seeds = [ws.url("/lab/dom?name=guest"), ws.url("/lab/app")];
     let control = AttackControl::default();
     let report = browser_crawl(&browser, &seeds, &config, ws.ctx(), &control, |_| {}).await?;
+    browser.close().await;
     let sources: BTreeSet<&str> = report.dom_hits.iter().map(|h| h.source.as_str()).collect();
     for wanted in ["URL query", "URL fragment", "postMessage"] {
         assert!(sources.contains(wanted), "{wanted} not in {sources:?}");

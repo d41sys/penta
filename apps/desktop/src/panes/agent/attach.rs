@@ -207,13 +207,18 @@ pub fn request_document(
     }
     let label = format!("{} {}{}", r.method, r.host, r.path);
     let text = format!(
-        "{} {} (status {})\n\nRequest headers:\n{}\n\nRequest body:\n{}\n\nResponse headers:\n{}\n\nResponse body:\n{}",
+        "{} {} (status {})\n\nRequest headers:\n{}\n\nRequest body:\n{}\n\nResponse headers:\n{}\n\nResponse body{}:\n{}",
         r.method,
         format_args!("{}{}", r.host, r.path),
         r.status_code,
         header_lines(&r.request_headers_json),
         body_text(blobs, r.request_blob_hash.as_deref(), scrubber),
         header_lines(&r.response_headers_json),
+        if r.response_body_cut() {
+            " (only part of it was recorded)"
+        } else {
+            ""
+        },
         body_text(blobs, r.response_blob_hash.as_deref(), scrubber),
     );
     Doc {

@@ -8,7 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use domain::store::DeletedTraffic;
-use domain::{EventKind, HeaderList, TrafficRecord, TrafficScheme, TrafficTool, WorkspaceEvent};
+use domain::store::MimeClass;
+use domain::{EventKind, TrafficScheme, TrafficTool, WorkspaceEvent};
 use policy::{ScopeProtocol, ScopeRuleKind, ScopeRuleSpec};
 use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{
@@ -24,11 +25,6 @@ use crate::panes::refresh::{Due, Refresh};
 use crate::panes::{Pane, history, issues, repeater, scope};
 use ui::theme;
 use ui::{self, FadeScroll, Kind, Tokens, grid, space};
-
-/// Newest exchanges the site map reads; matches `target_cmds.rs`.
-const SITE_MAP_ROW_LIMIT: usize = 10_000;
-/// Newest passive alerts counted against the rows.
-const ALERT_LIMIT: usize = 10_000;
 
 const TOOLBAR: &str = "sitemap-toolbar";
 const SOURCE: &str = "Site map";
@@ -51,11 +47,11 @@ fn indent_of(inset: f32, depth: usize) -> f32 {
     inset + depth.min(INDENT_LEVELS) as f32 * space::LG
 }
 
-fn record_scheme(record: &TrafficRecord) -> &'static str {
-    match record.scheme {
+fn record_scheme(scheme: TrafficScheme, host: &str) -> &'static str {
+    match scheme {
         TrafficScheme::Https => "https",
         TrafficScheme::Http => "http",
-        TrafficScheme::Unknown if record.host.ends_with(":443") => "https",
+        TrafficScheme::Unknown if host.ends_with(":443") => "https",
         TrafficScheme::Unknown => "http",
     }
 }
@@ -68,10 +64,6 @@ fn origin_schemes(scheme: &'static str, host_port: &str) -> Vec<&'static str> {
     } else {
         vec![scheme]
     }
-}
-
-fn record_url(record: &TrafficRecord) -> String {
-    format!("{}://{}{}", record_scheme(record), record.host, record.path)
 }
 
 fn tool_label(tool: TrafficTool) -> &'static str {
@@ -155,6 +147,20 @@ impl Mime {
             Mime::Css => "CSS",
             Mime::Image => "Images",
             Mime::Other => "Other",
+        }
+    }
+}
+
+impl From<MimeClass> for Mime {
+    /// The class History stored from the response's `Content-Type`, or its body without one.
+    fn from(class: MimeClass) -> Mime {
+        match class {
+            MimeClass::Html => Mime::Html,
+            MimeClass::Script => Mime::Script,
+            MimeClass::Json => Mime::Json,
+            MimeClass::Css => Mime::Css,
+            MimeClass::Image => Mime::Image,
+            MimeClass::Xml | MimeClass::Text | MimeClass::Other => Mime::Other,
         }
     }
 }
@@ -285,13 +291,9 @@ impl Host {
         async move {
             let operator_scope = scope.lock().await.for_operator();
             tokio::task::spawn_blocking(move || {
-                let traffic = store
-                    .list_traffic(SITE_MAP_ROW_LIMIT)
-                    .map_err(|e| e.to_string())?;
+                let traffic = store.list_site_exchanges().map_err(|e| e.to_string())?;
                 let found = store.list_findings().map_err(|e| e.to_string())?;
-                let alerts = store
-                    .list_passive_alerts(ALERT_LIMIT)
-                    .map_err(|e| e.to_string())?;
+                let alerts = store.all_passive_alerts().map_err(|e| e.to_string())?;
                 let mut findings: HashMap<i64, u32> = HashMap::new();
                 for id in found.iter().filter_map(|f| f.traffic_id) {
                     *findings.entry(id).or_default() += 1;
@@ -305,21 +307,22 @@ impl Host {
                 let host_issues = issues::count_by_host(&issues::raised_of(found, alerts));
                 let rows = traffic
                     .into_iter()
-                    .map(|record| SiteMapRow {
-                        in_scope: operator_scope.url_in_scope(&record_url(&record)),
-                        findings: findings.get(&record.id).copied().unwrap_or(0),
-                        scheme: record_scheme(&record),
-                        id: record.id,
-                        timestamp_ms: record.timestamp_ms,
-                        method: record.method,
-                        host: record.host,
-                        path: record.path,
-                        status_code: record.status_code,
-                        tool: record.tool,
-                        mime: HeaderList::from_json(&record.response_headers_json)
-                            .ok()
-                            .and_then(|h| h.get_joined("content-type"))
-                            .map_or(Mime::Other, |ct| Mime::of(&ct)),
+                    .map(|record| {
+                        let scheme = record_scheme(record.scheme, &record.host);
+                        let url = format!("{scheme}://{}{}", record.host, record.path);
+                        SiteMapRow {
+                            in_scope: operator_scope.url_in_scope(&url),
+                            findings: findings.get(&record.id).copied().unwrap_or(0),
+                            scheme,
+                            id: record.id,
+                            timestamp_ms: record.timestamp_ms,
+                            method: record.method,
+                            host: record.host,
+                            path: record.path,
+                            status_code: record.status_code,
+                            tool: record.tool,
+                            mime: record.mime_type.map_or(Mime::Other, Mime::from),
+                        }
                     })
                     .collect();
                 Ok(SiteMapData { rows, host_issues })
@@ -417,8 +420,9 @@ fn absorb(node: &mut SiteMapNode, row: &SiteMapRow) {
 
 /// The order of a node's children: by label, ignoring case, then by case.
 fn label_order(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_ascii_lowercase()
-        .cmp(&b.to_ascii_lowercase())
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
         .then_with(|| a.cmp(b))
 }
 
@@ -547,6 +551,9 @@ pub fn build_site_map(rows: &[SiteMapRow], filter: &MapFilter) -> Vec<SiteMapNod
     let needle = filter.text.trim().to_ascii_lowercase();
     let mut origins: Vec<SiteMapNode> = Vec::new();
     let mut origin_idx: HashMap<String, usize> = HashMap::new();
+    // Where each node below an origin stands among its parent's children, by its key: a folder
+    // may hold a hundred thousand of them.
+    let mut child_idx: HashMap<String, usize> = HashMap::new();
 
     for row in rows {
         if !keeps(row, filter, &needle) {
@@ -574,18 +581,16 @@ pub fn build_site_map(rows: &[SiteMapRow], filter: &MapFilter) -> Vec<SiteMapNod
         for seg in path_segments(&row.path) {
             path.push('/');
             path.push_str(seg);
-            let pos = if let Some(p) = current.children.iter().position(|c| c.label == seg) {
-                p
-            } else {
-                let p = current.children.len();
+            let key = format!("{}://{}{path}", row.scheme, row.host);
+            let pos = *child_idx.entry(key).or_insert_with(|| {
                 current.children.push(new_node(
                     row.scheme,
                     &row.host,
                     path.clone(),
                     seg.to_string(),
                 ));
-                p
-            };
+                current.children.len() - 1
+            });
             current = &mut current.children[pos];
             absorb(current, row);
         }
@@ -1317,6 +1322,13 @@ fn delete_dialog(app: &App, cx: &Cx, key: &str) -> Vec<El<App>> {
             node.label
         )
     };
+    // A whole host is purged; a folder is a deletion, which backups keep.
+    let note = if deletes_whole_host(node, &s.filter) {
+        "settings.backups.purge_note"
+    } else {
+        "settings.backups.keep_note"
+    };
+    let words = format!("{words} {}", cx.text(note));
     ui::dialog("sitemap-delete", title)
         .field(ui::text::body(cx.theme(), words).max_lines(6))
         .primary(title, move |app: &mut App, _| delete_host(app, &key))
@@ -2074,6 +2086,32 @@ pub fn view(app: &App, cx: &Cx) -> El<App> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use domain::TrafficRecord;
+
+    #[test]
+    fn a_folder_of_a_hundred_thousand_paths_builds_at_once() {
+        let rows: Vec<SiteMapRow> = (0..100_000)
+            .map(|id| SiteMapRow {
+                id,
+                timestamp_ms: id,
+                method: "GET".to_string(),
+                scheme: "https",
+                host: "target.test:443".to_string(),
+                path: format!("/api/items/{id}"),
+                status_code: 200,
+                tool: TrafficTool::Proxy,
+                in_scope: true,
+                findings: 0,
+                mime: Mime::Json,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let tree = build_site_map(&rows, &MapFilter::default());
+        let took = started.elapsed();
+        eprintln!("site map tree of 100k: {took:?}");
+        assert_eq!(tree[0].children[0].children[0].children.len(), 100_000);
+        assert!(took.as_secs() < 20, "{took:?}");
+    }
 
     fn mixed(n: i64) -> Vec<SiteMapRow> {
         let urls = [

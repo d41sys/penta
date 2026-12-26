@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
 use hickory_resolver::TokioResolver;
+use hickory_resolver::config::LookupIpStrategy;
 use thiserror::Error;
 use url::Url;
 
@@ -40,12 +41,18 @@ pub struct PinnedResolver {
 
 impl PinnedResolver {
     pub fn from_system() -> Result<Self, DnsPinError> {
+        // IPv4 addresses when there are any, else IPv6: callers that dial only the first
+        // address would otherwise lose `localhost` services and IPv4-only networks to `::1`
+        // and AAAA answers.
         let resolver = TokioResolver::builder_tokio()
+            .and_then(|mut builder| {
+                builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
+                builder.build()
+            })
             .map_err(|e| DnsPinError::ResolveFailed {
                 host: "<system>".to_string(),
                 message: e.to_string(),
-            })?
-            .build();
+            })?;
         Ok(Self { resolver })
     }
 
@@ -305,6 +312,18 @@ mod tests {
         assert_eq!(format_host_port("[::1]", 8080), "[::1]:8080");
         assert_eq!(format_host_port("127.0.0.1", 8080), "127.0.0.1:8080");
         assert_eq!(format_host_port("example.com", 443), "example.com:443");
+    }
+
+    #[tokio::test]
+    async fn localhost_pins_ipv4_first() -> Result<(), Box<dyn std::error::Error>> {
+        let policy = ScopePolicy::new(vec!["localhost".to_string()], vec![], true);
+        let pinned = PinnedResolver::from_system()?
+            .resolve_and_pin(&policy, "localhost", 8080, ActionRisk::Passive)
+            .await?;
+        // Several clients dial the first address alone, and a local service may listen on
+        // IPv4 only.
+        assert_eq!(pinned.first(), Some(&"127.0.0.1:8080".parse()?));
+        Ok(())
     }
 
     #[tokio::test]

@@ -501,6 +501,15 @@ pub(crate) async fn replay_once(
             return Err(ReplayError::PolicyDenied(reason));
         }
     }
+    // An agent's send that changes or deletes data needs a person's permission.
+    policy
+        .check_agent_send(
+            &working_method,
+            &working_url,
+            wire_headers.iter(),
+            wire_body,
+        )
+        .map_err(ReplayError::PolicyDenied)?;
 
     let upstream =
         Upstream::given_or_saved(options.upstream, store).map_err(ReplayError::Upstream)?;
@@ -772,12 +781,12 @@ pub(crate) async fn replay_once(
                     .map_err(ReplayError::Transport)?
                     .bytes
                 } else {
-                    let (resp_parts, resp_body) = upstream_resp.into_parts();
+                    let (resp_parts, mut resp_body) = upstream_resp.into_parts();
                     match tokio::time::timeout(
                         REPLAY_REQUEST_TIMEOUT,
                         crate::read_incoming_body_bounded(
                             &resp_parts.headers,
-                            resp_body,
+                            &mut resp_body,
                             domain::blobs::MAX_BODY_BYTES,
                         ),
                     )
@@ -2183,8 +2192,8 @@ mod redirect_tests {
             state: Default::default(),
             state_reason: String::new(),
         })?;
-        let dir = std::env::temp_dir().join(format!("penta-replay-blob-{}", std::process::id()));
-        let blobs = BlobStore::open(&dir)?;
+        let dir = tempfile::tempdir()?;
+        let blobs = BlobStore::open(dir.path())?;
         for given in [None, Some(&blobs)] {
             let err = replay_traffic_by_id(id, &HeaderList::new(), &policy, &store, given, None)
                 .await
@@ -2196,7 +2205,6 @@ mod redirect_tests {
             store.get_traffic_by_id(id + 1)?.is_none(),
             "nothing was sent or recorded"
         );
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

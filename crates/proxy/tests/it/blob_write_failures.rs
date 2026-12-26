@@ -5,7 +5,6 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -66,22 +65,25 @@ async fn counting_server() -> std::io::Result<(SocketAddr, Arc<AtomicUsize>)> {
     Ok((addr, hits))
 }
 
+/// A folder whose blob directory refuses writes until it is removed.
+struct ReadOnlyBlobs(tempfile::TempDir);
+
+impl Drop for ReadOnlyBlobs {
+    fn drop(&mut self) {
+        let blobs = self.0.path().join("blobs");
+        let _ = fs::set_permissions(blobs, fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// A store whose blob directory refuses writes.
 fn read_only_workspace(
     tag: &str,
-) -> Result<(PathBuf, WorkspaceStore, BlobStore), Box<dyn std::error::Error>> {
-    let dir = std::env::temp_dir().join(format!("penta-proxyfail-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
-    let blobs = BlobStore::open(dir.join("blobs"))?;
-    fs::set_permissions(dir.join("blobs"), fs::Permissions::from_mode(0o500))?;
-    Ok((dir, store, blobs))
-}
-
-fn remove(dir: PathBuf) -> std::io::Result<()> {
-    fs::set_permissions(dir.join("blobs"), fs::Permissions::from_mode(0o700))?;
-    fs::remove_dir_all(dir)
+) -> Result<(ReadOnlyBlobs, WorkspaceStore, BlobStore), Box<dyn std::error::Error>> {
+    let dir = tempfile::Builder::new().prefix(tag).tempdir()?;
+    let store = WorkspaceStore::open(dir.path().join("workspace.sqlite"))?;
+    let blobs = BlobStore::open(dir.path().join("blobs"))?;
+    fs::set_permissions(dir.path().join("blobs"), fs::Permissions::from_mode(0o500))?;
+    Ok((ReadOnlyBlobs(dir), store, blobs))
 }
 
 fn get(addr: SocketAddr, path: &str) -> ReplayRequest {
@@ -106,7 +108,7 @@ fn audit_get(addr: SocketAddr, path: &str) -> AuditRequest {
 struct Lab {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
-    dir: PathBuf,
+    dir: ReadOnlyBlobs,
     store: WorkspaceStore,
     blobs: BlobStore,
     policy: ScopePolicy,
@@ -159,11 +161,6 @@ impl Lab {
         }
         Ok(())
     }
-
-    fn end(self) -> TestResult {
-        remove(self.dir)?;
-        Ok(())
-    }
 }
 
 const UNSTORED: &str = "response body not stored";
@@ -180,18 +177,18 @@ async fn replay_keeps_a_failed_row_for_a_body_it_cannot_store() -> TestResult {
     assert!(err.contains("was sent") && err.contains(UNSTORED), "{err}");
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
 async fn replay_says_a_request_was_sent_when_history_refuses_the_row() -> TestResult {
     let lab = Lab::start("norow").await?;
-    let reader = WorkspaceStore::open_read_only(lab.dir.join("workspace.sqlite"))?;
+    let reader = WorkspaceStore::open_read_only(lab.dir.0.path().join("workspace.sqlite"))?;
     let result = replay_request(&get(lab.addr, "/"), &lab.policy, &reader, None, None).await;
     let err = result.err().ok_or("the replay succeeded")?.to_string();
     assert!(err.contains("was sent"), "{err}");
     assert_eq!(lab.hits(), 1);
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -219,7 +216,7 @@ async fn last_byte_race_reports_bodies_it_cannot_store() -> TestResult {
         );
     }
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -241,7 +238,6 @@ async fn group_sends_report_bodies_they_cannot_store() -> TestResult {
         assert!(first.contains(UNSTORED), "{mode:?}: {first}");
         assert!(outcomes.iter().all(|o| o.error.is_some()), "{outcomes:?}");
         lab.assert_rows_marked()?;
-        lab.end()?;
     }
     Ok(())
 }
@@ -264,7 +260,7 @@ async fn race_burst_reports_bodies_it_cannot_store() -> TestResult {
         assert!(attempt.traffic_id > 0, "{attempt:?}");
     }
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -282,7 +278,7 @@ async fn api_scan_stops_and_says_history_failed() -> TestResult {
     assert!(format!("{report:?}").contains(UNSTORED), "{report:?}");
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -302,7 +298,7 @@ async fn active_audit_stops_and_says_history_failed() -> TestResult {
     );
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -336,7 +332,7 @@ async fn parameter_mining_and_jwt_attack_say_history_failed() -> TestResult {
         "{report:?}"
     );
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -365,7 +361,7 @@ async fn content_discovery_stops_and_says_history_failed() -> TestResult {
     );
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -386,7 +382,7 @@ async fn desync_scan_stops_and_says_history_failed() -> TestResult {
     assert_eq!(report.skipped, 0, "{report:?}");
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -414,7 +410,7 @@ async fn authorization_check_says_history_failed() -> TestResult {
     assert!(format!("{result:?}").contains(UNSTORED), "{result:?}");
     assert_eq!(lab.hits(), 1);
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -449,13 +445,13 @@ async fn intruder_does_not_resend_what_it_could_not_record() -> TestResult {
         );
     }
     lab.assert_rows_marked()?;
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
 async fn capture_marks_an_exchange_whose_bodies_it_cannot_store() -> TestResult {
     let addr = server().await?;
-    let (dir, store, blobs) = read_only_workspace("capture")?;
+    let (_dir, store, blobs) = read_only_workspace("capture")?;
     let proxy = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -471,7 +467,7 @@ async fn capture_marks_an_exchange_whose_bodies_it_cannot_store() -> TestResult 
     let mut client = TcpStream::connect(proxy.addr).await?;
     client
         .write_all(
-            format!("POST http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
+            format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await?;
@@ -484,13 +480,11 @@ async fn capture_marks_an_exchange_whose_bodies_it_cannot_store() -> TestResult 
     assert_eq!(row.status_code, 200);
     assert!(row.request_blob_hash.is_none() && row.response_blob_hash.is_none());
     assert!(
-        row.state_reason.contains("request body not stored")
-            && row.state_reason.contains("response body not stored"),
+        row.state_reason.contains("response body not stored"),
         "{}",
         row.state_reason
     );
     proxy.shutdown();
-    remove(dir)?;
     Ok(())
 }
 
@@ -533,7 +527,10 @@ async fn file_server(size: usize) -> std::io::Result<SocketAddr> {
 /// A writable workspace beside a [`file_server`] serving `size` bytes.
 async fn file_lab(tag: &str, size: usize) -> Result<Lab, Box<dyn std::error::Error>> {
     let (dir, store, blobs) = read_only_workspace(tag)?;
-    fs::set_permissions(dir.join("blobs"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(
+        dir.0.path().join("blobs"),
+        fs::Permissions::from_mode(0o700),
+    )?;
     let addr = file_server(size).await?;
     Ok(Lab {
         addr,
@@ -559,7 +556,7 @@ async fn replay_stores_a_response_over_16_mib() -> TestResult {
     let row = lab.store.list_traffic(1)?.pop().ok_or("no history row")?;
     let hash = row.response_blob_hash.ok_or("body not stored")?;
     assert_eq!(lab.blobs.get(&hash)?.len(), BIG);
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -574,7 +571,7 @@ async fn replay_keeps_a_response_too_large_to_store() -> TestResult {
     assert_eq!(row.state, TrafficState::Complete);
     assert!(row.response_blob_hash.is_none());
     assert!(row.state_reason.contains(UNSTORED), "{}", row.state_reason);
-    lab.end()
+    Ok(())
 }
 
 /// Discovers `big.bin`, then `later`, with `lab`'s blob store.
@@ -608,7 +605,7 @@ async fn content_discovery_goes_on_past_a_file_over_16_mib() -> TestResult {
         .ok_or("no history row")?;
     let hash = row.response_blob_hash.ok_or("body not stored")?;
     assert_eq!(lab.blobs.get(&hash)?.len(), BIG);
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
@@ -619,11 +616,11 @@ async fn content_discovery_goes_on_past_a_file_too_large_to_store() -> TestResul
     assert_eq!(report.error, None);
     assert_eq!(report.requests_sent, 4, "{report:?}");
     assert_eq!(report.found.len(), 1);
-    lab.end()
+    Ok(())
 }
 
 #[tokio::test]
-async fn capture_says_a_body_over_its_limit_was_not_stored() -> TestResult {
+async fn capture_keeps_the_start_of_a_body_over_its_limit_and_says_it_is_cut() -> TestResult {
     let lab = file_lab("overcapture", 64).await?;
     let proxy = start_proxy(
         ProxyConfig {
@@ -653,8 +650,209 @@ async fn capture_says_a_body_over_its_limit_was_not_stored() -> TestResult {
     assert!(response.ends_with(&[b'a'; 64]));
     let row = lab.store.list_traffic(10)?.pop().ok_or("no history row")?;
     assert_eq!(row.state, TrafficState::Complete);
-    assert!(row.response_blob_hash.is_none());
-    assert!(row.state_reason.contains(UNSTORED), "{}", row.state_reason);
+    let kept = row.response_blob_hash.ok_or("no part kept")?;
+    assert_eq!(lab.blobs.get(&kept)?, [b'a'; 16]);
+    assert!(
+        row.state_reason.contains(domain::CAPTURE_CUT_REASON),
+        "{}",
+        row.state_reason
+    );
     proxy.shutdown();
-    lab.end()
+    Ok(())
+}
+
+/// Make every `change` to the History table fail as a full disk does, from a second connection.
+fn fill_the_disk(dir: &std::path::Path, change: &str) -> Result<(), rusqlite::Error> {
+    rusqlite::Connection::open(dir.join("workspace.sqlite"))?.execute_batch(&format!(
+        "CREATE TRIGGER disk_full BEFORE {change} ON traffic_exchanges
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;"
+    ))
+}
+
+fn free_the_disk(dir: &std::path::Path) -> Result<(), rusqlite::Error> {
+    rusqlite::Connection::open(dir.join("workspace.sqlite"))?
+        .execute_batch("DROP TRIGGER disk_full")
+}
+
+async fn fetch(proxy: SocketAddr, addr: SocketAddr) -> Result<String, Box<dyn std::error::Error>> {
+    let mut client = TcpStream::connect(proxy).await?;
+    client
+        .write_all(
+            format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response)).await??;
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+#[tokio::test]
+async fn the_proxy_sends_nothing_it_cannot_record_and_resumes_by_itself() -> TestResult {
+    let (addr, served) = counting_server().await?;
+    let dir = std::env::temp_dir().join(format!("penta-proxyfail-full-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        store.clone(),
+        BlobStore::open(dir.join("blobs"))?,
+        EventBus::new(),
+        "full",
+    )
+    .await?;
+
+    fill_the_disk(&dir, "INSERT")?;
+    let refused = fetch(proxy.addr, addr).await?;
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    assert!(refused.contains("cannot record"), "{refused}");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+    let status = store.recording_status();
+    assert_eq!((status.refused, status.lost), (1, 0));
+    assert!(status.fault.is_some_and(|why| why.contains("disk is full")));
+
+    free_the_disk(&dir)?;
+    assert!(fetch(proxy.addr, addr).await?.starts_with("HTTP/1.1 200"));
+    assert_eq!(store.recording_status().fault, None);
+
+    // Full only once the request is out: the answer is delivered and counted as lost.
+    fill_the_disk(&dir, "UPDATE")?;
+    assert!(fetch(proxy.addr, addr).await?.starts_with("HTTP/1.1 200"));
+    assert_eq!(store.recording_status().lost, 1);
+
+    proxy.shutdown();
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// The row of a response that takes seconds is written while it arrives and again at its end.
+#[tokio::test]
+async fn a_slow_response_that_cannot_be_recorded_is_one_loss() -> TestResult {
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = origin.local_addr()?;
+    tokio::spawn(async move {
+        let (mut socket, _) = origin.accept().await?;
+        let _ = socket.read(&mut [0_u8; 4096]).await?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nfirst")
+            .await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        socket.write_all(b", last").await
+    });
+    let (dir, store, blobs) = read_only_workspace("slow-loss")?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        store.clone(),
+        blobs,
+        EventBus::new(),
+        "slowloss",
+    )
+    .await?;
+    fill_the_disk(dir.0.path(), "UPDATE")?;
+    let answer = fetch(proxy.addr, addr).await?;
+    assert!(answer.ends_with("first, last"), "{answer}");
+    let status = store.recording_status();
+    assert_eq!((status.lost, status.lost_bodies), (1, 1));
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_whose_body_cannot_be_stored_is_not_sent() -> TestResult {
+    let (addr, served) = counting_server().await?;
+    let (_dir, store, blobs) = read_only_workspace("refuse-body")?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        store.clone(),
+        blobs,
+        EventBus::new(),
+        "refusebody",
+    )
+    .await?;
+    let mut client = TcpStream::connect(proxy.addr).await?;
+    client
+        .write_all(
+            format!("POST http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response)).await??;
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+    let status = store.recording_status();
+    assert_eq!((status.refused, status.lost_bodies), (1, 0));
+    proxy.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_websocket_upgrade_that_cannot_be_recorded_is_not_sent() -> TestResult {
+    let (addr, served) = counting_server().await?;
+    let dir = std::env::temp_dir().join(format!("penta-proxyfail-ws-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let store = WorkspaceStore::open(dir.join("workspace.sqlite"))?;
+    let proxy = start_proxy(
+        ProxyConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            ..ProxyConfig::default()
+        },
+        ScopePolicy::new(vec![addr.to_string()], vec![], true),
+        store.clone(),
+        BlobStore::open(dir.join("blobs"))?,
+        EventBus::new(),
+        "wsfull",
+    )
+    .await?;
+    fill_the_disk(&dir, "INSERT")?;
+    let mut client = TcpStream::connect(proxy.addr).await?;
+    client
+        .write_all(
+            format!("GET http://{addr}/ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = [0_u8; 32];
+    tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut response)).await??;
+    assert!(response.starts_with(b"HTTP/1.1 503"));
+    assert_eq!(served.load(Ordering::SeqCst), 0);
+    proxy.shutdown();
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_websocket_payload_that_cannot_be_stored_is_counted() -> TestResult {
+    let (_dir, store, blobs) = read_only_workspace("ws-payload")?;
+    proxy::record_ws_frame(
+        &store,
+        &blobs,
+        &EventBus::new(),
+        proxy::WsFrameOwner {
+            connection_id: None,
+            traffic_id: None,
+        },
+        proxy::WsDirection::ClientToServer,
+        1,
+        b"hello",
+        None,
+        false,
+    );
+    assert_eq!(store.recording_status().lost_bodies, 1);
+    Ok(())
 }

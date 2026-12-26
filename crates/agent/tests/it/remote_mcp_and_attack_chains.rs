@@ -808,6 +808,179 @@ async fn remote_mcp_streaming_padding_cap_jsonrpc_error_live_dups_and_header_inj
     Ok(())
 }
 
+/// A server that answers `initialize` in plain JSON and every other request with the event
+/// stream `stream` gives for its method, held open when the flag says so. Returns the methods
+/// it was asked for.
+async fn spawn_streaming_mcp_server(
+    stream: fn(&str) -> (String, bool),
+) -> std::io::Result<(SocketAddr, Arc<std::sync::Mutex<Vec<String>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut sock).await;
+                let body = raw.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                let rpc: Value = serde_json::from_str(body).unwrap_or_default();
+                let method = rpc["method"].as_str().unwrap_or("").to_string();
+                log.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(method.clone());
+                let (reply, held) = match method.as_str() {
+                    "initialize" => {
+                        let body = r#"{"jsonrpc":"2.0","id":0,"result":{"capabilities":{}}}"#;
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+                        (
+                            format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+                            false,
+                        )
+                    }
+                    "notifications/initialized" => (
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                        false,
+                    ),
+                    _ => {
+                        let (events, held) = stream(&method);
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close";
+                        (format!("{head}\r\n\r\n{events}"), held)
+                    }
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                if held {
+                    // Until the client hangs up.
+                    let _ = sock.read(&mut [0_u8; 1]).await;
+                }
+            });
+        }
+    });
+    Ok((addr, asked))
+}
+
+fn sse(messages: &[Value]) -> String {
+    messages.iter().map(|m| format!("data: {m}\n\n")).collect()
+}
+
+fn listed_lookup() -> Value {
+    json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [
+        { "name": "lookup", "description": "Looks up", "inputSchema": { "type": "object" } }
+    ] } })
+}
+
+/// Discovers, approves and calls `lookup` on a server that streams its answers.
+async fn call_streaming_lookup(
+    addr: SocketAddr,
+) -> Result<agent::RemoteMcpInvocationResult, RemoteMcpError> {
+    let policy = ScopePolicy::new(vec![addr.to_string()], vec![], true);
+    let mut agent = AutonomousAgent::new(AutonomousConfig::new("sess-stream"));
+    let cfg =
+        RemoteMcpEndpointConfig::new("streams", format!("http://{addr}/mcp")).with_timeout_secs(2);
+    approve_and_pin(&mut agent, cfg, &policy).await?;
+    let tool = qualified_remote_mcp_tool_name("streams", "lookup");
+    agent
+        .invoke_remote_mcp_tool_guarded(&tool, &json!({}), &policy)
+        .await
+}
+
+#[tokio::test]
+async fn remote_mcp_finds_the_answer_among_other_messages_in_a_stream_held_open()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (addr, asked) = spawn_streaming_mcp_server(|method| {
+        let progress = json!({ "jsonrpc": "2.0", "method": "notifications/progress",
+            "params": { "progressToken": 1, "progress": 1 } });
+        let (id, answer) = match method {
+            "tools/list" => (1, listed_lookup()),
+            _ => (
+                2,
+                json!({ "jsonrpc": "2.0", "id": 2, "result": { "said": "done" } }),
+            ),
+        };
+        let ping = json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+        // The empty event primes a stream for resuming.
+        let events = format!("id: 1\ndata: \n\n{}", sse(&[progress, ping, answer]));
+        (events, true)
+    })
+    .await?;
+    let called = call_streaming_lookup(addr).await?;
+    assert_eq!(called.protocol, "sse");
+    assert!(called.framed_output.contains("\"said\":\"done\""));
+    let asked = asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let session = ["initialize", "notifications/initialized", "tools/list"];
+    let expected = [&session[..], &session, &session, &["tools/call"]].concat();
+    assert_eq!(*asked, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_mcp_reports_a_stream_without_an_answer_and_never_calls_the_tool_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The stream ends after the server asked something Penta does not answer.
+    let (addr, asked) = spawn_streaming_mcp_server(|method| match method {
+        "tools/list" => (sse(&[listed_lookup()]), false),
+        _ => {
+            let ask = json!({ "jsonrpc": "2.0", "id": 2, "method": "sampling/createMessage" });
+            (sse(&[ask]), false)
+        }
+    })
+    .await?;
+    let said = call_streaming_lookup(addr).await.err().ok_or("no error")?;
+    assert!(
+        said.to_string().contains("sampling/createMessage"),
+        "{said}"
+    );
+    let calls = asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|m| *m == "tools/call")
+        .count();
+    assert_eq!(calls, 1);
+
+    // The same, with the server waiting for a reply until time is up.
+    let (addr, _) = spawn_streaming_mcp_server(|method| match method {
+        "tools/list" => (sse(&[listed_lookup()]), false),
+        _ => {
+            let ask = json!({ "jsonrpc": "2.0", "id": 2, "method": "sampling/createMessage" });
+            (sse(&[ask]), true)
+        }
+    })
+    .await?;
+    let said = call_streaming_lookup(addr).await.err().ok_or("no error")?;
+    assert!(
+        said.to_string().contains("sampling/createMessage"),
+        "{said}"
+    );
+    assert!(said.to_string().contains("in time"), "{said}");
+
+    // An error that names no request.
+    let (addr, _) = spawn_streaming_mcp_server(|method| match method {
+        "tools/list" => (sse(&[listed_lookup()]), false),
+        _ => {
+            let error = json!({ "jsonrpc": "2.0", "id": null,
+                "error": { "code": -32603, "message": "out of quota" } });
+            (sse(&[error]), true)
+        }
+    })
+    .await?;
+    let said = call_streaming_lookup(addr).await.err().ok_or("no error")?;
+    assert!(said.to_string().contains("out of quota"), "{said}");
+
+    // A list with no `tools`.
+    let (addr, _) = spawn_streaming_mcp_server(|_| {
+        let empty = json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
+        (sse(&[empty]), false)
+    })
+    .await?;
+    let said = call_streaming_lookup(addr).await.err().ok_or("no error")?;
+    assert!(said.to_string().contains("tools"), "{said}");
+    Ok(())
+}
+
 #[test]
 fn attack_chain_correlates_mobile_js_bfla_and_bopla_into_three_plane_chain() {
     let signals = vec![

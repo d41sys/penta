@@ -281,10 +281,40 @@ pub fn decode_body_for_text(content_encoding: Option<&str>, raw: &[u8]) -> Strin
             raw.to_vec()
         }
     };
-    if is_likely_binary(&bytes) {
+    text_of(&bytes)
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    if is_likely_binary(bytes) {
         return String::new();
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The text at the start of a body of which only the start was kept: what of it decodes, up to
+/// [`DEFAULT_MAX_DECODED_BYTES`].
+#[must_use]
+pub(crate) fn decode_cut_body_for_text(content_encoding: Option<&str>, raw: &[u8]) -> String {
+    let mut reader: Box<dyn Read + '_> = Box::new(raw);
+    for coding in content_encoding
+        .unwrap_or_default()
+        .rsplit(',')
+        .take(MAX_CODINGS)
+    {
+        reader = match coding.trim().to_ascii_lowercase().as_str() {
+            "" | "identity" => reader,
+            "gzip" | "x-gzip" => Box::new(MultiGzDecoder::new(reader)),
+            "deflate" => Box::new(ZlibDecoder::new(reader)),
+            "br" | "brotli" => Box::new(BrotliDecoder::new(reader, 4096)),
+            _ => return String::new(),
+        };
+    }
+    let mut out = Vec::new();
+    // The stream ends early by construction; what was read before that stays in `out`.
+    let _ = reader
+        .take(DEFAULT_MAX_DECODED_BYTES as u64)
+        .read_to_end(&mut out);
+    text_of(&out)
 }
 
 /// Decode `body` under the single coding `coding`, refusing anything that would leave a byte

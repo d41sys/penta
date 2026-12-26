@@ -145,7 +145,14 @@ fn export_diagnostics(app: &mut App) {
     app.spawn(
         async move {
             tokio::task::spawn_blocking(move || {
-                let json = bundle.to_pretty_json().map_err(|e| e.to_string())?;
+                let mut bundle = serde_json::to_value(&bundle).map_err(|e| e.to_string())?;
+                bundle["crash_reports"] = ::host::diag::dir()
+                    .map(::host::diag::report_texts)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(file, text)| serde_json::json!({ "file": file, "text": text }))
+                    .collect();
+                let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
                 let root = policy::WorkspaceRoot::open(&host.folder).map_err(|e| e.to_string())?;
                 root.write_bytes(&rel, json.as_bytes())
                     .map_err(|e| e.to_string())?;
@@ -271,14 +278,6 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
         ),
         page::switch(
             cx,
-            "log-preserve",
-            cx.text("settings.logs.preserve_log_across_reloads"),
-            cx.text("settings.logs.keep_captured_entries_when_switching"),
-            p.preserve_log,
-            |s: &mut App, _, on| s.scope.logs.prefs.preserve_log = on,
-        ),
-        page::switch(
-            cx,
             "log-write-file",
             cx.text("settings.logs.write_rotating_log_files"),
             cx.text("settings.logs.persist_secret_redacted_jsonl_logs"),
@@ -355,6 +354,18 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
                 Builtin::Folder,
             )
             .on_press(move |_: &mut App, a: &mut Act| a.reveal_in_file_manager(logs_dir.clone()))
+            .build(cx),
+        );
+    }
+    if let Some(dir) = ::host::diag::dir() {
+        action_btns = action_btns.child(
+            ui::button(
+                cx,
+                "settings-log-folder",
+                cx.text("settings.logs.open_log_folder"),
+                Kind::Quiet,
+            )
+            .on_press(move |_: &mut App, a: &mut Act| a.reveal_in_file_manager(dir.to_path_buf()))
             .build(cx),
         );
     }
@@ -457,4 +468,31 @@ pub(super) fn actions(app: &App, cx: &Cx) -> Option<El<App>> {
             .build(cx),
         ],
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::export_diagnostics;
+    use crate::App;
+    use crate::backend::workspace_catalog::create_workspace_dir;
+    use weft::Runtime;
+    use weft::kit::Tone;
+
+    #[test]
+    fn an_export_holds_nothing_said_in_the_workspace_left_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = create_workspace_dir(&temp.path().join("a"), "A").unwrap();
+        let b = create_workspace_dir(&temp.path().join("b"), "B").unwrap();
+        let mut rt = Runtime::new(App::new(&a, true), crate::view, (1280.0, 800.0), 1.0, false);
+        crate::setup(&mut rt, true);
+        rt.update(|app, _| app.toast(Tone::Danger, "customer-a.example refused".to_string()));
+        rt.update(|app, act| app.switch_workspace(act, b));
+        rt.update(|app, _| export_diagnostics(app));
+        let folder = rt.state().host.as_ref().unwrap().folder.join("diagnostics");
+        let file = std::fs::read_dir(folder).unwrap().next().unwrap().unwrap();
+        let export = std::fs::read_to_string(file.path()).unwrap();
+        assert!(export.contains("Switched workspace to B"), "{export}");
+        assert!(!export.contains("customer-a.example"), "{export}");
+    }
 }

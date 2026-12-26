@@ -1,7 +1,7 @@
 //! Intercept rules decide which messages pause; response interception edits reach the client.
 
 use std::error::Error;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use domain::{BlobStore, EventBus, HeaderList, WorkspaceStore};
@@ -127,8 +127,7 @@ async fn concurrent_requests_all_stack_and_release() -> Result<(), Box<dyn Error
         }
     });
 
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let dir = std::env::temp_dir().join(format!("penta-intercept-stack-{nanos}"));
+    let dir = tempfile::tempdir()?;
     let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -136,7 +135,7 @@ async fn concurrent_requests_all_stack_and_release() -> Result<(), Box<dyn Error
         },
         ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true),
         WorkspaceStore::open_in_memory()?,
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "intercept-stack",
     )
@@ -191,7 +190,6 @@ async fn concurrent_requests_all_stack_and_release() -> Result<(), Box<dyn Error
     }
 
     running.shutdown();
-    let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
 
@@ -211,8 +209,7 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
         }
     });
 
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let dir = std::env::temp_dir().join(format!("penta-intercept-rules-{nanos}"));
+    let dir = tempfile::tempdir()?;
     let running = start_proxy(
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
@@ -220,7 +217,7 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
         },
         ScopePolicy::new(vec![upstream_addr.to_string()], vec![], true),
         WorkspaceStore::open_in_memory()?,
-        BlobStore::open(dir.join("blobs"))?,
+        BlobStore::open(dir.path().join("blobs"))?,
         EventBus::new(),
         "intercept-rules",
     )
@@ -297,6 +294,5 @@ async fn response_intercept_edits_reach_the_client() -> Result<(), Box<dyn Error
     );
 
     running.shutdown();
-    let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }

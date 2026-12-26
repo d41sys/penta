@@ -39,6 +39,7 @@ mod write_tools;
 pub use re_tools::{ReEdit, ReProjectError, ReSession, load_re_project, save_re_edit};
 pub use write_tools::{
     McpWriteContext, PocFuture, PocSubmission, PocVerifier, is_read_tool, is_write_tool,
+    load_approval_rules,
 };
 
 /// Hard cap on a single JSON-RPC line read from an MCP subprocess (2 MiB, CWE-770).

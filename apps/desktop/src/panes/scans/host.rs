@@ -536,8 +536,7 @@ async fn run_browser_crawl_task(
     .await
     .map_err(|e| e.to_string());
 
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&profile);
+    browser.close().await;
     result
 }
 

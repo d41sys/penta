@@ -716,6 +716,9 @@ pub struct ScopePolicy {
     /// Set by [`Self::for_operator`]; never persisted.
     #[serde(skip)]
     operator: bool,
+    /// Set by [`Self::with_agent_gate`]: these are an agent's sends. Never persisted.
+    #[serde(skip)]
+    pub(crate) agent: Option<std::sync::Arc<crate::effect::AgentGate>>,
 }
 
 impl ScopePolicy {
@@ -740,6 +743,7 @@ impl ScopePolicy {
             deny_paths: Vec::new(),
             rules: Vec::new(),
             operator: false,
+            agent: None,
         }
     }
 

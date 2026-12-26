@@ -110,6 +110,8 @@ pub fn refresh(app: &mut App) {
 /// runs no view. Ends with the host's runtime; what it reads for a workspace that is no longer
 /// the open one (`epoch`) is dropped.
 pub fn watch(host: &Host, ui: &Proxy<App>, epoch: u64) {
+    super::recording::watch(host, ui, epoch);
+    super::backups::watch(host, ui, epoch);
     let folder = host.folder.clone();
     let ui = ui.clone();
     host.runtime().spawn(async move {
@@ -169,12 +171,17 @@ fn gib(bytes: u64) -> String {
     format!("{g:.1}")
 }
 
+/// What the bar shows even when it is switched off.
+fn has_news(app: &App) -> bool {
+    super::recording::has_news(app) || super::backups::has_news(app)
+}
+
 /// The bar's height, 0 while it is hidden: the stage leaves this much room.
 /// The widest the last command is drawn in the bar.
 const COMMAND_W: f32 = 360.0;
 
 pub fn height(app: &App, _cx: &Cx) -> f32 {
-    if app.shell.appearance.status_bar {
+    if app.shell.appearance.status_bar || has_news(app) {
         BAR_H
     } else {
         0.0
@@ -182,7 +189,7 @@ pub fn height(app: &App, _cx: &Cx) -> f32 {
 }
 
 pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
-    if !app.shell.appearance.status_bar {
+    if !app.shell.appearance.status_bar && !has_news(app) {
         return None;
     }
     let t = cx.theme();
@@ -262,6 +269,8 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
             )
             .child(text::caption(t, stop_words).color(t.colors.text_muted)),
     );
+    right_items.extend(super::recording::item(app, cx));
+    right_items.extend(super::backups::item(app, cx));
     // Not a segment the layout can drop: requests are going to targets while this shows.
     if app.host.as_ref().is_some_and(|h| h.authz.is_on()) {
         let ink = t.colors.warning;

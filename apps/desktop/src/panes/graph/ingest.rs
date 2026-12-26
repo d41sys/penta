@@ -113,10 +113,11 @@ pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
     )];
 
     if let Some(rep) = &g.last_ingest_report {
-        let findings = match rep.findings_deduplicated {
-            0 => format!("+{}", rep.findings_added),
-            n => format!("+{} ({n} already known)", rep.findings_added),
-        };
+        let findings = format!(
+            "+{}{}",
+            rep.findings_added,
+            super::actions::known_words(rep)
+        );
         parts.push(form::group(
             cx,
             "graph-ingest-report",

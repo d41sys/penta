@@ -15,15 +15,16 @@ A mistake made twice becomes a type, a lint or a test, not another line in this 
 
 ## `just check`
 
-It is the gate CI runs (macOS), with `just live` beside it. Toolchain is pinned in `rust-toolchain.toml`; `brew install just cargo-nextest` gives the tools. `just` lists every recipe. Narrower ones while iterating:
+It is the gate CI runs (macOS), with `just live` beside it. Toolchain is pinned in `rust-toolchain.toml`; `brew install just cargo-nextest cargo-deny` gives the tools. `just` lists every recipe. Narrower ones while iterating:
 
 | Recipe | Covers |
 |---|---|
 | `just fmt` | rustfmt over every crate |
 | `just lint` | clippy `-D warnings`, every crate and target |
 | `just test [args]` | every test but the live ones (cargo-nextest, `.config/nextest.toml`), then doctests; `just test -p penta` narrows it |
-| `just live` | real shells, agents and sockets on the wall clock (`live_tests` in the `justfile`) |
+| `just live` | real shells, agents and sockets on the wall clock (`live_tests` in the `justfile`), then the layout lint in Vietnamese |
 | `just spec` | crate layers; plugins, guides and registry agree |
+| `just deny` | dependency licences, sources and bans (`deny.toml`); `just advisories` checks known flaws and needs the network |
 | `just shots [pane]` | a picture of every pane's pages in `target/shots` |
 
 A new gate goes in the `justfile`, never only in `.github/workflows/ci.yml`.
