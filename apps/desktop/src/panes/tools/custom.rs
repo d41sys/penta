@@ -15,14 +15,14 @@ use policy::{PolicyDecision, SandboxProfile, parse_shell_commands, run_sandboxed
 use proxy::{ReplayOptions, ReplayRequest, replay_with_options};
 use serde_json::{Value, json};
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
+use weft::{Align, Builtin, Cx, El, col, el, row};
 
 use super::{HTTP_METHODS, OpenMenu, State};
 use crate::App;
 use crate::backend::approval_gate;
 use crate::host::{Host, now_ms};
 use crate::panes::Pane;
-use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, form, space, text as role};
 
 const CUSTOM_TOOL_TIMEOUT_SECS: u64 = 15;
 const MAX_DISPLAY_OUTPUT_CHARS: usize = 8 * 1024;
@@ -198,7 +198,7 @@ fn apply_dry_run(st: &mut State, opened: Option<String>, dry_run: CustomToolDryR
     }
 }
 
-fn save_custom_tool(app: &mut App) {
+pub(super) fn save_custom_tool(app: &mut App) {
     let Some(host) = app.host.clone() else {
         app.toast(Tone::Danger, "Workspace is not open.");
         return;
@@ -666,21 +666,24 @@ fn extract_host_from_url(url: &str) -> Option<&str> {
 
 // ---- The sub-tab -------------------------------------------------------------------------
 
-pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    // With nothing saved there is no list to choose from: the form alone.
+    if app.tools.custom_tools.is_empty() {
+        return editor_part(app, cx, width).w_full().grow(1.0).h(0.0);
+    }
     let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
-    let split = ui::split(
+    let split = ui::master_detail(
         "tools-ct-split",
         "Drag to resize",
         &app.tools.splits.get("tools-ct-split"),
         (width, body_h),
-    )
-    .master(size);
+    );
     let layout = split.layout();
     split
         .build(
             cx,
-            saved_part(app, cx, layout.first.0),
-            editor_part(app, cx, layout.second.0),
+            saved_part(app, cx),
+            editor_part(app, cx, layout.second.0).grow(1.0).h(0.0),
             |s| s.tools.splits.at("tools-ct-split"),
         )
         .w_full()
@@ -688,241 +691,218 @@ pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
         .h(0.0)
 }
 
-/// The saved tools: a row each, Kind, and a Delete.
-fn saved_part(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
+/// The saved tools, two lines each: the name, then its kind and what it calls; and Delete.
+fn saved_part(app: &App, cx: &Cx) -> El<App> {
     let st = &app.tools;
-    let ink = grid::Ink::of(t);
-    let part = ui::part("tools-ct-saved");
-    let cols = [
-        grid::Col::fill("Saved tool", 120.0),
-        grid::Col::text("Kind", 88.0),
-        grid::Col::text("", Tokens::of(t).control_h + 2.0 * Tokens::of(t).gap),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
-    let part = part.bar(table.strip(t, "tools-ct-saved-strip"));
-    if st.custom_tools.is_empty() {
-        return part
-            .body([ui::empty_state(
-                cx,
-                "tools-ct-empty",
-                "No saved tools",
-                Some("Fill in the form and save it to reuse it here."),
-                Some(
-                    ui::button(cx, "tools-ct-save-empty", "Save this tool", Kind::Quiet)
-                        .on_press(|app: &mut App, _| save_custom_tool(app))
-                        .build(cx),
-                ),
-            )])
-            .build(t);
-    }
-    let rows = st
-        .custom_tools
-        .iter()
-        .map(|rec| {
-            let chosen = st.ct_selected_id.as_deref() == Some(rec.id.as_str());
-            let (rec_click, rec_del) = (rec.clone(), rec.id.clone());
-            let target = serde_json::from_str::<CustomToolTemplate>(&rec.template_json)
-                .map(|tpl| tpl.target)
-                .unwrap_or_default();
-            let kind = if rec.kind.eq_ignore_ascii_case("command") {
-                "Command"
-            } else {
-                "HTTP"
-            };
-            table
-                .row(
-                    chosen,
-                    [
-                        Some(
-                            grid::words(&ink, rec.name.clone(), ink.strong)
-                                .tooltip(format!("{}\n{target}", rec.name)),
-                        ),
-                        Some(grid::words(&ink, kind, ink.body)),
-                        Some(
-                            ui::icon_button(
-                                cx,
-                                &format!("tools-ct-del-{}", rec.id),
-                                &format!("Delete {}", rec.name),
-                                Builtin::Trash,
-                            )
-                            .on_press(move |app: &mut App, _| {
-                                delete_custom_tool(app, rec_del.clone())
-                            })
-                            .build(cx),
-                        ),
-                    ],
+    let rows = st.custom_tools.iter().map(|rec| {
+        let (rec_click, rec_del) = (rec.clone(), rec.id.clone());
+        let target = serde_json::from_str::<CustomToolTemplate>(&rec.template_json)
+            .map(|tpl| tpl.target)
+            .unwrap_or_default();
+        let kind = if rec.kind.eq_ignore_ascii_case("command") {
+            "Command"
+        } else {
+            "HTTP"
+        };
+        ui::rail_row(format!("tools-ct-row-{}", rec.id), rec.name.clone())
+            .detail(format!("{kind}, {target}"))
+            .dim(!rec.enabled)
+            .selected(st.ct_selected_id.as_deref() == Some(rec.id.as_str()))
+            .trail(
+                ui::icon_button(
+                    cx,
+                    &format!("tools-ct-del-{}", rec.id),
+                    &format!("Delete {}", rec.name),
+                    Builtin::Trash,
                 )
-                .key(format!("tools-ct-row-{}", rec.id))
-                .label(rec.name.clone())
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| app.tools.load_custom_tool_into_editor(&rec_click))
-        })
-        .collect();
-    part.body([table.body(cx, "tools-ct-list", "tools-ct-list-scroll", rows, None)])
-        .build(t)
+                .on_press(move |app: &mut App, _| delete_custom_tool(app, rec_del.clone()))
+                .build(cx),
+            )
+            .on_press(move |app: &mut App, _| app.tools.load_custom_tool_into_editor(&rec_click))
+    });
+    col()
+        .key("tools-ct-saved")
+        .w_full()
+        .h_full()
+        .child(ui::rail_list(cx, "tools-ct-list", "Saved tools", rows))
 }
 
 fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
-    let size = Size::of(width);
     let tk = Tokens::of(t);
     let st = &app.tools;
     let is_http = st.custom_kind() == "http";
-    // Text boxes sit under their labels, as wide as the form; selects and the switch stay on
-    // their label's line.
-    let mut tool_rows = vec![
-        form::stacked(
-            cx,
-            "tools-ct-name-row",
-            "Name",
-            "",
-            ui::field(cx, "tools-ct-name", "Name", st.ct_name.as_str())
-                .placeholder("Tool name")
-                .on_change(|app: &mut App, _, v| app.tools.ct_name = v)
-                .build(cx),
-        ),
-        form::stacked(
-            cx,
-            "tools-ct-desc-row",
-            "Description",
-            "Say passive to lock it to read-only methods.",
-            ui::field(
+    // The room of a group's fields: the column, less the page's and the group's insets.
+    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+
+    let mut tool = vec![
+        (
+            form::Width::Medium,
+            form::field(
                 cx,
-                "tools-ct-desc",
-                "Description",
-                st.ct_description.as_str(),
-            )
-            .placeholder("What it does")
-            .on_change(|app: &mut App, _, v| app.tools.ct_description = v)
-            .build(cx),
+                "tools-ct-name-row",
+                "Name",
+                ui::field(cx, "tools-ct-name", "Name", st.ct_name.as_str())
+                    .placeholder("Tool name")
+                    .on_change(|app: &mut App, _, v| app.tools.ct_name = v)
+                    .build(cx)
+                    .w_full(),
+            ),
         ),
-        form::row(
-            cx,
-            "tools-ct-kind-row",
-            size,
-            "Kind",
-            "",
-            ui::select("tools-ct-kind", "Kind")
-                .options(["HTTP", "Command"])
-                .selected(Some(st.ct_kind_idx))
-                .open(st.open_menu == Some(OpenMenu::CustomKind))
-                .on_open(|app: &mut App, open| {
-                    app.tools.open_menu = open.then_some(OpenMenu::CustomKind)
-                })
-                .on_choose(|app, idx| {
-                    app.tools.ct_kind_idx = idx;
-                    app.tools.ct_dry_run = None;
-                    app.tools.open_menu = None;
-                })
-                .max_w(160.0)
-                .build(cx),
+        (
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-ct-desc-row",
+                "Description",
+                ui::field(
+                    cx,
+                    "tools-ct-desc",
+                    "Description",
+                    st.ct_description.as_str(),
+                )
+                .placeholder("What it does")
+                .on_change(|app: &mut App, _, v| app.tools.ct_description = v)
+                .build(cx)
+                .w_full(),
+            ),
+        ),
+        (
+            form::Width::Short,
+            form::field(
+                cx,
+                "tools-ct-kind-row",
+                "Kind",
+                ui::select("tools-ct-kind", "Kind")
+                    .options(["HTTP", "Command"])
+                    .selected(Some(st.ct_kind_idx))
+                    .open(st.open_menu == Some(OpenMenu::CustomKind))
+                    .on_open(|app: &mut App, open| {
+                        app.tools.open_menu = open.then_some(OpenMenu::CustomKind)
+                    })
+                    .on_choose(|app, idx| {
+                        app.tools.ct_kind_idx = idx;
+                        app.tools.ct_dry_run = None;
+                        app.tools.open_menu = None;
+                    })
+                    .build(cx)
+                    .w_full(),
+            ),
         ),
     ];
     if is_http {
-        tool_rows.push(form::row(
-            cx,
-            "tools-ct-method-row",
-            size,
-            "Method",
-            "",
-            ui::select("tools-ct-method", "Method")
-                .options(HTTP_METHODS)
-                .selected(Some(st.ct_method_idx))
-                .open(st.open_menu == Some(OpenMenu::HttpMethod))
-                .on_open(|app: &mut App, open| {
-                    app.tools.open_menu = open.then_some(OpenMenu::HttpMethod)
-                })
-                .on_choose(|app, idx| {
-                    app.tools.ct_method_idx = idx;
-                    app.tools.open_menu = None;
-                })
-                .max_w(160.0)
-                .build(cx),
+        tool.push((
+            form::Width::Short,
+            form::field(
+                cx,
+                "tools-ct-method-row",
+                "Method",
+                ui::select("tools-ct-method", "Method")
+                    .options(HTTP_METHODS)
+                    .selected(Some(st.ct_method_idx))
+                    .open(st.open_menu == Some(OpenMenu::HttpMethod))
+                    .on_open(|app: &mut App, open| {
+                        app.tools.open_menu = open.then_some(OpenMenu::HttpMethod)
+                    })
+                    .on_choose(|app, idx| {
+                        app.tools.ct_method_idx = idx;
+                        app.tools.open_menu = None;
+                    })
+                    .build(cx)
+                    .w_full(),
+            ),
         ));
     }
-    tool_rows.push(form::row(
-        cx,
-        "tools-ct-enabled-row",
-        size,
-        "Enabled",
-        "Agents can call it only while it is on.",
-        ui::switch("tools-ct-enabled", "Enabled")
-            .on(st.ct_enabled)
-            .hide_label()
-            .on_change(|app: &mut App, _, v| app.tools.ct_enabled = v)
-            .build(cx),
+    tool.push((
+        form::Width::Full,
+        form::inline(
+            cx,
+            "tools-ct-enabled-row",
+            "Enabled",
+            "",
+            ui::switch("tools-ct-enabled", "Enabled")
+                .on(st.ct_enabled)
+                .hide_label()
+                .on_change(|app: &mut App, _, v| app.tools.ct_enabled = v)
+                .build(cx),
+        ),
     ));
 
-    let mut template_rows = vec![form::stacked(
-        cx,
-        "tools-ct-target-row",
-        if is_http {
-            "URL template"
-        } else {
-            "Command template"
-        },
-        "Write {{name}} where a parameter goes.",
-        ui::field(
+    let mut template = vec![(
+        form::Width::Full,
+        form::field(
             cx,
-            "tools-ct-target",
-            "Target template",
-            st.ct_target.as_str(),
-        )
-        .placeholder(if is_http {
-            "http://127.0.0.1:3000/api/invoices/{{id}}"
-        } else {
-            "curl -sI {{url}}"
-        })
-        .on_change(|app: &mut App, _, v| app.tools.ct_target = v)
-        .build(cx)
-        .w_full(),
+            "tools-ct-target-row",
+            if is_http {
+                "URL template"
+            } else {
+                "Command template"
+            },
+            ui::field(
+                cx,
+                "tools-ct-target",
+                "Target template",
+                st.ct_target.as_str(),
+            )
+            .placeholder(if is_http {
+                "http://127.0.0.1:3000/api/invoices/{{id}}"
+            } else {
+                "curl -sI {{url}}"
+            })
+            .on_change(|app: &mut App, _, v| app.tools.ct_target = v)
+            .build(cx)
+            .w_full(),
+        ),
     )];
     if is_http {
-        template_rows.push(form::stacked(
-            cx,
-            "tools-ct-body-row",
-            "Body template",
-            "Optional.",
-            ui::text_area("tools-ct-body", "Body template", st.ct_body.clone())
-                .placeholder("{\"id\":\"{{id}}\"}")
-                .mono()
-                .on_change(|app: &mut App, _, v| app.tools.ct_body = v)
-                .build(cx),
+        template.push((
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-ct-body-row",
+                "Body template (optional)",
+                ui::text_area("tools-ct-body", "Body template", st.ct_body.clone())
+                    .placeholder("{\"id\":\"{{id}}\"}")
+                    .mono()
+                    .on_change(|app: &mut App, _, v| app.tools.ct_body = v)
+                    .build(cx)
+                    .w_full(),
+            ),
         ));
     }
     // The schema is part of the tool, saved with it; the parameters are what one run fills in.
-    template_rows.push(form::stacked(
-        cx,
-        "tools-ct-schema-row",
-        "Parameter schema",
-        "Optional JSON Schema the parameters must match.",
-        ui::text_area("tools-ct-schema", "JSON Schema", st.ct_schema.clone())
-            .placeholder("{\"type\":\"object\"}")
-            .mono()
-            .on_change(|app: &mut App, _, v| app.tools.ct_schema = v)
-            .build(cx),
+    template.push((
+        if is_http {
+            form::Width::Medium
+        } else {
+            form::Width::Full
+        },
+        form::field(
+            cx,
+            "tools-ct-schema-row",
+            "Parameter schema (optional)",
+            ui::text_area("tools-ct-schema", "JSON Schema", st.ct_schema.clone())
+                .placeholder("{\"type\":\"object\"}")
+                .mono()
+                .on_change(|app: &mut App, _, v| app.tools.ct_schema = v)
+                .build(cx)
+                .w_full(),
+        ),
     ));
-    let input_rows = [form::stacked(
-        cx,
-        "tools-ct-params-row",
-        "Parameters",
-        "A JSON object; dry run and execute fill the template with it.",
-        ui::text_area("tools-ct-params", "Parameters JSON", st.ct_params.clone())
-            .placeholder("{\"id\":\"101\"}")
-            .mono()
-            .on_change(|app: &mut App, _, v| app.tools.ct_params = v)
-            .build(cx),
+    let input = vec![(
+        form::Width::Full,
+        form::field(
+            cx,
+            "tools-ct-params-row",
+            "Parameters",
+            ui::text_area("tools-ct-params", "Parameters JSON", st.ct_params.clone())
+                .placeholder("{\"id\":\"101\"}")
+                .mono()
+                .on_change(|app: &mut App, _, v| app.tools.ct_params = v)
+                .build(cx)
+                .w_full(),
+        ),
     )];
-    let save = form::actions(
-        "tools-ct-save-row",
-        [
-            el().grow(1.0),
-            ui::button(cx, "tools-ct-save", "Save tool", Kind::Primary)
-                .on_press(|app, _| save_custom_tool(app))
-                .build(cx),
-        ],
-    );
 
     let approval = st.ct_pending_approval.as_ref().map(|approval| {
         let runs = approval.runs.clone();
@@ -964,35 +944,47 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
         )
     });
 
-    // The tool, what it sends, saving it; then a run's input and what the run gave, in the
-    // order they happen.
+    // The tool and what it sends; then a run's input and what the run gave, in the order
+    // they happen.
+    let help = |key: &str, words: &str| Some(ui::info(cx, key, words));
     let mut body = col()
         .key("tools-ct-editor")
         .w_full()
         .grow(1.0)
         .h(0.0)
         .fade_scroll_y(cx, "tools-ct-tab", ui::Surface::Island)
+        .align(weft::Align::Center)
         .pad_xy(tk.inset, tk.inset)
         .gap(space::XL)
-        .child(form::section(cx, "tools-ct-tool", "Tool", None, tool_rows))
-        .child(
-            col()
-                .w_full()
-                .child(form::section(
-                    cx,
-                    "tools-ct-template",
-                    "Template",
-                    None,
-                    template_rows,
-                ))
-                .child(save),
-        )
-        .child(form::section(
+        .child(form::group(
+            cx,
+            "tools-ct-tool",
+            "Tool",
+            help(
+                "tools-ct-tool-help",
+                "Include the word 'passive' in the description to allow read-only methods only. Agents can call the tool only while it is enabled.",
+            ),
+            [form::grid(cx, inner, tool)],
+        ))
+        .child(form::group(
+            cx,
+            "tools-ct-template",
+            "Template",
+            help(
+                "tools-ct-template-help",
+                "Write {{name}} where a parameter goes. The schema is JSON Schema the parameters must match.",
+            ),
+            [form::grid(cx, inner, template)],
+        ))
+        .child(form::group(
             cx,
             "tools-ct-input",
             "Run input",
-            None,
-            input_rows,
+            help(
+                "tools-ct-input-help",
+                "A JSON object; Dry run and Execute fill the template with it.",
+            ),
+            [form::grid(cx, inner, input)],
         ));
 
     if let Some(dry) = &st.ct_dry_run {
@@ -1010,7 +1002,7 @@ fn editor_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 form::row(
                     cx,
                     "tools-ct-dry-policy",
-                    size,
+                    Size::of(width),
                     "Policy",
                     "",
                     role::body(t, ui::text::capitalize(&dry.policy_decision)).color(color),

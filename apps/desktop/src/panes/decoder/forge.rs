@@ -10,11 +10,11 @@ use proxy::jwt_attack::{
     JwtAttackReport, JwtForgeOptions, JwtForgeResult, JwtProbeSummary, JwtVariant,
     forge_jwt_variants, run_jwt_attack,
 };
-use weft::kit::{Banner, Tone};
+use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, col, row};
 
 use super::jwt::{set_jwt_input, strip_bearer};
-use super::muted_label;
+use super::{muted_label, verdict};
 use crate::App;
 use crate::http_text::parse_request;
 use ui::{self, Kind, Size, Tokens, form, space};
@@ -257,27 +257,23 @@ pub(super) fn section(app: &App, size: Size, cx: &Cx) -> El<App> {
         ),
     ];
     if let Some(err) = &f.error {
-        rows.push(
-            col().w_full().pad_xy(0.0, tk.block).child(
-                Banner::callout("decoder-jwt-forge-error", Tone::Danger, err.clone())
-                    .title("Forge error")
-                    .build(cx),
-            ),
-        );
+        rows.push(col().w_full().pad_xy(0.0, tk.block).child(verdict(
+            t,
+            "decoder-jwt-forge-error",
+            Tone::Danger,
+            "Forge error",
+            err.clone(),
+        )));
     }
     if let Some(forged) = &f.forged {
         if let Some(secret) = &forged.cracked_secret {
-            rows.push(
-                col().w_full().pad_xy(0.0, tk.block).child(
-                    Banner::callout(
-                        "decoder-jwt-cracked",
-                        Tone::Danger,
-                        format!("The token is signed with HMAC secret \"{secret}\"."),
-                    )
-                    .title("Signing secret cracked")
-                    .build(cx),
-                ),
-            );
+            rows.push(col().w_full().pad_xy(0.0, tk.block).child(verdict(
+                t,
+                "decoder-jwt-cracked",
+                Tone::Danger,
+                "Signing secret cracked",
+                format!("The token is signed with HMAC secret \"{secret}\"."),
+            )));
         }
         rows.push(variants_list(app, forged, cx));
     }
@@ -475,24 +471,24 @@ pub(super) fn attack_section(app: &App, size: Size, cx: &Cx) -> El<App> {
 
     if let Some(report) = &d.forge.report {
         if let Some(err) = &report.error {
-            rows.push(
-                col().w_full().pad_xy(0.0, tk.block).child(
-                    Banner::callout("decoder-jwt-attack-err", Tone::Danger, err.clone())
-                        .title("Attack error")
-                        .build(cx),
-                ),
-            );
+            rows.push(col().w_full().pad_xy(0.0, tk.block).child(verdict(
+                t,
+                "decoder-jwt-attack-err",
+                Tone::Danger,
+                "Attack error",
+                err.clone(),
+            )));
         }
         if report.inconclusive {
             rows.push(
                 col().w_full().pad_xy(0.0, tk.block).child(
-                    Banner::callout(
+                    verdict(
+                        t,
                         "decoder-jwt-attack-inconclusive",
                         Tone::Warning,
-                        "The endpoint answers the same with a tampered signature; pick a request that needs the token.",
-                    )
-                    .title("Inconclusive")
-                    .build(cx),
+                        "Inconclusive",
+                        "The endpoint answers the same with a tampered signature; pick a request that needs the token.".to_string(),
+                    ),
                 ),
             );
         }

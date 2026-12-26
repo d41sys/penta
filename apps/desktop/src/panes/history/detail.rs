@@ -11,7 +11,7 @@ use super::Log;
 use super::grid::{format_bytes, format_duration};
 use super::host::HistoryDetail;
 use crate::App;
-use crate::panes::editor::pair::{Half, Pair, Status, Which};
+use crate::panes::editor::pair::{Half, Pair, Status, Which, failed_words};
 
 /// The detail just read becomes the shown one.
 pub fn show(app: &mut App, log: Log, d: HistoryDetail) {
@@ -104,6 +104,11 @@ pub fn pair(app: &App, cx: &Cx, width: f32, log: Log) -> El<App> {
     let h = log.of(app);
     let shown = h.detail.as_ref().filter(|_| h.selected().is_some());
     let id = shown.map(|d| d.detail.record.id);
+    // Why the chosen exchange has no response, when it failed.
+    let broke = shown
+        .and(h.selected_row())
+        .filter(|row| row.record.state == TrafficState::Failed)
+        .map(|row| failed_words(&row.record.state_reason));
     let half = |which: Which| {
         let (words, model, get): (_, _, fn(&mut App) -> &mut ContextMenuModel) = match which {
             Which::Request => (
@@ -117,14 +122,16 @@ pub fn pair(app: &App, cx: &Cx, width: f32, log: Log) -> El<App> {
                 log.response_menu_get(),
             ),
         };
-        let words = match (which, shown) {
-            (Which::Response, Some(_)) => "This exchange has no response.",
+        let words = match (which, shown, &broke) {
+            (Which::Response, _, Some(why)) => why.as_str(),
+            (Which::Response, Some(_), None) => "This exchange has no response.",
             _ => words,
         };
         let half = match shown {
             Some(d) => Half::read(&d.view, which, h.detail_rev, words),
             None => Half::empty(words),
         }
+        .failed(broke.is_some() && which == Which::Response)
         .status(status(app, log, which))
         .marks(crate::shell::find::marks(
             app,

@@ -14,7 +14,18 @@ pub(super) fn label(key: &str) -> String {
     if let Some(first) = words.get(..1) {
         words = first.to_uppercase() + &words[1..];
     }
+    // The initialism is written whole, wherever it sits in the name.
     words
+        .split(' ')
+        .map(|w| {
+            if w.eq_ignore_ascii_case("url") {
+                "URL"
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The first character of `text` that may not be pasted, by the one rule the Terminal's paste

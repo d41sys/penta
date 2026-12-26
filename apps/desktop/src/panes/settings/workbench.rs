@@ -5,7 +5,7 @@ use weft::{Align, Cx, El, col, row};
 
 use crate::App;
 use crate::shell::appearance::TERMINAL_TEXT_RANGE;
-use ui::{self, Kind, Size, Tokens, space, text};
+use ui::{self, Kind, Size, Tokens, form, space, text};
 
 use super::change;
 use super::prefs::validate_shell_setting;
@@ -132,11 +132,7 @@ fn shell_control(app: &App, cx: &Cx) -> El<App> {
             ));
         }
         Some(Err(err)) => {
-            shell = shell.child(note(
-                Tone::Danger,
-                cx.text("settings.workbench.not_found"),
-                err.clone(),
-            ))
+            shell = shell.child(form::error(t, "settings-terminal-shell-resolved", err))
         }
         None => {}
     }
@@ -200,7 +196,7 @@ pub(super) fn terminal_groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>>
                 Row::stacked(
                     cx,
                     "settings-row-terminal-shell",
-                    cx.text("settings.workbench.shell"),
+                    cx.text("settings.workbench.program"),
                     cx.text("settings.workbench.command_new_terminal_runs_leave"),
                     shell_control(app, cx),
                 ),

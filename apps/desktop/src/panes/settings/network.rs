@@ -165,7 +165,11 @@ fn listener_row(app: &App, cx: &Cx, page: &ProxyPage) -> Row<App> {
         .w(space::XXL * 2.0 + space::LG),
         ui::tag(
             cx,
-            if running { "running" } else { "stopped" },
+            cx.text(if running {
+                "settings.network.running"
+            } else {
+                "settings.network.stopped"
+            }),
             if running {
                 Tone::Success
             } else {
@@ -236,9 +240,10 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
                     Tone::Neutral,
                 ))
                 .child(
-                    text::data(t, page.fingerprint.as_str())
+                    // Wrapped, so the whole of it can be compared by eye.
+                    text::data(t, two_lines(&page.fingerprint))
                         .key("settings-ca-fingerprint")
-                        .tooltip(page.fingerprint.as_str())
+                        .max_lines(2)
                         .selectable()
                         .grow(1.0)
                         .min_w(0.0),
@@ -304,6 +309,16 @@ fn ca_row(cx: &Cx, page: &ProxyPage) -> Row<App> {
     )
 }
 
+/// A colon-separated fingerprint on two lines of equal length.
+fn two_lines(print: &str) -> String {
+    let pairs: Vec<&str> = print.split(':').collect();
+    let (first, rest) = pairs.split_at(pairs.len().div_ceil(2));
+    match rest {
+        [] => first.join(":"),
+        _ => format!("{}:\n{}", first.join(":"), rest.join(":")),
+    }
+}
+
 /// Numbered instructions, one under another.
 fn steps(cx: &Cx, key: &str, lines: impl IntoIterator<Item = String>) -> El<App> {
     let t = cx.theme();
@@ -312,6 +327,8 @@ fn steps(cx: &Cx, key: &str, lines: impl IntoIterator<Item = String>) -> El<App>
         .w_full()
         .gap(space::XS)
         .children(lines.into_iter().enumerate().map(|(i, line)| {
+            // The setup guide is written for a document: a window has no code marks.
+            let line = line.replace('`', "").replace("->", "→");
             text::label(t, format!("{}. {line}", i + 1))
                 .selectable()
                 .max_lines(8)

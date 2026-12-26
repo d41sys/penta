@@ -289,9 +289,9 @@ fn the_issues_table_builds_the_rows_in_sight_and_filters_once_whatever_the_count
     );
 
     // A tick of a box changes what a row shows, not which rows there are.
-    big.press("findings-chk-F-00001");
+    big.press("findings-chk-F-00005");
     assert!(Rc::ptr_eq(&held, &big.f().issue_list.held().unwrap()));
-    assert!(big.f().checked.contains("F-00001"));
+    assert!(big.f().checked.contains("F-00005"));
 
     // A search makes the listing again, once, and the table lists what it holds.
     big.rt
@@ -340,16 +340,16 @@ fn select_all_ticks_every_row_the_filter_lists_and_the_arrow_keys_move_the_choic
     w.press("findings-select-all");
     assert!(w.f().checked.is_empty());
 
-    // The grid has the keys: ArrowDown chooses the next row, Space ticks its box.
+    // The rail has the keys: ArrowDown chooses the next critical finding, Space ticks its box.
     w.rt.focus("findings-issue-grid");
     w.settle();
     assert_eq!(w.f().selected_id.as_deref(), Some("F-00000"));
     w.rt.key_down(&KeyEvent::new("ArrowDown"));
     w.settle();
-    assert_eq!(w.f().selected_id.as_deref(), Some("F-00001"));
+    assert_eq!(w.f().selected_id.as_deref(), Some("F-00005"));
     w.rt.key_down(&KeyEvent::new("Space"));
     w.settle();
-    assert!(w.f().checked.contains("F-00001"));
+    assert!(w.f().checked.contains("F-00005"));
 }
 
 // ---- A save lands on its own form ---------------------------------------------------------
@@ -584,7 +584,8 @@ fn the_class_filter_lists_one_owasp_class_or_the_findings_outside_the_top_10() {
     };
     assert_eq!(ids(&w), ["F-xss", "F-idor", "F-misc"]);
 
-    // Through the control: the select opens, a choice lists that class.
+    // Through the controls: Filter opens, its select opens, a choice lists that class.
+    w.press("findings-queue-filter");
     w.press("findings-queue-class");
     let injection = model::class_choices()
         .iter()

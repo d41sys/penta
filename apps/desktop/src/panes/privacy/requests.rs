@@ -9,6 +9,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use ui::form::Width;
 
 use proxy::{DsarVerificationReport, verify_dsar_erasure};
 use weft::kit::Tone;
@@ -319,8 +320,8 @@ const COLS: [Col<'static>; 9] = [
     Col::text("Type", 108.0).drops(1),
     Col::text("Regime", 68.0).drops(5),
     Col::fill("Reference", 120.0).drops(2),
-    Col::text("Received", 100.0).drops(4),
-    Col::text("Due", 156.0),
+    Col::text("Received", 112.0).drops(4),
+    Col::text("Due", 184.0),
     Col::text("Time left", 120.0),
     Col::text("Step", 148.0).drops(3),
     Col::text("Identity", 96.0).drops(6),
@@ -482,7 +483,6 @@ fn steps(cx: &Cx, r: &Request) -> El<App> {
 
 fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
     let t = cx.theme();
-    let size = ui::Size::of(width);
     let id = r.id;
     let today = today();
     let (words, _) = standing_words(r, today);
@@ -536,14 +536,7 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
         );
     }
     if let Some(e) = &st.error {
-        status = status.child(ui::error_line(
-            cx,
-            "privacy-req-error",
-            e.clone(),
-            move |app: &mut App, _| {
-                app.privacy.requests.error = None;
-            },
-        ));
+        status = status.child(ui::form::error(cx.theme(), "privacy-req-error", e));
     }
 
     let identity = ui::form::inline(
@@ -565,12 +558,11 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
     );
 
     let extension = match &r.extension {
-        Some(e) => ui::form::row(
+        Some(e) => ui::form::helped(
             cx,
             "privacy-req-extension-row",
-            size,
             "Extension",
-            format!(
+            &format!(
                 "Recorded {}.{}",
                 e.recorded_on,
                 if r.extension_in_force() {
@@ -581,7 +573,7 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
             ),
             ui::form::value(t, e.reason.clone()),
         ),
-        None => ui::form::stacked(
+        None => ui::form::helped(
             cx,
             "privacy-req-extension-row",
             "Extend the deadline",
@@ -623,7 +615,7 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
             .color(t.colors.text_muted)
             .max_lines(3)
     });
-    let notes = ui::form::stacked(
+    let notes = ui::form::helped(
         cx,
         "privacy-req-notes-row",
         "Notes",
@@ -647,17 +639,21 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
 
     let mut sections = vec![
         facts,
-        ui::form::section(cx, "privacy-req-progress", "Progress", None, [status]),
-        ui::form::section(
+        ui::form::group(cx, "privacy-req-progress", "Progress", None, [status]),
+        ui::form::group(
             cx,
             "privacy-req-handling",
             "Handling",
-            Some("Calendar dates only; weekends and public holidays are not adjusted."),
+            Some(ui::info(
+                cx,
+                "privacy-req-handling-help",
+                "Calendar dates only; weekends and public holidays are not adjusted.",
+            )),
             [identity, extension, notes],
         ),
     ];
     if r.kind == Kind::Erasure {
-        sections.push(erasure(app, cx, size, r));
+        sections.push(erasure(app, cx, width, r));
     }
     sections.push(
         row().key("privacy-req-actions").w_full().child(
@@ -692,9 +688,15 @@ fn detail(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
         .build(t)
 }
 
+/// The room inside a group of the detail's form, in a pane `width` wide.
+fn group_w(cx: &Cx, width: f32) -> f32 {
+    let inset = ui::Tokens::of(cx.theme()).inset;
+    (width - 2.0 * inset).min(ui::form::COLUMN_W) - 2.0 * inset
+}
+
 /// The erasure check as a step of an erasure request: the form, the last result kept with
 /// the request, and the full report of this run.
-fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
+fn erasure(app: &App, cx: &Cx, width: f32, r: &Request) -> El<App> {
     let t = cx.theme();
     let c = &app.privacy.requests.check;
     let id = r.id;
@@ -704,18 +706,16 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
                  value: String,
                  hint: &str,
                  set: fn(&mut Check, String)| {
-        ui::form::row(
+        ui::form::helped(
             cx,
             &format!("{key}-row"),
-            size,
             label,
             help,
             ui::field(cx, key, label, value)
                 .placeholder(hint)
                 .on_change(move |app: &mut App, _, v| set(&mut app.privacy.requests.check, v))
                 .build(cx)
-                .w_full()
-                .max_w(360.0),
+                .w_full(),
         )
     };
     let method = ui::select("privacy-check-method", "Erasure HTTP method")
@@ -730,78 +730,99 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
         })
         .max_w(140.0)
         .build(cx);
-    let rows = [
-        ui::form::inline(
-            cx,
-            "privacy-check-method-row",
-            "Erasure method",
-            "The HTTP method of the erasure call.",
-            method,
+    let cells = vec![
+        (
+            Width::Short,
+            ui::form::helped(
+                cx,
+                "privacy-check-method-row",
+                "Erasure method",
+                "The HTTP method of the erasure call.",
+                method,
+            ),
         ),
-        field(
-            "privacy-check-url",
-            "Erasure URL",
-            "The in-scope endpoint that erases the subject.",
-            c.url.clone(),
-            "https://app.example/api/erase",
-            |c, v| c.url = v,
+        (
+            Width::Full,
+            field(
+                "privacy-check-url",
+                "Erasure URL",
+                "The in-scope endpoint that erases the subject.",
+                c.url.clone(),
+                "https://app.example/api/erase",
+                |c, v| c.url = v,
+            ),
         ),
-        ui::form::stacked(
-            cx,
-            "privacy-check-verify-row",
-            "URLs to check afterwards",
-            "One per line. Each must be in scope.",
-            ui::text_area(
-                "privacy-check-verify",
+        (
+            Width::Full,
+            ui::form::helped(
+                cx,
+                "privacy-check-verify-row",
                 "URLs to check afterwards",
-                c.verify_urls.clone(),
-            )
-            .min_height(2.0 * ui::Tokens::of(t).control_h)
-            .on_change(|app: &mut App, _, v| app.privacy.requests.check.verify_urls = v)
-            .build(cx),
+                "One per line. Each must be in scope.",
+                ui::text_area(
+                    "privacy-check-verify",
+                    "URLs to check afterwards",
+                    c.verify_urls.clone(),
+                )
+                .min_height(2.0 * ui::Tokens::of(t).control_h)
+                .on_change(|app: &mut App, _, v| app.privacy.requests.check.verify_urls = v)
+                .build(cx),
+            ),
         ),
-        field(
-            "privacy-check-canary",
-            "Canary marker",
-            "A synthetic value planted for this subject. Never a real person's data.",
-            c.canary.clone(),
-            "a made-up marker",
-            |c, v| c.canary = v,
+        (
+            Width::Medium,
+            field(
+                "privacy-check-canary",
+                "Canary marker",
+                "A synthetic value planted for this subject. Never a real person's data.",
+                c.canary.clone(),
+                "a made-up marker",
+                |c, v| c.canary = v,
+            ),
         ),
-        field(
-            "privacy-check-extra",
-            "More markers",
-            "Optional, separated by commas.",
-            c.extra.clone(),
-            "optional",
-            |c, v| c.extra = v,
+        (
+            Width::Medium,
+            field(
+                "privacy-check-extra",
+                "More markers",
+                "Optional, separated by commas.",
+                c.extra.clone(),
+                "optional",
+                |c, v| c.extra = v,
+            ),
         ),
-        ui::form::row(
-            cx,
-            "privacy-check-options-row",
-            size,
-            "Options",
-            "",
-            weft::wrap_row()
-                .w_full()
-                .gap(ui::space::SM)
-                .child(
-                    ui::chip_toggle(cx, "privacy-check-pre", "Look before erasing", c.pre_check)
+        (
+            Width::Full,
+            ui::form::field(
+                cx,
+                "privacy-check-options-row",
+                "Options",
+                weft::wrap_row()
+                    .w_full()
+                    .gap(ui::space::SM)
+                    .child(
+                        ui::chip_toggle(
+                            cx,
+                            "privacy-check-pre",
+                            "Look before erasing",
+                            c.pre_check,
+                        )
                         .on_change(|app: &mut App, _, on| app.privacy.requests.check.pre_check = on)
                         .build(cx),
-                )
-                .child(
-                    ui::chip_toggle(
-                        cx,
-                        "privacy-check-nocase",
-                        "Ignore case",
-                        c.case_insensitive,
                     )
-                    .on_change(|app: &mut App, _, on| {
-                        app.privacy.requests.check.case_insensitive = on
-                    })
-                    .build(cx),
-                ),
+                    .child(
+                        ui::chip_toggle(
+                            cx,
+                            "privacy-check-nocase",
+                            "Ignore case",
+                            c.case_insensitive,
+                        )
+                        .on_change(|app: &mut App, _, on| {
+                            app.privacy.requests.check.case_insensitive = on
+                        })
+                        .build(cx),
+                    ),
+            ),
         ),
     ];
     let mut tail = col()
@@ -875,34 +896,42 @@ fn erasure(app: &App, cx: &Cx, size: ui::Size, r: &Request) -> El<App> {
     col()
         .w_full()
         .gap(ui::space::LG)
-        .child(ui::form::section(
+        .child(ui::form::group(
             cx,
             "privacy-check",
             "Erasure check",
-            Some(
+            Some(ui::info(
+                cx,
+                "privacy-check-help",
                 "Calls the erasure endpoint through the workspace scope, then looks for the canary in the checked URLs. Only the verdict and receipt are kept with the request.",
-            ),
-            rows,
+            )),
+            [ui::form::grid(cx, group_w(cx, width), cells)],
         ))
         .child(tail)
 }
 
 // ---- The tab ------------------------------------------------------------------------------
 
+/// The header's tools: New request, once there are requests (the empty page holds its own).
+pub(super) fn header_tools(app: &App, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
+    if app.privacy.saved.requests.is_empty() {
+        return tools;
+    }
+    tools.primary(
+        "privacy-req-new",
+        "New request",
+        Some(Builtin::Plus),
+        false,
+        |app: &mut App, _| app.privacy.requests.draft = Some(Draft::default()),
+    )
+}
+
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
     let st = &app.privacy;
     let width = app.pane_width(cx, Pane::Privacy);
-    let t = cx.theme();
-    let new = ui::button(cx, "privacy-req-new", "New request", Btn::Primary)
-        .icon(Builtin::Plus)
-        .on_press(|app: &mut App, _| app.privacy.requests.draft = Some(Draft::default()))
-        .build(cx);
-    let bar = ui::toolbar("privacy-req-bar", width)
-        .start(ui::Item::new(new, ui::control_w(t, "New request", true)))
-        .build(app, cx);
-    let mut out = col().key("privacy-req-root").w_full().h_full().child(bar);
+    let mut out = col().key("privacy-req-root").w_full().h_full();
     if st.demo {
-        out = out.child(super::demo_banner(cx));
+        out = out.child(super::demo_line(cx));
     }
     if st.saved.requests.is_empty() {
         let action = ui::button_row("privacy-req-actions-empty")
@@ -931,7 +960,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
             "privacy-req-split",
             "Resize the requests and the chosen request",
             &st.requests.split,
-            (width, app.below_toolbar(cx, Pane::Privacy)),
+            (width, app.body_box(cx, Pane::Privacy).1),
         )
         .over(0.4)
         .build(cx, table, detail(app, cx, width, r), |s| {
@@ -1078,16 +1107,7 @@ pub(super) fn dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .primary("Create", |app: &mut App, _| create(app))
         .on_dismiss(|app: &mut App, _| app.privacy.requests.draft = None);
     if let Some(e) = &d.error {
-        dialog = dialog.field(ui::error_line(
-            cx,
-            "privacy-new-error",
-            e.clone(),
-            |app: &mut App, _| {
-                if let Some(d) = app.privacy.requests.draft.as_mut() {
-                    d.error = None;
-                }
-            },
-        ));
+        dialog = dialog.field(ui::form::error(cx.theme(), "privacy-new-error", e));
     }
     dialog.build(cx)
 }

@@ -21,14 +21,14 @@ use proxy::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
-use weft::kit::{Banner, ContextMenu, ContextMenuModel, MenuOption, Tone};
+use weft::kit::{ContextMenu, ContextMenuModel, MenuOption, Tone};
 use weft::{Act, Align, Builtin, ContextEvent, Cx, El, col, row};
 
 use crate::App;
 use crate::host::Host;
 use crate::panes::Pane;
 use crate::panes::editor::pair::{self, Half, Pair};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Size, Tokens, grid, space, text as role};
 
 const SETTINGS_KV: &str = "collaborator_settings";
 const IDENTIFIERS_KV: &str = "collaborator_identifiers";
@@ -1530,14 +1530,124 @@ pub fn select_section(app: &mut App, index: usize) {
     app.collaborator.panel = Panel::None;
 }
 
-/// The island header's actions: none; the toolbar carries this pane's actions.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: search and the type Filter over the interactions, Poll now,
+/// listener settings, Clear view, Generate payload.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tk = Tokens::of(cx.theme());
+    let s = &app.collaborator;
+    let mut bar = ui::header_tools("collaborator-toolbar");
+    if !s.loaded {
+        return bar;
+    }
+    let all = s
+        .snapshot
+        .as_ref()
+        .map_or(&[][..], |sn| sn.interactions.as_slice());
+    if s.tab == Tab::Interactions && !all.is_empty() {
+        let shown = filter_interactions(all, &s.filter, s.kind_filter).len();
+        let older = s.snapshot.as_ref().map_or(0, |sn| sn.older);
+        let count = if older > 0 {
+            format!("showing {shown} of {}", all.len() + older)
+        } else if shown == all.len() {
+            ui::count_label(shown, "interaction", "interactions")
+        } else {
+            format!("{shown} of {}", all.len())
+        };
+        let panel = (s.panel == Panel::Filter).then(|| kinds_panel(app, cx));
+        bar = bar
+            .search(
+                "collaborator-filter",
+                "Search interactions",
+                &s.filter,
+                |app: &mut App, v| app.collaborator.filter = v,
+            )
+            .count(count)
+            .filter(
+                "collaborator-type-filter",
+                s.kind_filter.hidden(),
+                |app: &mut App, open| {
+                    app.collaborator.panel = if open { Panel::Filter } else { Panel::None };
+                },
+                panel,
+            )
+            .more(
+                MenuOption::new("Clear view")
+                    .disabled(s.busy)
+                    .on_press(|app: &mut App, _| clear_view(app)),
+            );
+    }
+    let settings_open = s.panel == Panel::Settings;
+    let settings = ui::chrome_button(
+        "collaborator-settings",
+        "Listener settings",
+        Builtin::Settings,
+    )
+    .selected(settings_open)
+    .expanded(settings_open)
+    .on_press(move |app: &mut App, _| {
+        app.collaborator.panel = if settings_open {
+            Panel::None
+        } else {
+            Panel::Settings
+        };
+    })
+    .build(cx)
+    .tooltip("Listener settings")
+    .children(settings_open.then(|| settings_panel(app, cx)));
+    bar.control(settings, tk.control_h)
+        .tool(
+            "collaborator-poll",
+            "Poll now",
+            Builtin::Refresh,
+            s.busy,
+            |app: &mut App, _| poll(app, false, true),
+        )
+        .primary(
+            "collaborator-gen-btn",
+            "Generate payload",
+            Some(Builtin::Plus),
+            s.busy,
+            |app: &mut App, _| generate_payloads(app, CopyAs::Url),
+        )
+}
+
+/// Which kinds of interaction the list shows.
+fn kinds_panel(app: &App, cx: &Cx) -> El<App> {
+    let s = &app.collaborator;
+    ui::popover_panel(
+        "collaborator-filter-panel",
+        "collaborator-type-filter",
+        "Filter",
+    )
+    .width(280.0)
+    .child(
+        ui::checkbox("collaborator-type-http", "HTTP")
+            .state(s.kind_filter.http)
+            .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.http = c.is_on())
+            .build(cx),
+    )
+    .child(
+        ui::checkbox("collaborator-type-dns", "DNS")
+            .state(s.kind_filter.dns)
+            .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.dns = c.is_on())
+            .build(cx),
+    )
+    .child(
+        ui::checkbox("collaborator-type-smtp", "SMTP")
+            .state(s.kind_filter.smtp)
+            .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.smtp = c.is_on())
+            .build(cx),
+    )
+    .on_reset(s.kind_filter != Kinds::ALL, |app: &mut App, _| {
+        app.collaborator.kind_filter = Kinds::ALL;
+    })
+    .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
+    .build(cx)
 }
 
 /// What the payload part's strip and its one row of controls need.
 fn payload_h(tk: &Tokens) -> f32 {
-    2.0 * tk.control_h + 2.0 * space::XS + 2.0 * space::SM
+    2.0 * tk.control_h + 2.0 * space::XS
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
@@ -1616,42 +1726,22 @@ fn payload_part(app: &App, cx: &Cx) -> El<App> {
     let listening = listening_label(status);
     let on = status.is_some_and(|st| st.running || st.dns.is_some() || st.smtp.is_some());
 
-    let poll_btn = ui::icon_button(cx, "collaborator-poll", "Poll now", Builtin::Refresh)
-        .disabled(s.busy)
-        .on_press(|app: &mut App, _| poll(app, false, true))
-        .build(cx);
-    let settings_open = s.panel == Panel::Settings;
-    let settings = ui::icon_button(
-        cx,
-        "collaborator-settings",
-        "Listener settings",
-        Builtin::Settings,
-    )
-    .selected(settings_open)
-    .expanded(settings_open)
-    .on_press(move |app: &mut App, _| {
-        app.collaborator.panel = if settings_open {
-            Panel::None
-        } else {
-            Panel::Settings
-        };
-    })
-    .build(cx)
-    .shrink(0.0)
-    .children(settings_open.then(|| settings_panel(app, cx)));
     let strip = ui::part::title_strip(
         t,
         "collaborator-payload-strip",
         Some("Payload"),
         None,
         Some((listening, if on { Tone::Success } else { Tone::Neutral })),
-        [poll_btn, settings],
+        [],
     );
 
     let target = copy_target(s);
     let url = match &target {
         Some(url) => role::data(t, url.clone())
             .key("collaborator-payload-url")
+            .wrap(true)
+            .break_words(true)
+            .max_lines(2)
             .tooltip(url.clone()),
         None => role::body(t, "No payload yet. Generate one to put in a request.")
             .key("collaborator-payload-url")
@@ -1679,14 +1769,6 @@ fn payload_part(app: &App, cx: &Cx) -> El<App> {
                             })
                     }
                 })
-                .button("collaborator-gen-btn", "Generate payload", Kind::Primary, {
-                    let busy = s.busy;
-                    move |b| {
-                        b.icon(Builtin::Plus)
-                            .disabled(busy)
-                            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
-                    }
-                })
                 .build(cx)
                 .shrink(0.0),
         );
@@ -1694,84 +1776,6 @@ fn payload_part(app: &App, cx: &Cx) -> El<App> {
         .bar(strip)
         .body([controls])
         .build(t)
-}
-
-/// The interactions' toolbar: search, the count, the type filter and Clear view.
-fn toolbar(app: &App, cx: &Cx, width: f32, shown: usize, total: usize) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let s = &app.collaborator;
-    let older = s.snapshot.as_ref().map_or(0, |sn| sn.older);
-    let count = if older > 0 {
-        format!("showing {shown} of {}", total + older)
-    } else if shown == total {
-        ui::count_label(total, "interaction", "interactions")
-    } else {
-        format!("{shown} of {total}")
-    };
-    let count_w = ui::text_w(tk.text.label.size, &count) + space::XS;
-    let search_w =
-        (width - 2.0 * tk.inset - count_w - 2.0 * tk.control_h - 4.0 * tk.gap).clamp(140.0, 320.0);
-
-    let search = ui::field(cx, "collaborator-filter", "Search interactions", &s.filter)
-        .placeholder("Search payload, path, address…")
-        .on_change(|app: &mut App, _, v: String| app.collaborator.filter = v)
-        .build(cx)
-        .w(search_w);
-
-    let filter_panel = (s.panel == Panel::Filter).then(|| {
-        ui::popover_panel(
-            "collaborator-filter-panel",
-            "collaborator-type-filter",
-            "Filter",
-        )
-        .width(280.0)
-        .child(
-            ui::checkbox("collaborator-type-http", "HTTP")
-                .state(s.kind_filter.http)
-                .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.http = c.is_on())
-                .build(cx),
-        )
-        .child(
-            ui::checkbox("collaborator-type-dns", "DNS")
-                .state(s.kind_filter.dns)
-                .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.dns = c.is_on())
-                .build(cx),
-        )
-        .child(
-            ui::checkbox("collaborator-type-smtp", "SMTP")
-                .state(s.kind_filter.smtp)
-                .on_change(|app: &mut App, _, c| app.collaborator.kind_filter.smtp = c.is_on())
-                .build(cx),
-        )
-        .on_reset(s.kind_filter != Kinds::ALL, |app: &mut App, _| {
-            app.collaborator.kind_filter = Kinds::ALL;
-        })
-        .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
-        .build(cx)
-    });
-
-    ui::toolbar("collaborator-toolbar", width)
-        .start(Item::new(search, search_w))
-        .end(Item::new(
-            role::label(t, count.clone()).color(t.colors.text_muted),
-            count_w,
-        ))
-        .filter(
-            cx,
-            "collaborator-type-filter",
-            s.kind_filter.hidden(),
-            |app: &mut App, open| {
-                app.collaborator.panel = if open { Panel::Filter } else { Panel::None };
-            },
-            filter_panel,
-        )
-        .more(
-            MenuOption::new("Clear view")
-                .disabled(s.busy)
-                .on_press(|app: &mut App, _| clear_view(app)),
-        )
-        .build(app, cx)
 }
 
 /// The gear popover: both listeners, the public base URL and how many payloads a press makes.
@@ -1794,6 +1798,7 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
             .child(
                 role::label(t, state.clone())
                     .color(t.colors.text_muted)
+                    .max_lines(4)
                     .tooltip(state),
             )
     };
@@ -1901,14 +1906,11 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
         ));
     }
     if let Some(exposed) = status.and_then(network_callback_url) {
-        http = http.child(
-            Banner::callout(
-                "collaborator-exposed-banner",
-                Tone::Warning,
-                format!("Other machines can call {exposed}<identifier>."),
-            )
-            .build(cx),
-        );
+        http = http.child(exposed_words(
+            cx,
+            "collaborator-exposed-banner",
+            format!("Other machines can call {exposed}<identifier>."),
+        ));
     }
     let payload_base = status.map_or_else(String::new, |st| format!("{}/", st.payload_base));
     let base = col()
@@ -2169,20 +2171,30 @@ fn settings_panel(app: &App, cx: &Cx) -> El<App> {
                 .build(cx),
         );
 
-    ui::popover_panel(
+    let panel = ui::popover_panel(
         "collaborator-settings-panel",
         "collaborator-settings",
         "Listener settings",
     )
-    .width(SETTINGS_W)
-    .child(http)
-    .child(base)
-    .child(dns)
-    .child(smtp)
-    .child(count)
-    .child(auto)
-    .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
-    .build(cx)
+    .width(SETTINGS_W);
+    let panel = if s.confirm_network {
+        panel.child(http)
+    } else if s.confirm_dns_network {
+        panel.child(dns)
+    } else if s.confirm_smtp_network {
+        panel.child(smtp)
+    } else {
+        panel
+            .child(http)
+            .child(base)
+            .child(dns)
+            .child(smtp)
+            .child(count)
+            .child(auto)
+    };
+    panel
+        .on_close(|app: &mut App, _| app.collaborator.panel = Panel::None)
+        .build(cx)
 }
 
 /// The settings popover's width.
@@ -2303,14 +2315,11 @@ fn smtp_controls(app: &App, cx: &Cx, inner_w: f32) -> El<App> {
     }
     let Some(st) = smtp else { return block };
     if st.network_exposed {
-        block = block.child(
-            Banner::callout(
-                "collaborator-smtp-exposed-banner",
-                Tone::Warning,
-                format!("Other machines can send mail to {}.", st.reachable_addr),
-            )
-            .build(cx),
-        );
+        block = block.child(exposed_words(
+            cx,
+            "collaborator-smtp-exposed-banner",
+            format!("Other machines can send mail to {}.", st.reachable_addr),
+        ));
     }
     block.child(ui::controls(
         cx,
@@ -2340,6 +2349,16 @@ fn smtp_controls(app: &App, cx: &Cx, inner_w: f32) -> El<App> {
     ))
 }
 
+/// What stays true while a listener is open to other machines.
+fn exposed_words(cx: &Cx, key: &str, words: String) -> El<App> {
+    let t = cx.theme();
+    ui::text::label(t, words)
+        .key(key)
+        .color(t.colors.warning)
+        .w_full()
+        .max_lines(3)
+}
+
 /// The question before a listener opens to other machines: what it means, Allow, Cancel.
 fn confirm(
     cx: &Cx,
@@ -2352,32 +2371,35 @@ fn confirm(
     col()
         .w_full()
         .gap(tk.gap)
+        .child(ui::text::body_strong(
+            cx.theme(),
+            "Open the listener to other machines?",
+        ))
         .child(
-            Banner::callout(
-                format!("collaborator-confirm-{which}-net"),
-                Tone::Warning,
-                words,
-            )
-            .title("Open the listener to other machines?")
-            .build(cx),
+            ui::text::body(cx.theme(), words)
+                .key(format!("collaborator-confirm-{which}-net"))
+                .w_full()
+                .max_lines(6),
         )
         .child(
             // Allow opens the listener to the network: it is the group's main action but
             // stays the danger colour, never a primary, and comes last.
-            ui::button_row(&format!("collaborator-confirm-{which}-actions"))
-                .button(
-                    &format!("collaborator-confirm-{which}-cancel"),
-                    "Cancel",
-                    Kind::Ghost,
-                    move |b| b.on_press(move |app: &mut App, _| cancel(app)),
-                )
-                .button(
-                    &format!("collaborator-confirm-{which}-allow"),
-                    "Allow",
-                    Kind::Danger,
-                    move |b| b.on_press(move |app: &mut App, _| allow(app)),
-                )
-                .build(cx),
+            weft::row().w_full().child(weft::el().grow(1.0)).child(
+                ui::button_row(&format!("collaborator-confirm-{which}-actions"))
+                    .button(
+                        &format!("collaborator-confirm-{which}-cancel"),
+                        "Cancel",
+                        Kind::Ghost,
+                        move |b| b.on_press(move |app: &mut App, _| cancel(app)),
+                    )
+                    .button(
+                        &format!("collaborator-confirm-{which}-allow"),
+                        "Allow",
+                        Kind::Danger,
+                        move |b| b.on_press(move |app: &mut App, _| allow(app)),
+                    )
+                    .build(cx),
+            ),
         )
 }
 
@@ -2590,8 +2612,13 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
     let selected = s
         .selected_interaction_id
         .and_then(|id| visible.iter().copied().find(|i| i.record.id == id));
-    let bar = toolbar(app, cx, span.0, visible.len(), all.len());
-    let region = |body: El<App>| ui::tool::region("collaborator-interactions", t, bar, [body]);
+    let region = |body: El<App>| {
+        ui::part("collaborator-interactions")
+            .body([body])
+            .build(cx.theme())
+            .w_full()
+            .h_full()
+    };
 
     if visible.is_empty() {
         if !all.is_empty() {
@@ -2599,35 +2626,31 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
                 cx,
                 "collaborator-interactions-empty",
                 "No matching interactions",
-                Some("Clear the search or turn the hidden types back on in Filter."),
                 None,
+                Some(
+                    ui::button(cx, "collaborator-filter-clear", "Clear", Kind::Quiet)
+                        .on_press(|app: &mut App, _| {
+                            app.collaborator.filter.clear();
+                            app.collaborator.kind_filter = Kinds::ALL;
+                        })
+                        .build(cx),
+                ),
             ));
         }
         let running = s.snapshot.as_ref().is_some_and(|sn| {
             sn.status.running || sn.status.dns.is_some() || sn.status.smtp.is_some()
         });
-        let action = if running {
-            ui::button(
-                cx,
-                "collaborator-empty-generate",
-                "Generate payload",
-                Kind::Primary,
-            )
-            .icon(Builtin::Plus)
-            .disabled(s.busy)
-            .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
-            .build(cx)
-        } else {
+        let action = (!running).then(|| {
             ui::button(
                 cx,
                 "collaborator-empty-start",
                 "Start the HTTP listener",
-                Kind::Primary,
+                Kind::Quiet,
             )
             .disabled(s.busy)
             .on_press(|app: &mut App, _| start_http(app, false))
             .build(cx)
-        };
+        });
         return region(ui::empty_state(
             cx,
             "collaborator-interactions-empty",
@@ -2637,7 +2660,7 @@ fn interactions_view(app: &App, cx: &Cx, size: Size, span: (f32, f32)) -> El<App
             } else {
                 "An interaction is a request, DNS lookup or mail that reaches one of your payloads: proof the target called out. Start a listener, then put a payload in a request."
             }),
-            Some(action),
+            action,
         ));
     }
 
@@ -2883,26 +2906,22 @@ fn payloads_view(app: &App, cx: &Cx, span: (f32, f32)) -> El<App> {
                 Some(
                     "A payload is a unique URL, host name or mail address. Put it in a request; whatever calls it back is matched to it here.",
                 ),
-                Some(
-                    ui::button(
-                        cx,
-                        "collaborator-payloads-generate",
-                        "Generate payload",
-                        Kind::Primary,
-                    )
-                    .icon(Builtin::Plus)
-                    .disabled(s.busy)
-                    .on_press(|app: &mut App, _| generate_payloads(app, CopyAs::Url))
-                    .build(cx),
-                ),
+                None,
             )])
             .build(t);
     }
     let ink = grid::Ink::under_strip(t, ui::Surface::Island);
     // Mail addresses exist only while the SMTP listener runs.
     let mail = ids.iter().any(|r| r.mail.is_some());
+    // The URL ends in the ID that names the payload: its column holds the longest whole, and
+    // the other addresses give way first.
+    let url_w = ids.iter().fold(240.0f32, |w, r| {
+        w.max(ui::data_w(Tokens::of(t).text.body.size, &r.url) + 2.0 * ink.pad)
+    });
+    // A narrow pane keeps the figures beside it.
+    let url_w = url_w.min((span.0 - 240.0).max(240.0));
     let mut cols = vec![
-        grid::Col::fill("URL", 240.0),
+        grid::Col::fill("URL", url_w),
         grid::Col::fill("DNS host", 160.0).drops(2),
     ];
     if mail {

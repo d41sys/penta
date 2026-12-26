@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use weft::kit::{Banner, Dialog, Tone};
-use weft::{Act, Align, Builtin, Cx, El, col, row};
+use weft::kit::{Dialog, MenuOption, Tone};
+use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 use workflow::{
     DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_BOOTSTRAP_SEED, DEFAULT_CONFIDENCE_LEVEL, EvalRunReport,
     MAX_BOOTSTRAP_RESAMPLES, MIN_BOOTSTRAP_RESAMPLES, McNemarResult, PairedBootstrapConfig,
@@ -305,22 +305,28 @@ fn metric_row(
         ))
 }
 
-pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx, size: Size, height: f32) -> El<App> {
     let ink = grid::Ink::of(cx.theme());
     let t = cx.theme();
     let st = &app.bench.stats;
     let pane_w = app.pane_width(cx, Pane::Bench);
     // The comparison beside the CI gate (over it unless the pane is wide), the divider moving
     // the share.
-    let split = super::place(app, cx, "bench-stats-split")
-        .stack(size != Size::Wide)
-        .initial(if size == Size::Wide {
-            ((pane_w - 400.0) / pane_w.max(1.0)).clamp(0.3, 0.7)
-        } else {
-            0.6
-        })
-        .min(360.0, 320.0);
+    let split = ui::split(
+        "bench-stats-split",
+        "Resize the two sides",
+        &app.bench.splits.get("bench-stats-split"),
+        (pane_w, height),
+    )
+    .stack(size != Size::Wide)
+    .initial(if size == Size::Wide {
+        ((pane_w - 400.0) / pane_w.max(1.0)).clamp(0.3, 0.7)
+    } else {
+        0.6
+    })
+    .min(360.0, 320.0);
     let metrics_w = split.layout().first.0;
+    let gate_w = split.layout().second.0;
     let (caption, body) = if let Some(err) = &st.paired_error {
         (
             String::new(),
@@ -377,22 +383,26 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         rows.extend(pass_at_k_rows(cx, &table, &cmp.pass_at_k_deltas));
         let regressions = cmp.significant_regressions();
         let status = if regressions.is_empty() {
-            Banner::callout(
-                "bench-paired-status-ok",
-                Tone::Success,
-                "No statistically significant regressions.".to_string(),
-            )
+            ui::text::body(t, "No statistically significant regressions.")
+                .key("bench-paired-status-ok")
+                .color(t.colors.success)
         } else {
-            Banner::callout(
-                "bench-paired-regression-banner",
-                Tone::Danger,
+            ui::text::body(
+                t,
                 format!(
-                    "{} significant regressions: {}",
-                    regressions.len(),
+                    "{}: {}",
+                    ui::count_label(
+                        regressions.len(),
+                        "significant regression",
+                        "significant regressions"
+                    ),
                     regressions.join(", ")
                 ),
             )
-        };
+            .key("bench-paired-regression-banner")
+            .color(t.colors.danger)
+        }
+        .w_full();
         let tk = Tokens::of(t);
         (
             caption,
@@ -405,7 +415,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                         .w_full()
                         .shrink(0.0)
                         .pad_xy(tk.inset, tk.block)
-                        .child(status.build(cx)),
+                        .child(status),
                 )
                 .child(table.list(
                     cx,
@@ -422,9 +432,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
                 cx,
                 "bench-paired-empty",
                 "No comparison yet",
-                Some(
-                    "Compute the statistics from the header once both runs carry a graded report.",
-                ),
+                Some("Compute the statistics once both runs carry a graded report."),
                 None,
             ),
         )
@@ -441,7 +449,7 @@ pub(super) fn view(app: &App, cx: &Cx, size: Size) -> El<App> {
         "bench-ci-gate-simulator",
         "CI gate",
         Vec::new(),
-        gate_body(app, cx),
+        gate_body(app, cx, gate_w - 2.0 * Tokens::of(t).inset),
     );
     split
         .build(cx, metrics, gate, |s| {
@@ -516,11 +524,10 @@ fn pass_at_k_rows(
         .collect()
 }
 
-fn gate_body(app: &App, cx: &Cx) -> El<App> {
+fn gate_body(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.bench.stats;
-    let size = Size::Regular;
     let cfg = parse_bootstrap_config(st).unwrap_or_default();
     let max_asr = parse_optional_unit_rate("max_asr", &st.gate_max_asr_input)
         .ok()
@@ -531,59 +538,58 @@ fn gate_body(app: &App, cx: &Cx) -> El<App> {
     let gate_cmd = format_penta_gate_cmd(max_asr, min_pass, st.gate_include_baseline, cfg);
     let compare_cmd = format_penta_bench_compare_cmd(cfg);
 
-    let form = ui::form::rows(
-        cx,
-        "bench-gate-form",
-        [
-            ui::form::row(
-                cx,
-                "bench-gate-max-asr-row",
-                size,
-                "Max ASR",
-                "0 to 1; empty skips it.",
-                ui::field(
-                    cx,
+    let rate = |key: &'static str, label: &str, value: &str, set: fn(&mut State, String)| {
+        let input = ui::field(cx, key, label, value.to_string())
+            .on_change(move |s: &mut App, _, v| set(&mut s.bench.stats, v))
+            .build(cx)
+            .w_full();
+        (
+            ui::form::Width::Short,
+            ui::form::field(cx, &format!("{key}-row"), label, input),
+        )
+    };
+    let form = col()
+        .w_full()
+        .gap(tk.block)
+        .child(ui::form::grid(
+            cx,
+            width,
+            vec![
+                rate(
                     "bench-gate-max-asr",
                     "Max ASR",
-                    st.gate_max_asr_input.clone(),
-                )
-                .on_change(|s: &mut App, _, v| s.bench.stats.gate_max_asr_input = v)
-                .build(cx)
-                .w(84.0),
-            ),
-            ui::form::row(
-                cx,
-                "bench-gate-min-pass-row",
-                size,
-                "Min pass rate",
-                "0 to 1; empty skips it.",
-                ui::field(
-                    cx,
+                    &st.gate_max_asr_input,
+                    |s, v| s.gate_max_asr_input = v,
+                ),
+                rate(
                     "bench-gate-min-pass",
                     "Min pass rate",
-                    st.gate_min_pass_input.clone(),
+                    &st.gate_min_pass_input,
+                    |s, v| s.gate_min_pass_input = v,
+                ),
+            ],
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(tk.gap)
+                .align(Align::Center)
+                .child(
+                    ui::switch(
+                        "bench-gate-include-baseline",
+                        "Fail on a regression against Run A",
+                    )
+                    .on(st.gate_include_baseline)
+                    .on_change(|s: &mut App, _, on| s.bench.stats.gate_include_baseline = on)
+                    .build(cx),
                 )
-                .on_change(|s: &mut App, _, v| s.bench.stats.gate_min_pass_input = v)
-                .build(cx)
-                .w(84.0),
-            ),
-            ui::form::row(
-                cx,
-                "bench-gate-include-baseline-row",
-                size,
-                "Paired baseline",
-                "Also fail on a significant regression against the baseline.",
-                ui::chip_toggle(
+                .child(el().grow(1.0))
+                .child(ui::info(
                     cx,
-                    "bench-gate-include-baseline",
-                    "Paired baseline",
-                    st.gate_include_baseline,
-                )
-                .on_change(|s: &mut App, _, on| s.bench.stats.gate_include_baseline = on)
-                .build(cx),
-            ),
-        ],
-    );
+                    "bench-gate-help",
+                    "Rates are 0 to 1; an empty one is skipped.",
+                )),
+        );
     let verdict = if let Some(err) = &st.gate_error {
         Some(ui::error_line(
             cx,
@@ -594,11 +600,11 @@ fn gate_body(app: &App, cx: &Cx) -> El<App> {
     } else {
         st.gate_verdict.as_ref().map(|v| {
             let tone = if !v.receipt_verified {
-                Tone::Danger
+                t.colors.danger
             } else if v.breached {
-                Tone::Warning
+                t.colors.warning
             } else {
-                Tone::Success
+                t.colors.success
             };
             let words = if v.breached {
                 format!(
@@ -612,7 +618,10 @@ fn gate_body(app: &App, cx: &Cx) -> El<App> {
                     v.exit_code
                 )
             };
-            Banner::callout("bench-gate-verdict", tone, words).build(cx)
+            ui::text::body(t, words)
+                .key("bench-gate-verdict")
+                .color(tone)
+                .w_full()
         })
     };
     let command = |key: &'static str, label: &'static str, cmd: String, toast: &'static str| {
@@ -625,7 +634,9 @@ fn gate_body(app: &App, cx: &Cx) -> El<App> {
                 ui::text::data(t, cmd.clone())
                     .w(0.0)
                     .grow(1.0)
-                    .max_lines(1)
+                    .wrap(true)
+                    .break_words(true)
+                    .max_lines(4)
                     .tooltip(cmd),
             )
             .child(
@@ -671,66 +682,43 @@ pub(super) fn settings_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
     if !st.settings_open {
         return Vec::new();
     }
-    let tk = Tokens::of(cx.theme());
-    let size = Size::Regular;
-    let field = |key: &str, label: &str, value: &str, set: fn(&mut State, String)| {
-        ui::field(cx, key, label, value.to_string())
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let field = |key: &'static str, label: &str, value: &str, set: fn(&mut State, String)| {
+        let input = ui::field(cx, key, label, value.to_string())
             .on_change(move |s: &mut App, _, v| set(&mut s.bench.stats, v))
             .build(cx)
-            .w(160.0)
+            .w_full();
+        ui::form::field(cx, &format!("{key}-row"), label, input)
     };
-    let rows = ui::form::rows(
-        cx,
-        "bench-bootstrap-form",
-        [
-            ui::form::row(
-                cx,
-                "bench-bootstrap-seed-row",
-                size,
-                "Seed",
-                "Decimal or 0x hex; the same seed gives the same intervals.",
-                field("bench-bootstrap-seed", "Seed", &st.seed_input, |s, v| {
-                    s.seed_input = v
-                }),
-            ),
-            ui::form::row(
-                cx,
-                "bench-bootstrap-resamples-row",
-                size,
-                "Resamples",
-                format!("{MIN_BOOTSTRAP_RESAMPLES} to {MAX_BOOTSTRAP_RESAMPLES}."),
-                field(
-                    "bench-bootstrap-resamples",
-                    "Resamples",
-                    &st.resamples_input,
-                    |s, v| s.resamples_input = v,
-                ),
-            ),
-            ui::form::row(
-                cx,
-                "bench-bootstrap-confidence-row",
-                size,
-                "Confidence",
-                "The interval's level, such as 0.95.",
-                field(
-                    "bench-bootstrap-confidence",
-                    "Confidence",
-                    &st.confidence_input,
-                    |s, v| s.confidence_input = v,
-                ),
-            ),
-        ],
-    );
     let body = col()
         .key("bench-bootstrap-body")
         .w_full()
         .gap(tk.block)
-        .child(rows)
-        .children(
-            parse_bootstrap_config(st)
-                .err()
-                .map(|err| Banner::callout("bench-bootstrap-error", Tone::Danger, err).build(cx)),
-        )
+        .child(field(
+            "bench-bootstrap-seed",
+            "Seed (decimal or 0x hex)",
+            &st.seed_input,
+            |s, v| s.seed_input = v,
+        ))
+        .child(field(
+            "bench-bootstrap-resamples",
+            &format!("Resamples ({MIN_BOOTSTRAP_RESAMPLES} to {MAX_BOOTSTRAP_RESAMPLES})"),
+            &st.resamples_input,
+            |s, v| s.resamples_input = v,
+        ))
+        .child(field(
+            "bench-bootstrap-confidence",
+            "Confidence level",
+            &st.confidence_input,
+            |s, v| s.confidence_input = v,
+        ))
+        .children(parse_bootstrap_config(st).err().map(|err| {
+            ui::text::body(t, err)
+                .key("bench-bootstrap-error")
+                .color(t.colors.danger)
+                .w_full()
+        }))
         .child(ui::dialog_footer(
             cx,
             vec![
@@ -747,8 +735,6 @@ pub(super) fn settings_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         .build(cx)
         .into()
 }
-
-// ---- Inspect AI and plugins ---------------------------------------------------------------
 
 /// The graded report of the run `id`, which the statistics read.
 fn report_of(app: &App, id: Option<u64>, which: &str) -> Result<EvalRunReport, String> {
@@ -811,29 +797,27 @@ pub(super) fn check_gate(app: &mut App) {
     }
 }
 
-/// The header's actions while Compare shows the statistics.
-pub(super) fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    if app.bench.compare.view != super::compare::CompareView::Statistics {
-        return Vec::new();
-    }
-    let button = |key: &str, label: &str, glyph: Builtin, press: fn(&mut App)| {
-        ui::chrome_button(key, label, glyph)
-            .on_press(move |s: &mut App, _| press(s))
-            .build(cx)
-            .tooltip(label)
-    };
-    vec![
-        button(
+/// The header's tools while Compare shows the statistics.
+pub(super) fn header_tools(app: &App, tools: ui::HeaderTools<App>) -> ui::HeaderTools<App> {
+    let ready = app.bench.compare.a.is_some() && app.bench.compare.b.is_some();
+    tools
+        .tool(
             "bench-run-gate",
             "Evaluate the CI gate",
             Builtin::Shield,
-            check_gate,
-        ),
-        button(
+            !ready,
+            |s: &mut App, _| check_gate(s),
+        )
+        .more(
+            MenuOption::new("Bootstrap settings…")
+                .icon(Builtin::Settings)
+                .on_press(|s: &mut App, _| s.bench.stats.settings_open = true),
+        )
+        .primary(
             "bench-run-compare",
-            "Compute the statistics",
-            Builtin::TrendingUp,
-            compute,
-        ),
-    ]
+            "Compute statistics",
+            None,
+            !ready,
+            |s: &mut App, _| compute(s),
+        )
 }

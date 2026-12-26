@@ -15,10 +15,19 @@ use ui::{self, Kind, SplitState, Tokens};
 /// The most turns the panel keeps; the oldest go first.
 const MAX_TURNS: usize = 40;
 
-const EXAMPLES: [&str; 3] = [
-    "Which findings are still unverified?",
-    "Which in-scope hosts have no coverage yet?",
-    "What did History record for the login endpoints?",
+const EXAMPLES: [(&str, &str); 3] = [
+    (
+        "agent.starter.side_unverified",
+        "agent.starter.side_unverified_prompt",
+    ),
+    (
+        "agent.starter.side_coverage",
+        "agent.starter.side_coverage_prompt",
+    ),
+    (
+        "agent.starter.side_login",
+        "agent.starter.side_login_prompt",
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -192,12 +201,14 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let tk = Tokens::of(t);
     let side = &app.agent.side;
     let body = if side.turns.is_empty() && !side.busy {
+        let starters = EXAMPLES.map(|(label, prompt)| (app.text(label), app.text(prompt)));
         chat::empty_chat(
             cx,
             "agent-side-empty",
             width,
-            "Ask on the side",
-            &EXAMPLES,
+            &app.text("agent.side.title"),
+            &app.text("agent.side.sentence"),
+            &starters,
             fill,
         )
     } else {
@@ -226,8 +237,9 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
                 ));
             }
             if let Some(err) = &turn.error {
-                let retry_btn = (i + 1 == side.turns.len() && !side.busy)
-                    .then(|| chat::retry_button(cx, "agent-side-retry", retry));
+                let retry_btn = (i + 1 == side.turns.len() && !side.busy).then(|| {
+                    chat::retry_button(cx, "agent-side-retry", &app.text("agent.try_again"), retry)
+                });
                 turns.push(chat::error_turn(
                     cx,
                     &format!("agent-side-err-{i}"),
@@ -237,7 +249,12 @@ pub fn side_part(app: &App, cx: &Cx, width: f32) -> El<App> {
             }
         }
         if side.busy {
-            turns.push(chat::status_line(cx, "agent-side-busy", "Answering…"));
+            turns.push(chat::status_line(
+                cx,
+                "agent-side-busy",
+                &app.text("agent.side.answering"),
+                true,
+            ));
         }
         chat::transcript(cx, "agent-side-thread", width, turns)
     };

@@ -731,7 +731,8 @@ fn demo_data_is_in_memory_and_leaves_the_real_state_as_it_was() {
         "demo data is never written"
     );
     assert!(w.kv(super::store::SCAN_KEY).is_none());
-    w.press("privacy-demo-clear");
+    w.press("privacy-toolbar-more");
+    w.press("privacy-toolbar-more:menu:2");
     assert!(!w.p().demo);
     assert!(w.p().traffic.results.groups.is_empty());
     assert!(w.p().saved.requests.is_empty());

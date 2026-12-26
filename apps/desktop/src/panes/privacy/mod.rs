@@ -31,14 +31,15 @@ mod traffic;
 #[cfg(test)]
 mod tests;
 
-use weft::{Act, Cx, El, col};
+use weft::kit::MenuOption;
+use weft::{Act, Builtin, Cx, El, col};
 
 use self::model::{Date, Saved};
 use self::store::{SAVED_KEY, Writer};
 use crate::App;
 use crate::host::now_ms;
 use crate::panes::editor;
-use ui::{self, Kind};
+use ui::{self};
 
 const TAB_LABELS: [&str; 4] = ["Inventory", "PII in traffic", "Requests", "Exports"];
 
@@ -83,6 +84,8 @@ pub struct State {
     tab: Tab,
     /// Demo data is on: what shows is not from this workspace and is not saved.
     demo: bool,
+    /// The folded view choice of a narrow header is open.
+    view_menu: bool,
     /// What was there before the demo, put back when it is cleared.
     backup: Option<Box<(Saved, traffic::Results)>>,
     saved: Saved,
@@ -156,17 +159,13 @@ fn clear_demo(app: &mut App) {
     st.saved_rev += 1;
 }
 
-/// The strip that says the pane shows demo data, with the way out.
-fn demo_banner(cx: &Cx) -> El<App> {
+/// The quiet line that says the pane shows demo data; the way out is in the header's More.
+fn demo_line(cx: &Cx) -> El<App> {
     ui::tool::note(
         cx,
         "privacy-demo",
         "Demo data. None of it comes from your traffic, and none of it is saved.",
-        Some(
-            ui::button(cx, "privacy-demo-clear", "Clear demo data", Kind::Quiet)
-                .on_press(|app: &mut App, _| clear_demo(app))
-                .build(cx),
-        ),
+        None,
     )
 }
 
@@ -214,9 +213,64 @@ pub fn select_section(app: &mut App, index: usize) {
     app.privacy.tab = Tab::from_index(index);
 }
 
-/// The island header's actions: every tab has its own toolbar, so the header has none.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: what the chosen tab searches, filters and runs.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let st = &app.privacy;
+    let tools = ui::header_tools("privacy-toolbar");
+    if st.ready != Ready::Yes {
+        return tools;
+    }
+    let mut tools = match st.tab {
+        Tab::Inventory => inventory::header_tools(app, cx, tools),
+        Tab::Traffic => traffic::header_tools(app, cx, tools),
+        Tab::Requests => requests::header_tools(app, tools),
+        Tab::Exports => exports::header_tools(app, cx, tools),
+    };
+    if st.demo {
+        tools = tools.more(
+            MenuOption::new("Clear demo data")
+                .icon(Builtin::Trash)
+                .on_press(|app: &mut App, _| clear_demo(app)),
+        );
+    }
+    tools
+}
+
+/// The two-way choice of a tab that has two views, as a header control with its width.
+fn view_switch(
+    app: &App,
+    cx: &Cx,
+    key: &str,
+    labels: [&str; 2],
+    second: bool,
+    choose: fn(&mut App, bool),
+) -> (El<App>, f32) {
+    let t = cx.theme();
+    // Beside the sub-tabs, the search and the primary, two segments do not fit a narrow pane.
+    let narrow = app.pane_width(cx, super::Pane::Privacy) < 1100.0;
+    let widths = labels.iter().map(|l| ui::control_w(t, l, false));
+    let width = if narrow {
+        widths.fold(0.0, f32::max) + ui::Tokens::of(t).icon
+    } else {
+        widths.sum::<f32>() + ui::space::SM
+    };
+    let size = if narrow {
+        ui::Size::Compact
+    } else {
+        ui::Size::Regular
+    };
+    let seg = ui::segmented(key, "What to show", labels)
+        .chrome()
+        .selected(Some(usize::from(second)))
+        .on_select(move |app: &mut App, _, i| {
+            app.privacy.view_menu = false;
+            choose(app, i == 1);
+        })
+        .fold(size, app.privacy.view_menu, |app: &mut App, open| {
+            app.privacy.view_menu = open;
+        })
+        .build(cx);
+    (seg, width)
 }
 
 /// The pane was shown: read what it keeps, once.

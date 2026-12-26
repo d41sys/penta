@@ -29,12 +29,12 @@ mod transcript;
 use std::collections::BTreeSet;
 
 use domain::WorkspaceEvent;
-use weft::kit::Tone;
-use weft::{Act, Builtin, Cx, El, col};
+use weft::kit::{MenuOption, Tone};
+use weft::{Act, Align, Builtin, Cx, El, Justify, col, row};
 
 use crate::App;
 use crate::panes::Pane;
-use ui::{self, Size};
+use ui::{self, Size, Tokens, text};
 
 #[derive(Default)]
 pub struct State {
@@ -92,30 +92,47 @@ pub fn on_event(app: &mut App, _act: &mut Act, ev: &WorkspaceEvent) {
     mentor::on_event(app, ev);
 }
 
-/// The island header's actions (`panes::header_actions`): a new chat, the conversation list,
-/// and reload.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The header's tools: search over the saved chats, the chat list, a new chat, and reload
+/// behind More.
+pub fn header_tools(app: &App, _cx: &Cx) -> ui::HeaderTools<App> {
     let a = &app.agent.autonomous;
-    vec![
-        ui::chrome_button("agent-new-chat", "New chat", Builtin::SquarePen)
-            .disabled(a.selected_id.is_none() && a.prompt_text.is_empty())
-            .on_press(|app: &mut App, _| autonomous::new_chat(app))
-            .build(cx),
-        ui::chrome_button("agent-chats-toggle", "Conversations", Builtin::Sidebar)
-            .selected(a.chats_open)
-            .on_press(|app: &mut App, _| {
+    let mut tools = ui::header_tools("agent-toolbar");
+    if !a.rows.is_empty() {
+        if a.chats_open {
+            tools = tools.search(
+                "agent-list-search",
+                "Search chats",
+                &a.list.search,
+                |app: &mut App, v| {
+                    app.agent.autonomous.list.search = v;
+                    list::refresh_matches(app);
+                },
+            );
+        }
+        tools = tools.tool(
+            "agent-chats-toggle",
+            &app.text("agent.toggle_chats"),
+            Builtin::Sidebar,
+            false,
+            |app: &mut App, _| {
                 let a = &mut app.agent.autonomous;
                 a.chats_open = !a.chats_open;
-            })
-            .build(cx),
-        ui::chrome_button(
-            "agent-reload",
-            "Reload models, playbooks and Mentor cards",
-            Builtin::Refresh,
+            },
+        );
+    }
+    tools
+        .tool(
+            "agent-new-chat",
+            "New chat",
+            Builtin::SquarePen,
+            a.selected_id.is_none() && a.prompt_text.is_empty(),
+            |app: &mut App, _| autonomous::new_chat(app),
         )
-        .on_press(|app: &mut App, _| reload_all(app))
-        .build(cx),
-    ]
+        .more(
+            MenuOption::new("Reload models, playbooks and Mentor cards")
+                .icon(Builtin::Refresh)
+                .on_press(|app: &mut App, _| reload_all(app)),
+        )
 }
 
 /// Reloads the agent settings, the playbooks and the Mentor cards.
@@ -125,12 +142,40 @@ fn reload_all(app: &mut App) {
     mentor::refresh(app);
 }
 
-/// The chat as a part when it sits beside others, as it is when it is alone.
-fn chat_part(app: &App, cx: &Cx, width: f32, framed: bool) -> El<App> {
-    let body = transcript::view(app, cx, width);
-    if !framed {
-        return body;
-    }
+/// The chat's title and its actions, over the column while the rail is hidden.
+fn title_line(app: &App, cx: &Cx, width: f32) -> Option<El<App>> {
+    let a = &app.agent.autonomous;
+    let chosen = a.rows.iter().find(|r| Some(r.meta.id) == a.selected_id)?;
+    let tk = Tokens::of(cx.theme());
+    // As wide as the message column and centred as it is.
+    let column = (width - 2.0 * chat::side_pad(cx, width)).max(0.0);
+    let line = row()
+        .w(column)
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(
+            text::body_strong(cx.theme(), chosen.meta.title.clone())
+                .max_lines(1)
+                .tooltip(chosen.meta.title.clone())
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(list::chat_menu(app, cx, "agent-title-menu", chosen));
+    Some(
+        row()
+            .key("agent-title")
+            .w_full()
+            .shrink(0.0)
+            .h(tk.bar_h)
+            .justify(Justify::Center)
+            .align(Align::Center)
+            .child(line),
+    )
+}
+
+/// The chat as a part when it sits beside the side question.
+fn chat_part(app: &App, cx: &Cx, width: f32, height: f32) -> El<App> {
+    let body = transcript::view(app, cx, width, height);
     let title = app
         .agent
         .autonomous
@@ -144,63 +189,63 @@ fn chat_part(app: &App, cx: &Cx, width: f32, framed: bool) -> El<App> {
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let (w, h) = crate::shell::pane_body_size(app, cx, Pane::Agent).unwrap_or((0.0, 0.0));
+    let (w, h) = app.body_box(cx, Pane::Agent);
     chat::set_column(app.shell.appearance.chat_width.max_px());
     let size = Size::of(w);
     let a = &app.agent.autonomous;
     let side_on = app.agent.side.open;
-    let list_on = a.chats_open;
+    // With no saved chat there is nothing to list, and the empty page has the whole pane.
+    let rail_on = a.chats_open && (!a.loaded || !a.rows.is_empty());
 
+    // The chat and the side panel, in the room the rail leaves.
+    let chat_and_side = |w: f32, h: f32, title: bool| -> El<App> {
+        if !side_on {
+            return col()
+                .w_full()
+                .h_full()
+                .children(title.then(|| title_line(app, cx, w)).flatten())
+                .child(transcript::view(app, cx, w, h));
+        }
+        let split = ui::split(
+            "agent-side-split",
+            "Chat and side question",
+            &app.agent.side.split,
+            (w, h),
+        )
+        .min(360.0, 300.0)
+        .bounds(0.35, 0.8);
+        let lay = split.layout();
+        split.build(
+            cx,
+            chat_part(app, cx, lay.first.0, lay.first.1),
+            side::side_part(app, cx, lay.second.0),
+            |s: &mut App| &mut s.agent.side.split,
+        )
+    };
     let body = if size == Size::Compact {
         if side_on {
             side::side_part(app, cx, w)
-        } else if list_on {
-            list::list_part(app, cx, size)
+        } else if rail_on {
+            list::rail(app, cx, size)
         } else {
-            chat_part(app, cx, w, false)
+            chat_and_side(w, h, true)
         }
+    } else if rail_on {
+        let split = ui::master_detail(
+            "agent-chats-split",
+            &app.text("agent.resize_chats"),
+            &a.chats_split,
+            (w, h),
+        );
+        let (dw, dh) = split.layout().second;
+        split.build(
+            cx,
+            list::rail(app, cx, size),
+            chat_and_side(dw, dh, false),
+            |s: &mut App| &mut s.agent.autonomous.chats_split,
+        )
     } else {
-        // The chat and the side panel, in the room the list leaves.
-        let chat_and_side = |app: &App, w: f32, h: f32, framed: bool| -> El<App> {
-            if !side_on {
-                return chat_part(app, cx, w, framed);
-            }
-            let split = ui::split(
-                "agent-side-split",
-                "Chat and side question",
-                &app.agent.side.split,
-                (w, h),
-            )
-            .min(360.0, 300.0)
-            .bounds(0.35, 0.8);
-            let lay = split.layout();
-            split.build(
-                cx,
-                chat_part(app, cx, lay.first.0, true),
-                side::side_part(app, cx, lay.second.0),
-                |s: &mut App| &mut s.agent.side.split,
-            )
-        };
-        if list_on {
-            let split = ui::split(
-                "agent-chats-split",
-                "Conversations and chat",
-                &a.chats_split,
-                (w, h),
-            )
-            .min(220.0, 360.0)
-            .max_first(360.0)
-            .bounds(0.15, 0.4);
-            let lay = split.layout();
-            split.build(
-                cx,
-                list::list_part(app, cx, size),
-                chat_and_side(app, lay.second.0, lay.second.1, true),
-                |s: &mut App| &mut s.agent.autonomous.chats_split,
-            )
-        } else {
-            chat_and_side(app, w, h, false)
-        }
+        chat_and_side(w, h, true)
     };
     col()
         .key("agent-pane")

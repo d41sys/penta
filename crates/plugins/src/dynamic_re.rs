@@ -141,30 +141,31 @@ pub fn render_telemetry_observer(
     };
 
     let observer_script = format!(
-        "// Penta read-only diagnostic telemetry observer ({event_name})\n\
-         // Mode: read_only_audit (never mutates arguments, memory, or return values)\n\
-         \"use strict\";\n\
-         const TARGET_SYMBOL = \"{resolved_symbol}\";\n\
-         const targetAddr = Module.findExportByName(null, TARGET_SYMBOL);\n\
-         if (targetAddr !== null) {{\n\
-           Interceptor.attach(targetAddr, {{\n\
-             onEnter() {{\n\
-               send({{\n\
-                 event: \"{event_name}\",\n\
-                 symbol: TARGET_SYMBOL,\n\
-                 mode: \"read_only_audit\",\n\
-                 thread_id: this.threadId,\n\
-                 timestamp_ms: Date.now()\n\
-               }});\n\
-             }}\n\
-           }});\n\
-         }} else {{\n\
-           send({{\n\
-             event: \"{event_name}_unresolved\",\n\
-             symbol: TARGET_SYMBOL,\n\
-             mode: \"read_only_audit\"\n\
-           }});\n\
-         }}\n"
+        r#"// Penta read-only diagnostic telemetry observer ({event_name})
+// Mode: read_only_audit (never mutates arguments, memory, or return values)
+"use strict";
+const TARGET_SYMBOL = "{resolved_symbol}";
+const targetAddr = Module.findExportByName(null, TARGET_SYMBOL);
+if (targetAddr !== null) {{
+  Interceptor.attach(targetAddr, {{
+    onEnter() {{
+      send({{
+        event: "{event_name}",
+        symbol: TARGET_SYMBOL,
+        mode: "read_only_audit",
+        thread_id: this.threadId,
+        timestamp_ms: Date.now()
+      }});
+    }}
+  }});
+}} else {{
+  send({{
+    event: "{event_name}_unresolved",
+    symbol: TARGET_SYMBOL,
+    mode: "read_only_audit"
+  }});
+}}
+"#
     );
 
     Ok(RenderedTelemetryObserver {

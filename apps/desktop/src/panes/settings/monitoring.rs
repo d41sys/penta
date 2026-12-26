@@ -49,7 +49,6 @@ pub(super) fn load(app: &mut App) {
         },
         |app, _, res| match res {
             Ok(prefs) => {
-                app.shell.rendering_prefs.show_frame_stats_hud = prefs.show_hud_overlay;
                 app.scope.monitoring.prefs = prefs.clone();
                 app.scope.monitoring.saved = Some(prefs);
             }
@@ -67,7 +66,6 @@ fn save(app: &mut App) {
     }
     let prefs = app.scope.monitoring.prefs.clone().normalized();
     app.scope.monitoring.prefs = prefs.clone();
-    app.shell.rendering_prefs.show_frame_stats_hud = prefs.show_hud_overlay;
     let Some(host) = app.host.clone() else {
         app.scope.monitoring.saved = Some(prefs);
         return;
@@ -261,13 +259,13 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             "settings-row-mon-subsystems",
             cx.text("settings.monitoring.process_and_subsystem_counters"),
             cx.format(
-                "settings.monitoring.cpu_rss_mib_active_pty_2",
+                "settings.monitoring.counters",
                 &[
-                    ("cpu_pct", &(format!("{:.1}", metrics.cpu_pct))),
-                    ("rss_mib", &(format!("{:.1}", rss_mib))),
-                    ("active_ptys", &metrics.active_ptys),
-                    ("active_proxy_conns", &metrics.active_proxy_conns),
-                    ("active_agent_runs", &metrics.active_agent_runs),
+                    ("cpu", &(format!("{:.1}", metrics.cpu_pct))),
+                    ("rss", &(format!("{:.1}", rss_mib))),
+                    ("ptys", &metrics.active_ptys),
+                    ("conns", &metrics.active_proxy_conns),
+                    ("runs", &metrics.active_agent_runs),
                 ],
             ),
             ui::button(
@@ -417,14 +415,6 @@ pub(super) fn groups(app: &App, cx: &Cx, size: Size) -> Vec<Group<App>> {
             cx.text("settings.monitoring.track_rolling_240_frame_phase"),
             p.enabled,
             |s: &mut App, _, on| s.scope.monitoring.prefs.enabled = on,
-        ),
-        page::switch(
-            cx,
-            "mon-hud",
-            cx.text("settings.monitoring.show_top_right_frame_stats"),
-            cx.text("settings.monitoring.overlay_live_fps_and_ms"),
-            p.show_hud_overlay,
-            |s: &mut App, _, on| s.scope.monitoring.prefs.show_hud_overlay = on,
         ),
         page::switch(
             cx,

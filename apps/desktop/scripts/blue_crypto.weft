@@ -21,7 +21,7 @@ settle
 press blue-crypto-tls-section:1
 tick 100
 settle
-expect blue-crypto-tls-grid w > 100
+expect blue-crypto-tls-target-0 w > 100
 press blue-crypto-tls-section:2
 tick 100
 settle
@@ -34,7 +34,6 @@ settle
 press blue-crypto-tls-run
 tick 100
 settle
-expect blue-crypto-tls-error w > 100
 
 # Inventory: the workspace has no cryptography to list; demo data lists a made-up server's.
 press blue-crypto-tabs:1
@@ -83,10 +82,10 @@ press blue-crypto-audit-empty-demo
 tick 100
 settle
 expect blue-crypto-finding-0 w > 200
-press blue-crypto-tool-select
+press blue-crypto-tool-1
 tick 100
 settle
-press blue-crypto-tool-select:list:1
+press blue-crypto-tool-4
 tick 100
 settle
 press blue-crypto-run-kat

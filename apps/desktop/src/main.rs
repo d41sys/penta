@@ -786,7 +786,7 @@ fn view(app: &App, cx: &Cx) -> El<App> {
 }
 
 /// Compact non-focusable top-right frame-stats HUD overlay shown when
-/// `Settings -> Rendering -> Frame rendering stats overlay` (or Monitoring HUD) is enabled.
+/// `Settings -> Rendering -> Frame rendering stats overlay` is enabled.
 fn frame_stats_hud(app: &App, cx: &Cx) -> Option<El<App>> {
     if !app.shell.rendering_prefs.show_frame_stats_hud {
         return None;
@@ -903,8 +903,8 @@ impl ToastQueue {
     }
 }
 
-/// The toasts, bottom right above the status bar, newest at the bottom: each wraps its words to
-/// as many lines as they need and has a close button.
+/// The toasts, bottom right above the status bar and the room of a pane's action bar, newest at
+/// the bottom: each wraps its words to as many lines as they need and has a close button.
 fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
     let shown = app.toasts.shown();
     if shown.is_empty() {
@@ -988,7 +988,7 @@ fn toast_stack(app: &App, cx: &Cx) -> Option<El<App>> {
             .press_through(true)
             .anchor_rect(weft::Rect::new(
                 w - tk.inset,
-                h - shell::footer::height(app, cx) - tk.inset,
+                h - shell::footer::height(app, cx) - ui::action_bar_h(t) - tk.inset,
                 0.0,
                 0.0,
             ))
@@ -1029,6 +1029,8 @@ fn setup(rt: &mut Runtime<App>, headless: bool) {
     let kb = rt.state().shell.keyboard_prefs.clone();
     rt.set_shortcuts(shell::shortcuts_for(&kb));
     rt.on_key_window(|app: &mut App, act, ev| shell::dispatch_key_window(app, act, ev));
+    rt.state().shell.keys_bound(&kb);
+    rt.set_menu_bar(shell::menu_bar);
     if !headless {
         if !kb.global_toggle_hotkey.trim().is_empty()
             && let Ok(chord) = ::settings::keymap::KeyChord::parse(&kb.global_toggle_hotkey, false)

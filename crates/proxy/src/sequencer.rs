@@ -358,7 +358,7 @@ pub fn analyze_token_samples_with(samples: &[String], options: &AnalysisOptions)
     if effective_bits < 64.0 {
         weak = true;
         findings.push(format!(
-            "Low estimated effective entropy ({effective_bits:.1} bits; recommend >= 128 bits for session/reset tokens)."
+            "Low estimated effective entropy ({effective_bits:.1} bits; use at least 128 bits for session or reset tokens)."
         ));
     } else if effective_bits < 112.0 {
         findings.push(format!(
@@ -367,8 +367,9 @@ pub fn analyze_token_samples_with(samples: &[String], options: &AnalysisOptions)
     }
     if freq.len() <= 16 && min_len < 32 {
         findings.push(format!(
-            "Narrow character set ({} distinct chars) paired with short length ({min_len}).",
-            freq.len()
+            "Narrow character set ({} distinct character{}) paired with short length ({min_len}).",
+            freq.len(),
+            if freq.len() == 1 { "" } else { "s" }
         ));
     }
 

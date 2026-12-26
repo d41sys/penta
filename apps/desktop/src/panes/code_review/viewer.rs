@@ -479,14 +479,14 @@ fn finding_row(app: &App, ink: Ink, theme: &weft::Theme, idx: usize, rev: u64) -
     let status = r.status_of(item);
     let chosen = r.selected.as_deref() == Some(f.fingerprint.as_str());
     let fp = f.fingerprint.clone();
-    let words = format!("{} · {}", ident(&f.rule_id), f.message);
+    let words = format!("{} · {}", ident(&f.rule_id), f.message.replace('`', ""));
     let state = match status {
         Status::Open => None,
         Status::Confirmed => Some(("Confirmed", Tone::Success)),
         Status::Dismissed => Some(("Dismissed", Tone::Neutral)),
         Status::Fixed => Some(("Fixed", Tone::Neutral)),
     };
-    let steps = (!f.trace.is_empty()).then(|| format!("{} steps", f.trace.len()));
+    let steps = (!f.trace.is_empty()).then(|| ui::count_label(f.trace.len(), "step", "steps"));
     let version = rev ^ u64::from(chosen) << 5 ^ (status as u64) << 8 ^ u64::from(ink.dark) << 12;
     let theme = theme.clone();
     let (level, words_c) = (f.level, words);
@@ -513,7 +513,6 @@ fn finding_row(app: &App, ink: Ink, theme: &weft::Theme, idx: usize, rev: u64) -
             .child(
                 el().w(3.0)
                     .h(ink.row_h - 12.0)
-                    .radius(1.5)
                     .fill(ink.level(level))
                     .shrink(0.0),
             )

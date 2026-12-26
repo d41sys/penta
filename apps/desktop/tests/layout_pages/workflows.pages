@@ -41,8 +41,6 @@ press workflows-tabs:2
 tick 100
 settle
 expect workflows-bench-history-empty w > 100
-expect workflows-bench-cases-empty w > 100
-expect workflows-bench-detail-empty w > 100
 == bench-budgets
 press workflows-bench-budgets
 tick 100
@@ -65,7 +63,7 @@ tick 100
 settle
 expect-missing workflows-bench-budgets-error
 == bench-run-failed-case
-press workflows-bench-run
+press workflows-bench-start
 tick 100
 settle
 expect-missing workflows-bench-running

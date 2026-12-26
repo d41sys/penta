@@ -19,7 +19,7 @@ use domain::{TrafficScheme, TrafficState};
 use weft::kit::ContextMenu;
 use weft::{
     Act, Align, Builtin, Color, ContextEvent, Cursor, Cx, El, Family, KeyEvent, Role, ScrollState,
-    SortOrder, Theme, col, el, icon, list, memo, rich, row, span,
+    SortOrder, TextAlign, Theme, col, el, icon, list, memo, rich, row, span,
 };
 
 use super::filter::tool_name;
@@ -84,7 +84,14 @@ pub const COLS: [Col; 21] = [
         false,
         1,
     ),
-    c("status", "Status", 90.0, TrafficSortColumn::Status, true, 9),
+    c(
+        "status",
+        "Status",
+        108.0,
+        TrafficSortColumn::Status,
+        true,
+        9,
+    ),
     c("length", "Length", 80.0, TrafficSortColumn::Length, true, 6),
     c("mime", "MIME", 80.0, TrafficSortColumn::Mime, true, 4),
     c(
@@ -246,9 +253,9 @@ pub type Rows = Vec<Rc<GridRow>>;
 pub fn format_bytes(n: Option<u64>) -> String {
     match n {
         None => String::new(),
-        Some(n) if n < 1024 => n.to_string(),
-        Some(n) if n < 1024 * 1024 => format!("{:.1}K", n as f64 / 1024.0),
-        Some(n) => format!("{:.1}M", n as f64 / (1024.0 * 1024.0)),
+        Some(n) if n < 1024 => format!("{n} B"),
+        Some(n) if n < 1024 * 1024 => format!("{:.1} KB", n as f64 / 1024.0),
+        Some(n) => format!("{:.1} MB", n as f64 / (1024.0 * 1024.0)),
     }
 }
 
@@ -266,10 +273,12 @@ pub fn format_duration(ms: Option<u64>) -> String {
 fn status_text(row: &TrafficQueryRow) -> (String, bool) {
     let r = &row.record;
     match r.state {
-        TrafficState::Pending => ("pending".to_string(), true),
-        TrafficState::Failed | TrafficState::Interrupted => (r.state.as_db_str().to_string(), true),
+        TrafficState::Pending => ("Pending".to_string(), true),
+        TrafficState::Failed | TrafficState::Interrupted => {
+            (ui::text::capitalize(r.state.as_db_str()), true)
+        }
         TrafficState::Dropped if r.status_code > 0 => (format!("{} dropped", r.status_code), true),
-        TrafficState::Dropped => ("dropped".to_string(), true),
+        TrafficState::Dropped => ("Dropped".to_string(), true),
         TrafficState::Complete if r.status_code > 0 => (r.status_code.to_string(), false),
         TrafficState::Complete => ("—".to_string(), false),
     }
@@ -288,6 +297,8 @@ fn duration_text(row: &TrafficQueryRow) -> String {
 enum Content {
     Plain(String, Color),
     Strong(String, Color),
+    /// A number that compares down its column: right-aligned.
+    Figure(String, Color),
     /// A highlight's colour, in a square of the tag radius.
     Swatch(Color, f32),
     Note(String, String),
@@ -300,7 +311,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
     let muted = t.colors.text_muted;
     let plain = |s: String| Content::Plain(s, body);
     match COLS.get(col).map(|c| c.id).unwrap_or_default() {
-        "id" => Content::Plain(format!("#{}", r.id), muted),
+        "id" => Content::Figure(format!("#{}", r.id), muted),
         "tool" => plain(ui::text::capitalize(tool_name(r.tool))),
         "host" => plain(r.host.clone()),
         "method" => Content::Strong(r.method.clone(), theme::method_color(t, &r.method)),
@@ -314,7 +325,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
                 theme::status_color(t, (r.status_code > 0).then_some(r.status_code)),
             ),
         },
-        "length" => plain(format_bytes(row.response_length)),
+        "length" => Content::Figure(format_bytes(row.response_length), body),
         "mime" => plain(
             row.mime_type
                 .map_or_else(String::new, |m| m.as_db_str().to_string()),
@@ -338,7 +349,7 @@ fn content(t: &Theme, row: &TrafficQueryRow, col: usize) -> Content {
                 .map_or_else(String::new, |p| p.to_string()),
         ),
         "time" => plain(ui::clock_or(r.timestamp_ms, "")),
-        "duration" => plain(duration_text(row)),
+        "duration" => Content::Figure(duration_text(row), body),
         "color" => theme::highlight_color(t, &row.color).map_or(Content::Empty, |c| {
             Content::Swatch(c, Tokens::of(t).radius.tag)
         }),
@@ -370,6 +381,12 @@ fn cell_inner(label_key: String, what: Content, ink: &Ink) -> Option<El<App>> {
             grid::data(ink, s.clone(), c)
                 .key(label_key)
                 .weight(ink.semibold)
+                .tooltip(s),
+        ),
+        Content::Figure(s, c) => Some(
+            grid::data(ink, s.clone(), c)
+                .key(label_key)
+                .text_align(TextAlign::End)
                 .tooltip(s),
         ),
         Content::Swatch(c, radius) => Some(
@@ -602,7 +619,8 @@ fn header(app: &App, cx: &Cx, log: Log, fit: &Fit) -> El<App> {
         for (d, &(ci, w)) in cols.iter().enumerate() {
             let k = &COLS[ci];
             let on = sorted == Some(ci);
-            let mut cell = grid::header_cell(&ink, d, w, k.title, false)
+            let numeric = matches!(k.id, "id" | "length" | "duration");
+            let mut cell = grid::header_cell(&ink, d, w, k.title, numeric)
                 .key(format!("{}:h:{}", log.key("grid"), k.id))
                 .label(k.title)
                 .gap(ui::space::XS)
@@ -839,21 +857,19 @@ pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
         return view(app, cx, log);
     }
     if !h.loaded {
-        return ui::empty_state(cx, &log.key("loading"), "Loading traffic", None, None);
+        return ui::loading_state(cx, &log.key("loading"), "Loading traffic");
     }
     if let Some(err) = &h.error {
-        let retry = ui::button(cx, &log.key("retry"), "Try again", ui::Kind::Quiet)
-            .on_press(move |s: &mut App, _| super::reload(s, log))
-            .build(cx);
-        return ui::empty_state(
-            cx,
-            &log.key("error"),
-            "Traffic could not be read",
-            Some(err),
-            Some(retry),
-        );
+        let words = format!("Traffic could not be read: {err}");
+        return ui::error_state(cx, &log.key("error"), &words, move |s: &mut App, _| {
+            super::reload(s, log);
+        });
     }
-    if h.total == 0 && h.filter.describe().is_empty() && h.filter.expression.is_empty() {
+    if h.total == 0
+        && h.filter.describe().is_empty()
+        && h.filter.expression.is_empty()
+        && h.filter.search.is_empty()
+    {
         return ui::empty_state(
             cx,
             &log.key("empty"),
@@ -865,15 +881,16 @@ pub fn region(app: &App, cx: &Cx, log: Log) -> El<App> {
     let clear = ui::button(
         cx,
         &log.key("empty-clear"),
-        "Clear filters",
+        "Clear search and filters",
         ui::Kind::Quiet,
     )
     .on_press(move |s: &mut App, _| actions::reset_filter(s, log))
     .build(cx);
-    ui::empty_state(
+    ui::empty_scene(
         cx,
         &log.key("empty"),
-        "No exchanges match this filter",
+        ui::Art::NoResults,
+        "No exchanges match",
         None,
         Some(clear),
     )

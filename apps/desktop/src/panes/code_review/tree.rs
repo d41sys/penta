@@ -27,7 +27,6 @@ const FINDING_COLS: [grid::Col<'static>; 3] = [
 
 /// The part: its strip (the choice of list), the filters, and the list.
 pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
-    let t = cx.theme();
     let r = &app.code_review.review;
     let which = ui::segmented("code-review-left-view", "List", ["Files", "Findings"])
         .selected(Some(match r.left {
@@ -43,7 +42,7 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         })
         .build(cx);
     let count = match r.left {
-        LeftList::Files => ui::count_label(r.tree.len(), "row", "rows"),
+        LeftList::Files => ui::count_label(r.tree.len(), "entry", "entries"),
         LeftList::Findings => ui::count_label(r.list.len(), "finding", "findings"),
     };
     let body = col()
@@ -51,18 +50,10 @@ pub(super) fn view(app: &App, cx: &Cx) -> El<App> {
         .w_full()
         .grow(1.0)
         .h(0.0)
+        .child(super::page::source_form(app, cx))
         .child(filters(app, cx))
         .child(list_body(app, cx));
-    ui::region(
-        cx,
-        "code-review-files-pane",
-        match r.left {
-            LeftList::Files => "Files",
-            LeftList::Findings => "Findings",
-        },
-        vec![ui::text::caption(t, count), which],
-        body,
-    )
+    ui::region(cx, "code-review-files-pane", &count, vec![which], body)
 }
 
 fn filters(app: &App, cx: &Cx) -> El<App> {

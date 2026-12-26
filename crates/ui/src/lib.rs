@@ -1,141 +1,105 @@
 //! Penta's design system: the tokens, the text roles and the components every pane is built
 //! from. A pane picks a component and a role; it never writes a size, a gap, a radius, a
-//! weight or a colour of its own (data colours, `theme::method_color` and the like, aside).
+//! weight or a colour of its own (data colours, `theme::method_color` and the like, aside). A
+//! pane that needs a new one adds it here.
 //!
 //! # The system
 //!
-//! - **Type** ([`text`]): sans for the interface, mono only for data. caption 11, label 12,
-//!   body 13, title 15, heading 17, display 22 (a Settings page's title only); weights 400 and
-//!   600. Table heads, chips, tags and tabs are `label`, sentence case, never bold. Figures that
+//! - **Type** ([`text`]): sans for the interface, mono only for data. Weights 400 and 600.
+//!   Table heads, chips, tags and tabs are `label`, sentence case, never bold. Figures that
 //!   compare are [`text::figure`]: right-aligned mono, tabular.
-//! - **Space** ([`space`], [`Tokens`]): 2, 4, 8, 12, 16, 24, 40. Every row of a pane starts on
-//!   `inset` (16) from the island's edge; `gap` (8) between controls and between toolbar rows;
-//!   `block` (12) between blocks; a hairline ([`divider`]) between regions.
+//! - **Space** ([`space`], [`Tokens`]): words start on `inset` (16) from a region's side and
+//!   `block` (12) from its top, in every viewer and editor, so switching views moves nothing;
+//!   `gap` (8) between controls.
 //! - **Controls** ([`controls`]): one height in a pane body (`control_h`, 32), 28 in the top
-//!   bar and an island's header, tags 20, icons 16. One [`Kind::Primary`] per pane: Send,
-//!   Forward, Save. Everything else is `Quiet` or `Ghost`.
-//! - **Parts** ([`part`]): a pane is made of parts. Each has a tinted title strip, a body, and
-//!   its content on a [`color::well`] with the control radius and a 1 px line. Adjacent parts
-//!   are told apart by a hairline (Lines, the default) or by a gap between filled, radiused
-//!   surfaces (Surfaces): Settings › Appearance › Parts, read from the theme as
-//!   [`Tokens::parts`]. A pane never draws a strip, a grey fill, a radius or a split line
-//!   itself.
-//! - **Surfaces** ([`color`]): page → island (1 px line, radius 10) → part → well. No box
-//!   inside a well, no card in a card, no outer border round a grid.
-//! - **Accent**: the primary action, the selection ([`color::selection`]: the active tab, a
-//!   selected row, the page in a nav) and focus. Nothing else.
-//! - **Copy**: plain sentence case, a real "…"; no middle dots, decorative dots or emoji.
-//! - **Density and font size** come from Appearance through the theme: `Tokens::of(theme)`
-//!   is the metrics for both, so a component reads nothing else.
+//!   bar and an island's header. One [`Kind::Primary`] per page: Add rule, Start attack, Save.
+//!   A second choice beside it is secondary and visibly a button.
+//! - **Colour** ([`color`]): the accent is for the primary action, the selection and focus, and
+//!   nothing else. [`color::rail`] is the list column, [`color::group`] a grouped form.
+//! - **Words**: sentence case, "URL" and "ID" in capitals, counts by plural ([`count_label`]),
+//!   no "(s)", no middle dots. New words go through the string files.
 //!
-//! # Laying out a pane
+//! # The page frame
 //!
-//! A pane is a column of regions, each region a [`section_header`] or a [`toolbar`] over its
-//! content, hairlines between them. Measure the pane once with [`App::pane_size`] and
-//! [`App::pane_width`] and pick the layout by [`Size`], never by a width of your own.
-//!
-//! **A toolbar** is one row and never wraps. Give each item its width ([`control_w`] estimates
-//! a button's) and, when it may leave, a priority and the menu entry it becomes in "More". The
-//! standard ends are Filter and Table settings, each opening a [`popover_panel`]; actions on
-//! the whole list go in "More" (`Toolbar::more`), never in a second row (History's toolbar):
+//! **The island header is the only tool row.** A pane returns a [`HeaderTools`] from
+//! `panes::header_actions`; the order is fixed: search, count, filter, table settings, icon
+//! tools, "More", then the one primary. When the header gets narrow the count goes, search
+//! folds into an icon, then tools fold into "More". The body draws no toolbar of its own.
+//! Tools that act on one part (Pretty/Raw, Copy) stay in that part's strip.
 //!
 //! ```ignore
-//! ui::toolbar("history-search-row", width)
-//!     .start(Item::new(search_field(app, cx, search_w, wide), search_w))
-//!     .start(Item::new(chip, w).fold(1, MenuOption::new("2xx").checked(on).on_press(f)))
-//!     .end(Item::new(count, count_w))
-//!     .filter(cx, "history-chip-filter", active, |s, on| set_panel(s, Panel::Filter, on), filter)
-//!     .table_settings(cx, "history-chip-columns", |s, on| set_panel(s, Panel::Columns, on), cols)
-//!     .more(MenuOption::new("Export HAR").icon(Builtin::Download).on_press(export))
-//!     .build(app, cx)
+//! ui::header_tools("organizer-toolbar")
+//!     .search("organizer-search", "Search items", &o.search, set_search)
+//!     .count(ui::count_label(n, "item", "items"))
+//!     .filter("organizer-filter", active, |s, on| set_panel(s, Panel::Filter, on), filter)
+//!     .table_settings("organizer-columns", |s, on| set_panel(s, Panel::Columns, on), columns)
+//!     .tool("organizer-refresh", "Reload", Builtin::Refresh, false, |s, _| reload(s))
+//!     .more(MenuOption::new("Manual stash…").on_press(open_manual))
+//!     .primary("organizer-stash-latest", "Stash latest exchange", None, false, stash)
 //! ```
 //!
-//! **An island header's actions** (`panes::header_actions`) are a pane's few primary actions
-//! on what is chosen (Send to Repeater, Refresh): 28 px [`chrome_button`]s with a tooltip,
-//! after the sub-tabs. What acts on the list stays in the toolbar.
+//! **An empty page** shows no search, count, filter or table head, and no primary in the
+//! header: the [`empty_state`] (picture, one title, one sentence) holds the one primary, with a
+//! quiet second action beside it if there is one. A search with no match keeps the search and
+//! says so ([`empty_scene`] with `Art::NoResults`). A viewer with nothing to draw, too small
+//! for a picture, says why with [`empty_words`].
 //!
-//! **Scrolling** has no bar: a scroll view fades its edge where more lies beyond it, 22 px on a
-//! list, 36 px on a strip, in the colour of the surface it scrolls on ([`Surface`]). The fades
-//! never take a press and are drawn inside the view, so its clip and its popup hold them. Use
-//! [`FadeScroll`] instead of `.scroll_y()`; a virtual grid with a
-//! sticky header uses [`fades_over`]. The fades ride the view without running the app's view
-//! as it scrolls; a view that sets its own `on_scroll` calls [`track`] in it and runs the view
-//! when it says so.
+//! # Two columns: a rail and a detail
+//!
+//! [`master_detail`] is the only list-and-detail layout: the [`color::rail`] column runs from
+//! the header to the foot, the detail keeps its own colour, and under
+//! the compact width they stack, rail first. Lay each side out from `layout()`:
 //!
 //! ```ignore
-//! col().grow(1.0).h(0.0)
-//!     .fade_scroll_y(cx, "notes-skill-editor-scroll", ui::Surface::Island)
-//!     .pad_xy(tk.inset, tk.block)
-//!     .child(body)
+//! let split = ui::master_detail("rules-split", "Resize rules and editor", &s.split, size);
+//! let form_w = split.layout().second.0;
+//! split.build(cx, rail, detail, |s| &mut s.split)
 //! ```
 //!
-//! **Text** in a well: [`text_area`] is the one multi-line input, [`code_view`] the one
-//! read-only text (both mono or not, no accent focus line, the words 12 px in).
-//! Find's matches over a shown text are [`Marks`]; [`marked_spans`] paints them.
+//! The rail is an optional [`rail_head`] (title, trailing icon buttons) over a [`rail_list`] of
+//! [`rail_row`]s: a name, then an optional muted detail, a leading icon or switch, a trailing
+//! count or tag; `level` and `expanded` for nesting. A real table of many columns stays a
+//! [`grid::Table`], full width or beside the rail, never inside it. The detail opens only when
+//! something is chosen; until then the table has the room.
 //!
-//! **Forms** ([`form`]): `row` for a single-line control, `stacked` for a well, `section` round
-//! a titled group of rows, `field` for a label over a control in an editor laid out by gaps.
+//! # Forms and footers
 //!
-//! **Check controls** ([`checkbox`], [`switch`], [`radio_group`]): the only way a pane builds
-//! one. Weft's own label is 15 px; these set the words in the 13 px body, make the row 32 px
-//! high and the whole row the target. rule 2 of `apps/desktop/tests/layout_lint.rs` fails on one that is not.
-//!
-//! **Options** ([`option_list`]): a group of on/off options with a count, All and None, one or
-//! two columns. Never a wrapping wall of checkboxes.
-//!
-//! **A section header** names a region and carries its view tabs at the end:
+//! Related settings sit in one filled [`form::group`] with a title; its rows are told apart by
+//! space, never a line each. Short fields share a row of equal columns: [`form::grid`] with a
+//! [`form::Width`] per cell (short, medium, full) keeps each control above its class minimum
+//! and all right edges on one line. Help that is not needed to act goes behind [`info`] after
+//! the label; what is wrong with a field is [`form::error`] under it. Buttons that end a page
+//! or part sit in [`action_bar`] (its own fill; toasts stand above it).
 //!
 //! ```ignore
-//! ui::section_header(cx, "repeater-request-head", "Request", [
-//!     ui::segmented("repeater-request-view", "Request view", ["Pretty", "Raw", "Hex"])
-//!         .selected(Some(view))
-//!         .on_select(set_view)
-//!         .fold(size, open, set_open)
-//!         .build(cx),
-//! ])
+//! form::group(cx, "rule", "Edit rule", None, [form::grid(cx, form_w, cells)])
+//! ui::action_bar(cx, "rule-bar", [delete], [cancel, save])
 //! ```
 //!
-//! **A table** is a [`grid::Table`] over one column model ([`grid::Col`]: words, figures, or a
-//! column that fills; the columns that do not fit leave by their drop priority), with one
-//! [`grid::Ink`] per frame; the first column's words land on the inset, so the table lines up
-//! with the toolbar above it. `list` scrolls its rows under its head, `block` sits in a scroll
-//! of its own:
+//! # Messages and states
 //!
-//! ```ignore
-//! const COLS: [grid::Col<'static>; 2] = [grid::Col::fill("Name", 160.0), grid::Col::num("Size", 72.0)];
-//! let table = grid::Table::new(&ink, &COLS);
-//! let rows = items.iter().map(|i| table.row(i.id == chosen, vec![
-//!     Some(grid::words(&ink, i.name.as_str(), ink.body)),
-//!     Some(grid::figure(&ink, i.size.to_string())),
-//! ])).collect();
-//! table.list(cx, "notes-files", "notes-files-scroll", rows, None)
-//! ```
+//! **No banners or callouts.** What happened is a toast (`Tone::Success` for a saved result).
+//! What is wrong with a field is red text under it. A part that failed says so in its place
+//! with Try again: [`error_state`] for a region, [`error_line`] beside content that stays.
+//! [`loading_state`] while it reads.
 //!
-//! **Splits** are [`split`]: the caller passes the box it fills, lays its sides out from
-//! `layout()`, then builds; the divider follows the pointer. **Region states** are
-//! [`loading_state`], [`error_state`] and [`error_line`] (Try again, `<key>-retry`); a region
-//! under its header is [`region`], a chosen row's words under a table a [`strip`].
+//! # Other components
 //!
-//! **An editor region** is a header over a well: no frame of its own, edge to edge under the
-//! header's hairline, its first line of text on the inset.
-//!
-//! ```ignore
-//! col().grow(1.0)
-//!     .child(ui::section_header(cx, "repeater-response-head", "Response", tabs))
-//!     .child(editor.fill(ui::color::well(t)).pad_xy(tk.inset, tk.block).grow(1.0))
-//! ```
-//!
-//! A real one, Settings' Proxy listener row (`panes/settings.rs`): a label and its hint on the
-//! left, the controls at the end, one primary.
-//!
-//! ```ignore
-//! form::row(cx, "settings-row-listener", size, "Listener", "Where the proxy listens.", ui::controls(cx, [
-//!     ui::select("settings-bind", "Proxy bind address").options(BINDS).selected(at)
-//!         .open(open).on_open(set_open).on_choose(pick).build(cx),
-//!     ui::field(cx, "settings-port", "Proxy port", port).build(cx).w(96.0),
-//!     ui::button(cx, "settings-proxy-save", "Save", Kind::Primary).on_press(save).build(cx),
-//! ]))
-//! ```
+//! - **Scrolling** has no bar: use [`FadeScroll`], never `.scroll_y()`; a virtual grid with a
+//!   sticky header uses [`fades_over`].
+//! - **Text**: [`text_area`] is the one multi-line input, [`code_view`] the one read-only text;
+//!   find's matches are [`Marks`].
+//! - **Parts** ([`part`]): a titled strip over a body or well, for viewers and editors; told
+//!   apart by a line or a gap (Settings › Appearance › Parts). A pane never draws a strip, a
+//!   grey fill, a radius or a split line itself.
+//! - **Check controls** ([`checkbox`], [`switch`], [`radio_group`]) and groups of options
+//!   ([`option_list`]) are the only ones a pane builds.
+//! - **Segmented** ([`segmented`]): its track is as wide as its segments. **Popups**
+//!   ([`popover_panel`], [`select`], [`dropdown`]) share one radius rule and stay below the top
+//!   bar with a height limit.
+//! - **Tables** ([`grid::Table`]) over one column model; the first column's words on the inset.
+//! - **Splits** ([`split`]) other than [`master_detail`]: a request over a response, a table
+//!   over its detail.
 
 pub mod bounded;
 pub mod chart;
@@ -144,13 +108,16 @@ mod controls;
 mod dialog;
 pub mod form;
 pub mod grid;
+mod header;
 mod held;
+mod illustration;
 mod layout;
 pub mod listing;
 mod options;
 pub mod part;
 pub mod plugin_view;
 mod popover;
+mod rail;
 mod scroll;
 mod split;
 mod tabs;
@@ -169,18 +136,27 @@ pub use controls::{
     key_hint, pill_close_button, segmented, select, tag, wrap_toggle,
 };
 pub use dialog::dialog;
+pub use header::{HeaderTools, header_tools};
 pub use held::{Held, memo_block};
+pub use illustration::Art;
 pub use layout::{
     Item, MIN_WINDOW, code_editor, control_w, count_label, data_w, dialog_footer, divider,
-    empty_state, error_line, error_state, fonts, loading_state, region, section_header, strip,
-    strip_head, text_w, toolbar, vdivider,
+    empty_scene, empty_state, empty_words, error_line, error_state, fonts, loading_state, region,
+    section_header, strip, strip_head, text_w, toolbar, vdivider,
 };
 pub use options::option_list;
 pub use part::{card, heading_bar, part};
 pub use popover::{Column, dropdown, popover_panel, table_settings};
+pub use rail::{
+    MasterDetail, RailRow, action_bar, action_bar_h, info, master_detail, rail_head, rail_list,
+    rail_row,
+};
 pub use scroll::{FadeScroll, Surface, fades_over, track, wheel_for};
 pub use split::{Axis, DIVIDER, Split, SplitState, Splits, split};
-pub use tabs::{SubTab, subtab_bar, tab_cell, tab_strip, tab_words};
+pub use tabs::{
+    SubTab, subtab_bar, subtab_menu, subtab_menu_width, subtab_shows_active, subtabs_width,
+    tab_cell, tab_divider, tab_strip, tab_words,
+};
 pub use time::{clock, clock_or, utc_stamp};
 pub use tokens::{Parts, Tokens, color, space};
 pub use wells::{

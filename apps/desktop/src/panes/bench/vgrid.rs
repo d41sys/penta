@@ -29,6 +29,8 @@ pub(super) struct VGrid {
     /// What the table lies on when a title strip sits directly above it: the head then takes
     /// the colour of the rows, so two grey bars are never stacked.
     pub under_strip: Option<ui::Surface>,
+    /// The last column ends on the inset the first starts at.
+    pub inset_end: bool,
 }
 
 pub(super) fn vgrid(cx: &Cx, g: VGrid) -> El<App> {
@@ -55,6 +57,7 @@ fn grid_view(cx: &Cx, g: VGrid, head: bool) -> El<App> {
         cells,
         choose,
         under_strip,
+        inset_end,
     } = g;
     let scroll_key = key.to_string();
     // Rows start after the head row when there is one.
@@ -72,6 +75,7 @@ fn grid_view(cx: &Cx, g: VGrid, head: bool) -> El<App> {
                 None => grid::Ink::of(cx.theme()),
             };
             let table = grid::Table::new(&ink, cols).fit(width);
+            let table = if inset_end { table.inset_end() } else { table };
             match i.checked_sub(top) {
                 Some(r) => table
                     .row(chosen == Some(r), cells(s, cx, &ink, r))

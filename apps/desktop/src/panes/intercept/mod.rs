@@ -26,8 +26,8 @@ use weft::{Act, Align, Builtin, Cx, El, Role, col, row};
 
 use crate::App;
 use crate::panes::Pane;
-use table::{control_w, empty, segmented_w};
-use ui::{self, Item, Kind, Size, Tokens, text as role, text_w};
+use table::{empty, segmented_w};
+use ui::{self, Kind, Size, Tokens, text as role, text_w};
 
 pub use queue::shortcut;
 
@@ -280,7 +280,7 @@ fn switch_w(tk: &Tokens) -> f32 {
 }
 
 /// The Intercept switch with its words beside it: bright when on.
-fn master(cx: &Cx, on: bool) -> (El<App>, f32) {
+fn master(cx: &Cx, on: bool, words_too: bool) -> (El<App>, f32) {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let words = if on { "Intercept on" } else { "Intercept off" };
@@ -294,22 +294,85 @@ fn master(cx: &Cx, on: bool) -> (El<App>, f32) {
                 .on_change(|s: &mut App, _, on| set_enabled(s, on))
                 .build(cx),
         )
-        .child(
+        .children(words_too.then(|| {
             role::label(t, words)
                 .key("intercept-enabled-label")
                 .color(if on {
                     t.colors.text_strong
                 } else {
                     t.colors.text_muted
-                }),
-        );
-    let w = switch_w(&tk) + tk.gap + text_w(tk.text.label.size, "Intercept off");
+                })
+        }));
+    let mut w = switch_w(&tk);
+    if words_too {
+        w += tk.gap + text_w(tk.text.label.size, "Intercept off");
+    }
     (el, w)
 }
 
-/// The action bar: the switch, Forward, Drop and Forward all at the start, the shown message's
-/// target taking what is left, then Held or Handled, Rules and More at the end.
-fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The queue with nothing held: why, and the one action that fills it.
+fn idle(app: &App, cx: &Cx) -> El<App> {
+    if app.proxy_addr.is_none() {
+        let start = ui::button(cx, "intercept-start-proxy", "Start proxy", Kind::Primary)
+            .disabled(app.proxy_busy)
+            .on_press(|s: &mut App, _| s.toggle_proxy())
+            .build(cx);
+        return empty(
+            "intercept-empty",
+            "The proxy is not running",
+            "Start it, then turn Intercept on to hold requests.",
+            cx,
+            Some(start),
+        );
+    }
+    if app.intercept.settings.enabled {
+        return empty(
+            "intercept-empty",
+            "Waiting for matching messages",
+            "Requests, responses and WebSocket frames that match your rules stack here, oldest first, until you forward or drop them.",
+            cx,
+            None,
+        );
+    }
+    let turn_on = ui::switch("intercept-empty-enable", "Turn Intercept on")
+        .on(false)
+        .on_change(|s: &mut App, _, on| set_enabled(s, on))
+        .build(cx);
+    empty(
+        "intercept-empty",
+        "Intercept is off",
+        "Turn it on to hold requests. Your rules choose which ones it holds.",
+        cx,
+        Some(turn_on),
+    )
+}
+
+/// A decision's host and path as recorded: the decision keeps no scheme, so none is guessed
+/// (a path that is already an absolute URL stays as it is).
+fn traffic_url(host: &str, path: &str) -> String {
+    let path = path.replace(['\r', '\n'], "");
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return path;
+    }
+    let slash = if !path.is_empty() && !path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    format!("{}{slash}{path}", host.trim())
+}
+
+/// "`name` (its shortcut)`rest`", the shortcut as the key map binds command `id`.
+fn with_keys(app: &App, id: &str, name: &str, rest: &str) -> String {
+    match crate::shell::keys_of_app(app, id) {
+        Some(keys) => format!("{name} ({keys}){rest}"),
+        None => format!("{name}{rest}"),
+    }
+}
+
+/// The island header's tools: the Intercept switch, Held or Handled, Rules; Send to Repeater,
+/// Drop, Forward all, More; Forward.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.intercept;
@@ -317,25 +380,17 @@ fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
     let none = queue::shown(s).is_none();
     let queue_tab = s.tab == Tab::Queue;
     let shown_http = matches!(queue::shown(s), Some(queue::Entry::Http(_)));
-    let (switch, switch_w) = master(cx, s.settings.enabled);
-    let forward = ui::button(cx, "intercept-forward", "Forward", Kind::Primary)
-        .icon(Builtin::Play)
-        .disabled(!queue_tab || none || busy || queue::forward_blocked(app))
-        .on_press(|s: &mut App, _| queue::forward_shown(s))
-        .build(cx)
-        .tooltip("Forward (⌘⇧F), with your edits");
-    let drop = ui::button(cx, "intercept-drop", "Drop", Kind::Danger)
-        .icon(Builtin::CircleX)
-        .disabled(!queue_tab || none || busy)
-        .on_press(|s: &mut App, _| queue::drop_shown(s))
-        .build(cx)
-        .tooltip("Drop (⌘⇧X): the client gets a 502 page from Penta Intercept");
-    let forward_all = ui::button(cx, "intercept-forward-all", "Forward all", Kind::Quiet)
-        .disabled(s.held == 0 || busy)
-        .on_press(|s: &mut App, _| queue::forward_all(s))
-        .build(cx);
+    let request = shown_http
+        && s.queue
+            .selected_held()
+            .is_some_and(|h| h.item.phase == InterceptPhase::Request);
+    // A narrow header keeps room for Forward: the switch loses its words and the queue's
+    // two views go to More.
+    let compact = ui::Size::of(app.pane_width(cx, Pane::Intercept)) == ui::Size::Compact;
+    let (switch, switch_w) = master(cx, s.settings.enabled, !compact);
     let modes = ["Held", "Handled"];
     let mode = ui::segmented("intercept-mode", "Queue view", modes)
+        .chrome()
         .selected(Some(usize::from(s.tab == Tab::History)))
         .on_select(|s: &mut App, a, i| {
             set_tab(s, a, if i == 1 { Tab::History } else { Tab::Queue });
@@ -343,76 +398,70 @@ fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
         .build(cx);
     let panel = rules::panel(app, cx);
     let rules_on = panel.is_some();
-    let rules = ui::icon_button(cx, RULES_KEY, "Intercept rules", Builtin::Sliders)
+    let rules = ui::chrome_button(RULES_KEY, "Intercept rules", Builtin::Sliders)
         .selected(rules_on)
         .expanded(rules_on)
         .on_press(move |s: &mut App, _| set_rules_open(s, !rules_on))
         .build(cx)
         .shrink(0.0)
         .children(panel);
-
-    let fixed = [
-        switch_w,
-        control_w(t, "Forward", true),
-        control_w(t, "Drop", true),
-        control_w(t, "Forward all", false),
-        segmented_w(t, &modes),
-        tk.control_h,
-        tk.control_h,
-    ];
-    let used: f32 = fixed.iter().sum::<f32>() + tk.gap * (fixed.len() + 1) as f32;
-    let room = width - 2.0 * tk.inset - used;
-
-    let mut bar = ui::toolbar("intercept-toolbar", width)
-        .start(Item::new(switch, switch_w))
-        .start(Item::new(forward, fixed[1]))
-        .start(Item::new(drop, fixed[2]))
-        .start(
-            Item::new(forward_all, fixed[3]).fold(
-                3,
-                MenuOption::new("Forward all")
-                    .disabled(s.held == 0 || busy)
-                    .on_press(|s: &mut App, _| queue::forward_all(s)),
-            ),
-        );
-    if let Some(words) = queue::target_words(app).filter(|_| queue_tab && room > tk.control_h * 3.0)
-    {
-        let target = role::data_muted(t, words.clone())
-            .key("intercept-target")
-            .tooltip(words)
-            .max_lines(1)
-            .w(room);
-        bar = bar.start(Item::new(target, room));
+    let mut bar = ui::header_tools("intercept-toolbar").control(switch, switch_w);
+    if compact {
+        for (i, label) in modes.into_iter().enumerate() {
+            let tab = if i == 1 { Tab::History } else { Tab::Queue };
+            bar = bar.more(
+                MenuOption::new(label)
+                    .checked(s.tab == tab)
+                    .on_press(move |s: &mut App, a| set_tab(s, a, tab)),
+            );
+        }
+        bar = bar.more(MenuOption::separator());
+    } else {
+        bar = bar.control(mode, segmented_w(t, &modes));
     }
-    let tab = s.tab;
     bar = bar
-        .end(
-            Item::new(mode, fixed[4]).fold(
-                2,
-                MenuOption::new(if tab == Tab::Queue {
-                    "Show handled"
-                } else {
-                    "Show held"
-                })
-                .on_press(move |s: &mut App, a| {
-                    set_tab(
-                        s,
-                        a,
-                        if tab == Tab::Queue {
-                            Tab::History
-                        } else {
-                            Tab::Queue
-                        },
-                    );
-                }),
+        .control(rules, tk.control_h)
+        .tool(
+            "intercept-repeater",
+            "Send to Repeater, with your edits",
+            Builtin::Send,
+            !request || s.queue.busy,
+            queue::shown_to_repeater,
+        )
+        .tool(
+            "intercept-drop",
+            "Drop",
+            Builtin::CircleX,
+            !queue_tab || none || busy,
+            |s: &mut App, _| queue::drop_shown(s),
+        )
+        .tool(
+            "intercept-forward-all",
+            "Forward all",
+            Builtin::Check,
+            s.held == 0 || busy,
+            |s: &mut App, _| queue::forward_all(s),
+        )
+        .primary(
+            "intercept-forward",
+            "Forward",
+            Some(Builtin::Play),
+            !queue_tab || none || busy || queue::forward_blocked(app),
+            |s: &mut App, _| queue::forward_shown(s),
+        )
+        .hint(
+            "intercept-drop",
+            with_keys(
+                app,
+                "intercept-drop",
+                "Drop",
+                ": the client gets a 502 page from Penta Intercept",
             ),
         )
-        .end(Item::new(rules, fixed[5]));
-    let request = shown_http
-        && s.queue
-            .selected_held()
-            .is_some_and(|h| h.item.phase == InterceptPhase::Request);
-    bar = bar
+        .hint(
+            "intercept-forward",
+            with_keys(app, "intercept-forward", "Forward", ""),
+        )
         .more(
             MenuOption::new("Forward and hold response")
                 .disabled(!queue_tab || !request || busy || queue::forward_blocked(app))
@@ -443,82 +492,11 @@ fn action_bar(app: &App, cx: &Cx, width: f32) -> El<App> {
                 .on_press(|s: &mut App, _| queue::skip(s, QuickExclusion::Extension)),
         );
     }
-    bar.more(MenuOption::separator())
-        .more(
-            MenuOption::new("Clear handled")
-                .disabled(s.history.is_empty())
-                .on_press(|s: &mut App, _| decisions::clear(s)),
-        )
-        .build(app, cx)
-}
-
-/// The queue with nothing held: why, and the one action that fills it.
-fn idle(app: &App, cx: &Cx) -> El<App> {
-    if app.proxy_addr.is_none() {
-        let start = ui::button(cx, "intercept-start-proxy", "Start proxy", Kind::Primary)
-            .disabled(app.proxy_busy)
-            .on_press(|s: &mut App, _| s.toggle_proxy())
-            .build(cx);
-        return empty(
-            "intercept-empty",
-            "The proxy is not running",
-            "Start it, then turn Intercept on to hold requests here.",
-            cx,
-            Some(start),
-        );
-    }
-    if app.intercept.settings.enabled {
-        return empty(
-            "intercept-empty",
-            "Waiting for matching messages",
-            "Requests, responses and WebSocket frames that match your rules stack here, oldest first, until you forward or drop them.",
-            cx,
-            None,
-        );
-    }
-    let turn_on = ui::switch("intercept-empty-enable", "Turn Intercept on")
-        .on(false)
-        .on_change(|s: &mut App, _, on| set_enabled(s, on))
-        .build(cx);
-    empty(
-        "intercept-empty",
-        "Intercept is off",
-        "Turn it on to hold requests. Rules chooses what it holds.",
-        cx,
-        Some(turn_on),
+    bar.more(MenuOption::separator()).more(
+        MenuOption::new("Clear handled")
+            .disabled(s.history.is_empty())
+            .on_press(|s: &mut App, _| decisions::clear(s)),
     )
-}
-
-/// A decision's host and path as recorded: the decision keeps no scheme, so none is guessed
-/// (a path that is already an absolute URL stays as it is).
-fn traffic_url(host: &str, path: &str) -> String {
-    let path = path.replace(['\r', '\n'], "");
-    if path.starts_with("http://") || path.starts_with("https://") {
-        return path;
-    }
-    let slash = if !path.is_empty() && !path.starts_with('/') {
-        "/"
-    } else {
-        ""
-    };
-    format!("{}{slash}{path}", host.trim())
-}
-
-/// The island header's actions: Send to Repeater for the shown request.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    let request = matches!(queue::shown(&app.intercept), Some(queue::Entry::Http(_)))
-        && app
-            .intercept
-            .queue
-            .selected_held()
-            .is_some_and(|h| h.item.phase == InterceptPhase::Request);
-    vec![
-        ui::chrome_button("intercept-repeater", "Send to Repeater", Builtin::Send)
-            .disabled(!request || app.intercept.queue.busy)
-            .on_press(queue::shown_to_repeater)
-            .build(cx)
-            .tooltip("Send to Repeater, with your edits"),
-    ]
 }
 
 fn body(app: &App, cx: &Cx, size: Size) -> El<App> {
@@ -535,7 +513,7 @@ fn body(app: &App, cx: &Cx, size: Size) -> El<App> {
         &s.split,
         (
             app.pane_width(cx, Pane::Intercept),
-            app.below_toolbar(cx, Pane::Intercept),
+            app.body_box(cx, Pane::Intercept).1,
         ),
     )
     .axis(ui::Axis::Vertical)
@@ -553,23 +531,18 @@ fn body(app: &App, cx: &Cx, size: Size) -> El<App> {
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Intercept);
     let size = Size::of(width);
-    col()
-        .key("intercept-pane")
-        .w_full()
-        .h_full()
-        .child(action_bar(app, cx, width))
-        .child(
-            col()
-                .key(match app.intercept.tab {
-                    Tab::Queue => "intercept-body-queue",
-                    Tab::History => "intercept-body-history",
-                })
-                .role(Role::Region)
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .child(body(app, cx, size)),
-        )
+    col().key("intercept-pane").w_full().h_full().child(
+        col()
+            .key(match app.intercept.tab {
+                Tab::Queue => "intercept-body-queue",
+                Tab::History => "intercept-body-history",
+            })
+            .role(Role::Region)
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .child(body(app, cx, size)),
+    )
 }
 
 #[cfg(test)]

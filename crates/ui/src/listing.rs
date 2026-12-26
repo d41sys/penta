@@ -142,8 +142,17 @@ pub struct Grid<S, R> {
 
 /// The virtual grid: the head as the list's first (sticky) row, then a row per listed finding.
 pub fn grid<S: 'static, R: Clone + Eq + Hash + 'static>(cx: &Cx, g: Grid<S, R>) -> El<S> {
-    let t = cx.theme();
-    let row_h = grid::Ink::of(t).row_h;
+    let row_h = grid::Ink::of(cx.theme()).row_h;
+    grid_on(cx, g, ui::Surface::Island, row_h)
+}
+
+/// [`grid`] on `surface` with rows about `row_h` high, for a long list that is a rail.
+pub fn grid_on<S: 'static, R: Clone + Eq + Hash + 'static>(
+    cx: &Cx,
+    g: Grid<S, R>,
+    surface: ui::Surface,
+    row_h: f32,
+) -> El<S> {
     let count = g.listing.len();
     let (key, row_key, scroll_key) = (g.key, g.row_key, g.key.to_string());
     let held = Rc::clone(&g.listing);
@@ -203,12 +212,11 @@ pub fn grid<S: 'static, R: Clone + Eq + Hash + 'static>(cx: &Cx, g: Grid<S, R>) 
         grid = grid.active_descendant(format!("{row_key}{id}"));
     }
     // The fades lie over the grid, the top one under its sticky head.
-    col().w_full().h_full().child(grid).children(ui::fades_over(
-        cx,
-        key,
-        ui::Surface::Island,
-        row_h,
-    ))
+    col()
+        .w_full()
+        .h_full()
+        .child(grid)
+        .children(ui::fades_over(cx, key, surface, row_h))
 }
 
 /// The keys of a grid: the arrows, Page Up and Down, Home and End move the choice, Space acts

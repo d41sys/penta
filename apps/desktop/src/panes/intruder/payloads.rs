@@ -1,23 +1,19 @@
-//! Payloads and Settings sections of Intruder, each one toolbar over form sections.
-//!
-//! Payloads: the payload set (1..N by mode and markers), its type (a built-in preset from
-//! `proxy::builtin_intruder_presets()` or a typed list), list editing and processing.
-//! Settings: the request engine (`ResourcePool`, request cap, baseline) and Grep match and
+//! Intruder's positions column (the tree of positions and their payloads) and its Settings
+//! section: the request engine (`ResourcePool`, request cap, baseline) and Grep match and
 //! extract (`GrepSettings`).
 
 use proxy::replay::RedirectMode;
 use proxy::{ExtractRule, MAX_INTRUDER_CONCURRENCY, MAX_INTRUDER_REQUESTS};
-use weft::kit::{Banner, MenuOption};
-use weft::{Builtin, Cursor, Cx, El, col, el, row, wrap_row};
+use weft::kit::Tone;
+use weft::{Builtin, Cx, El, col, el, row, wrap_row};
 
 use proxy::payloads::MAX_ITERATOR_POSITIONS;
-use weft::kit::Tone;
 
+use super::positions::set_mode;
 use super::sets::{EditablePayloadSet, EditablePosition, EditableRule, KINDS, PayloadKind, RULES};
-use super::{attack_items, parse_throttle_list, plan_summary, recompute_preview};
+use super::{MODES, mode_desc, parse_throttle_list, plan_summary, recompute_preview, set_target};
 use crate::App;
-use crate::panes::Pane;
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, form, grid, space, text_w};
+use ui::{self, FadeScroll, Kind, RailRow, Size, Tokens, form, space};
 
 /// A number field's width: room for six digits.
 const NUMBER_W: f32 = 96.0;
@@ -178,245 +174,269 @@ fn add_payload(app: &mut App) {
     edit_active(app, |items| *items = appended(items, &payload));
 }
 
-/// A section's toolbar: `start`, then the plan and the attack's controls at the end.
-fn bar(app: &App, cx: &Cx, key: &str, width: f32, start: Vec<Item<App>>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let summary = plan_summary(app);
-    let mut tb = ui::toolbar(key, width);
-    for item in start {
-        tb = tb.start(item);
-    }
-    tb = tb.end(
-        Item::new(
-            ui::text::label(t, summary.clone())
-                .key(format!("{key}-summary"))
-                .label(summary.clone()),
-            text_w(tk.text.label.size, &summary),
-        )
-        .fold(1, MenuOption::new(summary).disabled(true)),
-    );
-    for item in attack_items(app, cx).0 {
-        tb = tb.end(item);
-    }
-    tb.build(app, cx)
+/// The least the column of positions takes beside the template or the results.
+pub(super) const TREE_W: f32 = 360.0;
+
+/// What the chosen node shows under the tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Node {
+    Type,
+    #[default]
+    Payloads,
+    Processing,
 }
 
-pub fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+/// The values the template's positions hold, as the preview reads them.
+fn position_values(s: &super::State) -> Vec<String> {
+    s.preview.as_ref().map_or_else(Vec::new, |p| {
+        p.positions
+            .iter()
+            .map(|v| {
+                if v.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    v.clone()
+                }
+            })
+            .collect()
+    })
+}
+
+/// A refusal from the engine as a sentence.
+pub(super) fn plain_error(why: &str) -> String {
+    let why = why.strip_prefix("invalid payload set: ").unwrap_or(why);
+    let mut out: String = why
+        .chars()
+        .enumerate()
+        .map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c })
+        .collect();
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
+fn kind_label(kind: PayloadKind) -> &'static str {
+    KINDS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or("", |(_, l)| *l)
+}
+
+/// The tree of what the attack puts where: each position, then its payload type, its list and
+/// what happens to each payload. Sniper and Battering ram feed every position from one set.
+fn tree_rows(s: &super::State, t: &weft::Theme) -> Vec<RailRow<App>> {
+    let sets = s.set_count().max(1);
+    let active = s.active_set.min(sets - 1);
+    let values = position_values(s);
+    let trail = |key: String, words: String| {
+        ui::text::label(t, words.clone())
+            .key(key)
+            .color(t.colors.text_muted)
+            .max_w(160.0)
+            .max_lines(1)
+            .tooltip(words)
+    };
+    let mut rows = Vec::new();
+    for i in 0..sets {
+        let set = s.payload_sets.get(i);
+        let kind = set.map_or(PayloadKind::List, |x| x.kind);
+        let open = i == active;
+        let (name, value) = if sets == 1 && values.len() > 1 {
+            ("All positions".to_string(), values.join(", "))
+        } else if values.is_empty() {
+            (format!("Position {}", i + 1), "not marked".to_string())
+        } else {
+            (
+                format!("Position {}", i + 1),
+                values.get(i).cloned().unwrap_or_default(),
+            )
+        };
+        rows.push(
+            ui::rail_row(format!("intruder-payload-set:{i}"), name)
+                .trail(trail(format!("intruder-pos-tag-{i}"), value))
+                .expanded(open)
+                .on_press(move |app: &mut App, _| app.intruder.active_set = i),
+        );
+        if !open {
+            continue;
+        }
+        let count = s
+            .preview
+            .as_ref()
+            .and_then(|p| p.payload_counts.get(i))
+            .copied()
+            .unwrap_or_else(|| set.map_or(0, |x| x.parsed_items().len()));
+        let rules = set.map_or(0, |x| x.rules.len());
+        for (node, key, name, value) in [
+            (
+                Node::Type,
+                "intruder-node-type",
+                "Payload type",
+                kind_label(kind).to_string(),
+            ),
+            (
+                Node::Payloads,
+                "intruder-node-payloads",
+                "Payloads",
+                count.to_string(),
+            ),
+            (
+                Node::Processing,
+                "intruder-node-processing",
+                "Processing",
+                ui::count_label(rules, "rule", "rules"),
+            ),
+        ] {
+            rows.push(
+                ui::rail_row(key, name)
+                    .level(1)
+                    .selected(s.node == node)
+                    .trail(trail(format!("{key}-value"), value))
+                    .on_press(move |app: &mut App, _| app.intruder.node = node),
+            );
+        }
+    }
+    rows
+}
+
+/// The right column: where the attack goes, the positions tree and the chosen node's settings.
+pub(super) fn column(app: &App, cx: &Cx, width: f32) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.intruder;
-    let set_count = s.set_count();
-    let active = s.active_set.min(set_count.saturating_sub(1));
+    let sets = s.set_count().max(1);
+    let active = s.active_set.min(sets - 1);
 
-    let split = ui::split(
-        "intruder-payloads-split",
-        "Resize payload sets and the chosen set",
-        &s.sets_split,
-        (width, app.below_toolbar(cx, Pane::Intruder)),
-    )
-    .list_detail(220.0, 380.0)
-    .initial_px(280.0);
-    let list_w = split.layout().first.0;
-    let size = Size::of(split.layout().second.0);
-
-    let list = ui::part("intruder-payload-sets")
-        .bar({
-            let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-            grid::Table::new(&ink, &SET_COLS)
-                .fit(list_w)
-                .strip(t, "intruder-payload-sets-strip")
+    let target = ui::field(cx, "intruder-target", "Target URL", s.target.clone())
+        .placeholder("https://target.example")
+        .on_change(|app: &mut App, _, v| {
+            set_target(&mut app.intruder, v);
+            recompute_preview(app);
         })
-        .body([col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "intruder-payload-sets-scroll", ui::Surface::Island)
-            .child(sets_table(app, cx, list_w, set_count, active))
-            .child(preview_block(app, cx, active))])
-        .build(t);
-    let detail = ui::part("intruder-payload-set")
-        .title(format!("Set {}", active + 1))
-        .body([col()
-            .w_full()
-            .grow(1.0)
-            .h(0.0)
-            .fade_scroll_y(cx, "intruder-payload-set-scroll", ui::Surface::Island)
-            .pad_xy(tk.inset, space::LG)
-            .child(form::sections(
-                "intruder-payload-set-sections",
-                set_sections(app, cx, size, active, set_count),
-            ))])
-        .build(t);
-    col()
-        .key("intruder-payloads")
+        .build(cx)
+        .w_full()
+        .tooltip("Origin every request of the attack goes to");
+    let mode = ui::select("intruder-mode", "Attack mode")
+        .max_w(TREE_W * 2.0)
+        .options(MODES.iter().map(|(_, l)| *l))
+        .selected(MODES.iter().position(|(m, _)| *m == s.mode))
+        .open(s.mode_open)
+        .on_open(|app: &mut App, open| app.intruder.mode_open = open)
+        .on_choose(|app: &mut App, i| {
+            if let Some((m, _)) = MODES.get(i) {
+                set_mode(app, *m);
+            }
+        })
+        .build(cx)
+        .w_full();
+    let attack = col()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::SM)
+        .gap(tk.block)
+        .child(form::field(
+            cx,
+            "intruder-target-field",
+            "Target URL",
+            target,
+        ))
+        .child(form::field(
+            cx,
+            "intruder-mode-field",
+            "Attack mode",
+            col().w_full().gap(space::XS).child(mode).child(
+                ui::text::caption(t, mode_desc(s.mode))
+                    .w_full()
+                    .max_lines(3),
+            ),
+        ));
+
+    let summary = plan_summary(app);
+    let refused = s
+        .build_error
+        .as_deref()
+        .or_else(|| s.preview.as_ref().and_then(|p| p.error.as_deref()))
+        .map(plain_error)
+        .or_else(|| {
+            (s.position_count() == 0).then(|| "Mark a position to start the attack.".to_string())
+        });
+    let plan = col()
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, space::XS)
+        .gap(space::XS)
+        .child(
+            ui::text::label(t, summary.clone())
+                .key("intruder-summary")
+                .label(summary),
+        )
+        .children(refused.map(|why| form::error(t, "intruder-refused", &why).w_full()));
+
+    let rows = tree_rows(s, t);
+    let n = rows.len() as f32;
+    let tree = col()
+        .w_full()
+        .shrink(0.0)
+        .h(n * tk.control_h + (n - 1.0).max(0.0) * space::XXS + 2.0 * space::XS)
+        .child(ui::rail_list(
+            cx,
+            "intruder-tree",
+            "Payload positions",
+            rows,
+        ));
+
+    let settings = col()
+        .key("intruder-payload-set")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(0.0, space::SM)
+        .child(node_settings(app, cx, width, active, sets).fill(ui::color::rail(t)));
+
+    let column = col()
         .w_full()
         .h_full()
-        .child(bar(app, cx, "intruder-payloads-bar", width, Vec::new()))
-        .child(
-            split
-                .build(cx, list, detail, |s| &mut s.intruder.sets_split)
-                .w_full()
-                .grow(1.0)
-                .h(0.0),
-        )
-}
-
-/// The payload sets, one row each: its number, its type and how many payloads it holds.
-const SET_COLS: [grid::Col<'static>; 3] = [
-    grid::Col::num("Set", 48.0),
-    grid::Col::fill("Type", 120.0),
-    grid::Col::num("Payloads", 88.0),
-];
-
-fn sets_table(app: &App, cx: &Cx, width: f32, set_count: usize, active: usize) -> El<App> {
-    let t = cx.theme();
-    let ink = grid::Ink::under_strip(t, ui::Surface::Island);
-    let s = &app.intruder;
-    let table = grid::Table::new(&ink, &SET_COLS).fit(width);
-    let rows = (0..set_count)
-        .map(|i| {
-            let set = s.payload_sets.get(i);
-            let kind = set.map_or(PayloadKind::List, |x| x.kind);
-            let label = KINDS
-                .iter()
-                .find(|(k, _)| *k == kind)
-                .map_or("", |(_, l)| *l);
-            let count = s
-                .preview
-                .as_ref()
-                .and_then(|p| p.payload_counts.get(i))
-                .copied()
-                .unwrap_or_else(|| set.map_or(0, |x| x.parsed_items().len()));
-            table
-                .row(
-                    i == active,
-                    [
-                        grid::figure(&ink, (i + 1).to_string()),
-                        grid::words(&ink, label, ink.body),
-                        grid::figure(&ink, count.to_string()),
-                    ]
-                    .map(Some),
-                )
-                .key(format!("intruder-payload-set:{i}"))
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| {
-                    app.intruder.set_menu_open = false;
-                    app.intruder.active_set = i;
-                })
-        })
-        .collect::<Vec<_>>();
-    col().key("intruder-payload-sets-list").w_full().child(
-        col()
-            .key("intruder-payload-sets-table")
-            .w_full()
-            .shrink(0.0)
-            .children(rows),
-    )
-}
-
-/// The first payloads of the chosen set as the attack would send them, after processing and
-/// encoding: it follows every edit.
-fn preview_block(app: &App, cx: &Cx, active: usize) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let ink = grid::Ink::of(t);
-    let s = &app.intruder;
-    let note = |key: &str, words: String| {
-        col()
-            .key(key)
-            .w_full()
-            .pad_xy(tk.inset, space::SM)
-            .child(ui::text::caption(t, words).w_full().max_lines(4))
-    };
-    let mut block = col()
-        .key("intruder-payload-preview")
+        .min_h(0.0)
+        .fill(ui::color::rail(t))
+        .fade_scroll_y(cx, "intruder-column-scroll", ui::Surface::Rail)
+        .child(attack)
+        .child(plan)
+        .child(tree)
+        .child(settings);
+    ui::part("intruder-positions-column")
+        .body([column])
+        .build(t)
         .w_full()
-        .pad_xy(0.0, space::SM)
-        .child(
-            col()
-                .w_full()
-                .pad_xy(tk.inset, space::SM)
-                .child(ui::text::body_strong(
-                    t,
-                    format!("First payloads of set {}", active + 1),
-                )),
-        );
-    let sample = s
-        .samples
-        .as_ref()
-        .map(|sets| sets.get(active).map(Vec::as_slice));
-    match sample {
-        Err(why) => block = block.child(note("intruder-payload-preview-error", why.clone())),
-        Ok(None | Some([])) => {
-            let words = if s
-                .payload_sets
-                .get(active)
-                .is_some_and(|x| x.kind == PayloadKind::RecursiveGrep)
-            {
-                "Recursive grep takes its payloads from the responses.".to_string()
-            } else {
-                "This set has no payloads yet. Type or paste some on the right.".to_string()
-            };
-            block = block.child(note("intruder-payload-preview-empty", words));
-        }
-        Ok(Some(list)) => {
-            const COLS: [grid::Col; 2] =
-                [grid::Col::num("#", 48.0), grid::Col::fill("Payload", 120.0)];
-            let table = grid::Table::new(&ink, &COLS);
-            let lines = list
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    grid::Line::new(
-                        format!("intruder-payload-preview-{i}"),
-                        vec![
-                            grid::figure(&ink, (i + 1).to_string()),
-                            grid::mono(&ink, p.clone(), ink.body),
-                        ],
-                    )
-                })
-                .collect();
-            block = block.child(table.block("intruder-payload-preview-table", lines));
-            let total = s
-                .preview
-                .as_ref()
-                .and_then(|p| p.payload_counts.get(active))
-                .copied()
-                .unwrap_or(list.len());
-            if total > list.len() {
-                block = block.child(note(
-                    "intruder-payload-preview-more",
-                    format!("{} more not shown.", total - list.len()),
-                ));
+        .h_full()
+}
+
+/// The chosen node of set `active`.
+fn node_settings(app: &App, cx: &Cx, width: f32, active: usize, set_count: usize) -> El<App> {
+    let set = app.intruder.payload_sets.get(active);
+    match app.intruder.node {
+        Node::Type => type_group(app, cx, set, set_count),
+        Node::Payloads => {
+            let size = Size::of(width.min(TREE_W));
+            match (set.map_or(PayloadKind::List, |x| x.kind), set) {
+                (PayloadKind::List | PayloadKind::Usernames, _) | (_, None) => {
+                    list_group(app, cx, active)
+                }
+                (PayloadKind::RecursiveGrep, Some(set)) => grep_section(cx, size, set),
+                (PayloadKind::CopyOther, Some(set)) => copy_section(app, cx, size, set, set_count),
+                (PayloadKind::CustomIterator, Some(set)) => iterator_section(cx, size, set),
+                (PayloadKind::EcbBlockShuffler, Some(set)) => ecb_section(cx, size, set),
             }
         }
+        Node::Processing => processing_group(app, cx, active),
     }
-    block
 }
 
-/// The chosen set's settings: where its payloads come from, and what happens to each.
-fn set_sections(app: &App, cx: &Cx, size: Size, active: usize, set_count: usize) -> Vec<El<App>> {
+fn type_group(app: &App, cx: &Cx, set: Option<&EditablePayloadSet>, set_count: usize) -> El<App> {
     let t = cx.theme();
-    let tk = Tokens::of(t);
     let s = &app.intruder;
-    let preset_names: Vec<String> = s
-        .presets
-        .iter()
-        .map(|(name, vals)| format!("{name} ({})", vals.len()))
-        .collect();
-    let preset_select = ui::select("intruder-preset", "Preset")
-        .options(preset_names)
-        .selected((!s.presets.is_empty()).then_some(s.selected_preset))
-        .open(s.preset_open)
-        .on_open(|app: &mut App, open| app.intruder.preset_open = open)
-        .on_choose(|app: &mut App, i| app.intruder.selected_preset = i)
-        .max_w(TEXT_W)
-        .build(cx);
-    let set = s.payload_sets.get(active);
     let kind = set.map_or(PayloadKind::List, |x| x.kind);
-    let listed = matches!(kind, PayloadKind::List | PayloadKind::Usernames);
     let type_select = ui::select("intruder-payload-type", "Payload type")
+        .max_w(TREE_W * 2.0)
         .options(
             KINDS
                 .iter()
@@ -432,248 +452,278 @@ fn set_sections(app: &App, cx: &Cx, size: Size, active: usize, set_count: usize)
                 edit_set(app, |set| set.kind = k);
             }
         })
-        .max_w(TEXT_W)
-        .build(cx);
-    let type_row = form::row(
-        cx,
-        "intruder-payload-type-row",
-        size,
-        "Payload type",
-        kind_help(kind),
-        type_select,
-    );
-    let set_hint = if set_count == 1 {
-        "Set 1 feeds every §position§ in this attack mode."
+        .build(cx)
+        .w_full();
+    let note = if set_count == 1 {
+        "One set feeds every position in this attack mode."
     } else {
-        "Each §position§ takes payloads from its own numbered set."
+        "Each position takes payloads from its own set."
     };
-    let source = form::section(
+    form::group(
         cx,
         "intruder-payload-source",
-        "Payload set",
-        Some(set_hint),
-        std::iter::once(type_row).chain(listed.then(|| {
-            form::row(
+        "",
+        None,
+        [
+            form::field(
                 cx,
-                "intruder-preset-row",
-                size,
-                "Built-in list",
-                "Replace the set with a preset, or add it after the payloads already there.",
-                ui::controls(
-                    cx,
-                    [
-                        preset_select,
-                        ui::button(cx, "intruder-preset-load", "Load", Kind::Quiet)
-                            .disabled(s.presets.is_empty())
-                            .on_press(|app: &mut App, _| load_preset(app, false))
-                            .build(cx),
-                        ui::button(cx, "intruder-preset-append", "Append", Kind::Ghost)
-                            .disabled(s.presets.is_empty())
-                            .on_press(|app: &mut App, _| load_preset(app, true))
-                            .build(cx),
-                    ],
-                ),
-            )
-        })),
-    );
+                "intruder-payload-type-field",
+                "Payload type",
+                type_select,
+            ),
+            ui::text::caption(t, kind_help(kind)).w_full().max_lines(4),
+            ui::text::caption(t, note).w_full().max_lines(3),
+        ],
+    )
+}
 
+/// The list of a Simple list or User names set, and the ways to fill it.
+fn list_group(app: &App, cx: &Cx, active: usize) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let s = &app.intruder;
+    let set = s.payload_sets.get(active);
+    let kind = set.map_or(PayloadKind::List, |x| x.kind);
     let items_text = set.map_or_else(String::new, |x| x.items_text.clone());
     let count = set.map_or(0, |x| x.parsed_items().len());
-    let url_encode = set.map_or_else(String::new, |x| x.url_encode_chars.clone());
-    let (list_label, list_help) = if kind == PayloadKind::Usernames {
+    let (list_label, help) = if kind == PayloadKind::Usernames {
         (
-            format!("{count} name{}", if count == 1 { "" } else { "s" }),
+            ui::count_label(count, "name", "names"),
             "One person per line, as a full name or an email address; each gives its likely user names.",
         )
     } else {
         (
-            format!("{count} payload{}", if count == 1 { "" } else { "s" }),
+            ui::count_label(count, "payload", "payloads"),
             "One per line. Paste a list straight into the field.",
         )
     };
-    let file_row = form::row(
-        cx,
-        "intruder-payload-file-row",
-        size,
-        "Load from workspace file",
-        "Replaces the list with the file's lines. The path is inside the workspace folder.",
-        ui::controls(
+    let presets = s
+        .presets
+        .iter()
+        .map(|(name, vals)| format!("{} ({})", preset_name(name), vals.len()))
+        .collect::<Vec<_>>();
+    let preset_select = ui::select("intruder-preset", "Preset")
+        .max_w(TREE_W * 2.0)
+        .options(presets)
+        .selected((!s.presets.is_empty()).then_some(s.selected_preset))
+        .open(s.preset_open)
+        .on_open(|app: &mut App, open| app.intruder.preset_open = open)
+        .on_choose(|app: &mut App, i| app.intruder.selected_preset = i)
+        .build(cx)
+        .w_full();
+    let preset = col()
+        .w_full()
+        .gap(tk.gap)
+        .child(preset_select)
+        .child(ui::controls(
             cx,
             [
-                ui::field(
-                    cx,
-                    "intruder-payload-file",
-                    "Workspace file path",
-                    s.file_path.clone(),
-                )
-                .placeholder("wordlists/users.txt")
-                .disabled(app.host.is_none())
-                .on_change(|app: &mut App, _, v| app.intruder.file_path = v)
-                .on_submit(|app: &mut App, _| load_file(app))
-                .build(cx)
-                .w(TEXT_W - tk.gap - ui::control_w(t, "Load", false)),
-                ui::button(cx, "intruder-payload-file-load", "Load", Kind::Quiet)
-                    .loading(s.loading_file)
-                    .disabled(s.file_path.trim().is_empty() || app.host.is_none())
-                    .on_press(|app: &mut App, _| load_file(app))
+                ui::button(cx, "intruder-preset-load", "Load", Kind::Quiet)
+                    .disabled(s.presets.is_empty())
+                    .on_press(|app: &mut App, _| load_preset(app, false))
+                    .build(cx),
+                ui::button(cx, "intruder-preset-append", "Append", Kind::Quiet)
+                    .disabled(s.presets.is_empty())
+                    .on_press(|app: &mut App, _| load_preset(app, true))
                     .build(cx),
             ],
-        ),
+        ));
+    let area = ui::text_area(
+        format!("intruder-payload-list-{active}"),
+        "Payload list",
+        items_text,
+    )
+    .placeholder("101\n102\n103")
+    .mono()
+    .height(tk.control_h * LIST_ROWS)
+    .on_change(move |app: &mut App, _, v| {
+        if let Some(set) = app.intruder.payload_sets.get_mut(active) {
+            set.items_text = v;
+        }
+        recompute_preview(app);
+    })
+    .build(cx);
+    let add = beside(
+        cx,
+        ui::field(
+            cx,
+            "intruder-payload-add",
+            "Payload to add",
+            s.add_payload.clone(),
+        )
+        .placeholder("admin")
+        .on_change(|app: &mut App, _, v| app.intruder.add_payload = v)
+        .on_submit(|app: &mut App, _| add_payload(app))
+        .build(cx),
+        ui::button(cx, "intruder-payload-add-button", "Add", Kind::Quiet)
+            .icon(Builtin::Plus)
+            .disabled(s.add_payload.is_empty())
+            .on_press(|app: &mut App, _| add_payload(app))
+            .build(cx),
+    );
+    let tidy = ui::controls(
+        cx,
+        [
+            ui::button(cx, "intruder-payload-dedupe", "Deduplicate", Kind::Quiet)
+                .disabled(count < 2)
+                .on_press(|app: &mut App, _| dedupe_active_set(app))
+                .build(cx),
+            ui::button(cx, "intruder-payload-clear", "Clear", Kind::Danger)
+                .disabled(count == 0)
+                .on_press(|app: &mut App, _| edit_active(app, String::clear))
+                .build(cx),
+        ],
+    );
+    let file = beside(
+        cx,
+        ui::field(
+            cx,
+            "intruder-payload-file",
+            "Workspace file path",
+            s.file_path.clone(),
+        )
+        .placeholder("wordlists/users.txt")
+        .disabled(app.host.is_none())
+        .on_change(|app: &mut App, _, v| app.intruder.file_path = v)
+        .on_submit(|app: &mut App, _| load_file(app))
+        .build(cx),
+        ui::button(cx, "intruder-payload-file-load", "Load", Kind::Quiet)
+            .loading(s.loading_file)
+            .disabled(s.file_path.trim().is_empty() || app.host.is_none())
+            .on_press(|app: &mut App, _| load_file(app))
+            .build(cx),
     );
     let keep_domain = set.is_some_and(|x| x.keep_domain);
-    let domain_row = (kind == PayloadKind::Usernames).then(|| {
-        form::row(
-            cx,
-            "intruder-usernames-domain-row",
-            size,
-            "Keep the domain",
-            "Adds each address's domain after its user names, as in jane.doe@example.com.",
-            ui::checkbox("intruder-usernames-domain", "Keep the domain")
-                .state(keep_domain)
-                .on_change(|app: &mut App, _, _| edit_set(app, |s| s.keep_domain = !s.keep_domain))
-                .build(cx),
-        )
+    let domain = (kind == PayloadKind::Usernames).then(|| {
+        ui::checkbox("intruder-usernames-domain", "Keep the domain")
+            .state(keep_domain)
+            .on_change(|app: &mut App, _, _| edit_set(app, |s| s.keep_domain = !s.keep_domain))
+            .build(cx)
     });
-    let list = form::section(
+    form::group(
         cx,
         "intruder-payload-list-section",
-        if kind == PayloadKind::Usernames {
-            "Names"
-        } else {
-            "Payloads"
-        },
+        "",
         None,
         [
-            form::stacked(
+            form::field(cx, "intruder-preset-field", "Built-in list", preset),
+            form::field(
                 cx,
-                "intruder-payload-list-row",
+                "intruder-payload-list-field",
                 &list_label,
-                list_help,
-                ui::text_area(
-                    format!("intruder-payload-list-{active}"),
-                    "Payload list",
-                    items_text,
-                )
-                .placeholder("101\n102\n103")
-                .mono()
-                .height(tk.control_h * LIST_ROWS)
-                .on_change(move |app: &mut App, _, v| {
-                    if let Some(set) = app.intruder.payload_sets.get_mut(active) {
-                        set.items_text = v;
-                    }
-                    recompute_preview(app);
-                })
-                .build(cx),
+                col()
+                    .w_full()
+                    .gap(tk.gap)
+                    .child(area)
+                    .child(ui::text::caption(t, help).w_full().max_lines(4))
+                    .child(tidy),
             ),
-            form::row(
+            form::field(cx, "intruder-payload-add-field", "Add payload", add),
+            form::field(
                 cx,
-                "intruder-payload-add-row",
-                size,
-                "Add payload",
-                "Adds one line at the end of the list.",
-                ui::controls(
-                    cx,
-                    [
-                        ui::field(
-                            cx,
-                            "intruder-payload-add",
-                            "Payload to add",
-                            s.add_payload.clone(),
-                        )
-                        .placeholder("admin")
-                        .on_change(|app: &mut App, _, v| app.intruder.add_payload = v)
-                        .on_submit(|app: &mut App, _| add_payload(app))
-                        .build(cx)
-                        .w(TEXT_W - tk.gap - ui::control_w(t, "Add", true)),
-                        ui::button(cx, "intruder-payload-add-button", "Add", Kind::Quiet)
-                            .icon(Builtin::Plus)
-                            .disabled(s.add_payload.is_empty())
-                            .on_press(|app: &mut App, _| add_payload(app))
-                            .build(cx),
-                    ],
-                ),
+                "intruder-payload-file-field",
+                "Load from workspace file",
+                file,
             ),
-            form::row(
-                cx,
-                "intruder-payload-tidy-row",
-                size,
-                "Tidy the list",
-                "Drop repeated lines, or empty the set.",
-                ui::controls(
-                    cx,
-                    [
-                        ui::button(cx, "intruder-payload-dedupe", "Deduplicate", Kind::Quiet)
-                            .disabled(count < 2)
-                            .on_press(|app: &mut App, _| dedupe_active_set(app))
-                            .build(cx),
-                        ui::button(cx, "intruder-payload-clear", "Clear", Kind::Danger)
-                            .disabled(count == 0)
-                            .on_press(|app: &mut App, _| edit_active(app, String::clear))
-                            .build(cx),
-                    ],
-                ),
-            ),
-            file_row,
         ]
         .into_iter()
-        .chain(domain_row),
-    );
-    let generator = match (kind, set) {
-        (PayloadKind::List | PayloadKind::Usernames, _) | (_, None) => list,
-        (PayloadKind::RecursiveGrep, Some(set)) => grep_section(app, cx, size, set),
-        (PayloadKind::CopyOther, Some(set)) => copy_section(app, cx, size, set, set_count),
-        (PayloadKind::CustomIterator, Some(set)) => iterator_section(cx, size, set),
-        (PayloadKind::EcbBlockShuffler, Some(set)) => ecb_section(cx, size, set),
-    };
+        .chain(domain),
+    )
+}
 
+/// A field with its button beside it.
+fn beside(cx: &Cx, field: El<App>, button: El<App>) -> El<App> {
+    row()
+        .w_full()
+        .gap(Tokens::of(cx.theme()).gap)
+        .align(weft::Align::Center)
+        .child(field.w(0.0).grow(1.0))
+        .child(button.shrink(0.0))
+}
+
+/// `common_api_paths` as words.
+fn preset_name(key: &str) -> String {
+    let words = key.replace('_', " ");
+    let mut chars = words.chars();
+    let first = chars.next().map(|c| c.to_ascii_uppercase());
+    first
+        .into_iter()
+        .chain(chars)
+        .collect::<String>()
+        .replace("api", "API")
+        .replace("sql", "SQL")
+        .replace("xss", "XSS")
+}
+
+/// The rules each payload goes through, and the first payloads as they are sent.
+fn processing_group(app: &App, cx: &Cx, active: usize) -> El<App> {
+    let t = cx.theme();
+    let s = &app.intruder;
+    let set = s.payload_sets.get(active);
     let rules = set.map_or(&[][..], |x| &x.rules[..]);
-    let processing = form::section(
+    let url_encode = set.map_or_else(String::new, |x| x.url_encode_chars.clone());
+    let add = ui::button(cx, "intruder-rule-add", "Add rule", Kind::Quiet)
+        .icon(Builtin::Plus)
+        .on_press(|app: &mut App, _| {
+            edit_set(app, |s| s.rules.push(EditableRule::new(RULES[0].0)));
+        })
+        .build(cx);
+    let encode = ui::field(
+        cx,
+        &format!("intruder-urlencode-{active}"),
+        "URL-encode characters",
+        url_encode,
+    )
+    .placeholder("No encoding")
+    .on_change(move |app: &mut App, _, v| {
+        if let Some(set) = app.intruder.payload_sets.get_mut(active) {
+            set.url_encode_chars = v;
+        }
+        recompute_preview(app);
+    })
+    .build(cx)
+    .w_full();
+    let sent = s
+        .samples
+        .as_ref()
+        .ok()
+        .and_then(|sets| sets.get(active))
+        .filter(|list| !list.is_empty())
+        .map(|list| {
+            form::field(
+                cx,
+                "intruder-payload-preview",
+                "First payloads as sent",
+                col()
+                    .w_full()
+                    .children(list.iter().enumerate().map(|(i, p)| {
+                        ui::text::figure(t, p.clone())
+                            .key(format!("intruder-payload-preview-{i}"))
+                            .max_lines(1)
+                            .tooltip(p.clone())
+                    })),
+            )
+        });
+    form::group(
         cx,
         "intruder-payload-processing",
-        "Payload processing",
-        Some("Rules run in order on every payload, then the characters below are URL-encoded."),
+        "",
+        None,
         rules
             .iter()
             .enumerate()
             .map(|(i, r)| rule_row(app, cx, i, r, rules.len()))
-            .chain([form::row(
-                cx,
-                "intruder-rule-add-row",
-                size,
-                "Add a rule",
-                "Such as a hash, an encoding, or the raw payload before or after the processed one.",
-                ui::button(cx, "intruder-rule-add", "Add rule", Kind::Quiet)
-                    .icon(Builtin::Plus)
-                    .on_press(|app: &mut App, _| {
-                        edit_set(app, |s| s.rules.push(EditableRule::new(RULES[0].0)));
-                    })
-                    .build(cx),
-            )])
-            .chain([form::row(
-            cx,
-            "intruder-urlencode-row",
-            size,
-            "URL-encode these characters",
-            "Each payload has them percent-encoded before it is placed. Empty sends payloads as typed.",
-            ui::field(
-                cx,
-                &format!("intruder-urlencode-{active}"),
-                "URL-encode characters",
-                url_encode,
-            )
-            .placeholder("No encoding")
-            .on_change(move |app: &mut App, _, v| {
-                if let Some(set) = app.intruder.payload_sets.get_mut(active) {
-                    set.url_encode_chars = v;
-                }
-                recompute_preview(app);
-            })
-            .build(cx)
-            .w(TEXT_W),
-        )]),
-    );
-
-    vec![source, generator, processing]
+            .chain([
+                ui::controls(cx, [add]),
+                form::field(
+                    cx,
+                    "intruder-urlencode-field",
+                    "URL-encode these characters",
+                    encode,
+                ),
+            ])
+            .chain(sent),
+    )
 }
 
 fn kind_help(kind: PayloadKind) -> &'static str {
@@ -705,27 +755,11 @@ fn set_field(
         .w(TEXT_W)
 }
 
-fn grep_section(app: &App, cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
+fn grep_section(cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<App> {
     let g = &set.grep;
     let row = |key: &str, label: &str, help: &str, control: El<App>| {
         form::row(cx, key, size, label, help, control)
     };
-    let s = &app.intruder;
-    let refused = s
-        .build_error
-        .as_deref()
-        .or_else(|| s.preview.as_ref().and_then(|p| p.error.as_deref()))
-        .map(|msg| {
-            col()
-                .key("intruder-grep-error-row")
-                .w_full()
-                .pad_xy(0.0, Tokens::of(cx.theme()).block)
-                .child(
-                    Banner::callout("intruder-grep-error", Tone::Warning, msg.to_string())
-                        .title("This attack cannot start")
-                        .build(cx),
-                )
-        });
     form::section(
         cx,
         "intruder-grep-source",
@@ -733,7 +767,7 @@ fn grep_section(app: &App, cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<
         Some(
             "Each chain starts from the first payload. Sniper runs one chain per position; in Cluster bomb this must be the last set, and each combination of the others gets its own chain.",
         ),
-        refused.into_iter().chain([
+        [
             row(
                 "intruder-grep-initial-row",
                 "First payload",
@@ -811,7 +845,7 @@ fn grep_section(app: &App, cx: &Cx, size: Size, set: &EditablePayloadSet) -> El<
                     ],
                 ),
             ),
-        ]),
+        ],
     )
 }
 
@@ -1126,11 +1160,10 @@ fn number(
         .w(NUMBER_W)
 }
 
-pub fn settings_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
+pub fn settings_view(app: &App, cx: &Cx, size: Size) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let s = &app.intruder;
-    let toolbar = bar(app, cx, "intruder-settings-bar", width, Vec::new());
     let one_at_a_time = s.preview.as_ref().is_some_and(|p| p.one_at_a_time);
     let concurrency_help = if one_at_a_time {
         "Recursive grep takes each payload from the response before it, so this attack sends one request at a time.".to_string()
@@ -1166,32 +1199,34 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
                 cx,
                 "intruder-delay-row",
                 size,
-                "Delay between requests",
-                "Milliseconds, with up to the jitter added at random.",
-                ui::controls(
+                "Delay (ms)",
+                "Wait this long between requests.",
+                number(
                     cx,
-                    [
-                        number(
-                            cx,
-                            "intruder-delay",
-                            "Delay (ms)",
-                            &s.delay_text,
-                            |app, v| {
-                                app.intruder.pool.delay_ms = clamp_u64(&v, 0, 600_000, 0);
-                                app.intruder.delay_text = v;
-                            },
-                        ),
-                        number(
-                            cx,
-                            "intruder-jitter",
-                            "Jitter (ms)",
-                            &s.jitter_text,
-                            |app, v| {
-                                app.intruder.pool.jitter_ms = clamp_u64(&v, 0, 600_000, 0);
-                                app.intruder.jitter_text = v;
-                            },
-                        ),
-                    ],
+                    "intruder-delay",
+                    "Delay (ms)",
+                    &s.delay_text,
+                    |app, v| {
+                        app.intruder.pool.delay_ms = clamp_u64(&v, 0, 600_000, 0);
+                        app.intruder.delay_text = v;
+                    },
+                ),
+            ),
+            form::row(
+                cx,
+                "intruder-jitter-row",
+                size,
+                "Jitter (ms)",
+                "Up to this much more, at random.",
+                number(
+                    cx,
+                    "intruder-jitter",
+                    "Jitter (ms)",
+                    &s.jitter_text,
+                    |app, v| {
+                        app.intruder.pool.jitter_ms = clamp_u64(&v, 0, 600_000, 0);
+                        app.intruder.jitter_text = v;
+                    },
                 ),
             ),
             form::row(
@@ -1462,26 +1497,21 @@ pub fn settings_view(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         ))
         .child(add);
 
-    col()
-        .key("intruder-settings")
-        .w_full()
-        .h_full()
-        .child(toolbar)
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "intruder-settings-scroll", ui::Surface::Island)
-                .pad_xy(tk.inset, space::LG)
-                .child(form::column(
-                    "intruder-settings-column",
-                    form::sections(
-                        "intruder-settings-sections",
-                        vec![engine, redirects, grep, extract],
-                    ),
-                )),
-        )
+    col().key("intruder-settings").w_full().h_full().child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .h(0.0)
+            .fade_scroll_y(cx, "intruder-settings-scroll", ui::Surface::Island)
+            .pad_xy(tk.inset, space::LG)
+            .child(form::column(
+                "intruder-settings-column",
+                form::sections(
+                    "intruder-settings-sections",
+                    vec![engine, redirects, grep, extract],
+                ),
+            )),
+    )
 }
 
 #[cfg(test)]

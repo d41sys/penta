@@ -47,7 +47,16 @@ impl DiffMasks {
                     .multi_line(true)
                     .size_limit(MAX_MASK_REGEX_BYTES)
                     .build()
-                    .map_err(|e| format!("mask `{p}` is not a valid regex: {e}"))
+                    .map_err(|e| {
+                        // The parser draws a caret picture; its last line says what is wrong.
+                        let why = e.to_string();
+                        let why = why
+                            .lines()
+                            .rev()
+                            .find_map(|l| l.strip_prefix("error: "))
+                            .unwrap_or(&why);
+                        format!("\"{p}\" is not a valid expression: {why}.")
+                    })
             })
             .collect::<Result<_, _>>()?;
         Ok(DiffMasks { rules })

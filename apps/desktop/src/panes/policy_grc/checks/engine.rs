@@ -229,7 +229,8 @@ pub(super) fn run_policy_sspm_action(app: &mut App, notify: bool) {
                     app.toast(
                         tone,
                         format!(
-                            "Policy & SSPM audit complete: posture {score}/100 ({passed}/{total} controls passed, {count} finding(s))."
+                            "Policy & SSPM audit complete: posture {score}/100 ({passed}/{total} controls passed, {}).",
+                            ui::count_label(count, "finding", "findings")
                         ),
                     );
                 }
@@ -359,11 +360,13 @@ pub(super) fn run_ace_test_action(app: &mut App) {
                         },
                         if effective {
                             format!(
-                                "ACE control verified effective ({blocked}/{sent} probe(s) blocked)."
+                                "ACE control verified effective ({blocked} of {} blocked).",
+                                ui::count_label(sent, "probe", "probes")
                             )
                         } else {
                             format!(
-                                "ACE control not observed ({sent} probe(s) completed without block)."
+                                "ACE control not observed ({} completed without block).",
+                                ui::count_label(sent, "probe", "probes")
                             )
                         },
                     );
@@ -546,13 +549,18 @@ pub(super) fn run_compliance_maturity_action(app: &mut App, notify: bool) {
                         Tone::Success
                     },
                     format!(
-                        "Compliance & Maturity refreshed: {regressions} control regression(s), {gaps} maturity gap(s)."
+                        "Drift, vendors and maturity refreshed: {}, {}.",
+                        ui::count_label(regressions, "control regression", "control regressions"),
+                        ui::count_label(gaps, "maturity gap", "maturity gaps")
                     ),
                 );
             } else {
                 app.toast(
                     Tone::Danger,
-                    format!("Compliance & Maturity completed with {errors} input error(s)."),
+                    format!(
+                        "Drift, vendors and maturity completed with {}.",
+                        ui::count_label(errors, "input error", "input errors")
+                    ),
                 );
             }
         },
@@ -656,8 +664,9 @@ pub(super) fn render_active_export(app: &mut App, notify: bool) {
                         app.toast(
                             Tone::Success,
                             format!(
-                                "Generated {} ({redactions} redaction(s) scrubbed).",
-                                format.title()
+                                "Generated {} ({} scrubbed).",
+                                format.title(),
+                                ui::count_label(redactions, "redaction", "redactions")
                             ),
                         );
                     }

@@ -11,7 +11,7 @@ expect files-git-off w > 10
 == git-off-file-tab
 press files-options
 tick 100
-press files-new
+press files-options:menu:0
 tick 100
 focus files-new-name:input
 type reports/summary.md

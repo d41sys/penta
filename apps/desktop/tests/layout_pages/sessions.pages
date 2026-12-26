@@ -82,6 +82,7 @@ type zz-no-such-rule-zz
 tick 100
 settle
 == no-tools-no-actions
+focus sessions-search:input
 key a cmd
 key Backspace
 press sessions-rule-row-0

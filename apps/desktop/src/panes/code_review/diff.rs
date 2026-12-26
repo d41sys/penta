@@ -1,6 +1,7 @@
 //! Diff section: a pasted or `git diff` range, its files, hunks and ranked hotspots.
 
 use super::*;
+use weft::{Align, row};
 
 /// A small diff the Diff section loads when asked, to show what it reads.
 pub(super) const SAMPLE_UNIFIED_DIFF: &str = r#"diff --git a/src/auth/middleware.rs b/src/auth/middleware.rs
@@ -46,7 +47,11 @@ pub(super) fn parse_diff_action(app: &mut App) {
             app.code_review.diff_paste_open = false;
             app.toast(
                 Tone::Success,
-                format!("Parsed diff: {file_count} file(s), {hotspot_count} security hotspot(s)."),
+                format!(
+                    "Parsed diff: {}, {}.",
+                    ui::count_label(file_count, "file", "files"),
+                    ui::count_label(hotspot_count, "security hotspot", "security hotspots")
+                ),
             );
         }
         Err(err) => {
@@ -92,7 +97,9 @@ pub(super) fn run_git_diff_action(app: &mut App) {
                     app.toast(
                         Tone::Success,
                         format!(
-                            "Git diff loaded: {file_count} file(s), {hotspot_count} hotspot(s)."
+                            "Git diff loaded: {}, {}.",
+                            ui::count_label(file_count, "file", "files"),
+                            ui::count_label(hotspot_count, "hotspot", "hotspots")
                         ),
                     );
                 }
@@ -105,31 +112,49 @@ pub(super) fn run_git_diff_action(app: &mut App) {
     );
 }
 
-pub(super) fn diff_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
+/// The header's tools: the two refs, the pasted or sample diff, and Run git diff.
+pub(super) fn header_tools(
+    app: &App,
+    cx: &Cx,
+    tools: ui::HeaderTools<App>,
+) -> ui::HeaderTools<App> {
+    let tk = Tokens::of(cx.theme());
+    // Narrower fields leave the sub-tabs their room.
+    let ref_w = if app.pane_width(cx, crate::panes::Pane::CodeReview) < 1000.0 {
+        68.0
+    } else {
+        96.0
+    };
     let st = &app.code_review;
-    let base = ui::field(
-        cx,
-        "code-review-diff-base",
-        "Base ref",
-        st.diff_base_ref.clone(),
-    )
-    .placeholder("Base ref")
-    .on_change(|s: &mut App, _, v| s.code_review.diff_base_ref = v)
-    .build(cx)
-    .w(120.0);
-    let head = ui::field(
-        cx,
-        "code-review-diff-head-ref",
-        "Head ref",
-        st.diff_head_ref.clone(),
-    )
-    .placeholder("Head ref")
-    .on_change(|s: &mut App, _, v| s.code_review.diff_head_ref = v)
-    .build(cx)
-    .w(120.0);
-    ui::toolbar("code-review-toolbar", pane_w)
-        .start(Item::new(base, 120.0))
-        .start(Item::new(head, 120.0))
+    let field = |key, label: &str, value: &str, set: fn(&mut App, String)| {
+        ui::field(cx, key, label, value.to_string())
+            .placeholder(label)
+            .on_change(move |s: &mut App, _, v| set(s, v))
+            .on_submit(|s: &mut App, _| run_git_diff_action(s))
+            .build(cx)
+            .h(tk.chrome_h)
+            .w(ref_w)
+    };
+    let refs = row()
+        .key("code-review-diff-refs")
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(field(
+            "code-review-diff-base",
+            "Base ref",
+            &st.diff_base_ref,
+            |s, v| s.code_review.diff_base_ref = v,
+        ))
+        .child(ui::text::caption(cx.theme(), "to"))
+        .child(field(
+            "code-review-diff-head-ref",
+            "Head ref",
+            &st.diff_head_ref,
+            |s, v| s.code_review.diff_head_ref = v,
+        ));
+    let busy = st.diff_busy;
+    tools
+        .control(refs, 2.0 * ref_w + 2.0 * tk.gap + 16.0)
         .more(
             MenuOption::new("Paste a diff…")
                 .icon(Builtin::Clipboard)
@@ -141,7 +166,17 @@ pub(super) fn diff_toolbar(app: &App, cx: &Cx, pane_w: f32) -> El<App> {
                 parse_diff_action(s);
             }),
         )
-        .build(app, cx)
+        .primary(
+            "code-review-git-diff",
+            if busy {
+                "Running git diff…"
+            } else {
+                "Run git diff"
+            },
+            Some(Builtin::GitFork),
+            busy,
+            |s: &mut App, _| run_git_diff_action(s),
+        )
 }
 
 pub(super) const DIFF_COLS: [grid::Col<'static>; 5] = [
@@ -161,8 +196,8 @@ pub(super) fn view_diff(app: &App, cx: &Cx) -> El<App> {
         .as_ref()
         .map(|d| {
             format!(
-                "{} files, {} added, {} removed",
-                d.files.len(),
+                "{}, {} added, {} removed",
+                ui::count_label(d.files.len(), "file", "files"),
                 d.total_additions,
                 d.total_deletions
             )
@@ -311,36 +346,37 @@ pub(super) fn diff_paste_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
         return Vec::new();
     }
     let tk = Tokens::of(cx.theme());
-    let body = col()
-        .key("code-review-diff-paste-body")
-        .w_full()
-        .gap(tk.block)
-        .child(
-            ui::text_area(
-                "code-review-diff-input",
-                "Unified diff",
-                st.diff_input.clone(),
-            )
-            .placeholder("Paste a unified diff…")
-            .mono()
-            .height(280.0)
-            .on_change(|s: &mut App, _, v| s.code_review.diff_input = v)
-            .build(cx),
-        )
-        .children(st.diff_error.as_ref().map(|err| {
-            Banner::callout("code-review-diff-paste-error", Tone::Danger, err.clone()).build(cx)
-        }))
-        .child(
-            ui::button_row("code-review-diff-actions")
-                .at_end()
-                .button("code-review-diff-cancel", "Cancel", Kind::Ghost, |b| {
-                    b.on_press(|s: &mut App, _| s.code_review.diff_paste_open = false)
-                })
-                .button("code-review-diff-parse", "Parse diff", Kind::Primary, |b| {
-                    b.on_press(|s: &mut App, _| parse_diff_action(s))
-                })
+    let body =
+        col()
+            .key("code-review-diff-paste-body")
+            .w_full()
+            .gap(tk.block)
+            .child(
+                ui::text_area(
+                    "code-review-diff-input",
+                    "Unified diff",
+                    st.diff_input.clone(),
+                )
+                .placeholder("Paste a unified diff…")
+                .mono()
+                .height(280.0)
+                .on_change(|s: &mut App, _, v| s.code_review.diff_input = v)
                 .build(cx),
-        );
+            )
+            .children(st.diff_error.as_ref().map(|err| {
+                ui::form::error(cx.theme(), "code-review-diff-paste-error", &err.clone())
+            }))
+            .child(
+                ui::button_row("code-review-diff-actions")
+                    .at_end()
+                    .button("code-review-diff-cancel", "Cancel", Kind::Ghost, |b| {
+                        b.on_press(|s: &mut App, _| s.code_review.diff_paste_open = false)
+                    })
+                    .button("code-review-diff-parse", "Parse diff", Kind::Primary, |b| {
+                        b.on_press(|s: &mut App, _| parse_diff_action(s))
+                    })
+                    .build(cx),
+            );
     Dialog::new("code-review-diff-paste", "Paste a diff")
         .size(DIALOG_W)
         .close_label("Close")

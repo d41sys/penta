@@ -226,35 +226,31 @@ pub fn select_section(app: &mut App, index: usize) {
     app.bench.tab = BenchTab::from_index(index);
 }
 
-/// The island header's actions (`panes::header_actions`).
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`).
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tools = ui::header_tools("bench-toolbar");
     match app.bench.tab {
-        BenchTab::Runs | BenchTab::Cases => vec![runs::new_run_button(app, cx)],
-        BenchTab::Compare => stats::header_actions(app, cx),
-        BenchTab::Inspect => inspect::header_actions(app, cx),
+        BenchTab::Runs => runs::header_tools(app, tools),
+        BenchTab::Cases => cases::header_tools(app, cx, tools),
+        BenchTab::Compare => compare::header_tools(app, cx, tools),
+        BenchTab::Inspect => inspect::header_tools(app, tools),
     }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let pane_w = app.pane_width(cx, Pane::Bench);
-    let size = app.pane_size(cx, Pane::Bench);
     let root = col().key("bench-root").w_full().h_full();
     match app.bench.tab {
         BenchTab::Runs => root
-            .child(runs::toolbar(app, cx, pane_w))
             .child(runs::view(app, cx))
             .children(runs::dialog(app, cx)),
         BenchTab::Cases => root
-            .child(cases::toolbar(app, cx, pane_w))
-            .child(cases::view(app, cx, size))
+            .child(cases::view(app, cx))
+            .children(cases::import_dialog(app, cx))
             .children(runs::dialog(app, cx)),
         BenchTab::Compare => root
-            .child(compare::toolbar(app, cx, pane_w))
-            .child(compare::view(app, cx, size))
+            .child(compare::view(app, cx))
             .children(stats::settings_dialog(app, cx)),
-        BenchTab::Inspect => root
-            .child(inspect::toolbar(app, cx, pane_w))
-            .child(inspect::view(app, cx, size)),
+        BenchTab::Inspect => root.child(inspect::view(app, cx)),
     }
 }
 
@@ -267,7 +263,7 @@ fn place(app: &App, cx: &Cx, key: &'static str) -> ui::Split {
         &app.bench.splits.get(key),
         (
             app.pane_width(cx, Pane::Bench),
-            app.below_toolbar(cx, Pane::Bench),
+            app.body_box(cx, Pane::Bench).1,
         ),
     )
     .stack(app.pane_size(cx, Pane::Bench) == Size::Compact)

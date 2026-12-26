@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use policy::WorkspaceRoot;
-use weft::kit::{Button, ButtonSize, ButtonVariant};
-use weft::{Align, Builtin, Cx, El, Proxy, el, icon, row};
+use weft::{Align, Builtin, Cursor, Cx, El, Proxy, el, icon, row};
 
 use crate::App;
 use crate::host::Host;
@@ -178,6 +177,9 @@ fn has_news(app: &App) -> bool {
 }
 
 /// The bar's height, 0 while it is hidden: the stage leaves this much room.
+/// The widest the last command is drawn in the bar.
+const COMMAND_W: f32 = 360.0;
+
 pub fn height(app: &App, _cx: &Cx) -> f32 {
     if app.shell.appearance.status_bar || has_news(app) {
         BAR_H
@@ -242,17 +244,30 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
     let mut left_items: Vec<El<App>> = Vec::new();
     let mut right_items: Vec<El<App>> = Vec::new();
     // Always there, and not a segment the layout can drop: it ends everything Penta is doing.
+    let stop_words = cx.text("shell.footer.stop_all");
     right_items.push(
-        Button::new("shell-footer-stop-all", cx.text("shell.footer.stop_all"))
-            .icon(Builtin::Stop)
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Compact)
-            .on_press(|app: &mut App, _| super::stop::stop_everything(app))
-            .build(cx)
-            .tooltip(cx.text("shell.footer.stop_all_tooltip"))
+        row()
+            .key("shell-footer-stop-all")
+            .role(weft::Role::Button)
+            .label(stop_words)
             .shrink(0.0)
             // As tall as the bar, so it never reaches into the pane above.
-            .h(BAR_H),
+            .h(BAR_H)
+            .pad_xy(space::SM, 0.0)
+            .gap(space::XS)
+            .align(Align::Center)
+            .cursor(Cursor::Pointer)
+            .focusable()
+            .focus_ring(t.colors.focus_ring)
+            .hover_fill(ui::color::hover(t))
+            .tooltip(cx.text("shell.footer.stop_all_tooltip"))
+            .on_press_with(|app: &mut App, _| super::stop::stop_everything(app))
+            .child(
+                el().size(space::SM, space::SM)
+                    .shrink(0.0)
+                    .fill(t.colors.text_muted),
+            )
+            .child(text::caption(t, stop_words).color(t.colors.text_muted)),
     );
     right_items.extend(super::recording::item(app, cx));
     right_items.extend(super::backups::item(app, cx));
@@ -284,7 +299,8 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
         );
     }
     for seg in &layout_prefs.status_segments {
-        if !seg.enabled {
+        // The proxy's state is switched under Appearance only; the layout keeps its place.
+        if !seg.enabled && seg.kind != super::layout_state::StatusSegmentKind::ProxyState {
             continue;
         }
         match seg.kind {
@@ -297,10 +313,13 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                             Builtin::Folder,
                             text::caption(t, fit_middle(path, tk.text.caption.size, max))
                                 .max_lines(1)
+                                .shrink(1.0)
+                                .min_w(0.0)
                                 .tooltip(path.as_str()),
                         )
                         .shrink(1.0)
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .clip(),
                     );
                 }
             }
@@ -442,7 +461,8 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                         .tooltip(dir.as_str()),
                 )
                 .shrink(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .clip(),
             );
         }
         if let Some(branch) = info.branch.filter(|_| {
@@ -473,13 +493,19 @@ pub fn footer(app: &App, cx: &Cx) -> Option<El<App>> {
                     t.colors.danger,
                     cx.format("shell.footer.exit", &[("n", &n)]),
                 ),
-                (false, None) => (Builtin::Play, t.colors.text_muted, "ended".to_string()),
+                (false, None) => (
+                    Builtin::Play,
+                    t.colors.text_muted,
+                    cx.text("shell.footer.exited").to_string(),
+                ),
             };
             bar = bar.child(
                 row()
                     .key("shell-footer-terminal-command")
                     .shrink(1.0)
                     .min_w(0.0)
+                    // A long line is cut: the whole of it is in the tooltip.
+                    .max_w(COMMAND_W)
                     .gap(space::XS)
                     .align(Align::Center)
                     .child(icon(glyph).size(tk.text.caption.line).color(ink).el())

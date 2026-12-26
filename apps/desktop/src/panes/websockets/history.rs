@@ -644,7 +644,7 @@ fn conn_cols(ink: &grid::Ink) -> [Col<'static>; 6] {
     [
         Col::num("#", col_w(ink, "999")),
         Col::fill("URL", 96.0),
-        Col::text("Frames", col_w(ink, "999/999")),
+        Col::text("Frames", col_w(ink, "↑999 ↓999")),
         Col::text("Source", col_w(ink, "Repeater")).drops(2),
         Col::text("Opened", col_w(ink, "00:00:00.000")).drops(3),
         Col::text("Closed", col_w(ink, "00:00:00.000")).drops(1),
@@ -698,7 +698,7 @@ fn connection_row(app: &App, cx: &Cx, i: usize, width: f32) -> El<App> {
         "Proxy"
     };
     let closed = match c.closed_ms {
-        None => grid::words(&ink, "Open", ink.body),
+        None => grid::words(&ink, "—", ink.muted),
         Some(ms) => grid::mono(&ink, format_clock(ms), ink.muted),
     };
     let cols = conn_cols(&ink);
@@ -712,7 +712,7 @@ fn connection_row(app: &App, cx: &Cx, i: usize, width: f32) -> El<App> {
                 Some(
                     grid::mono(
                         &ink,
-                        format!("{}/{}", c.frames_to_server, c.frames_to_client),
+                        format!("↑{} ↓{}", c.frames_to_server, c.frames_to_client),
                         ink.muted,
                     )
                     .tooltip("Sent to the server / received from it"),
@@ -825,7 +825,7 @@ fn unowned_row(app: &App, cx: &Cx, width: f32) -> El<App> {
             s.no_connection,
             [
                 Some(number(&ink, "", ink.muted)),
-                Some(grid::words(&ink, "No connection", ink.body)),
+                Some(grid::words(&ink, "Unlinked frames", ink.body)),
                 Some(
                     grid::mono(&ink, s.unowned.to_string(), ink.muted)
                         .tooltip("Frames captured without a stored connection"),
@@ -970,8 +970,11 @@ fn frames(app: &App, cx: &Cx, width: f32) -> (Option<El<App>>, El<App>) {
         Err(e) => {
             return empty_part(
                 "websockets-frames-bad-search",
-                "The search is not a valid regex",
-                &e,
+                "The search is not a valid regular expression",
+                e.lines()
+                    .rev()
+                    .find_map(|line| line.strip_prefix("error: "))
+                    .unwrap_or(&e),
                 cx,
             );
         }
@@ -1216,7 +1219,7 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             ui::icon_button(
                 cx,
                 "websockets-detail-to-repeater",
-                "Resend frame",
+                "Edit and resend",
                 Builtin::Send,
             )
             .on_press(to_resend)
@@ -1226,7 +1229,7 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
             ui::button(
                 cx,
                 "websockets-detail-to-repeater",
-                "Resend frame",
+                "Edit and resend",
                 Kind::Quiet,
             )
             .on_press(to_resend)
@@ -1267,11 +1270,7 @@ pub fn detail(app: &App, cx: &Cx, size: Size, width: f32) -> El<App> {
         .build(cx)
         .shrink(0.0),
     );
-    let title = match s.view {
-        DetailView::Text | DetailView::Hex => "Frame",
-        DetailView::Resend => "Resend",
-        DetailView::Security => "Security",
-    };
+    let title = "Frame";
     let meta = s.detail.as_ref().filter(|_| reading).and_then(|d| {
         let cut = cut_words(&d.frame);
         if size != Size::Wide {

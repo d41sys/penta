@@ -12,14 +12,14 @@ use proxy::{
     CompiledTokenLocation, EntropyReport, FipsStatus, FipsTestResult, ReplayError, ReplayRequest,
     TokenLocation, ToolSource,
 };
-use weft::kit::{Banner, MenuOption, ProgressBar, Tone};
+use weft::kit::{ProgressBar, Tone};
 use weft::{Act, Align, Builtin, Cx, El, col, el, row};
 
 use crate::App;
 use crate::panes::Pane;
 use crate::panes::message::Message;
 use ui::chart::{self, Group};
-use ui::{self, FadeScroll, Item, Kind, Size, Tokens, grid, space};
+use ui::{self, FadeScroll, Size, Tokens, grid, space};
 
 const MAX_CAPTURE_REQUESTS: usize = 5_000;
 const MAX_CAPTURE_DELAY_MS: u64 = 10_000;
@@ -1062,41 +1062,109 @@ fn opener(which: Open) -> impl Fn(&mut App, bool) + 'static {
 
 // ---- View ---------------------------------------------------------------------------------
 
-/// The island header's actions (`panes::header_actions`): none; the pane's actions are at the
-/// end of its one toolbar.
-pub fn header_actions(_app: &App, _cx: &Cx) -> Vec<El<App>> {
-    Vec::new()
+/// The island header's tools: analysis options, Clear, and Analyze or Start capture, the one
+/// that is the next step as the primary.
+pub fn header_actions(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    let tk = Tokens::of(cx.theme());
+    let sq = &app.sequencer;
+    let running = sq.active_capture_id.is_some();
+    let live = sq.source == SourceMode::LiveCapture;
+    let count = parse_samples(&sq.samples).len();
+    let options_open = sq.open == Some(Open::Options);
+    let options = ui::chrome_button(OPTIONS_KEY, "Analysis options", Builtin::Settings)
+        .selected(options_open || sq.options_changed())
+        .expanded(options_open)
+        .on_press(move |s: &mut App, _| {
+            s.sequencer.open = (!options_open).then_some(Open::Options);
+        })
+        .build(cx)
+        .tooltip("Base64 decoding, length deviation and padding before the analysis")
+        .children(options_open.then(|| options_panel(app, cx)));
+    let mut bar = ui::header_tools("sequencer-toolbar")
+        .control(options, tk.control_h)
+        .tool(
+            "sequencer-clear",
+            "Clear samples",
+            Builtin::Trash,
+            running || sq.samples.is_empty(),
+            |s: &mut App, _| clear_samples(s),
+        );
+    let analyze_off = running || count < 2;
+    // One primary: Start capture while capturing is the job, Analyze otherwise.
+    if !live || !(running || count < 2) {
+        if live {
+            bar = bar.tool(
+                "sequencer-start",
+                "Start capture",
+                Builtin::Play,
+                app.host.is_none(),
+                |s: &mut App, _| start_capture(s),
+            );
+        }
+        return bar.primary(
+            "sequencer-analyze",
+            "Analyze",
+            Some(Builtin::TrendingUp),
+            analyze_off,
+            |s: &mut App, _| analyze(s),
+        );
+    }
+    bar = bar.tool(
+        "sequencer-analyze",
+        "Analyze: at least 2 samples, 100 or more for the FIPS 140-2 tests",
+        Builtin::TrendingUp,
+        analyze_off,
+        |s: &mut App, _| analyze(s),
+    );
+    if running {
+        bar.primary(
+            "sequencer-stop",
+            "Stop capture",
+            Some(Builtin::CircleX),
+            false,
+            |s: &mut App, _| stop_capture(s),
+        )
+    } else {
+        bar.primary(
+            "sequencer-start",
+            "Start capture",
+            Some(Builtin::Play),
+            app.host.is_none(),
+            |s: &mut App, _| start_capture(s),
+        )
+    }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
-    let width = app.pane_width(cx, Pane::Sequencer);
     let split = ui::split(
         "sequencer-split",
         "Resize source and analysis",
         &app.sequencer.split,
-        (width, app.below_toolbar(cx, Pane::Sequencer)),
+        app.body_box(cx, Pane::Sequencer),
     )
     .list_detail(360.0, 360.0)
-    .initial(0.45);
+    // A capture's form needs the room while there is nothing to show beside it.
+    .initial(
+        if app.sequencer.source == SourceMode::LiveCapture && app.sequencer.analysis.is_none() {
+            0.6
+        } else {
+            0.45
+        },
+    );
     let layout = split.layout();
 
-    col()
-        .key("sequencer-pane")
-        .w_full()
-        .h_full()
-        .child(toolbar(app, width, cx))
-        .child(
-            split
-                .build(
-                    cx,
-                    source_part(app, Size::of(layout.first.0), cx),
-                    analysis_part(app, layout.second.0, cx),
-                    |s| &mut s.sequencer.split,
-                )
-                .w_full()
-                .grow(1.0)
-                .h(0.0),
-        )
+    col().key("sequencer-pane").w_full().h_full().child(
+        split
+            .build(
+                cx,
+                source_part(app, Size::of(layout.first.0), cx),
+                analysis_part(app, layout.second.0, cx),
+                |s| &mut s.sequencer.split,
+            )
+            .w_full()
+            .grow(1.0)
+            .h(0.0),
+    )
 }
 
 /// The samples text changed by hand (not while a capture fills it).
@@ -1190,7 +1258,10 @@ fn analysis_part(app: &App, width: f32, cx: &Cx) -> El<App> {
             Some(&progress_words(p)),
             None,
         )
-    } else if let Some(err) = progress.and_then(|p| p.last_error.as_ref()) {
+    } else if let Some(err) = progress
+        .filter(|_| sq.source == SourceMode::LiveCapture)
+        .and_then(|p| p.last_error.as_ref())
+    {
         ui::error_state(cx, "sequencer-error", err, |s: &mut App, _| {
             start_capture(s)
         })
@@ -1740,86 +1811,6 @@ fn progress_words(p: &CaptureProgress) -> String {
     )
 }
 
-fn toolbar(app: &App, width: f32, cx: &Cx) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let sq = &app.sequencer;
-    let running = sq.active_capture_id.is_some();
-    let live = sq.source == SourceMode::LiveCapture;
-    let count = parse_samples(&sq.samples).len();
-
-    let mut tb = ui::toolbar("sequencer-toolbar", width);
-
-    let clear_btn = ui::button(cx, "sequencer-clear", "Clear", Kind::Ghost)
-        .icon(Builtin::Trash)
-        .disabled(running || sq.samples.is_empty())
-        .on_press(|s: &mut App, _| clear_samples(s))
-        .build(cx)
-        .tooltip("Empty the samples and the analysis");
-    tb = tb.end(
-        Item::new(clear_btn, button_w(&tk, "Clear", true)).fold(
-            2,
-            MenuOption::new("Clear samples")
-                .disabled(running || sq.samples.is_empty())
-                .on_press(|s: &mut App, _| clear_samples(s)),
-        ),
-    );
-
-    // One primary: Start capture while capturing is the job, Analyze otherwise.
-    let analyze_kind = if live && (running || count < 2) {
-        Kind::Quiet
-    } else {
-        Kind::Primary
-    };
-    let options_open = sq.open == Some(Open::Options);
-    let options_btn = ui::icon_button(cx, OPTIONS_KEY, "Analysis options", Builtin::Settings)
-        .selected(options_open || sq.options_changed())
-        .expanded(options_open)
-        .on_press(move |s: &mut App, _| {
-            s.sequencer.open = (!options_open).then_some(Open::Options);
-        })
-        .build(cx)
-        .tooltip("Base64 decoding, length deviation and padding before the analysis")
-        .children(options_open.then(|| options_panel(app, cx)));
-    tb = tb.end(
-        Item::new(options_btn, tk.control_h).fold(
-            2,
-            MenuOption::new("Analysis options")
-                .on_press(|s: &mut App, _| s.sequencer.open = Some(Open::Options)),
-        ),
-    );
-    let analyze_btn = ui::button(cx, "sequencer-analyze", "Analyze", analyze_kind)
-        .icon(Builtin::TrendingUp)
-        .disabled(running || count < 2)
-        .on_press(|s: &mut App, _| analyze(s))
-        .build(cx)
-        .tooltip("At least 2 samples; 100 or more for the FIPS 140-2 tests");
-    tb = tb.end(Item::new(analyze_btn, button_w(&tk, "Analyze", true)));
-
-    if live {
-        if running {
-            let stop_btn = ui::button(cx, "sequencer-stop", "Stop capture", Kind::Danger)
-                .icon(Builtin::CircleX)
-                .on_press(|s: &mut App, _| stop_capture(s))
-                .build(cx);
-            tb = tb.end(Item::new(stop_btn, button_w(&tk, "Stop capture", true)));
-        } else {
-            let kind = if analyze_kind == Kind::Primary {
-                Kind::Quiet
-            } else {
-                Kind::Primary
-            };
-            let start_btn = ui::button(cx, "sequencer-start", "Start capture", kind)
-                .icon(Builtin::Play)
-                .disabled(app.host.is_none())
-                .on_press(|s: &mut App, _| start_capture(s))
-                .build(cx);
-            tb = tb.end(Item::new(start_btn, button_w(&tk, "Start capture", true)));
-        }
-    }
-    tb.build(app, cx)
-}
-
 /// The analysis options: how samples are read before they are analysed. A change marks the
 /// shown analysis stale, as an edit of the samples does.
 fn options_panel(app: &App, cx: &Cx) -> El<App> {
@@ -1849,7 +1840,7 @@ fn options_panel(app: &App, cx: &Cx) -> El<App> {
         .child(
             check(
                 "sequencer-opt-base64",
-                "Base64-decode before analysing",
+                "Base64-decode before analyzing",
                 sq.base64_decode,
                 |s| s.base64_decode = !s.base64_decode,
             )
@@ -2093,9 +2084,8 @@ fn live_capture_sections(app: &App, size: Size, cx: &Cx) -> Vec<El<App>> {
             .child(ui::text::label(t, progress_words(p)).key("sequencer-progress-words"));
         if let Some(err) = &p.last_error {
             progress = progress.child(
-                Banner::callout("sequencer-capture-err", Tone::Warning, err.clone())
-                    .title("Last capture warning")
-                    .build(cx),
+                ui::form::error(t, "sequencer-capture-err", &format!("Last capture: {err}"))
+                    .w_full(),
             );
         }
         capture_rows.push(progress);

@@ -24,6 +24,13 @@ pub const PANEL_W: f32 = 360.0;
 /// The room kept between a panel and the window's edge.
 const WINDOW_MARGIN: f32 = space::LG;
 
+/// The margin of a list that can open low in the window: the top bar's height, so one that
+/// flips upward never covers it. Weft keeps one margin for every edge, so a narrow window,
+/// where that would cut the list's words, keeps the kit's own (`None`).
+pub(super) fn popup_margin(tk: &Tokens, window_w: f32) -> Option<f32> {
+    (window_w >= 600.0).then_some(tk.bar_h + space::XS)
+}
+
 type Press<S> = Rc<dyn Fn(&mut S, &mut Act)>;
 
 /// Runs of the view, a short step apart, a resize asks for under an open panel.
@@ -105,10 +112,10 @@ pub fn dropdown<S: 'static>(
 }
 
 /// The surface of everything that floats over a pane (a panel, a select's list): raised, one
-/// line round it, the island's corner, the high shadow, clipped so nothing inside is drawn
+/// line round it, the popup corner, the high shadow, clipped so nothing inside is drawn
 /// outside it, fading in and out.
 pub(super) fn floating<S: 'static>(t: &weft::Theme, el: El<S>) -> El<S> {
-    el.radius(Tokens::of(t).radius.island)
+    el.radius(Tokens::of(t).radius.popup)
         .fill(t.colors.raised)
         .border(1.0, t.colors.line)
         .shadow(t.shadows.high)
@@ -182,6 +189,7 @@ impl<S: 'static> PopoverPanel<S> {
             .key(format!("{key}-head"))
             .w_full()
             .h(tk.control_h + 2.0 * space::XS)
+            .shrink(0.0)
             .pad_xy(tk.inset, 0.0)
             .align(Align::Center)
             .child(

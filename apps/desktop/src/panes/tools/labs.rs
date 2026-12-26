@@ -6,12 +6,12 @@ use policy::ScopePolicy;
 use protect::AuthRole;
 use serde_json::json;
 use weft::kit::Tone;
-use weft::{Align, Builtin, Cursor, Cx, El, col, el, row};
+use weft::{Align, Builtin, Cx, El, col, el, row};
 
 use crate::App;
 use crate::host::VaultRoleSummary;
 use crate::panes::{Pane, terminal};
-use ui::{self, FadeScroll, Kind, Size, Tokens, form, grid, space, text as role};
+use ui::{self, FadeScroll, Kind, Tokens, form, space, text as role};
 
 // ---- Practice Lab helpers ----------------------------------------------------------------
 
@@ -166,258 +166,243 @@ pub(super) fn stop_lab_action(app: &mut App) {
 
 // ---- Sub-tab 4: Practice labs ------------------------------------------------------------
 
-pub(super) fn view(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
+pub(super) fn view(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let st = &app.tools;
+    let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
+    let split = ui::master_detail(
+        "tools-labs-split",
+        "Drag to resize",
+        &st.splits.get("tools-labs-split"),
+        (width, body_h),
+    );
+    let layout = split.layout();
+    let chosen = st.lab_selected.min(STARTER_LABS.len().saturating_sub(1));
+    let rows = STARTER_LABS.iter().enumerate().map(|(idx, lab)| {
+        ui::rail_row(format!("tools-lab-row-{}", lab.id), lab.title)
+            .detail(format!(
+                "{}, {}",
+                ui::text::capitalize(lab.difficulty),
+                lab.vuln_class
+            ))
+            .selected(idx == chosen)
+            .on_press(move |app: &mut App, _| app.tools.lab_selected = idx)
+    });
+    let rail = col()
+        .key("tools-labs-list")
+        .w_full()
+        .h_full()
+        .child(ui::rail_list(cx, "tools-labs-table", "Practice labs", rows));
+    let detail = detail(app, cx, chosen, layout.second.0).grow(1.0).h(0.0);
+    split
+        .build(cx, rail, detail, |s| s.tools.splits.at("tools-labs-split"))
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+}
+
+/// Whether the lab runs, and where; what Start does is behind the info icon.
+fn status_row(app: &App, cx: &Cx) -> El<App> {
     let t = cx.theme();
     let tk = Tokens::of(t);
     let st = &app.tools;
-    let ink = grid::Ink::of(t);
-    let running_url = st.lab_running_url.clone();
-
-    let status = match &running_url {
-        Some(url) => {
-            let (url_copy, url_open) = (url.clone(), url.clone());
-            let scope = st.lab_scope_host.as_deref().unwrap_or("127.0.0.1");
-            let vault = if st.lab_vault_seeded {
-                " Vault roles user_a (alice) and user_b (bob) are seeded."
-            } else {
-                ""
-            };
-            row()
-                .key("tools-lab-status")
-                .w_full()
-                .pad_xy(tk.inset, tk.gap)
-                .gap(tk.gap)
-                .align(Align::Center)
-                .child(
-                    role::body(t, format!("Running at {url}, scope host {scope}.{vault}"))
-                        .color(t.colors.success)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .tooltip(url.clone()),
-                )
-                .child(
-                    ui::icon_button(cx, "tools-lab-copy-url", "Copy URL", Builtin::Copy)
-                        .on_press(move |app: &mut App, act| {
-                            act.copy(url_copy.clone());
-                            app.toast(Tone::Neutral, "Copied the practice lab URL.");
-                        })
-                        .build(cx)
-                        .tooltip("Copy URL"),
-                )
-                .child(
-                    ui::icon_button(cx, "tools-lab-open-url", "Open URL", Builtin::ExternalLink)
-                        .on_press(move |_app, act| act.open_url(url_open.clone()))
-                        .build(cx)
-                        .tooltip("Open in browser"),
-                )
-        }
-        None => row()
-            .key("tools-lab-status")
-            .w_full()
-            .pad_xy(tk.inset, tk.gap)
-            .min_h(tk.control_h + 2.0 * tk.gap)
-            .align(Align::Center)
+    let line = row()
+        .key("tools-lab-status")
+        .w_full()
+        .max_w(form::COLUMN_W)
+        .shrink(0.0)
+        .min_h(tk.control_h)
+        .gap(tk.gap)
+        .align(Align::Center);
+    let Some(url) = &st.lab_running_url else {
+        return line
             .child(
                 role::body(
                     t,
                     if st.lab_busy {
                         "Starting…"
                     } else {
-                        "Not running. Start binds a vulnerable target to 127.0.0.1, adds it to scope and seeds two vault roles."
+                        "Not running."
                     },
                 )
-                .color(t.colors.text_muted)
-                .min_w(0.0)
-                .grow(1.0),
-            ),
-    };
-
-    let body_h = crate::shell::pane_body_size(app, cx, Pane::Tools).map_or(0.0, |(_, h)| h);
-    let split = ui::split(
-        "tools-labs-split",
-        "Drag to resize",
-        &st.splits.get("tools-labs-split"),
-        (width, body_h),
-    )
-    .master(size);
-    let layout = split.layout();
-    let cols = [
-        grid::Col::fill("Lab", 120.0),
-        grid::Col::text("Level", 96.0),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(layout.first.0);
-    let chosen = st.lab_selected.min(STARTER_LABS.len().saturating_sub(1));
-    let rows = STARTER_LABS
-        .iter()
-        .enumerate()
-        .map(|(idx, lab)| {
-            table
-                .row(
-                    idx == chosen,
-                    [
-                        Some(grid::words(&ink, lab.title, ink.strong)),
-                        Some(grid::words(
-                            &ink,
-                            ui::text::capitalize(lab.difficulty),
-                            ink.body,
-                        )),
-                    ],
-                )
-                .key(format!("tools-lab-row-{}", lab.id))
-                .label(lab.title)
-                .cursor(Cursor::Pointer)
-                .on_press(move |app: &mut App| app.tools.lab_selected = idx)
-        })
-        .collect();
-    let master = ui::part("tools-labs-list")
-        .title("Practice labs")
-        .body([
-            status,
-            table.list(cx, "tools-labs-table", "tools-labs-list-scroll", rows, None),
-        ])
-        .build(t);
-
-    // The detail's rows stack by the room of its own column, not the pane's.
-    let size = Size::of(layout.second.0);
-    let detail = match STARTER_LABS.get(chosen) {
-        Some(lab) => {
-            let full = running_url
-                .as_ref()
-                .map(|base| format!("{base}{}", lab.starter_endpoint));
-            let shown = full
-                .clone()
-                .unwrap_or_else(|| lab.starter_endpoint.to_string());
-            let curl = match &full {
-                Some(url) if lab.id == "lab-01-idor" => {
-                    format!("curl -s -H \"Authorization: Bearer demo-token-alice\" \"{url}\"")
-                }
-                Some(url) => format!("curl -s \"{url}\""),
-                None => format!("curl -s \"http://127.0.0.1:PORT{}\"", lab.starter_endpoint),
-            };
-            let (copy_ep, curl_cmd) = (shown.clone(), curl.clone());
-            let actions = form::actions(
-                "tools-lab-actions",
-                std::iter::once(el().grow(1.0))
-                    .chain(std::iter::once(
-                        ui::button(
-                            cx,
-                            &format!("tools-lab-copy-{}", lab.id),
-                            "Copy URL",
-                            Kind::Ghost,
-                        )
-                        .disabled(full.is_none())
-                        .on_press(move |app: &mut App, act| {
-                            act.copy(copy_ep.clone());
-                            app.toast(Tone::Neutral, "Copied the lab endpoint URL.");
-                        })
-                        .build(cx),
-                    ))
-                    .chain(full.clone().map(|u| {
-                        ui::button(
-                            cx,
-                            &format!("tools-lab-open-{}", lab.id),
-                            "Open",
-                            Kind::Ghost,
-                        )
-                        .on_press(move |_, act| act.open_url(u.clone()))
-                        .build(cx)
-                    }))
-                    .chain(std::iter::once(
-                        ui::button(
-                            cx,
-                            &format!("tools-lab-curl-{}", lab.id),
-                            "Paste curl",
-                            Kind::Quiet,
-                        )
-                        .disabled(full.is_none())
-                        .on_press(move |app, act| terminal::paste_command(app, act, &curl_cmd))
-                        .build(cx),
-                    )),
-            );
-            let version = ui::text_version(&curl);
-            let page = col()
-                .key(format!("tools-lab-card-{}", lab.id))
-                .w_full()
-                .grow(1.0)
-                .h(0.0)
-                .fade_scroll_y(cx, "tools-labs-tab", ui::Surface::Island)
-                .pad_xy(tk.inset, tk.inset)
-                .gap(space::XL)
-                .child(role::body(t, lab.goal).color(t.colors.text_muted))
-                .child(form::section(
-                    cx,
-                    "tools-lab-facts",
-                    "Lab",
-                    None,
-                    [
-                        form::row(
-                            cx,
-                            "tools-lab-class",
-                            size,
-                            "Class",
-                            "",
-                            role::body(t, lab.vuln_class)
-                                .max_lines(2)
-                                .min_w(0.0)
-                                .tooltip(lab.vuln_class),
-                        ),
-                        form::row(
-                            cx,
-                            "tools-lab-level",
-                            size,
-                            "Level",
-                            "",
-                            role::body(t, ui::text::capitalize(lab.difficulty)),
-                        ),
-                        form::stacked(
-                            cx,
-                            "tools-lab-endpoint",
-                            "Endpoint",
-                            if full.is_some() {
-                                ""
-                            } else {
-                                "Start the lab to get its port."
-                            },
-                            role::data(t, shown.clone()).tooltip(shown),
-                        ),
-                    ],
-                ))
-                .child(
-                    col()
-                        .w_full()
-                        .child(form::section(
-                            cx,
-                            "tools-lab-try",
-                            "Try it",
-                            None,
-                            [ui::code_view("tools-lab-curl-view", curl, version)
-                                .max_height(120.0)
-                                .build(cx)],
-                        ))
-                        .child(actions),
-                );
-            ui::part("tools-lab-detail")
-                .title(lab.title)
-                .body([page])
-                .build(t)
-        }
-        None => ui::part("tools-lab-detail")
-            .title("Lab")
-            .body([ui::empty_state(
+                .color(t.colors.text_muted),
+            )
+            .child(ui::info(
                 cx,
-                "tools-labs-empty",
-                "No practice labs",
-                None,
-                None,
-            )])
-            .build(t),
+                "tools-lab-status-help",
+                "Start binds a vulnerable target to 127.0.0.1, adds it to scope and seeds two vault roles.",
+            ));
     };
+    let (url_copy, url_open) = (url.clone(), url.clone());
+    let scope = st.lab_scope_host.as_deref().unwrap_or("127.0.0.1");
+    let vault = if st.lab_vault_seeded {
+        " Vault roles user_a (alice) and user_b (bob) are seeded."
+    } else {
+        ""
+    };
+    line.child(
+        role::body(t, format!("Running at {url}, scope host {scope}.{vault}"))
+            .color(t.colors.success)
+            .min_w(0.0)
+            .grow(1.0)
+            .tooltip(url.clone()),
+    )
+    .child(
+        ui::icon_button(cx, "tools-lab-copy-url", "Copy URL", Builtin::Copy)
+            .on_press(move |app: &mut App, act| {
+                act.copy(url_copy.clone());
+                app.toast(Tone::Neutral, "Copied the practice lab URL.");
+            })
+            .build(cx)
+            .tooltip("Copy URL"),
+    )
+    .child(
+        ui::icon_button(cx, "tools-lab-open-url", "Open URL", Builtin::ExternalLink)
+            .on_press(move |_app, act| act.open_url(url_open.clone()))
+            .build(cx)
+            .tooltip("Open in browser"),
+    )
+}
 
-    split
-        .build(cx, master, detail, |s| {
-            s.tools.splits.at("tools-labs-split")
-        })
+fn detail(app: &App, cx: &Cx, chosen: usize, width: f32) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let st = &app.tools;
+    let Some(lab) = STARTER_LABS.get(chosen) else {
+        return ui::empty_state(cx, "tools-labs-empty", "No practice labs", None, None);
+    };
+    let inner = (width - 2.0 * tk.inset).min(form::COLUMN_W) - 2.0 * tk.inset;
+    let full = st
+        .lab_running_url
+        .as_ref()
+        .map(|base| format!("{base}{}", lab.starter_endpoint));
+    let shown = full
+        .clone()
+        .unwrap_or_else(|| lab.starter_endpoint.to_string());
+    let curl = match &full {
+        Some(url) if lab.id == "lab-01-idor" => {
+            format!("curl -s -H \"Authorization: Bearer demo-token-alice\" \"{url}\"")
+        }
+        Some(url) => format!("curl -s \"{url}\""),
+        None => format!("curl -s \"http://127.0.0.1:PORT{}\"", lab.starter_endpoint),
+    };
+    let (copy_ep, curl_cmd) = (shown.clone(), curl.clone());
+    let buttons = row()
+        .key("tools-lab-actions")
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .child(el().grow(1.0))
+        .child(
+            ui::button(
+                cx,
+                &format!("tools-lab-copy-{}", lab.id),
+                "Copy URL",
+                Kind::Ghost,
+            )
+            .disabled(full.is_none())
+            .on_press(move |app: &mut App, act| {
+                act.copy(copy_ep.clone());
+                app.toast(Tone::Neutral, "Copied the lab endpoint URL.");
+            })
+            .build(cx),
+        )
+        .children(full.clone().map(|u| {
+            ui::button(
+                cx,
+                &format!("tools-lab-open-{}", lab.id),
+                "Open",
+                Kind::Ghost,
+            )
+            .on_press(move |_, act| act.open_url(u.clone()))
+            .build(cx)
+        }))
+        .child(
+            ui::button(
+                cx,
+                &format!("tools-lab-curl-{}", lab.id),
+                "Paste curl",
+                Kind::Quiet,
+            )
+            .disabled(full.is_none())
+            .on_press(move |app, act| terminal::paste_command(app, act, &curl_cmd))
+            .build(cx),
+        );
+    let facts = vec![
+        (
+            form::Width::Medium,
+            form::field(
+                cx,
+                "tools-lab-class",
+                "Class",
+                role::body(t, lab.vuln_class)
+                    .max_lines(2)
+                    .min_w(0.0)
+                    .tooltip(lab.vuln_class),
+            ),
+        ),
+        (
+            form::Width::Short,
+            form::field(
+                cx,
+                "tools-lab-level",
+                "Level",
+                role::body(t, ui::text::capitalize(lab.difficulty)),
+            ),
+        ),
+        (
+            form::Width::Full,
+            form::field(
+                cx,
+                "tools-lab-endpoint",
+                if full.is_some() {
+                    "Endpoint"
+                } else {
+                    "Endpoint (start the lab to get its port)"
+                },
+                role::data(t, shown.clone())
+                    .max_lines(2)
+                    .min_w(0.0)
+                    .tooltip(shown),
+            ),
+        ),
+    ];
+    let version = ui::text_version(&curl);
+    let page = col()
+        .key(format!("tools-lab-card-{}", lab.id))
         .w_full()
         .grow(1.0)
         .h(0.0)
+        .fade_scroll_y(cx, "tools-labs-tab", ui::Surface::Island)
+        .align(weft::Align::Center)
+        .pad_xy(tk.inset, tk.inset)
+        .gap(space::XL)
+        .child(status_row(app, cx))
+        .child(form::group(
+            cx,
+            "tools-lab-facts",
+            "Lab",
+            None,
+            [
+                role::body(t, lab.goal)
+                    .color(t.colors.text_muted)
+                    .min_w(0.0),
+                form::grid(cx, inner, facts),
+            ],
+        ))
+        .child(form::group(
+            cx,
+            "tools-lab-try",
+            "Try it",
+            None,
+            [
+                ui::code_view("tools-lab-curl-view", curl, version)
+                    .max_height(120.0)
+                    .build(cx),
+                buttons,
+            ],
+        ));
+    ui::part("tools-lab-detail")
+        .title(lab.title)
+        .body([page])
+        .build(t)
 }

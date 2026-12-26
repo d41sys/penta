@@ -93,6 +93,13 @@ pub(super) fn input_field(cx: &Cx, of: Of, tab: &TerminalTab, size: f32) -> El<A
                 }
                 return true;
             }
+            // The refused command's reason has been read: the next command or Escape ends it.
+            if ["enter", "escape"]
+                .iter()
+                .any(|k| ev.key.eq_ignore_ascii_case(k))
+            {
+                app.terminal.paste_blocked = None;
+            }
             let Some(tab) = app.terminal.tab_by_id(&sid_keys) else {
                 return false;
             };

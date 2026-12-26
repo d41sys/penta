@@ -75,55 +75,65 @@ generic #shell @0,0,1280,800
            generic @365.41,53,104.7,16
             text @365.41,53,104.7,16 t="Match and replace"
             text #"tab-ink:Match and replace" @365.41,53,104.7,16 t="Match and replace"
-      generic @487.76,61,748.24,0
-      button #intercept-repeater @1244,47,28,28 lb="Send to Repeater" dis tip="Send to Repeater, with your edits"
-       image @1251,54,14,14 deco dis
+      generic @487.76,61,236.76,0
+      generic @732.53,51,114.14,20
+       switch #intercept-enabled @732.53,51,36,20 lb="Intercept" ck=false tab
+        generic @732.53,51,36,20
+         generic #intercept-enabled:pre @735.53,61,0,0
+         generic #intercept-enabled:knob @735.53,54,14,14
+         generic #intercept-enabled:post @749.53,61,16,0
+       text #intercept-enabled-label @776.53,53,70.14,16 t="Intercept off"
+      generic @854.67,47,144,28
+       radiogroup #intercept-mode @854.67,47,144,28 lb="Queue view"
+        radio #intercept-mode:0 @858.67,51,56,20 lb="Held" ck tab
+         generic #intercept-mode:pill:0 @858.67,51,56,20
+         text @872.03,53,29.28,16 t="Held"
+        radio #intercept-mode:1 @915.67,51,79,20 lb="Handled" ck=false tab
+         text @929.89,53,50.56,16 t="Handled"
+      button #intercept-rules-open @1006.67,47,28,28 lb="Intercept rules" ck=false tab tip="Intercept rules"
+       image @1013.67,54,14,14 deco
+      button #intercept-repeater @1042.67,47,28,28 lb="Send to Repeater, with your edits" dis tip="Send to Repeater, with your edits"
+       image @1049.67,54,14,14 deco dis
+      button #intercept-drop @1078.67,47,28,28 lb="Drop" dis tip="Drop (⇧⌘X): the client gets a 502 page from Penta Intercept"
+       image @1085.67,54,14,14 deco dis
+      button #intercept-forward-all @1114.67,47,28,28 lb="Forward all" dis tip="Forward all"
+       image @1121.67,54,14,14 deco dis
+      generic @1150.67,47,28,28
+       button #intercept-toolbar-more @1150.67,47,28,28 lb="More" tab tip="More"
+        image @1157.67,54,14,14 deco
+      button #intercept-forward @1186.67,47,85.33,28 lb="Forward" dis tip="Forward (⇧⌘F)"
+       image @1194.67,54,14,14 deco dis
+       text @1214.67,53,49.33,16 t="Forward" dis
      generic @0,81,1280,1
      generic #shell-island-intercept-body @0,82,1280,696
       generic #intercept-pane @0,82,1280,696
-       toolbar #intercept-toolbar @0,82,1280,48
-        generic @16,96,114.14,20
-         switch #intercept-enabled @16,96,36,20 lb="Intercept" ck=false tab
-          generic @16,96,36,20
-           generic #intercept-enabled:pre @19,106,0,0
-           generic #intercept-enabled:knob @19,99,14,14
-           generic #intercept-enabled:post @33,106,16,0
-         text #intercept-enabled-label @60,98,70.14,16 t="Intercept off"
-        button #intercept-forward @138.14,90,93.33,32 lb="Forward" dis tip="Forward (⌘⇧F), with your edits"
-         image @150.14,99,14,14 deco dis
-         text @170.14,98,49.33,16 t="Forward" dis
-        button #intercept-drop @239.47,90,73.52,32 lb="Drop" dis tip="Drop (⌘⇧X): the client gets a 502 page from Penta Intercept"
-         image @251.47,99,14,14 deco dis
-         text @271.47,98,29.52,16 t="Drop" dis
-        button #intercept-forward-all @320.99,90,90.43,32 lb="Forward all" dis
-         text @332.99,98,66.43,16 t="Forward all" dis
-        generic @419.42,106,612.58,0
-        radiogroup #intercept-mode @1040,90,144,32 lb="Queue view"
-         radio #intercept-mode:0 @1044,94,56,24 lb="Held" ck tab
-          generic #intercept-mode:pill:0 @1044,94,56,24
-          text @1057.36,98,29.28,16 t="Held"
-         radio #intercept-mode:1 @1101,94,79,24 lb="Handled" ck=false tab
-          text @1115.22,98,50.56,16 t="Handled"
-        button #intercept-rules-open @1192,90,32,32 lb="Intercept rules" ck=false tab tip="Intercept rules"
-         image @1201,99,14,14 deco
-        generic @1232,90,32,32
-         button #intercept-toolbar-more @1232,90,32,32 lb="More" tab tip="More"
-          image @1241,99,14,14 deco
-       region #intercept-body-queue @0,130,1280,648
-        status #intercept-empty @0,130,1280,648 lb="The proxy is not running"
-         generic @481.68,411,316.65,86
-          text @553.72,411,172.56,20 t="The proxy is not running"
-          text @481.68,439,316.65,18 t="Start it, then turn Intercept on to hold requests here."
-          button #intercept-start-proxy @594.63,465,90.73,32 lb="Start proxy" tab
-           text @606.63,473,66.73,16 t="Start proxy"
+       region #intercept-body-queue @0,82,1280,696
+        status #intercept-empty @0,82,1280,696 lb="The proxy is not running"
+         generic #intercept-empty-probe @0,82,1280,696 sc=0,0,0,0 end
+         generic @496.95,331,286.11,198
+          generic #intercept-empty-art @576,331,128,96
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+           image @576,331,128,96 deco trim_end=1 trim_start=0
+          text @553.72,435,172.56,20 t="The proxy is not running"
+          text @496.95,463,286.11,18 t="Start it, then turn Intercept on to hold requests."
+          generic @594.63,489,90.73,40
+           button #intercept-start-proxy @594.63,497,90.73,32 lb="Start proxy" tab
+            text @606.63,505,66.73,16 t="Start proxy"
  status #shell-footer @0,778,1280,22 lb="Status bar"
   generic #shell-footer-path @16,782,90.05,14
    image @16,782,14,14 deco
    text @34,782,72.05,14 t="…/acme-shop" tip="…/acme-shop"
-  generic @118.05,789,962.5,0
-  button #shell-footer-stop-all @1092.56,778,81.32,22 lb="Stop all" tab tip="Stop everything Penta is doing"
-   image @1100.56,782,14,14 deco
-   text @1120.56,781,45.32,16 t="Stop all"
+  generic @118.05,789,976.45,0
+  button #shell-footer-stop-all @1106.5,778,67.38,22 lb="Stop all" tab tip="Stop everything Penta is doing"
+   generic @1114.5,785,8,8
+   text @1126.5,782,39.38,14 t="Stop all"
   generic #shell-footer-sep-r-1 @1185.88,784,1,10
   generic #shell-footer-proxy @1198.88,782,65.12,14
    image @1198.88,782,14,14 deco

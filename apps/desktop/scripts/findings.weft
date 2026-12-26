@@ -13,8 +13,8 @@ tick 300
 settle
 expect findings-queue-row-F-xss w > 100
 expect findings-queue-row-F-idor w > 100
-expect findings-queue-state-F-xss text = Candidate
-expect findings-queue-state-F-idor text = Candidate
+expect findings-queue-state-F-xss label = Candidate
+expect findings-queue-state-F-idor label = Candidate
 
 # A candidate offers both ways out, and not Reopen.
 press findings-queue-row-F-xss
@@ -28,8 +28,8 @@ expect-missing findings-queue-move-reopen
 press findings-queue-move-exploited
 tick 300
 settle
-expect findings-queue-state-F-xss text = Exploited
-expect findings-queue-state-F-idor text = Candidate
+expect findings-queue-state-F-xss label = Exploited
+expect findings-queue-state-F-idor label = Candidate
 expect findings-queue-move-reopen w > 20
 expect-missing findings-queue-move-exploited
 expect-missing findings-queue-move-not-exploitable
@@ -41,11 +41,13 @@ settle
 press findings-queue-move-not-exploitable
 tick 300
 settle
-expect findings-queue-state-F-idor text = Not exploitable
+expect findings-queue-state-F-idor label = Not exploitable
 expect findings-queue-move-reopen w > 20
 expect-missing findings-queue-move-exploited
 
 # The state filter keeps one state.
+press findings-queue-filter
+tick 100
 press findings-queue-lane
 tick 100
 press findings-queue-lane:list:2
@@ -59,6 +61,9 @@ press findings-queue-lane:list:0
 tick 300
 settle
 expect findings-queue-row-F-idor w > 100
+key Escape
+tick 300
+settle
 
 # Close the pane and open it again: the stored states come back.
 key w cmd
@@ -70,8 +75,8 @@ settle
 press findings-tabs:1
 tick 300
 settle
-expect findings-queue-state-F-xss text = Exploited
-expect findings-queue-state-F-idor text = Not exploitable
+expect findings-queue-state-F-xss label = Exploited
+expect findings-queue-state-F-idor label = Not exploitable
 
 # Reopen puts the chosen item back with the candidates.
 press findings-queue-row-F-idor
@@ -80,7 +85,7 @@ settle
 press findings-queue-move-reopen
 tick 300
 settle
-expect findings-queue-state-F-idor text = Candidate
+expect findings-queue-state-F-idor label = Candidate
 expect findings-queue-move-exploited w > 20
 
 # Passive alerts: the table, the chosen alert over its exchange, and Promote, which turns the

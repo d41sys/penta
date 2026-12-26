@@ -428,8 +428,8 @@ mod ui_path {
         assert!(w.rt.rect_of("blue-crypto-tls-target-0").is_some());
 
         // Findings on request.
-        w.press("blue-crypto-tls-bar-more");
-        w.press("blue-crypto-tls-bar-more:menu:0");
+        w.press("blue-crypto-tools-more");
+        w.press("blue-crypto-tools-more:menu:0");
         let stored = WorkspaceStore::open(&WorkspaceLayout::from_root(&w.dir).db_file)
             .unwrap()
             .list_findings()

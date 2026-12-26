@@ -118,6 +118,7 @@ pub struct Split {
     /// The room beyond the two least widths a side-by-side split needs, or it stacks (the
     /// gutter unless set).
     slack: Option<f32>,
+    bare: Option<weft::Color>,
 }
 
 /// Where an unmoved divider sits.
@@ -155,6 +156,7 @@ pub fn split(key: impl Into<String>, label: &str, state: &SplitState, span: (f32
         initial: Initial::Ratio(0.5),
         stack: false,
         slack: None,
+        bare: None,
     }
 }
 
@@ -203,6 +205,13 @@ impl Split {
         if px.is_finite() {
             self.initial = Initial::Px(px);
         }
+        self
+    }
+
+    /// Draws the divider as `fill`, the colour of the first side, instead of a line: the change
+    /// of colour is the boundary.
+    pub(crate) fn bare(mut self, fill: weft::Color) -> Split {
+        self.bare = Some(fill);
         self
     }
 
@@ -402,10 +411,10 @@ impl Split {
         // Lines: the bar is the hairline itself; Surfaces: the gap between two surfaces.
         let thick = gutter();
         let bar = if stacked { bar.h(thick) } else { bar.w(thick) };
-        let bar = if lines {
-            bar.fill(color::hairline(t))
-        } else {
-            bar
+        let bar = match self.bare {
+            Some(fill) => bar.fill(fill),
+            None if lines => bar.fill(color::hairline(t)),
+            None => bar,
         };
         let drag = {
             let get = Rc::clone(&get);

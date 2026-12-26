@@ -25,7 +25,6 @@ use weft::{Act, Builtin, Cx, El, col};
 
 use crate::App;
 use crate::panes::{Pane, notes};
-use ui::{self, Size};
 
 use custom::{CustomToolRunOutput, PendingCustomApproval};
 use mcp::load_remote_mcp_servers;
@@ -441,79 +440,105 @@ pub fn select_section(app: &mut App, index: usize) {
     app.tools.open_menu = None;
 }
 
-/// The island header's actions (`panes::header_actions`): the section's primary actions.
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
+/// The island header's tools (`panes::header_actions`): the list's search and filter, the
+/// section's actions, and its one primary.
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
     let st = &app.tools;
-    let refresh = || {
-        ui::chrome_button("tools-refresh", "Refresh", Builtin::Refresh)
-            .on_press(|app: &mut App, _| refresh_all(app))
-            .build(cx)
-            .tooltip("Reload the registry, saved tools and servers")
+    let tools = ui::header_tools("tools-tools");
+    let refresh = |tools: ui::HeaderTools<App>| {
+        tools.tool(
+            "tools-refresh",
+            "Refresh",
+            Builtin::Refresh,
+            false,
+            |app, _| refresh_all(app),
+        )
     };
     match st.tab {
-        ToolsTab::Plugins => vec![refresh()],
-        ToolsTab::CustomTools => vec![
-            ui::chrome_button("tools-ct-new", "New tool", Builtin::Plus)
-                .on_press(|app: &mut App, _| app.tools.reset_custom_tool_editor())
-                .build(cx)
-                .tooltip("New tool"),
-            ui::chrome_button("tools-ct-dryrun", "Dry run", Builtin::Eye)
-                .on_press(|app: &mut App, _| custom::run_custom_tool_dry_run(app))
-                .build(cx)
-                .tooltip("Dry run: render the request and check policy"),
-            ui::chrome_button("tools-ct-exec", "Execute", Builtin::Play)
-                .disabled(st.ct_exec_busy)
-                .on_press(|app: &mut App, _| custom::execute_custom_tool_action(app, None))
-                .build(cx)
-                .tooltip(if st.ct_exec_busy {
+        ToolsTab::Plugins => refresh(plugins::header_tools(app, cx, tools)),
+        ToolsTab::CustomTools => tools
+            .tool(
+                "tools-ct-new",
+                "New tool",
+                Builtin::Plus,
+                false,
+                |app, _| app.tools.reset_custom_tool_editor(),
+            )
+            .tool(
+                "tools-ct-dryrun",
+                "Dry run",
+                Builtin::Eye,
+                false,
+                |app, _| custom::run_custom_tool_dry_run(app),
+            )
+            .tool(
+                "tools-ct-exec",
+                if st.ct_exec_busy {
                     "Running…"
                 } else {
                     "Execute"
-                }),
-        ],
-        ToolsTab::RemoteMcp => vec![
-            refresh(),
-            ui::chrome_button("tools-mcp-new", "Add server", Builtin::Plus)
-                .selected(st.mcp_adding)
-                .on_press(|app: &mut App, _| app.tools.mcp_adding = true)
-                .build(cx)
-                .tooltip("Add server"),
-        ],
+                },
+                Builtin::Play,
+                st.ct_exec_busy,
+                |app, _| custom::execute_custom_tool_action(app, None),
+            )
+            .primary("tools-ct-save", "Save tool", None, false, |app, _| {
+                custom::save_custom_tool(app)
+            }),
+        ToolsTab::RemoteMcp => {
+            let tools = refresh(tools);
+            // The add form carries its own "Add server", so the header offers it only while
+            // a server shows.
+            if mcp::adding(st) {
+                tools
+            } else {
+                tools.primary(
+                    "tools-mcp-new",
+                    "Add server",
+                    Some(Builtin::Plus),
+                    false,
+                    |app, _| app.tools.mcp_adding = true,
+                )
+            }
+        }
         ToolsTab::PracticeLabs => {
-            let lab = if st.lab_running_url.is_some() {
-                ui::chrome_button("tools-lab-stop", "Stop lab", Builtin::Stop)
-                    .disabled(st.lab_busy)
-                    .on_press(|app: &mut App, _| labs::stop_lab_action(app))
-                    .build(cx)
-                    .tooltip(if st.lab_busy {
+            let tools = refresh(tools);
+            if st.lab_running_url.is_some() {
+                tools.primary(
+                    "tools-lab-stop",
+                    if st.lab_busy {
                         "Stopping…"
                     } else {
                         "Stop lab"
-                    })
+                    },
+                    Some(Builtin::Stop),
+                    st.lab_busy,
+                    |app, _| labs::stop_lab_action(app),
+                )
             } else {
-                ui::chrome_button("tools-lab-start", "Start lab", Builtin::Play)
-                    .disabled(st.lab_busy || app.host.is_none())
-                    .on_press(|app: &mut App, _| labs::start_lab_action(app))
-                    .build(cx)
-                    .tooltip(if st.lab_busy {
+                tools.primary(
+                    "tools-lab-start",
+                    if st.lab_busy {
                         "Starting…"
                     } else {
-                        "Start the practice lab on 127.0.0.1"
-                    })
-            };
-            vec![refresh(), lab]
+                        "Start lab"
+                    },
+                    Some(Builtin::Play),
+                    st.lab_busy || app.host.is_none(),
+                    |app, _| labs::start_lab_action(app),
+                )
+            }
         }
     }
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {
     let width = app.pane_width(cx, Pane::Tools).max(320.0);
-    let size = Size::of(width);
     let body = match app.tools.tab {
-        ToolsTab::Plugins => plugins::view(app, cx, width, size),
-        ToolsTab::CustomTools => custom::view(app, cx, width, size),
-        ToolsTab::RemoteMcp => mcp::view(app, cx, width, size),
-        ToolsTab::PracticeLabs => labs::view(app, cx, width, size),
+        ToolsTab::Plugins => plugins::view(app, cx, width),
+        ToolsTab::CustomTools => custom::view(app, cx, width),
+        ToolsTab::RemoteMcp => mcp::view(app, cx, width),
+        ToolsTab::PracticeLabs => labs::view(app, cx, width),
     };
     col()
         .key("tools-root")

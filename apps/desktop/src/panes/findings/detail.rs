@@ -1,21 +1,21 @@
-//! The chosen finding's detail: a part whose strip holds its title and Edit and Retest, and
-//! whose body reads one section after another: Description, Reproduction, Remediation, Evidence
-//! (when no exchange is bound; else it is its own part under it, `evidence::part`), Notes and
-//! Details.
+//! The chosen finding's detail: one column that reads top to bottom (title and severity, where,
+//! description, evidence, steps to reproduce, fix, retests, screenshots, notes, details) over
+//! the bar of its actions.
 
 use agent::OwaspTop10;
+use domain::triage_label;
 use domain::{FindingLane, SlaPolicy, lookup_living_remediation};
 use weft::kit::Tone;
 use weft::{Align, Builtin, Cx, El, row, wrap_row};
 
 use super::due_words;
+use super::issues::move_items;
 use super::model::{
-    SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, triage_label,
-    verdict_words,
+    SEVERITIES, extract_request_from_poc, owasp_class_of, severity_bucket, verdict_words,
 };
 use super::{
-    IssueRow, edit, evidence, lane_label, lane_tone, now_ms, retest_selected, screenshots,
-    verdict_tone,
+    IssueRow, OpenMenu, delete_issues, edit, evidence, lane_tone, now_ms, retest_selected,
+    screenshots, verdict_tone,
 };
 use crate::App;
 use ui::{self, FadeScroll, Kind, Tokens, space, text as role};
@@ -62,23 +62,87 @@ pub(super) fn section(
     )
 }
 
-/// The detail part of the chosen issue, or what to do to have one.
+/// How tall the request and response stand in the detail's reading column.
+const EVIDENCE_H: f32 = 360.0;
+
+/// The detail of the chosen finding, `width` wide: it reads top to bottom (what and where,
+/// evidence, steps, fix, retest), with its actions in the bar under it.
 pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
     let f = &app.findings;
     let t = cx.theme();
     let Some(issue) = f.selected_issue() else {
-        return ui::part("findings-detail")
-            .title("Detail")
-            .body([ui::empty_state(
-                cx,
-                "findings-detail-empty",
-                "Choose an issue",
-                Some("Its description, evidence, reproduction steps, remediation and notes show here."),
-                None,
-            )])
-            .build(t);
+        return ui::empty_state(
+            cx,
+            "findings-detail-empty",
+            "Choose an issue",
+            Some("Its description, evidence, reproduction steps, fix and retests show here."),
+            None,
+        );
     };
     let finding = &issue.finding;
+    let description = section(
+        cx,
+        "findings-sec-description",
+        "Description",
+        Vec::new(),
+        vec![if finding.summary.trim().is_empty() {
+            role::body(t, "No description yet. Edit adds one.").color(t.colors.text_muted)
+        } else {
+            role::body(t, finding.summary.clone())
+        }],
+    );
+    let bound = evidence::part(app, cx, width, issue, true).map(|part| {
+        col()
+            .w_full()
+            .h(EVIDENCE_H)
+            .shrink(0.0)
+            .child(part.w_full().grow(1.0).h(0.0))
+    });
+    let scroll = col()
+        .w_full()
+        .grow(1.0)
+        .h(0.0)
+        .fade_scroll_y(cx, "findings-detail-scroll", ui::Surface::Island)
+        .child(meta(cx, issue, &f.sla))
+        .child(location(cx, issue))
+        .child(description)
+        .children(bound)
+        .children(evidence::empty(cx, issue, true))
+        .child(reproduction(cx, issue))
+        .child(remediation(cx, issue))
+        .child(retests_section(cx, "findings-sec-retests", issue))
+        .child(screenshots::view(app, cx, issue, width))
+        .child(notes(cx, issue))
+        .child(details(cx, issue, &f.sla));
+    col()
+        .key("findings-detail")
+        .w_full()
+        .h_full()
+        .child(scroll)
+        .child(actions(app, cx, issue))
+}
+
+/// Delete on the leading side; what moves it on, Edit and Retest on the trailing one.
+fn actions(app: &App, cx: &Cx, issue: &IssueRow) -> El<App> {
+    let f = &app.findings;
+    let id = issue.finding.id.clone();
+    let del = id.clone();
+    let delete = ui::button(cx, "findings-delete", "Delete", Kind::Danger)
+        .icon(Builtin::Trash)
+        .on_press(move |app: &mut App, _| delete_issues(app, vec![del.clone()]))
+        .build(cx);
+    let open = f.open_menu == Some(OpenMenu::Mark);
+    let trigger = ui::button(cx, "findings-mark", "Mark", Kind::Quiet)
+        .trailing_icon(Builtin::ChevronDown)
+        .build(cx);
+    let mark = ui::dropdown(cx, "findings-mark", "Mark", trigger, open)
+        .items(if open {
+            move_items(app, &id)
+        } else {
+            Vec::new()
+        })
+        .on_open(|app: &mut App, o| app.findings.open_menu = o.then_some(OpenMenu::Mark))
+        .build(cx);
     let edit_btn = ui::button(cx, "findings-edit", "Edit", Kind::Quiet)
         .icon(Builtin::Pencil)
         .on_press(|app: &mut App, _| edit::edit_selected(app))
@@ -91,103 +155,84 @@ pub(super) fn part(app: &App, cx: &Cx, width: f32) -> El<App> {
         } else {
             "Retest"
         },
-        Kind::Quiet,
+        Kind::Primary,
     )
     .icon(Builtin::Refresh)
     .disabled(!can_retest(issue) || f.retest_busy)
     .on_press(|app: &mut App, _| retest_selected(app))
     .build(cx);
-    let strip = ui::part::title_strip(
-        t,
-        "findings-detail-strip",
-        Some(&finding.title),
-        None,
-        None,
-        [edit_btn, retest_btn],
-    );
-
-    let description = section(
+    ui::action_bar(
         cx,
-        "findings-sec-description",
-        "Description",
-        Vec::new(),
-        vec![if finding.summary.trim().is_empty() {
-            role::body(t, "No description yet. Edit adds one.").color(t.colors.text_muted)
-        } else {
-            role::body(t, finding.summary.clone())
-        }],
-    );
-    let scroll = col()
-        .w_full()
-        .grow(1.0)
-        .h(0.0)
-        .fade_scroll_y(cx, "findings-detail-scroll", ui::Surface::Island)
-        .child(meta(cx, issue, &f.sla))
-        .child(description)
-        .child(reproduction(cx, issue))
-        .child(remediation(cx, issue))
-        .children(evidence::empty(cx, issue, true))
-        .child(screenshots::view(app, cx, issue, width))
-        .child(notes(cx, issue))
-        .child(details(cx, issue, &f.sla));
-    ui::part("findings-detail")
-        .bar(strip)
-        .body([scroll])
-        .build(t)
+        "findings-detail-actions",
+        [delete],
+        [mark, edit_btn, retest_btn],
+    )
 }
 
-/// What the finding is in a line: severity, lane, status, due, where, class and score.
+/// The title, then what the finding is in a line: severity, state, status and due.
 pub(super) fn meta(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
     let t = cx.theme();
+    let tk = Tokens::of(t);
     let finding = &issue.finding;
-    let host = issue.location_label();
     let now = now_ms();
-    ui::strip(cx, "findings-detail-head").child(
-        wrap_row()
-            .key("findings-detail-meta")
-            .w_full()
-            .gap(space::SM)
-            .align(Align::Center)
-            .child(ui::tag(
-                cx,
-                SEVERITIES[severity_bucket(&finding.severity)],
-                ui::tool::severity_tone(&finding.severity),
-            ))
-            .child(ui::tag(cx, lane_label(issue.lane), lane_tone(issue.lane)))
-            .child(ui::tag(
-                cx,
-                triage_label(&issue.triage_state),
-                Tone::Neutral,
-            ))
-            .children(due_words(issue, sla, now).map(|words| {
-                let stamp = issue.due_ms(sla).map(ui::utc_stamp).unwrap_or_default();
-                role::label(t, words.clone())
-                    .key("findings-detail-due")
-                    .tooltip(stamp)
-                    .color(if issue.is_overdue(sla, now) {
-                        t.colors.danger
-                    } else {
-                        t.colors.text_muted
-                    })
-                    .shrink(0.0)
-            }))
-            .child(role::data(t, host.clone()).tooltip(host).min_w(0.0))
-            .children(
-                (!finding.vuln_class.trim().is_empty())
-                    .then(|| role::data_muted(t, finding.vuln_class.clone())),
-            )
-            .children(
-                issue
-                    .cvss_score
-                    .map(|s| role::data_muted(t, format!("CVSS {s:.1}"))),
-            ),
-    )
+    col()
+        .key("findings-detail-head")
+        .w_full()
+        .shrink(0.0)
+        .pad_xy(tk.inset, tk.block)
+        .gap(space::SM)
+        .child(role::title(t, finding.title.clone()).max_lines(3))
+        .child(
+            wrap_row()
+                .key("findings-detail-meta")
+                .w_full()
+                .gap(space::SM)
+                .align(Align::Center)
+                .child(ui::tag(
+                    cx,
+                    SEVERITIES[severity_bucket(&finding.severity)],
+                    ui::tool::severity_tone(&finding.severity),
+                ))
+                .child(ui::tag(cx, issue.lane.label(), lane_tone(issue.lane)))
+                .child(ui::tag(
+                    cx,
+                    triage_label(&issue.triage_state),
+                    Tone::Neutral,
+                ))
+                .children(due_words(issue, sla, now).map(|words| {
+                    let stamp = issue.due_ms(sla).map(ui::utc_stamp).unwrap_or_default();
+                    role::label(t, words)
+                        .key("findings-detail-due")
+                        .tooltip(stamp)
+                        .color(if issue.is_overdue(sla, now) {
+                            t.colors.danger
+                        } else {
+                            t.colors.text_muted
+                        })
+                        .shrink(0.0)
+                })),
+        )
+}
+
+/// Where the finding is: its location, class and score.
+fn location(cx: &Cx, issue: &IssueRow) -> El<App> {
+    let t = cx.theme();
+    let finding = &issue.finding;
+    let mut body = vec![fact(t, "Location", issue.location_label(), true)];
+    body.push(fact(t, "Class", owasp_words(issue), false));
+    if !finding.vuln_class.trim().is_empty() {
+        body.push(fact(t, "Weakness", finding.vuln_class.clone(), true));
+    }
+    if let Some(score) = issue.cvss_score {
+        body.push(fact(t, "CVSS", format!("{score:.1}"), false));
+    }
+    section(cx, "findings-sec-where", "Where", Vec::new(), body)
 }
 
 /// The class of the OWASP Top 10 a finding falls in, in words.
 pub(super) fn owasp_words(issue: &IssueRow) -> String {
     owasp_class_of(&issue.finding.vuln_class).map_or_else(
-        || "Not in the OWASP Top 10 (no mapped CWE)".to_string(),
+        || "Other (not in the OWASP Top 10)".to_string(),
         |c: OwaspTop10| c.to_string(),
     )
 }
@@ -196,7 +241,7 @@ pub(super) fn owasp_words(issue: &IssueRow) -> String {
 const POC_MAX_H: f32 = 160.0;
 
 /// The proof of concept and what was replayed of it, as a section under `title`: Copy PoC on
-/// its heading row, the code, then each retest's verdict.
+/// its heading row, then the code.
 pub(super) fn poc_section(cx: &Cx, key: &str, title: &str, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
     let poc = issue
@@ -204,14 +249,20 @@ pub(super) fn poc_section(cx: &Cx, key: &str, title: &str, issue: &IssueRow) -> 
         .poc_script
         .as_deref()
         .filter(|s| !s.trim().is_empty());
-    let mut body: Vec<El<App>> = Vec::new();
-    body.push(match poc {
+    let body = vec![match poc {
         Some(poc) => ui::code_view("findings-poc", poc.to_string(), ui::text_version(poc))
             .max_height(POC_MAX_H)
             .build(cx),
         None => role::body(t, "No PoC recorded. Edit adds a curl command or script.")
             .color(t.colors.text_muted),
-    });
+    }];
+    section(cx, key, title, copy_poc(cx, issue), body)
+}
+
+/// What Retest found, newest as stored, or that it has not run.
+pub(super) fn retests_section(cx: &Cx, key: &str, issue: &IssueRow) -> El<App> {
+    let t = cx.theme();
+    let mut body: Vec<El<App>> = Vec::new();
     if issue.retests.is_empty() {
         body.push(
             role::body(
@@ -221,7 +272,6 @@ pub(super) fn poc_section(cx: &Cx, key: &str, title: &str, issue: &IssueRow) -> 
             .color(t.colors.text_muted),
         );
     } else {
-        body.push(role::label(t, "Retest history"));
         for rt in &issue.retests {
             // The replay's stored request and response, by content hash.
             let evidence = rt.evidence_blob_hash.as_deref().map_or_else(
@@ -268,7 +318,7 @@ pub(super) fn poc_section(cx: &Cx, key: &str, title: &str, issue: &IssueRow) -> 
             );
         }
     }
-    section(cx, key, title, copy_poc(cx, issue), body)
+    section(cx, key, "Retests", Vec::new(), body)
 }
 
 /// The PoC's Copy button, when there is a PoC.
@@ -294,12 +344,12 @@ fn copy_poc(cx: &Cx, issue: &IssueRow) -> Vec<El<App>> {
 }
 
 fn reproduction(cx: &Cx, issue: &IssueRow) -> El<App> {
-    poc_section(cx, "findings-sec-reproduction", "Reproduction", issue)
+    poc_section(cx, "findings-sec-reproduction", "Steps to reproduce", issue)
 }
 
 fn remediation(cx: &Cx, issue: &IssueRow) -> El<App> {
     let t = cx.theme();
-    let rem = lookup_living_remediation(&issue.finding.vuln_class);
+    let rem = lookup_living_remediation(&issue.finding.vuln_class).plain();
     let mut body = vec![role::body(t, rem.remediation)];
     if !rem.verification_step.trim().is_empty() {
         body.push(
@@ -314,13 +364,7 @@ fn remediation(cx: &Cx, issue: &IssueRow) -> El<App> {
         }
         body.push(refs);
     }
-    section(
-        cx,
-        "findings-sec-remediation",
-        "Remediation",
-        Vec::new(),
-        body,
-    )
+    section(cx, "findings-sec-remediation", "Fix", Vec::new(), body)
 }
 
 fn notes(cx: &Cx, issue: &IssueRow) -> El<App> {
@@ -334,7 +378,7 @@ fn notes(cx: &Cx, issue: &IssueRow) -> El<App> {
 }
 
 /// A labelled value of the details: plain words, or mono when `code` (an id, a hash, a vector).
-fn fact(t: &weft::Theme, label: &str, value: String, code: bool) -> El<App> {
+pub(super) fn fact(t: &weft::Theme, label: &str, value: String, code: bool) -> El<App> {
     if code {
         ui::form::fact(t, label, value)
     } else {
@@ -373,7 +417,7 @@ fn details(cx: &Cx, issue: &IssueRow, sla: &SlaPolicy) -> El<App> {
         "findings-sec-details",
         "Details",
         Vec::new(),
-        [fact(t, "Lane", lane_label(issue.lane).to_string(), false)]
+        [fact(t, "State", issue.lane.label().to_string(), false)]
             .into_iter()
             .chain(lifecycle)
             .chain(

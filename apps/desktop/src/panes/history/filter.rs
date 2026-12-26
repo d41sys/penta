@@ -158,33 +158,18 @@ impl HistoryFilter {
         }
     }
 
-    /// Whether MIME class `m` is shown.
-    pub fn mime_shown(&self, m: MimeClass) -> bool {
-        if self.hide_all_mime {
-            false
-        } else {
-            self.mime_classes.is_empty() || self.mime_classes.contains(&m)
-        }
+    /// Whether MIME class `m` is one the filter narrows to.
+    pub fn mime_picked(&self, m: MimeClass) -> bool {
+        self.mime_classes.contains(&m)
     }
 
-    /// Show `m` when hidden, hide it when shown. Every class shown is the empty list again,
-    /// none shown is [`HistoryFilter::hide_all_mime`].
+    /// Narrow to `m` as well, or stop. None picked, every class is shown.
     pub fn toggle_mime(&mut self, m: MimeClass) {
-        let mut shown: Vec<MimeClass> = MIME_CLASSES
+        self.mime_classes = MIME_CLASSES
             .into_iter()
-            .filter(|&c| self.mime_shown(c) != (c == m))
+            .filter(|&c| self.mime_picked(c) != (c == m))
             .collect();
-        self.hide_all_mime = shown.is_empty();
-        if shown.len() == MIME_CLASSES.len() {
-            shown.clear();
-        }
-        self.mime_classes = shown;
-    }
-
-    /// Open Suite's Hide all: every MIME class hidden.
-    pub fn hide_all(&mut self) {
-        self.mime_classes.clear();
-        self.hide_all_mime = true;
+        self.hide_all_mime = false;
     }
 
     pub fn hides_static(&self) -> bool {

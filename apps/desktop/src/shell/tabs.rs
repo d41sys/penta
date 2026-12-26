@@ -49,6 +49,14 @@ impl TabColor {
         TabColor::Pink,
     ];
 
+    /// The colour's name as a menu shows it; [`TabColor::label`] is what a saved tab holds.
+    pub fn name(self) -> &'static str {
+        match self {
+            TabColor::Grey => "Gray",
+            _ => self.label(),
+        }
+    }
+
     /// The colour a saved label names.
     fn from_label(label: &str) -> Option<TabColor> {
         TabColor::ALL.into_iter().find(|c| c.label() == label)

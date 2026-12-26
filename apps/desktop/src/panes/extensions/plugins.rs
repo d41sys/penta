@@ -23,13 +23,14 @@ use policy::{
     EntryKind, OutputCallback, SandboxBackend, SandboxProfile, ScopePolicy, StreamedOutcome,
     WorkspaceRoot, detect_sandbox_backend, proxy_only_enforced, run_sandboxed_command_streaming,
 };
-use weft::kit::{Banner, SwitchSize, Tone};
-use weft::{Align, Builtin, Cursor, Cx, El, col, el, row, wrap_row};
+use weft::kit::{SwitchSize, Tone};
+use weft::{Align, Builtin, Cx, El, col, el, row, wrap_row};
 
 use super::permissions::{self, Permission};
 use crate::App;
 use crate::host::now_ms;
-use ui::{self, Kind, Size, Tokens, form, grid, text as role};
+use crate::panes::Pane;
+use ui::{self, Kind, Size, Tokens, form, text as role};
 
 const APPROVALS_KV: &str = "extensions_plugin_approvals";
 /// Lines of a job's output kept for the live tail.
@@ -2008,11 +2009,15 @@ fn view_secrets(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<App> {
             ui::controls(cx, [field, save]),
         ));
     }
-    form::section(
+    form::group(
         cx,
         "extensions-plugin-vault",
         "Vault",
-        Some("Kept in memory for this session only, and passed only to this plugin."),
+        Some(ui::info(
+            cx,
+            "extensions-plugin-vault-info",
+            "Kept in memory for this session only, and passed only to this plugin.",
+        )),
         rows,
     )
 }
@@ -2151,7 +2156,7 @@ fn view_action_form(app: &App, cx: &Cx, size: Size, m: &PluginManifest) -> El<Ap
         .key("extensions-plugin-actions")
         .w_full()
         .gap(Tokens::of(t).gap)
-        .child(form::section(
+        .child(form::group(
             cx,
             "extensions-plugin-run-form",
             "Run",
@@ -2358,24 +2363,18 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             }
             let mut d = ui::dialog("extensions-approve", "Run this command?").width(DIALOG_W);
             for (i, n) in p.notes.iter().enumerate() {
-                d = d.field(
-                    Banner::callout(
-                        format!("extensions-approve-note-{i}"),
-                        Tone::Warning,
-                        n.clone(),
-                    )
-                    .build(cx),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    &format!("extensions-approve-note-{i}"),
+                    &n.clone(),
+                ));
             }
             if let Some(n) = &p.policy_note {
-                d = d.field(
-                    Banner::callout(
-                        "extensions-approve-policy",
-                        Tone::Warning,
-                        format!("Scope needs your approval: {n}"),
-                    )
-                    .build(cx),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    "extensions-approve-policy",
+                    &format!("Scope needs your approval: {n}"),
+                ));
             }
             d.field(form::rows(cx, "extensions-approve-rows", rows))
                 .primary("Approve and run", |app: &mut App, _| approve_and_start(app))
@@ -2444,72 +2443,51 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let mut d = ui::dialog("extensions-install", title).width(DIALOG_W);
             if unsigned {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-unsigned",
-                        Tone::Danger,
-                        "Not signed: Penta cannot tell who made this plugin or whether it was changed. Install it only if you trust where it came from.",
-                    )
-                    .build(cx),
+                    ui::form::error(cx.theme(), "extensions-install-unsigned", "Not signed: Penta cannot tell who made this plugin or whether it was changed. Install it only if you trust where it came from."),
                 );
             }
             if let Some(w) = license_warning(class) {
-                d = d.field(
-                    Banner::callout(
-                        "extensions-install-warning",
-                        if class == LicenseClass::NonCommercial {
-                            Tone::Danger
-                        } else {
-                            Tone::Warning
-                        },
-                        w,
-                    )
-                    .build(cx),
-                );
+                d = d.field((if class == LicenseClass::NonCommercial {
+                    ui::form::error
+                } else {
+                    ui::form::warning
+                })(
+                    cx.theme(), "extensions-install-warning", w
+                ));
             }
             if p.removes_skill {
-                d = d.field(
-                    Banner::callout(
-                        "extensions-install-skill-removed",
-                        Tone::Warning,
-                        format!(
-                            "Removes its skill folder skills/{}: this version has no skill.",
-                            m.id
-                        ),
-                    )
-                    .build(cx),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    "extensions-install-skill-removed",
+                    &format!(
+                        "Removes its skill folder skills/{}: this version has no skill.",
+                        m.id
+                    ),
+                ));
             }
             if let Some(old) = &p.replaces {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-replaces",
-                        Tone::Warning,
-                        format!(
+                    ui::form::warning(cx.theme(), "extensions-install-replaces", &format!(
                             "This replaces the installed {old}. Its folder and earlier approvals no longer apply."
+                        )),
+                );
+                d = d.field(if p.added.is_empty() {
+                    role::label(
+                        t,
+                        "This version asks for no permission the installed one did not.",
+                    )
+                    .key("extensions-install-more")
+                    .color(t.colors.text_muted)
+                } else {
+                    ui::form::warning(
+                        t,
+                        "extensions-install-more",
+                        &format!(
+                            "This version asks for {} the installed one did not (marked New).",
+                            ui::count_label(p.added.len(), "permission", "permissions")
                         ),
                     )
-                    .build(cx),
-                );
-                d = d.field(
-                    Banner::callout(
-                        "extensions-install-more",
-                        if p.added.is_empty() {
-                            Tone::Neutral
-                        } else {
-                            Tone::Warning
-                        },
-                        if p.added.is_empty() {
-                            "This version asks for no permission the installed one did not."
-                                .to_string()
-                        } else {
-                            format!(
-                                "This version asks for {} the installed one did not (marked New).",
-                                ui::count_label(p.added.len(), "permission", "permissions")
-                            )
-                        },
-                    )
-                    .build(cx),
-                );
+                });
             }
             d = d.field(permissions::section(
                 cx,
@@ -2535,35 +2513,22 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     "extensions-install-git",
                     "Fetches the pinned source with",
                     "Run in the plugin's folder, without a shell, hooks or symlinks.",
-                    ui::code_view(
-                        "extensions-install-git-text",
-                        steps.clone(),
-                        ui::text_version(&steps),
-                    )
-                    .max_height(120.0)
-                    .build(cx),
+                    // Wrapped, so no command is cut off.
+                    ui::text::data_muted(t, steps)
+                        .key("extensions-install-git-text")
+                        .max_lines(12),
                 ));
             }
             let unreadable = permissions::unreadable(&p.permissions);
             let running = update && is_running(st, &m.id);
             if unreadable {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-unreadable",
-                        Tone::Danger,
-                        "A web address in this plugin could not be read, so what it reaches cannot be shown. It cannot be installed.",
-                    )
-                    .build(cx),
+                    ui::form::error(cx.theme(), "extensions-install-unreadable", "A web address in this plugin could not be read, so what it reaches cannot be shown. It cannot be installed."),
                 );
             }
             if running {
                 d = d.field(
-                    Banner::callout(
-                        "extensions-install-running",
-                        Tone::Warning,
-                        "A run of this plugin is still going. Stop it on the Runs page before updating.",
-                    )
-                    .build(cx),
+                    ui::form::warning(cx.theme(), "extensions-install-running", "A run of this plugin is still going. Stop it on the Runs page before updating."),
                 );
             }
             d.primary(
@@ -2589,14 +2554,11 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let running = is_running(st, id);
             let mut d = ui::dialog("extensions-remove", format!("Remove {name}?")).width(DIALOG_W);
             if running {
-                d = d.field(
-                    Banner::callout(
-                        "extensions-remove-running",
-                        Tone::Warning,
-                        "A run of this plugin is still going. Stop it on the Runs page first.",
-                    )
-                    .build(cx),
-                );
+                d = d.field(ui::form::warning(
+                    cx.theme(),
+                    "extensions-remove-running",
+                    "A run of this plugin is still going. Stop it on the Runs page first.",
+                ));
             }
             d.field(
                 role::body(
@@ -2686,7 +2648,14 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
             let valid = plugins::manifest::validate_git_source(&source);
             let steps = installer::git_clone_steps(&source)
                 .iter()
-                .map(|s| s.join(" "))
+                // Each option on its own line, so no command runs out of the dialog.
+                .map(|s| {
+                    let mut line = s.join(" ");
+                    for part in [" -c ", " fetch ", " -- "] {
+                        line = line.replace(part, &format!(" \\\n    {}", &part[1..]));
+                    }
+                    line
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let rows = vec![
@@ -2694,7 +2663,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                     cx,
                     "extensions-git-url-row",
                     "Repository",
-                    "An https URL.",
+                    "An HTTPS URL.",
                     ui::field(
                         cx,
                         "extensions-git-url",
@@ -2731,7 +2700,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                         steps.clone(),
                         ui::text_version(&steps),
                     )
-                    .max_height(140.0)
+                    .max_height(200.0)
                     .build(cx),
                 ),
             ];
@@ -2745,7 +2714,7 @@ pub(super) fn view_dialog(app: &App, cx: &Cx) -> Vec<El<App>> {
                 .focus("extensions-git-url:input")
                 .field(form::rows(cx, "extensions-git-rows", rows));
             if let Some(e) = error {
-                d = d.field(Banner::callout("extensions-git-error", Tone::Danger, e).build(cx));
+                d = d.field(ui::form::error(cx.theme(), "extensions-git-error", &e));
             }
             if let Some(b) = &st.busy {
                 d = d.field(role::label(t, b.clone()).color(t.colors.text_muted));
@@ -2807,22 +2776,14 @@ fn ingest_words(job: &Job) -> String {
 }
 
 /// The Runs page: every job of this session, with its live output, outputs and ingest counts.
-pub(super) fn view_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
-    let t = cx.theme();
+pub(super) fn view_runs(app: &App, cx: &Cx) -> El<App> {
     let st = &app.extensions.plugins;
-    let ink = grid::Ink::of(t);
-    let cols = [
-        grid::Col::fill("Run", 160.0),
-        grid::Col::text("Status", 96.0),
-        grid::Col::num("Duration", 88.0).drops(2),
-        grid::Col::text("Outputs", 180.0).drops(1),
-    ];
-    let table = grid::Table::new(&ink, &cols).fit(width);
+    let tab = col().key("extensions-runs-tab").grow(1.0).h(0.0).w_full();
     let selected = st
         .job_sel
-        .filter(|id| st.jobs.iter().any(|j| j.id == *id))
-        .or_else(|| st.jobs.first().map(|j| j.id));
-    let list: El<App> = if st.jobs.is_empty() {
+        .and_then(|id| st.jobs.iter().find(|j| j.id == id))
+        .or_else(|| st.jobs.first());
+    let Some(selected) = selected else {
         let action = match st.installed().first() {
             Some(p) => {
                 let id = p.manifest.id.clone();
@@ -2830,7 +2791,7 @@ pub(super) fn view_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                     cx,
                     "extensions-runs-open",
                     "Open installed plugins",
-                    Kind::Quiet,
+                    Kind::Primary,
                 )
                 .on_press(move |app: &mut App, _| {
                     app.extensions.catalog.show_installed_plugin(&id);
@@ -2838,84 +2799,59 @@ pub(super) fn view_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<App> {
                 })
                 .build(cx)
             }
-            None => ui::button(cx, "extensions-runs-store", "Open Available", Kind::Quiet)
+            None => ui::button(cx, "extensions-runs-store", "Open Available", Kind::Primary)
                 .on_press(|app: &mut App, _| app.extensions.tab = super::ExtensionsTab::Available)
                 .build(cx),
         };
-        ui::empty_state(
+        return tab.child(ui::empty_state(
             cx,
             "extensions-runs-empty",
             "No runs yet",
             Some("Run an installed plugin's action; its jobs are listed here while Penta is open."),
             Some(action),
-        )
-    } else {
-        let rows: Vec<El<App>> = st
-            .jobs
-            .iter()
-            .map(|job| {
-                let (words, tone) = status_words(&job.status);
-                let color = ui::tool::tone_ink(t, tone);
-                let id = job.id;
-                table
-                    .row(
-                        selected == Some(job.id),
-                        [
-                            Some(
-                                grid::words(
-                                    &ink,
-                                    format!(
-                                        "{}: {}",
-                                        job.plugin_name,
-                                        job.action.replace('_', " ")
-                                    ),
-                                    ink.strong,
-                                )
-                                .tooltip(job.command.clone()),
-                            ),
-                            Some(grid::words(&ink, words, color)),
-                            Some(grid::figure(&ink, duration_words(job))),
-                            Some(grid::words(&ink, ingest_words(job), ink.body)),
-                        ],
-                    )
-                    .key(format!("extensions-runs-row-{}", job.id))
-                    .label(format!("{} {}", job.plugin_name, job.action))
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |app: &mut App| app.extensions.plugins.job_sel = Some(id))
-            })
-            .collect();
-        table.list(
-            cx,
-            "extensions-runs-list",
-            "extensions-runs-scroll",
-            rows,
-            None,
-        )
+        ));
     };
-    let list = ui::part("extensions-runs-part")
-        .title("Runs")
-        .actions([
-            role::label(t, ui::count_label(st.jobs.len(), "run", "runs"))
-                .color(t.colors.text_muted),
-        ])
-        .body([list])
-        .build(t);
-    let detail = selected
-        .and_then(|id| st.jobs.iter().find(|j| j.id == id))
-        .map(|job| view_job(cx, size, job));
-    col()
-        .key("extensions-runs-tab")
-        .grow(1.0)
-        .h(0.0)
-        .w_full()
-        .child(super::table_over_detail(
-            app,
-            cx,
-            "extensions-runs-split",
-            size,
-            list,
-            detail,
-        ))
+    let state = app.extensions.splits.get("extensions-runs-split");
+    let split = ui::master_detail(
+        "extensions-runs-split",
+        "Resize the list and the detail",
+        &state,
+        app.body_box(cx, Pane::Extensions),
+    );
+    let detail = view_job(cx, Size::of(split.layout().second.0), selected);
+    let rows = st
+        .jobs
+        .iter()
+        .map(|job| {
+            let (words, tone) = status_words(&job.status);
+            let id = job.id;
+            let mut outputs = ingest_words(job);
+            if !outputs.is_empty() {
+                outputs.insert_str(0, "; ");
+            }
+            ui::rail_row(
+                format!("extensions-runs-row-{}", job.id),
+                format!("{}: {}", job.plugin_name, job.action.replace('_', " ")),
+            )
+            .detail(format!("{}{outputs}", duration_words(job)))
+            .trail(ui::tag(cx, words, tone))
+            .selected(selected.id == job.id)
+            .on_press(move |app: &mut App, _| app.extensions.plugins.job_sel = Some(id))
+        })
+        .collect::<Vec<_>>();
+    let rail =
+        col()
+            .w_full()
+            .h_full()
+            .child(ui::rail_list(cx, "extensions-runs-list", "Runs", rows));
+    tab.child(
+        split
+            .build(cx, rail, detail, |s: &mut App| {
+                s.extensions.splits.at("extensions-runs-split")
+            })
+            .grow(1.0)
+            .h(0.0),
+    )
 }
 
 fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
@@ -2945,12 +2881,20 @@ fn view_job(cx: &Cx, size: Size, job: &Job) -> El<App> {
     let (words, tone) = status_words(&job.status);
     let mut facts = vec![form::row(
         cx,
+        "extensions-run-command",
+        size,
+        "Command",
+        "",
+        ui::form::value(t, job.command.clone()),
+    )];
+    facts.push(form::row(
+        cx,
         "extensions-run-folder",
         size,
         "Run folder",
         "",
         ui::form::value(t, job.run_rel.clone()),
-    )];
+    ));
     if let JobStatus::Failed(e) = &job.status {
         facts.push(form::row(
             cx,

@@ -656,8 +656,8 @@ pub fn select_section(app: &mut App, index: usize) {
     }
 }
 
-pub fn header_actions(app: &App, cx: &Cx) -> Vec<El<App>> {
-    pane::header_actions(app, cx)
+pub fn header_tools(app: &App, cx: &Cx) -> ui::HeaderTools<App> {
+    pane::header_tools(app, cx)
 }
 
 pub fn view(app: &App, cx: &Cx) -> El<App> {

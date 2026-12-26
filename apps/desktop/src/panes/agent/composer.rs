@@ -1,11 +1,10 @@
-//! The composer: one radiused field under the transcript with its controls in its foot. Over
-//! the words sit the chips of what is attached; in the foot, from the left: attach (+), mode,
-//! model and provider, reasoning effort; from the right: the context meter, the approval mode
-//! and Send (Stop while a turn runs).
+//! The composer: one rounded box under the transcript, the chips of what is attached over it.
+//! In its foot, from the left: attach (+), mode, model and provider, reasoning effort; from the
+//! right: the context meter, the approval mode and Send (Stop while a turn runs).
 
 use std::rc::Rc;
 
-use weft::kit::MenuOption;
+use weft::kit::{Button, ButtonVariant, MenuOption};
 use weft::{Act, Align, Builtin, Color, Cross, Cx, El, Shadow, Side, col, el, row, wrap_row};
 
 use super::attach::{self, Item, Load};
@@ -16,7 +15,7 @@ use super::settings::LlmKind;
 use super::{acp, chat};
 use crate::App;
 use crate::panes::settings::Section;
-use ui::{self, Kind, Parts, Tokens, color, space, text};
+use ui::{self, FadeScroll, Kind, Parts, Tokens, color, space, text};
 
 /// The most lines the words field grows to before it scrolls.
 const MAX_ROWS: u32 = 8;
@@ -110,6 +109,12 @@ pub fn compact(n: u64) -> String {
     }
 }
 
+/// A control of the composer's row: words alone, filled on hover or while it is open. Send is
+/// the row's one filled button.
+fn quiet(cx: &Cx, key: &str, words: &str) -> Button<App> {
+    ui::button(cx, key, words, Kind::Ghost).variant(ButtonVariant::Ghost)
+}
+
 /// A picker: a button with a chevron that opens `items` above it.
 fn picker(
     cx: &Cx,
@@ -120,8 +125,9 @@ fn picker(
     open: bool,
     items: Vec<MenuOption<App>>,
 ) -> El<App> {
-    let trigger = ui::button(cx, key, shown, Kind::Ghost)
+    let trigger = quiet(cx, key, shown)
         .trailing_icon(Builtin::ChevronDown)
+        .selected(open)
         .build(cx)
         .tooltip(tip.to_string());
     ui::dropdown(cx, key, label, trigger, open)
@@ -136,7 +142,7 @@ fn picker(
 
 /// A control an ACP agent has no use for, drawn disabled with the reason in its tooltip.
 fn unavailable(cx: &Cx, key: &str, shown: &str, reason: &str) -> El<App> {
-    ui::button(cx, key, shown, Kind::Ghost)
+    quiet(cx, key, shown)
         .disabled(true)
         .build(cx)
         .tooltip(reason.to_string())
@@ -165,11 +171,11 @@ fn effort_items(current: Effort) -> Vec<MenuOption<App>> {
         .collect()
 }
 
-fn approval_items(current: ApprovalMode) -> Vec<MenuOption<App>> {
+fn approval_items(app: &App, current: ApprovalMode) -> Vec<MenuOption<App>> {
     ApprovalMode::ALL
         .iter()
         .map(|&m| {
-            MenuOption::new(m.label())
+            MenuOption::new(app.text(m.key()))
                 .hint(m.hint())
                 .checked(m == current)
                 .on_press(move |app: &mut App, _| update_setup(app, |s| s.approval = m))
@@ -349,30 +355,6 @@ fn chips(app: &App, cx: &Cx) -> Option<El<App>> {
     Some(out)
 }
 
-/// The field every control of the composer sits in: the well's grey and the control radius,
-/// with a 1 px ring inside it in Lines (the focus ring while the words are focused; none in
-/// Surfaces at rest). The ring takes no room, so focus moves nothing.
-fn field_frame(cx: &Cx, key: &str, focused: bool, parts: Vec<El<App>>) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
-    let ring = if focused {
-        Some(color::field_focus(t))
-    } else {
-        (tk.parts == Parts::Lines).then(|| color::well_line(t))
-    };
-    let frame = col()
-        .key(key)
-        .w_full()
-        .shrink(0.0)
-        .fill(color::well(t))
-        .radius(tk.radius.control)
-        .children(parts);
-    match ring {
-        Some(c) => frame.shadow(Shadow::inset(0.0, 0.0, 0.0, 1.0, c)),
-        None => frame,
-    }
-}
-
 fn placeholder(app: &App, mode: ChatMode, backend: Option<&Backend>) -> String {
     if let Some(Backend::Acp(id)) = backend {
         let name = app
@@ -380,50 +362,34 @@ fn placeholder(app: &App, mode: ChatMode, backend: Option<&Backend>) -> String {
             .linked
             .acp_agent(id)
             .map_or(id.as_str(), |a| a.name.as_str());
-        return format!("Message {name}. /btw asks a side question.");
+        return app.format("agent.placeholder.acp", &[("name", &name)]);
     }
-    match mode {
-        ChatMode::Ask => "Ask about this workspace. /btw asks a side question.",
-        ChatMode::Plan => "Say what to test; the agent writes the plan. /btw asks aside.",
-        ChatMode::Act => "Ask the agent to test something. /goal keeps it going, /btw asks aside.",
-        ChatMode::Mentor => "Ask what a weakness is and how to test for it. /btw asks aside.",
-    }
-    .to_string()
+    app.text(match mode {
+        ChatMode::Ask => "agent.placeholder.ask",
+        ChatMode::Plan => "agent.placeholder.plan",
+        ChatMode::Act => "agent.placeholder.act",
+        ChatMode::Mentor => "agent.placeholder.mentor",
+    })
 }
 
-/// Under this width the pickers and the Send row take a line each.
-const FOOT_STACK_W: f32 = 720.0;
+/// Under this width the pickers' words get shorter, so they keep to one row.
+const FOOT_SHORT_W: f32 = 720.0;
+/// Where the attach panels hang from: the composer's left, as wide as the panel, so that a
+/// panel lined up with its end opens at the "+".
+const PANEL_ANCHOR: &str = "agent-panel-anchor";
+const PANEL_W: f32 = 420.0;
 
-pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
-    let t = cx.theme();
-    let tk = Tokens::of(t);
+/// The pickers under the words: attach, mode, model and effort, then the context meter and
+/// the approval mode.
+fn toolbar(app: &App, cx: &Cx, width: f32) -> El<App> {
+    let tk = Tokens::of(cx.theme());
     let a = &app.agent.autonomous;
     let c = &a.composer;
     let setup = a.setup();
     let linked = &app.agent.linked;
     let acp_chat = setup.backend.as_ref().is_some_and(Backend::is_acp);
-    let running = a
-        .open
-        .as_ref()
-        .is_some_and(|chat| chat.state != super::model::AgentTaskState::Idle);
-    let blank = a.prompt_text.trim().is_empty();
-    let area = ui::text_area("agent-prompt", "Message the agent", a.prompt_text.clone())
-        .placeholder(placeholder(app, setup.mode, setup.backend.as_ref()))
-        .min_height(2.0 * tk.control_h)
-        .on_change(|app: &mut App, _, v| {
-            app.agent.autonomous.prompt_text = v;
-            super::meter::refresh(app);
-        })
-        .on_submit(|app: &mut App, _| send_prompt(app))
-        .build(cx)
-        .submit_on_enter(true)
-        .max_rows(MAX_ROWS)
-        .fill(Color::TRANSPARENT)
-        .radius(0.0)
-        .border(0.0, Color::TRANSPARENT)
-        .pad_xy(0.0, tk.gap);
+    let short = width < FOOT_SHORT_W;
 
-    // ---- The foot, left: attach, mode, model, effort -----------------------------------
     let add = ui::dropdown(
         cx,
         "agent-add",
@@ -447,22 +413,21 @@ pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
     .disabled(acp_chat)
     .build(cx);
 
-    let mut left = wrap_row()
-        .key("agent-foot-left")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(tk.gap)
+    let mut bar = wrap_row()
+        .key("agent-foot")
+        .w_full()
+        .gap(if short { space::XXS } else { tk.gap })
         .align(Align::Center)
         .child(add);
     if acp_chat {
-        left = left.child(unavailable(
+        bar = bar.child(unavailable(
             cx,
             "agent-mode",
             "Act",
             &format!("{}.", super::model::ACP_ACT_ONLY),
         ));
     } else {
-        left = left.child(picker(
+        bar = bar.child(picker(
             cx,
             ("agent-mode", "Mode"),
             setup.mode.label(),
@@ -473,11 +438,11 @@ pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
         ));
     }
     let model = linked.label(setup.backend.as_ref());
-    left =
-        left.child(picker(
+    bar =
+        bar.child(picker(
             cx,
             ("agent-model", "Model and provider"),
-            &shorten(&model, MODEL_LABEL_MAX),
+            &shorten(&model, if short { 14 } else { MODEL_LABEL_MAX }),
             &format!("Model and provider: {model}"),
             Picker::Model,
             c.open == Some(Picker::Model),
@@ -490,7 +455,7 @@ pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
             ),
         ));
     if acp_chat {
-        left = left.child(unavailable(
+        bar = bar.child(unavailable(
             cx,
             "agent-effort",
             "Effort",
@@ -498,36 +463,33 @@ pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
         ));
     } else {
         let provider = linked.provider_for(setup.backend.as_ref());
-        let takes_effort = provider.is_none_or(|p| p.kind != LlmKind::Anthropic);
-        let effort = ui::button(cx, "agent-effort", setup.effort.label(), Kind::Ghost)
-            .trailing_icon(Builtin::ChevronDown)
-            .disabled(!takes_effort)
-            .build(cx);
-        left = left.child(if takes_effort {
+        let words = if short {
+            setup.effort.label().to_string()
+        } else {
+            app.format("agent.effort", &[("level", &setup.effort.label())])
+        };
+        bar = bar.child(if provider.is_none_or(|p| p.kind != LlmKind::Anthropic) {
             picker(
                 cx,
                 ("agent-effort", "Reasoning effort"),
-                &format!("Effort {}", setup.effort.label()),
+                &words,
                 "Reasoning effort: how hard the model is asked to think",
                 Picker::Effort,
                 c.open == Some(Picker::Effort),
                 effort_items(setup.effort),
             )
         } else {
-            effort
-                .tooltip("This provider has no reasoning effort setting")
-                .opacity(1.0)
+            unavailable(
+                cx,
+                "agent-effort",
+                &words,
+                "This provider has no reasoning effort setting",
+            )
         });
     }
-
-    // ---- The foot, right: meter, approval, Send ----------------------------------------
-    let mut right = row()
-        .key("agent-foot-right")
-        .shrink(0.0)
-        .gap(tk.gap)
-        .align(Align::Center);
+    bar = bar.child(el().grow(1.0));
     if acp_chat {
-        right = right
+        bar = bar
             .child(unavailable(
                 cx,
                 "agent-meter",
@@ -541,87 +503,136 @@ pub fn composer(app: &App, cx: &Cx, width: f32) -> El<App> {
                 "An ACP agent asks for approval itself; its questions appear in the chat",
             ));
     } else {
-        right = right.child(meter_button(app, cx));
+        bar = bar.child(meter_button(app, cx, short));
         if setup.mode.acts() {
-            right = right.child(picker(
+            bar = bar.child(picker(
                 cx,
                 ("agent-approval", "Approval mode"),
-                setup.approval.label(),
+                &app.text(setup.approval.key()),
                 &format!("Approval mode: {}", setup.approval.hint()),
                 Picker::Approval,
                 c.open == Some(Picker::Approval),
-                approval_items(setup.approval),
+                approval_items(app, setup.approval),
             ));
         }
     }
-    right = right.child(if running {
-        let id = a.open.as_ref().map(|chat| chat.meta.id);
-        ui::button(cx, "agent-stop", "Stop", Kind::Quiet)
-            .icon(Builtin::Stop)
-            .on_press(move |app: &mut App, _| {
-                if let Some(id) = id {
-                    super::autonomous::cancel_task(app, id);
-                }
-            })
-            .build(cx)
-    } else {
-        ui::button(cx, "agent-send", "Send", Kind::Primary)
-            .icon(Builtin::ArrowUp)
-            .disabled(blank)
-            .on_press(|app: &mut App, _| send_prompt(app))
-            .build(cx)
-    });
+    bar
+}
 
-    let foot = if width < FOOT_STACK_W {
-        col()
-            .key("agent-foot")
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::End)
-            .pad_xy(space::SM, space::SM)
-            .child(left.w_full().grow(0.0))
-            .child(right)
+/// The one box the words and their controls sit in: the well, with a 1 px ring inside it in
+/// Lines (the focus ring while the words are focused). The ring takes no room.
+fn field_frame(cx: &Cx, key: &str, focused: bool, parts: [El<App>; 2]) -> El<App> {
+    let t = cx.theme();
+    let tk = Tokens::of(t);
+    let ring = if focused {
+        Some(color::field_focus(t))
     } else {
-        row()
-            .key("agent-foot")
-            .w_full()
-            .gap(tk.gap)
-            .align(Align::End)
-            .pad_xy(space::SM, space::SM)
-            .child(left)
-            .child(right)
+        (tk.parts == Parts::Lines).then(|| color::well_line(t))
     };
-
-    let mut parts = Vec::new();
-    if let Some(chips) = chips(app, cx) {
-        parts.push(el().h(space::SM).shrink(0.0));
-        parts.push(chips.pad_xy(space::SM, 0.0));
+    let frame = col()
+        .key(key)
+        .w_full()
+        .fill(color::well(t))
+        .radius(tk.radius.island)
+        .children(parts);
+    match ring {
+        Some(c) => frame.shadow(Shadow::inset(0.0, 0.0, 0.0, 1.0, c)),
+        None => frame,
     }
-    parts.push(row().w_full().pad_xy(space::SM, 0.0).child(area));
-    parts.push(foot);
+}
+
+/// The composer: what is attached, over the box with the words and, under them, one row of
+/// controls with Send (Stop while a turn runs) at its end.
+pub fn composer(app: &App, cx: &Cx, width: f32, height: f32) -> El<App> {
+    let tk = Tokens::of(cx.theme());
+    let a = &app.agent.autonomous;
+    let setup = a.setup();
+    let running = a
+        .open
+        .as_ref()
+        .filter(|chat| chat.state != super::model::AgentTaskState::Idle)
+        .map(|chat| chat.meta.id);
+    let side = chat::side_pad(cx, width);
+    let column = (width - 2.0 * side).max(0.0);
+    let inner = side - space::SM;
+
+    let area = ui::text_area("agent-prompt", "Message the agent", a.prompt_text.clone())
+        .placeholder(placeholder(app, setup.mode, setup.backend.as_ref()))
+        .min_height(tk.control_h)
+        .on_change(|app: &mut App, _, v| {
+            app.agent.autonomous.prompt_text = v;
+            super::meter::refresh(app);
+        })
+        .on_submit(|app: &mut App, _| send_prompt(app))
+        .build(cx)
+        .submit_on_enter(true)
+        .max_rows(MAX_ROWS)
+        .fill(Color::TRANSPARENT)
+        .radius(0.0)
+        .border(0.0, Color::TRANSPARENT)
+        .pad_xy(0.0, tk.gap);
+    let action = match running {
+        Some(id) => ui::button(cx, "agent-stop", &app.text("agent.stop"), Kind::Quiet)
+            .icon(Builtin::Stop)
+            .on_press(move |app: &mut App, _| super::autonomous::cancel_task(app, id))
+            .build(cx),
+        None => ui::button(cx, "agent-send", &app.text("agent.send"), Kind::Primary)
+            .icon(Builtin::ArrowUp)
+            .disabled(a.prompt_text.trim().is_empty())
+            .on_press(|app: &mut App, _| send_prompt(app))
+            .build(cx),
+    };
+    let foot = row()
+        .w_full()
+        .gap(tk.gap)
+        .align(Align::Center)
+        .pad_xy(space::SM, space::SM)
+        .child(toolbar(app, cx, column).w(0.0).grow(1.0).min_w(0.0))
+        .child(action.shrink(0.0));
+    let parts = [row().w_full().pad_xy(space::SM, 0.0).child(area), foot];
     let focused = cx.is_focused("agent-prompt:area");
+
     let mut block = col()
         .key("agent-composer")
         .w_full()
         .shrink(0.0)
-        .pad_xy(chat::side_pad(cx, width) - space::SM, tk.block)
-        .child(field_frame(cx, "agent-composer-field", focused, parts));
-    if let Some(panel) = c.panel {
-        block = block.child(panel_view(app, cx, panel));
+        .pad_xy(inner, tk.block)
+        .gap(tk.gap)
+        .children(chips(app, cx).map(|c| c.pad_xy(space::SM, 0.0)))
+        .child(
+            col()
+                .w_full()
+                .child(
+                    el().key(PANEL_ANCHOR)
+                        .absolute()
+                        .left(0.0)
+                        .top(0.0)
+                        .w(PANEL_W.min(column))
+                        .h(0.0),
+                )
+                .child(field_frame(cx, "agent-composer-field", focused, parts)),
+        );
+    if let Some(panel) = a.composer.panel {
+        block = block.child(panel_view(app, cx, panel, height));
     }
     block
 }
 
 /// The meter in the foot: what the next message sends of what one run may spend.
-fn meter_button(app: &App, cx: &Cx) -> El<App> {
+fn meter_button(app: &App, cx: &Cx, short: bool) -> El<App> {
     let m = &app.agent.autonomous.meter;
     let words = match m.used {
-        Some(used) => format!("{} / {}", compact(used), compact(m.limit)),
+        Some(used) if short => format!("{} / {}", compact(used), compact(m.limit)),
+        Some(used) => app.format(
+            "agent.context_of",
+            &[("used", &compact(used)), ("limit", &compact(m.limit))],
+        ),
         None => "No count".to_string(),
     };
     let open = app.agent.autonomous.composer.panel == Some(Panel::Meter);
-    ui::button(cx, "agent-meter", &words, Kind::Ghost)
+    quiet(cx, "agent-meter", &words)
         .disabled(m.used.is_none())
+        .selected(open)
         .on_press(move |app: &mut App, _| {
             if open {
                 app.agent.autonomous.composer.panel = None;
@@ -641,18 +652,22 @@ fn close_panel(app: &mut App, _: &mut Act) {
     c.filter.clear();
 }
 
-fn panel_view(app: &App, cx: &Cx, panel: Panel) -> El<App> {
-    let anchor = if panel == Panel::Meter {
-        "agent-meter"
+fn panel_view(app: &App, cx: &Cx, panel: Panel, height: f32) -> El<App> {
+    let meter = panel == Panel::Meter;
+    let shell = ui::popover_panel(
+        "agent-panel",
+        if meter { "agent-meter" } else { PANEL_ANCHOR },
+        panel.title(),
+    )
+    .width(if meter { 320.0 } else { PANEL_W })
+    .on_close(close_panel);
+    if meter {
+        shell.child(meter_panel(app, cx)).build(cx)
     } else {
-        "agent-add"
-    };
-    let shell = ui::popover_panel("agent-panel", anchor, panel.title())
-        .width(if panel == Panel::Meter { 320.0 } else { 420.0 })
-        .on_close(close_panel);
-    match panel {
-        Panel::Meter => shell.child(meter_panel(app, cx)).build(cx),
-        _ => shell.child(attach_panel(app, cx, panel)).build(cx),
+        // The list scrolls within what the pane has over the composer, so the panel stays
+        // under the tab strip.
+        let room = (height - 320.0).clamp(96.0, 360.0);
+        shell.child(attach_panel(app, cx, panel, room)).build(cx)
     }
 }
 
@@ -683,17 +698,16 @@ fn meter_panel(app: &App, cx: &Cx) -> El<App> {
                 .gap(space::SM)
                 .align(Align::Center)
                 .child(text::body_strong(t, "Next message").grow(1.0))
-                .child(text::data(t, format!("{} of {}", compact(used), compact(m.limit)))),
+                .child(text::data(
+                    t,
+                    format!("{} of {}", compact(used), compact(m.limit)),
+                )),
         )
         .child(rows)
-        .child(text::body(
-            t,
-            "Counted from the request that would be sent, a quarter of its bytes a token. The limit is what one run may spend: Settings > Agents > Run limits.",
-        )
-        .color(t.colors.text_muted))
+        .child(text::body(t, app.text("agent.meter_note")).color(t.colors.text_muted))
 }
 
-fn attach_panel(app: &App, cx: &Cx, panel: Panel) -> El<App> {
+fn attach_panel(app: &App, cx: &Cx, panel: Panel, room: f32) -> El<App> {
     let t = cx.theme();
     let a = &app.agent.autonomous;
     let c = &a.composer;
@@ -746,7 +760,7 @@ fn attach_panel(app: &App, cx: &Cx, panel: Panel) -> El<App> {
             if shown.is_empty() {
                 ui::empty_state(cx, "agent-attach-none", "Nothing matches", None, None)
             } else {
-                let mut list = ui::option_list("agent-attach", panel.title());
+                let mut list = ui::option_list("agent-attach", &app.text("agent.selected"));
                 for (i, item) in shown.iter().enumerate() {
                     let on = match kind {
                         None => setup.skills.contains(&item.source),
@@ -788,7 +802,14 @@ fn attach_panel(app: &App, cx: &Cx, panel: Panel) -> El<App> {
                 .on_change(|app: &mut App, _, v| app.agent.autonomous.composer.filter = v)
                 .build(cx),
         )
-        .child(list)
+        .child(
+            col()
+                .key("agent-attach-list")
+                .w_full()
+                .max_h(room)
+                .fade_scroll_y(cx, "agent-attach-scroll", ui::Surface::Raised)
+                .child(list),
+        )
 }
 
 /// Fills the composer with `words`, as an example prompt does.

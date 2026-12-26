@@ -96,7 +96,7 @@ pub(super) fn view_check_runs(app: &App, cx: &Cx, width: f32, size: Size) -> El<
     let split_at = split(
         app,
         "extensions-runs-split",
-        (width, app.below_toolbar(cx, Pane::Extensions)),
+        (width, app.body_box(cx, Pane::Extensions).1),
     )
     .master(size);
     let config = col()

@@ -632,6 +632,15 @@ pub fn version(rev: u64, mode: Mode, wrap: bool, t: &Theme) -> u64 {
 }
 
 pub fn empty(t: &Theme, key: &str, words: &str) -> El<App> {
+    centred(t, key, words, t.colors.text_muted)
+}
+
+/// [`empty`] in the danger colour: why there is no message.
+pub fn failed(t: &Theme, key: &str, words: &str) -> El<App> {
+    centred(t, key, words, t.colors.danger)
+}
+
+fn centred(t: &Theme, key: &str, words: &str, color: weft::Color) -> El<App> {
     col()
         .key(key.to_string())
         .w_full()
@@ -643,7 +652,7 @@ pub fn empty(t: &Theme, key: &str, words: &str) -> El<App> {
             ui::text::body(t, words.to_string())
                 .key(format!("{key}-empty"))
                 .w_full()
-                .color(t.colors.text_muted)
+                .color(color)
                 .text_align(weft::TextAlign::Center),
         )
 }
